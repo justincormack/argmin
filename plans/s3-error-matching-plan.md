@@ -45,7 +45,13 @@ Design status: implementation started; runtime contracts are not yet enforced.
   route rejection, pin Allow/Method/ResourceType and full XML/ID semantics, and
   require both ordinary/copy oracle references. Both AWS part-number matrices
   passed again; no runtime contract or precedence enforcement is claimed.
-- Next: extend the exact-renderer inventory beyond these multipart argument errors,
+- Added distinct ordinary and CompleteMultipartUpload NoSuchUpload renderer
+  snapshots, scoped to the upload-ID matrix's wrong-key cases. The ordinary
+  declaration-bearing shape covers AbortMultipartUpload/ListParts/UploadPart;
+  completion's declaration-free shape is a specialized pre-commit HTTP 404, not a
+  successful-response embedded error. Model membership (Abort only in this scope),
+  IDs, channel/entrypoint and local escaping are checked; the AWS matrix passed.
+- Next: extend the exact-renderer inventory beyond these initial multipart errors,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
   consumed by runtime rendering; the baseline does not enforce wire contracts.
@@ -377,8 +383,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
 - In progress: inventory current ServerError variants into exact renderer identities,
   with stage/profile/channel and per-error provenance; no permissive default sets.
   Missing-uploadId and invalid-partNumber ordinary/copy shapes, plus the pre-operation
-  missing-partNumber 405, are pinned with successful AWS matrix evidence and literal
-  local tests; remaining renderers are not yet covered.
+  missing-partNumber 405 and distinct ordinary/completion NoSuchUpload renderers,
+  are pinned with successful AWS matrix evidence and literal local tests; remaining
+  renderers are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
   lifetimes. The initial classification API is not yet runtime enforcement.
 - Introduce stage/profile/channel types together with their first actual consumers;

@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "NoSuchUpload",
+      "effective_operations": ["AbortMultipartUpload", "ListParts", "UploadPart"],
+      "request_scope": "Authenticated request with an uploadId for an active upload under a different key; otherwise valid operation parameters. UploadPart has partNumber=1 and no copy-source header.",
+      "stage_inventory": "service",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids",
+      "status": 404,
+      "code": "NoSuchUpload",
+      "local_framing": "chunked_xml",
+      "upload_id_encoding": "xml_escape",
+      "modeled_operation_errors": {"AbortMultipartUpload": "com.amazonaws.s3#NoSuchUpload"},
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.</Message><UploadId>{{upload_id}}</UploadId><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_multipart_upload_id_wire_matrix()",
+        "case": "wrong-key"
+      }
+    },
+    {
+      "identity": "CompleteMultipartNoSuchUpload",
+      "effective_operations": ["CompleteMultipartUpload"],
+      "request_scope": "Authenticated CompleteMultipartUpload with an uploadId for an active upload under a different key. The oracle sends a malformed '<' body, establishing this one absence-before-body-parse outcome, not general precedence.",
+      "stage_inventory": "service",
+      "response_channel": "specialized_pre_commit_xml",
+      "renderer_entrypoint": "S3Response::complete_multipart_no_such_upload",
+      "status": 404,
+      "code": "NoSuchUpload",
+      "local_framing": "chunked_xml",
+      "upload_id_encoding": "xml_escape",
+      "modeled_operation_errors": {},
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.</Message><UploadId>{{upload_id}}</UploadId><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_multipart_upload_id_wire_matrix()",
+        "case": "wrong-key"
+      }
+    }
+  ]
+}
