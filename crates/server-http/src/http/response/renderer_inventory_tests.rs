@@ -24,6 +24,7 @@ const INVALID_PART_NUMBER: &str =
 const MISSING_PART_NUMBER: &str =
     include_str!("../../../tests/fixtures/s3-error-renderers/missing-part-number.json");
 
+mod checksum_errors_tests;
 mod completion_part_errors_tests;
 mod malformed_xml_tests;
 mod no_such_upload_tests;

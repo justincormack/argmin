@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "ChecksumDigestMismatch",
+      "effective_operation": "PutObject",
+      "request_scope": "Authenticated PutObject with x-amz-checksum-crc32=AAAA/w== and body 'hello streaming checksum', whose calculated CRC32 differs",
+      "stage_inventory": "request_body",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::ChecksumDigestMismatch)",
+      "channel_scope": "local_renderer",
+      "oracle_test_accepted_statuses": [400],
+      "status": 400,
+      "code": "BadDigest",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>BadDigest</Code><Message>The {{algorithm}} you specified did not match the calculated checksum.</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/checksums.rs#fn test_put_object_bad_inline_checksum_error_shape()",
+        "case": "PutObject bad inline checksum"
+      }
+    },
+    {
+      "identity": "CompleteMultipartMissingPartChecksum",
+      "effective_operation": "CompleteMultipartUpload",
+      "request_scope": "Authenticated completion of an existing SHA256-checksummed upload whose first part was uploaded with a checksum, but the completion body omits that part checksum",
+      "stage_inventory": "service",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::CompleteMultipartMissingPartChecksum)",
+      "channel_scope": "local_renderer",
+      "oracle_test_accepted_statuses": [200, 400],
+      "status": 400,
+      "code": "InvalidRequest",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>InvalidRequest</Code><Message>The upload was created using a {{algorithm}} checksum. The complete request must include the checksum for each part. It was missing for part {{part_number}} in the request.</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_complete_multipart_missing_part_checksum_error_shape()",
+        "case": "CompleteMultipartUpload missing part checksum"
+      }
+    },
+    {
+      "identity": "CompleteMultipartChecksumHeaderInvalid",
+      "effective_operation": "CompleteMultipartUpload",
+      "request_scope": "Authenticated completion of an existing SHA256-checksummed upload with valid part metadata and x-amz-checksum-sha256=bad (malformed value, not a valid but mismatched digest)",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::CompleteMultipartChecksumHeaderInvalid)",
+      "channel_scope": "local_renderer",
+      "oracle_test_accepted_statuses": [200, 400],
+      "status": 400,
+      "code": "InvalidRequest",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>InvalidRequest</Code><Message>Value for {{header_name}} header is invalid.</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_complete_multipart_checksum_mismatch_error_shape()",
+        "case": "CompleteMultipartUpload checksum header invalid"
+      }
+    }
+  ]
+}

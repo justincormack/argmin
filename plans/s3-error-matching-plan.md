@@ -65,6 +65,14 @@ Design status: implementation started; runtime contracts are not yet enforced.
   400 assertions for these cases. Local parser reasons never enter either body;
   generic MalformedXMLNoDecl equivalence is recorded as a local shape alias only,
   not an operation/channel assignment.
+- Added cause-specific checksum shapes: inline CRC32 PutObject digest mismatch
+  (BadDigest), missing SHA256 completion part checksum and malformed completion
+  checksum header (distinct InvalidRequest messages). All three relevant AWS tests
+  passed. The misleadingly named completion mismatch test sends a malformed header,
+  so no completion BadDigest profile is inferred. Both completion tests accept
+  400/200 envelopes; local ordinary-error rendering/channel and oracle-body claims
+  remain separate. Local XML-text escaping and numeric-edge checks do not expand
+  algorithm/header request profiles or error precedence.
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -398,10 +406,11 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   with stage/profile/channel and per-error provenance; no permissive default sets.
   Missing-uploadId and invalid-partNumber ordinary/copy shapes, plus the pre-operation
   missing-partNumber 405, ordinary/completion NoSuchUpload and the three completion
-  part-error constructors, plus the two MalformedXML declaration variants, are
-  inventoried with literal local tests and scoped AWS evidence. The three part-error
-  oracle assertions accept 400/200 envelopes and do not prove channel identity.
-  Remaining renderers are not yet covered.
+  part-error constructors, the two MalformedXML declaration variants and three
+  cause-specific checksum renderers are inventoried with literal local tests and
+  scoped AWS evidence. The three part-error and two completion-checksum oracle
+  assertions accept 400/200 envelopes and do not prove channel identity. Remaining
+  renderers are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
   lifetimes. The initial classification API is not yet runtime enforcement.
 - Introduce stage/profile/channel types together with their first actual consumers;

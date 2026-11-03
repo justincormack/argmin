@@ -12,7 +12,9 @@ in `missing-upload-id.json` and `invalid-part-number.json`. The pre-operation
 `CompleteMultipartInvalidPart`, `CompleteMultipartInvalidPartOrder` and
 `CompleteMultipartEntityTooSmall` constructors. `malformed-xml.json` records the
 declaration-bearing MalformedXML shape (scoped to PutBucketTagging here) and the
-declaration-free completion shape. Other errors are not yet inventoried here.
+declaration-free completion shape. `checksum-errors.json` distinguishes digest
+mismatch, missing completion part checksums and malformed completion checksum
+headers. Other errors are not yet inventoried here.
 
 Each entry names its effective operation(s), or explicitly records a pre-operation
 request surface, together with narrowly scoped request facts, proposed failure-stage
@@ -98,7 +100,27 @@ body/semantic-header shapes, unlike the broader envelope assertions for the thre
 completion-part errors above. These scoped cases do not establish global parser,
 authorization or existence-check precedence.
 
-`renderer_inventory_tests` checks all twelve identities against existing error rendering
+The checksum entries use the ordinary `Err`-rendering entrypoint locally, not the
+specialized completion constructors. ChecksumDigestMismatch has a declaration-bearing
+BadDigest message, scoped to PutObject with a mismatched inline CRC32 checksum.
+It is not an alias for generic BadDigest or Content-MD5 mismatch. Missing-part-
+checksum and malformed-header completion errors are separate declaration-free
+InvalidRequest messages, with no Resource, UploadId, argument or digest-value fields.
+The first embeds lowercase `sha256` and the part number in its message; the second
+names `x-amz-checksum-sha256` without echoing its bad value. Text escaping preserves
+literal quotes while escaping XML metacharacters. Local injection/entity/marker
+and numeric-extreme tests do not assign arbitrary algorithms or headers to any
+supported request profile.
+
+The existing test named `test_complete_multipart_checksum_mismatch_error_shape`
+actually supplies a malformed SHA256 header (`bad`), not a valid-but-mismatched
+digest. Its InvalidRequest result is kept distinct from BadDigest. The two
+completion checksum oracles use the same 400-or-embedded-200 assertion helper as
+the completion-part tests: channel/status claims are explicitly local-renderer
+scoped. The CRC32 PutObject oracle, in contrast, asserts strict HTTP 400. No
+completion BadDigest shape or global checksum/authorization precedence is inferred.
+
+`renderer_inventory_tests` checks all fifteen identities against existing error rendering
 and HTTP response conversion, using two sets of IDs and a resource sentinel that
 must not appear in any literal body. It also checks copy-header classification
 for the operation-bound routes, early route rejection for missing-partNumber, and
@@ -121,7 +143,9 @@ is the existing AWS oracle cases in
 `crates/s3-tests/tests/multipart.rs`. CompleteMultipartUpload has no modeled errors;
 the three completion-part shapes require oracle extensions rather than invented
 model membership. The two MalformedXML profiles also have no modeled errors and
-are recorded as oracle extensions:
+are recorded as oracle extensions. The checksum entries check absence of their
+specific modeled operation/error pairs; PutObject has other modeled errors, but
+not the inventoried BadDigest shape:
 
 
 ```sh
@@ -132,6 +156,9 @@ are recorded as oracle extensions:
 ./scripts/aws-tests --test multipart test_complete_multipart_invalid_part_order_error_shape -- --exact
 ./scripts/aws-tests --test multipart test_complete_multipart_entity_too_small_error_shape -- --exact
 ./scripts/aws-tests --test tagging test_put_bucket_tagging_missing_wrapper_error_shape -- --exact
+./scripts/aws-tests --test checksums test_put_object_bad_inline_checksum_error_shape -- --exact
+./scripts/aws-tests --test multipart test_complete_multipart_checksum_mismatch_error_shape -- --exact
+./scripts/aws-tests --test multipart test_complete_multipart_missing_part_checksum_error_shape -- --exact
 ```
 
 The upload-ID matrix passed again for both scoped NoSuchUpload renderers. It also
@@ -141,14 +168,16 @@ rerun successfully for the pre-operation missing-partNumber slice. Each asserts 
 status, semantic headers and complete body against AWS (with request/host ID
 placeholders), subject to the completion-part envelope limitation above. The three
 completion-part tests also passed for their inventory slice. The dedicated tagging
-test and upload-ID matrix passed again for the MalformedXML slice. The local literal
+test and upload-ID matrix passed again for the MalformedXML slice. All three
+checksum shape tests passed for their slice, with the envelope limits above.
+The local literal
 templates avoid making the local body check
 tautological through the production helpers used by that external harness.
 
 The external shape harness deliberately ignores transport framing headers, as
 AWS can choose Content-Length or chunked encoding. Accordingly, `local_framing`
 and `local_absent_headers` document current local response construction only:
-all twelve are streaming XML with no Content-Length. They are not claimed as AWS oracle
+all fifteen are streaming XML with no Content-Length. They are not claimed as AWS oracle
 observations. Connection, Date, Server and transfer framing are not part of this
 inventory's semantic header identity; Hyper adds transport details later.
 
