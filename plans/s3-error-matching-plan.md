@@ -1,10 +1,26 @@
 # S3 Operation Error Matching Plan
 
-> Roadmap status: **Next** as of 2026-10-28. Begin with effective-operation
-> classification and a complete error-rendering boundary inventory; see
+> Roadmap status: **Active** as of 2026-10-28. Effective-operation classification
+> and an initial rendering-boundary inventory are implemented; see
 > [`plans/README.md`](README.md#active-plan-inventory).
 
-Design status: proposed.
+Design status: implementation started; runtime contracts are not yet enforced.
+
+## Progress (2026-10-28)
+
+- Added exhaustive route-to-effective-operation classification, explicit Smithy
+  aliases, copy-source header refinement, and protocol references for OPTIONS and
+  REST POST Object (which also has no Smithy operation).
+- Added tests for unique Smithy names, copy-header presence including invalid/empty
+  values, query-selected operation precedence, and protocol-only classification.
+- Recorded the initial [working rendering inventory](#working-rendering-inventory),
+  including specialized responses returned as `Ok`, per-entry errors and committed
+  response aborts. No wire behavior changed.
+- Next: pin/import the Smithy operation/error manifest and inventory exact renderer
+  identities and per-error provenance. Then connect effective identities to the
+  dispatcher-owned context and streaming lifetimes. Current name uniqueness tests
+  do not establish Smithy model conformance, and classification is not yet consumed
+  by runtime rendering.
 
 ## Problem
 
@@ -240,3 +256,97 @@ renderer are mandatory for every request path.
   production; disallowed post-commit errors terminate the transport with diagnostics.
 - AWS oracle tests remain authoritative for observed behavior missing or contradicted by the
   Smithy model.
+
+## Working Rendering Inventory
+
+Temporary implementation inventory, 2026-10-28. This records current behavior,
+not an enforced error contract. Symbol names below are search anchors in
+`crates/server-http/src/http/` unless stated otherwise.
+
+### Effective operation discriminators
+
+`router::route` owns method, path, raw query-key presence and `list-type=2`
+selection, including precedence when several query keys are present. It validates
+bucket names and decoded object keys before producing an operation. Failed routing
+therefore needs a pre-operation protocol contract, not a guessed operation.
+
+`S3Operation::effective_request_kind` in `operation.rs` exhaustively classifies
+routed S3 operations. The remaining operation discriminators are **presence** of
+`x-amz-copy-source` on routed PutObject and UploadPart. Empty and malformed values
+still select CopyObject and UploadPartCopy; value parsing is validation, not
+classification. Query-selected tagging, ACL, retention, and legal-hold operations
+are not overridden by this header. UploadPart can be selected by `partNumber`
+without `uploadId`, so missing-upload-ID errors retain the copy distinction.
+
+Route aliases are explicit: ListObjectsV1 → ListObjects, bucket object-lock →
+Get/PutObjectLockConfiguration, bucket public-access-block → Get/Put/DeletePublicAccessBlock,
+and Get/PutBucketLifecycle → Get/PutBucketLifecycleConfiguration.
+
+**POST Object is also protocol-only**, not just OPTIONS. It is the S3 REST
+multipart/form-data browser upload surface and has no Smithy PostObject operation.
+Both protocol-only identities carry AWS protocol-document references. These are
+identity provenance only, not evidence for every allowed wire error.
+
+Trusted endpoint routing (`route_service`) additionally selects S3 Control. STS is
+selected by the trusted listener. Neither is an S3 Smithy operation and neither
+should be silently put into the S3 error contract. Their existing dedicated
+renderers must remain separate. Local debug endpoints are not S3 protocol surfaces.
+
+### Rendering boundaries
+
+| Boundary / symbols | Current exit | Required contract treatment |
+| --- | --- | --- |
+| `serve::handle`: request admission before routing | `error_with_ids(SlowDown)` | Pre-operation protocol/admission failure; cannot require an operation identity yet. |
+| `serve::handle`: streaming route selection, request construction, chunked-mode parsing, body collection, worker join failure | Direct `error_with_ids`, generic InternalError fallback | Distinguish routing, validation, request-body, and internal worker failure. Retain service family where known. |
+| `HttpFrontend::handle_s3_request` / `handle_service_request` in `mod.rs` | Route/auth errors, generic dispatch errors | Central contract-aware boundary; preserve region hints, CORS enrichment, request IDs and HEAD body suppression. |
+| `handle_options_request` | Generic errors, forbidden, CORS-specific XML | Protocol-only preflight contract, including missing origin/method, missing bucket/config, unmatched rules. |
+| `dispatch_routed_on_admitted_route` | Mostly `Result<S3Response, ServerError>` | Execution and validation failures currently share one result; stage evidence must originate at transitions, not at rendering. |
+| Conditional branches in frontend dispatch | `not_modified`, `precondition_failed_with_ids`, delete-marker response/header amendments | Explicit headers-only / conditional shapes; not all non-success responses go through generic error rendering. |
+| `dispatch_delete_objects` → `S3Response::delete_objects` → `xml::delete_objects_result_xml` | HTTP success with per-entry errors | Validate each item's cause and wire identity separately from whole-request failures; quiet mode does not suppress item errors. |
+| CompleteMultipartUpload dispatch arm | `complete_multipart_{no_such_upload,malformed_xml,invalid_part,invalid_part_order,entity_too_small}` returned as Rust **Ok responses**, with HTTP 404/400 and chunked XML | Specialized pre-commit 4xx renderers that bypass the `Err` boundary, not errors embedded after successful HTTP headers. Preserve existing statuses, precedence matrix and framing. |
+| CompleteMultipartUpload successful-response embedded errors | No such channel identified in the current dispatch arm; the specialized errors above are pre-commit 4xx | Separately inventory/implement the AWS successful-response embedded-error channel where applicable; do not infer it from Rust `Ok(S3Response)`. |
+| `prepare_streaming_{post_object,put,part}` | ServerError returned to async serve workers | Bind effective identity and authoritative preparation/auth/validation stage before worker handoff. |
+| `serve::handle_streaming_{post_object,put,part}`, `presigned_streaming_body_error`, session/append/ingest helpers | `error_response` / `internal_error_response` before response commit | Request-body, durable execution, policy/authentication and checksum failures need distinct stage ownership. |
+| `finish_streaming_prepare_failure`, `finish_streaming_post_rejection`, `finish_streaming_rejection_bounded` | Render then bounded drain / connection-close selection | Preserve rejection response while retaining unread body; draining failure must not replace a selected error. |
+| `finalize_streaming_{post_object,put,part}` | Final success or generic error | Execution result before committing HTTP headers, not committed-response streaming. |
+| `s3_response_to_hyper` in `mod.rs` | GET read worker, internal response-building fallbacks | Response construction remains pre-commit; read-worker failures delivered to the response body are a separate channel. |
+| `S3HyperBody::poll_frame` | Emits diagnostic and yields `Err(ServerError)` | Committed-response transport abort; never substitute an HTTP 500/XML body. |
+| `S3HyperBody::drop`, read-worker channel closure | Completion/drop diagnostics and cancellation | Retain operation context until termination; distinguish successful EOF, worker failure and client cancellation. |
+| `response_to_hyper_with_request_body`, lingering-close transport in `serve.rs` | Retains unread incoming body through response, then shuts down/drains socket | Transport lifecycle, not a new S3 renderer; preserve delivery of already selected response. |
+
+### Raw constructors and exact-shape ownership
+
+`response::S3Response::client_error_response_with_ids` is the large generic shape
+selector. Public `error` and `error_with_ids` wrap it; public specialized constructors
+bypass it. `client_error_message`, `ServerError::{s3_error_code,http_status}` in
+`crates/server-core/src/error.rs`, and `xml.rs` together define public identity today.
+Do not derive a future identity from code/status alone.
+
+Specialized constructor families to bring behind the rendering module:
+
+- `precondition_failed_with_ids`, `not_modified`,
+  `head_delete_marker_method_not_allowed`, `head_bucket_region_redirect`;
+- all `complete_multipart_*` error constructors listed above;
+- `cors_bucket_not_found`, `cors_not_enabled`, `cors_request_not_allowed`,
+  `forbidden`, `forbidden_with_ids`;
+- DeleteObjects per-entry XML serialization;
+- generic error XML helpers and exact-shape variants in `xml.rs`, including
+  missing upload ID, copy range/preconditions, encryption context, argument fields,
+  XML declaration differences, HostId/Resource omission, chunked versus fixed body.
+
+Separate-service constructors: `s3_control_*`, `outer_empty_bad_request`, and
+`sts_error`. Keep their service-specific behavior while removing any S3-family
+fallback that loses service provenance. `sts.rs` has its own `into_response` path.
+
+### Remaining first-slice work
+
+- Pin/import the Smithy model and generated operation/error manifest, including
+  regeneration tooling, model hash/source, and offline consistency tests. Current
+  name uniqueness tests prove injectivity only, **not** model conformance.
+- Inventory current ServerError variants into exact renderer identities, with
+  stage/profile/channel and per-error provenance; no permissive default sets.
+- Connect classification to dispatcher-selected execution context and streaming
+  lifetimes. The initial classification API is not yet runtime enforcement.
+- Introduce stage/profile/channel types together with their first actual consumers;
+  do not add unused placeholder types or claim caller-supplied enums prove stages.
+- Mechanically guard raw constructor access once all exits have been migrated.

@@ -5,6 +5,7 @@
 pub mod chunked;
 pub mod conditional;
 pub mod multipart;
+pub mod operation;
 pub mod request;
 pub mod response;
 pub mod router;
