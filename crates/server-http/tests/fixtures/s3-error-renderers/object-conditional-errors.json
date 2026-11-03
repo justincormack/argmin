@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "PreconditionFailed",
+      "effective_operation": "GetObject",
+      "request_scope": "Authenticated GetObject of an existing 'conditional-body' object with mismatched If-Match=\"00000000000000000000000000000000\"",
+      "stage_inventory": "service",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::precondition_failed_with_ids",
+      "local_shape_aliases": ["S3Response::error_with_ids(ServerError::PreconditionFailed)"],
+      "alias_scope": "local_shape_equivalence_only",
+      "status": 412,
+      "code": "PreconditionFailed",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow", "etag", "last-modified"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message><Condition>{{condition}}</Condition><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/conditional.rs#fn test_conditional_response_shapes()",
+        "case": "GetObject If-Match 412"
+      }
+    },
+    {
+      "identity": "NotModified",
+      "effective_operation": "GetObject",
+      "request_scope": "Authenticated GetObject of an existing 'conditional-body' object with If-None-Match equal to its ETag",
+      "stage_inventory": "service",
+      "response_channel": "headers_only",
+      "renderer_entrypoint": "S3Response::not_modified",
+      "status": 304,
+      "code": null,
+      "local_framing": "empty",
+      "required_headers": {
+        "etag": "{{etag}}",
+        "last-modified": "{{last_modified}}",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["content-type", "retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/conditional.rs#fn test_conditional_response_shapes()",
+        "case": "GetObject If-None-Match 304"
+      }
+    }
+  ]
+}

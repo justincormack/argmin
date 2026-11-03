@@ -28,6 +28,7 @@ mod checksum_errors_tests;
 mod completion_part_errors_tests;
 mod malformed_xml_tests;
 mod no_such_upload_tests;
+mod object_conditional_errors_tests;
 mod upload_part_copy_errors_tests;
 
 fn inventory(source: &str) -> Value {
@@ -125,22 +126,7 @@ async fn assert_renderer_snapshot(
             response.stream.is_some(),
             "chunked renderer must retain streaming body"
         );
-        let response = s3_response_to_hyper(
-            response,
-            None,
-            8192,
-            ResponseFailureDiagnostics::new(false, false),
-            ResponseTraceMeta::new(
-                observability::TraceContext::from_ids(observability::TraceContextIds {
-                    trace_id: "0123456789abcdef0123456789abcdef".to_string(),
-                    request_id: request_id.to_string(),
-                }),
-                Arc::<str>::from(host_id),
-                request.0,
-                "/bucket/key",
-                request.1,
-            ),
-        );
+        let response = snapshot_http_response(response, request, &ids);
         assert_eq!(
             u64::from(response.status().as_u16()),
             entry["status"].as_u64().unwrap()
@@ -151,17 +137,7 @@ async fn assert_renderer_snapshot(
                 substitute(value.as_str().unwrap(), request_id, host_id)
             );
         }
-        let semantic_headers: BTreeSet<_> = response
-            .headers()
-            .keys()
-            .map(http::HeaderName::as_str)
-            .filter(|name| {
-                !matches!(
-                    *name,
-                    "server" | "date" | "connection" | "transfer-encoding"
-                )
-            })
-            .collect();
+        let semantic_headers = semantic_header_names(response.headers());
         let required_headers: BTreeSet<_> = entry["required_headers"]
             .as_object()
             .unwrap()
@@ -181,6 +157,42 @@ async fn assert_renderer_snapshot(
         let expected = expand_body_template(template, request_id, host_id, fields);
         assert_eq!(body.as_ref(), expected.as_bytes());
     }
+}
+
+fn snapshot_http_response(
+    response: S3Response,
+    request: (&str, &str),
+    ids: &WireResponseIds,
+) -> http::Response<crate::http::S3HyperBody> {
+    s3_response_to_hyper(
+        response,
+        None,
+        8192,
+        ResponseFailureDiagnostics::new(false, false),
+        ResponseTraceMeta::new(
+            observability::TraceContext::from_ids(observability::TraceContextIds {
+                trace_id: "0123456789abcdef0123456789abcdef".to_string(),
+                request_id: ids.request_id().to_string(),
+            }),
+            Arc::<str>::from(ids.host_id()),
+            request.0,
+            "/bucket/key",
+            request.1,
+        ),
+    )
+}
+
+fn semantic_header_names(headers: &http::HeaderMap) -> BTreeSet<&str> {
+    headers
+        .keys()
+        .map(http::HeaderName::as_str)
+        .filter(|name| {
+            !matches!(
+                *name,
+                "server" | "date" | "connection" | "transfer-encoding"
+            )
+        })
+        .collect()
 }
 
 // Expand markers from the original template only: inserted field values are

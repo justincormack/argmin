@@ -15,7 +15,9 @@ declaration-bearing MalformedXML shape (scoped to PutBucketTagging here) and the
 declaration-free completion shape. `checksum-errors.json` distinguishes digest
 mismatch, missing completion part checksums and malformed completion checksum
 headers. `upload-part-copy-errors.json` records copy-source range and If-Match
-failure shapes. Other errors are not yet inventoried here.
+failure shapes. `object-conditional-errors.json` records scoped GetObject
+precondition-failed XML and headers-only not-modified responses. Other errors
+are not yet inventoried here.
 
 Each entry names its effective operation(s), or explicitly records a pre-operation
 request surface, together with narrowly scoped request facts, proposed failure-stage
@@ -140,7 +142,24 @@ sets. Classification tests show the copy-source presence discriminator, not runt
 contract enforcement. Local metacharacter/entity/marker and source-size edge
 cases pin XML-field versus XML-text escaping without adding AWS profiles.
 
-`renderer_inventory_tests` checks all seventeen identities against existing error rendering
+The GetObject conditional entries deliberately separate two channels. Mismatched
+If-Match yields a declaration-bearing PreconditionFailed/412 XML body with Condition
+`If-Match`. Its primary `precondition_failed_with_ids` constructor and generic
+PreconditionFailed renderer are locally shape-equivalent, not separately allowed
+operation/profile assignments. Matching If-None-Match yields NotModified/304 with
+ETag, Last-Modified and wire-ID headers, an empty body, and **no serialized S3 error
+code** (`code: null` in the inventory). It must not be modeled as an XML error whose
+code happens to be NotModified.
+
+The conditional oracle asserts exact 304/412 and full body/semantic header shapes.
+Local headers-only tests exercise conversion with no stream and no body, ID injection,
+literal independently specified HTTP dates, and exact ETag preservation. Date-edge
+and marker-shaped ETag examples are local formatting checks, not AWS object profiles.
+The oracle also tests a conditional PUT, but that profile is not added to these
+GetObject-scoped entries. Neither these constructor tests nor route classification
+establish runtime conditional/unconditional allowed sets or competing-error precedence.
+
+`renderer_inventory_tests` checks all nineteen identities against existing error rendering
 and HTTP response conversion, using two sets of IDs and a resource sentinel that
 must not appear in any literal body. It also checks copy-header classification
 for the operation-bound routes, early route rejection for missing-partNumber, and
@@ -166,7 +185,9 @@ model membership. The two MalformedXML profiles also have no modeled errors and
 are recorded as oracle extensions. The checksum entries check absence of their
 specific modeled operation/error pairs; PutObject has other modeled errors, but
 not the inventoried BadDigest shape. UploadPartCopy has no modeled errors, so its
-two inventoried source failures are also oracle extensions:
+two inventoried source failures are also oracle extensions. GetObject has other
+modeled errors, but neither inventoried conditional response has a modeled error
+shape in the pinned service:
 
 
 ```sh
@@ -182,6 +203,7 @@ two inventoried source failures are also oracle extensions:
 ./scripts/aws-tests --test multipart test_complete_multipart_missing_part_checksum_error_shape -- --exact
 ./scripts/aws-tests --test multipart test_upload_part_copy_invalid_range_error_shape -- --exact
 ./scripts/aws-tests --test multipart test_upload_part_copy_source_if_match_failed_error_shape -- --exact
+./scripts/aws-tests --test conditional test_conditional_response_shapes -- --exact
 ```
 
 The upload-ID matrix passed again for both scoped NoSuchUpload renderers. It also
@@ -194,6 +216,7 @@ completion-part tests also passed for their inventory slice. The dedicated taggi
 test and upload-ID matrix passed again for the MalformedXML slice. All three
 checksum shape tests passed for their slice, with the envelope limits above.
 Both copy-source shape tests passed for their slice with strict status assertions.
+The conditional-response shape test passed for the GetObject conditional slice.
 The local literal
 templates avoid making the local body check
 tautological through the production helpers used by that external harness.
@@ -201,8 +224,10 @@ tautological through the production helpers used by that external harness.
 The external shape harness deliberately ignores transport framing headers, as
 AWS can choose Content-Length or chunked encoding. Accordingly, `local_framing`
 and `local_absent_headers` document current local response construction only:
-all seventeen are streaming XML with no Content-Length. They are not claimed as AWS oracle
-observations. Connection, Date, Server and transfer framing are not part of this
+the eighteen XML identities are streaming with no Content-Length, while NotModified
+is empty and non-streaming with no local Content-Length. These framing/header
+absence facts are not claimed as AWS oracle observations (the empty 304 body itself
+is checked against AWS). Connection, Date, Server and transfer framing are not part of this
 inventory's semantic header identity; Hyper adds transport details later.
 
 An AWS test run is evidence for these particular cases, not for all competing

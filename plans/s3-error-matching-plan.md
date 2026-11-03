@@ -79,6 +79,12 @@ Design status: implementation started; runtime contracts are not yet enforced.
   from generic InvalidRange/416 and declaration-bearing PreconditionFailed, but do
   not claim runtime leak prevention. Copy-source classification and local escaping/
   numeric-edge checks do not expand CopyObject/other-condition/authorization profiles.
+- Added GetObject conditional PreconditionFailed/412 and headers-only NotModified/304
+  identities. The latter has an empty body and no serialized S3 code, plus exact
+  ETag/Last-Modified/wire-ID headers. The strict 304/412 AWS conditional shape test
+  passed. Local tests pin the generic/explicit 412 constructor alias, condition
+  escaping, 304 no-stream/no-body conversion and literal date/ETag preservation,
+  without claiming broader PUT/other-condition or unconditional allowed-error sets.
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -413,8 +419,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   Missing-uploadId and invalid-partNumber ordinary/copy shapes, plus the pre-operation
   missing-partNumber 405, ordinary/completion NoSuchUpload and the three completion
   part-error constructors, the two MalformedXML declaration variants and three
-  cause-specific checksum renderers, plus two UploadPartCopy source-error shapes,
-  are inventoried with literal local tests and scoped AWS evidence. The three
+  cause-specific checksum renderers, two UploadPartCopy source-error shapes, and
+  GetObject 412/304 XML/headers-only identities are inventoried with literal local
+  tests and scoped AWS evidence. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
