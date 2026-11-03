@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "UploadPartCopyInvalidRange",
+      "effective_operation": "UploadPartCopy",
+      "request_scope": "Authenticated UploadPartCopy into an existing upload, partNumber=1, source object size 1000 and x-amz-copy-source-range=bytes=0-9999",
+      "stage_inventory": "service",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::UploadPartCopyInvalidRange)",
+      "status": 400,
+      "code": "InvalidArgument",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow", "content-range"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>InvalidArgument</Code><Message>Range specified is not valid for source object of size: {{source_size}}</Message><ArgumentName>x-amz-copy-source-range</ArgumentName><ArgumentValue>{{range_header}}</ArgumentValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_upload_part_copy_invalid_range_error_shape()",
+        "case": "UploadPartCopy invalid range"
+      }
+    },
+    {
+      "identity": "UploadPartCopyPreconditionFailed",
+      "effective_operation": "UploadPartCopy",
+      "request_scope": "Authenticated UploadPartCopy into an existing upload, partNumber=1, source body 'copy-source-body' and x-amz-copy-source-if-match=\"0000000000000000\"",
+      "stage_inventory": "service",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::UploadPartCopyPreconditionFailed)",
+      "status": 412,
+      "code": "PreconditionFailed",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow", "content-range"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message><Condition>{{condition}}</Condition><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_upload_part_copy_source_if_match_failed_error_shape()",
+        "case": "UploadPartCopy source if-match failed"
+      }
+    }
+  ]
+}

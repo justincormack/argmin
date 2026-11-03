@@ -28,6 +28,7 @@ mod checksum_errors_tests;
 mod completion_part_errors_tests;
 mod malformed_xml_tests;
 mod no_such_upload_tests;
+mod upload_part_copy_errors_tests;
 
 fn inventory(source: &str) -> Value {
     let inventory: Value = serde_json::from_str(source).unwrap();

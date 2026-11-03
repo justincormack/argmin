@@ -73,6 +73,12 @@ Design status: implementation started; runtime contracts are not yet enforced.
   400/200 envelopes; local ordinary-error rendering/channel and oracle-body claims
   remain separate. Local XML-text escaping and numeric-edge checks do not expand
   algorithm/header request profiles or error precedence.
+- Added UploadPartCopy source-range InvalidArgument/400 and source-If-Match
+  PreconditionFailed/412 shapes with exact argument/condition fields and casing.
+  Both strict-status AWS shape tests passed. Local contrast tests keep them distinct
+  from generic InvalidRange/416 and declaration-bearing PreconditionFailed, but do
+  not claim runtime leak prevention. Copy-source classification and local escaping/
+  numeric-edge checks do not expand CopyObject/other-condition/authorization profiles.
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -407,8 +413,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   Missing-uploadId and invalid-partNumber ordinary/copy shapes, plus the pre-operation
   missing-partNumber 405, ordinary/completion NoSuchUpload and the three completion
   part-error constructors, the two MalformedXML declaration variants and three
-  cause-specific checksum renderers are inventoried with literal local tests and
-  scoped AWS evidence. The three part-error and two completion-checksum oracle
+  cause-specific checksum renderers, plus two UploadPartCopy source-error shapes,
+  are inventoried with literal local tests and scoped AWS evidence. The three
+  part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
