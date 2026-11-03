@@ -1,6 +1,6 @@
 # S3 Operation Error Matching Plan
 
-> Roadmap status: **Active** as of 2026-10-28. Effective-operation classification
+> Roadmap status: **Active** as of 2026-10-28. Effective-operation classification,
 > an initial rendering-boundary inventory, and the pinned Smithy baseline are implemented; see
 > [`plans/README.md`](README.md#active-plan-inventory).
 
@@ -40,6 +40,11 @@ Design status: implementation started; runtime contracts are not yet enforced.
   dynamic echoed argument templates and successful ordinary/copy AWS matrices.
   Shared tests pin all four shapes; separate local-only escaping/injection
   regressions do not claim AWS evidence for arbitrary rejected values.
+- Added the missing-partNumber 405 renderer as an explicitly pre-operation protocol
+  shape, not a Smithy or routed protocol-only operation. Tests render the actual
+  route rejection, pin Allow/Method/ResourceType and full XML/ID semantics, and
+  require both ordinary/copy oracle references. Both AWS part-number matrices
+  passed again; no runtime contract or precedence enforcement is claimed.
 - Next: extend the exact-renderer inventory beyond these multipart argument errors,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -371,9 +376,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   remain unsupported, not silently modeled as equivalent errors.
 - In progress: inventory current ServerError variants into exact renderer identities,
   with stage/profile/channel and per-error provenance; no permissive default sets.
-  Missing-uploadId and invalid-partNumber ordinary/copy shapes are pinned separately
-  with successful AWS matrix evidence and literal local tests; remaining renderers
-  are not yet covered.
+  Missing-uploadId and invalid-partNumber ordinary/copy shapes, plus the pre-operation
+  missing-partNumber 405, are pinned with successful AWS matrix evidence and literal
+  local tests; remaining renderers are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
   lifetimes. The initial classification API is not yet runtime enforcement.
 - Introduce stage/profile/channel types together with their first actual consumers;

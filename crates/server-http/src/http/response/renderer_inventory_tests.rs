@@ -21,6 +21,8 @@ const MISSING_UPLOAD_ID: &str =
     include_str!("../../../tests/fixtures/s3-error-renderers/missing-upload-id.json");
 const INVALID_PART_NUMBER: &str =
     include_str!("../../../tests/fixtures/s3-error-renderers/invalid-part-number.json");
+const MISSING_PART_NUMBER: &str =
+    include_str!("../../../tests/fixtures/s3-error-renderers/missing-part-number.json");
 
 fn inventory(source: &str) -> Value {
     let inventory: Value = serde_json::from_str(source).unwrap();
@@ -69,6 +71,22 @@ async fn assert_multipart_argument_snapshot(
         EffectiveRequestKind::Smithy(kind)
     );
 
+    assert_response_snapshot(entry, error, query, argument_xml).await;
+}
+
+async fn assert_response_snapshot(
+    entry: &Value,
+    error: ServerError,
+    query: &str,
+    argument_xml: Option<&str>,
+) {
+    assert_eq!(entry["response_channel"], "ordinary_xml");
+    assert_eq!(entry["local_framing"], "chunked_xml");
+    let template = entry["body_template"].as_str().unwrap();
+    assert_eq!(
+        template.contains("{{argument_value}}"),
+        argument_xml.is_some()
+    );
     // Exercise supplied identities rather than the production fallback IDs.
     for (request_id, host_id) in [("snapshot-request-1", "snapshot-host-1"), ("r2", "h2")] {
         let ids = WireResponseIds::new(request_id, host_id);
@@ -94,7 +112,10 @@ async fn assert_multipart_argument_snapshot(
                 query,
             ),
         );
-        assert_eq!(response.status(), 400);
+        assert_eq!(
+            u64::from(response.status().as_u16()),
+            entry["status"].as_u64().unwrap()
+        );
         for (name, value) in entry["required_headers"].as_object().unwrap() {
             assert_eq!(
                 response.headers().get(name).unwrap().to_str().unwrap(),
@@ -222,13 +243,85 @@ async fn invalid_part_number_renderers_escape_argument_values_locally() {
     .await;
 }
 
+#[tokio::test]
+async fn missing_part_number_route_error_matches_protocol_renderer_snapshot() {
+    let inventory = inventory(MISSING_PART_NUMBER);
+    let entries = inventory["renderers"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry["identity"], "PutMultipartUploadMethodNotAllowed");
+    assert_eq!(entry["request_surface"], "pre_operation");
+    assert!(entry.get("effective_operation").is_none());
+    assert_eq!(entry["stage_inventory"], "routing");
+    assert_eq!(entry["status"], 405);
+    assert_eq!(entry["code"], "MethodNotAllowed");
+    assert!(entry["body_template"]
+        .as_str()
+        .unwrap()
+        .starts_with("<?xml"));
+
+    // Routing has no headers parameter: it rejects this request before copy
+    // refinement. The opaque ID is a discriminator, not an existing upload.
+    let query = "uploadId=opaque";
+    let error = route("PUT", "/bucket/key", query).unwrap_err();
+    assert!(matches!(
+        error,
+        ServerError::PutMultipartUploadMethodNotAllowed
+    ));
+    assert_eq!(error.http_status(), 405);
+    assert_eq!(error.s3_error_code(), "MethodNotAllowed");
+    assert_response_snapshot(entry, error, query, None).await;
+}
+
+fn assert_oracle_case_reference(case: &Value) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let reference = case["test"].as_str().unwrap();
+    let (path, anchor) = reference.split_once('#').unwrap();
+    let source = std::fs::read_to_string(root.join(path)).unwrap();
+    let (_, test_body) = source
+        .split_once(anchor)
+        .expect("stale oracle test reference");
+    let test_body = test_body.split("\n#[test]").next().unwrap();
+    let case_name = case["case"].as_str().unwrap();
+    assert!(!case_name.is_empty());
+    assert!(test_body.contains(case_name));
+}
+
+#[test]
+fn missing_part_number_protocol_renderer_provenance_identifies_both_oracle_cases() {
+    let inventory = inventory(MISSING_PART_NUMBER);
+    let entry = &inventory["renderers"][0];
+    assert_eq!(entry["provenance"]["kind"], "aws_oracle");
+    assert!(!entry["request_scope"].as_str().unwrap().is_empty());
+    let mut seen = BTreeSet::new();
+    for case in entry["provenance"]["cases"].as_array().unwrap() {
+        assert_oracle_case_reference(case);
+        assert!(seen.insert((
+            case["test"].as_str().unwrap(),
+            case["case"].as_str().unwrap()
+        )));
+    }
+    assert_eq!(
+        seen,
+        BTreeSet::from([
+            (
+                "crates/s3-tests/tests/multipart.rs#fn test_upload_part_number_wire_matrix()",
+                "UploadPart missing partNumber"
+            ),
+            (
+                "crates/s3-tests/tests/multipart.rs#fn test_upload_part_copy_number_wire_matrix()",
+                "UploadPartCopy missing partNumber"
+            ),
+        ])
+    );
+}
+
 #[test]
 fn multipart_argument_renderer_provenance_identifies_oracle_cases() {
     let smithy: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/s3-smithy/operation-errors.json"
     ))
     .unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for source in [MISSING_UPLOAD_ID, INVALID_PART_NUMBER] {
         let inventory = inventory(source);
         for entry in inventory["renderers"].as_array().unwrap() {
@@ -239,14 +332,7 @@ fn multipart_argument_renderer_provenance_identifies_oracle_cases() {
                 .unwrap()
                 .is_empty());
             assert!(!entry["request_scope"].as_str().unwrap().is_empty());
-            let reference = entry["provenance"]["test"].as_str().unwrap();
-            let (path, anchor) = reference.split_once('#').unwrap();
-            let source = std::fs::read_to_string(root.join(path)).unwrap();
-            let (_, test_body) = source
-                .split_once(anchor)
-                .expect("stale oracle test reference");
-            let test_body = test_body.split("\n#[test]").next().unwrap();
-            assert!(test_body.contains(entry["provenance"]["case"].as_str().unwrap()));
+            assert_oracle_case_reference(&entry["provenance"]);
         }
     }
 }

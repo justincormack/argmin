@@ -5,11 +5,13 @@ just S3 code/status pairs. It is test input only and does not implement a runtim
 contract or allow callers to select error sets. The inventoried multipart families
 are missing-uploadId (`UploadPartMissingUploadId`, `UploadPartCopyMissingUploadId`)
 and invalid-partNumber (`InvalidUploadPartNumber`, `InvalidUploadPartCopyNumber`),
-in `missing-upload-id.json` and `invalid-part-number.json`. Other errors are not
-yet inventoried here.
+in `missing-upload-id.json` and `invalid-part-number.json`. The pre-operation
+`PutMultipartUploadMethodNotAllowed` shape is in `missing-part-number.json`.
+Other errors are not yet inventoried here.
 
-Each entry names its effective operation and narrowly scoped request facts,
-proposed failure-stage classification, response channel, HTTP status, S3 code,
+Each entry names its effective operation, or explicitly records a pre-operation
+request surface, together with narrowly scoped request facts, proposed failure-stage
+classification, response channel, HTTP status, S3 code,
 required/absent semantic headers, literal body template, and provenance. Identity
 strings are inventory keys, not yet a production `S3WireErrorKind` type. The
 `stage_inventory` field is descriptive: it is not an authoritative runtime stage
@@ -25,10 +27,21 @@ with XML escaping; scoped oracle values are empty, `0` (first duplicate), and
 shapes omit both despite sharing the corresponding `InvalidArgument`/400 result
 and message.
 
-`renderer_inventory_tests` checks all four identities against existing error rendering
+The missing-partNumber shape is a pre-operation protocol failure: routing rejects
+`PUT ?uploadId=...` without partNumber before copy-header refinement. It does not
+invent a Smithy identity or add a new routed protocol-only operation. The ordinary
+and copy oracle cases share this one 405 renderer, including the XML declaration,
+`Allow: DELETE, POST, GET`, Method `PUT` and ResourceType `UPLOAD` (not Resource or
+ArgumentName/ArgumentValue). The local test renders the actual route error; its
+opaque upload ID is only a routing discriminator, not a real upload. The scoped
+AWS cases use existing uploads, and this inventory does not claim missing-upload,
+authorization or other competing-error precedence.
+
+`renderer_inventory_tests` checks all five identities against existing error rendering
 and HTTP response conversion, using two sets of IDs and a resource sentinel that
-must not appear in either literal body. It also checks copy-header classification
-for the scoped route and verifies the provenance test/case references resolve.
+must not appear in any literal body. It also checks copy-header classification
+for the operation-bound routes, early route rejection for missing-partNumber, and
+that the provenance test/case references resolve.
 It does **not** prove that dispatch can only select that error in the recorded
 stage/profile. Negative runtime contract tests remain future work. Local-only
 formatting/security regressions additionally cover XML metacharacters, attempted
@@ -39,8 +52,10 @@ AWS observations and do not expand the inventory's oracle scope.
 
 ## Provenance and transport scope
 
-All four shapes are non-modeled extensions: the pinned S3 Smithy operations have no
-modeled errors. Their provenance is the existing AWS oracle cases in
+The four operation-bound shapes are non-modeled extensions: the pinned S3 Smithy
+operations have no modeled errors. The missing-partNumber shape is explicitly
+pre-operation and is not assigned a fabricated Smithy mapping. Their provenance
+is the existing AWS oracle cases in
 `crates/s3-tests/tests/multipart.rs`:
 
 ```sh
@@ -50,7 +65,8 @@ modeled errors. Their provenance is the existing AWS oracle cases in
 ```
 
 The missing-uploadId matrix passed in the initial inventory slice; the ordinary
-and copy part-number matrices passed in the invalid-partNumber slice. Each asserts the relevant
+and copy part-number matrices passed in the invalid-partNumber slice and were
+rerun successfully for the pre-operation missing-partNumber slice. Each asserts the relevant
 status, semantic headers and complete body against AWS (with request/host ID
 placeholders). The new local literal templates avoid making the local body check
 tautological through the production helpers used by that external harness.
@@ -58,7 +74,7 @@ tautological through the production helpers used by that external harness.
 The external shape harness deliberately ignores transport framing headers, as
 AWS can choose Content-Length or chunked encoding. Accordingly, `local_framing`
 and `local_absent_headers` document current local response construction only:
-all four are streaming XML with no Content-Length. They are not claimed as AWS oracle
+all five are streaming XML with no Content-Length. They are not claimed as AWS oracle
 observations. Connection, Date, Server and transfer framing are not part of this
 inventory's semantic header identity; Hyper adds transport details later.
 

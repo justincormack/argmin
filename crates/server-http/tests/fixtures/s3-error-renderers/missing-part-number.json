@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "PutMultipartUploadMethodNotAllowed",
+      "request_surface": "pre_operation",
+      "request_scope": "Authenticated PUT object?uploadId=<existing-upload-id> without partNumber; otherwise valid request, with or without x-amz-copy-source",
+      "stage_inventory": "routing",
+      "response_channel": "ordinary_xml",
+      "status": 405,
+      "code": "MethodNotAllowed",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "allow": "DELETE, POST, GET",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MethodNotAllowed</Code><Message>The specified method is not allowed against this resource.</Message><Method>PUT</Method><ResourceType>UPLOAD</ResourceType><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "cases": [
+          {
+            "test": "crates/s3-tests/tests/multipart.rs#fn test_upload_part_number_wire_matrix()",
+            "case": "UploadPart missing partNumber"
+          },
+          {
+            "test": "crates/s3-tests/tests/multipart.rs#fn test_upload_part_copy_number_wire_matrix()",
+            "case": "UploadPartCopy missing partNumber"
+          }
+        ]
+      }
+    }
+  ]
+}
