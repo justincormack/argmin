@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "UploadPartMissingUploadId",
+      "effective_operation": "UploadPart",
+      "request_scope": "PUT object?partNumber=1 without uploadId or x-amz-copy-source; authenticated request with otherwise valid headers",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "status": 400,
+      "code": "InvalidArgument",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code><Message>This operation does not accept partNumber without uploadId</Message><ArgumentName>partNumber</ArgumentName><ArgumentValue>partNumber</ArgumentValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_multipart_upload_id_wire_matrix()",
+        "case": "UploadPart missing uploadId"
+      }
+    },
+    {
+      "identity": "UploadPartCopyMissingUploadId",
+      "effective_operation": "UploadPartCopy",
+      "request_scope": "PUT object?partNumber=1 with x-amz-copy-source and no uploadId; authenticated request with otherwise valid headers",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "status": 400,
+      "code": "InvalidArgument",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>InvalidArgument</Code><Message>This operation does not accept partNumber without uploadId</Message><ArgumentName>partNumber</ArgumentName><ArgumentValue>partNumber</ArgumentValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_upload_part_copy_number_wire_matrix()",
+        "case": "UploadPartCopy missing uploadId"
+      }
+    }
+  ]
+}

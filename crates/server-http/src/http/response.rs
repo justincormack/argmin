@@ -3061,6 +3061,9 @@ fn date_to_days(year: i64, month: u32, day: u32) -> i64 {
 }
 
 #[cfg(test)]
+mod renderer_inventory_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::coordinator::{

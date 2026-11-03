@@ -30,8 +30,14 @@ Design status: implementation started; runtime contracts are not yet enforced.
   explicitly unsupported. Tests require exact coverage without duplicate/stale
   entries and check source/test reference anchors. These are reviewed applicability
   claims, not AWS-oracle evidence or runtime contracts.
-- Next: inventory exact renderer identities and per-error common/oracle provenance.
-  Then connect effective identities to the
+- Started the exact-renderer inventory with separate UploadPart and UploadPartCopy
+  missing-uploadId shapes in `tests/fixtures/s3-error-renderers/`. Independent literal
+  snapshots pin declaration/message/argument/resource/header differences and IDs;
+  both existing relevant AWS oracle matrices passed. Local streaming framing is
+  explicitly distinguished from oracle-verified semantics, and inventory identities
+  are not yet the production `S3WireErrorKind` type.
+- Next: extend the exact-renderer inventory beyond this initial pair, including
+  common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
   consumed by runtime rendering; the baseline does not enforce wire contracts.
 
@@ -359,8 +365,10 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
 - Done: explicit applicability annotations for every modeled error on routed
   operations, with completeness and reference checks. Unsupported capabilities
   remain unsupported, not silently modeled as equivalent errors.
-- Inventory current ServerError variants into exact renderer identities, with
-  stage/profile/channel and per-error provenance; no permissive default sets.
+- In progress: inventory current ServerError variants into exact renderer identities,
+  with stage/profile/channel and per-error provenance; no permissive default sets.
+  Missing-uploadId ordinary/copy shapes are pinned separately with successful AWS
+  matrix evidence and literal local tests; remaining renderers are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
   lifetimes. The initial classification API is not yet runtime enforcement.
 - Introduce stage/profile/channel types together with their first actual consumers;
