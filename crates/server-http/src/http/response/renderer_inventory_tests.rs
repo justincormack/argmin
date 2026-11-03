@@ -17,8 +17,16 @@ use crate::http::{
     s3_response_to_hyper, ResponseFailureDiagnostics, ResponseTraceMeta,
 };
 
-const INVENTORY: &str =
+const MISSING_UPLOAD_ID: &str =
     include_str!("../../../tests/fixtures/s3-error-renderers/missing-upload-id.json");
+const INVALID_PART_NUMBER: &str =
+    include_str!("../../../tests/fixtures/s3-error-renderers/invalid-part-number.json");
+
+fn inventory(source: &str) -> Value {
+    let inventory: Value = serde_json::from_str(source).unwrap();
+    assert_eq!(inventory["schema_version"], 1);
+    inventory
+}
 
 fn substitute(template: &str, request_id: &str, host_id: &str) -> String {
     template
@@ -26,112 +34,125 @@ fn substitute(template: &str, request_id: &str, host_id: &str) -> String {
         .replace("{{host_id}}", host_id)
 }
 
+async fn assert_multipart_argument_snapshot(
+    entry: &Value,
+    error: ServerError,
+    kind: SmithyOperationKind,
+    query: &str,
+    argument_xml: Option<&str>,
+) {
+    assert_eq!(entry["effective_operation"], kind.smithy_name());
+    assert_eq!(entry["stage_inventory"], "validation");
+    assert_eq!(entry["response_channel"], "ordinary_xml");
+    assert_eq!(entry["local_framing"], "chunked_xml");
+    assert_eq!(entry["status"], 400);
+    assert_eq!(entry["code"], "InvalidArgument");
+    assert_eq!(error.http_status(), 400);
+    assert_eq!(error.s3_error_code(), "InvalidArgument");
+    let template = entry["body_template"].as_str().unwrap();
+    assert_eq!(
+        template.starts_with("<?xml"),
+        kind == SmithyOperationKind::UploadPart
+    );
+    assert_eq!(
+        template.contains("{{argument_value}}"),
+        argument_xml.is_some()
+    );
+
+    let mut headers = http::HeaderMap::new();
+    if kind == SmithyOperationKind::UploadPartCopy {
+        headers.insert("x-amz-copy-source", "/source/key".parse().unwrap());
+    }
+    let operation = route("PUT", "/bucket/key", query).unwrap();
+    assert_eq!(
+        operation.effective_request_kind(&headers),
+        EffectiveRequestKind::Smithy(kind)
+    );
+
+    // Exercise supplied identities rather than the production fallback IDs.
+    for (request_id, host_id) in [("snapshot-request-1", "snapshot-host-1"), ("r2", "h2")] {
+        let ids = WireResponseIds::new(request_id, host_id);
+        let response = S3Response::error_with_ids(&error, "/must-not-appear", &ids);
+        assert!(response.body.is_empty());
+        assert!(
+            response.stream.is_some(),
+            "chunked renderer must retain streaming body"
+        );
+        let response = s3_response_to_hyper(
+            response,
+            None,
+            8192,
+            ResponseFailureDiagnostics::new(false, false),
+            ResponseTraceMeta::new(
+                observability::TraceContext::from_ids(observability::TraceContextIds {
+                    trace_id: "0123456789abcdef0123456789abcdef".to_string(),
+                    request_id: request_id.to_string(),
+                }),
+                Arc::<str>::from(host_id),
+                "PUT",
+                "/bucket/key",
+                query,
+            ),
+        );
+        assert_eq!(response.status(), 400);
+        for (name, value) in entry["required_headers"].as_object().unwrap() {
+            assert_eq!(
+                response.headers().get(name).unwrap().to_str().unwrap(),
+                substitute(value.as_str().unwrap(), request_id, host_id)
+            );
+        }
+        let semantic_headers: BTreeSet<_> = response
+            .headers()
+            .keys()
+            .map(http::HeaderName::as_str)
+            .filter(|name| {
+                !matches!(
+                    *name,
+                    "server" | "date" | "connection" | "transfer-encoding"
+                )
+            })
+            .collect();
+        let required_headers: BTreeSet<_> = entry["required_headers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(semantic_headers, required_headers);
+        for name in entry["absent_headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(entry["local_absent_headers"].as_array().unwrap())
+        {
+            assert!(!response.headers().contains_key(name.as_str().unwrap()));
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let expected = substitute(template, request_id, host_id)
+            .replace("{{argument_value}}", argument_xml.unwrap_or_default());
+        assert_eq!(body.as_ref(), expected.as_bytes());
+    }
+}
+
 #[tokio::test]
 async fn missing_upload_id_renderer_snapshots_match_exact_response_shapes() {
-    let inventory: Value = serde_json::from_str(INVENTORY).unwrap();
-    assert_eq!(inventory["schema_version"], 1);
+    let inventory = inventory(MISSING_UPLOAD_ID);
     let mut seen = BTreeSet::new();
     for entry in inventory["renderers"].as_array().unwrap() {
         let identity = entry["identity"].as_str().unwrap();
         assert!(seen.insert(identity), "duplicate renderer identity");
-        let (error, kind, declaration) = match identity {
+        let (error, kind) = match identity {
             "UploadPartMissingUploadId" => (
                 ServerError::UploadPartMissingUploadId,
                 SmithyOperationKind::UploadPart,
-                true,
             ),
             "UploadPartCopyMissingUploadId" => (
                 ServerError::UploadPartCopyMissingUploadId,
                 SmithyOperationKind::UploadPartCopy,
-                false,
             ),
             _ => panic!("unreviewed renderer identity {identity}"),
         };
-        assert_eq!(entry["effective_operation"], kind.smithy_name());
-        assert_eq!(entry["stage_inventory"], "validation");
-        assert_eq!(entry["response_channel"], "ordinary_xml");
-        assert_eq!(entry["local_framing"], "chunked_xml");
-        assert_eq!(entry["status"], 400);
-        assert_eq!(entry["code"], "InvalidArgument");
-        assert_eq!(error.http_status(), 400);
-        assert_eq!(error.s3_error_code(), "InvalidArgument");
-        let template = entry["body_template"].as_str().unwrap();
-        assert_eq!(template.starts_with("<?xml"), declaration);
-
-        let mut headers = http::HeaderMap::new();
-        if kind == SmithyOperationKind::UploadPartCopy {
-            headers.insert("x-amz-copy-source", "/source/key".parse().unwrap());
-        }
-        let operation = route("PUT", "/bucket/key", "partNumber=1").unwrap();
-        assert_eq!(
-            operation.effective_request_kind(&headers),
-            EffectiveRequestKind::Smithy(kind)
-        );
-
-        // Exercise supplied identities rather than the production fallback IDs.
-        for (request_id, host_id) in [("snapshot-request-1", "snapshot-host-1"), ("r2", "h2")] {
-            let ids = WireResponseIds::new(request_id, host_id);
-            let response = S3Response::error_with_ids(&error, "/must-not-appear", &ids);
-            assert!(response.body.is_empty());
-            assert!(
-                response.stream.is_some(),
-                "chunked renderer must retain streaming body"
-            );
-            let response = s3_response_to_hyper(
-                response,
-                None,
-                8192,
-                ResponseFailureDiagnostics::new(false, false),
-                ResponseTraceMeta::new(
-                    observability::TraceContext::from_ids(observability::TraceContextIds {
-                        trace_id: "0123456789abcdef0123456789abcdef".to_string(),
-                        request_id: request_id.to_string(),
-                    }),
-                    Arc::<str>::from(host_id),
-                    "PUT",
-                    "/bucket/key",
-                    "partNumber=1",
-                ),
-            );
-            assert_eq!(response.status(), 400);
-            for (name, value) in entry["required_headers"].as_object().unwrap() {
-                assert_eq!(
-                    response.headers().get(name).unwrap().to_str().unwrap(),
-                    substitute(value.as_str().unwrap(), request_id, host_id)
-                );
-            }
-            let semantic_headers: BTreeSet<_> = response
-                .headers()
-                .keys()
-                .map(http::HeaderName::as_str)
-                .filter(|name| {
-                    !matches!(
-                        *name,
-                        "server" | "date" | "connection" | "transfer-encoding"
-                    )
-                })
-                .collect();
-            let required_headers: BTreeSet<_> = entry["required_headers"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect();
-            assert_eq!(semantic_headers, required_headers);
-            for name in entry["absent_headers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .chain(entry["local_absent_headers"].as_array().unwrap())
-            {
-                assert!(!response.headers().contains_key(name.as_str().unwrap()));
-            }
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(
-                body.as_ref(),
-                substitute(template, request_id, host_id).as_bytes()
-            );
-        }
+        assert_multipart_argument_snapshot(entry, error, kind, "partNumber=1", None).await;
     }
     assert_eq!(
         seen,
@@ -139,29 +160,93 @@ async fn missing_upload_id_renderer_snapshots_match_exact_response_shapes() {
     );
 }
 
+async fn assert_invalid_part_snapshots(values: &[(&str, &str)]) {
+    let inventory = inventory(INVALID_PART_NUMBER);
+    let mut seen = BTreeSet::new();
+    for entry in inventory["renderers"].as_array().unwrap() {
+        let identity = entry["identity"].as_str().unwrap();
+        assert!(seen.insert(identity), "duplicate renderer identity");
+        assert_eq!(entry["argument_value_encoding"], "xml_escape");
+        for (value, escaped) in values {
+            let (error, kind) = match identity {
+                "InvalidUploadPartNumber" => (
+                    ServerError::InvalidUploadPartNumber {
+                        value: (*value).to_string(),
+                    },
+                    SmithyOperationKind::UploadPart,
+                ),
+                "InvalidUploadPartCopyNumber" => (
+                    ServerError::InvalidUploadPartCopyNumber {
+                        value: (*value).to_string(),
+                    },
+                    SmithyOperationKind::UploadPartCopy,
+                ),
+                _ => panic!("unreviewed renderer identity {identity}"),
+            };
+            // Route classification depends on presence, not part-number validation.
+            // This opaque upload ID is a route discriminator only, not a real upload.
+            assert_multipart_argument_snapshot(
+                entry,
+                error,
+                kind,
+                "partNumber=10001&uploadId=opaque",
+                Some(escaped),
+            )
+            .await;
+        }
+    }
+    assert_eq!(
+        seen,
+        BTreeSet::from(["InvalidUploadPartNumber", "InvalidUploadPartCopyNumber"])
+    );
+}
+
+#[tokio::test]
+async fn invalid_part_number_renderer_snapshots_match_oracle_scoped_values() {
+    assert_invalid_part_snapshots(&[("", ""), ("0", "0"), ("10001", "10001")]).await;
+}
+
+#[tokio::test]
+async fn invalid_part_number_renderers_escape_argument_values_locally() {
+    // Local formatting/security regressions only: these values are not AWS-oracle
+    // observations and do not expand the inventory's oracle request scope.
+    assert_invalid_part_snapshots(&[
+        ("<&\">", "&lt;&amp;&quot;&gt;"),
+        (
+            "</ArgumentValue><Injected/>",
+            "&lt;/ArgumentValue&gt;&lt;Injected/&gt;",
+        ),
+        ("&lt;é'", "&amp;lt;é'"),
+        ("{{request_id}}{{host_id}}", "{{request_id}}{{host_id}}"),
+    ])
+    .await;
+}
+
 #[test]
-fn missing_upload_id_renderer_provenance_identifies_oracle_cases() {
-    let inventory: Value = serde_json::from_str(INVENTORY).unwrap();
+fn multipart_argument_renderer_provenance_identifies_oracle_cases() {
     let smithy: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/s3-smithy/operation-errors.json"
     ))
     .unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for entry in inventory["renderers"].as_array().unwrap() {
-        assert_eq!(entry["provenance"]["kind"], "aws_oracle");
-        let operation = entry["effective_operation"].as_str().unwrap();
-        assert!(smithy["operations"][operation]["errors"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        assert!(!entry["request_scope"].as_str().unwrap().is_empty());
-        let reference = entry["provenance"]["test"].as_str().unwrap();
-        let (path, anchor) = reference.split_once('#').unwrap();
-        let source = std::fs::read_to_string(root.join(path)).unwrap();
-        let (_, test_body) = source
-            .split_once(anchor)
-            .expect("stale oracle test reference");
-        let test_body = test_body.split("\n#[test]").next().unwrap();
-        assert!(test_body.contains(entry["provenance"]["case"].as_str().unwrap()));
+    for source in [MISSING_UPLOAD_ID, INVALID_PART_NUMBER] {
+        let inventory = inventory(source);
+        for entry in inventory["renderers"].as_array().unwrap() {
+            assert_eq!(entry["provenance"]["kind"], "aws_oracle");
+            let operation = entry["effective_operation"].as_str().unwrap();
+            assert!(smithy["operations"][operation]["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            assert!(!entry["request_scope"].as_str().unwrap().is_empty());
+            let reference = entry["provenance"]["test"].as_str().unwrap();
+            let (path, anchor) = reference.split_once('#').unwrap();
+            let source = std::fs::read_to_string(root.join(path)).unwrap();
+            let (_, test_body) = source
+                .split_once(anchor)
+                .expect("stale oracle test reference");
+            let test_body = test_body.split("\n#[test]").next().unwrap();
+            assert!(test_body.contains(entry["provenance"]["case"].as_str().unwrap()));
+        }
     }
 }

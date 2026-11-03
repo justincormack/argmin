@@ -36,8 +36,12 @@ Design status: implementation started; runtime contracts are not yet enforced.
   both existing relevant AWS oracle matrices passed. Local streaming framing is
   explicitly distinguished from oracle-verified semantics, and inventory identities
   are not yet the production `S3WireErrorKind` type.
-- Next: extend the exact-renderer inventory beyond this initial pair, including
-  common-protocol and other oracle provenance. Then connect effective identities to the
+- Extended the inventory with distinct ordinary/copy invalid-partNumber renderers,
+  dynamic echoed argument templates and successful ordinary/copy AWS matrices.
+  Shared tests pin all four shapes; separate local-only escaping/injection
+  regressions do not claim AWS evidence for arbitrary rejected values.
+- Next: extend the exact-renderer inventory beyond these multipart argument errors,
+  including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
   consumed by runtime rendering; the baseline does not enforce wire contracts.
 
@@ -367,8 +371,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   remain unsupported, not silently modeled as equivalent errors.
 - In progress: inventory current ServerError variants into exact renderer identities,
   with stage/profile/channel and per-error provenance; no permissive default sets.
-  Missing-uploadId ordinary/copy shapes are pinned separately with successful AWS
-  matrix evidence and literal local tests; remaining renderers are not yet covered.
+  Missing-uploadId and invalid-partNumber ordinary/copy shapes are pinned separately
+  with successful AWS matrix evidence and literal local tests; remaining renderers
+  are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
   lifetimes. The initial classification API is not yet runtime enforcement.
 - Introduce stage/profile/channel types together with their first actual consumers;

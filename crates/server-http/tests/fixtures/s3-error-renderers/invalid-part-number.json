@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "InvalidUploadPartNumber",
+      "effective_operation": "UploadPart",
+      "request_scope": "Authenticated PUT object with uploadId identifying an existing upload and invalid partNumber; scoped oracle values are empty, 0 and 10001",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "status": 400,
+      "code": "InvalidArgument",
+      "local_framing": "chunked_xml",
+      "argument_value_encoding": "xml_escape",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code><Message>Part number must be an integer between 1 and 10000, inclusive</Message><ArgumentName>partNumber</ArgumentName><ArgumentValue>{{argument_value}}</ArgumentValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_upload_part_number_wire_matrix()",
+        "case": "above maximum"
+      }
+    },
+    {
+      "identity": "InvalidUploadPartCopyNumber",
+      "effective_operation": "UploadPartCopy",
+      "request_scope": "Authenticated PUT object with x-amz-copy-source, uploadId identifying an existing upload and invalid partNumber; scoped oracle values are empty, 0 and 10001",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "status": 400,
+      "code": "InvalidArgument",
+      "local_framing": "chunked_xml",
+      "argument_value_encoding": "xml_escape",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>InvalidArgument</Code><Message>Part number must be an integer between 1 and 10000, inclusive</Message><ArgumentName>partNumber</ArgumentName><ArgumentValue>{{argument_value}}</ArgumentValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_upload_part_copy_number_wire_matrix()",
+        "case": "above maximum"
+      }
+    }
+  ]
+}
