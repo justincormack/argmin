@@ -1,7 +1,7 @@
 # S3 Operation Error Matching Plan
 
 > Roadmap status: **Active** as of 2026-10-28. Effective-operation classification
-> and an initial rendering-boundary inventory are implemented; see
+> an initial rendering-boundary inventory, and the pinned Smithy baseline are implemented; see
 > [`plans/README.md`](README.md#active-plan-inventory).
 
 Design status: implementation started; runtime contracts are not yet enforced.
@@ -16,11 +16,18 @@ Design status: implementation started; runtime contracts are not yet enforced.
 - Recorded the initial [working rendering inventory](#working-rendering-inventory),
   including specialized responses returned as `Ok`, per-entry errors and committed
   response aborts. No wire behavior changed.
-- Next: pin/import the Smithy operation/error manifest and inventory exact renderer
-  identities and per-error provenance. Then connect effective identities to the
-  dispatcher-owned context and streaming lifetimes. Current name uniqueness tests
-  do not establish Smithy model conformance, and classification is not yet consumed
-  by runtime rendering.
+- Imported the complete pinned S3 Smithy source with hash and upstream license,
+  an offline generator, and the generated operation/error manifest under
+  `crates/server-http/tests/fixtures/s3-smithy/`. Independent Rust tests recompute
+  the manifest and prove every effective Smithy identity maps to a unique operation
+  in the pinned service. No production dependency or runtime artifact was added.
+- The manifest preserves missing status traits and empty error sets rather than
+  inventing wire semantics. It contains all 112 modeled service operations,
+  including unrouted ones; applicability is not inferred from membership.
+- Next: inventory exact renderer identities, modeled-error applicability and
+  per-error common/oracle provenance. Then connect effective identities to the
+  dispatcher-owned context and streaming lifetimes. Classification is not yet
+  consumed by runtime rendering; the baseline does not enforce wire contracts.
 
 ## Problem
 
@@ -340,9 +347,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
 
 ### Remaining first-slice work
 
-- Pin/import the Smithy model and generated operation/error manifest, including
-  regeneration tooling, model hash/source, and offline consistency tests. Current
-  name uniqueness tests prove injectivity only, **not** model conformance.
+- Done: pinned Smithy source, generated operation/error manifest, offline
+  regeneration, source hash and independent Rust consistency tests. Model membership
+  and injectivity are checked; applicability and exact wire shapes remain below.
 - Inventory current ServerError variants into exact renderer identities, with
   stage/profile/channel and per-error provenance; no permissive default sets.
 - Connect classification to dispatcher-selected execution context and streaming

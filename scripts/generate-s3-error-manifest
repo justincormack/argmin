@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+# Copyright The Argmin Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Generate the S3 operation/error baseline offline from the pinned Smithy model."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+
+BASELINE = (
+    Path(__file__).resolve().parent.parent
+    / "crates" / "server-http" / "tests" / "fixtures" / "s3-smithy"
+)
+
+
+def generate():
+    pin = json.loads((BASELINE / "pin.json").read_text())
+    source = (BASELINE / "model.json").read_bytes()
+    if hashlib.sha256(source).hexdigest() != pin["sha256"]:
+        raise ValueError("model.json SHA-256 differs from pin.json; review the model pin")
+    model = json.loads(source)
+    if model["smithy"] != "2.0":
+        raise ValueError("unsupported Smithy model version")
+    shapes = model["shapes"]
+    service = shapes[pin["service"]]
+    if service["type"] != "service":
+        raise ValueError("pinned service is not a service shape")
+
+    def errors(references):
+        result = []
+        for reference in sorted(references, key=lambda ref: ref["target"]):
+            target = reference["target"]
+            shape = shapes[target]
+            traits = shape["traits"]
+            if shape["type"] != "structure" or "smithy.api#error" not in traits:
+                raise ValueError(f"not an error structure: {target}")
+            result.append({
+                "shape": target,
+                "error_type": traits["smithy.api#error"],
+                # Absence is meaningful (e.g. NotFound); do not invent a status.
+                "http_error": traits.get("smithy.api#httpError"),
+            })
+        if len({error["shape"] for error in result}) != len(result):
+            raise ValueError("duplicate error reference")
+        return result
+
+    operations = {}
+    for reference in service["operations"]:
+        target = reference["target"]
+        namespace, name = target.split("#")
+        if namespace != "com.amazonaws.s3" or name in operations:
+            raise ValueError(f"unexpected/duplicate operation: {target}")
+        operation = shapes[target]
+        if operation["type"] != "operation":
+            raise ValueError(f"not an operation: {target}")
+        operations[name] = {
+            "shape": target,
+            "errors": errors(operation.get("errors", [])),
+        }
+    return {
+        "schema_version": 1,
+        "source_sha256": pin["sha256"],
+        "service": pin["service"],
+        "service_version": service["version"],
+        "service_errors": errors(service.get("errors", [])),
+        "operations": operations,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="fail if the manifest is stale")
+    args = parser.parse_args()
+    try:
+        output = json.dumps(generate(), indent=2, sort_keys=True) + "\n"
+        path = BASELINE / "operation-errors.json"
+        if args.check:
+            if path.read_text() != output:
+                parser.exit(1, "S3 error manifest is stale; run scripts/generate-s3-error-manifest\n")
+        else:
+            path.write_text(output)
+    except (ValueError, KeyError, OSError) as error:
+        parser.exit(1, f"S3 error manifest: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

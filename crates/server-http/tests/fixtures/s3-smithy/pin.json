@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/awslabs/aws-sdk-rust",
+  "revision": "44d6380d22c14bd5c89c59ceafcda7bc4da5b6f7",
+  "path": "aws-models/s3.json",
+  "sha256": "57431518807d8565e103b9bcc8f2610950e725645e28374e746bdf8e300cc37a",
+  "service": "com.amazonaws.s3#AmazonS3"
+}

@@ -2208,6 +2208,7 @@ dependencies = [
  "observability",
  "quick-xml",
  "s3-types",
+ "serde_json",
  "server-core",
  "storage",
  "test-util",

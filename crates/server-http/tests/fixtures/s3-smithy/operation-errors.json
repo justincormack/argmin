@@ -1,0 +1,667 @@
+{
+  "operations": {
+    "AbortMultipartUpload": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchUpload"
+        }
+      ],
+      "shape": "com.amazonaws.s3#AbortMultipartUpload"
+    },
+    "CompleteMultipartUpload": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#CompleteMultipartUpload"
+    },
+    "CopyObject": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 403,
+          "shape": "com.amazonaws.s3#ObjectNotInActiveTierError"
+        }
+      ],
+      "shape": "com.amazonaws.s3#CopyObject"
+    },
+    "CreateBucket": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 409,
+          "shape": "com.amazonaws.s3#BucketAlreadyExists"
+        },
+        {
+          "error_type": "client",
+          "http_error": 409,
+          "shape": "com.amazonaws.s3#BucketAlreadyOwnedByYou"
+        }
+      ],
+      "shape": "com.amazonaws.s3#CreateBucket"
+    },
+    "CreateBucketMetadataConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#CreateBucketMetadataConfiguration"
+    },
+    "CreateBucketMetadataTableConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#CreateBucketMetadataTableConfiguration"
+    },
+    "CreateMultipartUpload": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#CreateMultipartUpload"
+    },
+    "CreateSession": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchBucket"
+        }
+      ],
+      "shape": "com.amazonaws.s3#CreateSession"
+    },
+    "DeleteBucket": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucket"
+    },
+    "DeleteBucketAnalyticsConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketAnalyticsConfiguration"
+    },
+    "DeleteBucketCors": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketCors"
+    },
+    "DeleteBucketEncryption": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketEncryption"
+    },
+    "DeleteBucketIntelligentTieringConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketIntelligentTieringConfiguration"
+    },
+    "DeleteBucketInventoryConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketInventoryConfiguration"
+    },
+    "DeleteBucketLifecycle": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketLifecycle"
+    },
+    "DeleteBucketMetadataConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketMetadataConfiguration"
+    },
+    "DeleteBucketMetadataTableConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketMetadataTableConfiguration"
+    },
+    "DeleteBucketMetricsConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketMetricsConfiguration"
+    },
+    "DeleteBucketOwnershipControls": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketOwnershipControls"
+    },
+    "DeleteBucketPolicy": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketPolicy"
+    },
+    "DeleteBucketReplication": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketReplication"
+    },
+    "DeleteBucketTagging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketTagging"
+    },
+    "DeleteBucketWebsite": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteBucketWebsite"
+    },
+    "DeleteObject": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteObject"
+    },
+    "DeleteObjectAnnotation": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchBucket"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#DeleteObjectAnnotation"
+    },
+    "DeleteObjectTagging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteObjectTagging"
+    },
+    "DeleteObjects": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeleteObjects"
+    },
+    "DeletePublicAccessBlock": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#DeletePublicAccessBlock"
+    },
+    "GetBucketAbac": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketAbac"
+    },
+    "GetBucketAccelerateConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketAccelerateConfiguration"
+    },
+    "GetBucketAcl": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketAcl"
+    },
+    "GetBucketAnalyticsConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketAnalyticsConfiguration"
+    },
+    "GetBucketCors": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketCors"
+    },
+    "GetBucketEncryption": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketEncryption"
+    },
+    "GetBucketIntelligentTieringConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketIntelligentTieringConfiguration"
+    },
+    "GetBucketInventoryConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketInventoryConfiguration"
+    },
+    "GetBucketLifecycleConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketLifecycleConfiguration"
+    },
+    "GetBucketLocation": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketLocation"
+    },
+    "GetBucketLogging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketLogging"
+    },
+    "GetBucketMetadataConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketMetadataConfiguration"
+    },
+    "GetBucketMetadataTableConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketMetadataTableConfiguration"
+    },
+    "GetBucketMetricsConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketMetricsConfiguration"
+    },
+    "GetBucketNotificationConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketNotificationConfiguration"
+    },
+    "GetBucketOwnershipControls": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketOwnershipControls"
+    },
+    "GetBucketPolicy": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketPolicy"
+    },
+    "GetBucketPolicyStatus": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketPolicyStatus"
+    },
+    "GetBucketReplication": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketReplication"
+    },
+    "GetBucketRequestPayment": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketRequestPayment"
+    },
+    "GetBucketTagging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketTagging"
+    },
+    "GetBucketVersioning": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketVersioning"
+    },
+    "GetBucketWebsite": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetBucketWebsite"
+    },
+    "GetObject": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 403,
+          "shape": "com.amazonaws.s3#InvalidObjectState"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#GetObject"
+    },
+    "GetObjectAcl": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#GetObjectAcl"
+    },
+    "GetObjectAnnotation": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchAnnotation"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchBucket"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#GetObjectAnnotation"
+    },
+    "GetObjectAttributes": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#GetObjectAttributes"
+    },
+    "GetObjectLegalHold": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetObjectLegalHold"
+    },
+    "GetObjectLockConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetObjectLockConfiguration"
+    },
+    "GetObjectRetention": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetObjectRetention"
+    },
+    "GetObjectTagging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetObjectTagging"
+    },
+    "GetObjectTorrent": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetObjectTorrent"
+    },
+    "GetPublicAccessBlock": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#GetPublicAccessBlock"
+    },
+    "HeadBucket": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": null,
+          "shape": "com.amazonaws.s3#NotFound"
+        }
+      ],
+      "shape": "com.amazonaws.s3#HeadBucket"
+    },
+    "HeadObject": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": null,
+          "shape": "com.amazonaws.s3#NotFound"
+        }
+      ],
+      "shape": "com.amazonaws.s3#HeadObject"
+    },
+    "ListBucketAnalyticsConfigurations": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListBucketAnalyticsConfigurations"
+    },
+    "ListBucketIntelligentTieringConfigurations": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListBucketIntelligentTieringConfigurations"
+    },
+    "ListBucketInventoryConfigurations": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListBucketInventoryConfigurations"
+    },
+    "ListBucketMetricsConfigurations": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListBucketMetricsConfigurations"
+    },
+    "ListBuckets": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListBuckets"
+    },
+    "ListDirectoryBuckets": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListDirectoryBuckets"
+    },
+    "ListMultipartUploads": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListMultipartUploads"
+    },
+    "ListObjectAnnotations": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#InvalidPrefix"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchBucket"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#ListObjectAnnotations"
+    },
+    "ListObjectVersions": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListObjectVersions"
+    },
+    "ListObjects": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchBucket"
+        }
+      ],
+      "shape": "com.amazonaws.s3#ListObjects"
+    },
+    "ListObjectsV2": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchBucket"
+        }
+      ],
+      "shape": "com.amazonaws.s3#ListObjectsV2"
+    },
+    "ListParts": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#ListParts"
+    },
+    "PutBucketAbac": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketAbac"
+    },
+    "PutBucketAccelerateConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketAccelerateConfiguration"
+    },
+    "PutBucketAcl": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketAcl"
+    },
+    "PutBucketAnalyticsConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketAnalyticsConfiguration"
+    },
+    "PutBucketCors": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketCors"
+    },
+    "PutBucketEncryption": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketEncryption"
+    },
+    "PutBucketIntelligentTieringConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketIntelligentTieringConfiguration"
+    },
+    "PutBucketInventoryConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketInventoryConfiguration"
+    },
+    "PutBucketLifecycleConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketLifecycleConfiguration"
+    },
+    "PutBucketLogging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketLogging"
+    },
+    "PutBucketMetricsConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketMetricsConfiguration"
+    },
+    "PutBucketNotificationConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketNotificationConfiguration"
+    },
+    "PutBucketOwnershipControls": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketOwnershipControls"
+    },
+    "PutBucketPolicy": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketPolicy"
+    },
+    "PutBucketReplication": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketReplication"
+    },
+    "PutBucketRequestPayment": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketRequestPayment"
+    },
+    "PutBucketTagging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketTagging"
+    },
+    "PutBucketVersioning": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketVersioning"
+    },
+    "PutBucketWebsite": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutBucketWebsite"
+    },
+    "PutObject": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#EncryptionTypeMismatch"
+        },
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#InvalidRequest"
+        },
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#InvalidWriteOffset"
+        },
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#TooManyParts"
+        }
+      ],
+      "shape": "com.amazonaws.s3#PutObject"
+    },
+    "PutObjectAcl": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#PutObjectAcl"
+    },
+    "PutObjectAnnotation": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#AnnotationLimitExceeded"
+        },
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#AnnotationNameTooLong"
+        },
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#InvalidAnnotationName"
+        },
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#InvalidRequest"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchBucket"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        },
+        {
+          "error_type": "client",
+          "http_error": 415,
+          "shape": "com.amazonaws.s3#UnsupportedMediaType"
+        }
+      ],
+      "shape": "com.amazonaws.s3#PutObjectAnnotation"
+    },
+    "PutObjectLegalHold": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutObjectLegalHold"
+    },
+    "PutObjectLockConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutObjectLockConfiguration"
+    },
+    "PutObjectRetention": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutObjectRetention"
+    },
+    "PutObjectTagging": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutObjectTagging"
+    },
+    "PutPublicAccessBlock": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#PutPublicAccessBlock"
+    },
+    "RenameObject": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#IdempotencyParameterMismatch"
+        }
+      ],
+      "shape": "com.amazonaws.s3#RenameObject"
+    },
+    "RestoreObject": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 403,
+          "shape": "com.amazonaws.s3#ObjectAlreadyInActiveTierError"
+        }
+      ],
+      "shape": "com.amazonaws.s3#RestoreObject"
+    },
+    "SelectObjectContent": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#SelectObjectContent"
+    },
+    "UpdateBucketMetadataAnnotationTableConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#UpdateBucketMetadataAnnotationTableConfiguration"
+    },
+    "UpdateBucketMetadataInventoryTableConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#UpdateBucketMetadataInventoryTableConfiguration"
+    },
+    "UpdateBucketMetadataJournalTableConfiguration": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#UpdateBucketMetadataJournalTableConfiguration"
+    },
+    "UpdateObjectEncryption": {
+      "errors": [
+        {
+          "error_type": "client",
+          "http_error": 403,
+          "shape": "com.amazonaws.s3#AccessDenied"
+        },
+        {
+          "error_type": "client",
+          "http_error": 400,
+          "shape": "com.amazonaws.s3#InvalidRequest"
+        },
+        {
+          "error_type": "client",
+          "http_error": 404,
+          "shape": "com.amazonaws.s3#NoSuchKey"
+        }
+      ],
+      "shape": "com.amazonaws.s3#UpdateObjectEncryption"
+    },
+    "UploadPart": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#UploadPart"
+    },
+    "UploadPartCopy": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#UploadPartCopy"
+    },
+    "WriteGetObjectResponse": {
+      "errors": [],
+      "shape": "com.amazonaws.s3#WriteGetObjectResponse"
+    }
+  },
+  "schema_version": 1,
+  "service": "com.amazonaws.s3#AmazonS3",
+  "service_errors": [],
+  "service_version": "2006-03-01",
+  "source_sha256": "57431518807d8565e103b9bcc8f2610950e725645e28374e746bdf8e300cc37a"
+}
