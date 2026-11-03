@@ -58,7 +58,14 @@ Design status: implementation started; runtime contracts are not yet enforced.
   not proof of an observed/exhaustive AWS envelope. Successful-response embedded
   errors remain separate work. Multi-field literal expansion is non-recursive;
   injection/quote/numeric-extreme cases are local formatting checks only.
-- Next: extend the exact-renderer inventory beyond these initial multipart errors,
+- Added declaration-bearing/declaration-free MalformedXML shapes, scoped to a
+  missing-wrapper PutBucketTagging request and an active-upload malformed completion.
+  A new tagging integration oracle checks full status/body/semantic headers (not
+  just body fragments); it and the upload-ID matrix passed against AWS, with strict
+  400 assertions for these cases. Local parser reasons never enter either body;
+  generic MalformedXMLNoDecl equivalence is recorded as a local shape alias only,
+  not an operation/channel assignment.
+- Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
   consumed by runtime rendering; the baseline does not enforce wire contracts.
@@ -391,9 +398,10 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   with stage/profile/channel and per-error provenance; no permissive default sets.
   Missing-uploadId and invalid-partNumber ordinary/copy shapes, plus the pre-operation
   missing-partNumber 405, ordinary/completion NoSuchUpload and the three completion
-  part-error constructors are inventoried with literal local tests and scoped AWS
-  evidence. The last three oracle assertions accept 400/200 envelopes and do not
-  prove channel identity. Remaining renderers are not yet covered.
+  part-error constructors, plus the two MalformedXML declaration variants, are
+  inventoried with literal local tests and scoped AWS evidence. The three part-error
+  oracle assertions accept 400/200 envelopes and do not prove channel identity.
+  Remaining renderers are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
   lifetimes. The initial classification API is not yet runtime enforcement.
 - Introduce stage/profile/channel types together with their first actual consumers;

@@ -10,7 +10,9 @@ in `missing-upload-id.json` and `invalid-part-number.json`. The pre-operation
 `no-such-upload.json` distinguishes the shared `NoSuchUpload` renderer from
 `CompleteMultipartNoSuchUpload`. `completion-part-errors.json` records the specialized
 `CompleteMultipartInvalidPart`, `CompleteMultipartInvalidPartOrder` and
-`CompleteMultipartEntityTooSmall` constructors. Other errors are not yet inventoried here.
+`CompleteMultipartEntityTooSmall` constructors. `malformed-xml.json` records the
+declaration-bearing MalformedXML shape (scoped to PutBucketTagging here) and the
+declaration-free completion shape. Other errors are not yet inventoried here.
 
 Each entry names its effective operation(s), or explicitly records a pre-operation
 request surface, together with narrowly scoped request facts, proposed failure-stage
@@ -78,7 +80,25 @@ records `oracle_test_accepted_statuses`; a passing oracle test does **not** esta
 a particular observed status/channel or an exhaustive AWS-allowed envelope set.
 Successful-response embedded-error handling remains separate outstanding work.
 
-`renderer_inventory_tests` checks all ten identities against existing error rendering
+The MalformedXML pair has the same fixed public message, independent of internal
+parser reasons, and no Resource or argument fields. The ordinary form includes
+the XML declaration; the completion form omits it. Local tests additionally show
+that generic `MalformedXMLNoDecl` rendering is byte-for-byte equivalent to the
+completion constructor. `local_shape_aliases` describes that equivalence only:
+it does not assign the generic variant to CompleteMultipartUpload, its specialized
+channel, or any other operation contract. Internal reason text is tested with
+empty, secret-like, XML-injection and marker-shaped strings and must never reach
+the response body.
+
+The ordinary MalformedXML oracle is a dedicated full-shape PutBucketTagging test
+with Content-MD5 and a TagSet missing its Tagging wrapper. The completion oracle
+is the upload-ID matrix's `encoded-valid` case: an active upload with a malformed
+`<` completion body. Both scoped oracle assertions require HTTP 400 and full
+body/semantic-header shapes, unlike the broader envelope assertions for the three
+completion-part errors above. These scoped cases do not establish global parser,
+authorization or existence-check precedence.
+
+`renderer_inventory_tests` checks all twelve identities against existing error rendering
 and HTTP response conversion, using two sets of IDs and a resource sentinel that
 must not appear in any literal body. It also checks copy-header classification
 for the operation-bound routes, early route rejection for missing-partNumber, and
@@ -100,7 +120,8 @@ is explicitly pre-operation and is not assigned a fabricated Smithy mapping. The
 is the existing AWS oracle cases in
 `crates/s3-tests/tests/multipart.rs`. CompleteMultipartUpload has no modeled errors;
 the three completion-part shapes require oracle extensions rather than invented
-model membership:
+model membership. The two MalformedXML profiles also have no modeled errors and
+are recorded as oracle extensions:
 
 
 ```sh
@@ -110,6 +131,7 @@ model membership:
 ./scripts/aws-tests --test multipart test_complete_multipart_invalid_part_error_shape -- --exact
 ./scripts/aws-tests --test multipart test_complete_multipart_invalid_part_order_error_shape -- --exact
 ./scripts/aws-tests --test multipart test_complete_multipart_entity_too_small_error_shape -- --exact
+./scripts/aws-tests --test tagging test_put_bucket_tagging_missing_wrapper_error_shape -- --exact
 ```
 
 The upload-ID matrix passed again for both scoped NoSuchUpload renderers. It also
@@ -118,14 +140,15 @@ and copy part-number matrices passed in the invalid-partNumber slice and were
 rerun successfully for the pre-operation missing-partNumber slice. Each asserts the relevant
 status, semantic headers and complete body against AWS (with request/host ID
 placeholders), subject to the completion-part envelope limitation above. The three
-completion-part tests also passed for their inventory slice. The local literal
+completion-part tests also passed for their inventory slice. The dedicated tagging
+test and upload-ID matrix passed again for the MalformedXML slice. The local literal
 templates avoid making the local body check
 tautological through the production helpers used by that external harness.
 
 The external shape harness deliberately ignores transport framing headers, as
 AWS can choose Content-Length or chunked encoding. Accordingly, `local_framing`
 and `local_absent_headers` document current local response construction only:
-all ten are streaming XML with no Content-Length. They are not claimed as AWS oracle
+all twelve are streaming XML with no Content-Length. They are not claimed as AWS oracle
 observations. Connection, Date, Server and transfer framing are not part of this
 inventory's semantic header identity; Hyper adds transport details later.
 

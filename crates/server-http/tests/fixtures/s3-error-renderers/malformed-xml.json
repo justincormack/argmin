@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "MalformedXML",
+      "effective_operation": "PutBucketTagging",
+      "request_scope": "Authenticated PutBucketTagging with Content-MD5 and a TagSet document missing its Tagging wrapper",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::MalformedXML)",
+      "local_shape_aliases": [],
+      "status": 400,
+      "code": "MalformedXML",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/tagging.rs#fn test_put_bucket_tagging_missing_wrapper_error_shape()",
+        "case": "PutBucketTagging missing wrapper MalformedXML"
+      }
+    },
+    {
+      "identity": "CompleteMultipartMalformedXML",
+      "effective_operation": "CompleteMultipartUpload",
+      "request_scope": "Authenticated completion of an existing upload, with its uploadId percent-encoded in the query and a malformed '<' body (the upload-ID matrix encoded-valid case)",
+      "stage_inventory": "validation",
+      "response_channel": "specialized_pre_commit_xml",
+      "renderer_entrypoint": "S3Response::complete_multipart_malformed_xml",
+      "local_shape_aliases": ["S3Response::error_with_ids(ServerError::MalformedXMLNoDecl)"],
+      "alias_scope": "local_shape_equivalence_only",
+      "status": 400,
+      "code": "MalformedXML",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_multipart_upload_id_wire_matrix()",
+        "case": "encoded-valid"
+      }
+    }
+  ]
+}

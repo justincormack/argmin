@@ -11,7 +11,10 @@ use s3_tests::{
     delete_bucket_retrying_operation_aborted, err_status, eventually_raw_alt_object_status,
     is_retryable_operation_contention, is_retryable_operation_contention_response, raw_bucket,
     raw_response_header, send_signed_request,
-    shape::{assert_body_with_unordered_blocks, assert_shape, id_headers, shape},
+    shape::{
+        assert_body_with_unordered_blocks, assert_shape, error_response_headers, expected_error,
+        id_headers, shape,
+    },
     unique_bucket, RawAltObjectRequest, SendRetryingOperationAborted, CTX,
 };
 use serde_json::json;
@@ -3946,6 +3949,27 @@ fn test_bucket_policy_get_obj_acl_existing_tag() {
         }
 
         cleanup(&bucket, &["allowtag", "denytag", "invalidtag"]).await;
+    });
+}
+
+#[test]
+fn test_put_bucket_tagging_missing_wrapper_error_shape() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = unique_bucket();
+        s3_tests::create_bucket(client, &bucket).await.unwrap();
+        let body = b"<TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet>";
+        let url = format!("{}/{}?tagging", CTX.endpoint(), bucket);
+        let response = send_signed_request("PUT", &url, body, [content_md5_header(body)]);
+        assert_shape(
+            "PutBucketTagging missing wrapper MalformedXML",
+            &response,
+            &shape()
+                .status(400)
+                .headers(error_response_headers())
+                .body(expected_error::malformed_xml()),
+        );
+        delete_bucket_retrying_operation_aborted(client, &bucket).await;
     });
 }
 

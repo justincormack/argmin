@@ -25,6 +25,7 @@ const MISSING_PART_NUMBER: &str =
     include_str!("../../../tests/fixtures/s3-error-renderers/missing-part-number.json");
 
 mod completion_part_errors_tests;
+mod malformed_xml_tests;
 mod no_such_upload_tests;
 
 fn inventory(source: &str) -> Value {
