@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "annotations": [
+    {
+      "operation": "AbortMultipartUpload",
+      "error": "com.amazonaws.s3#NoSuchUpload",
+      "disposition": "applicable",
+      "reason": "An authorized abort of an unknown upload can return NoSuchUpload. This does not establish precedence over authorization or missing bucket checks.",
+      "evidence": [
+        "crates/s3-tests/tests/multipart.rs#fn test_abort_multipart_no_such_upload()"
+      ]
+    },
+    {
+      "operation": "CopyObject",
+      "error": "com.amazonaws.s3#ObjectNotInActiveTierError",
+      "disposition": "unsupported",
+      "reason": "Archived-object restoration and inactive storage tiers are not implemented. This modeled source-object state is outside the current storage capabilities; it is not permission to substitute a different error if those capabilities are added.",
+      "evidence": [
+        "crates/server-http/src/http/response.rs#lifecycle storage-class transitions are not implemented",
+        "crates/server-http/src/http/xml.rs#<StorageClass>STANDARD</StorageClass>"
+      ]
+    },
+    {
+      "operation": "CreateBucket",
+      "error": "com.amazonaws.s3#BucketAlreadyExists",
+      "disposition": "applicable",
+      "reason": "Bucket-name collisions can produce this result. Region, namespace and ownership distinguish this from BucketAlreadyOwnedByYou and idempotent success; this entry is not a universal duplicate-create rule.",
+      "evidence": [
+        "crates/server-core/src/coordinator/bucket.rs#BucketState::Active => return Err(ServerError::BucketAlreadyExists)",
+        "crates/s3-tests/tests/bucket_crud.rs#fn test_bucket_create_exists_nonowner()"
+      ]
+    },
+    {
+      "operation": "CreateBucket",
+      "error": "com.amazonaws.s3#BucketAlreadyOwnedByYou",
+      "disposition": "applicable",
+      "reason": "Recreating an account-regional bucket owned by the requester can return this error. Other namespace/region profiles may behave differently.",
+      "evidence": [
+        "crates/s3-tests/tests/bucket_crud.rs#fn test_account_regional_bucket_recreate_returns_bucket_already_owned_by_you()"
+      ]
+    },
+    {
+      "operation": "GetObject",
+      "error": "com.amazonaws.s3#InvalidObjectState",
+      "disposition": "unsupported",
+      "reason": "Archived-object restoration and inactive storage tiers are not implemented. The modeled inaccessible-until-restored state is outside current storage capabilities, not an allowed renderer for every GetObject.",
+      "evidence": [
+        "crates/server-http/src/http/response.rs#lifecycle storage-class transitions are not implemented",
+        "crates/server-http/src/http/xml.rs#<StorageClass>STANDARD</StorageClass>"
+      ]
+    },
+    {
+      "operation": "GetObject",
+      "error": "com.amazonaws.s3#NoSuchKey",
+      "disposition": "applicable",
+      "reason": "An authorized read of an absent current key can return NoSuchKey. Version-specific absence, delete markers and permission-based concealment need distinct profile/stage contracts.",
+      "evidence": [
+        "crates/s3-tests/tests/object_crud.rs#fn test_object_read_not_exist()",
+        "crates/server-http/src/http/response.rs#ServerError::ObjectNotFound { key, .. }"
+      ]
+    },
+    {
+      "operation": "GetObjectAcl",
+      "error": "com.amazonaws.s3#NoSuchKey",
+      "disposition": "applicable",
+      "reason": "ACL reads can discover an absent object when authorization permits existence disclosure. Missing versions and unauthorized requesters are not covered by this annotation.",
+      "evidence": [
+        "crates/server-core/src/coordinator/access_control_tests.rs#fn bucket_owner_enforced_same_account_non_owner_can_discover_missing_object_and_acl()",
+        "crates/server-core/src/coordinator/object_metadata.rs#pub fn get_object_acl_on_admitted_route("
+      ]
+    },
+    {
+      "operation": "GetObjectAttributes",
+      "error": "com.amazonaws.s3#NoSuchKey",
+      "disposition": "applicable",
+      "reason": "Attributes reads can discover an absent current key when authorization permits disclosure. This does not establish precedence over validation, encryption or authorization failures.",
+      "evidence": [
+        "crates/server-core/src/coordinator/access_control_tests.rs#fn get_object_attributes_missing_key_uses_bucket_policy_list_bucket_for_masking()",
+        "crates/server-core/src/coordinator/read.rs#pub fn get_object_attributes_on_admitted_route("
+      ]
+    },
+    {
+      "operation": "HeadBucket",
+      "error": "com.amazonaws.s3#NotFound",
+      "disposition": "applicable",
+      "reason": "HEAD on an absent bucket can return a headers-only 404. NotFound is the Smithy error shape, not an XML error-code identity; the source model does not explicitly specify httpError for this shape.",
+      "evidence": [
+        "crates/s3-tests/tests/bucket_crud.rs#fn test_bucket_head_notexist()",
+        "crates/server-http/src/http/response.rs#ServerError::BucketNotFound { name }"
+      ]
+    },
+    {
+      "operation": "HeadObject",
+      "error": "com.amazonaws.s3#NotFound",
+      "disposition": "applicable",
+      "reason": "HEAD on an absent current key can return a headers-only 404 when authorization permits disclosure. NotFound is a modeled shape, not an XML renderer, and has no explicit modeled httpError trait.",
+      "evidence": [
+        "crates/s3-tests/tests/object_crud.rs#fn test_object_head_nonexistent()",
+        "crates/server-http/src/http/serve/tests.rs#fn assert_signed_head_not_found("
+      ]
+    },
+    {
+      "operation": "ListObjects",
+      "error": "com.amazonaws.s3#NoSuchBucket",
+      "disposition": "applicable",
+      "reason": "Listing an absent bucket can return NoSuchBucket. Authorization and account-regional namespace discovery rules must still be enforced by the eventual contract.",
+      "evidence": [
+        "crates/server-http/src/http/mod.rs#S3Operation::ListObjectsV1 { bucket }",
+        "crates/server-core/src/coordinator/listing.rs#pub fn list_objects_v2_on_admitted_route("
+      ]
+    },
+    {
+      "operation": "ListObjectsV2",
+      "error": "com.amazonaws.s3#NoSuchBucket",
+      "disposition": "applicable",
+      "reason": "The V2 listing has an existing exact NoSuchBucket wire-shape regression. This annotation establishes applicability, not every validation/authorization precedence outcome.",
+      "evidence": [
+        "crates/s3-tests/tests/bucket_list.rs#fn test_list_objects_v2_no_such_bucket_error_shape()"
+      ]
+    },
+    {
+      "operation": "PutObject",
+      "error": "com.amazonaws.s3#EncryptionTypeMismatch",
+      "disposition": "unsupported",
+      "reason": "The modeled existing-object encryption mismatch concerns subsequent writes/appends and directory-bucket session encryption. Directory-bucket sessions and append writes are not implemented; ordinary replacement PUT encryption validation must not be conflated with this shape.",
+      "evidence": [
+        "crates/server-http/src/http/mod.rs#fn reject_directory_bucket_only_object_features(",
+        "crates/s3-tests/tests/directory_bucket_features.rs#fn test_put_object_write_offset_bytes_not_implemented_on_standard_bucket()"
+      ]
+    },
+    {
+      "operation": "PutObject",
+      "error": "com.amazonaws.s3#InvalidRequest",
+      "disposition": "applicable",
+      "reason": "Supported PUT validation paths already return InvalidRequest, including incompatible SDK checksum algorithm/value headers. This generic modeled shape must be split into exact cause-specific wire renderers later; its presence does not authorize arbitrary InvalidRequest messages.",
+      "evidence": [
+        "crates/s3-tests/tests/checksums.rs#fn test_put_object_sdk_checksum_algorithm_mismatched_value()"
+      ]
+    },
+    {
+      "operation": "PutObject",
+      "error": "com.amazonaws.s3#InvalidWriteOffset",
+      "disposition": "unsupported",
+      "reason": "Append writes using x-amz-write-offset-bytes are not implemented. The header is rejected as NotImplemented on the supported standard-bucket path before an offset can be compared with object size.",
+      "evidence": [
+        "crates/server-http/src/http/mod.rs#fn reject_directory_bucket_only_object_features(",
+        "crates/s3-tests/tests/directory_bucket_features.rs#fn test_put_object_write_offset_bytes_not_implemented_on_standard_bucket()"
+      ]
+    },
+    {
+      "operation": "PutObject",
+      "error": "com.amazonaws.s3#TooManyParts",
+      "disposition": "unsupported",
+      "reason": "This PutObject shape describes the part-count limit of repeated append writes, which are not implemented. It is not CompleteMultipartUpload's separate part-count validation error and must not be mapped to that renderer.",
+      "evidence": [
+        "crates/server-http/src/http/mod.rs#fn reject_directory_bucket_only_object_features(",
+        "crates/s3-tests/tests/directory_bucket_features.rs#fn test_put_object_write_offset_bytes_not_implemented_on_standard_bucket()"
+      ]
+    },
+    {
+      "operation": "PutObjectAcl",
+      "error": "com.amazonaws.s3#NoSuchKey",
+      "disposition": "applicable",
+      "reason": "An authorized ACL mutation can encounter an absent current object. Authorization can instead conceal absence, and version-specific errors and BucketOwnerEnforced ACL validation require separate contracts.",
+      "evidence": [
+        "crates/server-core/src/coordinator/object_metadata.rs#pub fn put_object_acl_on_admitted_route(",
+        "crates/server-core/src/coordinator/object_metadata.rs#storage::ObjectMetadataMutationFailureKind::ObjectNotFound"
+      ]
+    }
+  ]
+}

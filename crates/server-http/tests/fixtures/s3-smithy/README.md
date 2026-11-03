@@ -44,8 +44,25 @@ separately from operation-level errors (currently none).
 This is a baseline, not an allowed-wire-error set. For example, DeleteObject and
 CompleteMultipartUpload have empty modeled sets, while PutObject contains errors
 for directory-bucket append functionality. Membership alone does not establish
-applicability to the server's supported request profiles. Those modeled errors
-will require explicit applicability annotations when wire contracts are added.
+applicability to the server's supported request profiles. The hand-maintained
+`applicability.json` inventory annotates each modeled error attached to a routed
+Smithy operation, independently of the generated file. Completeness tests reject
+missing, duplicate and stale annotations (including any service-level errors).
+
+Each annotation has an explicit disposition, a scope explanation and checked
+repository path/symbol references. `applicable` means there is a supported profile
+where the error can occur, **not** that all profiles/stages may return it.
+`unsupported` identifies missing capabilities, not a conforming implementation of
+those capabilities and not permission to remap the error. `not_applicable` is
+reserved for an explicit profile exclusion; no current entry uses it.
+
+References point to current implementation or regression tests, not proof that
+those tests have run on AWS. Reference resolution checks only that the cited
+anchor exists. Neither it nor completeness checks prove the applicability claim;
+changes to storage capabilities need human review of these reasons and the pinned
+model documentation. Archived-object states and directory-bucket append/session
+errors remain unsupported. The inventory does not introduce allowed runtime error
+sets, supply common/oracle extensions, or certify full wire compatibility.
 
 No HTTP status defaults, S3 error codes, XML templates, required headers, stages,
 precedence, common-protocol errors or AWS-oracle extensions are inferred here.

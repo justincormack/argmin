@@ -13,6 +13,7 @@ use super::{ProtocolOnlyOperationKind, SmithyOperationKind};
 const MODEL: &[u8] = include_bytes!("../../../tests/fixtures/s3-smithy/model.json");
 const PIN: &str = include_str!("../../../tests/fixtures/s3-smithy/pin.json");
 const MANIFEST: &str = include_str!("../../../tests/fixtures/s3-smithy/operation-errors.json");
+const APPLICABILITY: &str = include_str!("../../../tests/fixtures/s3-smithy/applicability.json");
 
 fn error_projection(shapes: &Value, references: Option<&Value>) -> Vec<Value> {
     let mut errors = BTreeMap::new();
@@ -105,6 +106,63 @@ fn every_effective_smithy_kind_maps_to_one_pinned_service_operation() {
     ] {
         assert!(!operations.contains_key(name));
         assert!(!protocol.protocol_reference().is_empty());
+    }
+}
+
+#[test]
+fn every_routed_modeled_error_has_exactly_one_applicability_annotation() {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let inventory: Value = serde_json::from_str(APPLICABILITY).unwrap();
+    assert_eq!(inventory["schema_version"], 1);
+    let mut expected = BTreeSet::new();
+    for kind in SmithyOperationKind::ALL {
+        let name = kind.smithy_name();
+        for error in manifest["operations"][name]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(manifest["service_errors"].as_array().unwrap())
+        {
+            expected.insert((name, error["shape"].as_str().unwrap()));
+        }
+    }
+
+    let mut annotated = BTreeSet::new();
+    for entry in inventory["annotations"].as_array().unwrap() {
+        let operation = entry["operation"].as_str().unwrap();
+        let error = entry["error"].as_str().unwrap();
+        assert!(
+            annotated.insert((operation, error)),
+            "duplicate applicability annotation for {operation}/{error}"
+        );
+        assert!(matches!(
+            entry["disposition"].as_str(),
+            Some("applicable" | "unsupported" | "not_applicable")
+        ));
+        assert!(!entry["reason"].as_str().unwrap().trim().is_empty());
+        assert!(!entry["evidence"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(
+        annotated, expected,
+        "missing or stale applicability annotations"
+    );
+}
+
+#[test]
+fn applicability_evidence_references_resolve() {
+    let inventory: Value = serde_json::from_str(APPLICABILITY).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for entry in inventory["annotations"].as_array().unwrap() {
+        for reference in entry["evidence"].as_array().unwrap() {
+            let reference = reference.as_str().unwrap();
+            let (path, anchor) = reference.split_once('#').unwrap();
+            assert!(!anchor.trim().is_empty());
+            let contents = std::fs::read_to_string(root.join(path)).unwrap();
+            assert!(
+                contents.contains(anchor),
+                "stale evidence reference: {reference}"
+            );
+        }
     }
 }
 

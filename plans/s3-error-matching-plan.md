@@ -24,8 +24,14 @@ Design status: implementation started; runtime contracts are not yet enforced.
 - The manifest preserves missing status traits and empty error sets rather than
   inventing wire semantics. It contains all 112 modeled service operations,
   including unrouted ones; applicability is not inferred from membership.
-- Next: inventory exact renderer identities, modeled-error applicability and
-  per-error common/oracle provenance. Then connect effective identities to the
+- Annotated all 17 modeled errors attached to routed Smithy operations in
+  `tests/fixtures/s3-smithy/applicability.json`: applicable cases retain profile
+  qualifications, while archived-tier and append/session capabilities are
+  explicitly unsupported. Tests require exact coverage without duplicate/stale
+  entries and check source/test reference anchors. These are reviewed applicability
+  claims, not AWS-oracle evidence or runtime contracts.
+- Next: inventory exact renderer identities and per-error common/oracle provenance.
+  Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
   consumed by runtime rendering; the baseline does not enforce wire contracts.
 
@@ -350,6 +356,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
 - Done: pinned Smithy source, generated operation/error manifest, offline
   regeneration, source hash and independent Rust consistency tests. Model membership
   and injectivity are checked; applicability and exact wire shapes remain below.
+- Done: explicit applicability annotations for every modeled error on routed
+  operations, with completeness and reference checks. Unsupported capabilities
+  remain unsupported, not silently modeled as equivalent errors.
 - Inventory current ServerError variants into exact renderer identities, with
   stage/profile/channel and per-error provenance; no permissive default sets.
 - Connect classification to dispatcher-selected execution context and streaming
