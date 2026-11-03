@@ -24,6 +24,7 @@ const INVALID_PART_NUMBER: &str =
 const MISSING_PART_NUMBER: &str =
     include_str!("../../../tests/fixtures/s3-error-renderers/missing-part-number.json");
 
+mod completion_part_errors_tests;
 mod no_such_upload_tests;
 
 fn inventory(source: &str) -> Value {
@@ -88,24 +89,28 @@ async fn assert_response_snapshot(
         template.contains("{{argument_value}}"),
         argument_xml.is_some()
     );
-    assert_renderer_snapshot(
-        entry,
-        ("PUT", query),
-        argument_xml.map(|value| ("{{argument_value}}", value)),
-        |ids| S3Response::error_with_ids(&error, "/must-not-appear", ids),
-    )
+    let fields: Vec<_> = argument_xml
+        .map(|value| ("{{argument_value}}", value))
+        .into_iter()
+        .collect();
+    assert_renderer_snapshot(entry, ("PUT", query), &fields, |ids| {
+        S3Response::error_with_ids(&error, "/must-not-appear", ids)
+    })
     .await;
 }
 
 async fn assert_renderer_snapshot(
     entry: &Value,
     request: (&str, &str),
-    field: Option<(&str, &str)>,
+    fields: &[(&str, &str)],
     render: impl Fn(&WireResponseIds) -> S3Response,
 ) {
     assert_eq!(entry["local_framing"], "chunked_xml");
     let template = entry["body_template"].as_str().unwrap();
-    if let Some((marker, _)) = field {
+    let mut markers = BTreeSet::new();
+    for (marker, _) in fields {
+        assert!(markers.insert(marker), "duplicate template field");
+        assert!(!matches!(*marker, "{{request_id}}" | "{{host_id}}"));
         assert!(template.contains(marker));
     }
     // Exercise supplied identities rather than the production fallback IDs.
@@ -170,12 +175,41 @@ async fn assert_renderer_snapshot(
             assert!(!response.headers().contains_key(name.as_str().unwrap()));
         }
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        let mut expected = substitute(template, request_id, host_id);
-        if let Some((marker, value)) = field {
-            expected = expected.replace(marker, value);
-        }
+        let expected = expand_body_template(template, request_id, host_id, fields);
         assert_eq!(body.as_ref(), expected.as_bytes());
     }
+}
+
+// Expand markers from the original template only: inserted field values are
+// opaque text, even if they contain markers for IDs or other dynamic fields.
+fn expand_body_template(
+    mut template: &str,
+    request_id: &str,
+    host_id: &str,
+    fields: &[(&str, &str)],
+) -> String {
+    let mut output = String::new();
+    while let Some(start) = template.find("{{") {
+        output.push_str(&template[..start]);
+        let rest = &template[start..];
+        let end = rest.find("}}").expect("unclosed template marker") + 2;
+        let marker = &rest[..end];
+        let value = match marker {
+            "{{request_id}}" => request_id,
+            "{{host_id}}" => host_id,
+            _ => {
+                fields
+                    .iter()
+                    .find(|(key, _)| *key == marker)
+                    .expect("unknown template marker")
+                    .1
+            }
+        };
+        output.push_str(value);
+        template = &rest[end..];
+    }
+    output.push_str(template);
+    output
 }
 
 #[tokio::test]

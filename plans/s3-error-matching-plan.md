@@ -51,6 +51,13 @@ Design status: implementation started; runtime contracts are not yet enforced.
   completion's declaration-free shape is a specialized pre-commit HTTP 404, not a
   successful-response embedded error. Model membership (Abort only in this scope),
   IDs, channel/entrypoint and local escaping are checked; the AWS matrix passed.
+- Added InvalidPart/InvalidPartOrder/EntityTooSmall completion constructor snapshots
+  with distinct field sets, messages, quote normalization, decimal values and IDs.
+  All three AWS shape tests passed, but accept either expected 400 or embedded-error
+  200: inventory channel/status claims are explicitly local-constructor scoped,
+  not proof of an observed/exhaustive AWS envelope. Successful-response embedded
+  errors remain separate work. Multi-field literal expansion is non-recursive;
+  injection/quote/numeric-extreme cases are local formatting checks only.
 - Next: extend the exact-renderer inventory beyond these initial multipart errors,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -383,9 +390,10 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
 - In progress: inventory current ServerError variants into exact renderer identities,
   with stage/profile/channel and per-error provenance; no permissive default sets.
   Missing-uploadId and invalid-partNumber ordinary/copy shapes, plus the pre-operation
-  missing-partNumber 405 and distinct ordinary/completion NoSuchUpload renderers,
-  are pinned with successful AWS matrix evidence and literal local tests; remaining
-  renderers are not yet covered.
+  missing-partNumber 405, ordinary/completion NoSuchUpload and the three completion
+  part-error constructors are inventoried with literal local tests and scoped AWS
+  evidence. The last three oracle assertions accept 400/200 envelopes and do not
+  prove channel identity. Remaining renderers are not yet covered.
 - Connect classification to dispatcher-selected execution context and streaming
   lifetimes. The initial classification API is not yet runtime enforcement.
 - Introduce stage/profile/channel types together with their first actual consumers;

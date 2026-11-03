@@ -8,7 +8,9 @@ and invalid-partNumber (`InvalidUploadPartNumber`, `InvalidUploadPartCopyNumber`
 in `missing-upload-id.json` and `invalid-part-number.json`. The pre-operation
 `PutMultipartUploadMethodNotAllowed` shape is in `missing-part-number.json`.
 `no-such-upload.json` distinguishes the shared `NoSuchUpload` renderer from
-`CompleteMultipartNoSuchUpload`. Other errors are not yet inventoried here.
+`CompleteMultipartNoSuchUpload`. `completion-part-errors.json` records the specialized
+`CompleteMultipartInvalidPart`, `CompleteMultipartInvalidPartOrder` and
+`CompleteMultipartEntityTooSmall` constructors. Other errors are not yet inventoried here.
 
 Each entry names its effective operation(s), or explicitly records a pre-operation
 request surface, together with narrowly scoped request facts, proposed failure-stage
@@ -56,7 +58,27 @@ NoSuchUpload as modeled for AbortMultipartUpload only within the inventoried sco
 other operation/error memberships are not fabricated. UploadPartCopy is not included
 in this family yet.
 
-`renderer_inventory_tests` checks all seven identities against existing error rendering
+The three completion-part constructors also produce declaration-free pre-commit
+HTTP 400 responses locally, returned as Rust `Ok(S3Response)` by dispatch. Their
+fields differ: InvalidPart echoes UploadId, PartNumber and ETag; InvalidPartOrder
+only UploadId; EntityTooSmall echoes ProposedSize, MinSizeAllowed, PartNumber and
+ETag, without UploadId. InvalidPart's message has **two spaces** after the first
+sentence. ETag formatting removes one complete enclosing quote pair, then XML
+escapes the remaining text; numeric fields use full decimal values. Tests pin
+these details independently of production XML helpers. Local robustness cases
+include unpaired quotes, cross-field template-marker text and numeric extremes;
+these are constructor-formatting tests, not service profiles or AWS observations.
+
+The completion-part oracle cases use a mismatched part ETag, valid parts in
+reverse order, and two 100-byte parts respectively. These cases verify body and
+semantic-header shapes, but their shared `assert_complete_multipart_raw_error`
+helper accepts either the expected 400 or an embedded-error 200 envelope. The
+inventory therefore marks channel/status as `local_constructor` scope and
+records `oracle_test_accepted_statuses`; a passing oracle test does **not** establish
+a particular observed status/channel or an exhaustive AWS-allowed envelope set.
+Successful-response embedded-error handling remains separate outstanding work.
+
+`renderer_inventory_tests` checks all ten identities against existing error rendering
 and HTTP response conversion, using two sets of IDs and a resource sentinel that
 must not appear in any literal body. It also checks copy-header classification
 for the operation-bound routes, early route rejection for missing-partNumber, and
@@ -76,12 +98,18 @@ operations have no modeled errors. The NoSuchUpload entries record their mixed
 model/oracle membership separately as described above. The missing-partNumber shape
 is explicitly pre-operation and is not assigned a fabricated Smithy mapping. Their provenance
 is the existing AWS oracle cases in
-`crates/s3-tests/tests/multipart.rs`:
+`crates/s3-tests/tests/multipart.rs`. CompleteMultipartUpload has no modeled errors;
+the three completion-part shapes require oracle extensions rather than invented
+model membership:
+
 
 ```sh
 ./scripts/aws-tests --test multipart test_multipart_upload_id_wire_matrix -- --exact
 ./scripts/aws-tests --test multipart test_upload_part_number_wire_matrix -- --exact
 ./scripts/aws-tests --test multipart test_upload_part_copy_number_wire_matrix -- --exact
+./scripts/aws-tests --test multipart test_complete_multipart_invalid_part_error_shape -- --exact
+./scripts/aws-tests --test multipart test_complete_multipart_invalid_part_order_error_shape -- --exact
+./scripts/aws-tests --test multipart test_complete_multipart_entity_too_small_error_shape -- --exact
 ```
 
 The upload-ID matrix passed again for both scoped NoSuchUpload renderers. It also
@@ -89,13 +117,15 @@ passed in the initial missing-uploadId inventory slice; the ordinary
 and copy part-number matrices passed in the invalid-partNumber slice and were
 rerun successfully for the pre-operation missing-partNumber slice. Each asserts the relevant
 status, semantic headers and complete body against AWS (with request/host ID
-placeholders). The new local literal templates avoid making the local body check
+placeholders), subject to the completion-part envelope limitation above. The three
+completion-part tests also passed for their inventory slice. The local literal
+templates avoid making the local body check
 tautological through the production helpers used by that external harness.
 
 The external shape harness deliberately ignores transport framing headers, as
 AWS can choose Content-Length or chunked encoding. Accordingly, `local_framing`
 and `local_absent_headers` document current local response construction only:
-all seven are streaming XML with no Content-Length. They are not claimed as AWS oracle
+all ten are streaming XML with no Content-Length. They are not claimed as AWS oracle
 observations. Connection, Date, Server and transfer framing are not part of this
 inventory's semantic header identity; Hyper adds transport details later.
 

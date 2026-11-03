@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "CompleteMultipartInvalidPart",
+      "effective_operation": "CompleteMultipartUpload",
+      "request_scope": "Authenticated completion of an existing upload with part 1 uploaded but a mismatched ETag ffffffffffffffff for that part",
+      "stage_inventory": "service",
+      "response_channel": "specialized_pre_commit_xml",
+      "renderer_entrypoint": "S3Response::complete_multipart_invalid_part",
+      "channel_scope": "local_constructor",
+      "oracle_test_accepted_statuses": [200, 400],
+      "status": 400,
+      "code": "InvalidPart",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>InvalidPart</Code><Message>One or more of the specified parts could not be found.  The part may not have been uploaded, or the specified entity tag may not match the part's entity tag.</Message><UploadId>{{upload_id}}</UploadId><PartNumber>{{part_number}}</PartNumber><ETag>{{etag}}</ETag><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_complete_multipart_invalid_part_error_shape()",
+        "case": "CompleteMultipartUpload InvalidPart"
+      }
+    },
+    {
+      "identity": "CompleteMultipartInvalidPartOrder",
+      "effective_operation": "CompleteMultipartUpload",
+      "request_scope": "Authenticated completion of an existing upload with valid ETags and parts listed in descending order (2 then 1); stored part 1 is 5 MiB and part 2 is 256 bytes",
+      "stage_inventory": "service",
+      "response_channel": "specialized_pre_commit_xml",
+      "renderer_entrypoint": "S3Response::complete_multipart_invalid_part_order",
+      "channel_scope": "local_constructor",
+      "oracle_test_accepted_statuses": [200, 400],
+      "status": 400,
+      "code": "InvalidPartOrder",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>InvalidPartOrder</Code><Message>The list of parts was not in ascending order. Parts must be ordered by part number.</Message><UploadId>{{upload_id}}</UploadId><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_complete_multipart_invalid_part_order_error_shape()",
+        "case": "CompleteMultipartUpload InvalidPartOrder"
+      }
+    },
+    {
+      "identity": "CompleteMultipartEntityTooSmall",
+      "effective_operation": "CompleteMultipartUpload",
+      "request_scope": "Authenticated completion of an existing upload with two 100-byte parts and valid ETags; the first part is below the 5242880-byte non-final-part minimum",
+      "stage_inventory": "service",
+      "response_channel": "specialized_pre_commit_xml",
+      "renderer_entrypoint": "S3Response::complete_multipart_entity_too_small",
+      "channel_scope": "local_constructor",
+      "oracle_test_accepted_statuses": [200, 400],
+      "status": 400,
+      "code": "EntityTooSmall",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<Error><Code>EntityTooSmall</Code><Message>Your proposed upload is smaller than the minimum allowed size</Message><ProposedSize>{{proposed_size}}</ProposedSize><MinSizeAllowed>{{min_size_allowed}}</MinSizeAllowed><PartNumber>{{part_number}}</PartNumber><ETag>{{etag}}</ETag><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/multipart.rs#fn test_complete_multipart_entity_too_small_error_shape()",
+        "case": "CompleteMultipartUpload EntityTooSmall"
+      }
+    }
+  ]
+}

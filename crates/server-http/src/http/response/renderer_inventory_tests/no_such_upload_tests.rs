@@ -100,7 +100,7 @@ async fn assert_no_such_upload_snapshots(values: &[(&str, &str)]) {
                 assert_renderer_snapshot(
                     entry,
                     (method, query),
-                    Some(("{{upload_id}}", escaped)),
+                    &[("{{upload_id}}", escaped)],
                     |ids| {
                         if specialized {
                             S3Response::complete_multipart_no_such_upload(upload_id, ids)
