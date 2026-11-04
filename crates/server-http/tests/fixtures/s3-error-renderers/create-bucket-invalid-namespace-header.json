@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "CreateBucketAccountRegionalHeaderRequiresSuffix",
+      "effective_operation": "CreateBucket",
+      "request_scope": "Authenticated CreateBucket PUT for a generated ordinary bucket name with x-amz-bucket-namespace=account-regional; body follows the existing regional create helper",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::AccountRegionalNamespaceHeaderRequiresSuffix)",
+      "status": 400,
+      "code": "InvalidNamespaceHeader",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidNamespaceHeader</Code><Message>The requested bucket name did not include the account-regional namespace suffix, but the provided x-amz-bucket-namespace header value is account-regional. Specify -[accountId]-[region]-an as the bucket name suffix to create a bucket in your account-regional namespace, or remove the header.</Message><Header>{{bucket_name}}</Header><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/bucket_crud.rs#fn test_account_regional_header_rejects_ordinary_bucket_name()", "case": "CreateBucket account-regional header with ordinary name"}
+    },
+    {
+      "identity": "CreateBucketGlobalHeaderRejectedForAccountRegionalName",
+      "effective_operation": "CreateBucket",
+      "request_scope": "Authenticated CreateBucket PUT for a generated account-regional name with caller account and endpoint region suffix and x-amz-bucket-namespace=global; body follows the existing regional create helper",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::GlobalNamespaceHeaderRejectedForAccountRegionalBucket)",
+      "status": 400,
+      "code": "InvalidNamespaceHeader",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidNamespaceHeader</Code><Message>The requested bucket is an account-regional namespace bucket, but the provided x-amz-bucket-namespace header value is global. If you want to create an account-regional namespace bucket, set your x-amz-bucket-namespace header to account-regional.</Message><Header>global</Header><HeaderValue>{{bucket_name}}</HeaderValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/bucket_crud.rs#fn test_account_regional_name_rejects_global_namespace_header()", "case": "CreateBucket account-regional name with global namespace header"}
+    }
+  ]
+}
