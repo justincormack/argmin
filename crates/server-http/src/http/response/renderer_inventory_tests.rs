@@ -26,6 +26,7 @@ const MISSING_PART_NUMBER: &str =
 
 mod checksum_errors_tests;
 mod completion_part_errors_tests;
+mod create_multipart_checksum_config_tests;
 mod key_too_long_tests;
 mod malformed_xml_tests;
 mod metadata_too_large_tests;

@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "CreateMultipartInvalidChecksumType",
+      "effective_operation": "CreateMultipartUpload",
+      "request_scope": "Authenticated POST object?uploads to a newly created owned bucket, empty body, x-amz-checksum-algorithm=CRC32 and x-amz-checksum-type=INVALID",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidRequestHostId)",
+      "status": 400,
+      "code": "InvalidRequest",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-checksum-algorithm", "x-amz-checksum-type"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>Value for x-amz-checksum-type header is invalid.</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/checksums.rs#fn test_create_multipart_invalid_checksum_type_error_shape()", "case": "CreateMultipartUpload invalid checksum type"}
+    },
+    {
+      "identity": "CreateMultipartChecksumTypeWithoutAlgorithm",
+      "effective_operation": "CreateMultipartUpload",
+      "request_scope": "Authenticated POST object?uploads to a newly created owned bucket, empty body, x-amz-checksum-type=COMPOSITE with x-amz-checksum-algorithm absent",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidRequestHostId)",
+      "status": 400,
+      "code": "InvalidRequest",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-checksum-algorithm", "x-amz-checksum-type"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/checksums.rs#fn test_create_multipart_checksum_type_without_algorithm_error_shape()", "case": "CreateMultipartUpload checksum type without algorithm"}
+    },
+    {
+      "identity": "CreateMultipartCrc64NvmeComposite",
+      "effective_operation": "CreateMultipartUpload",
+      "request_scope": "Authenticated POST object?uploads to a newly created owned bucket, empty body, x-amz-checksum-algorithm=CRC64NVME and x-amz-checksum-type=COMPOSITE",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidRequestHostId)",
+      "status": 400,
+      "code": "InvalidRequest",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-checksum-algorithm", "x-amz-checksum-type"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/checksums.rs#fn test_create_multipart_crc64nvme_composite_error_shape()", "case": "CreateMultipartUpload CRC64NVME COMPOSITE"}
+    },
+    {
+      "identity": "CreateMultipartSha256FullObject",
+      "effective_operation": "CreateMultipartUpload",
+      "request_scope": "Authenticated POST object?uploads to a newly created owned bucket, empty body, x-amz-checksum-algorithm=SHA256 and x-amz-checksum-type=FULL_OBJECT",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidRequestHostId)",
+      "status": 400,
+      "code": "InvalidRequest",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-checksum-algorithm", "x-amz-checksum-type"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>The FULL_OBJECT checksum type cannot be used with the sha256 checksum algorithm.</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/checksums.rs#fn test_create_multipart_sha256_full_object_error_shape()", "case": "CreateMultipartUpload SHA256 FULL_OBJECT"}
+    }
+  ]
+}

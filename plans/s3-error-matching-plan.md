@@ -158,6 +158,20 @@ Design status: implementation started; runtime contracts are not yet enforced.
   AccessDenied is absent from the pinned PutObject modeled errors; no other
   operation, explicit-block configuration or multi-invalid-input precedence is
   inferred. Inventory now has 28 identities (27 streaming XML and one empty 304).
+- Added four CreateMultipartUpload InvalidRequest/400 checksum-configuration
+  identities: CRC32 with invalid type INVALID, COMPOSITE without an algorithm,
+  CRC64NVME/COMPOSITE and SHA256/FULL_OBJECT. Each strict AWS shape test passed
+  for authenticated empty-body POST object?uploads into a newly created owned
+  bucket. Independent literal snapshots pin the distinct fixed messages,
+  declaration-bearing XML with HostId but no Resource/argument fields, exact
+  semantic headers and two supplied ID pairs through HTTP conversion. The local
+  dispatcher selects InvalidRequestHostId for these validation causes; constructor
+  contrasts prevent treating Resource-bearing InvalidRequest as a shape alias.
+  These are initiation-time ordinary 400s, not completion or embedded-result
+  channels. InvalidRequest is absent from the pinned CreateMultipartUpload modeled
+  errors. No other algorithm/type combination, body profile, precedence or runtime
+  allowed-error set is inferred. Inventory now has 32 identities (31 streaming
+  XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -503,7 +517,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   InvalidEncryptionAlgorithmError with its echoed ArgumentValue. PutObject default-
   blocked SSE-C AccessDenied also has a cause-specific literal identity and scoped
   strict-status AWS evidence (the oracle permits variable caller-principal text).
-  The three
+  Four CreateMultipartUpload checksum-configuration InvalidRequest shapes have
+  distinct fixed-message literals and scoped strict-400 AWS evidence, separate
+  from completion. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
