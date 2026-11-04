@@ -145,6 +145,19 @@ Design status: implementation started; runtime contracts are not yet enforced.
   The error is absent from the pinned PutObject modeled errors; no missing-algorithm,
   blocked-SSE-C, other-operation or multi-invalid-input precedence is inferred.
   Inventory now has 27 identities (26 streaming XML and one empty 304).
+- Added PutObject default-blocked SSE-C AccessDenied/403, scoped to HTTPS PUT
+  into a newly created owned bucket with AES256 and a valid key/matching MD5.
+  The strict-status AWS shape test passed; its caller-principal text is variable
+  (`{any}`), not an oracle-pinned principal identity or syntax. Literal local
+  snapshots pin the cause-specific Message, supplied principal/action/resource,
+  declaration, no Resource/argument elements, exact semantic headers and two ID
+  pairs through HTTP conversion. Local field escaping preserves Message quotes;
+  empty/marker-shaped fields and generic AccessDenied contrast are constructor
+  evidence only. Authorization-stage attribution follows the local coordinator
+  blocked-encryption check, not an AWS ordering observation or runtime context.
+  AccessDenied is absent from the pinned PutObject modeled errors; no other
+  operation, explicit-block configuration or multi-invalid-input precedence is
+  inferred. Inventory now has 28 identities (27 streaming XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -487,7 +500,10 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   accepts exactly two size-field orders; the local identity remains exact.
   PutObject SSE-C missing-key/missing-key-MD5 shapes also have literal local tests
   and scoped strict-status AWS evidence, as does PutObject SSE-C wrong-algorithm
-  InvalidEncryptionAlgorithmError with its echoed ArgumentValue. The three
+  InvalidEncryptionAlgorithmError with its echoed ArgumentValue. PutObject default-
+  blocked SSE-C AccessDenied also has a cause-specific literal identity and scoped
+  strict-status AWS evidence (the oracle permits variable caller-principal text).
+  The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
