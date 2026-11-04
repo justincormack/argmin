@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "PutObjectSseCMissingKey",
+      "effective_operation": "PutObject",
+      "request_scope": "Authenticated HTTPS PUT to an owned SSE-C-enabled bucket, body secret, customer-algorithm=AES256 and a valid customer-key-md5 for the test key, with customer-key absent",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::MissingSseCustomerKey)",
+      "status": 400,
+      "code": "InvalidArgument",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow", "x-amz-server-side-encryption-customer-algorithm", "x-amz-server-side-encryption-customer-key-md5"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code><Message>Requests specifying Server Side Encryption with Customer provided keys must provide an appropriate secret key.</Message><ArgumentName>x-amz-server-side-encryption</ArgumentName><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/sse_c.rs#fn test_sse_c_missing_key_error_shape()",
+        "case": "PutObject SSE-C missing key"
+      }
+    },
+    {
+      "identity": "PutObjectSseCMissingKeyMd5",
+      "effective_operation": "PutObject",
+      "request_scope": "Authenticated HTTPS PUT to an owned SSE-C-enabled bucket, body secret, customer-algorithm=AES256 and a valid base64 test customer-key, with customer-key-md5 absent",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::MissingSseCustomerKeyMd5)",
+      "status": 400,
+      "code": "InvalidArgument",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow", "x-amz-server-side-encryption-customer-algorithm", "x-amz-server-side-encryption-customer-key-md5"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code><Message>Requests specifying Server Side Encryption with Customer provided keys must provide the client calculated MD5 of the secret key.</Message><ArgumentName>x-amz-server-side-encryption</ArgumentName><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/sse_c.rs#fn test_sse_c_missing_key_md5_error_shape()",
+        "case": "PutObject SSE-C missing key MD5"
+      }
+    }
+  ]
+}

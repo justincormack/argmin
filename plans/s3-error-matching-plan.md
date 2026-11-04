@@ -126,6 +126,15 @@ Design status: implementation started; runtime contracts are not yet enforced.
   generic-vs-detailed field-set distinction, not other profiles or precedence.
   Relevant user/system/redirect AWS checks cover the shared helper correction.
   Inventory now has 24 identities (23 streaming XML shapes and one empty 304).
+- Added distinct PutObject SSE-C missing-key and missing-key-MD5 InvalidArgument/400
+  identities. Both strict AWS shape tests passed for HTTPS requests to SSE-C-enabled
+  owned buckets with AES256 and exactly the scoped key or MD5 header absent. Local
+  snapshots pin full declaration-bearing XML, cause-specific messages, the shared
+  ArgumentName (without ArgumentValue/Resource), semantic headers and supplied IDs.
+  Field-completeness checks complement the constructor snapshots without claiming
+  full parsing, transport/bucket-policy ordering or multi-invalid-input precedence.
+  No blocked-SSE-C, wrong-algorithm, missing-algorithm or other-operation profiles
+  are inferred. Inventory now has 26 identities (25 streaming XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -465,7 +474,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   ListObjectsV2 missing-bucket 404, PutObject oversized-key 400 and GetBucketPolicyStatus
   missing-policy 404 and PutObject website-redirect metadata overflow 400 are
   inventoried with literal local tests and scoped AWS evidence. The metadata oracle
-  accepts exactly two size-field orders; the local identity remains exact. The three
+  accepts exactly two size-field orders; the local identity remains exact.
+  PutObject SSE-C missing-key/missing-key-MD5 shapes also have literal local tests
+  and scoped strict-status AWS evidence. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
