@@ -6,7 +6,10 @@ use aws_sdk_s3::primitives::ByteStream;
 use s3_tests::{
     assert_s3_err_code, delete_all_and_bucket, err_status, raw_object, raw_object_with,
     send_signed_request,
-    shape::{assert_shape, error_response_headers, expected_error, shape, xml_response_headers},
+    shape::{
+        assert_shape, assert_shape_one_of, error_response_headers, expected_error, shape,
+        xml_response_headers,
+    },
     unique_bucket, SendRetryingOperationAborted, CTX,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1237,13 +1240,15 @@ fn test_object_metadata_too_large() {
             b"",
             &[("x-amz-meta-mint-test", oversized.as_str())],
         );
-        assert_shape(
+        assert_shape_one_of(
             "PutObject user metadata too large",
             &response,
-            &shape()
-                .status(400)
-                .headers(error_response_headers())
-                .body(expected_error::metadata_too_large(3009, 2048)),
+            &expected_error::metadata_too_large_alternatives(3009, 2048).map(|body| {
+                shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(body)
+            }),
         );
 
         s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;
@@ -1265,13 +1270,15 @@ fn test_object_system_metadata_too_large() {
             b"",
             &[("Content-Disposition", oversized.as_str())],
         );
-        assert_shape(
+        assert_shape_one_of(
             "PutObject system metadata too large",
             &response,
-            &shape()
-                .status(400)
-                .headers(error_response_headers())
-                .body(expected_error::metadata_too_large(3019, 2048)),
+            &expected_error::metadata_too_large_alternatives(3019, 2048).map(|body| {
+                shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(body)
+            }),
         );
 
         s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;

@@ -111,8 +111,8 @@ by `StringToSignBytes`. Argmin emits a fixed order. The
 by name, require each exactly once and keep the surrounding XML in order.
 
 Repeated oversized user metadata, system metadata and website redirect PUTs
-returned `MaxSizeAllowed` before `Size` in `MetadataTooLarge`. The tests
-pin that order and both values.
+returned `MaxSizeAllowed` before `Size` in `MetadataTooLarge`. Argmin emits
+that order. The tests accept both observed orders and pin both values.
 
 For a lone `x-amz-server-side-encryption-aws-kms-key-id` header, standard
 GET, range GET and part-number GET returned `InvalidArgument` naming the
@@ -223,6 +223,25 @@ cases. Treating malformed client input as a server fault would be the wrong
 contract to preserve. The AWS-backed `s3-tests` coverage for these cases is
 allowed to accept either the live AWS `500` or Argmin's `4xx` response, and this
 should not be treated as a general license to ignore AWS results elsewhere.
+
+### MetadataTooLarge size-field ordering can vary
+
+The PutObject metadata-overflow shape tests historically passed with `Size`
+before `MaxSizeAllowed`. A later website-redirect overflow probe consistently
+returned `MaxSizeAllowed` before `Size`, with the same status, message, values,
+IDs and semantic headers. The cause of this change (for example, rollout or
+backend variation) is not established; neither order is treated as a universal
+AWS guarantee.
+
+The local detailed MetadataTooLarge renderer emits `MaxSizeAllowed` then `Size`,
+pinned by an exact local snapshot. The external user-metadata, Content-Disposition
+system-metadata and website-redirect overflow tests accept exactly two literal
+serializations differing only in the order of those adjacent fields, identically
+for local and AWS endpoints. They still require exactly one of each field, the
+expected values, complete body and semantic headers. This is not general
+order-insensitive XML matching, nor permission to reorder other error fields.
+The renderer inventory records one local identity with two accepted external
+serializations, not a second runtime error kind.
 
 ### Streaming write prepare failures can differ at the transport level
 

@@ -9,7 +9,7 @@ use aws_sdk_s3::types::{
 use s3_tests::{
     assert_s3_err_code, is_retryable_operation_contention, object_url,
     post_object_raw_to_test_endpoint_with_headers, raw_object, raw_object_with,
-    shape::{assert_shape, error_response_headers, expected_error, shape},
+    shape::{assert_shape, assert_shape_one_of, error_response_headers, expected_error, shape},
     sigv4_post_fields_for_credentials, unique_bucket, SendRetryingOperationAborted, CTX,
 };
 use std::time::Duration;
@@ -1012,15 +1012,19 @@ fn test_website_redirect_metadata_too_large_error_shape() {
             b"redirect-too-large-body",
             &[(WEBSITE_REDIRECT_HEADER_NAME, redirect.as_str())],
         );
-        assert_shape(
+        assert_shape_one_of(
             "PutObject website redirect metadata too large",
             &response,
-            &shape().status(400).headers(error_response_headers()).body(
-                expected_error::metadata_too_large(
-                    SYSTEM_METADATA_SIZE_LIMIT + 1,
-                    SYSTEM_METADATA_SIZE_LIMIT,
-                ),
-            ),
+            &expected_error::metadata_too_large_alternatives(
+                SYSTEM_METADATA_SIZE_LIMIT + 1,
+                SYSTEM_METADATA_SIZE_LIMIT,
+            )
+            .map(|body| {
+                shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(body)
+            }),
         );
 
         cleanup_bucket(&bucket).await;

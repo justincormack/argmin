@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "PutObjectWebsiteRedirectMetadataTooLarge",
+      "effective_operation": "PutObject",
+      "request_scope": "Authenticated PUT to an existing bucket, body redirect-too-large-body, with x-amz-website-redirect-location consisting of / followed by 2017 ASCII r bytes; header name plus value total 2049 bytes, exceeding the 2048-byte aggregate system-metadata limit",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::MetadataTooLargeDetailed)",
+      "status": 400,
+      "code": "MetadataTooLarge",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MetadataTooLarge</Code><Message>Your metadata headers exceed the maximum allowed metadata size</Message><MaxSizeAllowed>{{max_size_allowed}}</MaxSizeAllowed><Size>{{size}}</Size><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "accepted_size_field_orders": [["MaxSizeAllowed", "Size"], ["Size", "MaxSizeAllowed"]],
+        "local_size_field_order": ["MaxSizeAllowed", "Size"],
+        "test": "crates/s3-tests/tests/website_redirect.rs#fn test_website_redirect_metadata_too_large_error_shape()",
+        "case": "PutObject website redirect metadata too large"
+      }
+    }
+  ]
+}

@@ -28,6 +28,7 @@ mod checksum_errors_tests;
 mod completion_part_errors_tests;
 mod key_too_long_tests;
 mod malformed_xml_tests;
+mod metadata_too_large_tests;
 mod no_such_bucket_policy_tests;
 mod no_such_bucket_tests;
 mod no_such_upload_tests;

@@ -114,6 +114,18 @@ Design status: implementation started; runtime contracts are not yet enforced.
   pinned model has no errors for this operation, so this is an observed extension,
   not evidence for GetBucketPolicy or broader missing-bucket/authorization profiles.
   Inventory now has 23 identities (22 streaming XML shapes and one empty 304).
+- Added PutObject website-redirect system-metadata overflow MetadataTooLarge/400
+  inventory. AWS probes exposed MaxSizeAllowed-before-Size ordering, unlike the
+  historically passing Size-first expectation. With user approval, corrected the
+  shared detailed renderer to MaxSizeAllowed first and kept the local snapshot
+  exact; the external tests accept only these two adjacent-field orders, with
+  all other body/header details strict. This is one local identity with two accepted
+  external serializations, documented in guides/aws-compatibility.md. The scoped
+  redirect header totals 2049 bytes including its name against a 2048-byte limit;
+  local parser/constructor tests pin this cause, IDs, numeric edges and the
+  generic-vs-detailed field-set distinction, not other profiles or precedence.
+  Relevant user/system/redirect AWS checks cover the shared helper correction.
+  Inventory now has 24 identities (23 streaming XML shapes and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -451,7 +463,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   cause-specific checksum renderers, two UploadPartCopy source-error shapes, and
   GetObject 412/304 XML/headers-only identities and unsatisfiable-range 416, plus
   ListObjectsV2 missing-bucket 404, PutObject oversized-key 400 and GetBucketPolicyStatus
-  missing-policy 404 are inventoried with literal local tests and scoped AWS evidence. The three
+  missing-policy 404 and PutObject website-redirect metadata overflow 400 are
+  inventoried with literal local tests and scoped AWS evidence. The metadata oracle
+  accepts exactly two size-field orders; the local identity remains exact. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.

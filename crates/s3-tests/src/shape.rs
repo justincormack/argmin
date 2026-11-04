@@ -1037,8 +1037,17 @@ pub mod expected_error {
         xml::precondition_failed_error_xml(condition, REQUEST_ID, HOST_ID)
     }
 
-    pub fn metadata_too_large(size: usize, max_size_allowed: usize) -> String {
-        xml::metadata_too_large_error_xml(size, max_size_allowed, REQUEST_ID, HOST_ID)
+    /// Exact accepted serializations of the two size fields; see the
+    /// MetadataTooLarge ordering note in guides/aws-compatibility.md. Keep
+    /// these literals independent of the production renderer.
+    pub fn metadata_too_large_alternatives(size: usize, max_size_allowed: usize) -> [String; 2] {
+        let prefix = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MetadataTooLarge</Code>\
+                      <Message>Your metadata headers exceed the maximum allowed metadata size</Message>";
+        let suffix = "<RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>";
+        [
+            format!("{prefix}<MaxSizeAllowed>{max_size_allowed}</MaxSizeAllowed><Size>{size}</Size>{suffix}"),
+            format!("{prefix}<Size>{size}</Size><MaxSizeAllowed>{max_size_allowed}</MaxSizeAllowed>{suffix}"),
+        ]
     }
 
     pub fn request_header_section_too_large(max_size_allowed: usize) -> String {
@@ -1891,12 +1900,71 @@ mod tests {
              <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
         );
         assert_eq!(
-            expected_error::metadata_too_large(3000, 2048),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MetadataTooLarge</Code>\
-             <Message>Your metadata headers exceed the maximum allowed metadata size</Message>\
-             <MaxSizeAllowed>2048</MaxSizeAllowed><Size>3000</Size>\
-             <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+            expected_error::metadata_too_large_alternatives(3000, 2048),
+            [
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MetadataTooLarge</Code>\
+                 <Message>Your metadata headers exceed the maximum allowed metadata size</Message>\
+                 <MaxSizeAllowed>2048</MaxSizeAllowed><Size>3000</Size>\
+                 <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MetadataTooLarge</Code>\
+                 <Message>Your metadata headers exceed the maximum allowed metadata size</Message>\
+                 <Size>3000</Size><MaxSizeAllowed>2048</MaxSizeAllowed>\
+                 <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>",
+            ]
         );
+    }
+
+    #[test]
+    fn metadata_size_alternatives_accept_only_the_two_exact_orders() {
+        let specs = expected_error::metadata_too_large_alternatives(2049, 2048).map(|body| {
+            shape()
+                .status(400)
+                .headers(error_response_headers())
+                .body(body)
+        });
+        for fields in [
+            "<MaxSizeAllowed>2048</MaxSizeAllowed><Size>2049</Size>",
+            "<Size>2049</Size><MaxSizeAllowed>2048</MaxSizeAllowed>",
+        ] {
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MetadataTooLarge</Code>\
+                 <Message>Your metadata headers exceed the maximum allowed metadata size</Message>\
+                 {fields}<RequestId>{REQUEST_ID}</RequestId><HostId>{HOST_ID}</HostId></Error>"
+            );
+            let make_response = |body: &str| {
+                response(
+                    400,
+                    &[
+                        ("content-type", "application/xml"),
+                        ("x-amz-request-id", REQUEST_ID),
+                        ("x-amz-id-2", HOST_ID),
+                    ],
+                    body,
+                )
+            };
+            assert_shape_one_of("metadata field order", &make_response(&body), &specs);
+            for malformed in [
+                body.replace("<Size>2049</Size>", ""),
+                body.replace("<MaxSizeAllowed>2048</MaxSizeAllowed>", ""),
+                body.replace("<Size>2049</Size>", "<Size>2048</Size>"),
+                body.replace(
+                    "<MaxSizeAllowed>2048</MaxSizeAllowed>",
+                    "<MaxSizeAllowed>2049</MaxSizeAllowed>",
+                ),
+                body.replace("<Size>2049</Size>", "<Size>2049</Size><Size>2049</Size>"),
+                body.replace(
+                    "<MaxSizeAllowed>2048</MaxSizeAllowed>",
+                    "<MaxSizeAllowed>2048</MaxSizeAllowed><MaxSizeAllowed>2048</MaxSizeAllowed>",
+                ),
+                body.replace("</Error>", "<Unexpected/></Error>"),
+                body.replace("Your metadata headers", "Changed metadata headers"),
+                body.replace("<RequestId>", "<Unexpected/><RequestId>"),
+            ] {
+                assert!(specs.iter().all(|spec| spec
+                    .check("invalid metadata", &make_response(&malformed))
+                    .is_err()));
+            }
+        }
     }
 
     #[test]
