@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "CreateBucketMissingNamespaceHeader",
+      "effective_operation": "CreateBucket",
+      "request_scope": "Authenticated CreateBucket PUT for a generated account-regional name with the caller account and endpoint region suffix, x-amz-bucket-namespace absent; body follows the existing regional create helper",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::MissingNamespaceHeader)",
+      "status": 400,
+      "code": "MissingNamespaceHeader",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MissingNamespaceHeader</Code><Message>The requested bucket is an account-regional namespace bucket, but your request is missing the required x-amz-bucket-namespace header.</Message><Header>x-amz-bucket-namespace</Header><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/bucket_crud.rs#fn test_account_regional_name_requires_namespace_header()", "case": "CreateBucket account-regional name without namespace header"}
+    }
+  ]
+}

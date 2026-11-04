@@ -172,6 +172,20 @@ Design status: implementation started; runtime contracts are not yet enforced.
   errors. No other algorithm/type combination, body profile, precedence or runtime
   allowed-error set is inferred. Inventory now has 32 identities (31 streaming
   XML and one empty 304).
+- Added CreateBucket MissingNamespaceHeader/400 for an authenticated create
+  request with an account-regional name using the caller account/endpoint region
+  suffix and no x-amz-bucket-namespace header. The existing oracle's regional
+  create helper supplies the request body; its strict 400/full-body/semantic-header
+  assertion passed on AWS and locally. Independent local literals pin the fixed
+  Message and Header element, declaration, HostId, absence of Resource/HeaderValue
+  and two supplied ID pairs through HTTP conversion. Local streaming/framing is
+  not an AWS observation. The CreateBucket dispatcher calls parse_bucket_namespace,
+  which selects this cause for a recognized account-regional name with the header
+  absent; validation-stage attribution is local inspection, not runtime context or
+  AWS ordering proof. The pinned CreateBucket/service modeled sets lack this
+  specific code, not all errors. Other namespace causes, regions/body profiles,
+  multi-invalid-input precedence and runtime allowed sets remain unassigned.
+  Inventory now has 33 identities (32 streaming XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -519,7 +533,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   strict-status AWS evidence (the oracle permits variable caller-principal text).
   Four CreateMultipartUpload checksum-configuration InvalidRequest shapes have
   distinct fixed-message literals and scoped strict-400 AWS evidence, separate
-  from completion. The three
+  from completion. CreateBucket MissingNamespaceHeader also has an independent
+  fixed Header-bearing literal and scoped strict-400 AWS evidence for the existing
+  account-regional-name/no-header oracle, not the other namespace failures. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
