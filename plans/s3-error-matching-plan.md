@@ -85,6 +85,13 @@ Design status: implementation started; runtime contracts are not yet enforced.
   passed. Local tests pin the generic/explicit 412 constructor alias, condition
   escaping, 304 no-stream/no-body conversion and literal date/ETag preservation,
   without claiming broader PUT/other-condition or unconditional allowed-error sets.
+- Added GetObject unsatisfiable-range InvalidRange/416 with declaration-bearing
+  XML, RangeRequested/ActualObjectSize and no Content-Range or Resource. The strict
+  AWS range shape test passed for bytes=5000-6000 on a ten-byte object. Local
+  snapshots pin full HTTP conversion, field escaping, numeric extremes and
+  non-recursive marker handling; these do not expand parser/request profiles or
+  establish range-versus-condition precedence. Inventory now has 20 identities
+  (19 streaming XML shapes and one empty non-streaming 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -420,8 +427,8 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   missing-partNumber 405, ordinary/completion NoSuchUpload and the three completion
   part-error constructors, the two MalformedXML declaration variants and three
   cause-specific checksum renderers, two UploadPartCopy source-error shapes, and
-  GetObject 412/304 XML/headers-only identities are inventoried with literal local
-  tests and scoped AWS evidence. The three
+  GetObject 412/304 XML/headers-only identities and unsatisfiable-range 416 are
+  inventoried with literal local tests and scoped AWS evidence. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.

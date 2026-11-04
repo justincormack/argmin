@@ -29,6 +29,7 @@ mod completion_part_errors_tests;
 mod malformed_xml_tests;
 mod no_such_upload_tests;
 mod object_conditional_errors_tests;
+mod object_range_errors_tests;
 mod upload_part_copy_errors_tests;
 
 fn inventory(source: &str) -> Value {
