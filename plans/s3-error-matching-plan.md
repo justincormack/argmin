@@ -243,6 +243,22 @@ Design status: implementation started; runtime contracts are not yet enforced.
   The separate S3 Control renderer, missing-Origin/method paths, actual-response
   CORS decoration and runtime enforcement remain outside this slice. Inventory now
   has 40 identities (39 streaming XML and one empty 304).
+- Added PutObject InvalidRedirectLocation/400 for the existing signed PUT oracle
+  with x-amz-website-redirect-location=docs/landing.html, body invalid-relative-body,
+  an existing generated bucket and fixed key invalid-relative. The strict full-body/
+  semantic-header AWS oracle and local endpoint test passed. An independent literal
+  message and body template pin the prefix requirement, declaration, HostId, no
+  Resource or echoed redirect, complete semantic headers and two supplied ID pairs
+  through HTTP conversion. Local reason robustness cases prove Message text
+  escaping (both quote types preserved), injection resistance and opaque marker
+  handling, not additional AWS request profiles. Local parse_request_metadata /
+  parse_website_redirect_location inspection attributes this to validation; neither
+  constructor snapshots nor classification prove dispatch selection, precedence or
+  runtime allowed sets. Streaming/no-Content-Length is local evidence. The specific
+  error is absent from the pinned PutObject/service modeled sets, not proof that
+  PutObject has no modeled errors. Unsupported-scheme, empty/header-byte failures,
+  other operations and runtime enforcement remain unassigned. Inventory now has
+  41 identities (40 streaming XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -601,7 +617,9 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   namespace failures. Three ordinary S3 protocol-only CORS preflight identities
   (missing bucket, no configuration, no origin match) now have distinct literal
   AccessForbidden/403 bodies and scoped strict-status AWS evidence. Other CORS
-  profiles and S3 Control remain unassigned. The three
+  profiles and S3 Control remain unassigned. PutObject InvalidRedirectLocation
+  also has an independent message/body literal and strict-400 AWS evidence for
+  the no-leading-slash relative redirect profile only. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.

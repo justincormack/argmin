@@ -30,6 +30,7 @@ mod cors_preflight_errors_tests;
 mod create_bucket_namespace_suffix_tests;
 mod create_bucket_namespace_tests;
 mod create_multipart_checksum_config_tests;
+mod invalid_redirect_location_tests;
 mod key_too_long_tests;
 mod malformed_xml_tests;
 mod metadata_too_large_tests;

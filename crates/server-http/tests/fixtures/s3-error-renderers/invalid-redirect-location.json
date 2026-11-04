@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "PutObjectInvalidRedirectLocation",
+      "effective_operation": "PutObject",
+      "request_scope": "Signed PutObject to an existing generated bucket and key invalid-relative with body invalid-relative-body and x-amz-website-redirect-location=docs/landing.html (no leading slash)",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidRedirectLocation)",
+      "status": 400,
+      "code": "InvalidRedirectLocation",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-website-redirect-location"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRedirectLocation</Code><Message>{{reason}}</Message><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/website_redirect.rs#fn test_put_object_website_redirect_without_leading_slash_rejected()", "case": "PutObject invalid website redirect"}
+    }
+  ]
+}
