@@ -35,6 +35,7 @@ mod no_such_upload_tests;
 mod object_conditional_errors_tests;
 mod object_range_errors_tests;
 mod sse_c_missing_fields_tests;
+mod sse_c_wrong_algorithm_tests;
 mod upload_part_copy_errors_tests;
 
 fn inventory(source: &str) -> Value {

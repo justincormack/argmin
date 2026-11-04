@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "PutObjectSseCWrongAlgorithm",
+      "effective_operation": "PutObject",
+      "request_scope": "Authenticated HTTPS PUT to an owned SSE-C-enabled bucket, body secret, customer-algorithm=aws:kms with valid base64 test customer-key and matching customer-key-md5",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidEncryptionAlgorithmError)",
+      "status": 400,
+      "code": "InvalidEncryptionAlgorithmError",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow", "x-amz-server-side-encryption-customer-algorithm", "x-amz-server-side-encryption-customer-key-md5"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidEncryptionAlgorithmError</Code><Message>The Encryption request you specified is not valid. Supported value: AES256.</Message><ArgumentName>x-amz-server-side-encryption</ArgumentName><ArgumentValue>{{algorithm}}</ArgumentValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/sse_c.rs#fn test_sse_c_wrong_algorithm_error_shape()",
+        "case": "PutObject SSE-C wrong algorithm"
+      }
+    }
+  ]
+}

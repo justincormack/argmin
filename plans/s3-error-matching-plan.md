@@ -135,6 +135,16 @@ Design status: implementation started; runtime contracts are not yet enforced.
   full parsing, transport/bucket-policy ordering or multi-invalid-input precedence.
   No blocked-SSE-C, wrong-algorithm, missing-algorithm or other-operation profiles
   are inferred. Inventory now has 26 identities (25 streaming XML and one empty 304).
+- Added PutObject SSE-C wrong-algorithm InvalidEncryptionAlgorithmError/400,
+  scoped to HTTPS PUT into an owned SSE-C-enabled bucket with customer-algorithm
+  aws:kms and a valid test key/matching MD5. The strict AWS shape test passed.
+  Independent literal snapshots pin declaration-bearing XML, fixed message,
+  ArgumentName/ArgumentValue, no Resource, full semantic headers and two supplied
+  ID pairs through HTTP conversion. Escaping, empty-value and marker-shaped-value
+  cases are local constructor evidence only, not additional AWS request profiles.
+  The error is absent from the pinned PutObject modeled errors; no missing-algorithm,
+  blocked-SSE-C, other-operation or multi-invalid-input precedence is inferred.
+  Inventory now has 27 identities (26 streaming XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -476,7 +486,8 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   inventoried with literal local tests and scoped AWS evidence. The metadata oracle
   accepts exactly two size-field orders; the local identity remains exact.
   PutObject SSE-C missing-key/missing-key-MD5 shapes also have literal local tests
-  and scoped strict-status AWS evidence. The three
+  and scoped strict-status AWS evidence, as does PutObject SSE-C wrong-algorithm
+  InvalidEncryptionAlgorithmError with its echoed ArgumentValue. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
