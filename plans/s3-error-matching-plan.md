@@ -99,6 +99,14 @@ Design status: implementation started; runtime contracts are not yet enforced.
   and the specific modeled operation/error relationship. Neither shared constructor
   use nor model membership grants other operations/profiles this shape or proves
   precedence. Inventory now has 21 identities (20 streaming XML and one empty 304).
+- Added PutObject oversized-key KeyTooLongError/400 with declaration-bearing XML,
+  decimal Size/MaxSizeAllowed and no Resource or echoed key. The strict AWS shape
+  test passed for a 1025-byte ASCII key and one-byte body. This is a pre-operation
+  route-validation failure associated with a PutObject request, not a selected
+  runtime operation context. Local tests pin the route rejection, full constructor
+  response, numeric edges and the declaration distinction from DeleteObjects;
+  they do not expand Unicode/other-operation profiles or enforce precedence.
+  Inventory now has 22 identities (21 streaming XML shapes and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -435,8 +443,8 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   part-error constructors, the two MalformedXML declaration variants and three
   cause-specific checksum renderers, two UploadPartCopy source-error shapes, and
   GetObject 412/304 XML/headers-only identities and unsatisfiable-range 416, plus
-  ListObjectsV2 missing-bucket 404, are inventoried with literal local tests and
-  scoped AWS evidence. The three
+  ListObjectsV2 missing-bucket 404 and PutObject oversized-key 400, are inventoried
+  with literal local tests and scoped AWS evidence. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.

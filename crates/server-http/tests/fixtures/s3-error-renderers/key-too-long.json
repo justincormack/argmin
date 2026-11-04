@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "PutObjectKeyTooLong",
+      "request_surface": "pre_operation",
+      "request_scope": "Authenticated PUT to an existing bucket with a 1025-byte ASCII key (1025 repetitions of k), body x and no additional headers",
+      "stage_inventory": "routing",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::KeyTooLongError)",
+      "status": 400,
+      "code": "KeyTooLongError",
+      "local_framing": "chunked_xml",
+      "required_headers": {
+        "content-type": "application/xml",
+        "x-amz-request-id": "{{request_id}}",
+        "x-amz-id-2": "{{host_id}}"
+      },
+      "absent_headers": ["retry-after", "allow"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>KeyTooLongError</Code><Message>Your key is too long</Message><Size>{{size}}</Size><MaxSizeAllowed>{{max_size_allowed}}</MaxSizeAllowed><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {
+        "kind": "aws_oracle",
+        "test": "crates/s3-tests/tests/object_crud.rs#fn test_put_object_key_too_long_error_shape()",
+        "case": "PutObject key too long"
+      }
+    }
+  ]
+}
