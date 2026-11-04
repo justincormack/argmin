@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "CreateBucketMismatchedAccountSuffix",
+      "effective_operation": "CreateBucket",
+      "request_scope": "Authenticated CreateBucket PUT with x-amz-bucket-namespace=account-regional for a generated name using the alternate account ID and endpoint region suffix; body follows the regional create helper",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidBucketNamespace)",
+      "status": 400,
+      "code": "InvalidBucketNamespace",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidBucketNamespace</Code><Message>The requested bucket is an account-regional namespace bucket, but the requested AWS Account ID '{{requested_value}}' does not match the caller's AWS Account ID '{{current_value}}'. Specify the caller's AWS Account ID in the bucket name.</Message><BucketNamespace>{{bucket_namespace}}</BucketNamespace><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/bucket_crud.rs#fn test_account_regional_bucket_rejects_mismatched_account_suffix()", "case": "CreateBucket mismatched account-regional account"}
+    },
+    {
+      "identity": "CreateBucketMismatchedRegionSuffix",
+      "effective_operation": "CreateBucket",
+      "request_scope": "Authenticated CreateBucket PUT with x-amz-bucket-namespace=account-regional for a generated name using the caller account ID and wrong region suffix (us-west-2 for us-east-1 endpoint, otherwise us-east-1); body follows the regional create helper",
+      "stage_inventory": "validation",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::error_with_ids(ServerError::InvalidBucketNamespace)",
+      "status": 400,
+      "code": "InvalidBucketNamespace",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidBucketNamespace</Code><Message>The requested bucket is an account-regional namespace bucket, but the requested region '{{requested_value}}' does not match the current region '{{current_value}}'. Specify the targeted region in the bucket name.</Message><BucketNamespace>{{bucket_namespace}}</BucketNamespace><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/bucket_crud.rs#fn test_account_regional_bucket_rejects_mismatched_region_suffix()", "case": "CreateBucket mismatched account-regional region"}
+    }
+  ]
+}

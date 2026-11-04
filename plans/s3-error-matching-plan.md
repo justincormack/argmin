@@ -203,6 +203,26 @@ Design status: implementation started; runtime contracts are not yet enforced.
   Other namespace causes, regions/body profiles, multi-invalid-input precedence
   and runtime allowed sets remain unassigned. Inventory now has 35 identities
   (34 streaming XML and one empty 304).
+- Added two CreateBucket InvalidBucketNamespace/400 identities, for mismatched
+  account and region suffixes with x-amz-bucket-namespace=account-regional. The
+  scoped existing AWS oracles passed strict 400/full-body/semantic-header assertions:
+  generated names use the alternate account/endpoint region for the account case,
+  and caller account/wrong region for the region case, with the regional create-body
+  helper. The two local endpoint tests passed as well. Independent literal
+  snapshots pin the distinct Message templates and echoed BucketNamespace,
+  declaration, HostId, no Resource/Header/HeaderValue, exact semantic headers and
+  two supplied ID pairs through HTTP conversion. Sample account/region/name values
+  are supplied locally, not fixed AWS oracle values or proof of coordinator message
+  composition. Local empty/escaped/marker-shaped inputs are constructor evidence
+  only; this specialized renderer field-escapes both Message and BucketNamespace
+  (double quotes escaped, apostrophes preserved), unlike text-escaping renderers.
+  Validation attribution follows local validate_create_bucket_namespace inspection,
+  not AWS precedence or runtime context/enforcement. InvalidBucketNamespace is
+  specifically absent from the pinned CreateBucket/service modeled errors. The
+  separate cross-account existing/missing-name masking test is not assigned to
+  these profiles; other regions/body profiles, multi-invalid-input precedence and
+  runtime allowed sets remain unassigned. Inventory now has 37 identities
+  (36 streaming XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -555,7 +575,10 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   account-regional-name/no-header oracle. The ordinary-name/account-regional and
   account-regional-name/global InvalidNamespaceHeader causes now have distinct
   Header-only versus Header/HeaderValue literals and scoped strict-400 AWS
-  evidence too; other namespace failures remain unassigned. The three
+  evidence too. Account-suffix and region-suffix InvalidBucketNamespace also have
+  distinct Message/BucketNamespace literals and scoped strict-400 AWS evidence;
+  these do not assign the separate existing/missing-name masking profile or other
+  namespace failures. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
