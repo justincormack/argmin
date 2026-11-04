@@ -107,6 +107,13 @@ Design status: implementation started; runtime contracts are not yet enforced.
   response, numeric edges and the declaration distinction from DeleteObjects;
   they do not expand Unicode/other-operation profiles or enforce precedence.
   Inventory now has 22 identities (21 streaming XML shapes and one empty 304).
+- Added GetBucketPolicyStatus NoSuchBucketPolicy/404 with declaration-bearing XML,
+  BucketName and exact semantic headers, scoped to a newly created owned bucket
+  without a policy. The strict AWS shape test passed. Local HTTP-conversion,
+  supplied-ID, escaping and opaque-marker snapshots complement the oracle; the
+  pinned model has no errors for this operation, so this is an observed extension,
+  not evidence for GetBucketPolicy or broader missing-bucket/authorization profiles.
+  Inventory now has 23 identities (22 streaming XML shapes and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -443,8 +450,8 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   part-error constructors, the two MalformedXML declaration variants and three
   cause-specific checksum renderers, two UploadPartCopy source-error shapes, and
   GetObject 412/304 XML/headers-only identities and unsatisfiable-range 416, plus
-  ListObjectsV2 missing-bucket 404 and PutObject oversized-key 400, are inventoried
-  with literal local tests and scoped AWS evidence. The three
+  ListObjectsV2 missing-bucket 404, PutObject oversized-key 400 and GetBucketPolicyStatus
+  missing-policy 404 are inventoried with literal local tests and scoped AWS evidence. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
