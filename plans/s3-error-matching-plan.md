@@ -6,6 +6,13 @@
 
 Design status: implementation started; runtime contracts are not yet enforced.
 
+**Sequencing revision (approved):** retain the classification,
+Smithy baseline and 41 exact-shape identities, but stop treating additional standalone
+renderer families as the next milestone. The next deliverable is the integrated
+[runtime path milestone](#2-next-milestone-integrated-runtime-path), with inventory
+closure proceeding against the finite checklist below. This revision does not
+implement runtime changes.
+
 ## Progress (2026-10-28)
 
 - Added exhaustive route-to-effective-operation classification, explicit Smithy
@@ -259,10 +266,15 @@ Design status: implementation started; runtime contracts are not yet enforced.
   PutObject has no modeled errors. Unsupported-scheme, empty/header-byte failures,
   other operations and runtime enforcement remain unassigned. Inventory now has
   41 identities (40 streaming XML and one empty 304).
-- Next: extend the exact-renderer inventory beyond these initial error families,
-  including common-protocol and other oracle provenance. Then connect effective identities to the
-  dispatcher-owned context and streaming lifetimes. Classification is not yet
-  consumed by runtime rendering; the baseline does not enforce wire contracts.
+- Approved next milestone: dispatcher-selected context, private stage ownership,
+  closed causes, central mapping and contract-aware rendering on a complete buffered/
+  streaming runtime path, with negative regressions for conditional leaks and
+  contention/overload confusion. Extend snapshots only against the explicit coverage
+  checklist, prioritizing identities consumed by this milestone. The 41 identities
+  measure scoped serialization evidence, not runtime enforcement or a percentage of
+  total errors. Classification currently has no production consumer; public cause-
+  sensitive ServerError construction and raw rendering still permit the original
+  regression classes.
 
 ## Problem
 
@@ -411,11 +423,17 @@ the envelope also carries operation-specific failure-point evidence.
 
 ## Implementation Slices
 
-### 1. Contract And Renderer Inventory
+The sequence below supersedes inventory-first completion of the old slices. Do not
+finish every snapshot before exercising the runtime architecture, and do not land
+unused context/token types as a substitute for an integrated path. All final
+completion criteria still apply to every operation and channel.
 
-- Introduce stable `EffectiveRequestKind`, `SmithyOperationKind`, `ProtocolOnlyOperationKind`,
-  exact-renderer `S3WireErrorKind`, request stage/profile, response-channel, and provenance
-  types.
+### 1. Retained Foundations And Finite Coverage Baseline
+
+- Retain the implemented `EffectiveRequestKind`, `SmithyOperationKind`,
+  `ProtocolOnlyOperationKind`, pinned Smithy baseline/applicability and independent
+  renderer snapshots. Introduce wire identity/profile/channel types with their
+  production consumers in milestone 2, not as standalone scaffolding.
 - Inventory every header/query discriminator, prove each Smithy kind maps one-to-one to a Smithy
   operation, and explicitly classify protocol-only kinds.
 - Inventory current errors and every direct renderer, including streaming preparation and
@@ -424,16 +442,94 @@ the envelope also carries operation-specific failure-point evidence.
 - Add exhaustive tests so a new route or effective request kind cannot omit its classification
   and contract.
 
-### 2. Closed Causes And Stage Envelopes
+### 2. Next Milestone: Integrated Runtime Path
 
-- Introduce the closed internal cause classification and opaque mapped-error envelope.
-- Make cause-sensitive wire kinds constructible only by the central mapper.
-- Mint authoritative private stage tokens at request state transitions and carry the effective
-  request kind and stage through streaming workers and response bodies.
-- Add compile-time/module-boundary tests preventing direct construction of cause-sensitive wire
-  errors or caller-selected stage envelopes.
+**Approved bounded scope:** ordinary PutObject (not CopyObject), both buffered
+request dispatch and streaming PUT preparation/body/finalization, conditional and
+unconditional profiles. Include GetObject's successful streamed response as the
+necessary companion for committed-response lifetime proof: a streaming PUT consumes
+an incoming body but does not by itself exercise a failing outgoing read stream.
+GetObject's contract must cover the selected read path through response termination,
+not just attach a context to a synthetic body. Pre-operation admission/routing
+failures use a separate protocol context; never guess PutObject before classification.
+CopyObject, POST Object and UploadPart remain explicitly pending, not aliases of PUT.
 
-### 3. Contract-Aware Rendering
+Source anchors motivating this scope:
+
+- `dispatch_routed_on_admitted_route` contains buffered PUT validation/execution;
+  `prepare_streaming_put` currently mixes authentication, validation and admission
+  in one `Result<StreamingPutContext, ServerError>`.
+- `finalize_streaming_put` retains `ctx.cond` and storage admission through execution;
+  `serve::error_response` still renders a raw error with no operation/stage context.
+- `S3HyperBody::streaming` moves a ReadHandle to a blocking worker;
+  `poll_frame` forwards worker errors and `drop` records completion/cancellation.
+  These lifetimes must own context, not borrow stack-local dispatcher state.
+
+Deliver this as one coherently integrated change, internally decomposed as needed:
+
+1. The dispatcher consumes `effective_request_kind`, derives conditional facts from
+   the parsed request and selects a closed contract. Distinguish request-body mode
+   from response-body mode; neither is a caller-selected permissive error set.
+2. Stage-owning transitions mint private capabilities for authentication, validation,
+   execution and request-body handling. Separate the currently mixed prepare result
+   at its actual failure points; wrapping its returned ServerError in a stage enum
+   at the final boundary is not authoritative stage evidence.
+3. Migrate reachable contention, exhaustion and conditional failure producers to
+   closed semantic causes with retained diagnostic sources. Only the central mapper
+   constructs cause-sensitive wire identities/envelopes. Do not infer semantic
+   cause from an already selected public code or broad storage/IO catch-all.
+4. Route every failure exit reachable within the scoped paths through the contract
+   boundary, including specialized responses returned as `Ok`. Bring the scoped
+   identities and common auth/protocol failures under explicit provenance. No
+   wildcard permission, blanket legacy-error pass-through, or silent conversion of
+   valid-but-unmigrated S3 errors to 500 may stand in for complete scoped migration.
+   Other operations can retain a visibly isolated legacy boundary temporarily;
+   migrated paths must not reach it or directly construct cause-sensitive errors.
+5. Move owned context through streaming preparation, ingest workers, finalization,
+   rejection/drain, response conversion and outgoing body workers. Commitment is an
+   explicit irreversible transition owned by the response/transport boundary, not
+   inferred from Rust `Ok`, `S3Response::stream`, or first body polling alone.
+   Before commit, use the selected ordinary/headers-only response; after commit,
+   record an abort with context and terminate transport, never render replacement XML.
+6. Preserve wire IDs, HEAD suppression where shared code is touched, CORS enrichment,
+   framing, checksums, unread-body retention, cancellation and cleanup ownership.
+   Error work must not introduce a new durability/concurrency protocol.
+
+Acceptance gates (all required before this milestone is called complete):
+
+- Production entry-to-exit tests use real dispatcher-selected profiles and actual
+  semantic-cause seams, not a manually supplied operation/profile/stage tuple alone.
+  Cover buffered PUT and streaming PUT with and without conditions.
+- Inject a conditional-only cause on an unconditional path: invariant failure in
+  test/debug, fail-closed InternalError plus structured diagnostic in production
+  mode. A conditional profile must still receive its independently pinned permitted
+  result. Profile selection itself is tested against parsed condition headers.
+- Inject metadata contention and capacity/admission exhaustion separately on both
+  body modes at their reachable execution/admission points: exact permitted 409
+  OperationAborted versus 503 SlowDown (including semantic headers), diagnostic
+  causes retained, no interchange or conditional-conflict fallback. Separate
+  pre-operation admission from operation execution rather than fabricating stages.
+- Compile-time/privacy or module-boundary tests reject forged stage capabilities,
+  mapped envelopes and direct cause-sensitive wire construction on migrated paths.
+  A source/structural guard rejects raw-renderer escape routes in those paths.
+- Deterministically coordinate request-worker failures before commit, rejection with
+  unread body, and GET response-worker failure after successful headers and partial
+  delivery. Assert no second status/XML body, correct terminal diagnostics and
+  retained identity/profile through worker completion. Cover successful EOF, client
+  cancellation and drop; use barriers/hooks, not unit-test sleeps.
+- Exercise debug invariant handling and production fail-closed/abort behavior through
+  testable policy seams; do not rely on debug-only panic tests for the production
+  guarantee. Preserve existing AWS compatibility tests; run relevant selected AWS
+  oracles for changed mappings, not the full external suite by default.
+- Require independent review and final fmt → Clippy → full nextest validation using
+  the repository's load/same-user admission gate. Any missing cause/provenance or
+  response-commit ownership evidence is an explicit blocker, not a permissive default.
+
+This proves the chosen runtime path, not all operations or response channels.
+DeleteObjects per-entry and successful-response multipart embedded errors remain
+mandatory later milestones; pre-commit completion constructors do not satisfy them.
+
+### 3. Expand Contract-Aware Rendering Against The Checklist
 
 - Replace every direct rendering exit with the private contract-aware renderer.
 - Give pre-routing failures a separate protocol contract because no operation exists yet.
@@ -445,9 +541,11 @@ the envelope also carries operation-specific failure-point evidence.
   operation cannot return an unrelated public error.
 - Mechanically reject new calls to raw error response constructors outside the rendering module.
 
-### 4. Cause Mapping
+### 4. Complete Cause Mapping Across Remaining Paths
 
-- Centralize contention, conditional, overload, and internal-failure conversions.
+- Extend milestone 2's central contention, conditional, overload and internal-failure
+  conversions to every remaining path; do not defer the first actual mapper until
+  after broad rendering migration.
 - Add table-driven tests for `(effective request kind, stage, request profile, internal cause) ->
   exact renderer identity`.
 - Specifically pin metadata contention as 409 and resource exhaustion as 503 wherever AWS
@@ -486,7 +584,12 @@ renderer are mandatory for every request path.
 - `CopyObject` and `UploadPartCopy` select contracts distinct from their shared HTTP routes.
 - The pinned Smithy comparison and all explicitly annotated extensions are mechanically tested.
 - Every rendering exit, including streaming and committed response bodies, is inventoried and
-  contract-aware.
+  contract-aware. A mechanically checked selector/exit denominator has no unexplained pending
+  S3 entries, stale entries or unclassified raw calls; snapshot totals alone cannot satisfy this.
+- Every authoritative oracle-backed identity has a checked semantic binding to an executed
+  full-shape assertion and explicit request facts, not merely an existing source anchor.
+- DeleteObjects per-entry, successful-response embedded-error and committed-abort channels each
+  have contract/lifetime tests distinct from ordinary and specialized pre-commit XML.
 - Cause-sensitive renderer identities and failure stages cannot be caller-constructed.
 - Conditional errors cannot escape from an unconditional request profile.
 - Resource exhaustion cannot be rendered as ordinary metadata contention, and vice versa.
@@ -580,7 +683,124 @@ Separate-service constructors: `s3_control_*`, `outer_empty_bad_request`, and
 `sts_error`. Keep their service-specific behavior while removing any S3-family
 fallback that loses service provenance. `sts.rs` has its own `into_response` path.
 
-### Remaining first-slice work
+### Finite coverage checklist and closure gate
+
+This checklist separates **serialization evidence**, **runtime migration**, and
+**oracle semantic agreement**. Covered below means only the named scoped snapshot;
+all runtime boundaries in the preceding table are **pending**, including the
+constructors whose serialization is covered. No S3 channel is declared unsupported
+merely because it is not implemented. Separate-service rows are unsupported *by
+this S3 contract's scope*, not unsupported service functionality.
+
+The current 41 identities split into 35 ordinary XML, five specialized pre-commit
+completion XML and one headers-only identity. DeleteObjects item errors, successful-
+response embedded errors and committed aborts have no contract identity proof yet.
+Existing formatter/unit tests elsewhere do not upgrade a row to contract coverage.
+
+#### Renderer/selector worklist
+
+The entries below enumerate the present selector/helper families rather than
+pretending that 41 is a denominator. Symbols are in response.rs/xml.rs unless
+qualified. A grouped row must be split into individually tracked selectors,
+operation/profile/channel assignments and direct call sites by the closure check;
+coverage of one family member never clears the others.
+
+| Family / explicit selector or entrypoint | Serialization evidence now | Outstanding work |
+| --- | --- | --- |
+| `no_such_bucket_error_xml`; `no_such_key_error_xml` | Covered: ListObjectsV2 missing bucket only; pending: missing key/delete marker | Other bucket profiles; ObjectNotFound/DeleteMarkerHit and masking; runtime contracts |
+| `invalid_argument_error_xml`, `_no_decl`, `invalid_part_number_error_xml` | Covered: ordinary/copy missing upload ID and invalid part numbers, PutObject SSE-C missing key/MD5 | InvalidArgumentValue, InvalidSseCustomerKeyMd5, MissingSseCustomerAlgorithm and every other argument/profile assignment |
+| `put_multipart_upload_method_not_allowed_error_xml` | Covered: pre-operation missing partNumber 405 | Protocol context/Allow preservation and runtime guard |
+| `no_such_upload_error_xml`; five `complete_multipart_{no_such_upload,malformed_xml,invalid_part,invalid_part_order,entity_too_small}` constructors/XML helpers | Covered in scoped fixtures | Remaining ordinary operation/profile assignments and all specialized dispatch exits; these are pre-commit 4xx |
+| `error_xml_with_host_id` selector variants | Covered: InvalidRedirectLocation, selected InvalidRequestHostId initiation causes, MalformedXML, SSE-C blocked cause (special inline XML); pending: AnonymousApiAccessDenied, BlockPublicPolicyAccessDenied, generic AccessDenied/ObjectLockProtectedAccessDenied and auth access denial, InvalidPolicyDocument, IncompleteBody, MissingContentLength, MalformedTrailerError, IllegalVersioningConfiguration | Split every variant/profile even when helper/code is shared; close full body/header/provenance and runtime mapping |
+| `error_xml_with_region`; WrongRegion inline shape | Pending | Header-credential region, WrongRegion and region-hint/header behavior |
+| `error_xml_with_bucket_namespace`; `namespace_header_error_xml` | Covered: CreateBucket account/region mismatch, missing namespace header and two namespace-header conflicts | Other name/header/body profiles and validation ownership |
+| `invalid_encryption_algorithm_error_xml` | Covered: PutObject wrong SSE-C algorithm | Other operations/profiles; runtime validation |
+| `no_such_bucket_policy_error_xml`; `no_such_public_access_block_error_xml` | Covered: GetBucketPolicyStatus no policy; pending: public access block | Other policy profiles and missing-configuration contracts |
+| `invalid_range_error_xml`; `upload_part_copy_invalid_range_error_xml` | Covered: GET unsatisfiable range and UploadPartCopy source range | Remaining range/profile assignments and precedence |
+| `precondition_failed_error_xml`; `upload_part_copy_precondition_failed_error_xml`; `precondition_failed_with_ids`; `conditional_request_conflict_error_xml` | Covered: GET If-Match and UploadPartCopy source If-Match; pending: conditional conflict | Conditional/unconditional barriers and mutation profiles; aliases confer no permission |
+| `not_modified` | Covered: GET If-None-Match 304 | Dispatcher-owned profile and headers-only channel enforcement |
+| `key_too_long_error_xml`; `delete_objects_key_too_long_error_xml` | Covered: pre-operation PUT key length; pending: DeleteObjects shape | Route scope and per-entry versus whole-request assignments |
+| `metadata_too_large_error_xml` | Covered: detailed PUT redirect metadata overflow, exact local max-first plus two accepted AWS orders | Generic metadata overflow and remaining request profiles |
+| `request_header_section_too_large_error_xml`; MaxMessageLengthExceeded inline shape | Pending | Size fields, status/headers, operation/protocol profiles |
+| ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Covered: inline CRC32 PutObject BadDigest; pending: other listed selectors | Algorithm/body modes, request-body ownership, diagnostics and exact checksum fields |
+| `complete_multipart_missing_part_checksum_error_xml`; `complete_multipart_checksum_header_invalid_error_xml` | Covered: scoped missing SHA256 part checksum/malformed header bodies | Exact external envelope/channel still unresolved (oracle accepts 400/200); runtime mapping |
+| `complete_multipart_expected_size_header_invalid_error_xml`; `complete_multipart_if_none_match_not_implemented_error_xml`; CompleteMultipartTooManyParts, CompleteMultipartEmptyIfMatch, DeleteObjectEmptyIfMatch | Pending | Distinct messages/fields/profiles and precedence |
+| `malformed_policy_error_xml`; `invalid_tag_error_xml`; InvalidTaggingHeader | Pending | Detail/argument fields and individual operation profiles |
+| `headers_not_signed_error_xml`; `presigned_request_expired_error_xml`; `request_not_yet_valid_error_xml`; `signature_does_not_match_error_xml`; `invalid_access_key_error_xml`; `invalid_token_error_xml`; `expired_token_error_xml` | Pending | UnsignedHeaders, PresignedRequestExpired, RequestNotYetValid, SignatureMismatch, UnknownAccessKey, UnexpectedSecurityToken and ExpiredSessionToken; auth stage and diagnostics |
+| Auth MissingQueryParam/InvalidQueryParam, MalformedAuthComponents/MalformedSignedHeaders, InvalidHeaderCredentialService, DuplicateAuthorizationHeader, MultipleAuthMechanisms; query/scope region/service inline shapes | Pending | Every individual auth selector, request credential mode and semantic header/body field; no common-auth wildcard |
+| HeaderNotImplemented, QueryParameterNotImplemented, InvalidManagedEncryptionReadHeader, InvalidVersionId | Pending | Individual header/query/version profiles and specialized field sets |
+| `invalid_chunk_size_error_xml`; UnsupportedStreamingToken; PresignedStreamingIncompleteBody | Pending | Incoming body failure points, fields and retained preparation context |
+| PostPolicyAccessDenied, PostPolicyConditionAccessDenied, PostObjectNoAccessKeyPresented, PostObjectHeaderAuthUnsupported | Pending | REST POST Object protocol contract, policy/auth distinctions and streamed rejection |
+| `cors_bucket_not_found`, `cors_not_enabled`, `cors_request_not_allowed`; `cors_preflight_error_xml` | Covered: three scoped ordinary S3 OPTIONS cases | Other requested methods/headers/paths, missing Origin/method, dispatcher ownership |
+| `forbidden`, `forbidden_with_ids`; `head_delete_marker_method_not_allowed`, `head_bucket_region_redirect` | Pending | Alias ownership, empty/HEAD suppression, region and delete-marker amendments |
+| `delete_objects` → `delete_objects_result_xml` per-entry serialization | Pending | Item cause/shape mapping, partial success, quiet mode; distinguish whole-request errors |
+| Generic `client_error_response_with_ids` fallback → `error_xml`; wrappers `error`, `error_with_ids`, `client_error_message`, ServerError code/status methods | Pending | Enumerate every fallback ServerError/AuthError member and message/status subcase, including OperationAborted, SlowDown/Retry-After, sanitization and InternalError; eliminate permissive fallback on migrated paths |
+| `s3_response_to_hyper`, S3HyperBody worker / `poll_frame` / `drop` | Pending | Pre-commit construction failures versus committed abort, EOF and cancellation identities/context |
+| Successful-response CompleteMultipartUpload embedded-error renderer | Pending (no corresponding dispatch channel identified) | Establish AWS applicability and implement/validate explicit embedded contract; not cleared by five pre-commit constructors |
+| `s3_control_*`, `s3_control_error_xml`, `s3_control_signature_does_not_match_error_xml`, `outer_empty_bad_request`, `sts_error`, `sts::into_response`; local debug endpoints | Unsupported by S3 contract scope | Preserve dedicated service/protocol provenance and prevent S3 fallback; no claim that these services are unsupported |
+
+#### Mechanical denominator deliverable (pending, alongside milestone 2)
+
+The table is a reviewed worklist, **not yet a mechanically complete denominator**.
+Before reporting a coverage percentage or declaring inventory complete:
+
+1. Produce a deterministic source-derived list of every generic selector arm,
+   including every ServerError/AuthError member routed through wildcard/fallback
+   code/status/message logic; every specialized error constructor and error-bearing
+   success serializer; and every direct rendering/transport exit in mod.rs, serve.rs,
+   response.rs, xml.rs and service-specific adapters. Trace helper callers as well
+   as names: generic success serializers can contain errors. Pin a reviewed baseline
+   of those entries inside this working inventory, without a second plan file.
+2. Join each entry to covered/pending/unsupported status, operation/protocol scope,
+   stage owner, profile, response channel, exact fixture identity, runtime consumer
+   and provenance evidence. Unsupported requires an explicit reason. Expand grouped
+   rows above; no implicit "other errors" bucket can count as covered.
+3. Add a completeness check that rejects new/missing/stale/duplicate entries and
+   unclassified raw constructor/serializer call sites. Prefer exhaustive Rust
+   matching and module privacy; where source scanning is necessary, pin its input
+   scope and test detection with deliberately added selector/call-site examples.
+   Explain macro/generated/indirect-call limitations rather than calling a regex
+   count exhaustive. Update source baseline and inventory in the same change.
+4. Track separate totals for source selectors, rendering exits, scoped identities,
+   runtime-migrated entries and semantic oracle bindings. One helper may produce
+   many identities and one identity may serve several explicitly assigned exits.
+   No closure gate may use the 41 snapshots alone as the denominator.
+
+Do not postpone the integrated path until all pending rows have snapshots. The
+mechanical baseline/guard for its scoped exits is a milestone-2 acceptance gate;
+workspace-wide denominator closure proceeds alongside it, then guards expansion.
+Final completion requires zero unexplained pending S3 entries, all exits migrated,
+and removal of raw access outside the rendering module. Every boundary in the
+preceding boundary table must acquire its own checked exit entries, including
+admission, routing/auth, buffered dispatch, preparation, ingest, rejection/drain,
+finalization, response conversion, per-entry/embedded channels and body termination.
+
+### Provenance strengthening before authoritative contracts
+
+`assert_oracle_case_reference` checks anchor existence only. Passing it does not
+prove the named test still asserts the recorded request profile, status or shape.
+Retain independent literal snapshots, but do not promote anchor integrity to semantic
+agreement. For each contract identity consumed by milestone 2 and subsequent paths:
+
+- Bind a stable structured oracle case ID to explicit request facts, expected
+  status/channel, semantic headers and complete literal shape/approved alternatives.
+  Have the actual integration assertion consume that case declaration and return
+  evidence identifying it; test that inventory bindings and asserted case sets
+  agree exactly, with no stale, missing or unused case. Do not share production
+  formatters as the sole expected value or discard independent literal anchors.
+- Prove the oracle still executes a full shape assertion for that case; test that
+  changing a declared profile/status/field or removing the assertion breaks the
+  binding check. Request construction must agree with the declared facts; mere
+  shared metadata beside unrelated request code is insufficient. Keep genuinely
+  dynamic captures separate from fixed semantic facts.
+- Record selected local/AWS runs and accepted variations, including the bounded
+  MetadataTooLarge ordering exception. A source check cannot prove a fresh AWS
+  observation; distinguish static binding, last observed run and unobserved cases.
+- Split 400/200 completion alternatives into observed channel evidence before
+  assigning runtime embedded-error applicability. Until then their body evidence
+  stays qualified; stage, transport framing and precedence require separate proof.
+
+### Retained evidence and remaining work
 
 - Done: pinned Smithy source, generated operation/error manifest, offline
   regeneration, source hash and independent Rust consistency tests. Model membership
@@ -623,8 +843,11 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
-- Connect classification to dispatcher-selected execution context and streaming
-  lifetimes. The initial classification API is not yet runtime enforcement.
+- **Next:** implement milestone 2's
+  integrated PutObject buffered/streaming path and GetObject committed-body companion.
+  Do not schedule another standalone ordinary-renderer family as the default next
+  deliverable. Grow required snapshots/provenance alongside runtime consumers and
+  close the finite coverage checklist in parallel.
 - Introduce stage/profile/channel types together with their first actual consumers;
   do not add unused placeholder types or claim caller-supplied enums prove stages.
 - Mechanically guard raw constructor access once all exits have been migrated.
