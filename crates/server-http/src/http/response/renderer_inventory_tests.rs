@@ -26,6 +26,7 @@ const MISSING_PART_NUMBER: &str =
 
 mod checksum_errors_tests;
 mod completion_part_errors_tests;
+mod cors_preflight_errors_tests;
 mod create_bucket_namespace_suffix_tests;
 mod create_bucket_namespace_tests;
 mod create_multipart_checksum_config_tests;

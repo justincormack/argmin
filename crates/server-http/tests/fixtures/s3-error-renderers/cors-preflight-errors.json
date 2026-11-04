@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "renderers": [
+    {
+      "identity": "CorsPreflightBucketNotFound",
+      "effective_operation": "CorsPreflight",
+      "request_scope": "Unsigned bucket OPTIONS with Origin=https://example.com and Access-Control-Request-Method=GET for a generated missing alternate-account account-regional name",
+      "stage_inventory": "protocol_preflight",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::cors_bucket_not_found",
+      "status": 403,
+      "code": "AccessForbidden",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region", "access-control-allow-origin", "access-control-allow-methods"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: Bucket not found</Message><Method>{{method}}</Method><ResourceType>BUCKET</ResourceType><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/cors.rs#fn test_cross_account_regional_bucket_cors_preflight_reveals_existence()", "case": "CORS preflight for missing foreign account-regional bucket"}
+    },
+    {
+      "identity": "CorsPreflightNotEnabled",
+      "effective_operation": "CorsPreflight",
+      "request_scope": "Unsigned bucket OPTIONS with Origin=https://example.com and Access-Control-Request-Method=GET for an existing alternate-account account-regional bucket without CORS configuration",
+      "stage_inventory": "protocol_preflight",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::cors_not_enabled",
+      "status": 403,
+      "code": "AccessForbidden",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region", "access-control-allow-origin", "access-control-allow-methods"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: CORS is not enabled for this bucket.</Message><Method>{{method}}</Method><ResourceType>BUCKET</ResourceType><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/cors.rs#fn test_cross_account_regional_bucket_cors_preflight_reveals_existence()", "case": "CORS preflight for existing foreign account-regional bucket"}
+    },
+    {
+      "identity": "CorsPreflightRequestNotAllowed",
+      "effective_operation": "CorsPreflight",
+      "request_scope": "Unsigned bucket OPTIONS with Origin=http://other.com and Access-Control-Request-Method=GET against a bucket configured to allow http://example.com and GET; converged no-origin-match response",
+      "stage_inventory": "protocol_preflight",
+      "response_channel": "ordinary_xml",
+      "renderer_entrypoint": "S3Response::cors_request_not_allowed",
+      "status": 403,
+      "code": "AccessForbidden",
+      "local_framing": "chunked_xml",
+      "required_headers": {"content-type": "application/xml", "x-amz-request-id": "{{request_id}}", "x-amz-id-2": "{{host_id}}"},
+      "absent_headers": ["retry-after", "allow", "x-amz-bucket-region", "access-control-allow-origin", "access-control-allow-methods"],
+      "local_absent_headers": ["content-length"],
+      "body_template": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessForbidden</Code><Message>CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.</Message><Method>{{method}}</Method><ResourceType>BUCKET</ResourceType><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",
+      "provenance": {"kind": "aws_oracle", "test": "crates/s3-tests/tests/cors.rs#fn test_cors_preflight_no_match()", "case": "non-matching CORS preflight"}
+    }
+  ]
+}

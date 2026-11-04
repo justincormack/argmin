@@ -223,6 +223,26 @@ Design status: implementation started; runtime contracts are not yet enforced.
   these profiles; other regions/body profiles, multi-invalid-input precedence and
   runtime allowed sets remain unassigned. Inventory now has 37 identities
   (36 streaming XML and one empty 304).
+- Added three ordinary S3 protocol-only CorsPreflight AccessForbidden/403
+  identities: missing bucket, CORS not enabled, and request not allowed. Independent
+  complete literals pin each fixed Message (including AWS's `evalution` spelling),
+  Method, ResourceType=BUCKET, declaration, HostId, no Resource, complete semantic
+  headers and two supplied ID pairs through HTTP conversion. The existing scoped
+  AWS oracles and local endpoint tests passed: unsigned bucket OPTIONS with
+  Origin=https://example.com and requested GET for existing/missing alternate-account
+  account-regional names, and Origin=http://other.com/requested GET against a bucket
+  allowing http://example.com/GET for the converged no-origin-match case. These
+  are not evidence for every no-rule-match cause, other requested methods, object
+  paths, other naming/existence profiles, or absent required headers. Empty,
+  escaped and marker-shaped Method values and PUT are local constructor evidence
+  only; Method uses field escaping (double quotes escaped, apostrophes preserved).
+  Streaming/no-Content-Length remains local evidence. Local handle_options_request
+  branch inspection attributes these constructors to protocol preflight; snapshots
+  and classification do not prove dispatch selection, precedence or runtime allowed
+  sets. CorsPreflight is protocol-only, not an empty Smithy operation error set.
+  The separate S3 Control renderer, missing-Origin/method paths, actual-response
+  CORS decoration and runtime enforcement remain outside this slice. Inventory now
+  has 40 identities (39 streaming XML and one empty 304).
 - Next: extend the exact-renderer inventory beyond these initial error families,
   including common-protocol and other oracle provenance. Then connect effective identities to the
   dispatcher-owned context and streaming lifetimes. Classification is not yet
@@ -578,7 +598,10 @@ fallback that loses service provenance. `sts.rs` has its own `into_response` pat
   evidence too. Account-suffix and region-suffix InvalidBucketNamespace also have
   distinct Message/BucketNamespace literals and scoped strict-400 AWS evidence;
   these do not assign the separate existing/missing-name masking profile or other
-  namespace failures. The three
+  namespace failures. Three ordinary S3 protocol-only CORS preflight identities
+  (missing bucket, no configuration, no origin match) now have distinct literal
+  AccessForbidden/403 bodies and scoped strict-status AWS evidence. Other CORS
+  profiles and S3 Control remain unassigned. The three
   part-error and two completion-checksum oracle
   assertions accept 400/200 envelopes and do not prove channel identity. Remaining
   renderers are not yet covered.
