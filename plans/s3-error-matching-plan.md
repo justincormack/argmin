@@ -409,14 +409,20 @@ The centralized mapping contract initially covers these important internal cause
 
 | Internal cause | Public result |
 | --- | --- |
-| metadata command or ordinary request contention | `OperationAborted`/409 |
-| overlapping conditional mutation | operation-specific `ConditionalRequestConflict`/409 or `PreconditionFailed`/412 |
-| capacity or admission resource exhaustion | `SlowDown`/503 |
-| failed request precondition | `PreconditionFailed`/412 |
+| admission, queue, lock, capacity, or bounded retry-work exhaustion attributable to pressure | `SlowDown`/503, not a conflict merely because the internal class says metadata contention |
+| positively identified conflicting conditional mutation | `ConditionalRequestConflict`/409 where the operation-specific contract supports that cause; condition headers alone are insufficient |
+| positively identified resource conflict supported by an operation-specific OperationAborted contract | `OperationAborted`/409; neither a non-timeout internal conflict nor the operation name alone establishes this cause |
+| evaluated false request precondition | `PreconditionFailed`/412, distinct from a conflicting conditional mutation |
+| publication uncertainty or irrevocable/dependency-convergence failure | preserve exact-command recovery, reservations and cleanup ownership; retain the existing protocol's `InternalError`/500 policy pending a separate correctness decision, not a generic timeout-to-503 override |
 | corruption, invariant, unclassified transport, database, or storage failure | `InternalError`/500 |
 
-Mappings may be operation- and stage-specific where AWS behavior differs. Internal callers
-return closed semantic causes; they cannot construct `SlowDown`, `OperationAborted`, or a
+Apply the distinctions and evidence limits in the [S3 error handling guide](../guides/s3-error-handling.md).
+A stale snapshot or optimistic-validation miss may require internal retry/reinspection rather
+than a public conflict. Do not manufacture OperationAborted for ordinary PutObject or require
+condition headers for an operation-specific OperationAborted contract such as tagging. A 500
+neither prevents client retries nor guarantees no mutation; retryability does not establish
+publication knowledge. Mappings may be operation- and stage-specific where AWS behavior differs.
+Internal callers return closed semantic causes; they cannot construct `SlowDown`, `OperationAborted`, or a
 conditional renderer directly. The mapper preserves its diagnostic cause so tests can verify
 the cause, authoritative stage, and final wire result. Tests assert exact precedence only when
 the envelope also carries operation-specific failure-point evidence.
@@ -474,10 +480,13 @@ Deliver this as one coherently integrated change, internally decomposed as neede
    execution and request-body handling. Separate the currently mixed prepare result
    at its actual failure points; wrapping its returned ServerError in a stage enum
    at the final boundary is not authoritative stage evidence.
-3. Migrate reachable contention, exhaustion and conditional failure producers to
-   closed semantic causes with retained diagnostic sources. Only the central mapper
-   constructs cause-sensitive wire identities/envelopes. Do not infer semantic
-   cause from an already selected public code or broad storage/IO catch-all.
+3. Migrate reachable pressure, semantic conflict, failed-precondition and publication-
+   uncertainty producers to distinct closed semantic causes with retained diagnostic
+   sources and outcome knowledge. Only the central mapper constructs cause-sensitive
+   wire identities/envelopes. Do not infer semantic cause from an already selected
+   public code, broad metadata-contention class or storage/IO catch-all. Preserve
+   recovery ownership and the existing uncertainty policy; a status mapping is not
+   a storage-protocol fix.
 4. Route every failure exit reachable within the scoped paths through the contract
    boundary, including specialized responses returned as `Ok`. Bring the scoped
    identities and common auth/protocol failures under explicit provenance. No
@@ -504,11 +513,26 @@ Acceptance gates (all required before this milestone is called complete):
   test/debug, fail-closed InternalError plus structured diagnostic in production
   mode. A conditional profile must still receive its independently pinned permitted
   result. Profile selection itself is tested against parsed condition headers.
-- Inject metadata contention and capacity/admission exhaustion separately on both
-  body modes at their reachable execution/admission points: exact permitted 409
-  OperationAborted versus 503 SlowDown (including semantic headers), diagnostic
-  causes retained, no interchange or conditional-conflict fallback. Separate
-  pre-operation admission from operation execution rather than fabricating stages.
+- On buffered and streaming PUT, deterministically exercise positively identified
+  conflicting conditional mutation, evaluated false preconditions, and unrelated
+  pressure at their reachable execution/admission points. Assert the operation-
+  specific 409 ConditionalRequestConflict, 412 PreconditionFailed and 503 SlowDown
+  identities (including semantic headers) with diagnostic causes retained. Pressure
+  includes admission/capacity and lock/retry-work exhaustion, including producers
+  previously grouped as metadata contention. Condition headers must not turn
+  unrelated pressure into a conditional conflict. Separate pre-operation admission
+  from operation execution rather than fabricating stages.
+- Separately exercise publication uncertainty on both PUT body modes through the
+  real recovery owner. Assert retained exact-command recovery, reservations and
+  cleanup ownership, the existing protocol's outcome-unconfirmed InternalError
+  policy, and confirmed publication's committed result. Neither 409 nor 503 may
+  erase outcome knowledge or replace recovery; 500 is not a no-mutation or no-retry
+  guarantee. Any proposed uncertainty-policy change needs a separate correctness
+  decision, not an acceptance-test expectation changed in isolation.
+- Require OperationAborted only for a positively identified semantic cause supported
+  by the effective operation's contract. Do not introduce an ordinary PutObject
+  producer to satisfy this gate, infer 409 from non-timeout conflict alone, or
+  reuse tagging's documented contract as permission for PUT.
 - Compile-time/privacy or module-boundary tests reject forged stage capabilities,
   mapped envelopes and direct cause-sensitive wire construction on migrated paths.
   A source/structural guard rejects raw-renderer escape routes in those paths.
@@ -543,13 +567,21 @@ mandatory later milestones; pre-commit completion constructors do not satisfy th
 
 ### 4. Complete Cause Mapping Across Remaining Paths
 
-- Extend milestone 2's central contention, conditional, overload and internal-failure
-  conversions to every remaining path; do not defer the first actual mapper until
-  after broad rendering migration.
+- Extend milestone 2's central pressure, semantic-conflict, failed-precondition,
+  publication-uncertainty and internal-failure conversions to every remaining path;
+  do not defer the first actual mapper until after broad rendering migration.
 - Add table-driven tests for `(effective request kind, stage, request profile, internal cause) ->
   exact renderer identity`.
-- Specifically pin metadata contention as 409 and resource exhaustion as 503 wherever AWS
-  permits those outcomes.
+- For every remaining producer, distinguish pressure (503 SlowDown), positively
+  identified conditional conflict (operation-specific 409 ConditionalRequestConflict),
+  evaluated false precondition (412), and publication uncertainty with preserved
+  recovery ownership and the existing protocol policy. Broad metadata contention
+  and non-timeout failure are not public semantic causes.
+- Require 409 OperationAborted only where an operation-specific contract supports
+  the positively identified semantic cause; documented tagging applicability does
+  not require condition headers or a manufactured failure. Test full request paths,
+  including internal retries/reinspection, rather than inferring client-visible
+  behavior from an immediate mapper input.
 
 ### 5. Operation-Specific Precedence
 
@@ -592,7 +624,11 @@ renderer are mandatory for every request path.
   have contract/lifetime tests distinct from ordinary and specialized pre-commit XML.
 - Cause-sensitive renderer identities and failure stages cannot be caller-constructed.
 - Conditional errors cannot escape from an unconditional request profile.
-- Resource exhaustion cannot be rendered as ordinary metadata contention, and vice versa.
+- Pressure cannot be rendered as semantic conflict merely because of metadata-contention
+  classification or condition headers. Positively identified conditional conflict, false
+  preconditions and publication uncertainty have distinct full-path tests; recovery ownership
+  and outcome knowledge survive mapping. OperationAborted requires an operation-specific
+  contract supporting the semantic cause, not merely a non-timeout conflict.
 - Errors are checked against their authoritative coarse stage and exact renderer shape,
   including XML/header differences.
 - Same-stage AWS precedence remains pinned by oracle matrices and is runtime-enforced only where

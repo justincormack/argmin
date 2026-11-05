@@ -9,10 +9,10 @@ implemented. It does not itself change any wire response or storage protocol.
 
 The implementation audit below is against commit
 `6d52997b54caf3c213a9f6df6c06390c7ac103fc`. The
-[S3 error matching plan](../plans/s3-error-matching-plan.md) tracks runtime migration;
-its broad metadata-contention-to-409 rule and milestone-2 409 acceptance gate need
-reconciliation with the more precise distinctions here. Do not treat either as
-proof that all existing contention classifications mean the same thing.
+[S3 error matching plan](../plans/s3-error-matching-plan.md) tracks runtime migration
+using the cause-sensitive distinctions here: pressure, positively identified
+semantic conflict, and publication uncertainty require separate evidence and tests.
+Existing contention classifications do not prove that these causes are equivalent.
 
 ## Evidence And Its Limits
 
@@ -172,9 +172,15 @@ transient, and non-retryable failures.
    I/O or database errors congestion merely to make them 503.
 5. **Outcome knowledge and transport commitment remain separate:** a timeout alone
    does not prove a mutation was not applied. Preserve exact-command recovery,
-   reservations, cleanup ownership, and publication state. A successful committed
-   response cannot be replaced with new XML; outgoing stream failure terminates
-   transport with diagnostics instead.
+   reservations, cleanup ownership, and publication state. An ordinary committed
+   response-body failure, such as a failed GET body, cannot replace the status or
+   append a new S3 error document; terminate transport with diagnostics instead.
+   An operation-defined embedded-error channel is different:
+   [CompleteMultipartUpload][complete-multipart] can send HTTP 200 headers before
+   processing finishes, then report an error in that response body. Such an error
+   uses the operation's explicit embedded-error contract and renderer, not a
+   replacement response or an ordinary stream-abort mapping. Committing successful
+   HTTP headers does not necessarily commit a successful operation result.
 
 ### Publication Uncertainty Is A Separate Correctness Constraint
 
@@ -182,6 +188,15 @@ The [metadata command protocol](metadata-command-stream.md) currently requires
 outcome-unconfirmed and certain irrevocable/dependency-convergence failures to
 remain internal errors, not SlowDown. Confirmed publication returns its committed
 result; deferred cleanup must not replace it with an error.
+
+Unknown mutation outcome is not evidence of a conflict and must not select either
+409 error. Distinguish uncertainty about whether our command applied from inability
+to inspect the latest state after our command was safely abandoned. The former
+requires exact-command confirmation and, if unresolved, InternalError with recovery
+ownership retained. The latter can preserve an already established
+ConditionalRequestConflict when the operation’s retry budget expires. The mapper
+therefore needs both the semantic cause and publication knowledge; neither a timeout
+nor the presence of condition headers establishes them.
 
 Do not implement the timeout policy by overriding those states in a generic error
 mapper. Where a timeout crosses this boundary, preserve the existing recovery
@@ -244,8 +259,8 @@ that the entire request avoided budget exhaustion.
 
 ## Follow-Up Work, Not Implemented By This Guide
 
-- Reconcile the matching plan's broad 409 rule/gate with this cause-sensitive policy.
-  Do not invent an ordinary PutObject OperationAborted producer to meet a test gate.
+- Implement the matching plan's cause-sensitive requirements without inventing an
+  ordinary PutObject OperationAborted producer to meet a test gate.
 - Separate timeout/pressure, resource conflict, stale snapshot requiring
   reinspection, conditional mutation conflict, and publication uncertainty before
   any conversion discards that provenance.
@@ -263,6 +278,7 @@ that the entire request avoided budget exhaustion.
 [error-catalogue]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html
 [performance]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html
 [put-object]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html
+[complete-multipart]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 [conditional-writes]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 [object-tagging]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectTagging.html
 [bucket-tagging]: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketTagging.html
