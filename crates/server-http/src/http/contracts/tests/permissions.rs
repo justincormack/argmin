@@ -102,6 +102,23 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         client_hash: String::new(),
         server_hash: String::new(),
     }];
+    // These denials originate in PUT coordinator authorization, not generic
+    // route admission or GET authorization.
+    let write_authorization = [
+        E::AccessControlListNotSupported,
+        E::SseCBlockedAccessDenied {
+            requester_principal: String::new(),
+            action: "s3:PutObject".into(),
+            resource: String::new(),
+        },
+    ];
+    let object_lock_protection = [E::ObjectLockProtectedAccessDenied];
+    let common_authorization = [
+        E::AccessDenied,
+        E::BucketNotFound {
+            name: String::new(),
+        },
+    ];
     let legacy_aliases = [
         E::BadDigest,
         E::MetadataTooLarge,
@@ -183,6 +200,12 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                         payload_hash.as_slice(),
                         (!streaming && stage == Authentication)
                             || (streaming && stage == RequestBody),
+                    ),
+                    (write_authorization.as_slice(), put && stage == Execution),
+                    (object_lock_protection.as_slice(), false),
+                    (
+                        common_authorization.as_slice(),
+                        matches!(stage, Admission | Execution),
                     ),
                     (legacy_aliases.as_slice(), false),
                 ] {

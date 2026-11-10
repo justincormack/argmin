@@ -357,11 +357,17 @@ impl Contract {
             }
             E::Auth(_) => stage == Stage::Authentication,
             E::WrongRegion { .. } => matches!(stage, Stage::Authentication | Stage::Admission),
-            E::AccessDenied
-            | E::SseCBlockedAccessDenied { .. }
-            | E::ObjectLockProtectedAccessDenied
-            | E::AccessControlListNotSupported
-            | E::BucketNotFound { .. } => matches!(stage, Stage::Execution | Stage::Admission),
+            E::AccessDenied | E::BucketNotFound { .. } => {
+                matches!(stage, Stage::Execution | Stage::Admission)
+            }
+            // Write authorization runs inside coordinator execution for both
+            // buffered PUT and streaming preparation, never route admission.
+            E::SseCBlockedAccessDenied { .. } | E::AccessControlListNotSupported => {
+                stage == Stage::Execution && matches!(self.profile, Profile::Put { .. })
+            }
+            // Retention updates and protected deletes are separate operations;
+            // neither ordinary PUT nor GET produces this specialized denial.
+            E::ObjectLockProtectedAccessDenied => false,
             // Only buffered authentication verifies the complete payload;
             // streaming PUT verifies it incrementally at RequestBody.
             E::XAmzContentSHA256Mismatch { .. } => {

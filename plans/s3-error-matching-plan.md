@@ -575,6 +575,16 @@ GET Execution: production policy returns literal opaque 500 XML while retaining 
 original source, not a sealed unrelated 400. This is local contract evidence, not a new
 AWS behavior claim or broader operation-channel completion.
 
+The adjacent specialized authorization group is also separated from generic
+AccessDenied/NoSuchBucket: ACL-not-supported and SSE-C-blocked denials originate in
+PUT coordinator authorization (Execution for both body modes), not GET or route
+Admission. Object-lock protection originates in retention updates/protected deletes,
+not ordinary PUT/GET, and is rejected by these contracts. The stage/profile matrix
+pins both the specialized restrictions and unchanged generic authorization permissions;
+the GET socket rejection regression includes all three specialized sources and checks
+literal opaque 500 XML with original source retention. This closes a remaining
+permission gap, not a regression introduced by the validation-group correction.
+
 Pre-operation intake now has a neutral checked Protocol context with bounded sources:
 Routing admits the actual S3 router's invalid bucket/key/URI/request/method errors;
 RequestParsing admits request-construction InvalidRequest; RequestBody admits buffered
@@ -1273,7 +1283,7 @@ The workspace-wide denominator below remains a separate incomplete worklist.
     },
     "crates/server-http/src/http/contracts/mod.rs::permits#1": {
       "render_calls": [],
-      "tokens_sha256": "5afe7b408c8e26bb8ed0aabd472d2ec78bc06493648470f59016dab2bffc15bb"
+      "tokens_sha256": "28d479db85787c8706328daec77e897937c9351c5f1696a7cf71c8f5e808707f"
     },
     "crates/server-http/src/http/contracts/mod.rs::prepare_streaming#1": {
       "render_calls": [],
@@ -1781,7 +1791,7 @@ The workspace-wide denominator below remains a separate incomplete worklist.
     "crates/server-http/src/http/contracts/mapped.rs": "436d61e1c5f0802b1c716ea57ac197ab9db277de5b76843f34e944327feee22b",
     "crates/server-http/src/http/contracts/mapped/conversion.rs": "153b668c59da731e410c1e56350c9908de451590add2697367cb17144be35527",
     "crates/server-http/src/http/contracts/mapped/shape.rs": "77281303327b12ae4074ef308ca9dc74b379251dfb24e8f54a7e3e8f9bf0c757",
-    "crates/server-http/src/http/contracts/mod.rs": "498f4c51485329a797acbe948dcde5ae4adcd3c977f00a4a2e99e353f49400ce",
+    "crates/server-http/src/http/contracts/mod.rs": "5877836d4a1b334f68a5d52db8ee18421936f7155673701baec26cb665b3c3a1",
     "crates/server-http/src/http/contracts/streaming.rs": "c10418815d8f303ccc656d62bab39b278d9c7c60574c7dd64721b864857e2063",
     "crates/server-http/src/http/contracts/transport.rs": "f1a91a13c16205b31c7fdf28ddcdcf453b81bc7067c215fceafd646d604fa37c",
     "crates/server-http/src/http/contracts/transport/tests.rs": "0ddfcd37bad95626cd19669bf3606694fe232ec67399813c3c37d8736ba161ac",

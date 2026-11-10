@@ -196,6 +196,16 @@ async fn scoped_get_rejects_unrelated_operation_and_wrong_stage_sources() {
         ServerError::InvalidTaggingHeader {
             value: "private tags".into(),
         },
+        // Specialized write authorization is not generic GET access denial.
+        ServerError::AccessControlListNotSupported,
+        ServerError::SseCBlockedAccessDenied {
+            requester_principal: "private principal".into(),
+            action: "s3:PutObject".into(),
+            resource: "private resource".into(),
+        },
+        // Object-lock protection belongs to retention updates/deletes, not GET
+        // (or ordinary PUT, which creates a new version).
+        ServerError::ObjectLockProtectedAccessDenied,
         // SSE-C parsing is valid for GET validation, but not execution.
         ServerError::MissingSseCustomerKey,
         ServerError::InvalidVersionId {
