@@ -175,6 +175,59 @@ async fn scoped_raw_precondition_with_real_condition_headers_fails_closed_in_pro
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scoped_get_rejects_unrelated_operation_and_wrong_stage_sources() {
+    const HOST_ID: &str = "contract-unrelated-source";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    create_test_bucket(&frontend, "contract-bucket");
+    put_test_object(&frontend, "contract-bucket", "key", b"conditional payload");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
+        let _ = tx.send(observation);
+    });
+    observer.use_production_policy();
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    for error in [
+        // Write metadata errors must never escape a GET contract.
+        ServerError::InvalidRedirectLocation {
+            reason: "private redirect".into(),
+        },
+        ServerError::InvalidTaggingHeader {
+            value: "private tags".into(),
+        },
+        // SSE-C parsing is valid for GET validation, but not execution.
+        ServerError::MissingSseCustomerKey,
+        ServerError::InvalidVersionId {
+            argument_name: "versionId".into(),
+            argument_value: "private version".into(),
+        },
+    ] {
+        let source_code = error.s3_error_code();
+        let source = Arc::new(error);
+        observer.replace_next_execution_source(Arc::clone(&source));
+        let raw = send_raw_http_request(
+            &addr,
+            &contract_signed_get(&addr, &[("if-match", "\"wrong-etag\"")]),
+            b"",
+        );
+        assert_contract_opaque_invariant(&ContractWireResponse::from_wire(&raw), HOST_ID);
+        let observation = rx.try_recv().expect("rejected execution source mapping");
+        assert_eq!(observation.profile, "Get { conditional: true }");
+        assert_eq!(observation.stage, "Execution");
+        assert_eq!(observation.identity, "InvariantInternal");
+        assert_eq!(observation.channel, "OrdinaryXml");
+        assert_eq!(observation.wire_status, 500);
+        assert_eq!(observation.source_code, source_code);
+        assert!(std::sync::Weak::ptr_eq(
+            &observation.source,
+            &Arc::downgrade(&source)
+        ));
+        assert!(!observation.evaluation_matches);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scoped_evaluation_from_another_request_cannot_borrow_current_dispatcher_context() {
     const HOST_ID: &str = "contract-replayed-condition";
     let tmp = test_util::tempdir();

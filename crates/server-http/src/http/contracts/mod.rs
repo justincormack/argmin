@@ -19,6 +19,9 @@ use server_core::error::ExecutionCause;
 mod buffered;
 mod execution;
 mod mapped;
+#[cfg(test)]
+#[path = "tests/permissions.rs"]
+mod permission_tests;
 mod streaming;
 #[cfg(test)]
 mod structure_tests;
@@ -359,43 +362,109 @@ impl Contract {
             | E::ObjectLockProtectedAccessDenied
             | E::AccessControlListNotSupported
             | E::BucketNotFound { .. } => matches!(stage, Stage::Execution | Stage::Admission),
-            E::InvalidRequest { .. }
-            | E::InvalidRequestHostId { .. }
-            | E::InvalidArgument { .. }
-            | E::InvalidArgumentValue { .. }
-            | E::InvalidManagedEncryptionReadHeader { .. }
-            | E::InvalidVersionId { .. }
-            | E::DuplicateChecksumHeader { .. }
-            | E::InvalidRedirectLocation { .. }
-            | E::InvalidTag { .. }
-            | E::InvalidTaggingHeader { .. }
-            | E::InvalidSseCustomerKeyMd5
+            // Only buffered authentication verifies the complete payload;
+            // streaming PUT verifies it incrementally at RequestBody.
+            E::XAmzContentSHA256Mismatch { .. } => {
+                (stage == Stage::Authentication
+                    && !matches!(
+                        self.profile,
+                        Profile::Put {
+                            body: BodyMode::Streaming,
+                            ..
+                        }
+                    ))
+                    || (stage == Stage::RequestBody
+                        && matches!(
+                            self.profile,
+                            Profile::Put {
+                                body: BodyMode::Streaming,
+                                ..
+                            }
+                        ))
+            }
+            E::InvalidRequest { .. } => matches!(
+                stage,
+                Stage::Authentication | Stage::Validation | Stage::Execution | Stage::RequestBody
+            ),
+            // SSE-C parsing is common to reads and writes. Execution uses
+            // InvalidRequest for stored/request encryption incompatibilities,
+            // not these request-header parser errors.
+            E::InvalidSseCustomerKeyMd5
             | E::MissingSseCustomerAlgorithm
             | E::MissingSseCustomerKey
             | E::MissingSseCustomerKeyMd5
             | E::InvalidEncryptionAlgorithmError { .. }
-            | E::MetadataTooLarge
+            | E::InvalidDigest => stage == Stage::Validation,
+            E::InvalidArgument { .. } => {
+                stage == Stage::Validation
+                    || (stage == Stage::Execution && matches!(self.profile, Profile::Put { .. }))
+            }
+            E::InvalidManagedEncryptionReadHeader { .. } | E::InvalidVersionId { .. } => {
+                stage == Stage::Validation && matches!(self.profile, Profile::Get { .. })
+            }
+            // reject_streaming_fallthrough also runs on buffered GET: these
+            // describe unsupported streaming input, not write metadata.
+            E::MissingContentLength | E::UnsupportedStreamingToken { .. } => {
+                stage == Stage::Validation
+            }
+            E::InvalidRequestHostId { .. }
+            | E::DuplicateChecksumHeader { .. }
+            | E::InvalidRedirectLocation { .. }
+            | E::InvalidTag { .. }
+            | E::InvalidTaggingHeader { .. }
             | E::MetadataTooLargeDetailed { .. }
             | E::RequestHeaderSectionTooLarge
-            | E::MissingContentLength
-            | E::BadDigest
-            | E::ContentMd5Mismatch
-            | E::ChecksumDigestMismatch { .. }
-            | E::InvalidDigest
-            | E::XAmzContentSHA256Mismatch { .. }
-            | E::NotImplemented { .. }
             | E::HeaderNotImplemented { .. }
-            | E::QueryParameterNotImplemented { .. }
-            | E::ObjectTooLarge { .. }
-            | E::MalformedChunkedBody { .. }
+            | E::QueryParameterNotImplemented { .. } => {
+                stage == Stage::Validation && matches!(self.profile, Profile::Put { .. })
+            }
+            // Managed/SSE-C write encryption setup also runs inside the
+            // coordinator for both PUT body modes.
+            E::NotImplemented { .. } => {
+                matches!(self.profile, Profile::Put { .. })
+                    && matches!(stage, Stage::Validation | Stage::Execution)
+            }
+            E::ContentMd5Mismatch | E::ChecksumDigestMismatch { .. } => {
+                matches!(
+                    self.profile,
+                    Profile::Put {
+                        body: BodyMode::Buffered,
+                        ..
+                    }
+                ) && stage == Stage::Validation
+                    || matches!(
+                        self.profile,
+                        Profile::Put {
+                            body: BodyMode::Streaming,
+                            ..
+                        }
+                    ) && stage == Stage::RequestBody
+            }
+            E::ObjectTooLarge { .. } => {
+                matches!(
+                    self.profile,
+                    Profile::Put {
+                        body: BodyMode::Streaming,
+                        ..
+                    }
+                ) && matches!(stage, Stage::Validation | Stage::RequestBody)
+            }
+            E::MalformedChunkedBody { .. }
             | E::IncompleteBody
             | E::PresignedStreamingIncompleteBody { .. }
             | E::PresignedStreamingContentSHA256Mismatch { .. }
-            | E::MalformedTrailerError { .. }
-            | E::UnsupportedStreamingToken { .. } => matches!(
-                stage,
-                Stage::Validation | Stage::RequestBody | Stage::Execution | Stage::Authentication
-            ),
+            | E::MalformedTrailerError { .. } => {
+                stage == Stage::RequestBody
+                    && matches!(
+                        self.profile,
+                        Profile::Put {
+                            body: BodyMode::Streaming,
+                            ..
+                        }
+                    )
+            }
+            // Legacy aliases have no producer on these scoped paths.
+            E::InvalidArgumentValue { .. } | E::MetadataTooLarge | E::BadDigest => false,
             E::Store(_)
             | E::BucketSnapshotLoad(_)
             | E::ObjectRead(_)
