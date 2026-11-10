@@ -4279,11 +4279,10 @@ fn insert_delete_marker_abandons_persistent_local_contention_at_retry_deadline()
             |_| Ok::<(), ()>(()),
         )
         .expect_err("persistent local contention must exhaust the bounded retry budget");
-
-    assert!(matches!(
-        error,
-        crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. })
-    ));
+    let crate::ObjectPgActionError::Store(source) = &error else {
+        panic!("unexpected delete-marker error: {error:?}");
+    };
+    assert_legacy_metadata_retry_budget(source, "insert delete marker retry budget exhausted");
     assert!(attempts.load(Ordering::SeqCst) > 1);
     assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
     for node_id in node_ids {
@@ -4384,11 +4383,10 @@ fn insert_delete_marker_foreground_apply_owns_recovery_until_abandonment() {
             |_| Ok::<(), ()>(()),
         )
         .expect_err("persistent contention must abandon the foreground-owned command");
-
-    assert!(matches!(
-        error,
-        crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. })
-    ));
+    let crate::ObjectPgActionError::Store(source) = &error else {
+        panic!("unexpected delete-marker error: {error:?}");
+    };
+    assert_legacy_metadata_retry_budget(source, "insert delete marker retry budget exhausted");
     assert!(ownership_observed.load(Ordering::SeqCst));
     let pg_id = PgId::new(object_pg);
     assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_none());
@@ -5626,11 +5624,13 @@ fn insert_delete_marker_abandons_fresh_reissue_before_returning_contention() {
         .test_apply_new_object_metadata_command_for_bucket(pg_id, &bucket, &stale)
         .expect_err("fresh replacement must be abandoned before contention is returned");
     drop(budget_guard);
-
-    assert!(matches!(
-        error,
-        crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. })
-    ));
+    let crate::ObjectPgActionError::Store(source) = &error else {
+        panic!("unexpected reissue error: {error:?}");
+    };
+    assert_legacy_metadata_retry_budget(
+        source,
+        "object metadata command apply retry budget exhausted",
+    );
     let replacement = observed_replacement
         .lock()
         .unwrap_or_else(|error| error.into_inner())

@@ -76,7 +76,9 @@ impl Coordinator {
                 .map_err(Self::map_stream_upload_failure)
             {
                 Ok(()) => return Ok(()),
-                Err(error @ (ServerError::OperationAborted | ServerError::SlowDown)) => {
+                Err(error)
+                    if matches!(error, ServerError::OperationAborted) || error.is_slow_down() =>
+                {
                     let now = Instant::now();
                     let Some(remaining) = deadline.checked_duration_since(now) else {
                         return Err(error);

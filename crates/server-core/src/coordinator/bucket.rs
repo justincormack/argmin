@@ -116,9 +116,18 @@ impl Coordinator {
             Some(format_args!("cause_label={diagnostic_label}")),
         );
         match err.kind() {
-            storage::BucketSnapshotLoadFailureKind::SlowDown => ServerError::SlowDown,
+            storage::BucketSnapshotLoadFailureKind::SlowDown => {
+                ServerError::retained_storage_failure(ServerError::BucketSnapshotLoad(err))
+            }
             storage::BucketSnapshotLoadFailureKind::MetadataCommandContention => {
-                metadata_contention.into_server_error()
+                match metadata_contention {
+                    super::MetadataContentionResponse::SlowDown => {
+                        ServerError::retained_storage_failure(ServerError::BucketSnapshotLoad(err))
+                    }
+                    super::MetadataContentionResponse::OperationAborted => {
+                        metadata_contention.into_server_error()
+                    }
+                }
             }
             storage::BucketSnapshotLoadFailureKind::BucketNotEmpty => ServerError::BucketNotEmpty,
             storage::BucketSnapshotLoadFailureKind::BucketNotFound { name } => {

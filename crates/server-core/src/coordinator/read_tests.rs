@@ -870,9 +870,13 @@ fn buffered_put_post_publish_error_keeps_committed_shards() {
     assert!(
         matches!(
             err,
-            ServerError::DirectPut(ref failure)
-                if failure.kind() == storage::DirectPutFailureKind::InternalError
+            ServerError::Execution(ref failure)
+                if failure.cause() == crate::error::ExecutionCause::InternalFailure
+                    && failure.storage_cause() == storage::StorageExecutionCause::Unclassified
+                    && failure.publication_knowledge() == storage::PutPublicationKnowledge::Unspecified
+                    && failure.legacy_disposition() == crate::error::LegacyExecutionDisposition::InternalFailure
                     && failure.diagnostic_cause_label() == "invalid_request"
+                    && failure.diagnostic_cause_chain().contains(">direct_put>")
         ),
         "expected opaque injected post-publish failure, got {err:?}"
     );

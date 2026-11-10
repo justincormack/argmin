@@ -69,6 +69,10 @@ pub struct S3Request {
     pub tls_version: Option<TlsProtocolVersion>,
     pub source_ip: Option<IpAddr>,
     pub request_epoch_seconds: u64,
+    // Not wire input. Installed only after the HTTP server admits the request;
+    // the selected runtime contract retains it through synchronous workers.
+    pub(super) http_admission: Option<super::HttpRequestAdmission>,
+    pub(super) dispatch_receipt: Option<std::sync::Arc<super::contracts::DispatchReceipt>>,
 }
 
 pub(crate) struct RequestHeaderSource<'a>(&'a http::HeaderMap);
@@ -174,6 +178,8 @@ impl S3Request {
             tls_version: None,
             source_ip,
             request_epoch_seconds,
+            http_admission: None,
+            dispatch_receipt: None,
         })
     }
 
@@ -213,6 +219,11 @@ impl S3Request {
     #[must_use]
     pub const fn with_tls_version(mut self, tls_version: Option<TlsProtocolVersion>) -> Self {
         self.tls_version = tls_version;
+        self
+    }
+
+    pub(super) fn with_http_admission(mut self, admission: super::HttpRequestAdmission) -> Self {
+        self.http_admission = Some(admission);
         self
     }
 
@@ -320,6 +331,8 @@ impl S3Request {
             tls_version: self.tls_version,
             source_ip: self.source_ip,
             request_epoch_seconds: self.request_epoch_seconds,
+            http_admission: self.http_admission.clone(),
+            dispatch_receipt: self.dispatch_receipt.clone(),
         }
     }
 
@@ -392,6 +405,8 @@ impl S3Request {
             tls_version: None,
             source_ip: None,
             request_epoch_seconds,
+            http_admission: None,
+            dispatch_receipt: None,
         }
     }
 }

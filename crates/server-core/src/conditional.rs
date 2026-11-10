@@ -11,8 +11,14 @@
 use crate::error::ServerError;
 use crate::etag::parse_etag;
 
+mod evaluation;
+pub(crate) use evaluation::{
+    check_read_for_execution, check_write_for_execution, EvaluationSubject,
+};
+pub use evaluation::{ConditionalEvaluation, ConditionalExecution};
+
 /// Conditions for read operations (GET, HEAD, Range GET).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReadCondition {
     pub if_match: Option<EtagMatchList>,
     pub if_none_match: Option<EtagMatchList>,
@@ -142,7 +148,7 @@ impl From<&str> for EtagMatchList {
 /// AWS S3 only supports `If-Match: <etag>` and `If-None-Match: *` on writes.
 /// This enum makes invalid combinations (e.g. `If-None-Match: <specific-etag>`,
 /// `If-Match: *`) unrepresentable.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum WriteCondition {
     /// No condition — unconditional write.
     #[default]

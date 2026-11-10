@@ -16,7 +16,6 @@ use super::{
     GetObjectResult, HeadObjectPartResult, HeadObjectResult, ObjectPartEntry, ObjectPartsInfo,
     ObjectVersionRequest, ReadHandle, ReadObjectContext, TRACE_TARGET,
 };
-use crate::conditional::check_read_conditions;
 use crate::error::ServerError;
 
 impl Coordinator {
@@ -137,7 +136,8 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        check_read_conditions(cond, &etag_str, record.last_modified)?;
+        req.object
+            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
         let emit_lifecycle_expiration = version_id.is_none();
@@ -345,7 +345,8 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        check_read_conditions(cond, &etag_str, record.last_modified)?;
+        req.object
+            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
         let emit_lifecycle_expiration = version_id.is_none();
@@ -592,7 +593,8 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        check_read_conditions(cond, &etag_str, record.last_modified)?;
+        req.object
+            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
         let emit_lifecycle_expiration = version_id.is_none();
@@ -786,7 +788,8 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        check_read_conditions(cond, &etag_str, record.last_modified)?;
+        req.object
+            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
         let emit_lifecycle_expiration = version_id.is_none();
@@ -880,7 +883,8 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        check_read_conditions(cond, &etag_str, record.last_modified)?;
+        req.object
+            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
 
@@ -1047,7 +1051,8 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        check_read_conditions(cond, &etag_str, record.last_modified)?;
+        req.object
+            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
         let emit_lifecycle_expiration = version_id.is_none();

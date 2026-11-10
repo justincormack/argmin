@@ -271,6 +271,25 @@ enum SnapshotSensitiveCandidateTerminalState {
     Different,
 }
 
+/// Only object-version/generation changes establish a competing data mutation;
+/// changes to ACLs, tags or other fields in the same stored record do not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PutObjectMutationIdentity {
+    Absent,
+    Live(crate::VersionId, crate::GenerationId),
+    DeleteMarker(crate::VersionId),
+}
+
+impl PutObjectMutationIdentity {
+    fn from_object(object: Option<&crate::StoredObject>) -> Self {
+        match object {
+            None => Self::Absent,
+            Some(crate::StoredObject::Live(live)) => Self::Live(live.version_id, live.generation_id),
+            Some(crate::StoredObject::DeleteMarker(marker)) => Self::DeleteMarker(marker.version_id),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 enum SnapshotSensitiveRetryPhase {
     #[default]

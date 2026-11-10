@@ -764,14 +764,26 @@ async fn serve_connection<IO>(
 ) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let commits = Arc::new(super::contracts::transport::CommitRegistry::default());
+    let io = TokioIo::new(super::contracts::transport::TrackedIo::new(
+        io.into_inner(),
+        Arc::clone(&commits),
+    ));
     let conn = http1::Builder::new()
+        .pipeline_flush(false)
         .timer(TokioTimer::new())
         .header_read_timeout(header_read_timeout)
         .serve_connection(
             io,
             service_fn(move |req: Request<Incoming>| {
                 let state = Arc::clone(&state);
-                async move { handle(state, req, transport_security, tls_version, source_ip).await }
+                let slot = commits.begin_request(req.method() == http::Method::HEAD);
+                async move {
+                    let response =
+                        handle(state, req, transport_security, tls_version, source_ip).await?;
+                    slot.attach_response(response.body());
+                    Ok::<_, Infallible>(response)
+                }
             }),
         );
     // Lingering close: take the IO back from hyper instead of letting it
@@ -940,8 +952,10 @@ async fn handle(
         Arc::clone(&state.request_semaphore).acquire_owned(),
     )
     .await
+    .map_err(super::contracts::AdmissionFailure::WaitBudget)
+    .and_then(|result| result.map_err(super::contracts::AdmissionFailure::Closed))
     {
-        Ok(Ok(permit)) => {
+        Ok(permit) => {
             let wait_us = admission_started_at.elapsed().as_micros();
             if wait_us >= REQUEST_ADMISSION_WAIT_EVENT_THRESHOLD_US {
                 let _ = observability::emit_request_admission_wait(
@@ -957,7 +971,7 @@ async fn handle(
             }
             permit
         }
-        _ => {
+        Err(failure) => {
             let wait_us = admission_started_at.elapsed().as_micros();
             let _ = observability::emit_request_admission_timeout(
                 &response_trace.context,
@@ -970,7 +984,7 @@ async fn handle(
                     timeout_us: state.config.request_wait_timeout.as_micros(),
                 },
             );
-            let resp = S3Response::error_with_ids(&ServerError::SlowDown, "", &wire_ids);
+            let resp = super::contracts::admission_rejected(failure, &wire_ids);
             return Ok(response_to_hyper_with_request_body(
                 &state,
                 resp,
@@ -988,7 +1002,7 @@ async fn handle(
     // Check if this request should use the streaming write path.
     let streaming_op = match is_streaming_write_for_endpoint(state.endpoint_kind, &parts) {
         Ok(op) => op,
-        Err(err) => {
+        Err(failure) => {
             // Routing has rejected a request whose body has not been
             // consumed. The connection cannot be reused safely: a client may
             // still be sending the declared body. Keep the unread Incoming
@@ -996,7 +1010,17 @@ async fn handle(
             // first can close the connection after only the response headers.
             return Ok(response_to_hyper_with_request_body(
                 &state,
-                S3Response::error_with_ids(&err, "", &wire_ids),
+                match failure {
+                    StreamingEntryFailure::Protocol(err) => super::contracts::routing_rejected(
+                        err,
+                        "",
+                        Some(request_admission.clone()),
+                        &wire_ids,
+                    ),
+                    StreamingEntryFailure::Legacy(err) => {
+                        S3Response::error_with_ids(&err, "", &wire_ids)
+                    }
+                },
                 body,
                 Some(request_admission),
                 response_trace,
@@ -1004,19 +1028,30 @@ async fn handle(
         }
     };
     if let Some(op) = streaming_op {
+        let scoped_put = matches!(&op, StreamingWriteOp::PutObject { .. });
         let s3req = match S3Request::from_hyper_headers_with_source_ip(
             parts,
             transport_security,
             source_ip,
             request_epoch_seconds,
         )
-        .map(|req| req.with_tls_version(tls_version))
-        {
+        .map(|req| {
+            req.with_tls_version(tls_version)
+                .with_http_admission(request_admission.clone())
+        }) {
             Ok(req) => req,
             Err(err) => {
                 return Ok(response_to_hyper_with_request_body(
                     &state,
-                    S3Response::error_with_ids(&err, "", &wire_ids),
+                    if scoped_put {
+                        super::contracts::parsing_rejected(
+                            err,
+                            Some(request_admission.clone()),
+                            &wire_ids,
+                        )
+                    } else {
+                        S3Response::error_with_ids(&err, "", &wire_ids)
+                    },
                     body,
                     Some(request_admission),
                     response_trace,
@@ -1025,12 +1060,28 @@ async fn handle(
         };
         let origin = s3req.header("origin").map(str::to_string);
         let method = s3req.method.as_str().to_string();
+        let streaming_contract = match &op {
+            StreamingWriteOp::PutObject { bucket, key } => super::contracts::Contract::selected(
+                &super::router::S3Operation::PutObject {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                },
+                &s3req,
+                true,
+            ),
+            StreamingWriteOp::UploadPart { .. } => None,
+        };
         let chunked = match parse_chunked_mode(&s3req) {
             Ok(mode) => mode,
             Err(err) => {
                 return Ok(response_to_hyper_with_request_body(
                     &state,
-                    S3Response::error_with_ids(&err, "", &wire_ids),
+                    match streaming_contract.as_ref() {
+                        Some(contract) => {
+                            super::contracts::validation_error(contract, err, &wire_ids)
+                        }
+                        None => S3Response::error_with_ids(&err, "", &wire_ids),
+                    },
                     body,
                     Some(request_admission),
                     response_trace,
@@ -1048,6 +1099,7 @@ async fn handle(
                     chunked,
                     trace.clone(),
                     wire_ids.clone(),
+                    streaming_contract.expect("ordinary PUT contract"),
                 )
                 .await;
                 append_actual_cors_headers(
@@ -1057,6 +1109,7 @@ async fn handle(
                     origin.as_deref(),
                     &method,
                     &trace,
+                    &request_admission,
                 )
                 .await;
                 resp
@@ -1087,6 +1140,7 @@ async fn handle(
                     origin.as_deref(),
                     &method,
                     &trace,
+                    &request_admission,
                 )
                 .await;
                 resp
@@ -1109,8 +1163,10 @@ async fn handle(
                 source_ip,
                 request_epoch_seconds,
             )
-            .map(|req| req.with_tls_version(tls_version))
-            {
+            .map(|req| {
+                req.with_tls_version(tls_version)
+                    .with_http_admission(request_admission.clone())
+            }) {
                 Ok(req) => req,
                 Err(err) => {
                     return Ok(response_to_hyper_with_request_body(
@@ -1140,6 +1196,7 @@ async fn handle(
                 origin.as_deref(),
                 &method,
                 &trace,
+                &request_admission,
             )
             .await;
             return Ok(response_to_hyper_with_request_body(
@@ -1159,8 +1216,10 @@ async fn handle(
             source_ip,
             request_epoch_seconds,
         )
-        .map(|req| req.with_tls_version(tls_version))
-        {
+        .map(|req| {
+            req.with_tls_version(tls_version)
+                .with_http_admission(request_admission.clone())
+        }) {
             Ok(req) => req,
             Err(err) => {
                 return Ok(response_to_hyper_with_request_body(
@@ -1201,6 +1260,9 @@ async fn handle(
 
     // Non-streaming path: collect the full body for buffered control-plane
     // style requests (mostly XML payloads).
+    // Real routing classification bounds this migrated intake path. It does
+    // not mint an operation contract before request construction succeeds.
+    let scoped_get = is_scoped_buffered_get(state.endpoint_kind, &parts);
     let body_limit = buffered_body_limit_for_request_parts(state.endpoint_kind, &parts);
     let body_bytes = match collect_body_with_limit(
         &mut body,
@@ -1214,7 +1276,15 @@ async fn handle(
         Err(err) => {
             return Ok(response_to_hyper_with_request_body(
                 &state,
-                S3Response::error_with_ids(&err, "", &wire_ids),
+                if scoped_get {
+                    super::contracts::body_collection_rejected(
+                        err,
+                        Some(request_admission.clone()),
+                        &wire_ids,
+                    )
+                } else {
+                    S3Response::error_with_ids(&err, "", &wire_ids)
+                },
                 body,
                 Some(request_admission),
                 response_trace,
@@ -1229,13 +1299,23 @@ async fn handle(
         source_ip,
         request_epoch_seconds,
     )
-    .map(|req| req.with_tls_version(tls_version))
-    {
+    .map(|req| {
+        req.with_tls_version(tls_version)
+            .with_http_admission(request_admission.clone())
+    }) {
         Ok(req) => req,
         Err(err) => {
             return Ok(response_to_hyper_with_request_body(
                 &state,
-                S3Response::error_with_ids(&err, "", &wire_ids),
+                if scoped_get {
+                    super::contracts::parsing_rejected(
+                        err,
+                        Some(request_admission.clone()),
+                        &wire_ids,
+                    )
+                } else {
+                    S3Response::error_with_ids(&err, "", &wire_ids)
+                },
                 body,
                 Some(request_admission),
                 response_trace,
@@ -1243,21 +1323,29 @@ async fn handle(
         }
     };
 
+    let receipt = Arc::new(super::contracts::DispatchReceipt::default());
+    let mut s3req = s3req;
+    s3req.dispatch_receipt = Some(Arc::clone(&receipt));
     let state_ref = Arc::clone(&state);
     let wire_ids_for_blocking = wire_ids.clone();
     let resp = spawn_blocking_with_trace(trace, move || {
         let frontend = acquire_frontend(&state_ref);
-        match state_ref.endpoint_kind {
+        let response = match state_ref.endpoint_kind {
             EndpointKind::StsOnly => frontend.handle_sts_request(&s3req, &wire_ids_for_blocking),
             EndpointKind::S3Only | EndpointKind::SharedRegional => frontend.handle_service_request(
                 state_ref.endpoint_kind,
                 &s3req,
                 &wire_ids_for_blocking,
             ),
-        }
+        };
+        super::contracts::prime(
+            response,
+            state_ref.config.stream_read_chunk_size,
+            &wire_ids_for_blocking,
+        )
     })
     .await
-    .unwrap_or_else(|_| internal_error_response(&wire_ids));
+    .unwrap_or_else(|failure| receipt.worker_failed(failure, &wire_ids));
 
     Ok(response_to_hyper_with_request_body(
         &state,
@@ -1301,6 +1389,8 @@ fn local_debug_response(
         (&http::Method::GET, "/__argmin/debug/metrics") => {
             let body = local_debug_metrics_body(state);
             Some(S3Response {
+                contract: None,
+                mapped_failure: None,
                 status_code: 200,
                 headers: vec![
                     (
@@ -1318,6 +1408,8 @@ fn local_debug_response(
         (&http::Method::POST, "/__argmin/debug/flight-recorder/dump") => {
             dump_local_debug_flight_recorder();
             Some(S3Response {
+                contract: None,
+                mapped_failure: None,
                 status_code: 204,
                 headers: Vec::new(),
                 body: Vec::new(),
@@ -1411,6 +1503,8 @@ fn local_debug_response(
         (_, path) if path.starts_with("/__argmin/debug/") || path == "/__argmin/debug" => {
             let body = b"not found\n".to_vec();
             Some(S3Response {
+                contract: None,
+                mapped_failure: None,
                 status_code: 404,
                 headers: vec![
                     (
@@ -1432,6 +1526,8 @@ fn local_debug_response(
 #[cfg(any(test, feature = "local-debug-endpoints"))]
 fn local_debug_text_response(status_code: u16, body: String) -> S3Response {
     S3Response {
+        contract: None,
+        mapped_failure: None,
         status_code,
         headers: vec![
             (
@@ -1737,6 +1833,7 @@ async fn append_actual_cors_headers(
     origin: Option<&str>,
     method: &str,
     trace: &observability::TraceContext,
+    admission: &HttpRequestAdmission,
 ) {
     let Some(origin) = origin else {
         return;
@@ -1746,13 +1843,33 @@ async fn append_actual_cors_headers(
     let bucket = bucket.clone();
     let origin = origin.to_string();
     let method = method.to_string();
+    // The outer request can disappear while this blocking lookup is running.
+    // Retain one indivisible admission plus the selected diagnostic/context owners.
+    let owners = (
+        admission.clone(),
+        resp.contract.clone(),
+        resp.mapped_failure.clone(),
+    );
     let headers = spawn_blocking_with_trace(trace.clone(), move || {
-        let frontend = acquire_frontend(&st);
-        let Ok(storage_route_admission) = frontend.coordinator.admit_storage_route_for_request()
-        else {
-            return Vec::new();
+        #[cfg(test)]
+        super::contracts::testing::before_cors_lookup(&st.host_id);
+        let headers = {
+            let frontend = acquire_frontend(&st);
+            match frontend.coordinator.admit_storage_route_for_request() {
+                Ok(storage_route_admission) => frontend.actual_cors_headers(
+                    &storage_route_admission,
+                    &bucket,
+                    &origin,
+                    &method,
+                ),
+                Err(_) => Vec::new(),
+            }
         };
-        frontend.actual_cors_headers(&storage_route_admission, &bucket, &origin, &method)
+        // Never wake the next permit owner while holding the frontend guard.
+        drop(owners);
+        #[cfg(test)]
+        super::contracts::testing::cors_worker_finished(&st.host_id);
+        headers
     })
     .await
     .unwrap_or_default();
@@ -1768,13 +1885,22 @@ async fn append_actual_cors_headers(
 fn is_streaming_write(
     parts: &http::request::Parts,
 ) -> Result<Option<StreamingWriteOp>, ServerError> {
-    is_streaming_write_for_endpoint(EndpointKind::S3Only, parts)
+    is_streaming_write_for_endpoint(EndpointKind::S3Only, parts).map_err(|failure| match failure {
+        StreamingEntryFailure::Protocol(error) | StreamingEntryFailure::Legacy(error) => error,
+    })
+}
+
+// Provenance comes from the actual router, not a method/path operation guess.
+// UploadPart preparation errors remain in the unrelated legacy channel.
+enum StreamingEntryFailure {
+    Protocol(ServerError),
+    Legacy(ServerError),
 }
 
 fn is_streaming_write_for_endpoint(
     endpoint_kind: EndpointKind,
     parts: &http::request::Parts,
-) -> Result<Option<StreamingWriteOp>, ServerError> {
+) -> Result<Option<StreamingWriteOp>, StreamingEntryFailure> {
     if endpoint_kind == EndpointKind::StsOnly {
         return Ok(None);
     }
@@ -1791,8 +1917,11 @@ fn is_streaming_write_for_endpoint(
         Ok(ServiceOperation::S3Control(_)) | Err(ServiceRouteError::S3Control(_)) => {
             return Ok(None);
         }
-        Err(ServiceRouteError::S3(err @ ServerError::PutMultipartUploadMethodNotAllowed)) => {
-            return Err(err);
+        Err(ServiceRouteError::S3(
+            err @ (ServerError::PutMultipartUploadMethodNotAllowed
+            | ServerError::KeyTooLongError { .. }),
+        )) => {
+            return Err(StreamingEntryFailure::Protocol(err));
         }
         Err(ServiceRouteError::S3(_)) => return Ok(None),
     };
@@ -1810,7 +1939,8 @@ fn is_streaming_write_for_endpoint(
         }
         S3Operation::UploadPart { bucket, key } => {
             let (upload_id, part_number) =
-                parse_upload_part_query_raw(query, ServerError::UploadPartMissingUploadId)?;
+                parse_upload_part_query_raw(query, ServerError::UploadPartMissingUploadId)
+                    .map_err(StreamingEntryFailure::Legacy)?;
             Ok(Some(StreamingWriteOp::UploadPart {
                 bucket,
                 key,
@@ -1820,6 +1950,21 @@ fn is_streaming_write_for_endpoint(
         }
         _ => Ok(None),
     }
+}
+
+fn is_scoped_buffered_get(endpoint: EndpointKind, parts: &http::request::Parts) -> bool {
+    // STS has a separate router and must not enter S3-family classification,
+    // even for intake failures before the STS request can be constructed.
+    endpoint != EndpointKind::StsOnly
+        && matches!(
+            route_service(
+                endpoint,
+                parts.method.as_str(),
+                parts.uri.path(),
+                parts.uri.query().unwrap_or("")
+            ),
+            Ok(ServiceOperation::S3(S3Operation::GetObject { .. }))
+        )
 }
 
 fn buffered_body_limit_for_request_parts(
@@ -2561,7 +2706,7 @@ fn route_bounded_body_frame_timeout(
     };
     let remaining = admission
         .remaining_validity()
-        .map_err(|_| ServerError::SlowDown)?;
+        .map_err(ServerError::from_storage_failure)?;
     Ok(remaining.map_or(idle_timeout, |remaining| idle_timeout.min(remaining)))
 }
 
@@ -3183,6 +3328,7 @@ async fn handle_streaming_put(
     chunked: ChunkedMode,
     trace: observability::TraceContext,
     wire_ids: WireResponseIds,
+    contract: Arc<super::contracts::Contract>,
 ) -> S3Response {
     let idle_timeout = state.config.body_idle_timeout;
     let state2 = Arc::clone(&state);
@@ -3200,13 +3346,16 @@ async fn handle_streaming_put(
         }
     }
     let has_auth_attempt = request_has_auth_attempt(&s3req);
+    let preparation_contract = Arc::clone(&contract);
     let ctx = match spawn_blocking_with_trace(trace, move || {
         let frontend = acquire_frontend(&state2);
-        frontend.prepare_streaming_put(
+        super::contracts::prepare_streaming(
+            &frontend,
             &s3req,
             bucket_clone.as_str(),
             &key_clone,
             uses_aws_chunked_transport,
+            preparation_contract,
         )
     })
     .await
@@ -3214,18 +3363,18 @@ async fn handle_streaming_put(
         Ok(Ok(ctx)) => ctx,
         Ok(Err(err)) => {
             return finish_streaming_prepare_failure(
-                error_response(&err, &wire_ids),
-                &err,
+                err.render(&wire_ids),
+                err.error(),
                 has_auth_attempt,
                 body,
                 idle_timeout,
             )
-            .await
+            .await;
         }
-        Err(_) => {
+        Err(failure) => {
             let err = internal_error();
             return finish_streaming_prepare_failure(
-                internal_error_response(&wire_ids),
+                super::contracts::worker_failed(&contract, failure, &wire_ids),
                 &err,
                 has_auth_attempt,
                 body,
@@ -3234,6 +3383,9 @@ async fn handle_streaming_put(
             .await;
         }
     };
+    let ctx = Arc::new(ctx);
+    let error_response =
+        |err: ServerError, ids: &WireResponseIds| super::contracts::body_error(&ctx, err, ids);
     if ctx.auth_mode == auth::AuthMode::PresignedSigV4 && chunked != ChunkedMode::None {
         let err = presigned_streaming_body_error(
             body,
@@ -3242,12 +3394,12 @@ async fn handle_streaming_put(
             idle_timeout,
         )
         .await;
-        return error_response(&err, &wire_ids);
+        return error_response(err, &wire_ids);
     }
     // Build chunked decoder if needed.
     let mut decoder = match make_chunked_decoder(&chunked, ctx.streaming_signing.as_ref()) {
         Ok(decoder) => decoder,
-        Err(err) => return error_response(&err, &wire_ids),
+        Err(err) => return error_response(err, &wire_ids),
     };
     let mut payload_sha256_hasher = claimed_payload_sha256
         .as_ref()
@@ -3258,7 +3410,6 @@ async fn handle_streaming_put(
         .map(|_| argmin_crypto::digest::Md5::new());
 
     // 2. Stream body frames, accumulating into internal segment-sized buffers.
-    let ctx = Arc::new(ctx);
     let abort_guard = StreamingAbortGuard::new(&state);
     let mut hasher = checksum::crc64::Hasher::new();
     let mut session_id: Option<SessionId> = None;
@@ -3295,7 +3446,7 @@ async fn handle_streaming_put(
                                 Ok(p) => p,
                                 Err(err) => {
                                     abort_streaming(&state, &ctx, session_id.clone()).await;
-                                    return error_response(&err, &wire_ids);
+                                    return error_response(err, &wire_ids);
                                 }
                             };
                             let mut ingest = StreamingPutIngestState {
@@ -3348,7 +3499,7 @@ async fn handle_streaming_put(
             RouteBoundedBodyWait::Ready(Some(Err(_))) => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
                 return error_response(
-                    &ServerError::InvalidRequest {
+                    ServerError::InvalidRequest {
                         reason: "failed to read request body".to_string(),
                     },
                     &wire_ids,
@@ -3358,13 +3509,18 @@ async fn handle_streaming_put(
             RouteBoundedBodyWait::TimedOut => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
                 return error_response(
-                    &route_bounded_body_timeout_error(Some(ctx.storage_route_admission())),
+                    match ctx.storage_route_admission().require_valid_now() {
+                        Err(error) => ServerError::from_storage_failure(error),
+                        Ok(()) => ServerError::InvalidRequest {
+                            reason: "request body read timed out".to_string(),
+                        },
+                    },
                     &wire_ids,
                 );
             }
             RouteBoundedBodyWait::RouteInvalid(error) => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(&error, &wire_ids);
+                return error_response(error, &wire_ids);
             }
         }
     }
@@ -3393,7 +3549,7 @@ async fn handle_streaming_put(
     if let Some(dec) = decoder {
         if !dec.is_done() {
             abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(&ServerError::IncompleteBody, &wire_ids);
+            return error_response(ServerError::IncompleteBody, &wire_ids);
         }
         let trailers = dec.into_trailers();
         if let Err(err) = validate_chunked_post_decode(
@@ -3403,13 +3559,13 @@ async fn handle_streaming_put(
             declared_trailer.as_deref(),
         ) {
             abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(&err, &wire_ids);
+            return error_response(err, &wire_ids);
         }
         match extract_checksum_trailers(&trailers) {
             Ok(tc) => trailer_checksums = tc,
             Err(err) => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(&err, &wire_ids);
+                return error_response(err, &wire_ids);
             }
         }
     }
@@ -3419,7 +3575,7 @@ async fn handle_streaming_put(
         if &actual != claimed {
             abort_streaming(&state, &ctx, session_id.clone()).await;
             return error_response(
-                &ServerError::XAmzContentSHA256Mismatch {
+                ServerError::XAmzContentSHA256Mismatch {
                     client_hash: claimed.clone(),
                     server_hash: actual,
                 },
@@ -3434,7 +3590,7 @@ async fn handle_streaming_put(
         actual_bytes.copy_from_slice(actual.as_ref());
         if let Err(err) = claim.verify(&actual_bytes) {
             abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(&err, &wire_ids);
+            return error_response(err, &wire_ids);
         }
     }
 
@@ -3447,7 +3603,7 @@ async fn handle_streaming_put(
             if *claimed != actual_b64 {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
                 return error_response(
-                    &ServerError::ChecksumDigestMismatch { algorithm },
+                    ServerError::ChecksumDigestMismatch { algorithm },
                     &wire_ids,
                 );
             }
@@ -3458,7 +3614,7 @@ async fn handle_streaming_put(
                     if trailer_checksums[0].1 != actual_b64 {
                         abort_streaming(&state, &ctx, session_id.clone()).await;
                         return error_response(
-                            &ServerError::ChecksumDigestMismatch { algorithm },
+                            ServerError::ChecksumDigestMismatch { algorithm },
                             &wire_ids,
                         );
                     }
@@ -3468,7 +3624,7 @@ async fn handle_streaming_put(
                     // Multiple distinct checksum trailers — reject.
                     abort_streaming(&state, &ctx, session_id.clone()).await;
                     return error_response(
-                        &ServerError::InvalidRequest {
+                        ServerError::InvalidRequest {
                             reason: "multiple checksum trailers not supported".to_string(),
                         },
                         &wire_ids,
@@ -3498,13 +3654,20 @@ async fn handle_streaming_put(
         let trace = ctx.trace.clone();
         return match spawn_blocking_with_trace(trace, move || {
             let frontend = acquire_frontend(&st);
-            frontend.put_single_segment_object(&ctx_ref, &buf, &trailer_checksums)
+            #[cfg(test)]
+            super::contracts::testing::before_request_worker(
+                &st.host_id,
+                super::contracts::testing::RequestWorkerPoint::SinglePut,
+            );
+            super::contracts::execute(&ctx_ref, || {
+                frontend.put_single_segment_object(&ctx_ref, &buf, &trailer_checksums)
+            })
         })
         .await
         {
             Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => error_response(&err, &wire_ids),
-            Err(_) => internal_error_response(&wire_ids),
+            Ok(Err(err)) => err.render(&wire_ids),
+            Err(failure) => super::contracts::worker_failed(&ctx.contract, failure, &wire_ids),
         };
     }
 
@@ -3593,13 +3756,20 @@ async fn handle_streaming_put(
                 total_size
             ),
         );
-        let result = frontend.finalize_streaming_put(
-            &ctx_ref,
-            &session_id_for_finalize,
-            crc64,
-            total_size,
-            &trailer_checksums,
+        #[cfg(test)]
+        super::contracts::testing::before_request_worker(
+            &st.host_id,
+            super::contracts::testing::RequestWorkerPoint::Finalize,
         );
+        let result = super::contracts::execute(&ctx_ref, || {
+            frontend.finalize_streaming_put(
+                &ctx_ref,
+                &session_id_for_finalize,
+                crc64,
+                total_size,
+                &trailer_checksums,
+            )
+        });
         if result.is_ok() {
             abort_guard_for_finalize.disarm();
         }
@@ -3613,11 +3783,11 @@ async fn handle_streaming_put(
         }
         Ok(Err(err)) => {
             abort_streaming(&state, &ctx, Some(active_session_id.clone())).await;
-            error_response(&err, &wire_ids)
+            err.render(&wire_ids)
         }
-        Err(_) => {
+        Err(failure) => {
             abort_streaming(&state, &ctx, Some(active_session_id)).await;
-            internal_error_response(&wire_ids)
+            super::contracts::worker_failed(&ctx.contract, failure, &wire_ids)
         }
     }
 }
@@ -3719,7 +3889,13 @@ async fn ensure_streaming_put_session(
             "streaming_put_session_start_frontend_acquired",
             format_args!("bucket={:?} key={:?}", ctx_ref.bucket(), ctx_ref.key()),
         );
-        let result = frontend.start_streaming_put_session(&ctx_ref);
+        #[cfg(test)]
+        super::contracts::testing::before_request_worker(
+            &st.host_id,
+            super::contracts::testing::RequestWorkerPoint::SessionStart,
+        );
+        let result =
+            super::contracts::execute(&ctx_ref, || frontend.start_streaming_put_session(&ctx_ref));
         if let Ok(session_id) = result.as_ref() {
             abort_guard_for_worker.arm_put(&ctx_ref, session_id);
         }
@@ -3743,8 +3919,12 @@ async fn ensure_streaming_put_session(
             *session_id = Some(new_session_id);
             Ok(())
         }
-        Ok(Err(err)) => Err(Box::new(error_response(&err, &wire_ids))),
-        Err(_) => Err(Box::new(internal_error_response(&wire_ids))),
+        Ok(Err(err)) => Err(Box::new(err.render(&wire_ids))),
+        Err(failure) => Err(Box::new(super::contracts::worker_failed(
+            &ctx.contract,
+            failure,
+            &wire_ids,
+        ))),
     }
 }
 
@@ -3828,8 +4008,14 @@ async fn append_streaming_put_buffer(
                 flush_data.len()
             ),
         );
-        let result =
-            frontend.streaming_append_segment(&ctx_ref, &session_id_owned, idx, &flush_data);
+        #[cfg(test)]
+        super::contracts::testing::before_request_worker(
+            &st.host_id,
+            super::contracts::testing::RequestWorkerPoint::Append,
+        );
+        let result = super::contracts::execute(&ctx_ref, || {
+            frontend.streaming_append_segment(&ctx_ref, &session_id_owned, idx, &flush_data)
+        });
         (result, flush_data)
     })
     .await
@@ -3841,11 +4027,15 @@ async fn append_streaming_put_buffer(
         }
         Ok((Err(err), _flush_data)) => {
             abort_streaming(state, ctx, append.session_id.clone()).await;
-            Err(Box::new(error_response(&err, &wire_ids)))
+            Err(Box::new(err.render(&wire_ids)))
         }
-        Err(_) => {
+        Err(failure) => {
             abort_streaming(state, ctx, append.session_id.clone()).await;
-            Err(Box::new(internal_error_response(&wire_ids)))
+            Err(Box::new(super::contracts::worker_failed(
+                &ctx.contract,
+                failure,
+                &wire_ids,
+            )))
         }
     }
 }
@@ -3856,6 +4046,8 @@ async fn ingest_streaming_put_payload(
     payload: &[u8],
     ingest: &mut StreamingPutIngestState<'_>,
 ) -> Result<(), Box<S3Response>> {
+    let error_response =
+        |err: ServerError, ids: &WireResponseIds| super::contracts::body_error(ctx, err, ids);
     let wire_ids = WireResponseIds::new(ctx.trace.request_id(), state.host_id.clone());
     if payload.is_empty() {
         return Ok(());
@@ -3876,7 +4068,7 @@ async fn ingest_streaming_put_payload(
     if *ingest.total_size > MAX_OBJECT_SIZE {
         abort_streaming(state, ctx, ingest.session_id.clone()).await;
         return Err(Box::new(error_response(
-            &ServerError::ObjectTooLarge {
+            ServerError::ObjectTooLarge {
                 size: *ingest.total_size,
                 max: MAX_OBJECT_SIZE,
             },
@@ -3946,8 +4138,14 @@ async fn abort_streaming_post_object(
 }
 
 fn close_response_connection(mut resp: S3Response) -> S3Response {
-    resp.headers
-        .push(("Connection".to_string(), "close".to_string()));
+    // Both bounded rejection and unread-body handoff can require closure.
+    // They express the same transport decision, not two wire header fields.
+    if !resp.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("connection") && value.eq_ignore_ascii_case("close")
+    }) {
+        resp.headers
+            .push(("Connection".to_string(), "close".to_string()));
+    }
     resp
 }
 

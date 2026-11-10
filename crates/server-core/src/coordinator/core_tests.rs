@@ -1383,10 +1383,7 @@ fn buffered_metadata_operations_recheck_request_admission_deadline_before_storag
             ),
         ] {
             let error = result.expect_err(operation);
-            assert!(
-                matches!(error, ServerError::SlowDown),
-                "{operation}: {error:?}"
-            );
+            assert_pressure_evidence(&error, "store_topology_failure");
         }
         assert_eq!(
             coord
@@ -1632,7 +1629,7 @@ fn direct_put_expires_at_generation_reservation_effect_boundary() {
     let error = coord
         .put_object_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
     clock.set(1_000);
@@ -1712,7 +1709,7 @@ fn direct_put_expiring_at_staged_shard_effect_writes_no_payload() {
     let error = coord
         .put_object_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     let attempted = hook.finish();
     drop(admission);
     clock.set(1_000);
@@ -1794,7 +1791,7 @@ fn direct_put_expiring_after_first_staged_shard_cleans_partial_payload() {
     let error = coord
         .put_object_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     let attempted = hook.finish();
     drop(admission);
     clock.set(1_000);
@@ -1866,7 +1863,7 @@ fn stream_put_creation_expires_at_pending_install_effect_boundary() {
         Ok(_) => panic!("expired stream creation unexpectedly succeeded"),
         Err(error) => error,
     };
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
     assert_eq!(
@@ -1967,7 +1964,7 @@ fn promoted_put_expires_inside_stream_append_and_cleans_staged_payload() {
     let error = coord
         .put_object_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(append_hook);
     let attempted = shard_hook.finish();
     drop(admission);
@@ -2076,7 +2073,7 @@ fn copy_object_expires_inside_destination_append_and_cleans_stream_state() {
             },
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(append_hook);
     let attempted = shard_hook.finish();
     drop(admission);
@@ -2340,7 +2337,7 @@ fn upload_part_copy_expires_inside_destination_append_and_cleans_stream_state() 
             },
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(append_hook);
     let attempted = shard_hook.finish();
     drop(admission);
@@ -2469,7 +2466,7 @@ fn streamed_upload_part_expires_inside_append_and_cleans_staged_payload() {
             },
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(append_hook);
     let attempted = shard_hook.finish();
 
@@ -2581,7 +2578,7 @@ fn stream_put_finalization_expires_inside_command_build() {
             &prepared.authorized_write,
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     clock.set(1_000);
     assert!(cluster
@@ -2654,7 +2651,7 @@ fn multipart_creation_expires_at_pending_install_effect_boundary() {
     let error = coord
         .create_multipart_upload_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
     assert_eq!(
@@ -3028,7 +3025,7 @@ fn list_parts_expires_after_authorization_and_uses_admitted_lifecycle_route() {
     let error = coord
         .list_parts_on_admitted_route(&lifecycle_admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(lifecycle_hook);
     drop(lifecycle_admission);
 
@@ -3089,11 +3086,11 @@ fn multipart_upload_target_preflights_reject_an_expired_admission() {
     let error = coord
         .validate_complete_multipart_upload_target_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     let error = coord
         .validate_in_progress_multipart_upload_target_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(admission);
     assert!(storage::test_support::multipart_upload_exists(
         &cluster,
@@ -3315,7 +3312,7 @@ fn bucket_subresource_mutation_expires_at_pending_install_effect_boundary() {
     let error = coord
         .put_bucket_tags_on_admitted_route(&admission, &put_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
 
@@ -3352,7 +3349,7 @@ fn bucket_subresource_mutation_expires_at_pending_install_effect_boundary() {
     let error = coord
         .delete_bucket_tags_on_admitted_route(&admission, &bucket_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
 
@@ -3403,7 +3400,7 @@ fn bucket_property_versioning_and_acl_mutations_expire_at_pending_install_effect
     let error = coord
         .put_bucket_public_access_block_on_admitted_route(&admission, &property_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
 
@@ -3443,7 +3440,7 @@ fn bucket_property_versioning_and_acl_mutations_expire_at_pending_install_effect
     let error = coord
         .put_bucket_versioning_on_admitted_route(&admission, &versioning_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
 
@@ -3488,7 +3485,7 @@ fn bucket_property_versioning_and_acl_mutations_expire_at_pending_install_effect
     let error = coord
         .put_bucket_acl_on_admitted_route(&admission, &acl_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
 
@@ -3704,7 +3701,7 @@ fn create_bucket_expires_at_pending_install_effect_boundary() {
     let error = coord
         .create_bucket_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(hook);
     drop(admission);
 
@@ -4141,7 +4138,7 @@ fn object_body_reads_recheck_admission_before_retaining_payload_authority() {
             },
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown));
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(admission);
 
     time.set(1_000);
@@ -4158,7 +4155,7 @@ fn object_body_reads_recheck_admission_before_retaining_payload_authority() {
             },
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown));
+    assert_pressure_evidence(&error, "store_topology_failure");
     drop(admission);
 
     time.set(1_000);
@@ -4175,7 +4172,7 @@ fn object_body_reads_recheck_admission_before_retaining_payload_authority() {
             },
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown));
+    assert_pressure_evidence(&error, "store_topology_failure");
 }
 
 #[test]
@@ -4284,7 +4281,7 @@ fn head_bucket_warm_policy_cache_uses_loaded_identity_and_captured_deadline() {
                 &bucket_request_with_expected_owner(bucket, requester, None),
             )
             .unwrap_err();
-        assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+        assert_pressure_evidence(&error, "store_topology_failure");
     });
 }
 
@@ -4395,7 +4392,7 @@ fn object_snapshot_route_rechecks_deadline_after_warm_bucket_fast_path() {
     let error = coord
         .head_object_on_admitted_route(&admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
     cluster
         .head_bucket_info(&trusted_bucket_name(bucket))
         .expect("the renewed raw route should remain valid after admitted authority expires");
@@ -5040,10 +5037,7 @@ fn bucket_metadata_reads_reject_admission_from_an_unrelated_coordinator() {
         ),
     ] {
         let error = result.expect_err(operation);
-        assert!(
-            matches!(error, ServerError::SlowDown),
-            "{operation}: {error:?}"
-        );
+        assert_unclassified_busy_evidence(&error, "store_topology_failure");
     }
     assert!(!foreign
         .bucket_exists_on_admitted_route(&foreign_admission, &rejected_create_request.name)
@@ -5192,7 +5186,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
     let error = local
         .create_multipart_upload_on_admitted_route(&foreign_admission, &request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     assert_eq!(
         storage::test_support::multipart_upload_count_for_bucket(
             &cluster,
@@ -5229,7 +5223,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
             &complete_preflight_request,
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     foreign
         .validate_complete_multipart_upload_target_on_admitted_route(
             &foreign_admission,
@@ -5242,7 +5236,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
             &complete_preflight_request,
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     foreign
         .validate_in_progress_multipart_upload_target_on_admitted_route(
             &foreign_admission,
@@ -5261,7 +5255,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
     let error = local
         .complete_multipart_upload_on_admitted_route(&foreign_admission, &complete_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     let error = foreign
         .complete_multipart_upload_on_admitted_route(&foreign_admission, &complete_request)
         .unwrap_err();
@@ -5284,7 +5278,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
     let error = local
         .list_parts_on_admitted_route(&foreign_admission, &list_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     assert!(foreign
         .list_parts_on_admitted_route(&foreign_admission, &list_request)
         .unwrap()
@@ -5306,7 +5300,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
     let error = local
         .begin_stream_part_on_admitted_route(&foreign_admission, &streamed_part_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     assert_eq!(
         storage::test_support::stream_upload_session_count(&cluster).unwrap(),
         0
@@ -5329,7 +5323,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
     let error = local
         .append_stream_part_data_on_admitted_route(&foreign_admission, &append_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     assert!(cluster
         .test_capture_stream_upload_payload(
             &append_request.bucket,
@@ -5359,7 +5353,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
     let error = local
         .finalize_stream_part_with_storage_admission(&foreign_admission, finalize_request())
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     foreign
         .finalize_stream_part_with_storage_admission(&foreign_admission, finalize_request())
         .unwrap();
@@ -5404,7 +5398,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
             },
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     let parts = foreign
         .list_parts_on_admitted_route(&foreign_admission, &list_request)
         .unwrap()
@@ -5423,7 +5417,7 @@ fn multipart_control_operations_reject_admission_from_an_unrelated_coordinator()
     let error = local
         .abort_multipart_upload_on_admitted_route(&foreign_admission, &abort_request)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     assert!(storage::test_support::multipart_upload_exists(
         &cluster,
         &trusted_bucket_name("bucket"),
@@ -5820,10 +5814,7 @@ fn object_metadata_operations_reject_admission_from_an_unrelated_coordinator() {
         ),
     ] {
         let error = result.expect_err(operation);
-        assert!(
-            matches!(error, ServerError::SlowDown),
-            "{operation}: {error:?}"
-        );
+        assert_unclassified_busy_evidence(&error, "store_topology_failure");
     }
     assert_eq!(
         foreign
@@ -5922,7 +5913,7 @@ fn retained_stream_cleanup_rejects_admission_from_an_unrelated_coordinator() {
     let Err(error) = local.retained_stream_upload_cleanup(&foreign_admission, &bucket, &key) else {
         panic!("foreign admission unexpectedly minted retained cleanup authority");
     };
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
     cluster
         .load_stream_upload_session(&bucket, &key, &session_id)
         .expect("foreign admission must not abort the durable stream session");
@@ -5967,7 +5958,7 @@ fn retained_stream_cleanup_does_not_retry_after_its_deadline() {
             Duration::from_millis(100),
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_metadata_command_contention");
     assert_eq!(
         hook.invocation_count(),
         1,
@@ -6035,7 +6026,7 @@ fn bucket_exists_rejects_stale_admission_from_an_unrelated_coordinator() {
     let error = local
         .bucket_exists_on_admitted_route(&foreign_admission, &bucket)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
 
     let local_admission = local.admit_storage_route_for_request().unwrap();
     assert!(!local
@@ -6104,7 +6095,7 @@ fn bucket_cors_read_rejects_stale_admission_from_an_unrelated_coordinator() {
     let error = local
         .load_bucket_cors_config(&foreign_admission, &bucket)
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_unclassified_busy_evidence(&error, "store_topology_failure");
 
     let local_admission = local.admit_storage_route_for_request().unwrap();
     assert_eq!(
@@ -10904,10 +10895,14 @@ fn read_and_list_fail_closed_while_object_metadata_pg_is_peering() {
         .unwrap();
 
     let assert_pg_not_active = |operation: &str, error: ServerError| {
-        assert!(
-            matches!(error, ServerError::SlowDown),
-            "{operation} should fail closed with a retryable response on the Peering object metadata PG at epoch {current_epoch:?}, got {error:?}"
-        );
+        if matches!(operation, "GET" | "HEAD") {
+            assert_pressure_evidence(&error, "store_topology_failure");
+        } else {
+            assert!(
+                matches!(error, ServerError::SlowDown),
+                "{operation} retains its legacy boundary at epoch {current_epoch:?}: {error:?}"
+            );
+        }
     };
 
     let get_error = coord
@@ -11557,12 +11552,23 @@ fn object_read_failure_kinds_map_exhaustively_to_s3_outcomes() {
         )
     };
 
-    for kind in [
-        storage::ObjectReadFailureKind::ResourceExhausted,
-        storage::ObjectReadFailureKind::MetadataCommandContention,
-        storage::ObjectReadFailureKind::RetryableConvergence,
+    // A kind-only fixture has no positive source evidence. Compatibility may
+    // remain busy, but neither pressure nor conditional mutation is established.
+    for (kind, label) in [
+        (
+            storage::ObjectReadFailureKind::ResourceExhausted,
+            "store_resource_exhausted",
+        ),
+        (
+            storage::ObjectReadFailureKind::MetadataCommandContention,
+            "object_generation_reservation_conflict",
+        ),
+        (
+            storage::ObjectReadFailureKind::RetryableConvergence,
+            "store_topology_failure",
+        ),
     ] {
-        assert!(matches!(map(kind, None, true), ServerError::SlowDown));
+        assert_unclassified_busy_evidence(&map(kind, None, true), label);
     }
 
     assert!(matches!(
@@ -11591,11 +11597,10 @@ fn object_read_failure_kinds_map_exhaustively_to_s3_outcomes() {
             && missing_key == key.as_str()
             && missing_version == version_id.to_string()
     ));
-    assert!(matches!(
-        map(storage::ObjectReadFailureKind::InternalError, None, true),
-        ServerError::ObjectRead(error)
-            if error.diagnostic_cause_label() == "store_internal_failure"
-    ));
+    assert_internal_evidence(
+        &map(storage::ObjectReadFailureKind::InternalError, None, true),
+        "store_internal_failure",
+    );
 }
 
 #[test]
@@ -11673,26 +11678,33 @@ fn direct_put_failure_kinds_map_exhaustively_to_s3_outcomes() {
         ))
     };
 
-    for kind in [
-        storage::DirectPutFailureKind::ResourceExhausted,
-        storage::DirectPutFailureKind::MetadataCommandContention,
-        storage::DirectPutFailureKind::RetryableConvergence,
+    for (kind, label) in [
+        (
+            storage::DirectPutFailureKind::ResourceExhausted,
+            "store_resource_exhausted",
+        ),
+        (
+            storage::DirectPutFailureKind::MetadataCommandContention,
+            "object_generation_reservation_conflict",
+        ),
+        (
+            storage::DirectPutFailureKind::RetryableConvergence,
+            "store_topology_failure",
+        ),
     ] {
-        assert!(matches!(map(kind), ServerError::SlowDown));
+        assert_unclassified_busy_evidence(&map(kind), label);
     }
-    assert!(matches!(
-        map(storage::DirectPutFailureKind::SnapshotReinspectionConflict),
-        ServerError::SlowDown
+    assert_snapshot_invalidation_evidence(&map(
+        storage::DirectPutFailureKind::SnapshotReinspectionConflict,
     ));
-    assert!(matches!(
-        map(storage::DirectPutFailureKind::InternalError),
-        ServerError::DirectPut(error)
-            if error.diagnostic_cause_label() == "store_internal_failure"
-    ));
+    assert_internal_evidence(
+        &map(storage::DirectPutFailureKind::InternalError),
+        "store_internal_failure",
+    );
 }
 
 #[test]
-fn conditional_put_maps_safe_abandonment_reinspection_to_conflict() {
+fn snapshot_reinspection_label_does_not_prove_conditional_mutation() {
     let key = "conditional-key";
     for condition in [
         WriteCondition::IfMatch(SpecificEtag::new("\"etag\"".to_string()).unwrap()),
@@ -11717,16 +11729,35 @@ fn conditional_put_maps_safe_abandonment_reinspection_to_conflict() {
             WriteCondition::IfNoneMatchStar => "If-None-Match",
             WriteCondition::None => unreachable!(),
         };
-        assert!(matches!(
-            direct,
-            ServerError::ConditionalRequestConflict { key: mapped_key, condition }
-                if mapped_key == key && condition == expected_condition
-        ));
-        assert!(matches!(
-            stream,
-            ServerError::ConditionalRequestConflict { key: mapped_key, condition }
-                if mapped_key == key && condition == expected_condition
-        ));
+        for error in [direct, stream] {
+            let ServerError::Execution(failure) = error else {
+                panic!("missing execution evidence: {error:?}")
+            };
+            assert_eq!(
+                failure.cause(),
+                crate::error::ExecutionCause::InternalFailure
+            );
+            assert_eq!(
+                failure.storage_cause(),
+                storage::StorageExecutionCause::OptimisticInvalidation
+            );
+            assert_eq!(
+                failure.publication_knowledge(),
+                storage::PutPublicationKnowledge::PublicationExcluded
+            );
+            assert_eq!(
+                failure.conditional_subject(),
+                Some((key, expected_condition))
+            );
+            assert_eq!(
+                failure.diagnostic_cause_label(),
+                "snapshot_reinspection_conflict"
+            );
+            assert_eq!(
+                failure.legacy_disposition(),
+                crate::error::LegacyExecutionDisposition::ConditionalConflict
+            );
+        }
     }
 }
 
@@ -11828,14 +11859,21 @@ fn stream_upload_failure_kinds_map_exhaustively_to_s3_outcomes() {
         )
     };
 
-    for kind in [
+    assert_snapshot_invalidation_evidence(&map(
         storage::StreamUploadFailureKind::SnapshotReinspectionConflict,
-        storage::StreamUploadFailureKind::ResourceExhausted,
-        storage::StreamUploadFailureKind::MetadataCommandContention,
-        storage::StreamUploadFailureKind::RetryableConvergence,
-    ] {
-        assert!(matches!(map(kind), ServerError::SlowDown));
-    }
+    ));
+    assert_pressure_evidence(
+        &map(storage::StreamUploadFailureKind::ResourceExhausted),
+        "store_resource_exhausted",
+    );
+    assert_unclassified_busy_evidence(
+        &map(storage::StreamUploadFailureKind::MetadataCommandContention),
+        "store_metadata_command_contention",
+    );
+    assert_pressure_evidence(
+        &map(storage::StreamUploadFailureKind::RetryableConvergence),
+        "store_topology_failure",
+    );
     assert!(matches!(
         map(storage::StreamUploadFailureKind::NoSuchUpload),
         ServerError::NoSuchUpload { upload_id }
@@ -11856,7 +11894,26 @@ fn stream_upload_failure_kinds_map_exhaustively_to_s3_outcomes() {
         storage::StreamUploadFailureKind::SessionNotInProgress,
         storage::StreamUploadFailureKind::InternalError,
     ] {
-        assert!(matches!(map(kind), ServerError::StreamUpload(_)));
+        let ServerError::StreamUpload(failure) = map(kind) else {
+            panic!("missing opaque stream failure")
+        };
+        assert_eq!(failure.kind(), kind);
+        assert_eq!(
+            failure.execution_cause(),
+            storage::StorageExecutionCause::Unclassified
+        );
+        assert_eq!(
+            failure.publication_knowledge(),
+            storage::PutPublicationKnowledge::Unspecified
+        );
+        assert_eq!(
+            failure.diagnostic_cause_label(),
+            if kind == storage::StreamUploadFailureKind::InternalError {
+                "store_io_failure"
+            } else {
+                "metadata_failure"
+            }
+        );
     }
 
     let upload_id = trusted_upload_id("upload-part-stream-mapping");
@@ -11880,18 +11937,18 @@ fn stale_bucket_metadata_command_maps_to_slow_down() {
     let error = storage::test_support::bucket_snapshot_load_failure_for_kind(
         storage::BucketSnapshotLoadFailureKind::MetadataCommandContention,
     );
-    assert!(matches!(
-        Coordinator::map_bucket_snapshot_load_error(error),
-        ServerError::SlowDown
-    ));
+    assert_unclassified_busy_evidence(
+        &Coordinator::map_bucket_snapshot_load_error(error),
+        "metadata_failure",
+    );
 
     let error = storage::test_support::bucket_snapshot_load_failure_for_kind(
         storage::BucketSnapshotLoadFailureKind::MetadataCommandContention,
     );
-    assert!(matches!(
-        BucketHandleLoader::map_bucket_snapshot_error(error),
-        ServerError::SlowDown
-    ));
+    assert_unclassified_busy_evidence(
+        &BucketHandleLoader::map_bucket_snapshot_error(error),
+        "metadata_failure",
+    );
 }
 
 #[test]
@@ -11899,18 +11956,18 @@ fn bucket_snapshot_object_reservation_conflicts_map_to_slow_down() {
     let version_conflict = storage::test_support::bucket_snapshot_load_failure_for_kind(
         storage::BucketSnapshotLoadFailureKind::MetadataCommandContention,
     );
-    assert!(matches!(
-        Coordinator::map_bucket_snapshot_load_error(version_conflict),
-        ServerError::SlowDown
-    ));
+    assert_unclassified_busy_evidence(
+        &Coordinator::map_bucket_snapshot_load_error(version_conflict),
+        "metadata_failure",
+    );
 
     let generation_conflict = storage::test_support::bucket_snapshot_load_failure_for_kind(
         storage::BucketSnapshotLoadFailureKind::MetadataCommandContention,
     );
-    assert!(matches!(
-        BucketHandleLoader::map_bucket_snapshot_error(generation_conflict),
-        ServerError::SlowDown
-    ));
+    assert_unclassified_busy_evidence(
+        &BucketHandleLoader::map_bucket_snapshot_error(generation_conflict),
+        "metadata_failure",
+    );
 }
 
 #[test]
@@ -11921,14 +11978,14 @@ fn bucket_snapshot_failure_kinds_map_exhaustively_to_s3_outcomes() {
         )
     };
 
-    assert!(matches!(
-        map(storage::BucketSnapshotLoadFailureKind::SlowDown),
-        ServerError::SlowDown
-    ));
-    assert!(matches!(
-        map(storage::BucketSnapshotLoadFailureKind::MetadataCommandContention),
-        ServerError::SlowDown
-    ));
+    assert_unclassified_busy_evidence(
+        &map(storage::BucketSnapshotLoadFailureKind::SlowDown),
+        "metadata_failure",
+    );
+    assert_unclassified_busy_evidence(
+        &map(storage::BucketSnapshotLoadFailureKind::MetadataCommandContention),
+        "metadata_failure",
+    );
     assert!(matches!(
         map(storage::BucketSnapshotLoadFailureKind::BucketNotEmpty),
         ServerError::BucketNotEmpty
@@ -11956,10 +12013,10 @@ fn bucket_snapshot_failure_kinds_map_exhaustively_to_s3_outcomes() {
         ServerError::InvalidRequest { reason }
             if reason == "invalid versioning transition from Suspended to Disabled"
     ));
-    assert!(matches!(
-        map(storage::BucketSnapshotLoadFailureKind::InternalError),
-        ServerError::BucketSnapshotLoad(_)
-    ));
+    assert_internal_evidence(
+        &map(storage::BucketSnapshotLoadFailureKind::InternalError),
+        "metadata_failure",
+    );
 }
 
 #[test]
@@ -12093,45 +12150,200 @@ fn bucket_write_drain_failure_flight_record_redacts_storage_diagnostic() {
     assert!(!record.detail.contains("error="));
 }
 
+#[track_caller]
+fn assert_pressure_evidence(error: &ServerError, label: &str) {
+    let ServerError::Execution(failure) = error else {
+        panic!("missing retained execution evidence: {error:?}")
+    };
+    assert_eq!(failure.cause(), crate::error::ExecutionCause::Pressure);
+    assert!(
+        matches!(
+            failure.storage_cause(),
+            storage::StorageExecutionCause::Pressure(_)
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::Unspecified
+    );
+    assert_eq!(failure.diagnostic_cause_label(), label);
+    assert!(failure.diagnostic_cause_chain().contains(label));
+    assert_eq!(
+        failure.legacy_disposition(),
+        crate::error::LegacyExecutionDisposition::Busy
+    );
+}
+
+#[track_caller]
+fn assert_unclassified_busy_evidence(error: &ServerError, label: &str) {
+    let ServerError::Execution(failure) = error else {
+        panic!("missing retained execution evidence: {error:?}")
+    };
+    assert_eq!(
+        failure.cause(),
+        crate::error::ExecutionCause::InternalFailure
+    );
+    assert_eq!(
+        failure.storage_cause(),
+        storage::StorageExecutionCause::Unclassified
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::Unspecified
+    );
+    assert_eq!(failure.diagnostic_cause_label(), label);
+    assert!(failure.diagnostic_cause_chain().contains(label));
+    assert_eq!(
+        failure.legacy_disposition(),
+        crate::error::LegacyExecutionDisposition::Busy
+    );
+}
+
+#[track_caller]
+fn assert_optimistic_busy_evidence(error: &ServerError, label: &str) {
+    let ServerError::Execution(failure) = error else {
+        panic!("missing retained execution evidence: {error:?}")
+    };
+    assert_eq!(
+        failure.cause(),
+        crate::error::ExecutionCause::InternalFailure
+    );
+    assert_eq!(
+        failure.storage_cause(),
+        storage::StorageExecutionCause::OptimisticInvalidation
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::Unspecified
+    );
+    assert_eq!(failure.diagnostic_cause_label(), label);
+    assert!(failure.diagnostic_cause_chain().contains(label));
+    assert_eq!(
+        failure.legacy_disposition(),
+        crate::error::LegacyExecutionDisposition::Busy
+    );
+}
+
+#[track_caller]
+fn assert_snapshot_invalidation_evidence(error: &ServerError) {
+    let ServerError::Execution(failure) = error else {
+        panic!("missing retained execution evidence: {error:?}")
+    };
+    assert_eq!(
+        failure.cause(),
+        crate::error::ExecutionCause::InternalFailure
+    );
+    assert_eq!(
+        failure.storage_cause(),
+        storage::StorageExecutionCause::OptimisticInvalidation
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::PublicationExcluded
+    );
+    assert_eq!(
+        failure.diagnostic_cause_label(),
+        "snapshot_reinspection_conflict"
+    );
+    assert_eq!(
+        failure.legacy_disposition(),
+        crate::error::LegacyExecutionDisposition::Busy
+    );
+}
+
+#[track_caller]
+fn assert_internal_evidence(error: &ServerError, label: &str) {
+    let (cause, publication) = match error {
+        ServerError::Execution(failure) => {
+            assert_eq!(
+                failure.cause(),
+                crate::error::ExecutionCause::InternalFailure
+            );
+            assert_eq!(
+                failure.legacy_disposition(),
+                crate::error::LegacyExecutionDisposition::InternalFailure
+            );
+            (failure.storage_cause(), failure.publication_knowledge())
+        }
+        ServerError::Store(failure) => {
+            assert_eq!(failure.class(), storage::StoreOperationFailureClass::Other);
+            (failure.execution_cause(), failure.publication_knowledge())
+        }
+        ServerError::ObjectRead(failure) => {
+            assert_eq!(
+                failure.kind(),
+                storage::ObjectReadFailureKind::InternalError
+            );
+            (failure.execution_cause(), failure.publication_knowledge())
+        }
+        ServerError::BucketSnapshotLoad(failure) => {
+            assert_eq!(
+                *failure.kind(),
+                storage::BucketSnapshotLoadFailureKind::InternalError
+            );
+            (failure.execution_cause(), failure.publication_knowledge())
+        }
+        _ => panic!("missing opaque internal failure: {error:?}"),
+    };
+    assert_eq!(cause, storage::StorageExecutionCause::Unclassified);
+    assert_eq!(publication, storage::PutPublicationKnowledge::Unspecified);
+    assert_eq!(error.diagnostic_cause_label(), label);
+    assert!(error.diagnostic_cause_chain().contains(label));
+    assert_eq!(error.http_status(), 500);
+}
+
 #[test]
 fn semantic_storage_failure_classes_map_to_s3_outcomes() {
-    for class in [
-        storage::StoreOperationFailureClass::ResourceExhausted,
-        storage::StoreOperationFailureClass::MetadataCommandContention,
-        storage::StoreOperationFailureClass::RetryableConvergence,
+    for (class, label) in [
+        (
+            storage::StoreOperationFailureClass::ResourceExhausted,
+            "store_resource_exhausted",
+        ),
+        (
+            storage::StoreOperationFailureClass::RetryableConvergence,
+            "store_topology_failure",
+        ),
     ] {
-        assert!(matches!(
-            super::map_store_failure(
+        assert_pressure_evidence(
+            &super::map_store_failure(
                 storage::test_support::store_failure_for_operation_failure_class(class),
             ),
-            ServerError::SlowDown
-        ));
+            label,
+        );
     }
-    assert!(matches!(
-        super::map_store_failure(
+    assert_unclassified_busy_evidence(
+        &super::map_store_failure(
+            storage::test_support::store_failure_for_operation_failure_class(
+                storage::StoreOperationFailureClass::MetadataCommandContention,
+            ),
+        ),
+        "store_metadata_command_contention",
+    );
+    assert_internal_evidence(
+        &super::map_store_failure(
             storage::test_support::store_failure_for_operation_failure_class(
                 storage::StoreOperationFailureClass::Other,
             ),
         ),
-        ServerError::Store(ref failure)
-            if failure.class() == storage::StoreOperationFailureClass::Other
-    ));
-    assert!(matches!(
-        Coordinator::map_bucket_snapshot_load_error(
+        "store_not_found",
+    );
+    assert_unclassified_busy_evidence(
+        &Coordinator::map_bucket_snapshot_load_error(
             storage::test_support::bucket_snapshot_load_failure_for_kind(
                 storage::BucketSnapshotLoadFailureKind::SlowDown,
             ),
         ),
-        ServerError::SlowDown
-    ));
-    assert!(matches!(
-        BucketHandleLoader::map_bucket_snapshot_error(
+        "metadata_failure",
+    );
+    assert_unclassified_busy_evidence(
+        &BucketHandleLoader::map_bucket_snapshot_error(
             storage::test_support::bucket_snapshot_load_failure_for_kind(
                 storage::BucketSnapshotLoadFailureKind::SlowDown,
             ),
         ),
-        ServerError::SlowDown
-    ));
+        "metadata_failure",
+    );
     assert!(matches!(
         Coordinator::map_bucket_write_drain_failure(
             storage::test_support::bucket_write_drain_failure_for_kind(
@@ -12173,7 +12385,7 @@ fn direct_put_payload_stale_shard_location_maps_to_slow_down() {
         },
     )
     .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
 }
 
 #[test]
@@ -12201,7 +12413,7 @@ fn stream_put_payload_stale_shard_location_maps_to_slow_down() {
             b"stream payload",
         )
         .unwrap_err();
-    assert!(matches!(error, ServerError::SlowDown), "{error:?}");
+    assert_pressure_evidence(&error, "store_topology_failure");
 
     drop(hook);
     coord
@@ -12253,10 +12465,7 @@ fn get_object_payload_read_resource_exhaustion_maps_to_slow_down() {
         Err(err) => err,
     };
 
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected payload read overload to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_resource_exhausted");
     assert!(read_failure.invocation_count() > 0);
 }
 
@@ -12305,10 +12514,7 @@ fn get_object_range_payload_read_resource_exhaustion_maps_to_slow_down() {
         Err(err) => err,
     };
 
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected range payload read overload to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_resource_exhausted");
     assert!(read_failure.invocation_count() > 0);
 }
 
@@ -12359,10 +12565,7 @@ fn get_object_part_payload_read_resource_exhaustion_maps_to_slow_down() {
         Err(err) => err,
     };
 
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected multipart part payload read overload to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_resource_exhausted");
     assert!(read_failure.invocation_count() > 0);
 }
 
@@ -12416,10 +12619,7 @@ fn copy_object_source_payload_read_resource_exhaustion_maps_to_slow_down() {
         })
         .unwrap_err();
 
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected copy source read overload to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_resource_exhausted");
     assert!(read_failure.invocation_count() > 0);
 }
 
@@ -12483,10 +12683,7 @@ fn upload_part_copy_source_payload_read_resource_exhaustion_maps_to_slow_down() 
         })
         .unwrap_err();
 
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected upload-part-copy source read overload to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_resource_exhausted");
     assert!(read_failure.invocation_count() > 0);
 }
 
@@ -12550,10 +12747,7 @@ fn upload_part_copy_range_source_payload_read_resource_exhaustion_maps_to_slow_d
         })
         .unwrap_err();
 
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected ranged upload-part-copy source read overload to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_resource_exhausted");
     assert!(read_failure.invocation_count() > 0);
 }
 
@@ -12938,10 +13132,7 @@ fn direct_put_request_maps_command_log_conflict_to_slow_down() {
         },
     )
     .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected direct PUT command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_snapshot_invalidation_evidence(&err);
     drop(hook_guard);
 }
 
@@ -12984,10 +13175,7 @@ fn direct_put_generation_reservation_maps_command_log_conflict_to_slow_down() {
         },
     )
     .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected direct PUT generation reservation conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13036,10 +13224,7 @@ fn direct_put_version_reservation_maps_command_log_conflict_to_slow_down() {
         },
     )
     .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected direct PUT version reservation conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13070,10 +13255,7 @@ fn create_bucket_request_maps_command_log_conflict_to_slow_down() {
             object_lock_enabled: false,
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected CreateBucket command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13100,10 +13282,7 @@ fn stream_put_begin_request_maps_command_log_conflict_to_slow_down() {
     );
 
     let err = begin_stream_put_test(&coord, "bucket", "key").unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected stream PUT begin command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13190,10 +13369,7 @@ fn stream_put_finalize_request_maps_command_log_conflict_to_slow_down() {
             requested_object_lock: ObjectLockState::default(),
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected stream PUT finalize command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_snapshot_invalidation_evidence(&err);
     drop(hook_guard);
 }
 
@@ -13245,10 +13421,7 @@ fn stream_put_finalize_version_reservation_maps_command_log_conflict_to_slow_dow
             requested_object_lock: ObjectLockState::default(),
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected stream PUT finalize version reservation conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13411,10 +13584,7 @@ fn copy_object_destination_create_stream_maps_command_log_conflict_to_slow_down(
             object_lock: ObjectLockState::default(),
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected CopyObject destination stream create conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
     assert_eq!(
         storage::test_support::stream_upload_session_count(&storage_cluster).unwrap(),
@@ -13483,10 +13653,7 @@ fn copy_object_destination_finalize_maps_command_log_conflict_to_slow_down() {
             object_lock: ObjectLockState::default(),
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected CopyObject destination finalize conflict to map to SlowDown, got {err:?}"
-    );
+    assert_snapshot_invalidation_evidence(&err);
     drop(hook_guard);
 }
 
@@ -13663,10 +13830,7 @@ fn copy_object_failure_retries_destination_stream_abort_cleanup() {
             object_lock: ObjectLockState::default(),
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected CopyObject destination finalize contention to map to SlowDown, got {err:?}"
-    );
+    assert_snapshot_invalidation_evidence(&err);
     drop(hook_guard);
     assert_eq!(
         retained_abort_guard.invocation_count(),
@@ -13707,10 +13871,7 @@ fn stream_append_request_maps_command_log_conflict_to_slow_down() {
     let err = coord
         .append_plaintext_stream_segment_for_test("bucket", "key", &session_id, 0, b"chunk")
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected stream append command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13740,10 +13901,7 @@ fn stream_abort_request_maps_command_log_conflict_to_slow_down() {
     let err = coord
         .abort_stream_put("bucket", "key", &session_id)
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected stream abort command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13775,10 +13933,7 @@ fn put_bucket_versioning_request_maps_command_log_conflict_to_slow_down() {
         None,
     )
     .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected PutBucketVersioning command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13805,10 +13960,7 @@ fn put_bucket_acl_request_maps_command_log_conflict_to_slow_down() {
     let err =
         put_bucket_canned_acl_test(&coord, "bucket", BucketAcl::Private, test_requester(), None)
             .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected PutBucketAcl command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13840,10 +13992,7 @@ fn put_bucket_property_request_maps_command_log_conflict_to_slow_down() {
         None,
     )
     .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected PutBucketProperty command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -13876,10 +14025,7 @@ fn put_bucket_subresource_request_maps_command_log_conflict_to_slow_down() {
             None,
         ))
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected PutBucketSubresource command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -14322,10 +14468,7 @@ fn create_multipart_upload_request_maps_command_log_conflict_to_slow_down() {
             policy_context: PutObjectPolicyContext::default(),
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected CreateMultipartUpload command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -14522,10 +14665,7 @@ fn upload_part_append_request_maps_command_log_conflict_to_slow_down() {
     let err = coord
         .append_plaintext_stream_segment_for_test("bucket", "key", &session.session_id, 0, b"part")
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected UploadPart append command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_optimistic_busy_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -14582,10 +14722,7 @@ fn upload_part_finalize_request_maps_command_log_conflict_to_slow_down() {
             computed_checksum: None,
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected UploadPart finalize command conflict to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -14659,10 +14796,7 @@ fn upload_part_copy_destination_finalize_maps_command_log_conflict_to_slow_down(
             sse_customer: None,
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::SlowDown),
-        "expected UploadPartCopy destination commit conflict to map to SlowDown, got {err:?}"
-    );
+    assert_pressure_evidence(&err, "store_metadata_command_contention");
     drop(hook_guard);
 }
 
@@ -16661,7 +16795,7 @@ fn delete_bucket_expired_route_map_maps_to_slow_down() {
     );
     let expired_coord = setup_direct_coordinator_with_storage_cluster(expired_cluster);
     let err = delete_bucket_test(&expired_coord, bucket).unwrap_err();
-    assert!(matches!(err, ServerError::SlowDown), "{err:?}");
+    assert_pressure_evidence(&err, "store_topology_failure");
 }
 
 #[test]
@@ -16689,7 +16823,7 @@ fn delete_bucket_stale_metadata_route_maps_to_slow_down() {
 
     let stale_coord = setup_direct_coordinator_with_storage_cluster(stale_cluster);
     let err = delete_bucket_test(&stale_coord, bucket).unwrap_err();
-    assert!(matches!(err, ServerError::SlowDown), "{err:?}");
+    assert_pressure_evidence(&err, "store_topology_failure");
 }
 
 #[test]
@@ -20636,10 +20770,7 @@ fn reclaim_zero_apply_failure_releases_claim_after_pending_slot_cleanup() {
         .read_runtime()
         .try_reclaim_object_payload(&reclaim_subject)
         .unwrap_err();
-    assert!(
-        matches!(error, ServerError::SlowDown),
-        "zero-apply route failure should remain retryable, got {error:?}"
-    );
+    assert_pressure_evidence(&error, "store_topology_failure");
 
     drop(apply_guard);
     assert!(
@@ -20677,10 +20808,7 @@ fn reclaim_route_failure_after_claim_acquisition_releases_claim() {
         .try_reclaim_object_payload(&reclaim_subject)
         .unwrap_err();
     assert_eq!(claim_guard.invocation_count(), 1);
-    assert!(
-        matches!(error, ServerError::SlowDown),
-        "post-claim route failure should remain retryable, got {error:?}"
-    );
+    assert_pressure_evidence(&error, "store_topology_failure");
     assert!(
         !storage::test_support::object_payload_reclaim_is_active(
             &coord.storage_node(),
@@ -20730,10 +20858,7 @@ fn reclaim_ownership_lookup_failure_clears_active_reclaim_slot() {
         .try_reclaim_object_payload(&reclaim_subject)
         .unwrap_err();
     assert_eq!(lookup_guard.invocation_count(), 1);
-    assert!(
-        matches!(error, ServerError::SlowDown),
-        "the original retryable apply error should be preserved, got {error:?}"
-    );
+    assert_pressure_evidence(&error, "store_topology_failure");
     assert!(
         !storage::test_support::object_payload_reclaim_is_active(
             &coord.storage_node(),

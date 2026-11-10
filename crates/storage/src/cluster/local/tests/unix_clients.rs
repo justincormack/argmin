@@ -6478,9 +6478,21 @@ fn authenticated_unix_direct_put_does_not_allocate_version_after_action_crosses_
         .unwrap_err();
 
     assert!(matches!(
-        error,
-        crate::ObjectPgActionError::SnapshotReinspectionConflict
+        &error,
+        crate::ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+            publication: crate::PutPublicationKnowledge::PublicationExcluded,
+            ..
+        })
     ));
+    let failure = crate::DirectPutFailure::from_object_pg_action(error);
+    assert_eq!(
+        failure.execution_cause(),
+        crate::StorageExecutionCause::Pressure(crate::StoragePressureCause::RetryWorkExhausted)
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        crate::PutPublicationKnowledge::PublicationExcluded
+    );
     assert_eq!(action_calls.load(Ordering::SeqCst), 1);
     assert_eq!(allocator_calls.load(Ordering::SeqCst), 0);
 }

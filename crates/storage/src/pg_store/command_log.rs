@@ -1508,6 +1508,12 @@ impl PgStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn test_reject_next_pending_insert_before_commit(&self) {
+        self.reject_next_pending_insert_before_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn with_pending_slot_insert_transaction<T>(
         &self,
         operation: impl FnOnce() -> Result<T, StoreError>,
@@ -1522,7 +1528,21 @@ impl PgStore {
                 source: source.into(),
             })
             .map_err(PendingMetadataCommandSlotInsertError::definitive)?;
-        match operation() {
+        let outcome = operation();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let outcome = outcome.and_then(|value| {
+            if self
+                .reject_next_pending_insert_before_commit
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                Err(StoreError::MetadataCommandContention {
+                    context: "injected pending insert rejection before commit",
+                })
+            } else {
+                Ok(value)
+            }
+        });
+        match outcome {
             Ok(value) => self
                 .conn
                 .execute_batch("COMMIT")

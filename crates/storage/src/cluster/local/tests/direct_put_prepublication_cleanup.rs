@@ -17,6 +17,7 @@ enum RejectionStage {
     RegisteredPayload,
     AbandonedBudget,
     AbandonedCondition,
+    ObservationRetryBudget,
 }
 
 #[test]
@@ -54,6 +55,13 @@ fn abandoned_direct_put_reports_cleanup_failure_before_reinspection_result() {
         for fault in [Fault::None, Fault::File, Fault::Acknowledgement] {
             check_rejected_commit(fault, stage);
         }
+    }
+}
+
+#[test]
+fn direct_put_unclassified_observation_exhaustion_retains_budget_and_cleanup_precedence() {
+    for fault in [Fault::None, Fault::File, Fault::Acknowledgement] {
+        check_rejected_commit(fault, RejectionStage::ObservationRetryBudget);
     }
 }
 
@@ -209,6 +217,22 @@ fn check_rejected_commit(fault: Fault, stage: RejectionStage) {
             .cluster
             .test_install_snapshot_reinspection_hook(Arc::new(|| Duration::from_secs(5)))
     });
+    let _retry_limit = (stage == RejectionStage::ObservationRetryBudget).then(|| {
+        fixture.cluster.test_limit_direct_put_retry_work(
+            crate::cluster::DirectPutRetryWorkTestPoint::Observation,
+        )
+    });
+    let _observation = (stage == RejectionStage::ObservationRetryBudget).then(|| {
+        fixture
+            .cluster
+            .test_install_direct_put_snapshot_read_hook(Arc::new(|| {
+                Err(crate::ObjectPgActionError::Store(
+                    StoreError::MetadataCommandContention {
+                        context: "unclassified snapshot observation",
+                    },
+                ))
+            }))
+    });
     let action_calls = AtomicUsize::new(0);
     let result = route.commit_direct_object(payload, &prepared, |snapshot| {
         assert_eq!(snapshot.existing_etag.is_some(), with_contender);
@@ -243,10 +267,28 @@ fn check_rejected_commit(fault: Fault, stage: RejectionStage) {
                 result.unwrap_err().diagnostic_cause_label(),
                 "store_not_found"
             );
-        } else if stage == RejectionStage::AbandonedBudget {
+        } else if matches!(
+            stage,
+            RejectionStage::AbandonedBudget | RejectionStage::ObservationRetryBudget
+        ) {
+            let failure = result.unwrap_err();
+            if stage == RejectionStage::ObservationRetryBudget {
+                assert_eq!(action_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(failure.diagnostic_cause_chain(), "store_metadata_command_contention>metadata_command_retry_work_exhausted>retry_observation>store_metadata_command_contention");
+            }
             assert_eq!(
-                result.unwrap_err().kind(),
-                crate::DirectPutFailureKind::SnapshotReinspectionConflict
+                failure.kind(),
+                crate::DirectPutFailureKind::MetadataCommandContention
+            );
+            assert_eq!(
+                failure.execution_cause(),
+                crate::StorageExecutionCause::Pressure(
+                    crate::StoragePressureCause::RetryWorkExhausted
+                )
+            );
+            assert_eq!(
+                failure.publication_knowledge(),
+                crate::PutPublicationKnowledge::PublicationExcluded
             );
         } else {
             assert!(

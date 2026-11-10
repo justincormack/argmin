@@ -168,8 +168,8 @@ pub use error::{
     MultipartCompletionFailure, MultipartCompletionFailureKind, MultipartManagementFailure,
     MultipartManagementFailureKind, ObjectMetadataListingFailure, ObjectMetadataListingFailureKind,
     ObjectMetadataMutationFailure, ObjectMetadataMutationFailureKind, ObjectReadFailure,
-    ObjectReadFailureKind, StoreFailure, StoreOperationFailureClass, StreamUploadFailure,
-    StreamUploadFailureKind,
+    ObjectReadFailureKind, PutPublicationKnowledge, StorageExecutionCause, StoragePressureCause,
+    StoreFailure, StoreOperationFailureClass, StreamUploadFailure, StreamUploadFailureKind,
 };
 pub(crate) use error::{
     BucketSnapshotLoadError, BucketWriteDrainError, MetadataError, ObjectPgActionError,
@@ -2144,9 +2144,10 @@ pub mod test_support {
 
     mod payload_write;
     pub use payload_write::{
-        install_payload_shard_write_attempt_hook,
-        payload_shard_write_retryable_convergence_failure, TestPayloadShardWriteAttemptGuard,
-        TestPayloadShardWriteAttemptHook, TestPayloadShardWriteAttempts,
+        install_payload_shard_write_attempt_hook, payload_shard_write_capacity_failure,
+        payload_shard_write_internal_failure, payload_shard_write_retryable_convergence_failure,
+        TestPayloadShardWriteAttemptGuard, TestPayloadShardWriteAttemptHook,
+        TestPayloadShardWriteAttempts,
     };
 
     mod pg_topology;
@@ -2505,7 +2506,150 @@ pub mod test_support {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub use super::cluster::MetadataCommandApplyTestKind;
+    pub use super::cluster::{
+        DirectPutRetryWorkTestGuard, DirectPutRetryWorkTestPoint, MetadataCommandApplyTestKind,
+        PutWorkflowTestGuard, PutWorkflowTestPoint,
+    };
+    /// Observation of an actual installed PUT and entry to the existing
+    /// authorized recovery owner. No command or recovery grant is caller supplied.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub struct TestPendingPutRecovery(super::cluster::ObservedPendingPut);
+    #[cfg(any(test, feature = "test-hooks"))]
+    impl TestPendingPutRecovery {
+        pub fn durable_work_retained(&self) -> Result<bool, TestStorageFailure> {
+            self.0
+                .durable_work_retained()
+                .map_err(TestStorageFailure::from_object_pg_action)
+        }
+        pub fn settle(self) -> Result<(), TestStorageFailure> {
+            self.0
+                .settle()
+                .map_err(TestStorageFailure::from_object_pg_action)
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn observe_pending_put_recovery(
+        cluster: &Arc<StorageCluster>,
+        bucket: BucketName,
+        key: ObjectKey,
+    ) -> TestPendingPutRecovery {
+        TestPendingPutRecovery(super::cluster::ObservedPendingPut::new(
+            Arc::clone(cluster),
+            bucket,
+            key,
+        ))
+    }
+
+    /// Lose the abandonment-inspection reply at the actual metadata observation
+    /// seam. This unclassified transport fault alone cannot establish pressure.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_direct_put_abandoned_log_inspection(cluster: &StorageCluster) -> impl Drop {
+        cluster.test_install_before_direct_put_abandoned_log_inspection_hook(Arc::new(|_| {
+            Err(StoreError::StorageRpc {
+                node_id: 0,
+                operation: "inspect metadata command abandonment",
+                failure: super::storage_rpc::StorageRpcErrorCode::TransportClosed,
+                detail: super::StorageNodeFailureDetail::new(
+                    "injected abandonment inspection reply loss",
+                ),
+            }
+            .into())
+        }))
+    }
+
+    /// Reject the next actual pending-slot transaction before commit. This
+    /// controls a definitive physical failure, not semantic/publication evidence.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reject_next_direct_put_pending_insert(
+        cluster: &StorageCluster,
+        bucket: &BucketName,
+        key: &ObjectKey,
+    ) -> Result<(), TestStorageFailure> {
+        cluster
+            .reject_next_direct_put_pending_insert(bucket, key)
+            .map_err(TestStorageFailure::from_object_pg_action)
+    }
+
+    /// Opaque, read-only observation of a real unpublished direct PUT candidate.
+    /// Callers provide only the logical subject, never physical identities or
+    /// a cleanup/publication/recovery capability.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub struct TestObservedDirectPutAttempt {
+        inner: super::cluster::ObservedDirectPutAttempt,
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    impl TestObservedDirectPutAttempt {
+        /// At least one observed shard file/row still exists. Before command
+        /// construction, direct staging need not have registered shard rows.
+        pub fn staging_observed(&self) -> Result<bool, TestStorageFailure> {
+            self.inner
+                .staging_observed()
+                .map_err(TestStorageFailure::from_object_pg_action)
+        }
+        pub fn caller_resources_cleaned(&self) -> Result<bool, TestStorageFailure> {
+            self.inner
+                .caller_resources_cleaned()
+                .map_err(TestStorageFailure::from_object_pg_action)
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn observe_next_direct_put_attempt(
+        cluster: &Arc<StorageCluster>,
+        bucket: BucketName,
+        key: ObjectKey,
+    ) -> TestObservedDirectPutAttempt {
+        TestObservedDirectPutAttempt {
+            inner: super::cluster::ObservedDirectPutAttempt::new(Arc::clone(cluster), bucket, key),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub struct TestHeldDirectPutTerminal {
+        inner: super::cluster::HeldDirectPutTerminal,
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    impl TestHeldDirectPutTerminal {
+        pub fn settle(self) -> Result<(), TestStorageFailure> {
+            self.inner
+                .settle()
+                .map_err(TestStorageFailure::from_object_pg_action)
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_direct_put_terminal_cleanup(
+        cluster: &Arc<StorageCluster>,
+        bucket: BucketName,
+        key: ObjectKey,
+    ) -> TestHeldDirectPutTerminal {
+        TestHeldDirectPutTerminal {
+            inner: super::cluster::HeldDirectPutTerminal::new(Arc::clone(cluster), bucket, key),
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn before_direct_put_snapshot_read_action(
+        cluster: &StorageCluster,
+        action: Arc<dyn Fn() + Send + Sync>,
+    ) -> impl Drop {
+        cluster.test_install_direct_put_snapshot_read_hook(Arc::new(move || {
+            action();
+            Ok(())
+        }))
+    }
+
+    /// Fault only the local snapshot I/O seam with an otherwise unclassified
+    /// contention observation. Retry-work and publication remain owner decisions.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_direct_put_snapshot_reads_with_contention(cluster: &StorageCluster) -> impl Drop {
+        cluster.test_install_direct_put_snapshot_read_hook(Arc::new(|| {
+            Err(ObjectPgActionError::Store(
+                StoreError::MetadataCommandContention {
+                    context: "test snapshot I/O contention",
+                },
+            ))
+        }))
+    }
+
     #[cfg(feature = "test-hooks")]
     pub use super::maintenance::{
         install_reclaim_worker_test_hooks, StorageReclaimWorkerTestHookGuard,
@@ -3979,6 +4123,7 @@ pub mod test_support {
                 | ObjectPgActionError::StaleDirectPutCommitSnapshot
                 | ObjectPgActionError::StaleStreamFinalizeSnapshot
                 | ObjectPgActionError::SnapshotReinspectionConflict
+                | ObjectPgActionError::ObservedPutMutationConflict { .. }
                 | ObjectPgActionError::StaleMultipartCompletionSnapshot
                 | ObjectPgActionError::MultipartConditionalRequestConflict
                 | ObjectPgActionError::MultipartPrepublicationBarrierExhausted => {

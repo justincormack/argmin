@@ -75,33 +75,7 @@ impl Coordinator {
             "direct_put_error",
             Some(format_args!("cause_label={diagnostic_label}")),
         );
-        match error.kind() {
-            storage::DirectPutFailureKind::SnapshotReinspectionConflict
-            | storage::DirectPutFailureKind::ResourceExhausted
-            | storage::DirectPutFailureKind::MetadataCommandContention
-            | storage::DirectPutFailureKind::RetryableConvergence => ServerError::SlowDown,
-            storage::DirectPutFailureKind::InternalError => ServerError::DirectPut(error),
-        }
-    }
-
-    fn conditional_write_conflict(
-        key: &str,
-        condition: &crate::conditional::WriteCondition,
-    ) -> ServerError {
-        let condition = match condition {
-            crate::conditional::WriteCondition::IfMatch(_) => "If-Match",
-            crate::conditional::WriteCondition::IfNoneMatchStar => "If-None-Match",
-            crate::conditional::WriteCondition::None => {
-                return ServerError::InternalError {
-                    reason: "unconditional PutObject reported a snapshot reinspection conflict"
-                        .to_string(),
-                };
-            }
-        };
-        ServerError::ConditionalRequestConflict {
-            key: key.to_string(),
-            condition,
-        }
+        ServerError::put_direct_failure("", &crate::conditional::WriteCondition::None, error)
     }
 
     pub(super) fn map_put_object_direct_failure(
@@ -109,12 +83,7 @@ impl Coordinator {
         condition: &crate::conditional::WriteCondition,
         error: storage::DirectPutFailure,
     ) -> ServerError {
-        if !condition.is_empty()
-            && error.kind() == storage::DirectPutFailureKind::SnapshotReinspectionConflict
-        {
-            return Self::conditional_write_conflict(key, condition);
-        }
-        Self::map_direct_put_failure(error)
+        ServerError::put_direct_failure(key, condition, error)
     }
 
     pub(super) fn map_put_object_stream_failure(
@@ -122,12 +91,22 @@ impl Coordinator {
         condition: &crate::conditional::WriteCondition,
         error: storage::StreamUploadFailure,
     ) -> ServerError {
-        if !condition.is_empty()
-            && error.kind() == storage::StreamUploadFailureKind::SnapshotReinspectionConflict
-        {
-            return Self::conditional_write_conflict(key, condition);
+        match error.kind() {
+            storage::StreamUploadFailureKind::SnapshotReinspectionConflict
+            | storage::StreamUploadFailureKind::ResourceExhausted
+            | storage::StreamUploadFailureKind::MetadataCommandContention
+            | storage::StreamUploadFailureKind::RetryableConvergence
+            | storage::StreamUploadFailureKind::InternalError => {
+                ServerError::put_stream_failure(key, condition, error)
+            }
+            storage::StreamUploadFailureKind::NoSuchUpload
+            | storage::StreamUploadFailureKind::SessionNotFound
+            | storage::StreamUploadFailureKind::SessionNotInProgress
+            | storage::StreamUploadFailureKind::SegmentConflict
+            | storage::StreamUploadFailureKind::InvalidRequest => {
+                Self::map_stream_upload_failure(error)
+            }
         }
-        Self::map_stream_upload_failure(error)
     }
 
     /// Put an object, using a direct single-segment commit when possible.
@@ -149,7 +128,8 @@ impl Coordinator {
                 req.object.key_typed().clone(),
                 req.object.requester().clone(),
                 req.expected_bucket_owner(),
-            ),
+            )
+            .with_conditional_execution(req.object.conditional_execution.clone()),
             acl: req.acl.clone(),
             policy_context: req.effective_policy_context()?,
             object_lock: req.object_lock,
@@ -381,16 +361,15 @@ impl Coordinator {
                     .commit(written_payload, &prepared_commit, |snapshot| {
                         if matches!(req.cond, crate::conditional::WriteCondition::IfMatch(_))
                             && snapshot.existing_etag.is_none()
+                            && authorized.conditional_execution.is_none()
                         {
                             return Err(ServerError::ObjectNotFound {
                                 bucket: authorized.bucket().to_string(),
                                 key: authorized.key().to_string(),
                             });
                         }
-                        crate::conditional::check_write_conditions(
-                            req.cond,
-                            snapshot.existing_etag.as_deref(),
-                        )?;
+                        authorized
+                            .check_write_conditions(req.cond, snapshot.existing_etag.as_deref())?;
                         Ok(())
                     })
                     .map_err(|error| {
@@ -398,6 +377,12 @@ impl Coordinator {
                             authorized.key(),
                             req.cond,
                             error,
+                        )
+                        .with_write_execution(
+                            authorized.conditional_execution.as_ref(),
+                            &authorized.bucket,
+                            &authorized.key,
+                            req.cond,
                         )
                     })??;
                 let lifecycle_expiration =
@@ -732,7 +717,8 @@ impl Coordinator {
                 authorized.key_typed().clone(),
                 authorized.requester().clone(),
                 authorized.expected_bucket_owner(),
-            ),
+            )
+            .with_conditional_execution(authorized.conditional_execution.clone()),
             session_id: req.session_id,
             crc64: req.crc64,
             total_size: req.total_size,
@@ -868,16 +854,15 @@ impl Coordinator {
                 if !cond.is_empty() {
                     if matches!(cond, crate::conditional::WriteCondition::IfMatch(_))
                         && snapshot.existing_etag.is_none()
+                        && req.object.conditional_execution.is_none()
                     {
                         return Err(ServerError::ObjectNotFound {
                             bucket: req.object.bucket_name().to_string(),
                             key: req.object.key().to_string(),
                         });
                     }
-                    crate::conditional::check_write_conditions(
-                        cond,
-                        snapshot.existing_etag.as_deref(),
-                    )?;
+                    req.object
+                        .check_write_conditions(cond, snapshot.existing_etag.as_deref())?;
                 }
                 let metadata_blob =
                     storage::SerializedMetadataBlob::from(metadata_blob.serialize()?);
@@ -911,7 +896,15 @@ impl Coordinator {
             };
             let outcome = route
                 .finalize(finalization, total_size, &mut prepare)
-                .map_err(|error| Coordinator::map_put_object_stream_failure(key, cond, error))??;
+                .map_err(|error| {
+                    Coordinator::map_put_object_stream_failure(key, cond, error)
+                        .with_write_execution(
+                            req.object.conditional_execution.as_ref(),
+                            req.object.bucket_name_typed(),
+                            req.object.key_typed(),
+                            cond,
+                        )
+                })??;
             let lifecycle_expiration = Self::current_object_write_lifecycle_expiration_for_config(
                 lifecycle.as_ref(),
                 key,

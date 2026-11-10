@@ -517,6 +517,7 @@ pub struct BucketRequest<'a> {
 pub struct ObjectRequest<'a> {
     pub bucket: BucketRequest<'a>,
     pub key: ObjectKey,
+    pub(super) conditional_execution: Option<crate::conditional::ConditionalExecution>,
 }
 
 /// Request for a bucket-scoped string configuration operation.
@@ -948,11 +949,52 @@ impl<'a> ObjectRequest<'a> {
         Self {
             bucket: BucketRequest::new(bucket, requester, expected_bucket_owner),
             key,
+            conditional_execution: None,
         }
     }
 
     pub fn from_bucket(bucket: BucketRequest<'a>, key: ObjectKey) -> Self {
-        Self { bucket, key }
+        Self {
+            bucket,
+            key,
+            conditional_execution: None,
+        }
+    }
+
+    /// Associate condition evaluation with its originating execution. A fresh
+    /// identity cannot match a different dispatcher-selected execution.
+    pub fn with_conditional_execution(
+        mut self,
+        execution: Option<crate::conditional::ConditionalExecution>,
+    ) -> Self {
+        self.conditional_execution = execution;
+        self
+    }
+
+    fn evaluation_subject(
+        &self,
+        version: Option<VersionId>,
+    ) -> Option<crate::conditional::EvaluationSubject<'_>> {
+        self.conditional_execution
+            .as_ref()
+            .map(|execution| crate::conditional::EvaluationSubject {
+                execution,
+                bucket: &self.bucket.name,
+                key: &self.key,
+                version,
+            })
+    }
+
+    pub(super) fn check_write_conditions(
+        &self,
+        condition: &WriteCondition,
+        existing_etag: Option<&str>,
+    ) -> Result<(), ServerError> {
+        crate::conditional::check_write_for_execution(
+            condition,
+            existing_etag,
+            self.evaluation_subject(None),
+        )
     }
 
     pub fn bucket(&self) -> &BucketRequest<'a> {
@@ -1018,6 +1060,20 @@ impl<'a> ObjectVersionRequest<'a> {
 
     pub fn from_object(object: ObjectRequest<'a>, version_id: Option<VersionId>) -> Self {
         Self { object, version_id }
+    }
+
+    pub(super) fn check_read_conditions(
+        &self,
+        condition: &ReadCondition,
+        etag: &str,
+        last_modified: u64,
+    ) -> Result<(), ServerError> {
+        crate::conditional::check_read_for_execution(
+            condition,
+            etag,
+            last_modified,
+            self.object.evaluation_subject(self.version_id),
+        )
     }
 
     pub fn object(&self) -> &ObjectRequest<'a> {

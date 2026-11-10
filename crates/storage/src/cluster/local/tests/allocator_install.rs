@@ -136,7 +136,7 @@ fn allocator_built_install_does_not_refresh_an_exhausted_caller_budget() {
         .unwrap();
     assert!(matches!(
         error,
-        ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. })
+        ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted { .. })
     ));
     assert_eq!(f.positions(), before);
     assert!(pending_metadata_command_for_test(&f.map, f.pg_id, &f.bucket).is_none());

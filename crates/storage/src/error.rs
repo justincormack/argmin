@@ -9,6 +9,9 @@ use crate::storage_rpc::StorageRpcErrorCode;
 use crate::storage_rpc::{StorageNodeFailure, StorageRpcWireErrorCode};
 use crate::types::{BucketName, ClusterEpoch, PgState, RouteMapValidity};
 
+mod semantic;
+pub use semantic::{StorageExecutionCause, StoragePressureCause};
+
 /// Opaque diagnostic for a failure inside the metadata database implementation.
 ///
 /// The concrete database driver and its error types are private to `PgStore`.
@@ -126,11 +129,25 @@ impl StoreFailureDiagnosticCategory {
 pub struct StoreFailure {
     class: StoreOperationFailureClass,
     diagnostic_category: StoreFailureDiagnosticCategory,
+    publication: PutPublicationKnowledge,
+    cause: StorageExecutionCause,
     #[cfg(test)]
     retained_error: Option<Box<StoreError>>,
 }
 
 impl StoreFailure {
+    #[must_use]
+    pub const fn execution_cause(&self) -> StorageExecutionCause {
+        self.cause
+    }
+
+    /// Knowledge about the underlying mutation, not a guarantee about the
+    /// enclosing HTTP request. Opaque class conversion must not erase it.
+    #[must_use]
+    pub const fn publication_knowledge(&self) -> PutPublicationKnowledge {
+        self.publication
+    }
+
     #[must_use]
     pub const fn class(&self) -> StoreOperationFailureClass {
         self.class
@@ -154,6 +171,8 @@ impl StoreFailure {
         Self {
             class,
             diagnostic_category,
+            publication: PutPublicationKnowledge::Unspecified,
+            cause: StorageExecutionCause::Unclassified,
             #[cfg(test)]
             retained_error: None,
         }
@@ -208,9 +227,13 @@ impl From<StoreError> for StoreFailure {
     fn from(error: StoreError) -> Self {
         let class = error.operation_failure_class();
         let diagnostic_category = error.failure_diagnostic_category();
+        let publication = store_publication_knowledge(&error);
+        let cause = semantic::store_cause(&error);
         Self {
             class,
             diagnostic_category,
+            publication,
+            cause,
             #[cfg(test)]
             retained_error: Some(Box::new(error)),
         }
@@ -535,6 +558,19 @@ pub(crate) enum StoreError {
     #[error("metadata command contention during {context}")]
     MetadataCommandContention { context: &'static str },
 
+    // Distinct evidence minted by RequestWorkBudget, not inferred from the
+    // broad metadata-contention class or the diagnostic context string.
+    #[error("metadata command retry work exhausted during {context}")]
+    MetadataCommandRetryWorkExhausted {
+        context: &'static str,
+        publication: PutPublicationKnowledge,
+        // Set only by the PUT owner from an observed same-subject identity
+        // change. The actual exhausted budget and observation remain intact.
+        observed_put_mutation: bool,
+        #[source]
+        observation: Option<Box<MetadataRetryObservation>>,
+    },
+
     #[error(
         "metadata command outcome is unconfirmed for PG {pg_id} epoch {cluster_epoch} log index {log_index}"
     )]
@@ -826,7 +862,8 @@ impl StoreError {
             Self::MetadataCommandLogConflict { .. }
             | Self::MetadataCommandLogGap { .. }
             | Self::MetadataCommandPendingConflict { .. }
-            | Self::MetadataCommandContention { .. } => {
+            | Self::MetadataCommandContention { .. }
+            | Self::MetadataCommandRetryWorkExhausted { .. } => {
                 StoreOperationFailureClass::MetadataCommandContention
             }
             Self::StalePayloadOperation { .. }
@@ -987,7 +1024,8 @@ impl StoreError {
             Self::MetadataCommandLogConflict { .. }
             | Self::MetadataCommandLogGap { .. }
             | Self::MetadataCommandPendingConflict { .. }
-            | Self::MetadataCommandContention { .. } => {
+            | Self::MetadataCommandContention { .. }
+            | Self::MetadataCommandRetryWorkExhausted { .. } => {
                 StoreFailureDiagnosticCategory::MetadataContention
             }
             Self::ObjectPayloadReclaimFenceAuthorityMismatch
@@ -1213,6 +1251,9 @@ impl StoreError {
             Self::StaleShardOperation { .. } => "stale_shard_operation",
             Self::StaleShardLocation { .. } => "stale_shard_location",
             Self::MetadataCommandContention { .. } => "metadata_command_contention",
+            Self::MetadataCommandRetryWorkExhausted { .. } => {
+                "metadata_command_retry_work_exhausted"
+            }
             Self::MetadataCommandOutcomeUnconfirmed { .. } => {
                 "metadata_command_outcome_unconfirmed"
             }
@@ -2204,9 +2245,21 @@ pub enum BucketSnapshotLoadFailureKind {
 pub struct BucketSnapshotLoadFailure {
     kind: BucketSnapshotLoadFailureKind,
     diagnostic_category: OperationFailureDiagnosticCategory,
+    cause: StorageExecutionCause,
+    publication: PutPublicationKnowledge,
 }
 
 impl BucketSnapshotLoadFailure {
+    #[must_use]
+    pub const fn execution_cause(&self) -> StorageExecutionCause {
+        self.cause
+    }
+
+    #[must_use]
+    pub const fn publication_knowledge(&self) -> PutPublicationKnowledge {
+        self.publication
+    }
+
     #[must_use]
     pub fn kind(&self) -> &BucketSnapshotLoadFailureKind {
         &self.kind
@@ -2227,6 +2280,8 @@ impl BucketSnapshotLoadFailure {
     pub(crate) fn for_test(kind: BucketSnapshotLoadFailureKind) -> Self {
         Self {
             kind,
+            cause: StorageExecutionCause::Unclassified,
+            publication: PutPublicationKnowledge::Unspecified,
             diagnostic_category: OperationFailureDiagnosticCategory::Metadata(
                 MetadataFailureDiagnosticCategory::Other,
             ),
@@ -2236,6 +2291,17 @@ impl BucketSnapshotLoadFailure {
 
 impl From<BucketSnapshotLoadError> for BucketSnapshotLoadFailure {
     fn from(error: BucketSnapshotLoadError) -> Self {
+        let (cause, publication) = match &error {
+            BucketSnapshotLoadError::Store(source)
+            | BucketSnapshotLoadError::Metadata(MetadataError::RouteEffectRejected { source }) => (
+                semantic::store_cause(source),
+                store_publication_knowledge(source),
+            ),
+            BucketSnapshotLoadError::Metadata(_) => (
+                StorageExecutionCause::Unclassified,
+                PutPublicationKnowledge::Unspecified,
+            ),
+        };
         let diagnostic_category = match &error {
             BucketSnapshotLoadError::Store(error) => {
                 OperationFailureDiagnosticCategory::from_store(error)
@@ -2276,6 +2342,8 @@ impl From<BucketSnapshotLoadError> for BucketSnapshotLoadFailure {
         Self {
             kind,
             diagnostic_category,
+            cause,
+            publication,
         }
     }
 }
@@ -2425,6 +2493,11 @@ pub(crate) enum ObjectPgActionError {
     StaleDirectPutCommitSnapshot,
     StaleStreamFinalizeSnapshot,
     SnapshotReinspectionConflict,
+    /// A different PutObject for the exact subject was positively observed
+    /// after this attempt evaluated its snapshot; our publication was excluded.
+    ObservedPutMutationConflict {
+        work_exhausted: bool,
+    },
     StaleMultipartCompletionSnapshot,
     MultipartConditionalRequestConflict,
     MultipartPrepublicationBarrierExhausted,
@@ -2453,6 +2526,7 @@ impl ObjectPgActionError {
             Self::StaleDirectPutCommitSnapshot => "stale_direct_put_commit_snapshot",
             Self::StaleStreamFinalizeSnapshot => "stale_stream_finalize_snapshot",
             Self::SnapshotReinspectionConflict => "snapshot_reinspection_conflict",
+            Self::ObservedPutMutationConflict { .. } => "observed_put_mutation_conflict",
             Self::StaleMultipartCompletionSnapshot => "stale_multipart_completion_snapshot",
             Self::MultipartConditionalRequestConflict => "multipart_conditional_request_conflict",
             Self::MultipartPrepublicationBarrierExhausted => {
@@ -2481,6 +2555,7 @@ impl ObjectPgActionError {
             | Self::StaleDirectPutCommitSnapshot
             | Self::StaleStreamFinalizeSnapshot
             | Self::SnapshotReinspectionConflict
+            | Self::ObservedPutMutationConflict { .. }
             | Self::StaleMultipartCompletionSnapshot
             | Self::MultipartConditionalRequestConflict
             | Self::MultipartPrepublicationBarrierExhausted
@@ -2541,6 +2616,7 @@ enum ObjectOperationFailureDiagnosticCategory {
     StaleMultipartCompletionSnapshot,
     MultipartConditionalRequestConflict,
     SnapshotReinspectionConflict,
+    ObservedPutMutationConflict,
     MultipartPrepublicationBarrierExhausted,
     MetadataCommandAwaitingAuthorizedRecovery,
     MetadataCommandRecoveryTransferred,
@@ -2556,6 +2632,7 @@ impl ObjectOperationFailureDiagnosticCategory {
             Self::StaleMultipartCompletionSnapshot => "stale_multipart_completion_snapshot",
             Self::MultipartConditionalRequestConflict => "multipart_conditional_request_conflict",
             Self::SnapshotReinspectionConflict => "snapshot_reinspection_conflict",
+            Self::ObservedPutMutationConflict => "observed_put_mutation_conflict",
             Self::MultipartPrepublicationBarrierExhausted => {
                 "multipart_prepublication_barrier_exhausted"
             }
@@ -2595,6 +2672,9 @@ fn object_pg_action_diagnostic_category(
         ObjectPgActionError::SnapshotReinspectionConflict => {
             ObjectOperationFailureDiagnosticCategory::SnapshotReinspectionConflict
         }
+        ObjectPgActionError::ObservedPutMutationConflict { .. } => {
+            ObjectOperationFailureDiagnosticCategory::ObservedPutMutationConflict
+        }
         ObjectPgActionError::MultipartPrepublicationBarrierExhausted => {
             ObjectOperationFailureDiagnosticCategory::MultipartPrepublicationBarrierExhausted
         }
@@ -2620,14 +2700,49 @@ enum ObjectOperationFailureKind {
     InternalError,
 }
 
+/// Original observation retained when an owning retry budget, not the
+/// observation's broad category, establishes pressure. Formatting stays opaque.
+pub struct MetadataRetryObservation {
+    source: ObjectPgActionError,
+}
+impl MetadataRetryObservation {
+    pub(crate) fn new(source: ObjectPgActionError) -> Self {
+        Self { source }
+    }
+    fn diagnostic_cause_label(&self) -> &'static str {
+        self.source.diagnostic_cause_label()
+    }
+}
+impl std::fmt::Debug for MetadataRetryObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MetadataRetryObservation")
+            .field(&self.diagnostic_cause_label())
+            .finish()
+    }
+}
+impl std::fmt::Display for MetadataRetryObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("storage retry observation failed")
+    }
+}
+impl std::error::Error for MetadataRetryObservation {}
+
 fn classify_object_pg_action(
     error: ObjectPgActionError,
 ) -> (
     ObjectOperationFailureKind,
     ObjectOperationFailureDiagnosticCategory,
 ) {
-    let diagnostic_category = object_pg_action_diagnostic_category(&error);
-    let kind = match &error {
+    classify_object_pg_action_ref(&error)
+}
+fn classify_object_pg_action_ref(
+    error: &ObjectPgActionError,
+) -> (
+    ObjectOperationFailureKind,
+    ObjectOperationFailureDiagnosticCategory,
+) {
+    let diagnostic_category = object_pg_action_diagnostic_category(error);
+    let kind = match error {
         ObjectPgActionError::Store(error) => match error.operation_failure_class() {
             StoreOperationFailureClass::ResourceExhausted => {
                 ObjectOperationFailureKind::ResourceExhausted
@@ -2656,6 +2771,7 @@ fn classify_object_pg_action(
         | ObjectPgActionError::StaleDirectPutCommitSnapshot
         | ObjectPgActionError::StaleStreamFinalizeSnapshot
         | ObjectPgActionError::SnapshotReinspectionConflict
+        | ObjectPgActionError::ObservedPutMutationConflict { .. }
         | ObjectPgActionError::StaleMultipartCompletionSnapshot
         | ObjectPgActionError::MultipartConditionalRequestConflict
         | ObjectPgActionError::MultipartPrepublicationBarrierExhausted => {
@@ -2674,9 +2790,21 @@ fn classify_object_pg_action(
 pub struct ObjectReadFailure {
     kind: ObjectReadFailureKind,
     diagnostic_category: ObjectOperationFailureDiagnosticCategory,
+    cause: StorageExecutionCause,
+    publication: PutPublicationKnowledge,
 }
 
 impl ObjectReadFailure {
+    #[must_use]
+    pub const fn execution_cause(&self) -> StorageExecutionCause {
+        self.cause
+    }
+
+    #[must_use]
+    pub const fn publication_knowledge(&self) -> PutPublicationKnowledge {
+        self.publication
+    }
+
     #[must_use]
     pub const fn kind(&self) -> ObjectReadFailureKind {
         self.kind
@@ -2688,6 +2816,8 @@ impl ObjectReadFailure {
     }
 
     pub(crate) fn from_object_pg_action(error: ObjectPgActionError) -> Self {
+        let cause = semantic::object_cause(&error);
+        let publication = put_publication_knowledge(&error);
         let (operation_kind, diagnostic_category) = classify_object_pg_action(error);
         let kind = match operation_kind {
             ObjectOperationFailureKind::ObjectNotFound => ObjectReadFailureKind::ObjectNotFound,
@@ -2705,6 +2835,8 @@ impl ObjectReadFailure {
         Self {
             kind,
             diagnostic_category,
+            cause,
+            publication,
         }
     }
 
@@ -2754,6 +2886,8 @@ impl ObjectReadFailure {
         Self {
             kind,
             diagnostic_category,
+            cause: StorageExecutionCause::Unclassified,
+            publication: PutPublicationKnowledge::Unspecified,
         }
     }
 }
@@ -3291,13 +3425,75 @@ pub enum DirectPutFailureKind {
     InternalError,
 }
 
+/// Publication knowledge established by the storage workflow, independently of
+/// its diagnostic category or whether a request has conditional headers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PutPublicationKnowledge {
+    /// No publication conclusion is carried by this failure. This does not
+    /// authorize caller cleanup or prove that the request had no effects.
+    Unspecified,
+    /// The snapshot-conflict workflow excluded publication before returning.
+    PublicationExcluded,
+    /// Exact-command confirmation did not establish the mutation outcome.
+    OutcomeUnconfirmed,
+    /// Irrevocable publication/dependency work remains owned by recovery.
+    RecoveryOwned,
+}
+
+fn store_publication_knowledge(error: &StoreError) -> PutPublicationKnowledge {
+    match error {
+        StoreError::ShardStore { source, .. } => store_publication_knowledge(source),
+        StoreError::MetadataCommandOutcomeUnconfirmed { .. } => {
+            PutPublicationKnowledge::OutcomeUnconfirmed
+        }
+        StoreError::MetadataCommandRetryWorkExhausted { publication, .. } => *publication,
+        StoreError::StorageRpc { failure, .. }
+            if failure.wire_code() == StorageRpcWireErrorCode::MetadataCommandMutationUncertain =>
+        {
+            PutPublicationKnowledge::OutcomeUnconfirmed
+        }
+        StoreError::MetadataCommandIrrevocableConvergencePending { .. }
+        | StoreError::MetadataCommandDependencyConvergencePending { .. } => {
+            PutPublicationKnowledge::RecoveryOwned
+        }
+        _ => PutPublicationKnowledge::Unspecified,
+    }
+}
+
+fn put_publication_knowledge(error: &ObjectPgActionError) -> PutPublicationKnowledge {
+    match error {
+        ObjectPgActionError::SnapshotReinspectionConflict
+        | ObjectPgActionError::ObservedPutMutationConflict { .. } => {
+            PutPublicationKnowledge::PublicationExcluded
+        }
+        ObjectPgActionError::Store(error)
+        | ObjectPgActionError::Metadata(MetadataError::RouteEffectRejected { source: error }) => {
+            store_publication_knowledge(error)
+        }
+        _ => PutPublicationKnowledge::Unspecified,
+    }
+}
+
 /// Opaque failure returned by admitted direct PutObject capabilities.
 pub struct DirectPutFailure {
+    _source: Option<Box<ObjectPgActionError>>,
     kind: DirectPutFailureKind,
     diagnostic_category: ObjectOperationFailureDiagnosticCategory,
+    publication: PutPublicationKnowledge,
+    cause: StorageExecutionCause,
 }
 
 impl DirectPutFailure {
+    #[must_use]
+    pub const fn execution_cause(&self) -> StorageExecutionCause {
+        self.cause
+    }
+
+    #[must_use]
+    pub const fn publication_knowledge(&self) -> PutPublicationKnowledge {
+        self.publication
+    }
+
     #[must_use]
     pub const fn kind(&self) -> DirectPutFailureKind {
         self.kind
@@ -3309,14 +3505,22 @@ impl DirectPutFailure {
     }
 
     pub(crate) fn from_object_pg_action(error: ObjectPgActionError) -> Self {
-        if matches!(error, ObjectPgActionError::SnapshotReinspectionConflict) {
+        let cause = semantic::object_cause(&error);
+        let publication = put_publication_knowledge(&error);
+        if matches!(
+            error,
+            ObjectPgActionError::SnapshotReinspectionConflict
+                | ObjectPgActionError::ObservedPutMutationConflict { .. }
+        ) {
             return Self {
                 kind: DirectPutFailureKind::SnapshotReinspectionConflict,
-                diagnostic_category:
-                    ObjectOperationFailureDiagnosticCategory::SnapshotReinspectionConflict,
+                publication,
+                cause,
+                diagnostic_category: object_pg_action_diagnostic_category(&error),
+                _source: Some(Box::new(error)),
             };
         }
-        let (operation_kind, diagnostic_category) = classify_object_pg_action(error);
+        let (operation_kind, diagnostic_category) = classify_object_pg_action_ref(&error);
         let kind = match operation_kind {
             ObjectOperationFailureKind::ResourceExhausted => {
                 DirectPutFailureKind::ResourceExhausted
@@ -3333,7 +3537,37 @@ impl DirectPutFailure {
         Self {
             kind,
             diagnostic_category,
+            publication,
+            cause,
+            _source: Some(Box::new(error)),
         }
+    }
+
+    #[must_use]
+    pub fn diagnostic_cause_chain(&self) -> String {
+        let mut chain = self.diagnostic_cause_label().to_string();
+        if let Some(ObjectPgActionError::Store(
+            error @ StoreError::MetadataCommandRetryWorkExhausted {
+                observed_put_mutation,
+                ..
+            },
+        )) = self._source.as_deref()
+        {
+            chain.push('>');
+            chain.push_str(error.diagnostic_kind());
+            if *observed_put_mutation {
+                chain.push_str(">observed_put_mutation_conflict");
+            }
+        }
+        if let Some(ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+            observation: Some(observation),
+            ..
+        })) = self._source.as_deref()
+        {
+            chain.push_str(">retry_observation>");
+            chain.push_str(observation.diagnostic_cause_label());
+        }
+        chain
     }
 
     pub(crate) fn from_store(error: StoreError) -> Self {
@@ -3346,8 +3580,11 @@ impl DirectPutFailure {
             DirectPutFailureKind::SnapshotReinspectionConflict => {
                 return Self {
                     kind,
+                    publication: PutPublicationKnowledge::PublicationExcluded,
+                    cause: StorageExecutionCause::OptimisticInvalidation,
                     diagnostic_category:
                         ObjectOperationFailureDiagnosticCategory::SnapshotReinspectionConflict,
+                    _source: None,
                 };
             }
             DirectPutFailureKind::ResourceExhausted => {
@@ -3365,6 +3602,9 @@ impl DirectPutFailure {
         Self {
             kind,
             diagnostic_category: failure.diagnostic_category,
+            publication: PutPublicationKnowledge::Unspecified,
+            cause: StorageExecutionCause::Unclassified,
+            _source: None,
         }
     }
 }
@@ -3449,6 +3689,7 @@ impl MultipartManagementFailure {
             | ObjectPgActionError::StaleDirectPutCommitSnapshot
             | ObjectPgActionError::StaleStreamFinalizeSnapshot
             | ObjectPgActionError::SnapshotReinspectionConflict
+            | ObjectPgActionError::ObservedPutMutationConflict { .. }
             | ObjectPgActionError::StaleMultipartCompletionSnapshot
             | ObjectPgActionError::MultipartConditionalRequestConflict
             | ObjectPgActionError::MultipartPrepublicationBarrierExhausted => {
@@ -3632,7 +3873,8 @@ impl MultipartCompletionFailure {
             | ObjectPgActionError::StaleObjectReadSubject
             | ObjectPgActionError::StaleDirectPutCommitSnapshot
             | ObjectPgActionError::StaleStreamFinalizeSnapshot
-            | ObjectPgActionError::SnapshotReinspectionConflict => {
+            | ObjectPgActionError::SnapshotReinspectionConflict
+            | ObjectPgActionError::ObservedPutMutationConflict { .. } => {
                 MultipartCompletionFailureOutcome::InternalError
             }
         };
@@ -3756,9 +3998,21 @@ enum StreamUploadFailureOutcome {
 pub struct StreamUploadFailure {
     outcome: StreamUploadFailureOutcome,
     diagnostic_category: ObjectOperationFailureDiagnosticCategory,
+    publication: PutPublicationKnowledge,
+    cause: StorageExecutionCause,
 }
 
 impl StreamUploadFailure {
+    #[must_use]
+    pub const fn execution_cause(&self) -> StorageExecutionCause {
+        self.cause
+    }
+
+    #[must_use]
+    pub const fn publication_knowledge(&self) -> PutPublicationKnowledge {
+        self.publication
+    }
+
     #[must_use]
     pub const fn kind(&self) -> StreamUploadFailureKind {
         match &self.outcome {
@@ -3811,6 +4065,8 @@ impl StreamUploadFailure {
     }
 
     pub(crate) fn from_object_pg_action(error: ObjectPgActionError) -> Self {
+        let cause = semantic::object_cause(&error);
+        let publication = put_publication_knowledge(&error);
         let diagnostic_category = match &error {
             ObjectPgActionError::Store(error) => {
                 ObjectOperationFailureDiagnosticCategory::Operation(
@@ -3837,6 +4093,9 @@ impl StreamUploadFailure {
             }
             ObjectPgActionError::SnapshotReinspectionConflict => {
                 ObjectOperationFailureDiagnosticCategory::SnapshotReinspectionConflict
+            }
+            ObjectPgActionError::ObservedPutMutationConflict { .. } => {
+                ObjectOperationFailureDiagnosticCategory::ObservedPutMutationConflict
             }
             ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery => {
                 ObjectOperationFailureDiagnosticCategory::MetadataCommandAwaitingAuthorizedRecovery
@@ -3876,7 +4135,8 @@ impl StreamUploadFailure {
             ObjectPgActionError::InvalidRequest { reason } => {
                 StreamUploadFailureOutcome::InvalidRequest { reason }
             }
-            ObjectPgActionError::SnapshotReinspectionConflict => {
+            ObjectPgActionError::SnapshotReinspectionConflict
+            | ObjectPgActionError::ObservedPutMutationConflict { .. } => {
                 StreamUploadFailureOutcome::SnapshotReinspectionConflict
             }
             ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery
@@ -3896,6 +4156,8 @@ impl StreamUploadFailure {
         Self {
             outcome,
             diagnostic_category,
+            publication,
+            cause,
         }
     }
 
@@ -3980,6 +4242,100 @@ mod tests {
             operation: "test operation",
             failure: code,
             detail: StorageNodeFailureDetail::new("wire diagnostic must not drive caller policy"),
+        }
+    }
+
+    #[test]
+    fn opaque_store_failure_preserves_mutation_outcome_independently_of_class() {
+        let epoch = ClusterEpoch::new(1).unwrap();
+        for (error, expected) in [
+            (
+                remote_failure(StorageRpcErrorCode::MetadataCommandMutationUncertain),
+                PutPublicationKnowledge::OutcomeUnconfirmed,
+            ),
+            (
+                StoreError::MetadataCommandOutcomeUnconfirmed {
+                    pg_id: 1,
+                    cluster_epoch: epoch,
+                    log_index: 7,
+                },
+                PutPublicationKnowledge::OutcomeUnconfirmed,
+            ),
+            (
+                StoreError::MetadataCommandIrrevocableConvergencePending {
+                    pg_id: 1,
+                    cluster_epoch: epoch,
+                    log_index: 7,
+                },
+                PutPublicationKnowledge::RecoveryOwned,
+            ),
+            (
+                StoreError::MetadataCommandDependencyConvergencePending {
+                    pg_id: 1,
+                    cluster_epoch: epoch,
+                    log_index: 7,
+                },
+                PutPublicationKnowledge::RecoveryOwned,
+            ),
+            (
+                StoreError::MetadataCommandContention {
+                    context: "bounded retry-work exhaustion",
+                },
+                PutPublicationKnowledge::Unspecified,
+            ),
+        ] {
+            let class = error.operation_failure_class();
+            let label = error.failure_diagnostic_category().cause_label();
+            let opaque = StoreFailure::from(error);
+            assert_eq!(opaque.class(), class);
+            assert_eq!(opaque.diagnostic_cause_label(), label);
+            assert_eq!(opaque.publication_knowledge(), expected);
+        }
+    }
+
+    #[test]
+    fn storage_execution_evidence_is_not_inferred_from_retry_class() {
+        use StorageExecutionCause as C;
+        use StoragePressureCause as P;
+        for (source, expected) in [
+            (
+                StoreError::MetadataCommandContention {
+                    context: "not a semantic pressure proof",
+                },
+                C::Unclassified,
+            ),
+            (
+                StoreError::MetadataCommandRetryWorkExhausted {
+                    context: "owned budget exhausted",
+                    publication: PutPublicationKnowledge::Unspecified,
+                    observed_put_mutation: false,
+                    observation: None,
+                },
+                C::Pressure(P::RetryWorkExhausted),
+            ),
+            (
+                remote_failure(StorageRpcErrorCode::MetadataCommandContention),
+                C::Unclassified,
+            ),
+            (
+                remote_failure(StorageRpcErrorCode::TransportClosed),
+                C::Unclassified,
+            ),
+            (
+                remote_failure(StorageRpcErrorCode::TransportTimeout),
+                C::Pressure(P::Deadline),
+            ),
+            (
+                remote_failure(StorageRpcErrorCode::ResourceExhausted),
+                C::Pressure(P::Capacity),
+            ),
+            (
+                remote_failure(StorageRpcErrorCode::MetadataCommandMutationUncertain),
+                C::Unclassified,
+            ),
+        ] {
+            let opaque = StoreFailure::from(source);
+            assert_eq!(opaque.execution_cause(), expected, "{opaque:?}");
         }
     }
 

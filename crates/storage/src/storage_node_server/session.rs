@@ -905,7 +905,7 @@ fn store_error_response(error: StoreError) -> StorageRpcErrorResponse {
             code: StorageRpcErrorCode::NotFound,
             message: "not found".to_string(),
         },
-        StoreError::MetadataCommandContention { context } => StorageRpcErrorResponse {
+        StoreError::MetadataCommandContention { context } | StoreError::MetadataCommandRetryWorkExhausted { context, .. } => StorageRpcErrorResponse {
             code: StorageRpcErrorCode::MetadataCommandContention,
             message: format!("metadata command contention during {context}"),
         },
@@ -1007,7 +1007,7 @@ fn bucket_snapshot_error_response(error: BucketSnapshotLoadError) -> StorageRpcE
             code: StorageRpcErrorCode::BucketWriteReservationNotFound,
             message: reservation_id,
         },
-        BucketSnapshotLoadError::Store(StoreError::MetadataCommandContention { context }) => {
+        BucketSnapshotLoadError::Store(StoreError::MetadataCommandContention { context } | StoreError::MetadataCommandRetryWorkExhausted { context, .. }) => {
             StorageRpcErrorResponse {
                 code: StorageRpcErrorCode::MetadataCommandContention,
                 message: format!("metadata command contention during {context}"),
@@ -1059,7 +1059,7 @@ fn object_pg_error_response(error: ObjectPgActionError) -> StorageRpcErrorRespon
             message: "multipart completion current object differs from initiation identity"
                 .to_string(),
         },
-        ObjectPgActionError::Store(StoreError::MetadataCommandContention { context }) => {
+        ObjectPgActionError::Store(StoreError::MetadataCommandContention { context } | StoreError::MetadataCommandRetryWorkExhausted { context, .. }) => {
             StorageRpcErrorResponse {
                 code: StorageRpcErrorCode::MetadataCommandContention,
                 message: format!("metadata command contention during {context}"),

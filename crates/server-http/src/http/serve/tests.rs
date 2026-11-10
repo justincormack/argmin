@@ -29,6 +29,26 @@ mod tests {
     const TEST_SECRET_KEY: &str = "test-secret";
     const TEST_SSE_S3_WRAPPING_KEY_B64: &str = "YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODk=";
 
+    include!("tests/error_contracts.rs");
+    include!("tests/error_contracts_cors.rs");
+    include!("tests/error_contracts_conditions.rs");
+    include!("tests/error_contracts_workers.rs");
+    include!("tests/error_contracts_request_workers.rs");
+    include!("tests/error_contracts_shard_failures.rs");
+    include!("tests/error_contracts_write_conditions.rs");
+    include!("tests/error_contracts_cors_worker.rs");
+    include!("tests/error_contracts_head.rs");
+    include!("tests/error_contracts_pressure.rs");
+    include!("tests/error_contracts_mutation.rs");
+    include!("tests/error_contracts_mutation_retry.rs");
+    include!("tests/error_contracts_abandonment.rs");
+    include!("tests/error_contracts_protocol.rs");
+    include!("tests/error_contracts_stream_pressure.rs");
+    include!("tests/error_contracts_admission.rs");
+    include!("tests/error_contracts_publication.rs");
+    include!("tests/error_contracts_recovery.rs");
+    include!("tests/error_contracts_preparation.rs");
+
     fn test_storage_route_handle(initial: Arc<StorageCluster>) -> StorageClusterRouteHandle {
         match StorageClusterRuntimeMapHandle::new(Arc::clone(&initial)) {
             Ok(runtime) => runtime.route_handle(),
@@ -66,6 +86,15 @@ mod tests {
         fn drop(&mut self) {
             self.0.abort();
         }
+    }
+
+    #[test]
+    fn repeated_transport_close_decisions_add_one_connection_field() {
+        let response = internal_error_response(&WireResponseIds::new("request-id", "host-id"));
+        let response = close_response_connection(close_response_connection(response));
+        let connection: Vec<_> = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("connection")).collect();
+        assert_eq!(connection.len(), 1);
+        assert_eq!(connection[0].1, "close");
     }
 
     #[test]
@@ -148,7 +177,7 @@ mod tests {
         storage::clock::with_time_override(5_000, || {
             assert!(matches!(
                 route_bounded_body_frame_timeout(Some(&admission), Duration::from_secs(30)),
-                Err(ServerError::SlowDown)
+                Err(error) if error.is_slow_down()
             ));
         });
     }
@@ -205,7 +234,7 @@ mod tests {
             .expect("body-frame waiter panicked");
         assert!(matches!(
             outcome,
-            RouteBoundedBodyWait::RouteInvalid(ServerError::SlowDown)
+            RouteBoundedBodyWait::RouteInvalid(error) if error.is_slow_down()
         ));
         tokio::task::spawn_blocking(move || installer.join().unwrap())
             .await
@@ -388,9 +417,13 @@ Connection: close\r\n\r\n",
     }
 
     fn setup_frontend(dir: &std::path::Path) -> Arc<HttpFrontend> {
+        setup_frontend_in_region(dir, "us-east-1")
+    }
+
+    fn setup_frontend_in_region(dir: &std::path::Path, region: &str) -> Arc<HttpFrontend> {
         let storage_cluster = storage::test_support::open_default_test_storage_cluster(dir);
         let storage_handle = test_storage_route_handle(Arc::clone(&storage_cluster));
-        setup_frontend_with_storage_handle(storage_handle)
+        setup_frontend_with_storage_handle_in_region(storage_handle, region)
     }
 
     fn setup_dynamic_frontend(dir: &std::path::Path) -> Arc<HttpFrontend> {
@@ -402,14 +435,20 @@ Connection: close\r\n\r\n",
     fn setup_frontend_with_storage_handle(
         storage_handle: storage::StorageClusterRouteHandle,
     ) -> Arc<HttpFrontend> {
-        let storage_handle = storage_handle;
+        setup_frontend_with_storage_handle_in_region(storage_handle, "us-east-1")
+    }
+
+    fn setup_frontend_with_storage_handle_in_region(
+        storage_handle: storage::StorageClusterRouteHandle,
+        region: &str,
+    ) -> Arc<HttpFrontend> {
         let test_storage_cluster = storage_handle.current();
         let sse_s3_provider = StaticManagedKeyProvider::single(
             ManagedWrappingKeyConfig::from_base64(1, TEST_SSE_S3_WRAPPING_KEY_B64).unwrap(),
         );
         let coordinator = server_core::coordinator::Coordinator::new_with_managed_key_provider_for_storage_cluster_route_handle_with_background_worker_mode(
                 storage_handle,
-                "us-east-1".to_string(),
+                region.to_string(),
                 None,
                 sse_s3_provider,
                 server_core::coordinator::BackgroundWorkerMode::none(),
@@ -817,7 +856,7 @@ Connection: close\r\n\r\n\
         );
         assert!(matches!(
             frontend.coordinator.admit_storage_route_for_request(),
-            Err(ServerError::SlowDown)
+            Err(error) if error.is_slow_down()
         ));
 
         let signed = sign_headers("GET", "/mybucket/key", &addr, b"", &[]);
@@ -1209,7 +1248,7 @@ Connection: close\r\n\r\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn cobblestone_integrity_failures_abort_committed_socket_responses() {
+    async fn cobblestone_integrity_failures_distinguish_preflight_from_committed_responses() {
         let tmp = test_util::tempdir();
         let frontend = setup_frontend(tmp.path());
         let bucket = "cobblestone-socket-failure-bucket";
@@ -1298,19 +1337,14 @@ Connection: close\r\n\r\n",
         let range_response =
             send_raw_http_request_until_transport_end(&addr, &range_request, &[]);
         let range_metrics_after = observability::metrics_snapshot();
-        // The body error can abort before Hyper flushes the response headers.
-        if !range_response.is_empty() {
-            let (range_headers, range_body) = split_raw_http_response(&range_response);
-            assert!(
-                range_headers.starts_with("HTTP/1.1 206"),
-                "{range_headers}"
-            );
-            assert_eq!(response_content_length(range_headers), 8);
-            assert!(
-                range_body.is_empty(),
-                "a failed selected-record read exposed plaintext after response commitment"
-            );
-        }
+        // The first selected record fails before response handoff. This is an
+        // ordinary InternalError, not a successful partial-content response or
+        // an empty transport abort. The error document must finish delivery.
+        let (range_headers, range_body) = split_raw_http_response(&range_response);
+        assert!(range_headers.starts_with("HTTP/1.1 500"), "{range_headers}");
+        assert!(String::from_utf8_lossy(range_body).contains("<Code>InternalError</Code>"));
+        assert!(range_body.ends_with(b"0\r\n\r\n"), "incomplete chunked error document");
+        assert!(!String::from_utf8_lossy(&range_response).contains("HTTP/1.1 206"));
         assert_eq!(
             range_metrics_after.payload_read_aead_records_total
                 - range_metrics_before.payload_read_aead_records_total,
@@ -1404,23 +1438,17 @@ Connection: close\r\n\r\n",
         let full_metrics_before = observability::metrics_snapshot();
         let full_response = send_raw_http_request_until_transport_end(&addr, &get_request, &[]);
         let full_metrics_after = observability::metrics_snapshot();
-        // Hyper may encounter the body error before flushing even the headers.
-        // An empty wire response is valid; any delivered body must still be an
-        // authenticated prefix. The metrics below require reaching the failure.
-        if !full_response.is_empty() {
-            let (full_headers, full_body) = split_raw_http_response(&full_response);
-            assert!(full_headers.starts_with("HTTP/1.1 200"), "{full_headers}");
-            assert_eq!(response_content_length(full_headers), full_payload.len());
-            assert!(
-                full_body.len() <= crate::coordinator::INTERNAL_SEGMENT_SIZE,
-                "the later-segment failure exposed bytes from the failing segment"
-            );
-            assert_eq!(
-                full_body,
-                &full_payload[..full_body.len()],
-                "the transport exposed bytes outside the authenticated first-segment prefix"
-            );
-        }
+        // The transport must accept the successful headers before the read
+        // worker can advance beyond its prefetched chunk. A later failure
+        // aborts that response; it cannot replace its status or append XML.
+        let (full_headers, full_body) = split_raw_http_response(&full_response);
+        assert!(full_headers.starts_with("HTTP/1.1 200"), "{full_headers}");
+        assert_eq!(response_content_length(full_headers), full_payload.len());
+        assert!(!full_body.is_empty(), "the failing worker must run only after a payload prefix is flushed");
+        assert!(full_body.len() <= crate::coordinator::INTERNAL_SEGMENT_SIZE,
+            "the later-segment failure exposed bytes from the failing segment");
+        assert_eq!(full_body, &full_payload[..full_body.len()],
+            "the transport exposed bytes outside the authenticated first-segment prefix");
         assert_eq!(
             full_metrics_after.payload_read_repair_fallback_total
                 - full_metrics_before.payload_read_repair_fallback_total,
@@ -1675,7 +1703,7 @@ Connection: close\r\n\r\n",
                 &fields,
                 Some("upload.txt"),
             ),
-            Err(ServerError::SlowDown)
+            Err(error) if error.is_slow_down()
         ));
         drop(hook);
         assert_eq!(
@@ -1720,7 +1748,7 @@ Connection: close\r\n\r\n",
                 &upload_id,
                 "1",
             ),
-            Err(ServerError::SlowDown)
+            Err(error) if error.is_slow_down()
         ));
         drop(hook);
         assert_eq!(
@@ -1758,7 +1786,7 @@ Connection: close\r\n\r\n",
                 &fields,
                 Some("key"),
             ),
-            Err(ServerError::SlowDown)
+            Err(error) if error.is_slow_down()
         ));
         assert!(frontend
             .coordinator
@@ -1807,7 +1835,7 @@ Connection: close\r\n\r\n",
                 "key",
                 false,
             ),
-            Err(ServerError::SlowDown)
+            Err(error) if error.is_slow_down()
         ));
         assert!(frontend
             .coordinator
@@ -1852,7 +1880,7 @@ Connection: close\r\n\r\n",
                 &upload_id,
                 "1",
             ),
-            Err(ServerError::SlowDown)
+            Err(error) if error.is_slow_down()
         ));
         assert!(frontend
             .coordinator

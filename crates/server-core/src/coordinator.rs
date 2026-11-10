@@ -97,7 +97,9 @@ pub(super) fn map_store_failure(error: storage::StoreFailure) -> ServerError {
     match error.class() {
         storage::StoreOperationFailureClass::ResourceExhausted
         | storage::StoreOperationFailureClass::MetadataCommandContention
-        | storage::StoreOperationFailureClass::RetryableConvergence => ServerError::SlowDown,
+        | storage::StoreOperationFailureClass::RetryableConvergence => {
+            ServerError::retained_storage_failure(ServerError::Store(error))
+        }
         storage::StoreOperationFailureClass::Other => ServerError::Store(error),
     }
 }
@@ -106,7 +108,9 @@ pub(super) fn map_object_read_failure(error: storage::ObjectReadFailure) -> Serv
     match error.kind() {
         storage::ObjectReadFailureKind::ResourceExhausted
         | storage::ObjectReadFailureKind::MetadataCommandContention
-        | storage::ObjectReadFailureKind::RetryableConvergence => ServerError::SlowDown,
+        | storage::ObjectReadFailureKind::RetryableConvergence => {
+            ServerError::retained_storage_failure(ServerError::ObjectRead(error))
+        }
         storage::ObjectReadFailureKind::ObjectNotFound
         | storage::ObjectReadFailureKind::InternalError => ServerError::ObjectRead(error),
     }

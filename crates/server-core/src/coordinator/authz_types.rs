@@ -99,6 +99,7 @@ impl AuthorizedPutObjectWriteAcl {
 
 #[derive(Debug)]
 pub struct AuthorizedPutObjectWrite {
+    pub(super) conditional_execution: Option<crate::conditional::ConditionalExecution>,
     pub(super) bucket: BucketName,
     pub(super) key: ObjectKey,
     pub(super) requester: Requester,
@@ -110,6 +111,22 @@ pub struct AuthorizedPutObjectWrite {
 }
 
 impl AuthorizedPutObjectWrite {
+    pub(super) fn check_write_conditions(
+        &self,
+        condition: &crate::conditional::WriteCondition,
+        existing_etag: Option<&str>,
+    ) -> Result<(), ServerError> {
+        let subject = self.conditional_execution.as_ref().map(|execution| {
+            crate::conditional::EvaluationSubject {
+                execution,
+                bucket: &self.bucket,
+                key: &self.key,
+                version: None,
+            }
+        });
+        crate::conditional::check_write_for_execution(condition, existing_etag, subject)
+    }
+
     pub(super) fn bucket(&self) -> &str {
         self.bucket.as_str()
     }

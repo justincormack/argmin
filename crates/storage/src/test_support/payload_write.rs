@@ -24,6 +24,31 @@ pub fn payload_shard_write_retryable_convergence_failure() -> TestPayloadShardWr
     }
 }
 
+/// Simulate a storage-node capacity rejection at the physical write boundary.
+#[must_use]
+pub fn payload_shard_write_capacity_failure() -> TestPayloadShardWriteFailure {
+    TestPayloadShardWriteFailure {
+        error: StoreError::StorageRpcResourceExhausted {
+            node_id: 0,
+            operation: "write shard",
+            detail: crate::error::StorageNodeFailureDetail::new(
+                "injected shard capacity rejection",
+            ),
+        },
+    }
+}
+
+/// Simulate an unclassified I/O failure at the physical write boundary.
+#[must_use]
+pub fn payload_shard_write_internal_failure() -> TestPayloadShardWriteFailure {
+    TestPayloadShardWriteFailure {
+        error: StoreError::Io {
+            context: "injected shard write I/O failure",
+            source: std::io::Error::other("private shard write failure"),
+        },
+    }
+}
+
 /// Storage-owned callback invoked before each physical shard-write attempt.
 ///
 /// The callback receives only the one-based attempt number. Physical shard

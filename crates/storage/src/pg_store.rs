@@ -737,6 +737,8 @@ pub struct PgStore {
     // Discovery hint only; never part of durable state or cleanup authority.
     // Access is serialized by the owning PG lock, like the SQLite connection.
     payload_reclaim_scan_cursor: std::cell::RefCell<Option<PayloadReclaimRoot>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    reject_next_pending_insert_before_commit: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_next_metadata_txn_commit: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -970,6 +972,8 @@ pub(crate) fn inspect_pg_shard_inventory(
         shard_file_mutations: Default::default(),
         clean_metadata_digest_revision: AtomicU64::new(UNCLEAN_METADATA_DIGEST_REVISION),
         payload_reclaim_scan_cursor: Default::default(),
+        #[cfg(any(test, feature = "test-hooks"))]
+        reject_next_pending_insert_before_commit: std::sync::atomic::AtomicBool::new(false),
         #[cfg(test)]
         fail_next_metadata_txn_commit: std::sync::atomic::AtomicBool::new(false),
         #[cfg(test)]
@@ -1303,6 +1307,8 @@ impl PgStore {
             shard_file_mutations: Default::default(),
             clean_metadata_digest_revision: AtomicU64::new(UNCLEAN_METADATA_DIGEST_REVISION),
             payload_reclaim_scan_cursor: Default::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            reject_next_pending_insert_before_commit: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_metadata_txn_commit: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

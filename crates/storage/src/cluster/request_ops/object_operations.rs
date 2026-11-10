@@ -136,7 +136,7 @@ impl super::StorageCluster {
         DirectPutPendingDrainTestHookGuard { scope_id }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn test_install_direct_put_snapshot_read_hook(
         &self,
         hook: DirectPutSnapshotReadTestHook,
@@ -1298,6 +1298,11 @@ impl super::StorageCluster {
         let mut retrying_definitively_unapplied_contention = false;
         let mut apply_progress = MetadataCommandApplyProgress::Abortable;
         let mut publication_may_have_applied = false;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            super::retry_test_control::observe_pending_put(self, &command);
+            if super::retry_test_control::put_command_work_action(self, &command, super::PutWorkflowTestPoint::ObjectBeforeApply) { work_budget.expire_for_test(); }
+        }
         #[cfg(test)]
         maybe_run_before_object_metadata_command_apply_hook(
             self.metadata_command_apply_test_hook_scope_id(),
@@ -1750,6 +1755,8 @@ impl super::StorageCluster {
     ) -> Result<NewObjectMetadataCommandApplyOutcome, ObjectPgActionError> {
         let can_reinspect =
             object_pg_action_error_is_retryable_command_observation(&fallback_error);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let confirmation_deadline = if super::retry_test_control::put_command_work_action(self, command, super::PutWorkflowTestPoint::ObjectBeforeConfirmation) { Instant::now() } else { confirmation_deadline };
         match self
             .metadata_command_publication_state_on_acting_set_until(
                 pg_id,
@@ -1781,6 +1788,8 @@ impl super::StorageCluster {
                 }
             }
             MetadataCommandPublicationState::NotPublished => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                let confirmation_deadline = if super::retry_test_control::put_command_work_action(self, command, super::PutWorkflowTestPoint::ObjectBeforeAbandon) { Instant::now() } else { confirmation_deadline };
                 if let Err(error) = self
                     .abandon_definitively_unapplied_object_metadata_command_until(
                         pg_id,

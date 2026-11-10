@@ -163,6 +163,15 @@ pub(super) enum ReadHandleInner {
     Segments(SegmentListReader),
     Multipart(Box<MultipartReader>),
     TestBuffered(Option<Vec<u8>>),
+    #[cfg(test)]
+    TestChunks(std::collections::VecDeque<Result<Vec<u8>, ServerError>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadCompletion {
+    Reading,
+    VerifiedEof,
+    Failed,
 }
 
 #[cfg(test)]
@@ -178,6 +187,7 @@ pub struct ReadHandle {
     trace: Option<observability::TraceContext>,
     expected_size: usize,
     bytes_emitted: usize,
+    completion: ReadCompletion,
     expected_crc64: Option<u64>,
     crc64: checksum::crc64::Hasher,
 }
@@ -742,6 +752,7 @@ impl ReadHandle {
             trace: observability::current_context(),
             expected_size,
             bytes_emitted: 0,
+            completion: ReadCompletion::Reading,
             expected_crc64,
             crc64: checksum::crc64::Hasher::new(),
             inner: ReadHandleInner::Segments(match expected_crc64 {
@@ -790,6 +801,7 @@ impl ReadHandle {
             trace: observability::current_context(),
             expected_size,
             bytes_emitted: 0,
+            completion: ReadCompletion::Reading,
             expected_crc64: None,
             crc64: checksum::crc64::Hasher::new(),
             inner: ReadHandleInner::Segments(SegmentListReader::new_stored_segment_crc_checked(
@@ -825,6 +837,7 @@ impl ReadHandle {
             trace: observability::current_context(),
             expected_size,
             bytes_emitted: 0,
+            completion: ReadCompletion::Reading,
             expected_crc64: None,
             crc64: checksum::crc64::Hasher::new(),
             inner: ReadHandleInner::Multipart(Box::new(MultipartReader {
@@ -863,6 +876,7 @@ impl ReadHandle {
             trace: observability::current_context(),
             expected_size,
             bytes_emitted: 0,
+            completion: ReadCompletion::Reading,
             expected_crc64: None,
             crc64: checksum::crc64::Hasher::new(),
             inner: ReadHandleInner::Multipart(Box::new(MultipartReader {
@@ -886,9 +900,33 @@ impl ReadHandle {
             trace: observability::current_context(),
             expected_size: len,
             bytes_emitted: 0,
+            completion: ReadCompletion::Reading,
             expected_crc64: None,
             crc64: checksum::crc64::Hasher::new(),
         }
+    }
+
+    /// Transfer an untouched, already-buffered body without a worker or I/O.
+    /// Storage-backed bodies and bodies requiring integrity verification are
+    /// left unchanged. This is used for fully serialized HTTP error documents,
+    /// not to bypass verification of an object read.
+    pub fn take_buffered_bytes(&mut self) -> Option<Vec<u8>> {
+        if self.completion != ReadCompletion::Reading
+            || self.bytes_emitted != 0
+            || self.expected_crc64.is_some()
+        {
+            return None;
+        }
+        let ReadHandleInner::TestBuffered(data) = &mut self.inner else {
+            return None;
+        };
+        if data.as_ref()?.len() != self.expected_size {
+            return None;
+        }
+        let bytes = data.take()?;
+        self.bytes_emitted = bytes.len();
+        self.completion = ReadCompletion::VerifiedEof;
+        Some(bytes)
     }
 
     pub fn next_chunk(&mut self, target_size: usize) -> Result<Option<ReadChunk>, ServerError> {
@@ -901,44 +939,101 @@ impl ReadHandle {
             self.key,
             target_size
         );
+        match self.completion {
+            ReadCompletion::VerifiedEof => return Ok(None),
+            ReadCompletion::Failed => {
+                return Err(ServerError::InternalError {
+                    reason: "read handle has already failed".to_string(),
+                })
+            }
+            ReadCompletion::Reading => {}
+        }
+        let result = self.read_next_chunk(target_size);
+        if result.is_err() {
+            self.completion = ReadCompletion::Failed;
+        }
+        result
+    }
+
+    fn read_next_chunk(&mut self, target_size: usize) -> Result<Option<ReadChunk>, ServerError> {
         if target_size == 0 {
             return Ok(Some(ReadChunk::from_vec(Vec::new())));
         }
 
-        let next = match &mut self.inner {
-            ReadHandleInner::Segments(reader) => reader.next_chunk(target_size),
-            ReadHandleInner::Multipart(reader) => reader.next_chunk(target_size),
-            ReadHandleInner::TestBuffered(data) => Ok(data.take().map(ReadChunk::from_vec)),
-        }?;
-
-        if let Some(chunk) = next {
+        if let Some(chunk) = self.next_inner_chunk(target_size)? {
             self.bytes_emitted += chunk.len();
             self.crc64.update(chunk.as_ref());
+            if self.bytes_emitted >= self.expected_size {
+                // HTTP may stop polling after Content-Length bytes. Validate
+                // EOF and aggregate integrity BEFORE releasing that last chunk,
+                // not in a later poll which Hyper is allowed never to make.
+                if self.bytes_emitted == self.expected_size {
+                    if let Some(extra) = self.next_inner_chunk(target_size)? {
+                        self.bytes_emitted += extra.len();
+                        return Err(ServerError::IntegrityError {
+                            bucket: self.bucket.clone(),
+                            key: self.key.clone(),
+                            expected: self.expected_size as u64,
+                            actual: self.bytes_emitted as u64,
+                        });
+                    }
+                }
+                self.verify_eof()?;
+            }
             Ok(Some(chunk))
         } else {
-            if self.bytes_emitted != self.expected_size {
-                return Err(ServerError::IntegrityError {
-                    bucket: self.bucket.clone(),
-                    key: self.key.clone(),
-                    expected: self.expected_size as u64,
-                    actual: self.bytes_emitted as u64,
-                });
-            }
-            if let Some(expected_crc64) = self.expected_crc64 {
-                let actual_crc64 = self.crc64.finalize();
-                if actual_crc64 != expected_crc64 {
-                    return Err(ServerError::IntegrityError {
-                        bucket: self.bucket.clone(),
-                        key: self.key.clone(),
-                        expected: expected_crc64,
-                        actual: actual_crc64,
-                    });
-                }
-            }
+            self.verify_eof()?;
             Ok(None)
         }
     }
+
+    /// True only after length, underlying EOF and aggregate integrity have been
+    /// checked. Byte count alone is not a successful stream-terminal outcome.
+    pub fn is_complete(&self) -> bool {
+        self.completion == ReadCompletion::VerifiedEof
+    }
+
+    fn next_inner_chunk(&mut self, target_size: usize) -> Result<Option<ReadChunk>, ServerError> {
+        match &mut self.inner {
+            ReadHandleInner::Segments(reader) => reader.next_chunk(target_size),
+            ReadHandleInner::Multipart(reader) => reader.next_chunk(target_size),
+            ReadHandleInner::TestBuffered(data) => Ok(data.take().map(ReadChunk::from_vec)),
+            #[cfg(test)]
+            ReadHandleInner::TestChunks(chunks) => chunks
+                .pop_front()
+                .transpose()
+                .map(|chunk| chunk.map(ReadChunk::from_vec)),
+        }
+    }
+
+    fn verify_eof(&mut self) -> Result<(), ServerError> {
+        if self.bytes_emitted != self.expected_size {
+            return Err(ServerError::IntegrityError {
+                bucket: self.bucket.clone(),
+                key: self.key.clone(),
+                expected: self.expected_size as u64,
+                actual: self.bytes_emitted as u64,
+            });
+        }
+        if let Some(expected_crc64) = self.expected_crc64 {
+            let actual_crc64 = self.crc64.finalize();
+            if actual_crc64 != expected_crc64 {
+                return Err(ServerError::IntegrityError {
+                    bucket: self.bucket.clone(),
+                    key: self.key.clone(),
+                    expected: expected_crc64,
+                    actual: actual_crc64,
+                });
+            }
+        }
+        self.completion = ReadCompletion::VerifiedEof;
+        Ok(())
+    }
 }
+
+#[cfg(test)]
+#[path = "read_core/tests.rs"]
+mod tests;
 
 pub(super) fn segment_payloads_from_object_segments(
     segments: Vec<ObjectPayloadSegment>,

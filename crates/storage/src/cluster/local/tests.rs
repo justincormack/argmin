@@ -25,6 +25,29 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Common retry budgets retain exhaustion rather than synthesizing contention.
+/// Unmigrated operations retain their legacy class and must not acquire scoped
+/// PUT mutation/publication authority from the common budget representation.
+fn assert_legacy_metadata_retry_budget(error: &StoreError, expected_context: &str) {
+    assert_eq!(
+        error.operation_failure_class(),
+        crate::StoreOperationFailureClass::MetadataCommandContention
+    );
+    let StoreError::MetadataCommandRetryWorkExhausted {
+        context,
+        publication,
+        observed_put_mutation,
+        observation,
+    } = error
+    else {
+        panic!("expected retained retry budget, got {error:?}");
+    };
+    assert_eq!(*context, expected_context);
+    assert_eq!(*publication, crate::PutPublicationKnowledge::Unspecified);
+    assert!(!observed_put_mutation);
+    assert!(observation.is_none());
+}
+
 static METADATA_COMMAND_APPLY_HOOK_TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
 static PAYLOAD_CLEANUP_HOOK_TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
 static BUCKET_SCOPED_HOOK_TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();

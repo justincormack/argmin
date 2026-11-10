@@ -107,6 +107,7 @@ fn metadata_command_terminal_cleanup_error_is_retryable(error: &StoreError) -> b
             | StoreError::OperationDeadlineExceeded { .. }
             | StoreError::StorageRpcResourceExhausted { .. }
             | StoreError::MetadataCommandContention { .. }
+            | StoreError::MetadataCommandRetryWorkExhausted { .. }
             | StoreError::MetadataCommandIrrevocableConvergencePending { .. }
             | StoreError::MetadataCommandDependencyConvergencePending { .. }
             | StoreError::PgNotActive { .. }
@@ -144,7 +145,7 @@ pub(super) fn metadata_command_apply_transport_error_is_retryable(
 pub(super) fn store_error_is_metadata_command_contention(error: &StoreError) -> bool {
     matches!(
         error,
-        StoreError::MetadataCommandContention { .. }
+        StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. }
             | StoreError::StorageRpc {
                 failure: StorageRpcErrorCode::MetadataCommandContention,
                 ..
@@ -180,6 +181,7 @@ pub(super) fn object_pg_action_error_is_retryable_command_observation(
     error: &ObjectPgActionError,
 ) -> bool {
     match error {
+        ObjectPgActionError::ObservedPutMutationConflict { .. } => false,
         ObjectPgActionError::Store(error) => {
             store_error_is_retryable_command_observation(error)
         }
@@ -251,6 +253,7 @@ pub(super) fn object_pg_action_error_requires_metadata_command_recovery_route(
     error: &ObjectPgActionError,
 ) -> bool {
     match error {
+        ObjectPgActionError::ObservedPutMutationConflict { .. } => false,
         ObjectPgActionError::Store(error) => {
             store_error_requires_metadata_command_recovery_route(error)
         }
@@ -272,6 +275,7 @@ pub(super) fn object_pg_action_error_is_retryable_pending_drain(
     error: &ObjectPgActionError,
 ) -> bool {
     match error {
+        ObjectPgActionError::ObservedPutMutationConflict { .. } => false,
         ObjectPgActionError::Store(
             StoreError::MetadataCommandOutcomeUnconfirmed { .. }
             | StoreError::MetadataCommandIrrevocableConvergencePending { .. }
@@ -316,6 +320,7 @@ fn store_error_is_retryable_command_observation(error: &StoreError) -> bool {
         | StoreError::StorageRpcResourceExhausted { .. }
         | StoreError::MetadataCommandPendingConflict { .. }
         | StoreError::MetadataCommandContention { .. }
+        | StoreError::MetadataCommandRetryWorkExhausted { .. }
         | StoreError::StalePayloadOperation { .. }
         | StoreError::StaleMetadataPrimaryBridge { .. }
         | StoreError::StaleMetadataOperation { .. }
@@ -389,7 +394,7 @@ pub(super) fn metadata_command_apply_error_can_handoff_to_recovery(
         BucketSnapshotLoadError::Store(error) => {
             matches!(
                 error,
-                StoreError::Io { .. } | StoreError::MetadataCommandContention { .. }
+                StoreError::Io { .. } | StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. }
             )
                 || matches!(
                     error.operation_failure_class(),
@@ -730,7 +735,7 @@ type StreamPutPendingDrainTestHook =
 #[cfg(test)]
 type DirectPutPendingDrainTestHook = Arc<dyn Fn() -> bool + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 type DirectPutSnapshotReadTestHook = Arc<dyn Fn() -> Result<(), ObjectPgActionError> + Send + Sync>;
 
 #[cfg(test)]
@@ -909,11 +914,11 @@ type MultipartCompletionAuxiliaryReservationTestHook = Arc<
 type MetadataCommandTerminalReservationReleaseTestHook =
     Arc<dyn Fn(&MetadataCommandEnvelope) -> Result<(), BucketSnapshotLoadError> + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 type MetadataCommandTerminalSlotRemovalTestHook =
     Arc<dyn Fn(&MetadataCommandEnvelope) -> bool + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 const GLOBAL_METADATA_COMMAND_TEST_HOOK_SCOPE_ID: usize = 0;
 
 #[cfg(test)]
@@ -966,7 +971,7 @@ static DIRECT_PUT_PENDING_DRAIN_HOOKS: OnceLock<
     Mutex<HashMap<usize, DirectPutPendingDrainTestHook>>,
 > = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 static DIRECT_PUT_SNAPSHOT_READ_HOOKS: OnceLock<
     Mutex<HashMap<usize, DirectPutSnapshotReadTestHook>>,
 > = OnceLock::new();
@@ -1135,7 +1140,7 @@ static METADATA_COMMAND_TERMINAL_RESERVATION_RELEASE_HOOKS: OnceLock<
     Mutex<HashMap<usize, MetadataCommandTerminalReservationReleaseTestHook>>,
 > = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 static METADATA_COMMAND_TERMINAL_SLOT_REMOVAL_HOOKS: OnceLock<
     Mutex<HashMap<usize, MetadataCommandTerminalSlotRemovalTestHook>>,
 > = OnceLock::new();
@@ -1195,7 +1200,7 @@ pub(crate) struct DirectPutPendingDrainTestHookGuard {
     scope_id: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) struct DirectPutSnapshotReadTestHookGuard {
     scope_id: usize,
 }
@@ -1365,7 +1370,7 @@ pub(crate) struct MetadataCommandTerminalReservationReleaseTestHookGuard {
     scope_id: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) struct MetadataCommandTerminalSlotRemovalTestHookGuard {
     scope_id: usize,
 }
@@ -1486,14 +1491,12 @@ impl Drop for DirectPutPendingDrainTestHookGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for DirectPutSnapshotReadTestHookGuard {
     fn drop(&mut self) {
         let hooks = DIRECT_PUT_SNAPSHOT_READ_HOOKS.get_or_init(|| Mutex::new(HashMap::new()));
-        hooks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.scope_id);
+        let removed = hooks.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.scope_id);
+        drop(removed);
     }
 }
 
@@ -1892,15 +1895,13 @@ impl Drop for MetadataCommandTerminalReservationReleaseTestHookGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for MetadataCommandTerminalSlotRemovalTestHookGuard {
     fn drop(&mut self) {
         let hooks = METADATA_COMMAND_TERMINAL_SLOT_REMOVAL_HOOKS
             .get_or_init(|| Mutex::new(HashMap::new()));
-        hooks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.scope_id);
+        let removed = hooks.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.scope_id);
+        drop(removed);
     }
 }
 
@@ -2113,7 +2114,7 @@ pub(super) fn maybe_run_direct_put_pending_drain_hook(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) fn maybe_run_direct_put_snapshot_read_hook(
     scope_id: usize,
 ) -> Result<(), ObjectPgActionError> {
@@ -2671,7 +2672,7 @@ pub(super) fn maybe_run_metadata_command_terminal_reservation_release_hook(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) fn maybe_run_metadata_command_terminal_slot_removal_hook(
     scope_id: usize,
     command: &MetadataCommandEnvelope,
@@ -2684,6 +2685,7 @@ pub(super) fn maybe_run_metadata_command_terminal_slot_removal_hook(
         .get(&scope_id)
         .or_else(|| hooks.get(&GLOBAL_METADATA_COMMAND_TEST_HOOK_SCOPE_ID))
         .cloned();
+    drop(hooks);
     hook.is_some_and(|hook| hook(command))
 }
 

@@ -450,6 +450,174 @@ completion criteria still apply to every operation and channel.
 
 ### 2. Next Milestone: Integrated Runtime Path
 
+**Implementation checkpoint (uncommitted; acceptance incomplete).** Dispatcher-selected
+ordinary PUT/GET contexts, private stage transitions, retained mapped XML/304 envelopes,
+and an owned committed-stream abort channel are integrated. GET preflight runs before
+handoff; later reads wait for accepted successful headers, nonempty payload and an
+underlying flush. Response completion, transport completion and synchronous-worker
+completion retain shared admission independently. Native regressions cover credential
+region, small non-final chunks, admitted CORS, first-record corruption, verified EOF,
+worker panic with partial delivery, and cancellation with detached synchronous work.
+
+Condition evaluation now retains the actual predicate/candidate and a sealed
+execution/subject association: raw 412/304 variants or another request's evaluation
+cannot borrow the current context. Both PUT body modes exercise failed If-Match and
+If-None-Match (412) and absent If-Match subjects (404), with readback and session cleanup.
+Conditional-conflict projection also requires its originating write execution, logical
+subject and predicate. Storage distinguishes retry-work pressure from observed mutation
+and publication uncertainty. A published/recovered competing command alone does not
+prove a change since evaluation. Stream finalization compares the current validator,
+not the reclaimable null-version identity; equal validators do not prove equal object
+identity and cannot by themselves authorize conflict.
+
+Native dispatcher-to-wire producer regressions now cover actual request-admission
+wait exhaustion; buffered observation and pending-drain retry-work exhaustion after
+successful owner cleanup; and durable-stream retry-work exhaustion without an observed
+subject change (503). Real competing writes, fresh loaded snapshots and exhausted work
+exercise both PUT workflows: observed mutation plus excluded publication is 409 only
+for the bound conditional profile, and 503 for the unconditional profile. Socket
+stream tests exceed the segment threshold, including failed predicates (412/404), so
+these exercise durable finalization rather than the small-body direct-PUT optimization.
+Direct PUT additionally retains already established mutation evidence at later exhausted
+loop checks, contention sleeps, observation retries, deferred pending drains and definitely
+uninstalled pending-install retries, alongside
+the actual budget and original observation rather than replacing them. Deterministic
+same-content competing overwrites keep If-Match true while changing generation: eight
+native late-exit/profile cases initially pinned conditional 409 versus unconditional 503;
+the additional pending-install cases now also cover both profiles with and without prior
+mutation (twelve cases total). A real pending-slot transaction is rejected before commit
+and rolled back before its definitive failure reaches the install retry owner; own-command
+may-have-applied confirmation/recovery is left unchanged. These cases check unchanged
+winner bytes and source diagnostics. An opaque read-only receipt observes the actual
+candidate's staging before invalidation and verifies all shard rows/files plus generation
+and bucket-write reservations are removed after exclusion; it captures no request,
+admission or publication/recovery capability.
+
+Round-5 remediation also covers the nested abandonment-observation budget exit.
+The real exhausted budget retains its original retryable observation. Only after
+successful caller cleanup does the existing owner add publication exclusion and
+sticky mutation; published/uncertain/recovery outcomes and cleanup-error precedence
+remain unchanged. Four additional actual-workflow cases cover both profiles with
+and without prior same-ETag generation mutation. A real unrelated pending PUT is
+held before apply while its abandonment-inspection reply is lost; after authoritative
+NotPublished classification it settles before caller cleanup. Tag-only snapshot
+invalidation supplies a control that cannot mint mutation evidence. These cases pin
+the original transport diagnostic, mapped-source destruction, both objects' bytes,
+and physical/generation/bucket-reservation cleanup.
+
+The nested-exit audit now includes the actual transitive helpers, not just six fault
+points: abandonment observation/classification; fresh installation/drain (definitely
+uninstalled versus may-have-applied); same-subject and unrelated recovery waits;
+ordinary/abandoned/late-conflict pending drains; and semantic-projection drain outcomes.
+Raw budget propagation from observation/drain helpers now passes through the same
+post-cleanup owner augmentation. Exact matching-command completion, safe-abandonment
+reinspection and pending uncertainty retain their existing publication/recovery owners;
+cleanup and integrity failures are not replaced with retry/conflict errors. The bounded
+mechanical baseline pins this owner and these budget-returning helpers, without
+claiming transitive whole-program reachability.
+
+A post-primary-apply fault also exercises exact-command confirmation for both workflows
+and conditions: confirmed publication returns the original 200 and committed bytes,
+not a newly evaluated failed condition. The stream snapshot deadline exit applies only
+to an uninstalled candidate; an existing exact command retains its confirmation and
+recovery owner after budget expiry.
+
+Review remediation adds real HEAD suppression, detached CORS-worker retention, typed
+admission timeout ownership, and conversion-fallback retention of the actual conversion
+error and any prior mapped source through final transport flush/cancellation. These are
+local deterministic fault/lifetime observations, not fresh AWS observations.
+
+The mapper now seals status, IDs, contract association, diagnostics, semantic headers and
+exact serialized bytes (a fixed-size SHA-256 fingerprint avoids a second XML allocation).
+Conversion checks the actual carrier before Hyper handoff; binding violations use the
+central debug-panic/production-opaque policy and retain the prior source through transport
+flush/cancellation. Allowed post-selection enrichment remains CORS and one transport-owned
+connection-close field, not arbitrary object or framing headers. Existing early-rejection
+regressions exposed duplicate close decisions; the shared close helper now emits one field.
+An actual blocked synchronous preparation/cancel regression also observes indivisible
+admission until worker/task-result destruction, without inventing a worker failure. The
+prepared context places its contract/admission after route, cleanup and authorization
+resources in declaration/drop order.
+
+The physical shard-write producer matrix now injects storage-owned capacity, expired-route
+and unclassified I/O faults at actual shard-write attempts for both PUT modes/conditions;
+it checks 503 versus opaque 500 and physical cleanup. This is controlled failure injection,
+not a resource-exhaustion stress test or an AWS observation. Eight additional cases expire
+actual apply/confirmation/abandonment work deadlines after durable pending installation.
+The production recovery owner derives OutcomeUnconfirmed or RecoveryOwned; tests pin 500,
+retained exact pending command, shard rows/files, generation and bucket reservations, and
+successful authorized recovery without reevaluating the original condition. Settlement
+checks pending/reservation retirement and committed-byte readback.
+
+Actual pre-commit worker joins now retain the original Tokio JoinError in the sealed
+mapped envelope. The outer buffered worker uses a dispatcher-written receipt, not a
+caller-selected replacement contract after unwinding; all five ordinary PUT worker joins
+also retain their actual failure. Real socket tests cover dispatch/preparation/direct PUT/
+session/append/finalize panics and session cleanup. Gated Hyper tests additionally prove
+original join/source and indivisible admission ownership after body drop through final
+flush or cancellation, including buffered PUT's two profiles. Legacy workers outside
+this slice remain later migration work. Compiler-negative privacy documentation tests
+and the native source-boundary/baseline guard below supplement these runtime tests.
+
+Pre-operation intake now has a neutral checked Protocol context with bounded sources:
+Routing admits the actual S3 router's invalid bucket/key/URI/request/method errors;
+RequestParsing admits request-construction InvalidRequest; RequestBody admits buffered
+GET intake InvalidRequest/MaxMessageLengthExceeded. These carry no selected-operation
+receipt, write execution, predicate or conditional-conflict authority. PUT oversized-key
+rejection uses the actual router result before reading the body; ordinary streaming PUT
+header failures and real-classified buffered GET intake failures map at their actual
+owners. Buffered dispatcher S3 routing errors also map there. UploadPart preparation,
+other routed operations and non-S3 services stay in their explicit legacy channels.
+Six real serve_connection/handle/dispatcher cases, each gated at final underlying flush
+and cancellation (twelve cases), assert profile/stage/identity, literal existing XML and
+headers, no parsing of HTTP-looking unread body bytes as a second request, and retained
+source/admission after Hyper drops its response body. The source inventory now recognizes
+these protocol sources instead of calling KeyTooLongError/InvalidURI deferred. The first
+admitted final workspace run found a genuine missing transitive routing source: the URI
+decoder's InvalidURI was not in the original protocol allowlist, so the existing local
+invalid-percent-encoding integration test triggered an invariant. The correction adds
+only that explicit Routing source/identity, a sixth gated case and source-guard producer
+checks that include the actual strict decoder. The guard refuses to rebaseline a routing
+producer source absent from the checked Routing arm. Local headers tests pass 61/61;
+the selected invalid-percent-encoding AWS oracle passes 1/1 (status/code compatibility,
+not evidence for local fault/lifetime behavior). No final validation approval was recorded
+for the failed full run; a fresh review and full validation are required.
+
+The subsequent complete workspace run reached all 9728 selected tests: 9714 passed
+and fourteen failed (six default-profile skips). Seven STS failures shared one new
+intake-classifier bug: an STS-only endpoint entered the S3-family router before the
+existing STS body-limit/dispatcher boundary. The classifier now explicitly excludes
+STS-only listeners, is independently pinned, and has a direct endpoint-boundary test;
+all fifteen local STS tests pass. The other seven failures were diagnosed retained
+MetadataCommandRetryWorkExhausted values in older bucket-delete, stream-create and
+delete-marker tests. Those assertions now pin the actual context and complete neutral
+budget fields plus the unchanged legacy contention class, without changing production
+behavior or removing any publication, retry, recovery, reservation or integrity checks.
+The affected three storage test modules pass 191/191; focused intake/guard tests pass
+3/3 and Clippy is clean. This complete run was not waived or counted as acceptance;
+fresh independent review and final validation remain required.
+
+**Closure gate at this checkpoint:** independent review of these latest corrections
+and acceptance evidence, followed by current ordered final validation. The component
+regression now passes HTTP/core 2270/2270 and the broadened selected direct/stream/
+command-recovery storage set 427/427; compiler privacy examples pass 3/3. Four focused
+round-5 tests (including stage authority and the source guard) pass, and the new
+abandonment/protocol tests additionally pass four repeated iterations of their fourteen
+workflow/transport cases. The broader storage selection exposed an older UploadPart
+assertion expecting synthetic contention: it now pins the retained actual budget/context,
+unchanged legacy contention disposition and absence of invented scoped publication or
+mutation evidence, preserving all original cleanup/publication/retry checks. Strengthened
+physical-fault diagnostic assertions also pass in the current HTTP/core run. A fresh selected AWS
+`test_put_object_if_match` passes, but does not establish injected faults/recovery behavior.
+The first broad regression exposed premature client-EOF release assertions; the tests
+now await a last-field mapped-owner destruction signal, not EOF or a transport callback
+while that source is still owned. Foreground snapshot retries may legitimately occur
+before installation; the recovery cases separately require zero post-install snapshot
+reevaluations and an unchanged snapshot count throughout exact-command settlement. The
+41-identity serialization inventory below is not relabelled as semantic runtime coverage. Existing selected AWS observations do not
+establish all local fault, cancellation or lifetime behavior. No storage-wire protocol
+change or uncertainty-policy change is part of this implementation.
+
 **Approved bounded scope:** ordinary PutObject (not CopyObject), both buffered
 request dispatch and streaming PUT preparation/body/finalization, conditional and
 unconditional profiles. Include GetObject's successful streamed response as the
@@ -775,7 +943,1014 @@ coverage of one family member never clears the others.
 | Successful-response CompleteMultipartUpload embedded-error renderer | Pending (no corresponding dispatch channel identified) | Establish AWS applicability and implement/validate explicit embedded contract; not cleared by five pre-commit constructors |
 | `s3_control_*`, `s3_control_error_xml`, `s3_control_signature_does_not_match_error_xml`, `outer_empty_bad_request`, `sts_error`, `sts::into_response`; local debug endpoints | Unsupported by S3 contract scope | Preserve dedicated service/protocol provenance and prevent S3 fallback; no claim that these services are unsupported |
 
-#### Mechanical denominator deliverable (pending, alongside milestone 2)
+#### Scoped runtime mechanical baseline
+
+`scripts/check-scoped-error-contracts` checks the source-derived baseline below;
+the native `scoped_runtime_source_boundaries_and_exit_baseline` test runs it in
+the normal suite. The pinned scope is every production contracts module (excluding
+its test modules/controls) plus the named dispatcher, ordinary PUT, outgoing-body
+and Hyper conversion functions in `http/mod.rs` and `http/serve.rs`, together with
+the Direct PUT owner and its named nested budget/classification/installation/wait
+helpers in storage. The current bounded baseline has 159 function entries, 98 named
+rendering/handoff calls and 159 core/auth source enum members. Function
+entries and named rendering/handoff calls are separate from source enum members,
+the 41 serialization identities, runtime test cases and semantic oracle bindings.
+An admitted source is **not** automatically covered. Deferred members explicitly
+remain outside this slice's admitted set, not unsupported by the server or AWS.
+
+Stage/profile/channel owners and runtime evidence for these entries:
+
+| Source consumer group | Owner/profile/channel | Runtime evidence |
+| --- | --- | --- |
+| `Contract::selected`, dispatcher receipt, buffered `handle`/`put`/`get` | Actual effective PutObject/GetObject selection; checked Authentication/Admission/Validation/Execution; ordinary XML or checked empty 304 | `error_contracts{,_conditions,_write_conditions,_cors,_admission,_pressure,_mutation,_mutation_retry,_publication,_recovery,_shard_failures}.rs` |
+| Streaming preparation and `serve` ordinary PUT preparation/session/append/finalize helpers | Selected ordinary PUT streaming body mode; preparation's checked Authentication/Admission/Validation consumers, RequestBody, Execution or actual Worker failure; ordinary XML | `error_contracts_{preparation,request_workers,stream_pressure,write_conditions,recovery,shard_failures}.rs` |
+| `mapped`/`execution` and source selectors | Private checked authority, retained cause/publication/evaluation; ordinary XML/empty 304, legacy compatibility separately bounded | contract tests plus the producer cases above; existing conditional/region/chunk AWS oracles remain compatibility evidence only |
+| Priming, outgoing body/transport, conversion/shape helpers | GetObject OutgoingPreflight versus irreversible CommittedBody; ordinary XML before commit, AbortStream after commit; ResponseConversion and intentional HEAD suppression distinct | `error_contracts_{workers,head}.rs`, `contracts/transport/tests/lifetime/{conversion,detached,request_worker}.rs` and transport tests |
+| Preselection intake and buffered dispatcher route rejection | Neutral Protocol Admission/Routing/RequestParsing/RequestBody; explicit sources, ordinary XML; actual router classification is not an operation receipt | `error_contracts_{admission,protocol}.rs`; protocol tests run the actual production connection/handler and both final flush/cancel paths |
+| Direct PUT owner and nested budget-returning helpers | Actual budget/observation retained; caller cleanup before exclusion/sticky mutation; uncertain or installed outcomes retain their exact-command owner | `error_contracts_{mutation_retry,abandonment,publication,recovery}.rs`, selected storage direct PUT/command recovery regressions |
+| Mixed request intake and shared handoff | Explicit unmigrated operation/service paths coexist with checked protocol and operation consumers; function pins require review of changes at that boundary | early rejection, conversion and dispatcher regressions; not a claim that other operations have migrated |
+
+The guard recognizes nested comments, literals/raw literals and delimiters, pins
+module/function tokens, enumerates source error members, and lists named calls.
+It self-tests added raw-renderer calls and misleading literal/comment examples. It also
+pins the actual S3 routing producers and strict URI decoder, records their six source
+variants, and rejects a missing checked Routing source even during baseline updates.
+It rejects changed/missing/stale entries and raw rendering/cause construction in
+pure scoped PUT/Get consumers; private stage/authority/envelope fields are also
+checked. Module token pins catch edits/additions to helpers and macro definitions,
+not merely matching call names. It does **not** expand macros, resolve arbitrary
+aliases/dynamic calls, prove every helper's reachability or establish semantic
+coverage. Those limitations require compiler privacy, the owner/consumer table,
+production-path tests and independent review when updating this baseline. Mixed
+legacy entry points are pinned rather than falsely declared raw-renderer-free.
+The workspace-wide denominator below remains a separate incomplete worklist.
+
+<!-- scoped-runtime-baseline:start -->
+```json
+{
+  "function_exits": {
+    "crates/server-http/src/http/contracts/buffered.rs::get#1": {
+      "render_calls": [
+        "S3Response::get_object_part",
+        "S3Response::get_object_range",
+        "S3Response::get_object"
+      ],
+      "tokens_sha256": "1a6db7c4ab8ce1b0042f838173081b80f9e0669dfdb687cb9a3d902528d52d75"
+    },
+    "crates/server-http/src/http/contracts/buffered.rs::handle#1": {
+      "render_calls": [
+        "render",
+        "render",
+        "render"
+      ],
+      "tokens_sha256": "18777ccbbeaea3eb46a1981e21f2b552ce94f565f74f714cb1c4606316441122"
+    },
+    "crates/server-http/src/http/contracts/buffered.rs::put#1": {
+      "render_calls": [
+        "S3Response::put_object"
+      ],
+      "tokens_sha256": "5a9ed7689489931710f772f2892e2822f7e9769b6a7333d26cd7279b0130106c"
+    },
+    "crates/server-http/src/http/contracts/execution.rs::conflict_or_internal#1": {
+      "render_calls": [],
+      "tokens_sha256": "46c23e8087887b014c4f7680a72a0b34e4004a55d85f7a9db78d2767705f348d"
+    },
+    "crates/server-http/src/http/contracts/execution.rs::legacy_message#1": {
+      "render_calls": [],
+      "tokens_sha256": "62a50dd2f59b1bf950ae950cc25c7e0523784c7f0119e8cfdbfe865df7dd6645"
+    },
+    "crates/server-http/src/http/contracts/execution.rs::legacy_wire#1": {
+      "render_calls": [],
+      "tokens_sha256": "d2820b610a8cf0eb76598fc817c4b6270f6069a02567d81e7a532529dcd45074"
+    },
+    "crates/server-http/src/http/contracts/execution.rs::render_legacy#1": {
+      "render_calls": [
+        "error_with_ids"
+      ],
+      "tokens_sha256": "e652509103cb112ee87855f6e870a491cc944217f86058ee153462e0624e8a55"
+    },
+    "crates/server-http/src/http/contracts/execution.rs::render_scoped#1": {
+      "render_calls": [
+        "error_with_ids"
+      ],
+      "tokens_sha256": "194896fb917fb80651880f2330c41b9134edb8ad20e432b1ddc6cde857cb9f3c"
+    },
+    "crates/server-http/src/http/contracts/execution.rs::renderer_input#1": {
+      "render_calls": [],
+      "tokens_sha256": "42b0731bc324dc2ebb5c0ba35abd8c21d90648e71e97557cddb440271477d568"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::aborted#1": {
+      "render_calls": [],
+      "tokens_sha256": "89c1a9ceeab1002ab7d304699e3c279115e53f9557babf7580d921c0b66bbf7b"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::admission_failed#1": {
+      "render_calls": [
+        "render_with_policy"
+      ],
+      "tokens_sha256": "e40d6edf64279b00e39c634eb73a2c7e05e86218a348f604bbf0967c6bc09123"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::current#1": {
+      "render_calls": [],
+      "tokens_sha256": "3d5eb72bd2ad06b21510f4ac8d4d878c5d1c3aad3ca3d27b94837eee3dcf71ce"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::diagnostic#1": {
+      "render_calls": [],
+      "tokens_sha256": "2d6ff725dd63f21fb3506578f530c837bfe6b1f32c182ee834bd1790979520ee"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::invariant#1": {
+      "render_calls": [],
+      "tokens_sha256": "137f5a48981b20fd97232b93ebbb59bf47ed777f0a131d4c91f90ab2415a8398"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::is_xml#1": {
+      "render_calls": [],
+      "tokens_sha256": "aee05ac203bfec4ce20d076a273b4d28afa20214580cdbe3d600617c862b1507"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::observe#1": {
+      "render_calls": [],
+      "tokens_sha256": "6a40870a4fff505d557b2e3567ec47bcadfb298f8defe6a6fcdebfa62052a213"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::policy_for#1": {
+      "render_calls": [],
+      "tokens_sha256": "10167541cee6328e602c6b2c95820ecac2d87a6a1f6d95e384de98f72444d2e2"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::render#1": {
+      "render_calls": [
+        "render_with_policy"
+      ],
+      "tokens_sha256": "c5c78700c88cfd850625d8c820f3b18c338dc2b63cdfbf893401bf69253f5823"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::render_with_policy#1": {
+      "render_calls": [
+        "render_scoped",
+        "S3Response::not_modified",
+        "S3Response::precondition_failed_with_ids",
+        "error_with_ids",
+        "error_with_ids",
+        "error_with_ids",
+        "conversion_error_document"
+      ],
+      "tokens_sha256": "76b327e5c919da20d1045255a09cbd0685487549f185a057c8ebea6bc8fff909"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::select#1": {
+      "render_calls": [],
+      "tokens_sha256": "b8c3239f4edf653286ce5e8ddd5e449276785a1ffc49eaf0ce720c9ed8d73829"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::test_observation#1": {
+      "render_calls": [],
+      "tokens_sha256": "28f224bd15554e85d4a64254f0d54e70789d9d0188b2d643499d66abf2d33b48"
+    },
+    "crates/server-http/src/http/contracts/mapped.rs::worker_failed#1": {
+      "render_calls": [
+        "render_with_policy"
+      ],
+      "tokens_sha256": "93682aa74adea4f10b6f6b612fe66dcef046c43d79d4d6e98390a8f744444fd3"
+    },
+    "crates/server-http/src/http/contracts/mapped/conversion.rs::failed#1": {
+      "render_calls": [
+        "error_with_ids"
+      ],
+      "tokens_sha256": "f144f81de292ed1b072388e38624024c51dceb929f16e69267be3865a14e3eff"
+    },
+    "crates/server-http/src/http/contracts/mapped/conversion.rs::fmt#1": {
+      "render_calls": [],
+      "tokens_sha256": "2653f4808ab6b49105eefcc26a368b19f61419dcee2b7bf6cf7d84b64b6ebbfb"
+    },
+    "crates/server-http/src/http/contracts/mapped/conversion.rs::fmt#2": {
+      "render_calls": [],
+      "tokens_sha256": "f19f4656d6407aaf57f62ecdbe777d0d95109b90507de949df3c360562cea61e"
+    },
+    "crates/server-http/src/http/contracts/mapped/conversion.rs::label#1": {
+      "render_calls": [],
+      "tokens_sha256": "b1e92418319cd54ff6de356777b6e1794a7bdead4428acf863ab02e22da27808"
+    },
+    "crates/server-http/src/http/contracts/mapped/conversion.rs::source#1": {
+      "render_calls": [],
+      "tokens_sha256": "96723464d675ee0fe668f26d62601ce88fff3970db70bb60b9464aeca4c3bee9"
+    },
+    "crates/server-http/src/http/contracts/mapped/shape.rs::capture#1": {
+      "render_calls": [],
+      "tokens_sha256": "a0206ec765f82aa8cd363004d43127ce87a8d1563a4ef83eb3401e6fa2ae7a42"
+    },
+    "crates/server-http/src/http/contracts/mapped/shape.rs::missing_response#1": {
+      "render_calls": [],
+      "tokens_sha256": "ebe8b23151b3717f19e0578c8832a6e29a5583f433f71fdf84e8d8d61ea2813a"
+    },
+    "crates/server-http/src/http/contracts/mapped/shape.rs::real_mapped_payload_tampering_is_a_debug_conversion_invariant#1": {
+      "render_calls": [
+        "s3_response_to_hyper"
+      ],
+      "tokens_sha256": "258e37ccf8eae17dca3afc746c9a3c671ccd4e59f026b42ff16b7341f732e3e0"
+    },
+    "crates/server-http/src/http/contracts/mapped/shape.rs::real_mapped_shape_allows_only_bounded_nonsemantic_enrichment#1": {
+      "render_calls": [],
+      "tokens_sha256": "a73330adf500d045a5308ceeffbe6608324b465a20dc2372082eecaa7b66c9b9"
+    },
+    "crates/server-http/src/http/contracts/mapped/shape.rs::semantic_headers#1": {
+      "render_calls": [],
+      "tokens_sha256": "a7f6cd5829e06c72906a3ea082e69a79e5525a28f8f49ea492ddc9686a6de1ab"
+    },
+    "crates/server-http/src/http/contracts/mapped/shape.rs::validate_response#1": {
+      "render_calls": [],
+      "tokens_sha256": "47bd77faa3f88293dc1a77af83a21d05f940a4970fec6580d49121958608b81c"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::abort_response#1": {
+      "render_calls": [],
+      "tokens_sha256": "ac1c212723f9bce9945932ee6809cf9f11b987020d6f8f68f279a7e8bf6dea4f"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::admission_rejected#1": {
+      "render_calls": [
+        "admission_failed"
+      ],
+      "tokens_sha256": "013bbd528ca779d2ba04ade971a6ac4f4f2b05b80c98b8ef29bef8d421c2a860"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::authority#1": {
+      "render_calls": [],
+      "tokens_sha256": "337bc6448431f4181bd8fdf9772876fc62e5230c37f2f6256429341935ca3946"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::body_collection_rejected#1": {
+      "render_calls": [],
+      "tokens_sha256": "7785a996c68f6e967d80280290c58eb94d4381f4a6d5233a62f773f10e293d9f"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::body_error#1": {
+      "render_calls": [
+        "render"
+      ],
+      "tokens_sha256": "297d630453e66d77e5b6ea1859f3bec7a30744d679a461806b93dcc6c79d373a"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::conversion_error_document#1": {
+      "render_calls": [
+        "error_xml"
+      ],
+      "tokens_sha256": "d430a367954d4e1a0edede35a464f2c72f7043b2f7da3e79cce13037f5b3dd3a"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::conversion_failed#1": {
+      "render_calls": [
+        "conversion_failed"
+      ],
+      "tokens_sha256": "aeb3c2773a8c2b989d63f2c389ef4aaf5eda2718276a98c442484868fa0b307a"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::empty_complete#1": {
+      "render_calls": [],
+      "tokens_sha256": "5d91d6b80cabcf10cf2bdf2ecbd7ab7c36f092f24aba2ff2686aefef8642e43e"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::error#1": {
+      "render_calls": [],
+      "tokens_sha256": "81b515b9da414a052c14e031b4f72bbecc3d5757f0c62b23040e7be3215294bb"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::execute#1": {
+      "render_calls": [],
+      "tokens_sha256": "72bc1a4e92f43a3ebb9130426678ae59070b0ee7c47f86bd8525dd269f8aad0d"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::failure#1": {
+      "render_calls": [],
+      "tokens_sha256": "238bfc8c1b2175d3b9155e6fbe2cda3e353eaea6e09e6ee07d6b8a4b01fa4cc7"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::fmt#1": {
+      "render_calls": [],
+      "tokens_sha256": "f19f4656d6407aaf57f62ecdbe777d0d95109b90507de949df3c360562cea61e"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::from#1": {
+      "render_calls": [],
+      "tokens_sha256": "fe952548042d21af25a8ddc8b341c695e0498256f8b1add13122b3a1be60da2e"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::handle_buffered#1": {
+      "render_calls": [],
+      "tokens_sha256": "f94fa964b2c407036d3dc86fa210ab67c67e66e9175e0f17f19e4934f4808974"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::has_outgoing_body#1": {
+      "render_calls": [],
+      "tokens_sha256": "c6af76928ace57cf4e5ff15ae444264401150cae057c0f0f154d46a77f713f76"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::into_error#1": {
+      "render_calls": [],
+      "tokens_sha256": "e14ab2c9b606f9eb611d96c297fe357e497c1217a1d378cd4b53151c1a63d6bd"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::into_outcome#1": {
+      "render_calls": [],
+      "tokens_sha256": "edbb9ce29e33d18ca2da64e8e627a60a44080a61a485fe9eb10444db6021ef21"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::label#1": {
+      "render_calls": [],
+      "tokens_sha256": "3400a46031ea4fb7a20339abfe6af5d496fb268c10d2cbe4c98ab698eded4ced"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::legacy_execution_error#1": {
+      "render_calls": [
+        "render_legacy"
+      ],
+      "tokens_sha256": "9d251f33c0907b0f774b1233942b9fe1e59bfd1657ccbc5744cacb56c1c27751"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::legacy_execution_message#1": {
+      "render_calls": [],
+      "tokens_sha256": "931ef51e9d343b230f08f9a9aa94b3cdc324a6eedb20e845738a35130e3bacc4"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::matches_evaluation#1": {
+      "render_calls": [],
+      "tokens_sha256": "b069758130a399d4ae18f3c12d1a30f337bd74910e22e98136b928819d4a6737"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::observe_transport#1": {
+      "render_calls": [],
+      "tokens_sha256": "6fe38f1110d64d84ac4ca0fc1dc0e09f9a1ee0afd347e8904bb9ec8dd08925a3"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::parsing_rejected#1": {
+      "render_calls": [],
+      "tokens_sha256": "950c202c9e259e667d3f64406ae9dc3136563d610a90df3fb6654e2c8508363d"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::permits#1": {
+      "render_calls": [],
+      "tokens_sha256": "66ba3e2a7d01b019fd4204b67caefaf15fafb537cbce49357367a50c99aadf7e"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::prepare_streaming#1": {
+      "render_calls": [],
+      "tokens_sha256": "6fa86a039e5f471f8701e70147feea2b1fd0432f06bed23be0254f229b903b3c"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::prime#1": {
+      "render_calls": [
+        "render"
+      ],
+      "tokens_sha256": "91f1d10e6027d0d6533629da2a6bbbbc89223aa099cbcce89d9558495d08fa81"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::protocol#1": {
+      "render_calls": [],
+      "tokens_sha256": "5b55766d5b2ca54c445827160f4d1ba3aa9c5fa09b58ec55653866bbf2f4a43b"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::protocol_context#1": {
+      "render_calls": [],
+      "tokens_sha256": "5641a98d13e9f75d62bcd5190d4c358a45cf7a729f938c269be297ef0ccde00e"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::protocol_rejected#1": {
+      "render_calls": [
+        "render"
+      ],
+      "tokens_sha256": "0e1f398ea19db708d47b02829d8ebab19690bb31115bee7aadf6619cbeb2621a"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::render#1": {
+      "render_calls": [
+        "render"
+      ],
+      "tokens_sha256": "57d90b895d26d46c06c36f1aff3d42c480a0f6ffaf019a97e0dfefc2485aea2c"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::routing_rejected#1": {
+      "render_calls": [],
+      "tokens_sha256": "c6c263d7185a1b89daf57e83912ab5d652dcc7267b61db2ed44c8e610b90d25c"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::selected#1": {
+      "render_calls": [],
+      "tokens_sha256": "702b875f0a4efa0713921161cfa48c95ebb20eadcb2e213a8e14146829f0f2d8"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::selected#2": {
+      "render_calls": [],
+      "tokens_sha256": "c9b3838269f97c65751fc521e3158cb52aca91d5e5adbe60adb298c4aafb9616"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::source#1": {
+      "render_calls": [],
+      "tokens_sha256": "be403891adcfeef3db4264bd20e3c4caa79a6ec0a61db06dc3f8ea774bc2f5cc"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::take_first_read#1": {
+      "render_calls": [],
+      "tokens_sha256": "2afc3d8d0aa3ba8ba1192d6696168eb81f761aceaf4c2b6525a98612dfce9d8d"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::validation_error#1": {
+      "render_calls": [
+        "render"
+      ],
+      "tokens_sha256": "9d811cd29f7944fe781e96688dea7cb12ed035c7cbcc005f2868c4809a343b56"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::worker_failed#1": {
+      "render_calls": [
+        "worker_failed"
+      ],
+      "tokens_sha256": "29bffe25be99011123a6c52bea367be85abb0d2c2b31bee8667306efbd9f9ef1"
+    },
+    "crates/server-http/src/http/contracts/mod.rs::worker_failed#2": {
+      "render_calls": [
+        "worker_failed"
+      ],
+      "tokens_sha256": "569e144c5d2b243abf7ef7151f5b6cb032db9114af11f3a165116cfe5b9547d0"
+    },
+    "crates/server-http/src/http/contracts/streaming.rs::prepare#1": {
+      "render_calls": [],
+      "tokens_sha256": "b2041a023952b7fb5abd17ca4384132b9642db329c145ed1796e932bd5092062"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::accepted#1": {
+      "render_calls": [],
+      "tokens_sha256": "8e5f3efa9a0171461ab2c958ee4a872658f04cff375ec2bb8d1bf6be37680c16"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::accepted#2": {
+      "render_calls": [],
+      "tokens_sha256": "f65182cdf53fa521a87987dd8d468bf113c80e9d5b216753cf234d9310a41470"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::attach#1": {
+      "render_calls": [],
+      "tokens_sha256": "575dcd14f1ce22fe92e27331bf9070a7f28a7825e8727f5ef06168e91e90b8dd"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::attach_owner#1": {
+      "render_calls": [],
+      "tokens_sha256": "4873fbb2f0c0ab4fb0037c525e22809cc97fece75f4450753500f2ec41a87957"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::attach_response#1": {
+      "render_calls": [],
+      "tokens_sha256": "1e786d897d9eda3122e583d56ac0ea07dc512f673b043621f0cf8bcb7ec1363e"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::begin_request#1": {
+      "render_calls": [],
+      "tokens_sha256": "c6ff89f5eeb10717e93d95c48c69f33a8eb54ccdf11042fc6ccb1e5f70d529c0"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::bytes#1": {
+      "render_calls": [],
+      "tokens_sha256": "85d4d50971cbae2470eff46d33bc9fb59bc7d777bef1097a40b97f1fdbfc91f7"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::cancel#1": {
+      "render_calls": [],
+      "tokens_sha256": "7af1d0ca3057ad20a78f2853793abecb5baa8aba8443d771e3930f6462788080"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::cancel#2": {
+      "render_calls": [],
+      "tokens_sha256": "75310349bbc5a319389440ac2fc000b9e11ec1918942927251173a50135c1e8b"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::cancel#3": {
+      "render_calls": [],
+      "tokens_sha256": "c15f07bd60caad1d5584513b34e453c29249dcfc96c68ec5d22c5d941e3c2f63"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::cancel#4": {
+      "render_calls": [],
+      "tokens_sha256": "1bfb851712e55b910e6bc2064b244e9e9ad151bd98b03c8f0ffa12fd43422564"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::closed#1": {
+      "render_calls": [],
+      "tokens_sha256": "55791c9265a829b87d83454c10c6ed28ee1818e9176b632c292a86e49db080fc"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::closed#2": {
+      "render_calls": [],
+      "tokens_sha256": "838753732402f4ce0f31acfa43db98dd13db49c9874deeb9dc8c9a3eb7285726"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::commit#1": {
+      "render_calls": [],
+      "tokens_sha256": "b819b26ce237a43b3f61245b4d04b85d6d3d3e32c86de942668a4eadb59b01eb"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::commit#2": {
+      "render_calls": [],
+      "tokens_sha256": "db3caf825a0f05b817fa6e9cb81777b36e8020f829b9fe36d123e77a67a9234e"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::committed#1": {
+      "render_calls": [],
+      "tokens_sha256": "0392fa7007c270cda095d185541fd930c209a7e325bb6f783b76830bcc74cabb"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::complete_active#1": {
+      "render_calls": [],
+      "tokens_sha256": "66043e4714e9e6ab206aee3463c855800ef876fbefba79182db6ef71f0bec7e0"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::default#1": {
+      "render_calls": [],
+      "tokens_sha256": "2e22bc9c7f20c930b181ee7bc82404687e13df9ce91f37aa6d0d06120c936d2a"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::default#2": {
+      "render_calls": [],
+      "tokens_sha256": "22dc583cf5cc0bfada565b5340a708452c393c5ecc51eb1518b037c7a7d68eab"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::drop#1": {
+      "render_calls": [],
+      "tokens_sha256": "2bc87c1cda60d04ff0bd4f60694c9804ac492d868fb6e0800dbdd4281692a114"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::empty#1": {
+      "render_calls": [],
+      "tokens_sha256": "d5edddbdbc2369a820e697c8c2802335b8bdfd831cd261430de6be645cdc622e"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::finish#1": {
+      "render_calls": [],
+      "tokens_sha256": "db14826b46bf0da3a6be62b2e7b1f92b194c207256a6eceb0d19022aacb8a6f4"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::flushed#1": {
+      "render_calls": [],
+      "tokens_sha256": "80d060cca41fcfd2fda11e7c30a6fee7a4587499b70f6fb11e0b3229879c623c"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::is_write_vectored#1": {
+      "render_calls": [],
+      "tokens_sha256": "5b14ec7c59b92594af13583d08fb3d9368006647169b055aa6c420d4b69be48c"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::line#1": {
+      "render_calls": [],
+      "tokens_sha256": "680f647f26aa0db4d0f0d2d50ef5eede37edd9356f4320292bf9e7507478b5d4"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::new#1": {
+      "render_calls": [],
+      "tokens_sha256": "38b72bd1ab8e6c27d50c49d13aa58b6beb0c8949865f61b8eef03f6a86e985e9"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::new#2": {
+      "render_calls": [],
+      "tokens_sha256": "56905460ce7cafe13a2320ca3a93d27808c78d6e91110b8244a0453e28aa2899"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::payload_flushed#1": {
+      "render_calls": [],
+      "tokens_sha256": "edb380ba11279e149a3045ef7c10f97028ac87a6d391fa298f6df149910ed2fc"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::poll_flush#1": {
+      "render_calls": [],
+      "tokens_sha256": "886e7e9be9c1b14a71bd06073ed2c098d260bbdbcc4b563b163353b530045950"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::poll_read#1": {
+      "render_calls": [],
+      "tokens_sha256": "90b57f3724aeabd5be84ce0ae74d0359d026d183914f4c386a9e46b3df3f1cec"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::poll_shutdown#1": {
+      "render_calls": [],
+      "tokens_sha256": "3e0b0def6f33dd2fbf08ad307633263daa212306a7182839b1fcb9fcdad36344"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::poll_write#1": {
+      "render_calls": [],
+      "tokens_sha256": "c897a835f7d032c1a62fb382f0df59ea7c061e83df0ddefc92e2287f4451aa7c"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::poll_write_vectored#1": {
+      "render_calls": [],
+      "tokens_sha256": "46ddda72e48a7903afffb70a60e4c80c0f890dd016594b276d9cd37455d8751f"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::push#1": {
+      "render_calls": [],
+      "tokens_sha256": "f44de516d1b781c57655de2c4fcfbad7363c7393bebb3cfdd9801833c089af93"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::reset#1": {
+      "render_calls": [],
+      "tokens_sha256": "a2648ebed35ccf6e031efe413bf67aa8b0ecbb7224de6e629a7bd193442f997e"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::resume#1": {
+      "render_calls": [],
+      "tokens_sha256": "a9f73676197fc710f42499b8f3253b06a0164d51d52275854112f43bde065274"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::terminate#1": {
+      "render_calls": [],
+      "tokens_sha256": "12436775d7bf67776af24bde9d857843dfc8fd141ad9751cd9a8ea81573e2dd1"
+    },
+    "crates/server-http/src/http/contracts/transport.rs::truncated#1": {
+      "render_calls": [],
+      "tokens_sha256": "0286adf57ef4ebc6a97de557e2234ca1f780fcc869b5bbc994f059afcb498e06"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::cancellation_before_or_after_attachment_disconnects_the_worker#1": {
+      "render_calls": [],
+      "tokens_sha256": "f6b3b2510c46aff5f2ab9f18a32f6083688172a03a9b58df17e112a29e60b345"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::commitment_and_payload_flush_are_observed_above_real_tls#1": {
+      "render_calls": [],
+      "tokens_sha256": "18dd46281aa5de108791921eea91210b0f0adb62557a29bea893efb38a80d67a"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::informational_response_survives_every_split_across_registration#1": {
+      "render_calls": [],
+      "tokens_sha256": "2fef7c436b77089feb6ff6e3ac6ad5f25683635af1e677abe4cfc6467cd609c1"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::is_write_vectored#1": {
+      "render_calls": [],
+      "tokens_sha256": "4a3fc9ddff7534cefa2fd36b89864d308a00af8a873cb4a181950b337ab3f576"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::pipelined_response_owners_skip_chunk_data_trailers_head_and_304#1": {
+      "render_calls": [],
+      "tokens_sha256": "5e1a009e98b4e3fe7f9b4bba05264f85bd2d00f268158e760254d5447bdc642b"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::poll_flush#1": {
+      "render_calls": [],
+      "tokens_sha256": "196c3a595dadf788a18f9bed61bd9a3adc8e08e9136fccaa3d4d4d0f0bce3c85"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::poll_read#1": {
+      "render_calls": [],
+      "tokens_sha256": "161788299b38651c868e31be2db5b347f0508fd65cbb8d43afab00fb642d94bc"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::poll_shutdown#1": {
+      "render_calls": [],
+      "tokens_sha256": "161788299b38651c868e31be2db5b347f0508fd65cbb8d43afab00fb642d94bc"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::poll_write#1": {
+      "render_calls": [],
+      "tokens_sha256": "44df2c1d47ecb40ad7d1e804ac54f8e59da7c437ec6151630ac4387b9bbea1d5"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::poll_write_vectored#1": {
+      "render_calls": [],
+      "tokens_sha256": "f9a38147546c58eb30c8f62a5a950af17fcdacb09d24857c28f098625522ae95"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::signal#1": {
+      "render_calls": [],
+      "tokens_sha256": "6ad441e2be70273df94072d812661ac64b2d6104f39b4a86b2cf54c3e019f2f0"
+    },
+    "crates/server-http/src/http/contracts/transport/tests.rs::vectored_partial_writes_and_flush_backpressure_do_not_resume_early#1": {
+      "render_calls": [],
+      "tokens_sha256": "9637880f6b79b95ad3844804b12f23dc126bce2c4d579c8783819f5838f6cf2f"
+    },
+    "crates/server-http/src/http/mod.rs::abort_streaming_put#1": {
+      "render_calls": [],
+      "tokens_sha256": "328122b436c5b0e7eeed0cf6382b12b4d0e5114e7673ff9e57fcf483293742c9"
+    },
+    "crates/server-http/src/http/mod.rs::drop#1": {
+      "render_calls": [],
+      "tokens_sha256": "d6f4d4a640399d4a759e5f886455a10ba28c6210f01f5cd8d3ab16f7c86743c5"
+    },
+    "crates/server-http/src/http/mod.rs::finalize_streaming_put#1": {
+      "render_calls": [
+        "S3Response::put_object"
+      ],
+      "tokens_sha256": "37e745b71c37dd6e61296b25cc6fde57f41ac7f1b6c20dd9fea9ee6abe3e922a"
+    },
+    "crates/server-http/src/http/mod.rs::handle_s3_request#1": {
+      "render_calls": [],
+      "tokens_sha256": "776b5d635b967a36ed066c4f5d9ec7e4d5e3379e7a243ed1f148f5312b8a91ef"
+    },
+    "crates/server-http/src/http/mod.rs::handle_service_request#1": {
+      "render_calls": [
+        "routing_rejected",
+        "S3Response::s3_control_invalid_uri",
+        "S3Response::outer_empty_bad_request",
+        "S3Response::s3_control_frontend_bad_request",
+        "error_with_ids",
+        "S3Response::s3_control_head_method_not_allowed",
+        "S3Response::s3_control_method_not_allowed",
+        "S3Response::s3_control_error_with_ids",
+        "S3Response::not_modified",
+        "S3Response::precondition_failed_with_ids",
+        "error_with_ids",
+        "S3Response::s3_control_error_with_ids",
+        "error_with_ids"
+      ],
+      "tokens_sha256": "bc44df43b066449d4ce0b1ee94a9b7df31595bbbe0962eb2b3ad36de2b61589b"
+    },
+    "crates/server-http/src/http/mod.rs::poll_frame#1": {
+      "render_calls": [
+        "abort_response"
+      ],
+      "tokens_sha256": "2a050d39695df0808459c912f14cfd1ffe0d1234aead77fdb888df60cb02fc4e"
+    },
+    "crates/server-http/src/http/mod.rs::put_single_segment_object#1": {
+      "render_calls": [
+        "S3Response::put_object"
+      ],
+      "tokens_sha256": "ef1ee669013f5f9540632e96a6e71d5e4577e42496cf63b66dde3b1e0e0f6705"
+    },
+    "crates/server-http/src/http/mod.rs::s3_response_to_hyper#1": {
+      "render_calls": [
+        "internal_error_response",
+        "conversion_failed",
+        "internal_error_response",
+        "internal_error_response",
+        "internal_error_response",
+        "internal_error_response",
+        "internal_error_response"
+      ],
+      "tokens_sha256": "8c399c66535c89322b1e8e2cfde0faae2819ba2c12a971bf6a114bb419734509"
+    },
+    "crates/server-http/src/http/mod.rs::start_streaming_put_session#1": {
+      "render_calls": [],
+      "tokens_sha256": "ed2972e41ceb852d6a6088c1c7ef8e2106523db6ee5f0f17400466e434cbe615"
+    },
+    "crates/server-http/src/http/mod.rs::streaming#1": {
+      "render_calls": [],
+      "tokens_sha256": "20732cdd9e368728b61ca2dd823834a67edf2033051bd002993392a8fb3856a1"
+    },
+    "crates/server-http/src/http/mod.rs::streaming_append_segment#1": {
+      "render_calls": [],
+      "tokens_sha256": "6f38e8465731508ae897af88fa43d37fb1c33da9d50f5bc03d3ad7a37e8ad638"
+    },
+    "crates/server-http/src/http/request.rs::percent_decode_strict#1": {
+      "render_calls": [],
+      "tokens_sha256": "662b293b2cf32e0c643c0ab885445d4b738551df000f6848a30519791769fb9e"
+    },
+    "crates/server-http/src/http/router.rs::parse_bucket_name#1": {
+      "render_calls": [],
+      "tokens_sha256": "90c4988833f65e8faef9cca001118c639d2b7f21c5e66382f892230b88c4fe54"
+    },
+    "crates/server-http/src/http/router.rs::route#1": {
+      "render_calls": [],
+      "tokens_sha256": "d4a8d35546c25368a6ea3dfbe63560fa687426b711edd688f1e58bae728eaff1"
+    },
+    "crates/server-http/src/http/router.rs::route_service#1": {
+      "render_calls": [],
+      "tokens_sha256": "54fd202ee89405225febe8f33235090c8e0ec0c13434133ddc8b37ac86f82bb4"
+    },
+    "crates/server-http/src/http/router.rs::validate_object_key#1": {
+      "render_calls": [],
+      "tokens_sha256": "edbda06bf168ceb8dd5a358694b11aa6d6f09791bf3f49d9a2bc40c7a0b2fde5"
+    },
+    "crates/server-http/src/http/serve.rs::abort_streaming#1": {
+      "render_calls": [],
+      "tokens_sha256": "2ff78be48d0978cc45ace6c0735a6d220be2db8272e6a94ca251b36878e4f0bd"
+    },
+    "crates/server-http/src/http/serve.rs::append_streaming_put_buffer#1": {
+      "render_calls": [
+        "render",
+        "worker_failed"
+      ],
+      "tokens_sha256": "8fb4536814e47976e4a9c0b88c5edb0802570d0b34710b5c5e55d11d98c3cf4c"
+    },
+    "crates/server-http/src/http/serve.rs::ensure_streaming_put_session#1": {
+      "render_calls": [
+        "render",
+        "worker_failed"
+      ],
+      "tokens_sha256": "740a6b47fa493f3e409969c405aaaab9dd5eada4435c09746f075b25874712ed"
+    },
+    "crates/server-http/src/http/serve.rs::finish_streaming_prepare_failure#1": {
+      "render_calls": [],
+      "tokens_sha256": "af04bd21ace0e0b7aec6271be6b7eaad423b88003d4216ada69aa13c52b5cb51"
+    },
+    "crates/server-http/src/http/serve.rs::handle#1": {
+      "render_calls": [
+        "admission_rejected",
+        "routing_rejected",
+        "error_with_ids",
+        "parsing_rejected",
+        "error_with_ids",
+        "validation_error",
+        "error_with_ids",
+        "error_with_ids",
+        "error_with_ids",
+        "internal_error_response",
+        "body_collection_rejected",
+        "error_with_ids",
+        "parsing_rejected",
+        "error_with_ids",
+        "worker_failed"
+      ],
+      "tokens_sha256": "9aed613c4478b7060d20d2ab22b6d7cb5e174091ee3d970ab08fd31a1b4af0a2"
+    },
+    "crates/server-http/src/http/serve.rs::handle_streaming_put#1": {
+      "render_calls": [
+        "render",
+        "worker_failed",
+        "body_error",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "error_response",
+        "render",
+        "worker_failed",
+        "render",
+        "worker_failed"
+      ],
+      "tokens_sha256": "dbc5cbc14e152acd993fac6658c81c844bc77a82e69f90645bf4599ecadf917f"
+    },
+    "crates/server-http/src/http/serve.rs::ingest_streaming_put_payload#1": {
+      "render_calls": [
+        "body_error",
+        "error_response"
+      ],
+      "tokens_sha256": "5571e9b3f234ab5a2866b6cc71acf79b4ed13df11b4a3630302a121f5b480b31"
+    },
+    "crates/server-http/src/http/serve.rs::is_scoped_buffered_get#1": {
+      "render_calls": [],
+      "tokens_sha256": "9d31ab177edda8d780d7f87169e7eaad88038f0646b6c2a469b5e2a4580666d5"
+    },
+    "crates/server-http/src/http/serve.rs::is_streaming_write_for_endpoint#1": {
+      "render_calls": [],
+      "tokens_sha256": "ba9d10fd2405ddc1a287ab4bdf4587186325a4d32d15ab7842597b425bae84fd"
+    },
+    "crates/server-http/src/http/serve.rs::response_to_hyper_with_request_body#1": {
+      "render_calls": [
+        "s3_response_to_hyper"
+      ],
+      "tokens_sha256": "ada16b15de2b581932017c37a897e72cfa7cb834489602ba176bfa0d347a67b0"
+    },
+    "crates/storage/src/cluster/core.rs::exhausted#1": {
+      "render_calls": [],
+      "tokens_sha256": "40faf30cef4a615d44a1be6b408ea93c0058de7117d66612a948aac3fd1b5be5"
+    },
+    "crates/storage/src/cluster/metadata_operations.rs::install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified#1": {
+      "render_calls": [],
+      "tokens_sha256": "d4ef9f558a6126b6988bd021a7daa1127118a2eba5e8bb7482c8e66cc36cb607"
+    },
+    "crates/storage/src/cluster/metadata_operations.rs::install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified_inner#1": {
+      "render_calls": [],
+      "tokens_sha256": "faa3e5faa77e120c946b1d4f9e39723c8eb7e50cf6dc240530e846ba402e41fd"
+    },
+    "crates/storage/src/cluster/payload_operations.rs::commit_direct_put_object_from_payload_shards_with_route_validation#1": {
+      "render_calls": [],
+      "tokens_sha256": "537bcd9c17b009bc31c6bf6ade9440e3e16504253c0c4178dcf21baa2065701b"
+    },
+    "crates/storage/src/cluster/payload_operations.rs::drain_pending_object_metadata_command_outcome_for_semantic_projection_with_work_budget#1": {
+      "render_calls": [],
+      "tokens_sha256": "40a1d9efe937d3f1afd3b84af3f2d7fc61c011d85cd130aca2832bd95aa49757"
+    },
+    "crates/storage/src/cluster/payload_operations.rs::finish_exact_pending_object_metadata_command_with_work_budget#1": {
+      "render_calls": [],
+      "tokens_sha256": "248f7fc57673b9a97369391ace608d67ce76d2e25e871b3eb80e2bd9a11f8a27"
+    },
+    "crates/storage/src/cluster/payload_operations.rs::wait_for_same_object_direct_put_recovery_with_work_budget#1": {
+      "render_calls": [],
+      "tokens_sha256": "05b3daa66b8f62e0a6141013c00d32a15ad4fa04e02e193f19f6dc8d85190eba"
+    },
+    "crates/storage/src/cluster/payload_operations.rs::wait_for_transferred_metadata_command_with_work_budget#1": {
+      "render_calls": [],
+      "tokens_sha256": "0df11629948855a9ff91429fe4d8600c2de105683efd384f6bbace0306e9cd5b"
+    },
+    "crates/storage/src/cluster/request_ops/metadata_commands.rs::classify_metadata_command_budget_exhaustion_with_route_mode#1": {
+      "render_calls": [],
+      "tokens_sha256": "71e853ec56fd26086a5468365a9ce2e97e9be951716986bb171f3cfcb5f1f696"
+    },
+    "crates/storage/src/cluster/request_ops/metadata_commands.rs::metadata_command_budget_exhaustion_outcome#1": {
+      "render_calls": [],
+      "tokens_sha256": "222cd24137fb42b82fefdf5e938de0baf1d357243b82977635a42b96e3ed7fce"
+    },
+    "crates/storage/src/cluster/request_ops/metadata_commands.rs::resolve_metadata_command_abandonment_observation#1": {
+      "render_calls": [],
+      "tokens_sha256": "ea3c18d2c880f9791dbe70a061768cce6c60dea4d9862bc8b29c1a70d332a6d3"
+    }
+  },
+  "module_tokens": {
+    "crates/auth/src/error.rs": "412fdae569e40905300b929861d72abf29a3bd046aa1d18154249d04062e9dd8",
+    "crates/server-core/src/error.rs": "3d58773a838c1d8f760dbabdca0b2d338908127b14b25f59d8d62cef01141d0e",
+    "crates/server-http/src/http/contracts/buffered.rs": "ef43e3c949562c754e717c092350a61fc2d247d08fab1b2d5ec47bff84b89e20",
+    "crates/server-http/src/http/contracts/execution.rs": "bb99910f20ada6c33c0c212a1e0020549939f49f45aa65cd9c2eca0a8a330213",
+    "crates/server-http/src/http/contracts/mapped.rs": "436d61e1c5f0802b1c716ea57ac197ab9db277de5b76843f34e944327feee22b",
+    "crates/server-http/src/http/contracts/mapped/conversion.rs": "153b668c59da731e410c1e56350c9908de451590add2697367cb17144be35527",
+    "crates/server-http/src/http/contracts/mapped/shape.rs": "77281303327b12ae4074ef308ca9dc74b379251dfb24e8f54a7e3e8f9bf0c757",
+    "crates/server-http/src/http/contracts/mod.rs": "1b2bf8d17fce6bd40e9c59ec4e827c6d97aafade7d01782c85772b6891df511e",
+    "crates/server-http/src/http/contracts/streaming.rs": "c10418815d8f303ccc656d62bab39b278d9c7c60574c7dd64721b864857e2063",
+    "crates/server-http/src/http/contracts/transport.rs": "f1a91a13c16205b31c7fdf28ddcdcf453b81bc7067c215fceafd646d604fa37c",
+    "crates/server-http/src/http/contracts/transport/tests.rs": "0ddfcd37bad95626cd19669bf3606694fe232ec67399813c3c37d8736ba161ac",
+    "crates/server-http/src/http/response.rs": "ca1186ecb25eddbc9a2d4bd365bc0d3a8a523af950486c330a744eea2010cc76",
+    "crates/server-http/src/http/xml.rs": "e93d7b92b454b709b10e286a3bad5655a307935781f85b16ebd18cd69ddc016e"
+  },
+  "protocol_routing_sources": [
+    "InvalidBucketName",
+    "InvalidRequest",
+    "InvalidURI",
+    "KeyTooLongError",
+    "MethodNotAllowed",
+    "PutMultipartUploadMethodNotAllowed"
+  ],
+  "schema": 1,
+  "source_selectors": {
+    "AuthError": {
+      "AccessDenied": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "DuplicateAuthorizationHeader": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "ExpiredSessionToken": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "ExpiredToken": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "IdentityProviderFailure": "not admitted here: consumed earlier or deferred outside this slice",
+      "InvalidCredentialScope": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "InvalidCredentialScopeRegion": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "InvalidCredentialScopeService": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "InvalidHeaderCredentialRegion": "not admitted here: consumed earlier or deferred outside this slice",
+      "InvalidHeaderCredentialService": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "InvalidQueryCredentialRegion": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "InvalidQueryCredentialService": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "InvalidQueryParam": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "MalformedAuth": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "MalformedAuthComponents": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "MalformedSignedHeaders": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "MissingAuth": "not admitted here: consumed earlier or deferred outside this slice",
+      "MissingQueryParam": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "MissingSignedHeader": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "MultipleAuthMechanisms": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "PresignedRequestExpired": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "RequestExpired": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "RequestNotYetValid": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "SessionTokenKeyRingUnavailable": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "SignatureMismatch": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "UnexpectedSecurityToken": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "UnknownAccessKey": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "UnsignedHeaders": "authentication selector referenced: checked owner/stage decide allowance; not coverage",
+      "UnsupportedAuthType": "authentication selector referenced: checked owner/stage decide allowance; not coverage"
+    },
+    "ServerError": {
+      "AccessControlListNotSupported": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "AccessDenied": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "AccountRegionalNamespaceHeaderRequiresSuffix": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "AnonymousApiAccessDenied": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "Auth": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "BadDigest": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "BadRequest": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "BlockPublicPolicyAccessDenied": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "BucketAlreadyExists": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "BucketAlreadyOwnedByYou": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "BucketListing": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "BucketNotEmpty": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "BucketNotFound": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "BucketSnapshotLoad": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "BucketWriteDrain": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "ChecksumDigestMismatch": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "CompleteMultipartChecksumHeaderInvalid": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "CompleteMultipartEmptyIfMatch": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "CompleteMultipartExpectedSizeHeaderInvalid": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "CompleteMultipartIfNoneMatchNotImplemented": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "CompleteMultipartMissingPartChecksum": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "CompleteMultipartTooManyParts": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "ConditionalRequestConflict": "rejected raw source: checked execution/evaluation or a later operation contract required",
+      "ContentMd5Mismatch": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "DeleteMarkerHit": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "DeleteObjectEmptyIfMatch": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "DeleteObjectsKeyTooLong": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "DirectPut": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "DuplicateChecksumHeader": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "Ec": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "EntityTooSmall": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "EvaluatedCondition": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "Execution": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "GlobalNamespaceHeaderRejectedForAccountRegionalBucket": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "HeadDeleteMarkerMethodNotAllowed": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "HeaderNotImplemented": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "IdentityProvider": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "IllegalVersioningConfiguration": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "IncompleteBody": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "IntegrityError": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InternalError": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidArgument": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidArgumentValue": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidBucketAclWithBlockPublicAccessError": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidBucketAclWithObjectOwnership": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidBucketName": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidBucketNamespace": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidBucketState": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidChunkSize": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidDigest": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidEncryptionAlgorithmError": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidManagedEncryptionReadHeader": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidPart": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidPartNumber": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidPartOrder": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidPolicyDocument": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidRange": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidRedirectLocation": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidRequest": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidRequestHostId": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidSseCustomerKeyMd5": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidTag": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidTaggingHeader": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidURI": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "InvalidUploadPartCopyNumber": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidUploadPartNumber": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "InvalidVersionId": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "KeyTooLongError": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "LifecycleMaintenance": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "LifecycleMutation": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MalformedChunkedBody": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MalformedPOSTRequest": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MalformedPolicy": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MalformedTrailerError": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MalformedXML": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MalformedXMLNoDecl": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MaxMessageLengthExceeded": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MetadataBlobError": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MetadataTooLarge": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MetadataTooLargeDetailed": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MethodNotAllowed": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MissingContentLength": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MissingNamespaceHeader": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MissingRequestBodyError": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MissingSseCustomerAlgorithm": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MissingSseCustomerKey": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MissingSseCustomerKeyMd5": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "MultipartCompletion": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "MultipartManagement": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "NoSuchBucketPolicy": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "NoSuchCorsConfiguration": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "NoSuchLifecycleConfiguration": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "NoSuchPublicAccessBlockConfiguration": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "NoSuchTagSet": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "NoSuchUpload": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "NotImplemented": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "NotModified": "rejected raw source: checked execution/evaluation or a later operation contract required",
+      "ObjectLockConfigurationNotFound": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "ObjectLockProtectedAccessDenied": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "ObjectMetadataListing": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "ObjectMetadataMutation": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "ObjectNotFound": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "ObjectRead": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "ObjectTooLarge": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "OperationAborted": "rejected raw source: checked execution/evaluation or a later operation contract required",
+      "OwnershipControlsNotFound": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "PostObjectHeaderAuthUnsupported": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "PostObjectNoAccessKeyPresented": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "PostPolicyAccessDenied": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "PostPolicyConditionAccessDenied": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "PreconditionFailed": "rejected raw source: checked execution/evaluation or a later operation contract required",
+      "PresignedStreamingContentSHA256Mismatch": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "PresignedStreamingIncompleteBody": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "PutMultipartUploadMethodNotAllowed": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "QueryParameterNotImplemented": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "RequestHeaderSectionTooLarge": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "ServerSideEncryptionConfigurationNotFound": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "SlowDown": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "SseCBlockedAccessDenied": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "Store": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "StreamUpload": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "UnexpectedContent": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "UnsupportedStreamingToken": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "UploadPartCopyInvalidRange": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "UploadPartCopyMissingUploadId": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "UploadPartCopyPreconditionFailed": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "UploadPartMissingUploadId": "deferred: not admitted by scoped Put/Get/Protocol contract",
+      "VersionNotFound": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "WrongRegion": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage",
+      "XAmzContentSHA256Mismatch": "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage"
+    }
+  }
+}
+```
+<!-- scoped-runtime-baseline:end -->
+
+#### Mechanical denominator deliverable (workspace-wide work continuing)
 
 The table is a reviewed worklist, **not yet a mechanically complete denominator**.
 Before reporting a coverage percentage or declaring inventory complete:

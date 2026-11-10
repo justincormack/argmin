@@ -3253,7 +3253,7 @@ impl StorageCluster {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn maybe_run_before_direct_put_abandoned_log_inspection_hook(
         &self,
         command: &MetadataCommandEnvelope,
@@ -3297,7 +3297,7 @@ impl StorageCluster {
         hook.map_or(Ok(()), |hook| hook())
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     fn maybe_run_before_direct_put_abandoned_log_inspection_hook(
         &self,
         _command: &MetadataCommandEnvelope,
@@ -5394,7 +5394,7 @@ impl StorageCluster {
         let mut work_budget = RequestWorkBudget::ending_at(deadline)
             .for_operation("metadata command terminal cleanup")
             .for_pg(pg_id);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if request_ops::maybe_run_metadata_command_terminal_slot_removal_hook(
             Arc::as_ptr(&self.local_map) as usize,
             command,
@@ -5421,7 +5421,7 @@ impl StorageCluster {
         work_budget: Option<&mut RequestWorkBudget>,
     ) -> Result<request_ops::PendingMetadataCommandTerminalCleanup, StoreError> {
         let _ = bucket;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if request_ops::maybe_run_metadata_command_terminal_slot_removal_hook(
             Arc::as_ptr(&self.local_map) as usize,
             command,
@@ -5451,7 +5451,7 @@ impl StorageCluster {
         execution_route.require_command(pg_id, command)?;
         execution_route.require_recovery_predecessor(pg_id)?;
         let _ = bucket;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if request_ops::maybe_run_metadata_command_terminal_slot_removal_hook(
             Arc::as_ptr(&self.local_map) as usize,
             command,
@@ -6770,7 +6770,7 @@ impl StorageCluster {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn test_install_before_direct_put_abandoned_log_inspection_hook(
         &self,
         hook: DirectPutAbandonedLogInspectionHook,

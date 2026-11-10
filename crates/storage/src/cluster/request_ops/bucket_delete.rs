@@ -3036,12 +3036,13 @@ impl super::StorageCluster {
                             Ok(()) => {}
                             Err(error @ BucketWriteDrainError::Store(
                                 StoreError::MetadataCommandContention {
-                                    context:
-                                        BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                    context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                } | StoreError::MetadataCommandRetryWorkExhausted {
+                                    context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT, ..
                                 },
                             )) => return Err(error),
                             Err(BucketWriteDrainError::Store(
-                                StoreError::MetadataCommandContention { .. },
+                                StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. },
                             )) => {
                                 super::sleep_after_metadata_contention_retry_for(
                                     "bucket_delete_begin",
@@ -3151,12 +3152,13 @@ impl super::StorageCluster {
                                 Ok(()) => {}
                                 Err(error @ BucketWriteDrainError::Store(
                                     StoreError::MetadataCommandContention {
-                                        context:
-                                            BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                        context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                    } | StoreError::MetadataCommandRetryWorkExhausted {
+                                        context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT, ..
                                     },
                                 )) => return Err(error),
                                 Err(BucketWriteDrainError::Store(
-                                    StoreError::MetadataCommandContention { .. },
+                                    StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. },
                                 )) => {
                                     super::sleep_after_metadata_contention_retry_for(
                                         "bucket_delete_begin",
@@ -3373,12 +3375,13 @@ impl super::StorageCluster {
                                 Ok(()) => {}
                                 Err(error @ BucketWriteDrainError::Store(
                                     StoreError::MetadataCommandContention {
-                                        context:
-                                            BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                        context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                    } | StoreError::MetadataCommandRetryWorkExhausted {
+                                        context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT, ..
                                     },
                                 )) => return Err(error),
                                 Err(BucketWriteDrainError::Store(
-                                    StoreError::MetadataCommandContention { .. },
+                                    StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. },
                                 )) => {
                                     super::sleep_after_metadata_contention_retry_for(
                                         "bucket_delete_begin",
@@ -3507,12 +3510,13 @@ impl super::StorageCluster {
                                 Ok(()) => {}
                                 Err(error @ BucketWriteDrainError::Store(
                                     StoreError::MetadataCommandContention {
-                                        context:
-                                            BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                        context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT,
+                                    } | StoreError::MetadataCommandRetryWorkExhausted {
+                                        context: BUCKET_DELETE_EXACT_BUCKET_DRAIN_BUDGET_EXHAUSTED_CONTEXT, ..
                                     },
                                 )) => return Err(error),
                                 Err(BucketWriteDrainError::Store(
-                                    StoreError::MetadataCommandContention { .. },
+                                    StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. },
                                 )) => {
                                     super::sleep_after_metadata_contention_retry_for(
                                         "bucket_delete_begin",
@@ -3957,6 +3961,7 @@ impl super::StorageCluster {
                     error,
                     BucketWriteDrainError::Store(
                         StoreError::MetadataCommandContention { .. }
+                            | StoreError::MetadataCommandRetryWorkExhausted { .. }
                             | StoreError::MetadataCommandOutcomeUnconfirmed { .. }
                     )
                 ) {
@@ -4165,6 +4170,7 @@ impl super::StorageCluster {
         match error {
             BucketWriteDrainError::Store(
                 StoreError::MetadataCommandContention { .. }
+                | StoreError::MetadataCommandRetryWorkExhausted { .. }
                 | StoreError::MetadataCommandOutcomeUnconfirmed { .. }
                 | StoreError::PgNotActive { .. }
                 | StoreError::RouteMapExpired { .. }

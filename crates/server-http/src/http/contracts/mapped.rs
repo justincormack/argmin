@@ -1,0 +1,593 @@
+// Copyright The Argmin Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The sealed result of selecting a wire identity. Neither HTTP helpers nor
+//! renderers can manufacture an identity, substitute its source, or move it to
+//! another operation/stage. The original error outlives serialization.
+
+use super::*;
+use crate::http::ErrorDiagnostic;
+
+mod conversion;
+mod shape;
+pub(super) use conversion::failed as conversion_failed;
+use conversion::ConversionContext;
+pub(in crate::http) use conversion::ConversionFailure;
+use shape::{PayloadBinding, ResponseShape};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channel {
+    OrdinaryXml,
+    EmptyNotModified,
+    AbortStream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Identity {
+    ExecutionPressure,
+    ConditionalConflict,
+    ExecutionInternal,
+    CredentialRegion,
+    BucketRegion,
+    Auth(AuthIdentity),
+    PreconditionFailed,
+    WriteSubjectMissing,
+    NotModified,
+    Xml(XmlIdentity),
+    InvariantInternal,
+    CommittedReadFailure,
+    CommittedWorkerFailure,
+    ConversionInternal,
+}
+
+// Every admitted raw XML source has an explicit identity. In particular there
+// is no catch-all ServerError identity and no legacy contention projection.
+macro_rules! source_identities {
+    ($identity:ident, $selector:ident, $source:ty; $($name:ident => $pattern:pat),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum $identity { $($name),+ }
+
+        fn $selector(error: &$source) -> Option<$identity> {
+            match error {
+                $($pattern => Some($identity::$name),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+source_identities! {
+    XmlIdentity, xml_identity, ServerError;
+    ObjectNotFound => ServerError::ObjectNotFound { .. },
+    VersionNotFound => ServerError::VersionNotFound { .. },
+    DeleteMarkerHit => ServerError::DeleteMarkerHit { .. },
+    InvalidRange => ServerError::InvalidRange { .. },
+    InvalidPartNumber => ServerError::InvalidPartNumber { .. },
+    InvalidChunkSize => ServerError::InvalidChunkSize { .. },
+    AccessDenied => ServerError::AccessDenied,
+    SseCBlocked => ServerError::SseCBlockedAccessDenied { .. },
+    ObjectLockProtected => ServerError::ObjectLockProtectedAccessDenied,
+    AclNotSupported => ServerError::AccessControlListNotSupported,
+    BucketNotFound => ServerError::BucketNotFound { .. },
+    InvalidRequest => ServerError::InvalidRequest { .. },
+    InvalidRequestHostId => ServerError::InvalidRequestHostId { .. },
+    InvalidArgument => ServerError::InvalidArgument { .. },
+    InvalidArgumentValue => ServerError::InvalidArgumentValue { .. },
+    InvalidManagedEncryptionReadHeader => ServerError::InvalidManagedEncryptionReadHeader { .. },
+    InvalidVersionId => ServerError::InvalidVersionId { .. },
+    DuplicateChecksumHeader => ServerError::DuplicateChecksumHeader { .. },
+    InvalidRedirectLocation => ServerError::InvalidRedirectLocation { .. },
+    InvalidTag => ServerError::InvalidTag { .. },
+    InvalidTaggingHeader => ServerError::InvalidTaggingHeader { .. },
+    InvalidSseCustomerKeyMd5 => ServerError::InvalidSseCustomerKeyMd5,
+    MissingSseCustomerAlgorithm => ServerError::MissingSseCustomerAlgorithm,
+    MissingSseCustomerKey => ServerError::MissingSseCustomerKey,
+    MissingSseCustomerKeyMd5 => ServerError::MissingSseCustomerKeyMd5,
+    InvalidEncryptionAlgorithm => ServerError::InvalidEncryptionAlgorithmError { .. },
+    MetadataTooLarge => ServerError::MetadataTooLarge,
+    MetadataTooLargeDetailed => ServerError::MetadataTooLargeDetailed { .. },
+    RequestHeaderSectionTooLarge => ServerError::RequestHeaderSectionTooLarge,
+    MissingContentLength => ServerError::MissingContentLength,
+    BadDigest => ServerError::BadDigest,
+    ContentMd5Mismatch => ServerError::ContentMd5Mismatch,
+    ChecksumDigestMismatch => ServerError::ChecksumDigestMismatch { .. },
+    InvalidDigest => ServerError::InvalidDigest,
+    ContentSha256Mismatch => ServerError::XAmzContentSHA256Mismatch { .. },
+    NotImplemented => ServerError::NotImplemented { .. },
+    HeaderNotImplemented => ServerError::HeaderNotImplemented { .. },
+    QueryParameterNotImplemented => ServerError::QueryParameterNotImplemented { .. },
+    ObjectTooLarge => ServerError::ObjectTooLarge { .. },
+    MalformedChunkedBody => ServerError::MalformedChunkedBody { .. },
+    IncompleteBody => ServerError::IncompleteBody,
+    PresignedStreamingIncompleteBody => ServerError::PresignedStreamingIncompleteBody { .. },
+    PresignedStreamingContentSha256Mismatch => ServerError::PresignedStreamingContentSHA256Mismatch { .. },
+    MalformedTrailer => ServerError::MalformedTrailerError { .. },
+    UnsupportedStreamingToken => ServerError::UnsupportedStreamingToken { .. },
+    StoreInternal => ServerError::Store(_),
+    BucketSnapshotInternal => ServerError::BucketSnapshotLoad(_),
+    ObjectReadInternal => ServerError::ObjectRead(_),
+    StreamUploadInternal => ServerError::StreamUpload(_),
+    DirectPutInternal => ServerError::DirectPut(_),
+    ErasureCodingInternal => ServerError::Ec(_),
+    MetadataBlobInternal => ServerError::MetadataBlobError { .. },
+    Internal => ServerError::InternalError { .. },
+    Integrity => ServerError::IntegrityError { .. },
+    IdentityProvider => ServerError::IdentityProvider(_),
+    ProtocolAdmissionPressure => ServerError::SlowDown,
+    ProtocolInvalidBucket => ServerError::InvalidBucketName { .. },
+    ProtocolInvalidUri => ServerError::InvalidURI { .. },
+    ProtocolKeyTooLong => ServerError::KeyTooLongError { .. },
+    ProtocolMethodNotAllowed => ServerError::MethodNotAllowed,
+    ProtocolMultipartMethodNotAllowed => ServerError::PutMultipartUploadMethodNotAllowed,
+    ProtocolBodyTooLarge => ServerError::MaxMessageLengthExceeded { .. },
+}
+
+// MissingAuth is consumed into the anonymous principal. Header credential
+// region and identity-provider failures have distinct owners/projections in
+// authenticate_with_payload_check_for_service. They are
+// deliberately not generic Auth pass-through identities here.
+source_identities! {
+    AuthIdentity, auth_identity, auth::AuthError;
+    MalformedAuthorization => auth::AuthError::MalformedAuth,
+    MalformedAuthorizationComponents => auth::AuthError::MalformedAuthComponents,
+    MalformedSignedHeaders => auth::AuthError::MalformedSignedHeaders,
+    UnsupportedAuthorization => auth::AuthError::UnsupportedAuthType,
+    MissingQueryParameter => auth::AuthError::MissingQueryParam { .. },
+    InvalidQueryParameter => auth::AuthError::InvalidQueryParam { .. },
+    QueryCredentialRegion => auth::AuthError::InvalidQueryCredentialRegion { .. },
+    QueryCredentialService => auth::AuthError::InvalidQueryCredentialService { .. },
+    HeaderCredentialService => auth::AuthError::InvalidHeaderCredentialService { .. },
+    CredentialScope => auth::AuthError::InvalidCredentialScope { .. },
+    CredentialScopeRegion => auth::AuthError::InvalidCredentialScopeRegion { .. },
+    CredentialScopeService => auth::AuthError::InvalidCredentialScopeService { .. },
+    UnknownAccessKey => auth::AuthError::UnknownAccessKey { .. },
+    SessionTokenKeyRingUnavailable => auth::AuthError::SessionTokenKeyRingUnavailable,
+    DuplicateAuthorization => auth::AuthError::DuplicateAuthorizationHeader,
+    MultipleMechanisms => auth::AuthError::MultipleAuthMechanisms { .. },
+    AccessDenied => auth::AuthError::AccessDenied,
+    SignatureMismatchWithDiagnostics => auth::AuthError::SignatureMismatch { diagnostics: Some(_) },
+    SignatureMismatchWithoutDiagnostics => auth::AuthError::SignatureMismatch { diagnostics: None },
+    UnexpectedToken => auth::AuthError::UnexpectedSecurityToken { .. },
+    ExpiredToken => auth::AuthError::ExpiredToken,
+    ExpiredSessionToken => auth::AuthError::ExpiredSessionToken { .. },
+    MissingSignedHeader => auth::AuthError::MissingSignedHeader { .. },
+    RequestExpired => auth::AuthError::RequestExpired,
+    PresignedRequestExpired => auth::AuthError::PresignedRequestExpired { .. },
+    RequestNotYetValid => auth::AuthError::RequestNotYetValid { .. },
+    UnsignedHeaders => auth::AuthError::UnsignedHeaders { .. },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum InvariantPolicy {
+    Panic,
+    FailClosed,
+}
+
+impl InvariantPolicy {
+    const fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Panic
+        } else {
+            Self::FailClosed
+        }
+    }
+}
+
+/// Immutable, owned mapping evidence, retained by the response and its workers.
+/// All fields and constructors are private to this mapping boundary.
+pub(in crate::http) struct MappedFailure {
+    source: Arc<ServerError>,
+    payload: PayloadBinding,
+    _worker_panic: Option<super::super::OutgoingWorkerPanic>,
+    _conversion: Option<ConversionContext>,
+    _admission_failure: Option<super::AdmissionFailure>,
+    _request_worker: Option<Arc<tokio::task::JoinError>>,
+    stage: Stage,
+    identity: Identity,
+    channel: Channel,
+    wire_ids: WireResponseIds,
+    diagnostic: super::super::response::ErrorDiagnostic,
+    // Release the source/diagnostic before the context's admission owner.
+    contract: Arc<Contract>,
+    // Last: notify only after source, worker payload and admission owners drop.
+    #[cfg(test)]
+    _release: Option<super::testing::MappedRelease>,
+}
+
+#[cfg(test)]
+pub(in crate::http) struct Observation {
+    pub(in crate::http) phase: &'static str,
+    pub(in crate::http) profile: String,
+    pub(in crate::http) stage: String,
+    pub(in crate::http) identity: String,
+    pub(in crate::http) channel: String,
+    pub(in crate::http) wire_status: u16,
+    pub(in crate::http) source_code: &'static str,
+    pub(in crate::http) evaluation_matches: bool,
+    pub(in crate::http) source: std::sync::Weak<ServerError>,
+    pub(in crate::http) conversion_source: Option<std::sync::Weak<ConversionFailure>>,
+    pub(in crate::http) admission_failure: Option<&'static str>,
+    pub(in crate::http) request_worker: Option<std::sync::Weak<tokio::task::JoinError>>,
+}
+
+impl MappedFailure {
+    pub(in crate::http) fn diagnostic(&self) -> &ErrorDiagnostic {
+        &self.diagnostic
+    }
+    #[cfg(test)]
+    pub(in crate::http) fn test_observation(&self) -> Observation {
+        Observation {
+            phase: "mapped",
+            profile: format!("{:?}", self.contract.profile),
+            stage: format!("{:?}", self.stage),
+            identity: format!("{:?}", self.identity),
+            channel: format!("{:?}", self.channel),
+            wire_status: self.diagnostic.status_code,
+            source_code: self.source.s3_error_code(),
+            evaluation_matches: matches!(self.source.as_ref(), ServerError::EvaluatedCondition(evaluation) if self.contract.matches_evaluation(evaluation)),
+            source: Arc::downgrade(&self.source),
+            request_worker: self._request_worker.as_ref().map(Arc::downgrade),
+            admission_failure: self
+                ._admission_failure
+                .as_ref()
+                .map(super::AdmissionFailure::label),
+            conversion_source: self
+                ._conversion
+                .as_ref()
+                .map(|context| Arc::downgrade(&context._source)),
+        }
+    }
+
+    pub(in crate::http) fn is_xml(&self) -> bool {
+        self.channel == Channel::OrdinaryXml
+    }
+
+    pub(in crate::http) fn observe(&self, outcome: &'static str) {
+        #[cfg(test)]
+        {
+            let mut observation = self.test_observation();
+            observation.phase = outcome;
+            super::testing::lifecycle(self.wire_ids.host_id(), observation);
+        }
+        let _ = observability::event(
+            super::super::TRACE_TARGET,
+            "mapped_error_lifetime",
+            Some(format_args!(
+                "request_id={} profile={:?} stage={:?} identity={:?} channel={:?} status={} cause_label={} outcome={outcome}",
+                self.wire_ids.request_id(), self.contract.profile, self.stage,
+                self.identity, self.channel, self.diagnostic.status_code,
+                self.source.diagnostic_cause_label(),
+            )),
+        );
+    }
+}
+
+fn select(authority: &Authority, source: &ServerError) -> Option<Identity> {
+    if !authority.contract.permits(authority.stage, source) {
+        return None;
+    }
+    Some(match source {
+        ServerError::Execution(failure) => match failure.cause() {
+            ExecutionCause::Pressure => Identity::ExecutionPressure,
+            ExecutionCause::ConditionalConflict => Identity::ConditionalConflict,
+            ExecutionCause::OutcomeUnconfirmed
+            | ExecutionCause::RecoveryPending
+            | ExecutionCause::InternalFailure => Identity::ExecutionInternal,
+        },
+        ServerError::WrongRegion { .. } => match authority.stage {
+            Stage::Authentication => Identity::CredentialRegion,
+            Stage::Admission => Identity::BucketRegion,
+            _ => return None,
+        },
+        ServerError::Auth(error) => Identity::Auth(auth_identity(error)?),
+        ServerError::EvaluatedCondition(evaluation) => {
+            if evaluation.missing_write_subject().is_some() {
+                Identity::WriteSubjectMissing
+            } else if evaluation.precondition_name().is_some() {
+                Identity::PreconditionFailed
+            } else {
+                Identity::NotModified
+            }
+        }
+        _ => Identity::Xml(xml_identity(source)?),
+    })
+}
+
+/// Post-handoff failures have an abort channel, never a replacement document.
+/// The worker owns the failure variant; this constructor chooses the immutable
+/// identity and retains even an opaque panic payload through transport teardown.
+pub(super) fn aborted(
+    signal: &super::transport::CommitSignal,
+    failure: super::super::ReadWorkerFailure,
+    status: u16,
+    wire_ids: WireResponseIds,
+) -> Arc<MappedFailure> {
+    use super::super::ReadWorkerFailure;
+    let (source, worker_panic, identity) = match failure {
+        ReadWorkerFailure::Read(source) => (source, None, Identity::CommittedReadFailure),
+        ReadWorkerFailure::Panic(payload) => (
+            ServerError::InternalError {
+                reason: "response read worker panicked".to_string(),
+            },
+            Some(payload),
+            Identity::CommittedWorkerFailure,
+        ),
+        ReadWorkerFailure::Terminated => (
+            ServerError::InternalError {
+                reason: "response read worker terminated without a terminal outcome".to_string(),
+            },
+            None,
+            Identity::CommittedWorkerFailure,
+        ),
+    };
+    let diagnostic = ErrorDiagnostic {
+        status_code: status,
+        error_code: source.s3_error_code(),
+        cause_label: source.diagnostic_cause_label(),
+        cause_chain: source.diagnostic_cause_chain(),
+    };
+    let mapped = Arc::new(MappedFailure {
+        source: Arc::new(source),
+        payload: PayloadBinding::Abort,
+        _worker_panic: worker_panic,
+        _conversion: None,
+        _admission_failure: None,
+        _request_worker: None,
+        #[cfg(test)]
+        _release: super::testing::take_mapped_release(wire_ids.host_id()),
+        stage: Stage::CommittedBody,
+        identity,
+        channel: Channel::AbortStream,
+        wire_ids,
+        diagnostic,
+        contract: Arc::clone(&signal.contract),
+    });
+    #[cfg(test)]
+    super::testing::mapped_created(mapped.wire_ids.host_id(), mapped.test_observation());
+    mapped.observe("body_aborted");
+    mapped
+}
+
+pub(super) fn render(
+    authority: &Authority,
+    source: Arc<ServerError>,
+    wire_ids: &WireResponseIds,
+) -> S3Response {
+    #[cfg(test)]
+    let source = if authority.stage == Stage::Execution {
+        super::testing::take_execution_source(wire_ids.host_id()).unwrap_or(source)
+    } else {
+        source
+    };
+    render_with_policy(
+        authority,
+        source,
+        wire_ids,
+        policy_for(wire_ids),
+        None,
+        None,
+    )
+}
+
+fn policy_for(wire_ids: &WireResponseIds) -> InvariantPolicy {
+    let policy = InvariantPolicy::current();
+    #[cfg(test)]
+    let policy = if super::testing::production_policy(wire_ids.host_id()) {
+        InvariantPolicy::FailClosed
+    } else {
+        policy
+    };
+    let _ = wire_ids;
+    policy
+}
+
+pub(super) fn admission_failed(
+    authority: &Authority,
+    failure: super::AdmissionFailure,
+    wire_ids: &WireResponseIds,
+) -> S3Response {
+    render_with_policy(
+        authority,
+        Arc::new(ServerError::SlowDown),
+        wire_ids,
+        InvariantPolicy::current(),
+        Some(failure),
+        None,
+    )
+}
+
+pub(super) fn worker_failed(
+    contract: &Arc<Contract>,
+    failure: tokio::task::JoinError,
+    wire_ids: &WireResponseIds,
+) -> S3Response {
+    render_with_policy(
+        &contract.authority(Stage::Worker),
+        Arc::new(ServerError::InternalError {
+            reason: "request worker failed".to_string(),
+        }),
+        wire_ids,
+        policy_for(wire_ids),
+        None,
+        Some(Arc::new(failure)),
+    )
+}
+
+fn invariant(
+    authority: &Authority,
+    source: &ServerError,
+    policy: InvariantPolicy,
+    reason: &'static str,
+) -> Identity {
+    let _ = observability::event(
+        super::super::TRACE_TARGET,
+        "error_contract_invariant",
+        Some(format_args!(
+            "profile={:?} stage={:?} code={} cause_label={} reason={reason}",
+            authority.contract.profile,
+            authority.stage,
+            source.s3_error_code(),
+            source.diagnostic_cause_label(),
+        )),
+    );
+    assert!(
+        matches!(policy, InvariantPolicy::FailClosed),
+        "error contract rejected {:?} at {:?}: {} ({reason})",
+        authority.contract.profile,
+        authority.stage,
+        source.s3_error_code()
+    );
+    Identity::InvariantInternal
+}
+
+fn render_with_policy(
+    authority: &Authority,
+    source: Arc<ServerError>,
+    wire_ids: &WireResponseIds,
+    policy: InvariantPolicy,
+    admission_failure: Option<super::AdmissionFailure>,
+    request_worker: Option<Arc<tokio::task::JoinError>>,
+) -> S3Response {
+    let mut identity = select(authority, &source)
+        .unwrap_or_else(|| invariant(authority, &source, policy, "disallowed_identity"));
+    let mut response = match (identity, source.as_ref()) {
+        (
+            Identity::ExecutionPressure
+            | Identity::ConditionalConflict
+            | Identity::ExecutionInternal,
+            ServerError::Execution(failure),
+        ) => execution::render_scoped(failure, &authority.contract.resource, wire_ids),
+        (Identity::NotModified, ServerError::EvaluatedCondition(evaluation)) => {
+            let (etag, last_modified) = evaluation
+                .not_modified()
+                .expect("selected not-modified evaluation");
+            S3Response::not_modified(etag, last_modified)
+        }
+        (Identity::PreconditionFailed, ServerError::EvaluatedCondition(evaluation)) => {
+            S3Response::precondition_failed_with_ids(
+                evaluation
+                    .precondition_name()
+                    .expect("selected false precondition"),
+                wire_ids,
+            )
+        }
+        (Identity::WriteSubjectMissing, ServerError::EvaluatedCondition(evaluation)) => {
+            let (bucket, key) = evaluation
+                .missing_write_subject()
+                .expect("selected missing If-Match subject");
+            S3Response::error_with_ids(
+                &ServerError::ObjectNotFound {
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                },
+                &authority.contract.resource,
+                wire_ids,
+            )
+        }
+        (Identity::InvariantInternal, _) => S3Response::error_with_ids(
+            &ServerError::InternalError {
+                reason: "disallowed stage-bound S3 error".to_string(),
+            },
+            &authority.contract.resource,
+            wire_ids,
+        ),
+        (
+            Identity::Xml(_)
+            | Identity::Auth(_)
+            | Identity::CredentialRegion
+            | Identity::BucketRegion,
+            error,
+        ) => S3Response::error_with_ids(error, &authority.contract.resource, wire_ids),
+        _ => unreachable!("sealed identity and immutable source disagree"),
+    };
+    // XML serialization has already completed. Do not introduce a fallible
+    // read worker merely to obtain chunked framing for these known bytes.
+    if identity != Identity::NotModified {
+        match response
+            .stream
+            .as_mut()
+            .map(|stream| stream.take_buffered_bytes())
+        {
+            Some(Some(bytes)) => {
+                response.body = bytes;
+                response.stream = None;
+            }
+            Some(None) => {
+                identity = invariant(authority, &source, policy, "fallible_xml_document");
+                let (body, diagnostic) = super::conversion_error_document(wire_ids);
+                response.status_code = 500;
+                response.headers =
+                    vec![("Content-Type".to_string(), "application/xml".to_string())];
+                response.body = body;
+                response.stream = None;
+                response.error_diagnostic = Some(diagnostic);
+                response.include_wire_ids = true;
+            }
+            None => {}
+        }
+    }
+    if identity == Identity::Xml(XmlIdentity::DeleteMarkerHit) {
+        response
+            .headers
+            .push(("x-amz-delete-marker".to_string(), "true".to_string()));
+    }
+    let mut diagnostic = response.error_diagnostic.clone().unwrap_or_else(|| {
+        super::super::response::ErrorDiagnostic {
+            status_code: response.status_code,
+            error_code: source.s3_error_code(),
+            cause_label: source.diagnostic_cause_label(),
+            cause_chain: source.diagnostic_cause_chain(),
+        }
+    });
+    diagnostic.cause_label = source.diagnostic_cause_label();
+    diagnostic.cause_chain = if identity == Identity::InvariantInternal {
+        format!(
+            "error_contract_invariant>{}",
+            source.diagnostic_cause_chain()
+        )
+    } else {
+        source.diagnostic_cause_chain()
+    };
+    if let Some(failure) = admission_failure.as_ref() {
+        diagnostic.cause_label = "request_admission_exhausted";
+        diagnostic.cause_chain = format!("request_admission>{}", failure.label());
+    }
+    if let Some(failure) = request_worker.as_ref() {
+        diagnostic.cause_label = "request_worker_failed";
+        diagnostic.cause_chain = if failure.is_panic() {
+            "request_worker>panic"
+        } else {
+            "request_worker>cancelled"
+        }
+        .to_string();
+    }
+    if response.error_diagnostic.is_some() {
+        response.error_diagnostic = Some(diagnostic.clone());
+    }
+    let mapped = Arc::new(MappedFailure {
+        contract: Arc::clone(&authority.contract),
+        source,
+        payload: PayloadBinding::Buffered(ResponseShape::capture(&response)),
+        _worker_panic: None,
+        _conversion: None,
+        _admission_failure: admission_failure,
+        _request_worker: request_worker,
+        #[cfg(test)]
+        _release: super::testing::take_mapped_release(wire_ids.host_id()),
+        stage: authority.stage,
+        identity,
+        channel: if identity == Identity::NotModified {
+            Channel::EmptyNotModified
+        } else {
+            Channel::OrdinaryXml
+        },
+        wire_ids: wire_ids.clone(),
+        diagnostic,
+    });
+    #[cfg(test)]
+    super::testing::mapped_created(wire_ids.host_id(), mapped.test_observation());
+    mapped.observe("selected");
+    response.contract = Some(Arc::clone(&authority.contract));
+    response.mapped_failure = Some(mapped);
+    response
+}

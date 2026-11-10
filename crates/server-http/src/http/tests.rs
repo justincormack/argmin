@@ -110,7 +110,28 @@ mod tests {
         }
     }
 
-    fn setup_frontend(dir: &std::path::Path) -> HttpFrontend {
+    pub(super) fn setup_scoped_worker_object(frontend: &HttpFrontend, payload: &[u8]) -> S3Request {
+        create_sigv4_test_bucket(&frontend.coordinator, "contract-bucket", false);
+        frontend.coordinator.put_object(&crate::coordinator::PutObjectRequest {
+            object: crate::coordinator::ObjectRequest::new(
+                parse_bucket_name("contract-bucket").unwrap(), parse_object_key("key").unwrap(),
+                crate::coordinator::test_helpers::requester(TEST_SIGV4_ACCESS_KEY), None,
+            ),
+            data: payload, metadata: &MetadataBlob::new(),
+            system_metadata: &server_core::system_metadata::SystemMetadata::EMPTY,
+            tags: None, cond: &crate::conditional::WriteCondition::default(),
+            acl: crate::coordinator::PutObjectAcl::None.into(),
+            policy_context: crate::coordinator::PutObjectPolicyContext::default(),
+            object_lock: s3_types::ObjectLockState::default(),
+            encryption: crate::coordinator::WriteEncryptionRequest::none(),
+        }).unwrap();
+        signed_v4_req_for_path_with_credentials(
+            http::Method::GET, "/contract-bucket/key", b"", Vec::new(),
+            TEST_SIGV4_ACCESS_KEY, &SecretKey::new(TEST_SIGV4_SECRET.to_string()), None,
+        )
+    }
+
+    pub(super) fn setup_frontend(dir: &std::path::Path) -> HttpFrontend {
         setup_frontend_with_sse_s3(dir)
     }
 
@@ -1189,6 +1210,8 @@ mod tests {
                 stream: None,
                 error_diagnostic: None,
                 include_wire_ids: true,
+                contract: None,
+                mapped_failure: None,
             };
             apply_response_overrides(&mut resp, &req);
             assert_eq!(find_header(&resp, header_name), Some(expected));
@@ -1235,6 +1258,8 @@ mod tests {
                 stream: None,
                 error_diagnostic: None,
                 include_wire_ids: true,
+                contract: None,
+                mapped_failure: None,
             };
             if header_name == "Content-Type" {
                 resp.headers.push((
@@ -1247,9 +1272,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn s3_response_to_hyper_invalid_header_returns_internal_error() {
+    #[tokio::test]
+    async fn s3_response_to_hyper_invalid_header_returns_internal_error() {
         let mut resp = S3Response {
+            contract: None,
+            mapped_failure: None,
             status_code: 200,
             headers: Vec::new(),
             body: Vec::new(),
@@ -1276,6 +1303,15 @@ mod tests {
             ),
         );
         assert_eq!(hyper_resp.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(hyper_resp.headers()[http::header::CONTENT_TYPE], "application/xml");
+        assert_eq!(hyper_resp.headers()[http::header::SERVER], "AmazonS3");
+        assert!(!hyper_resp.headers().contains_key(http::header::CONTENT_LENGTH));
+        assert_eq!(hyper_resp.body().size_hint().exact(), None);
+        let request_id = hyper_resp.headers()["x-amz-request-id"].to_str().unwrap().to_string();
+        let body = http_body_util::BodyExt::collect(hyper_resp.into_body()).await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message><Resource></Resource><RequestId>{request_id}</RequestId></Error>"
+        ).as_bytes());
     }
 
     #[test]
@@ -1293,6 +1329,8 @@ mod tests {
 
         let response = s3_response_to_hyper(
             S3Response {
+                contract: None,
+                mapped_failure: None,
                 status_code: 200,
                 headers: Vec::new(),
                 body: b"ok".to_vec(),
@@ -1324,6 +1362,8 @@ mod tests {
     #[test]
     fn s3_response_to_hyper_invalid_header_records_diagnostic_before_panic() {
         let mut resp = S3Response {
+            contract: None,
+            mapped_failure: None,
             status_code: 200,
             headers: Vec::new(),
             body: Vec::new(),
@@ -1383,7 +1423,7 @@ mod tests {
             .contains("error_code=InternalError"));
         assert!(request_error_record
             .detail
-            .contains("cause_label=internal_error"));
+            .contains("cause_label=response_conversion_failed"));
         assert!(!request_error_record.detail.contains("secret-bucket"));
         assert!(!request_error_record.detail.contains("secret-key"));
         assert!(!request_error_record.detail.contains("secret"));
@@ -1401,10 +1441,10 @@ mod tests {
         assert!(cause_chain_record.detail.contains("sigv4_query=true"));
         assert!(cause_chain_record
             .detail
-            .contains("cause_label=internal_error"));
+            .contains("cause_label=response_conversion_failed"));
         assert!(cause_chain_record
             .detail
-            .contains("cause_chain=\"server_error>internal_error\""));
+            .contains("cause_chain=\"response_conversion>invalid_response_header_value\""));
         assert!(!cause_chain_record.detail.contains("secret-bucket"));
         assert!(!cause_chain_record.detail.contains("secret-key"));
         assert!(!cause_chain_record.detail.contains("secret"));
@@ -1413,6 +1453,8 @@ mod tests {
     #[test]
     fn s3_response_to_hyper_panics_on_500_when_enabled() {
         let resp = S3Response {
+            contract: None,
+            mapped_failure: None,
             status_code: 500,
             headers: Vec::new(),
             body: b"<Error><Code>InternalError</Code></Error>".to_vec(),
@@ -1453,6 +1495,8 @@ mod tests {
     #[test]
     fn s3_response_to_hyper_deduplicates_content_length() {
         let resp = S3Response {
+            contract: None,
+            mapped_failure: None,
             status_code: 200,
             headers: vec![
                 ("Content-Length".to_string(), "5".to_string()),
@@ -1518,6 +1562,8 @@ mod tests {
     #[test]
     fn s3_response_to_hyper_injects_request_and_host_headers() {
         let resp = S3Response {
+            contract: None,
+            mapped_failure: None,
             status_code: 200,
             headers: Vec::new(),
             body: Vec::new(),

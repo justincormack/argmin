@@ -204,7 +204,13 @@ impl Coordinator {
             storage::StreamUploadFailureKind::SnapshotReinspectionConflict
             | storage::StreamUploadFailureKind::ResourceExhausted
             | storage::StreamUploadFailureKind::MetadataCommandContention
-            | storage::StreamUploadFailureKind::RetryableConvergence => ServerError::SlowDown,
+            | storage::StreamUploadFailureKind::RetryableConvergence => {
+                ServerError::put_stream_failure(
+                    "",
+                    &crate::conditional::WriteCondition::None,
+                    error,
+                )
+            }
             storage::StreamUploadFailureKind::NoSuchUpload => {
                 let Some(upload_id) = error.no_such_upload_id() else {
                     return ServerError::StreamUpload(error);
@@ -558,33 +564,35 @@ impl Coordinator {
         let mut stale_snapshot_retry_deadline = None;
         let mut terminal_reauthorization_only = false;
         'retry_stale_commit_snapshot: loop {
-            let authorized =
-                match self.authorize_complete_multipart_upload_on_admitted_route(admission, req) {
-                    Ok(authorized) => authorized,
-                    Err(ServerError::SlowDown) if terminal_reauthorization_only => {
-                        // If the terminal probe itself cannot inspect an upload that remains under
-                        // metadata-command contention, preserve CompleteMultipartUpload's specific
-                        // concurrent-operation outcome instead of exposing generic throttling.
-                        return Err(ServerError::OperationAborted);
-                    }
-                    Err(ServerError::SlowDown)
-                        if stale_snapshot_retry_deadline.is_some_and(|deadline| {
+            let authorized = match self
+                .authorize_complete_multipart_upload_on_admitted_route(admission, req)
+            {
+                Ok(authorized) => authorized,
+                Err(error) if error.is_slow_down() && terminal_reauthorization_only => {
+                    // If the terminal probe itself cannot inspect an upload that remains under
+                    // metadata-command contention, preserve CompleteMultipartUpload's specific
+                    // concurrent-operation outcome instead of exposing generic throttling.
+                    return Err(ServerError::OperationAborted);
+                }
+                Err(error)
+                    if error.is_slow_down()
+                        && stale_snapshot_retry_deadline.is_some_and(|deadline| {
                             multipart_complete_stale_snapshot_retry_now(
                                 req.upload.bucket_name(),
                                 req.upload.key(),
                             ) < deadline
                         }) =>
-                    {
-                        // The operation which invalidated the commit snapshot can still own the
-                        // metadata route while this request begins its fresh pass. Keep the whole
-                        // retry bounded by the original absolute deadline.
-                        continue 'retry_stale_commit_snapshot;
-                    }
-                    Err(ServerError::SlowDown) if stale_snapshot_retry_deadline.is_some() => {
-                        return Err(ServerError::OperationAborted);
-                    }
-                    Err(error) => return Err(error),
-                };
+                {
+                    // The operation which invalidated the commit snapshot can still own the
+                    // metadata route while this request begins its fresh pass. Keep the whole
+                    // retry bounded by the original absolute deadline.
+                    continue 'retry_stale_commit_snapshot;
+                }
+                Err(error) if error.is_slow_down() && stale_snapshot_retry_deadline.is_some() => {
+                    return Err(ServerError::OperationAborted);
+                }
+                Err(error) => return Err(error),
+            };
             if terminal_reauthorization_only
                 && matches!(
                     &authorized,

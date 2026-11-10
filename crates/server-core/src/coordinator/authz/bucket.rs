@@ -119,13 +119,13 @@ impl Coordinator {
             Self::requester_can_bucket_owner_account_admin,
         ) {
             Ok(bucket) => bucket,
-            Err(ServerError::SlowDown) => {
+            Err(error) if error.is_slow_down() => {
                 if let Some(authorized) =
                     self.authorize_delete_bucket_from_active_attempt_snapshot(admission, req)?
                 {
                     return Ok(authorized);
                 }
-                return Err(ServerError::SlowDown);
+                return Err(error);
             }
             Err(ServerError::BucketNotFound { name }) => {
                 if let Some(authorized) =
@@ -160,7 +160,7 @@ impl Coordinator {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let error = BucketHandleLoader::map_bucket_snapshot_error(error);
-                if matches!(error, ServerError::SlowDown) {
+                if error.is_slow_down() {
                     return Err(error);
                 }
                 return Ok(None);

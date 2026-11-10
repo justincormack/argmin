@@ -481,7 +481,11 @@ impl RequestWorkBudget {
         self.started.checked_add(self.budget).unwrap_or(self.started)
     }
 
-    #[cfg(test)]
+    fn work_exhausted(&self) -> bool {
+        self.started.elapsed() >= self.budget || self.max_attempts.is_some_and(|limit| self.attempts >= limit)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn expire_for_test(&mut self) {
         self.started = Instant::now()
             .checked_sub(self.budget)
@@ -494,27 +498,40 @@ impl RequestWorkBudget {
         self.budget = budget;
     }
 
+    fn exhausted(&self, context: &'static str) -> StoreError {
+        self.emit_budget_exhausted(context);
+        StoreError::MetadataCommandRetryWorkExhausted {
+            context,
+            publication: crate::PutPublicationKnowledge::Unspecified,
+            observed_put_mutation: false,
+            observation: None,
+        }
+    }
+
     fn check(&mut self, context: &'static str) -> Result<(), StoreError> {
         if self.started.elapsed() >= self.budget
-            || self
-                .max_attempts
-                .is_some_and(|max_attempts| self.attempts >= max_attempts)
+            || self.max_attempts.is_some_and(|max_attempts| self.attempts >= max_attempts)
         {
-            self.emit_budget_exhausted(context);
-            return Err(StoreError::MetadataCommandContention { context });
+            return Err(self.exhausted(context));
         }
         self.attempts += 1;
         Ok(())
     }
 
+    /// Revalidate time within an already admitted attempt without charging a
+    /// second attempt. The owner loop remains responsible for retry counting.
+    fn check_deadline(&self, context: &'static str) -> Result<(), StoreError> {
+        if self.started.elapsed() >= self.budget {
+            return Err(self.exhausted(context));
+        }
+        Ok(())
+    }
+
     fn sleep_after_contention(&mut self, context: &'static str) -> Result<(), StoreError> {
         if self.started.elapsed() >= self.budget
-            || self
-                .max_attempts
-                .is_some_and(|max_attempts| self.attempts >= max_attempts)
+            || self.max_attempts.is_some_and(|max_attempts| self.attempts >= max_attempts)
         {
-            self.emit_budget_exhausted(context);
-            return Err(StoreError::MetadataCommandContention { context });
+            return Err(self.exhausted(context));
         }
         self.contention_retries = self.contention_retries.saturating_add(1);
         let cap = metadata_contention_backoff_cap(self.contention_retries);
@@ -1001,6 +1018,7 @@ fn object_pg_action_error_to_bucket_snapshot_error(
                 source: std::io::Error::other("stale stream finalize snapshot"),
             })
         }
+        ObjectPgActionError::ObservedPutMutationConflict { .. } => BucketSnapshotLoadError::Store(StoreError::Io { context: "unexpected PutObject conflict in bucket snapshot operation", source: std::io::Error::other("observed object mutation") }),
         ObjectPgActionError::SnapshotReinspectionConflict => {
             BucketSnapshotLoadError::Store(StoreError::Io {
                 context: "object PG action failed during bucket snapshot operation",
@@ -1148,7 +1166,7 @@ type StreamAppendCommandIdAllocatedHook = Arc<dyn Fn(MetadataCommandId) + Send +
 type ObjectMetadataReservationAcquiredHook =
     Arc<dyn Fn() -> Result<(), ObjectPgActionError> + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 type DirectPutAbandonedLogInspectionHook =
     Arc<dyn Fn(&MetadataCommandEnvelope) -> Result<(), BucketSnapshotLoadError> + Send + Sync>;
 
@@ -1200,7 +1218,7 @@ struct StorageClusterTestHooks {
     after_direct_put_snapshot_loaded: Option<DirectPutDeadlineExpiryHook>,
     #[cfg(test)]
     after_direct_put_action: Option<DirectPutDeadlineExpiryHook>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     before_direct_put_abandoned_log_inspection: Option<DirectPutAbandonedLogInspectionHook>,
     #[cfg(test)]
     expire_direct_put_budget_after_abandonment_observation:
@@ -1279,7 +1297,7 @@ pub(crate) struct DirectPutActionHookGuard {
     hooks: Arc<Mutex<StorageClusterTestHooks>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct DirectPutAbandonedLogInspectionHookGuard {
     hooks: Arc<Mutex<StorageClusterTestHooks>>,
 }
@@ -1455,13 +1473,11 @@ impl Drop for DirectPutActionHookGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for DirectPutAbandonedLogInspectionHookGuard {
     fn drop(&mut self) {
-        self.hooks
-            .lock()
-            .unwrap()
-            .before_direct_put_abandoned_log_inspection = None;
+        let removed = self.hooks.lock().unwrap().before_direct_put_abandoned_log_inspection.take();
+        drop(removed);
     }
 }
 

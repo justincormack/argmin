@@ -1759,7 +1759,7 @@ impl StorageCluster {
                         "partial pending object metadata convergence budget exhausted",
                     ) {
                         return Err(unrelated_pending_object_metadata_drain_error(match error {
-                            StoreError::MetadataCommandContention { .. } => {
+                            StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. } => {
                                 let id = command.id();
                                 ObjectPgActionError::Store(
                                     StoreError::MetadataCommandIrrevocableConvergencePending {
@@ -4847,6 +4847,18 @@ impl StorageCluster {
         let mut payload_ownership = DirectPutPayloadOwnership::Caller;
         let mut generation_reservation_released = false;
         let mut caller_payload_deleted = false;
+        let mut previous_candidate_identity: Option<PutObjectMutationIdentity> = None;
+        let mut mutation_conflict_seen = false;
+        macro_rules! observe_direct_put_snapshot_mutation {
+            ($snapshot:expr) => {{
+                let identity = PutObjectMutationIdentity::from_object($snapshot.current.as_ref());
+                let own_generation = matches!(identity, PutObjectMutationIdentity::Live(_, generation) if generation == req.generation_id);
+                if !own_generation && previous_candidate_identity.is_some_and(|previous| previous != identity) {
+                    mutation_conflict_seen = true;
+                }
+                identity
+            }};
+        }
         macro_rules! release_caller_bucket_write_proof_if_unowned {
             () => {{
                 if !bucket_write_proof_command_owned {
@@ -4900,11 +4912,47 @@ impl StorageCluster {
         let mut work_budget = RequestWorkBudget::new(DIRECT_PUT_METADATA_RETRY_BUDGET, None)
             .for_operation("commit_direct_put_metadata")
             .for_pg(pg_id);
+        // Invoked only at the existing publication-excluded snapshot exits.
+        // A deadline is pressure; a positively observed competing publication
+        // survives failed reinspection. A bare optimistic miss proves neither.
+        macro_rules! direct_put_snapshot_failure {
+            () => {{
+                let work_exhausted = work_budget.work_exhausted();
+                if mutation_conflict_seen {
+                    ObjectPgActionError::ObservedPutMutationConflict { work_exhausted }
+                } else if work_exhausted {
+                    ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted { context: "direct PUT snapshot reinspection work exhausted", publication: crate::PutPublicationKnowledge::PublicationExcluded, observed_put_mutation: false, observation: None })
+                } else {
+                    ObjectPgActionError::SnapshotReinspectionConflict
+                }
+            }};
+        }
+        // A generic work budget cannot know whose publication it waited for.
+        // Only this owner may establish exclusion, after successful caller-owned
+        // cleanup; never overwrite uncertainty or durable-command ownership.
+        macro_rules! direct_put_prepublication_error {
+            ($error:expr) => {{
+                let mut error = $error;
+                if matches!(payload_ownership, DirectPutPayloadOwnership::Caller) {
+                    if let ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted { publication, observed_put_mutation, .. }) = &mut error {
+                        if *publication == crate::PutPublicationKnowledge::Unspecified {
+                            *publication = crate::PutPublicationKnowledge::PublicationExcluded;
+                        }
+                        if *publication == crate::PutPublicationKnowledge::PublicationExcluded {
+                            *observed_put_mutation |= mutation_conflict_seen;
+                        }
+                    }
+                }
+                error
+            }};
+        }
         macro_rules! check_direct_put_work_before_command_ownership {
             ($context:literal) => {{
+                #[cfg(any(test, feature = "test-hooks"))]
+                retry_test_control::limit_direct_put_retry_work(self, DirectPutRetryWorkTestPoint::LoopCheck, &mut work_budget);
                 if let Err(error) = work_budget.check($context) {
                     cleanup_direct_put_attempt_before_command_ownership!();
-                    return Err(ObjectPgActionError::Store(error));
+                    return Err(direct_put_prepublication_error!(ObjectPgActionError::Store(error)));
                 }
             }};
         }
@@ -4912,16 +4960,39 @@ impl StorageCluster {
             () => {{
                 if Instant::now() >= work_budget.deadline() {
                     cleanup_direct_put_attempt_before_command_ownership!();
-                    return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                    return Err(direct_put_snapshot_failure!());
                 }
             }};
         }
         macro_rules! sleep_direct_put_before_command_ownership_after_contention {
-            ($context:literal) => {{
+            ($context:literal) => { sleep_direct_put_before_command_ownership_after_contention!(None, $context); };
+            ($observation:expr, $context:literal) => {{
+                #[cfg(any(test, feature = "test-hooks"))]
+                retry_test_control::limit_direct_put_retry_work(self, DirectPutRetryWorkTestPoint::Contention, &mut work_budget);
                 if let Err(error) = work_budget.sleep_after_contention($context) {
                     cleanup_direct_put_attempt_before_command_ownership!();
-                    return Err(ObjectPgActionError::Store(error));
+                    let observation: Option<ObjectPgActionError> = $observation;
+                    let error = if let Some(observation) = observation {
+                        direct_put_exhausted_retry_with_observation!(error, observation)
+                    } else {
+                        direct_put_prepublication_error!(ObjectPgActionError::Store(error))
+                    };
+                    return Err(error);
                 }
+            }};
+        }
+        // Call only after owner cleanup. A contender's uncertain outcome is
+        // diagnostic context, not knowledge about publication of our payload.
+        macro_rules! direct_put_exhausted_retry_with_observation {
+            ($exhausted:expr, $observation:expr) => {{
+                let mut exhausted = $exhausted;
+                if let StoreError::MetadataCommandRetryWorkExhausted { publication, observation, .. } = &mut exhausted {
+                    *observation = Some(Box::new(crate::error::MetadataRetryObservation::new($observation)));
+                    if matches!(payload_ownership, DirectPutPayloadOwnership::DurableCommand) && *publication == crate::PutPublicationKnowledge::Unspecified {
+                        *publication = crate::PutPublicationKnowledge::RecoveryOwned;
+                    }
+                }
+                direct_put_prepublication_error!(ObjectPgActionError::Store(exhausted))
             }};
         }
         macro_rules! retry_direct_put_observation_before_command_ownership {
@@ -4933,19 +5004,28 @@ impl StorageCluster {
                 );
                 if !pending_subject_conflict
                     && request_ops::object_pg_action_error_is_retryable_command_observation(&error)
-                    && work_budget.sleep_after_contention($context).is_ok()
                 {
-                    continue;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    retry_test_control::limit_direct_put_retry_work(self, DirectPutRetryWorkTestPoint::Observation, &mut work_budget);
+                    match work_budget.sleep_after_contention($context) {
+                        Ok(()) => continue,
+                        Err(exhausted) => {
+                            cleanup_direct_put_attempt_before_command_ownership!();
+                            return Err(direct_put_exhausted_retry_with_observation!(exhausted, error));
+                        }
+                    }
                 }
                 cleanup_direct_put_attempt_before_command_ownership!();
-                return Err(error);
+                return Err(direct_put_prepublication_error!(error));
             }};
         }
         macro_rules! retry_direct_put_pending_drain_error {
             ($error:ident, $context:literal) => {{
-                if work_budget.sleep_after_contention($context).is_err() {
+                #[cfg(any(test, feature = "test-hooks"))]
+                retry_test_control::limit_direct_put_retry_work(self, DirectPutRetryWorkTestPoint::PendingDrain, &mut work_budget);
+                if let Err(exhausted) = work_budget.sleep_after_contention($context) {
                     cleanup_direct_put_attempt_before_command_ownership!();
-                    return Err(direct_put_uninstalled_pending_drain_error($error));
+                    return Err(direct_put_exhausted_retry_with_observation!(exhausted, $error));
                 }
                 continue;
             }};
@@ -5015,7 +5095,7 @@ impl StorageCluster {
                     .is_err()
                 {
                     cleanup_abandoned_direct_put_attempt!();
-                    return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                    return Err(direct_put_snapshot_failure!());
                 }
                 let snapshot = match direct_put_metadata_route
                     .load_direct_put_commit_snapshot_until(
@@ -5027,7 +5107,7 @@ impl StorageCluster {
                     Err(error) => {
                         cleanup_abandoned_direct_put_attempt!();
                         if error.is_operation_deadline_exhaustion() {
-                            return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                            return Err(direct_put_snapshot_failure!());
                         }
                         return Err(error);
                     }
@@ -5035,19 +5115,20 @@ impl StorageCluster {
                 if let Some(outcome) = Self::committed_direct_put_retry_outcome(req, &snapshot)? {
                     return Ok(Ok(outcome));
                 }
+                observe_direct_put_snapshot_mutation!(&snapshot);
                 #[cfg(test)]
                 request_ops::maybe_run_before_snapshot_reinspection_action_hook(
                     self.metadata_command_apply_test_hook_scope_id(),
                 );
                 if Instant::now() >= reinspection_deadline {
                     cleanup_abandoned_direct_put_attempt!();
-                    return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                    return Err(direct_put_snapshot_failure!());
                 }
                 let action_result = action(snapshot.auth_snapshot);
                 cleanup_abandoned_direct_put_attempt!();
                 match action_result {
                     Err(error) => return Ok(Err(error)),
-                    Ok(()) => return Err(ObjectPgActionError::SnapshotReinspectionConflict),
+                    Ok(()) => return Err(direct_put_snapshot_failure!()),
                 }
             }};
         }
@@ -5084,7 +5165,7 @@ impl StorageCluster {
                     )
                 {
                     cleanup_direct_put_attempt_before_command_ownership!();
-                    return Err(error);
+                    return Err(direct_put_prepublication_error!(error));
                 }
                 snapshot_retry_phase.require_snapshot_reinspection();
             }};
@@ -5097,7 +5178,7 @@ impl StorageCluster {
                     &mut work_budget,
                 ) {
                     cleanup_direct_put_attempt_before_command_ownership!();
-                    return Err(error);
+                    return Err(direct_put_prepublication_error!(error));
                 }
             }};
         }
@@ -5174,7 +5255,7 @@ impl StorageCluster {
                 };
                 let Some(command) = pending_command
                 else {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if let Err(error) = request_ops::maybe_run_direct_put_snapshot_read_hook(
                         self.metadata_command_apply_test_hook_scope_id(),
                     ) {
@@ -5208,11 +5289,15 @@ impl StorageCluster {
                     {
                         return Ok(Ok(outcome));
                     }
+                    let current_identity = observe_direct_put_snapshot_mutation!(&snapshot);
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if retry_test_control::put_workflow_action(self, PutWorkflowTestPoint::DirectSnapshotLoaded) { work_budget.expire_for_test(); }
                     #[cfg(test)]
                     self.maybe_expire_direct_put_budget_after_snapshot_load(&mut work_budget);
                     reject_expired_direct_put_snapshot_before_command_ownership!();
                     match action(snapshot.auth_snapshot.clone()) {
                         Ok(()) => {
+                            previous_candidate_identity = Some(current_identity);
                             #[cfg(test)]
                             self.maybe_expire_direct_put_budget_after_action(&mut work_budget);
                             reject_expired_direct_put_snapshot_before_command_ownership!();
@@ -5276,6 +5361,11 @@ impl StorageCluster {
                         VersionId::Null
                     };
                     reject_expired_direct_put_snapshot_before_command_ownership!();
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        retry_test_control::observe_direct_put_candidate(self, req, version_id);
+                        let _ = retry_test_control::put_workflow_action(self, PutWorkflowTestPoint::DirectBeforeBuild);
+                    }
                     if let Err(error) = self.maybe_run_before_direct_put_command_id_hook() {
                         retry_direct_put_observation_before_command_ownership!(
                             error,
@@ -5334,9 +5424,9 @@ impl StorageCluster {
                             work_budget.deadline(),
                         ) {
                         Ok(command) => command,
-                        Err(ObjectPgActionError::StaleDirectPutCommitSnapshot) => {
+                        Err(error @ ObjectPgActionError::StaleDirectPutCommitSnapshot) => {
                             sleep_direct_put_before_command_ownership_after_contention!(
-                                "direct PUT stale snapshot retry budget exhausted"
+                                Some(error), "direct PUT stale snapshot retry budget exhausted"
                             );
                             continue;
                         }
@@ -5408,7 +5498,7 @@ impl StorageCluster {
                                 }
                                 Err(error) => {
                                     cleanup_direct_put_attempt_before_command_ownership!();
-                                    return Err(error);
+                                    return Err(direct_put_prepublication_error!(error));
                                 }
                             }
                             sleep_direct_put_before_command_ownership_after_contention!(
@@ -5516,6 +5606,9 @@ impl StorageCluster {
                     Ok(
                         request_ops::MetadataCommandAbandonmentObservation::PublishedPendingRecovery,
                     ) if is_same_object_direct_put => {
+                        // Publication may predate our evaluated snapshot. It is
+                        // not itself evidence that this subject changed; compare
+                        // actual current-object observations on reinspection.
                         // A different direct PUT for this object has crossed its publication
                         // boundary. Reinspect the object even while that command retains the
                         // bucket's pending slot so conditional requests project the winner's
@@ -5535,7 +5628,7 @@ impl StorageCluster {
                     Err(error) => {
                         let error = bucket_snapshot_error_to_object_pg_action_error(error);
                         cleanup_direct_put_attempt_before_command_ownership!();
-                        return Err(error);
+                        return Err(direct_put_prepublication_error!(error));
                     }
                 };
                 if has_abandoned_log {
@@ -5622,7 +5715,7 @@ impl StorageCluster {
                         }
                         Err(error) => {
                             cleanup_direct_put_attempt_before_command_ownership!();
-                            return Err(error);
+                            return Err(direct_put_prepublication_error!(error));
                         }
                     }
                     sleep_direct_put_before_command_ownership_after_contention!(
@@ -5634,14 +5727,14 @@ impl StorageCluster {
                     break (command, DirectPutPreparation::MatchingPending);
                 }
                 if is_same_object_direct_put {
-                    match self
+                    let contender_outcome = self
                         .drain_pending_object_metadata_command_outcome_for_semantic_projection_with_work_budget(
                             publisher,
                             pg_id,
                             &command,
                             &mut work_budget,
-                        )
-                    {
+                        );
+                    match contender_outcome {
                         Ok(
                             PendingMetadataCommandOutcome::Applied
                             | PendingMetadataCommandOutcome::PublishedPendingRecovery
@@ -5682,7 +5775,7 @@ impl StorageCluster {
                                 );
                             }
                             cleanup_direct_put_attempt_before_command_ownership!();
-                            return Err(error);
+                            return Err(direct_put_prepublication_error!(error));
                         }
                     }
                 } else if let Err(error) = self
@@ -5710,7 +5803,7 @@ impl StorageCluster {
                         );
                     }
                     cleanup_direct_put_attempt_before_command_ownership!();
-                    return Err(error);
+                    return Err(direct_put_prepublication_error!(error));
                 }
                 sleep_direct_put_before_command_ownership_after_contention!(
                     "direct PUT unrelated pending drain retry budget exhausted"
@@ -5810,6 +5903,10 @@ impl StorageCluster {
                                 )
                             };
                             if retryable {
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                if !install_may_have_applied {
+                                    retry_test_control::limit_direct_put_retry_work(self, DirectPutRetryWorkTestPoint::PendingInstall, &mut work_budget);
+                                }
                                 match work_budget.sleep_after_contention(
                                     "direct PUT pending install drain retry budget exhausted",
                                 ) {
@@ -5835,7 +5932,7 @@ impl StorageCluster {
                                                     payload_ownership =
                                                         DirectPutPayloadOwnership::Caller;
                                                     cleanup_direct_put_attempt_before_command_ownership!();
-                                                    return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                                                    return Err(direct_put_snapshot_failure!());
                                                 }
                                                 finish_direct_put_after_safe_abandonment!();
                                             }
@@ -5852,7 +5949,10 @@ impl StorageCluster {
                                             }
                                         }
                                     }
-                                    Err(_) => {}
+                                    Err(budget_error) => {
+                                        cleanup_direct_put_attempt_before_command_ownership!();
+                                        return Err(direct_put_exhausted_retry_with_observation!(budget_error, error));
+                                    }
                                 }
                             }
                             if install_may_have_applied {

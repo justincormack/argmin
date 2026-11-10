@@ -1,9 +1,28 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+//! HTTP request/response adapters. Runtime failure authority and mapped evidence
+//! are private capabilities, not caller-selected operation/stage tuples.
+//!
+//! External consumers cannot mint a stage:
+//! ```compile_fail,E0603
+//! use server_http::http::contracts::Stage;
+//! let _ = Stage::Execution;
+//! ```
+//! Nor construct the authority or sealed mapped envelope:
+//! ```compile_fail,E0603
+//! use server_http::http::contracts::Authority;
+//! let _ = Authority {};
+//! ```
+//! ```compile_fail,E0603
+//! use server_http::http::contracts::MappedFailure;
+//! let _ = MappedFailure {};
+//! ```
+
 /// HTTP frontend: parses requests, authenticates, dispatches to coordinator.
 pub mod chunked;
 pub mod conditional;
+mod contracts;
 pub mod multipart;
 pub mod operation;
 pub mod request;
@@ -686,10 +705,29 @@ enum S3HyperBodyState {
     Streaming(StreamingHyperBodyState),
 }
 
+struct OutgoingWorkerPanic {
+    // Any panic payload may be Send but not Sync. Keep the original opaque
+    // payload owned, without exposing it in client XML or diagnostic text.
+    _payload: std::sync::Mutex<Box<dyn std::any::Any + Send>>,
+}
+impl std::fmt::Debug for OutgoingWorkerPanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutgoingWorkerPanic(..)")
+    }
+}
+
+enum ReadWorkerFailure {
+    Read(ServerError),
+    Panic(OutgoingWorkerPanic),
+    Terminated,
+}
+
 struct StreamingHyperBodyState {
-    rx: mpsc::Receiver<Result<Bytes, ServerError>>,
+    // A terminal Ok(None) is explicit: sender disappearance is not EOF.
+    rx: mpsc::Receiver<Result<Option<(Bytes, bool)>, ReadWorkerFailure>>,
     resume_worker_after_first_frame: Option<std::sync::mpsc::Sender<()>>,
     first_frame_returned: bool,
+    terminal: bool,
 }
 
 #[derive(Clone)]
@@ -725,6 +763,8 @@ impl ResponseTraceMeta {
 
 struct ResponseBodyTrace {
     meta: ResponseTraceMeta,
+    contract: Option<Arc<contracts::Contract>>,
+    mapped_failure: Option<Arc<contracts::MappedFailure>>,
     status_code: u16,
     body_len: u64,
     bytes_sent: u64,
@@ -736,6 +776,8 @@ impl ResponseBodyTrace {
     fn new(meta: ResponseTraceMeta, status_code: u16, body_len: u64, streaming: bool) -> Self {
         Self {
             meta,
+            contract: None,
+            mapped_failure: None,
             status_code,
             body_len,
             bytes_sent: 0,
@@ -788,6 +830,14 @@ impl ResponseBodyTrace {
             return;
         }
         self.terminal_event_emitted = true;
+        #[cfg(test)]
+        contracts::testing::completed(
+            &self.meta.host_id,
+            contracts::testing::CompletionObservation::Body {
+                status: self.status_code,
+                outcome,
+            },
+        );
         self.emit_slow_request_if_needed(outcome, None);
         let _ = observability::emit_request_finish(
             &self.meta.context,
@@ -836,112 +886,271 @@ impl ResponseBodyTrace {
 
 pub struct S3HyperBody {
     state: S3HyperBodyState,
+    commit_signal: Option<Arc<contracts::transport::CommitSignal>>,
     trace: Option<ResponseBodyTrace>,
-    _inflight_requests_guard: Option<observability::InflightRequestsGuard>,
-    _permit: Option<OwnedSemaphorePermit>,
-    // An early response can be produced before Hyper has consumed the request
-    // body. Keep that body alive through response delivery: dropping it first
-    // can make Hyper finish the connection after sending only the headers.
-    _unread_request_body: Option<Incoming>,
+    lifetime: Arc<ResponseLifetime>,
 }
 
+// One indivisible resource: clones neither recount the request nor separate
+// accounting from capacity. Drop accounting before waking a new permit owner.
+#[derive(Clone)]
 pub(crate) struct HttpRequestAdmission {
-    permit: OwnedSemaphorePermit,
-    inflight_requests_guard: observability::InflightRequestsGuard,
+    _inner: Arc<HttpRequestAdmissionInner>,
+}
+
+struct HttpRequestAdmissionInner {
+    _inflight_requests_guard: observability::InflightRequestsGuard,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl std::fmt::Debug for HttpRequestAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRequestAdmission")
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpRequestAdmission {
     pub(crate) fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
-            permit,
-            inflight_requests_guard: observability::inflight_requests_guard(),
+            _inner: Arc::new(HttpRequestAdmissionInner {
+                _inflight_requests_guard: observability::inflight_requests_guard(),
+                _permit: permit,
+            }),
         }
     }
+}
 
-    fn into_parts(
-        self,
-    ) -> (
-        Option<OwnedSemaphorePermit>,
-        Option<observability::InflightRequestsGuard>,
-    ) {
-        (Some(self.permit), Some(self.inflight_requests_guard))
+// Shared by body, synchronous reader, and actual transport. Returning the last
+// frame to Hyper is not delivery: retain diagnostics, unread Incoming, and
+// admission until the transport flushes the final framing or is cancelled.
+struct ResponseLifetime {
+    mapped_failure: std::sync::Mutex<Option<Arc<contracts::MappedFailure>>>,
+    unread_request_body: std::sync::Mutex<Option<Incoming>>,
+    meta: ResponseTraceMeta,
+    status_code: u16,
+    source_complete: std::sync::atomic::AtomicBool,
+    head_suppressed: std::sync::atomic::AtomicBool,
+    contract: Option<Arc<contracts::Contract>>,
+    _admission: Option<HttpRequestAdmission>,
+}
+
+impl ResponseLifetime {
+    fn new(
+        admission: Option<HttpRequestAdmission>,
+        trace: &ResponseBodyTrace,
+        complete: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            mapped_failure: std::sync::Mutex::new(trace.mapped_failure.clone()),
+            unread_request_body: std::sync::Mutex::new(None),
+            meta: trace.meta.clone(),
+            status_code: trace.status_code,
+            source_complete: std::sync::atomic::AtomicBool::new(complete),
+            head_suppressed: std::sync::atomic::AtomicBool::new(false),
+            contract: trace.contract.clone(),
+            _admission: admission,
+        })
+    }
+
+    fn suppress_for_head(&self) {
+        self.head_suppressed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_head_suppressed(&self) -> bool {
+        self.head_suppressed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn source_completed(&self) {
+        self.source_complete
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_source_complete(&self) -> bool {
+        self.source_complete
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn transport_finished(&self, committed: bool, completed: bool) {
+        let _trace = observability::AttachedTrace::new(self.meta.context.clone());
+        contracts::observe_transport(
+            self.contract.as_ref(),
+            self.status_code,
+            committed,
+            completed,
+            self.is_source_complete(),
+            self.is_head_suppressed(),
+        );
+        #[cfg(test)]
+        contracts::testing::completed(
+            &self.meta.host_id,
+            contracts::testing::CompletionObservation::Transport {
+                status: self.status_code,
+                committed,
+                completed,
+                source_complete: self.is_source_complete(),
+                suppressed_head: self.is_head_suppressed(),
+            },
+        );
+        let mapped = self
+            .mapped_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(mapped) = mapped {
+            mapped.observe(if completed {
+                "transport_flushed"
+            } else {
+                "transport_cancelled"
+            });
+        }
     }
 }
 
 impl S3HyperBody {
     fn buffered(
         body: Vec<u8>,
-        permit: Option<OwnedSemaphorePermit>,
-        inflight_requests_guard: Option<observability::InflightRequestsGuard>,
+        admission: Option<HttpRequestAdmission>,
         trace: ResponseBodyTrace,
     ) -> Self {
+        let lifetime = ResponseLifetime::new(admission, &trace, body.is_empty());
         Self {
             state: S3HyperBodyState::Buffered(Some(Bytes::from(body))),
+            commit_signal: None,
             trace: Some(trace),
-            _inflight_requests_guard: inflight_requests_guard,
-            _permit: permit,
-            _unread_request_body: None,
+            lifetime,
         }
     }
 
     fn streaming(
         body: crate::coordinator::ReadHandle,
-        permit: Option<OwnedSemaphorePermit>,
-        inflight_requests_guard: Option<observability::InflightRequestsGuard>,
+        admission: Option<HttpRequestAdmission>,
         read_chunk_size: usize,
         trace: ResponseBodyTrace,
+        first_read: Option<contracts::FirstRead>,
     ) -> Self {
         let worker_trace = trace.worker_context();
+        #[cfg(test)]
+        let worker_host = trace.meta.host_id.clone();
+        let empty_complete = first_read
+            .as_ref()
+            .is_some_and(contracts::FirstRead::empty_complete);
+        let lifetime = ResponseLifetime::new(admission, &trace, empty_complete);
+        let worker_lifetime = Arc::clone(&lifetime);
         let (tx, rx) = mpsc::channel(2);
         let (resume_worker_tx, resume_worker_rx) = std::sync::mpsc::channel();
+        let (commit_signal, resume_worker_after_first_frame) =
+            match (trace.contract.as_ref(), first_read.is_some()) {
+                (Some(contract), true) => (
+                    Some(contracts::transport::CommitSignal::new(
+                        Arc::clone(contract),
+                        resume_worker_tx,
+                    )),
+                    None,
+                ),
+                _ => (None, Some(resume_worker_tx)),
+            };
         tokio::task::spawn_blocking(move || {
-            let _trace = observability::AttachedTrace::new(worker_trace);
-            observability::trace_scope!(
-                TRACE_TARGET,
-                "S3HyperBody::streaming",
-                "read_chunk_size={}",
-                read_chunk_size
-            );
-            let mut body = body;
-            let mut first_frame = true;
-            loop {
-                match body.next_chunk(read_chunk_size) {
-                    Ok(Some(chunk)) => {
-                        if tx.blocking_send(Ok(Bytes::from_owner(chunk))).is_err() {
-                            break;
+            // The same lifetime survives cancellation during synchronous I/O.
+            let _lifetime = worker_lifetime;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut first_read = first_read;
+                let _trace = observability::AttachedTrace::new(worker_trace);
+                observability::trace_scope!(
+                    TRACE_TARGET,
+                    "S3HyperBody::streaming",
+                    "read_chunk_size={}",
+                    read_chunk_size
+                );
+                let mut body = body;
+                let mut first_frame = true;
+                loop {
+                    let next = match first_read.take() {
+                        Some(first) => Ok(first.into_outcome()),
+                        None => {
+                            #[cfg(test)]
+                            contracts::testing::before_outgoing_read(&worker_host);
+                            body.next_chunk(read_chunk_size)
+                                .map(|chunk| (chunk, body.is_complete()))
                         }
-                        if first_frame {
-                            first_frame = false;
-                            if resume_worker_rx.recv().is_err() {
+                    }
+                    .and_then(|(chunk, complete)| {
+                        if !complete && chunk.as_ref().is_none_or(|chunk| chunk.as_ref().is_empty())
+                        {
+                            Err(ServerError::InternalError {
+                                reason: "outgoing worker made no progress without verified EOF"
+                                    .to_string(),
+                            })
+                        } else {
+                            Ok((chunk, complete))
+                        }
+                    });
+                    match next {
+                        Ok((Some(chunk), complete)) => {
+                            if tx
+                                .blocking_send(Ok(Some((Bytes::from_owner(chunk), complete))))
+                                .is_err()
+                            {
                                 break;
                             }
+                            if complete {
+                                break;
+                            }
+                            if first_frame {
+                                first_frame = false;
+                                if resume_worker_rx.recv().is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok((None, _)) => {
+                            let _ = tx.blocking_send(Ok(None));
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(ReadWorkerFailure::Read(err)));
+                            break;
                         }
                     }
-                    Ok(None) => break,
-                    Err(err) => {
-                        let _ = tx.blocking_send(Err(err));
-                        break;
-                    }
                 }
+            }));
+            if let Err(payload) = outcome {
+                let _ = tx.blocking_send(Err(ReadWorkerFailure::Panic(OutgoingWorkerPanic {
+                    _payload: std::sync::Mutex::new(payload),
+                })));
             }
+            drop(_lifetime);
+            #[cfg(test)]
+            contracts::testing::outgoing_worker_finished(&worker_host);
         });
 
         Self {
             state: S3HyperBodyState::Streaming(StreamingHyperBodyState {
                 rx,
-                resume_worker_after_first_frame: Some(resume_worker_tx),
+                resume_worker_after_first_frame,
                 first_frame_returned: false,
+                terminal: empty_complete,
             }),
+            commit_signal,
             trace: Some(trace),
-            _inflight_requests_guard: inflight_requests_guard,
-            _permit: permit,
-            _unread_request_body: None,
+            lifetime,
         }
     }
 
+    fn commit_signal(&self) -> Option<Arc<contracts::transport::CommitSignal>> {
+        self.commit_signal.clone()
+    }
+
     pub(crate) fn retain_unread_request_body(&mut self, body: Incoming) {
-        debug_assert!(self._unread_request_body.is_none());
-        self._unread_request_body = Some(body);
+        let mut unread = self
+            .lifetime
+            .unread_request_body
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        debug_assert!(unread.is_none());
+        *unread = Some(body);
     }
 }
 
@@ -954,15 +1163,23 @@ impl Body for S3HyperBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if this.lifetime.is_head_suppressed() {
+            if let Some(trace) = this.trace.as_mut() {
+                trace.emit_finish("head_suppressed");
+            }
+            return Poll::Ready(None);
+        }
         match &mut this.state {
             S3HyperBodyState::Buffered(bytes) => match bytes.take() {
                 Some(bytes) if !bytes.is_empty() => {
+                    this.lifetime.source_completed();
                     if let Some(trace) = this.trace.as_mut() {
                         trace.record_bytes(bytes.len());
                     }
                     Poll::Ready(Some(Ok(Frame::data(bytes))))
                 }
                 _ => {
+                    this.lifetime.source_completed();
                     if let Some(trace) = this.trace.as_mut() {
                         trace.emit_finish("complete");
                     }
@@ -970,32 +1187,91 @@ impl Body for S3HyperBody {
                 }
             },
             S3HyperBodyState::Streaming(streaming) => {
+                if streaming.terminal {
+                    return Poll::Ready(None);
+                }
                 if streaming.first_frame_returned {
                     if let Some(resume) = streaming.resume_worker_after_first_frame.take() {
                         let _ = resume.send(());
                     }
                 }
-                match Pin::new(&mut streaming.rx).poll_recv(cx) {
-                    Poll::Ready(Some(Ok(bytes))) => {
+                let message = match Pin::new(&mut streaming.rx).poll_recv(cx) {
+                    Poll::Ready(None) => {
+                        let _ = observability::event(
+                            TRACE_TARGET,
+                            "response_worker_terminated",
+                            Some(format_args!("terminal_outcome=missing")),
+                        );
+                        Err(ReadWorkerFailure::Terminated)
+                    }
+                    Poll::Ready(Some(message)) => message,
+                    Poll::Pending => return Poll::Pending,
+                };
+                match message {
+                    Ok(Some((bytes, complete))) => {
                         streaming.first_frame_returned = true;
+                        streaming.terminal = complete;
+                        if complete {
+                            this.lifetime.source_completed();
+                        }
                         if let Some(trace) = this.trace.as_mut() {
                             trace.record_bytes(bytes.len());
+                            if complete {
+                                trace.emit_finish("complete");
+                            }
                         }
                         Poll::Ready(Some(Ok(Frame::data(bytes))))
                     }
-                    Poll::Ready(Some(Err(err))) => {
+                    Err(failure) => {
+                        streaming.terminal = true;
+                        let err = if let Some(signal) = this.commit_signal.as_ref() {
+                            let wire_ids = WireResponseIds::new(
+                                this.lifetime.meta.context.request_id(),
+                                this.lifetime.meta.host_id.clone(),
+                            );
+                            let mapped = contracts::abort_response(
+                                signal,
+                                failure,
+                                this.lifetime.status_code,
+                                wire_ids,
+                            );
+                            if let Some(trace) = this.trace.as_mut() {
+                                trace.emit_error_diagnostic(mapped.diagnostic());
+                            }
+                            *this
+                                .lifetime
+                                .mapped_failure
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = Some(mapped);
+                            ServerError::InternalError {
+                                reason: "outgoing response aborted".to_string(),
+                            }
+                        } else {
+                            match failure {
+                                ReadWorkerFailure::Read(error) => error,
+                                ReadWorkerFailure::Panic(_) => ServerError::InternalError {
+                                    reason: "response read worker panicked".to_string(),
+                                },
+                                ReadWorkerFailure::Terminated => ServerError::InternalError {
+                                    reason:
+                                        "response read worker terminated without a terminal outcome"
+                                            .to_string(),
+                                },
+                            }
+                        };
                         if let Some(trace) = this.trace.as_mut() {
                             trace.emit_error(&err);
                         }
                         Poll::Ready(Some(Err(err)))
                     }
-                    Poll::Ready(None) => {
+                    Ok(None) => {
+                        streaming.terminal = true;
+                        this.lifetime.source_completed();
                         if let Some(trace) = this.trace.as_mut() {
                             trace.emit_finish("complete");
                         }
                         Poll::Ready(None)
                     }
-                    Poll::Pending => Poll::Pending,
                 }
             }
         }
@@ -1004,11 +1280,14 @@ impl Body for S3HyperBody {
     fn is_end_stream(&self) -> bool {
         match &self.state {
             S3HyperBodyState::Buffered(bytes) => bytes.is_none(),
-            S3HyperBodyState::Streaming(_) => false,
+            S3HyperBodyState::Streaming(streaming) => streaming.terminal,
         }
     }
 
     fn size_hint(&self) -> SizeHint {
+        if self.trace.as_ref().is_some_and(|trace| trace.streaming) {
+            return SizeHint::default();
+        }
         match &self.state {
             S3HyperBodyState::Buffered(Some(bytes)) => SizeHint::with_exact(bytes.len() as u64),
             S3HyperBodyState::Buffered(None) => SizeHint::with_exact(0),
@@ -1019,13 +1298,31 @@ impl Body for S3HyperBody {
 
 impl Drop for S3HyperBody {
     fn drop(&mut self) {
+        if let Some(signal) = self.commit_signal.as_ref() {
+            signal.cancel();
+        }
         let Some(trace) = self.trace.as_mut() else {
             return;
         };
+        #[cfg(test)]
+        contracts::testing::completed(
+            &trace.meta.host_id,
+            contracts::testing::CompletionObservation::BodyDrop {
+                status: trace.status_code,
+                suppressed_head: self.lifetime.is_head_suppressed(),
+                diagnostic_finished: trace.terminal_event_emitted,
+            },
+        );
         if trace.terminal_event_emitted {
             return;
         }
-        if trace.bytes_sent == trace.body_len {
+        let source_complete = match &self.state {
+            S3HyperBodyState::Buffered(bytes) => bytes.is_none(),
+            S3HyperBodyState::Streaming(streaming) => streaming.terminal,
+        };
+        if self.lifetime.is_head_suppressed() {
+            trace.emit_finish("head_suppressed");
+        } else if source_complete && trace.bytes_sent == trace.body_len {
             trace.emit_finish("complete");
         } else {
             trace.emit_finish("dropped");
@@ -1084,7 +1381,12 @@ impl HttpFrontend {
             ) {
                 Ok(op) => op,
                 Err(ServiceRouteError::S3(err)) => {
-                    return S3Response::error_with_ids(&err, s3req.path(), wire_ids);
+                    return contracts::routing_rejected(
+                        err,
+                        s3req.path(),
+                        s3req.http_admission.clone(),
+                        wire_ids,
+                    );
                 }
                 Err(ServiceRouteError::S3Control(S3ControlRouteError::InvalidUri { uri })) => {
                     return S3Response::s3_control_invalid_uri(&uri, wire_ids);
@@ -1097,6 +1399,23 @@ impl HttpFrontend {
                 }
             }
         };
+
+        if let ServiceOperation::S3(ref routed) = operation {
+            if let Some(contract) = contracts::Contract::selected(routed, s3req, false) {
+                if let Some(receipt) = s3req.dispatch_receipt.as_ref() {
+                    receipt.selected(&contract);
+                }
+                #[cfg(test)]
+                contracts::testing::before_request_worker(
+                    &self.host_id,
+                    contracts::testing::RequestWorkerPoint::BufferedDispatch,
+                );
+                let ServiceOperation::S3(routed) = operation else {
+                    unreachable!()
+                };
+                return contracts::handle_buffered(self, s3req, routed, contract, wire_ids);
+            }
+        }
 
         // OPTIONS (preflight CORS) bypasses authentication.
         if let ServiceOperation::S3(S3Operation::OptionsRequest { ref bucket, .. }) = operation {
@@ -4429,6 +4748,7 @@ impl HttpFrontend {
         resp: &mut S3Response,
         trailer_checksums: &[(String, String)],
     ) {
+        resp.contract = Some(Arc::clone(&ctx.contract));
         for (name, value) in &ctx.checksum.response_headers.0 {
             if let Some((_, tv)) = trailer_checksums.iter().find(|(k, _)| k == name) {
                 resp.headers.push((name.clone(), tv.clone()));
@@ -4454,6 +4774,7 @@ impl HttpFrontend {
     /// Returns a context struct that the async streaming loop uses to drive
     /// either the direct single-segment fast path or a promoted streaming
     /// session once the body exceeds one internal segment.
+    #[cfg(test)]
     fn prepare_streaming_put(
         &self,
         req: &S3Request,
@@ -4468,163 +4789,13 @@ impl HttpFrontend {
             bucket,
             key
         );
-        Self::require_content_sha256_for_sigv4_header_auth(req)?;
-        let auth = self.authenticate_with_payload_check(req, false, Some(bucket))?;
-        let storage_route_admission = self.coordinator.admit_storage_route_for_request()?;
-        self.enforce_bucket_region_raw(&storage_route_admission, bucket, &auth)?;
-        reject_directory_bucket_only_object_features(req)?;
-
-        let object_lock = parse_object_lock_headers(req)?;
-        let checksum_state = validate_request_checksum_headers(req, false, true, true)?;
-        if object_lock.retention.is_some()
-            && !checksum_state.has_content_md5
-            && !checksum_state.has_checksum_header
-            && !checksum_state.has_trailing_checksum
-        {
-            return Err(ServerError::InvalidRequest {
-                reason: "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters".to_string(),
-            });
-        }
-        if !uses_aws_chunked_transport && req.header("content-length").is_none() {
-            return Err(ServerError::MissingContentLength);
-        }
-        let content_md5 = ContentMd5Claim::from_request(req)?;
-        let sse_customer_request = parse_sse_customer_request(req)?;
-        let managed_encryption =
-            parse_managed_encryption_request(req, sse_customer_request.is_some())?;
-
-        // Parse inline tags before starting the session.
-        let inline_tags = if let Some(tagging_header) = req.header("x-amz-tagging") {
-            let tags = xml::TagSet::new(
-                xml::parse_url_encoded_tags(tagging_header)?,
-                s3_types::MAX_OBJECT_TAGS,
-            )?;
-            if tags.is_empty() {
-                None
-            } else {
-                Some(tags)
-            }
-        } else {
-            None
+        let operation = S3Operation::PutObject {
+            bucket: parse_bucket_name(bucket)?,
+            key: key.to_string(),
         };
-
-        // Reject if both a trailing checksum (via x-amz-trailer) and an inline
-        // checksum value header are present. AWS returns:
-        //   InvalidRequest: Expecting a single x-amz-checksum- header
-        let has_trailing_checksum = checksum_state.has_trailing_checksum;
-
-        if has_trailing_checksum {
-            let has_inline_checksum = ChecksumAlgorithm::ALL
-                .into_iter()
-                .any(|algorithm| req.header(algorithm.header_name()).is_some());
-            if has_inline_checksum {
-                return Err(ServerError::InvalidRequestHostId {
-                    reason: "Expecting a single x-amz-checksum- header".to_string(),
-                });
-            }
-        }
-
-        let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
-        validate_write_request_header_section_size(&request_headers)?;
-        let (metadata_blob, mut system_metadata) =
-            parse_put_object_request_metadata(request_headers.iter().copied())?;
-        if uses_aws_chunked_transport {
-            system_metadata.strip_aws_chunked_content_encoding()?;
-        }
-        let cond = write_condition_from_headers(req)?;
-        let acl_grants = parse_acl_grants_headers(req)?;
-        if req.header("x-amz-acl").is_some() && acl_grants.is_some() {
-            return Err(ServerError::InvalidArgument {
-                reason: "x-amz-acl cannot be combined with x-amz-grant-* headers".to_string(),
-            });
-        }
-
-        // Collect checksum response headers to echo back in the response.
-        let mut checksum_response: Vec<(String, String)> = Vec::new();
-        for (_, header) in checksum_headers() {
-            if let Some(val) = req.header(header) {
-                checksum_response.push((header.to_string(), val.to_string()));
-            }
-        }
-
-        let bucket_name = parse_bucket_name(bucket)?;
-        let object_key = parse_object_key(key)?;
-        let requester = self.requester_from_auth(&auth, req)?;
-        let stream_cleanup = self.coordinator.retained_stream_upload_cleanup(
-            &storage_route_admission,
-            &bucket_name,
-            &object_key,
-        )?;
-        let authorized_write = self
-            .coordinator
-            .prepare_put_object_write_with_storage_admission(
-                &storage_route_admission,
-                &AuthorizePutObjectRequest {
-                    object: ObjectRequest::new(
-                        bucket_name.clone(),
-                        object_key.clone(),
-                        requester,
-                        expected_bucket_owner(req),
-                    ),
-                    acl: put_object_write_acl_from_components(
-                        req.header("x-amz-acl"),
-                        acl_grants.as_ref(),
-                    ),
-                    policy_context: put_object_policy_context_from_request_fields(
-                        PutObjectPolicyContextFields {
-                            tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                            copy_source: None,
-                            metadata_directive: None,
-                            canned_acl: parse_put_object_acl(req.header("x-amz-acl"))
-                                .policy_condition_value(),
-                            website_redirect_location: req
-                                .header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
-                            managed_encryption,
-                            sse_customer_algorithm: sse_customer_request
-                                .as_ref()
-                                .map(SseCustomerRequest::algorithm),
-                            grants: PutObjectGrantHeaders {
-                                grant_read: req.header("x-amz-grant-read"),
-                                grant_write: req.header("x-amz-grant-write"),
-                                grant_read_acp: req.header("x-amz-grant-read-acp"),
-                                grant_write_acp: req.header("x-amz-grant-write-acp"),
-                                grant_full_control: req.header("x-amz-grant-full-control"),
-                            },
-                            conditions: PutObjectConditionalHeaders {
-                                if_match: req
-                                    .header("if-match")
-                                    .map(if_match_header_entity_tag_value),
-                                if_none_match: req.header("if-none-match"),
-                            },
-                        },
-                    ),
-                    object_lock,
-                    tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                    encryption: crate::coordinator::WriteEncryptionRequest::from_request_parts(
-                        sse_customer_request.as_ref(),
-                        managed_encryption,
-                    )?,
-                },
-            )?;
-
-        Ok(StreamingPutContext {
-            trace: current_trace_context(),
-            storage_route_admission,
-            stream_cleanup,
-            bucket: bucket_name,
-            key: object_key,
-            metadata_blob,
-            system_metadata,
-            cond,
-            checksum: StreamingPutChecksumContract {
-                content_md5,
-                response_headers: ChecksumResponseHeaders(checksum_response),
-            },
-            sse_customer: sse_customer_request,
-            authorized_write: RwLock::new(authorized_write),
-            auth_mode: auth.mode,
-            streaming_signing: auth.streaming,
-        })
+        let contract = contracts::Contract::selected(&operation, req, true).expect("ordinary PUT");
+        contracts::prepare_streaming(self, req, bucket, key, uses_aws_chunked_transport, contract)
+            .map_err(contracts::Failure::into_error)
     }
 
     /// Start a stream-backed `PutObject` session after the body has exceeded
@@ -5162,6 +5333,9 @@ struct StreamingPutContext {
     auth_mode: auth::AuthMode,
     /// Signing context for aws-chunked modes, None for unsigned/plain.
     streaming_signing: Option<auth::StreamingSigningContext>,
+    // Release route, cleanup and authorization resources before admission can
+    // wake a new request, including cancelled preparation task results.
+    contract: Arc<contracts::Contract>,
 }
 
 /// Context for an in-progress streaming `PostObject`.
@@ -5360,10 +5534,6 @@ pub(crate) fn s3_response_to_hyper(
     failure_diagnostics: ResponseFailureDiagnostics,
     trace_meta: ResponseTraceMeta,
 ) -> http::Response<S3HyperBody> {
-    let (permit, inflight_requests_guard) = admission
-        .map(HttpRequestAdmission::into_parts)
-        .unwrap_or((None, None));
-
     #[cfg(any(test, debug_assertions))]
     fn fail_on_500_diagnostic(message: String, diagnostics: ResponseFailureDiagnostics) {
         if diagnostics.abort_on_500 {
@@ -5391,50 +5561,47 @@ pub(crate) fn s3_response_to_hyper(
     }
 
     fn internal_error_response(
-        reason: String,
-        permit: Option<OwnedSemaphorePermit>,
-        inflight_requests_guard: Option<observability::InflightRequestsGuard>,
+        error: contracts::ConversionFailure,
+        admission: Option<HttpRequestAdmission>,
         _failure_diagnostics: ResponseFailureDiagnostics,
         trace_meta: ResponseTraceMeta,
+        prior: S3Response,
     ) -> http::Response<S3HyperBody> {
         #[cfg(any(test, debug_assertions))]
         let diagnostic_message = format!(
-            "HTTP response conversion produced InternalError for {} {} (has_query={}): {reason}",
+            "HTTP response conversion produced InternalError for {} {} (has_query={}): {error}",
             trace_meta.method,
             trace_meta.path,
             trace_meta.query.has_query()
         );
         let wire_ids =
             WireResponseIds::new(trace_meta.context.request_id(), trace_meta.host_id.clone());
-        let resp =
-            S3Response::error_with_ids(&ServerError::InternalError { reason }, "", &wire_ids);
-        let status = http::StatusCode::from_u16(resp.status_code)
-            .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
-        let error_diagnostic = resp.error_diagnostic.clone();
+        let replacement = contracts::conversion_failed(prior, error, &wire_ids);
         let mut trace =
-            ResponseBodyTrace::new(trace_meta, resp.status_code, resp.body.len() as u64, false);
-        if let Some(diagnostic) = &error_diagnostic {
-            trace.emit_error_diagnostic(diagnostic);
-        }
+            ResponseBodyTrace::new(trace_meta, 500, replacement.body.len() as u64, true);
+        trace.contract = replacement.contract;
+        trace.mapped_failure = replacement.mapped_failure;
+        trace.emit_error_diagnostic(
+            replacement
+                .error_diagnostic
+                .as_ref()
+                .expect("mapped conversion diagnostic"),
+        );
         #[cfg(any(test, debug_assertions))]
         if _failure_diagnostics.panic_on_500 || _failure_diagnostics.abort_on_500 {
             fail_on_500_diagnostic(diagnostic_message, _failure_diagnostics);
         }
-        let mut response = http::Response::new(S3HyperBody::buffered(
-            resp.body,
-            permit,
-            inflight_requests_guard,
-            trace,
-        ));
-        *response.status_mut() = status;
-        for (name, value) in resp.headers {
-            if let (Ok(name), Ok(value)) = (
-                http::header::HeaderName::from_bytes(name.as_bytes()),
-                http::header::HeaderValue::from_str(&value),
-            ) {
-                response.headers_mut().insert(name, value);
-            }
-        }
+        let mut response =
+            http::Response::new(S3HyperBody::buffered(replacement.body, admission, trace));
+        *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/xml"),
+        );
+        response.headers_mut().insert(
+            http::header::SERVER,
+            http::HeaderValue::from_static(AWS_SERVER_HEADER_VALUE),
+        );
         response.headers_mut().insert(
             http::header::HeaderName::from_static("x-amz-request-id"),
             http::header::HeaderValue::from_str(wire_ids.request_id())
@@ -5445,9 +5612,22 @@ pub(crate) fn s3_response_to_hyper(
             http::header::HeaderValue::from_str(wire_ids.host_id())
                 .expect("host id is a valid header value"),
         );
+        for (name, value) in replacement.headers {
+            response.headers_mut().insert(
+                http::header::HeaderName::from_bytes(name.as_bytes())
+                    .expect("mapper validated conversion enrichment name"),
+                http::header::HeaderValue::from_str(&value)
+                    .expect("mapper validated conversion enrichment value"),
+            );
+        }
         response
     }
 
+    let outgoing_streaming = resp.stream.is_some()
+        || resp
+            .mapped_failure
+            .as_ref()
+            .is_some_and(|mapped| mapped.is_xml());
     let body_len = if resp.stream.is_some() {
         resp.headers
             .iter()
@@ -5478,7 +5658,7 @@ pub(crate) fn s3_response_to_hyper(
                 path: &trace_meta.path,
                 query: trace_meta.query,
                 status_code: resp.status_code,
-                streaming: resp.stream.is_some(),
+                streaming: outgoing_streaming,
                 body_len,
                 bytes_sent: 0,
                 lifetime_us: trace_meta.started_at.elapsed().as_micros(),
@@ -5514,11 +5694,14 @@ pub(crate) fn s3_response_to_hyper(
         Ok(status) => status,
         Err(err) => {
             return internal_error_response(
-                format!("invalid response status code {}: {err}", resp.status_code),
-                permit,
-                inflight_requests_guard,
+                contracts::ConversionFailure::Status {
+                    _status: resp.status_code,
+                    source: err,
+                },
+                admission,
                 failure_diagnostics,
                 trace_meta,
+                resp,
             )
         }
     };
@@ -5531,11 +5714,14 @@ pub(crate) fn s3_response_to_hyper(
             Ok(name) => name,
             Err(err) => {
                 return internal_error_response(
-                    format!("invalid response header name {name:?}: {err}"),
-                    permit,
-                    inflight_requests_guard,
+                    contracts::ConversionFailure::HeaderName {
+                        _name: name.clone(),
+                        source: err,
+                    },
+                    admission,
                     failure_diagnostics,
                     trace_meta,
+                    resp,
                 )
             }
         };
@@ -5543,11 +5729,14 @@ pub(crate) fn s3_response_to_hyper(
             Ok(value) => value,
             Err(err) => {
                 return internal_error_response(
-                    format!("invalid response header value for {name}: {err}"),
-                    permit,
-                    inflight_requests_guard,
+                    contracts::ConversionFailure::HeaderValue {
+                        _name: name.clone(),
+                        source: err,
+                    },
+                    admission,
                     failure_diagnostics,
                     trace_meta,
+                    resp,
                 )
             }
         };
@@ -5561,6 +5750,28 @@ pub(crate) fn s3_response_to_hyper(
             has_server_header = true;
         }
         validated_headers.push((parsed_name, parsed_value));
+    }
+    // Parse actual conversion failures first, then enforce the mapper's sealed
+    // operation/stage/document binding before any bytes can reach Hyper.
+    let binding_error = resp.mapped_failure.as_ref().and_then(|mapped| {
+        mapped
+            .validate_response(
+                &resp,
+                &WireResponseIds::new(
+                    trace_meta.context.request_id(),
+                    Arc::clone(&trace_meta.host_id),
+                ),
+            )
+            .err()
+    });
+    if let Some(reason) = binding_error {
+        return internal_error_response(
+            contracts::ConversionFailure::Binding { reason },
+            admission,
+            failure_diagnostics,
+            trace_meta,
+            resp,
+        );
     }
     if resp.include_wire_ids && !has_request_id_header {
         validated_headers.push((
@@ -5582,22 +5793,40 @@ pub(crate) fn s3_response_to_hyper(
             http::header::HeaderValue::from_static(AWS_SERVER_HEADER_VALUE),
         ));
     }
-    let trace = ResponseBodyTrace::new(
-        trace_meta,
-        resp.status_code,
-        body_len,
-        resp.stream.is_some(),
-    );
+    let first_read = if resp.stream.is_some() {
+        if let Some(contract) = resp
+            .contract
+            .as_ref()
+            .filter(|contract| contract.has_outgoing_body(resp.status_code))
+        {
+            match contract.take_first_read() {
+                Ok(first) => Some(first),
+                Err(reason) => {
+                    return internal_error_response(
+                        contracts::ConversionFailure::ReadStart { _reason: reason },
+                        admission,
+                        failure_diagnostics,
+                        trace_meta,
+                        resp,
+                    )
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut trace =
+        ResponseBodyTrace::new(trace_meta, resp.status_code, body_len, outgoing_streaming);
+    trace.contract = resp.contract.clone();
+    trace.mapped_failure = resp.mapped_failure.clone();
     let error_diagnostic = resp.error_diagnostic.clone();
     let mut body = match resp.stream {
-        Some(stream) => S3HyperBody::streaming(
-            stream,
-            permit,
-            inflight_requests_guard,
-            stream_read_chunk_size,
-            trace,
-        ),
-        None => S3HyperBody::buffered(resp.body, permit, inflight_requests_guard, trace),
+        Some(stream) => {
+            S3HyperBody::streaming(stream, admission, stream_read_chunk_size, trace, first_read)
+        }
+        None => S3HyperBody::buffered(resp.body, admission, trace),
     };
     if let Some(diagnostic) = &error_diagnostic {
         if let Some(trace) = body.trace.as_mut() {

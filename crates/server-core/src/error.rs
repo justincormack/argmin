@@ -10,6 +10,9 @@ use storage::{
     ObjectReadFailure, StoreFailure, StreamUploadFailure,
 };
 
+mod execution;
+pub use execution::{ExecutionCause, ExecutionFailure, LegacyExecutionDisposition};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManagedEncryptionReadHeaderContext {
     StandardObjectRead,
@@ -25,6 +28,9 @@ pub enum ManagedEncryptionReadHeader {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("{0}")]
+    Execution(ExecutionFailure),
+
     #[error("bucket not found: {name}")]
     BucketNotFound { name: String },
 
@@ -232,6 +238,11 @@ pub enum ServerError {
     /// names the failing header for the AWS-shaped `<Condition>` element.
     #[error("precondition failed: {condition}")]
     PreconditionFailed { condition: &'static str },
+
+    /// Actual checked predicate, candidate and execution/subject association.
+    /// Raw legacy conditional variants do not carry this evidence.
+    #[error("{0}")]
+    EvaluatedCondition(Box<crate::conditional::ConditionalEvaluation>),
 
     #[error("conditional request conflict for {key}: {condition}")]
     ConditionalRequestConflict {
@@ -507,6 +518,62 @@ pub enum ServerError {
 }
 
 impl ServerError {
+    /// Preserve the storage-owned class and diagnostic source when a route
+    /// capability fails outside the coordinator (for example during body wait).
+    pub fn from_storage_failure(error: storage::StoreFailure) -> Self {
+        match error.class() {
+            storage::StoreOperationFailureClass::ResourceExhausted
+            | storage::StoreOperationFailureClass::MetadataCommandContention
+            | storage::StoreOperationFailureClass::RetryableConvergence => {
+                Self::retained_storage_failure(Self::Store(error))
+            }
+            storage::StoreOperationFailureClass::Other => Self::Store(error),
+        }
+    }
+
+    pub(crate) fn retained_storage_failure(source: Self) -> Self {
+        Self::Execution(ExecutionFailure::storage(source))
+    }
+
+    pub fn is_slow_down(&self) -> bool {
+        match self {
+            Self::SlowDown => true,
+            Self::Execution(failure) => {
+                failure.legacy_disposition() == LegacyExecutionDisposition::Busy
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn with_write_execution(
+        mut self,
+        execution: Option<&crate::conditional::ConditionalExecution>,
+        bucket: &storage::BucketName,
+        key: &storage::ObjectKey,
+        condition: &crate::conditional::WriteCondition,
+    ) -> Self {
+        if let (Some(execution), Self::Execution(failure)) = (execution, &mut self) {
+            failure.bind_write_execution(execution, bucket, key, condition);
+        }
+        self
+    }
+
+    pub(crate) fn put_direct_failure(
+        key: &str,
+        condition: &crate::conditional::WriteCondition,
+        error: storage::DirectPutFailure,
+    ) -> Self {
+        Self::Execution(ExecutionFailure::direct_put(key, condition, error))
+    }
+
+    pub(crate) fn put_stream_failure(
+        key: &str,
+        condition: &crate::conditional::WriteCondition,
+        error: storage::StreamUploadFailure,
+    ) -> Self {
+        Self::Execution(ExecutionFailure::stream_put(key, condition, error))
+    }
+
     pub const UNSUPPORTED_CHECKSUM_ALGORITHM_MESSAGE: &'static str = "Checksum algorithm provided is unsupported. Please try again with any of the valid types: [CRC32, CRC32C, CRC64NVME, MD5, SHA1, SHA256, SHA512, XXHASH128, XXHASH3, XXHASH64]";
 
     pub fn unsupported_checksum_algorithm() -> Self {
@@ -522,6 +589,8 @@ impl ServerError {
     /// policy, object, auth, or payload details.
     pub fn diagnostic_cause_label(&self) -> &'static str {
         match self {
+            Self::Execution(error) => error.diagnostic_cause_label(),
+            Self::EvaluatedCondition(_) => "evaluated_condition",
             Self::Store(error) => error.diagnostic_cause_label(),
             Self::BucketWriteDrain(error) => error.diagnostic_cause_label(),
             Self::BucketSnapshotLoad(error) => error.diagnostic_cause_label(),
@@ -560,6 +629,7 @@ impl ServerError {
     /// crosses multiple subsystems.
     pub fn diagnostic_cause_chain(&self) -> String {
         match self {
+            Self::Execution(error) => error.diagnostic_cause_chain(),
             Self::Store(error) => format!(
                 "server_error>store_error>{}",
                 error.diagnostic_cause_label()
@@ -601,7 +671,7 @@ impl ServerError {
                 error.diagnostic_cause_label()
             ),
             Self::DirectPut(error) => {
-                format!("server_error>direct_put>{}", error.diagnostic_cause_label())
+                format!("server_error>direct_put>{}", error.diagnostic_cause_chain())
             }
             Self::MultipartManagement(error) => format!(
                 "server_error>multipart_management>{}",
@@ -618,6 +688,7 @@ impl ServerError {
     /// Map to S3 error code string.
     pub fn s3_error_code(&self) -> &'static str {
         match self {
+            Self::Execution(error) => error.legacy_code(),
             Self::BucketNotFound { .. } => "NoSuchBucket",
             Self::BucketAlreadyExists => "BucketAlreadyExists",
             Self::BucketAlreadyOwnedByYou => "BucketAlreadyOwnedByYou",
@@ -668,6 +739,15 @@ impl ServerError {
             }
             Self::Auth(_) => "AccessDenied",
             Self::PreconditionFailed { .. } => "PreconditionFailed",
+            Self::EvaluatedCondition(evaluation) => {
+                if evaluation.missing_write_subject().is_some() {
+                    "NoSuchKey"
+                } else if evaluation.precondition_name().is_some() {
+                    "PreconditionFailed"
+                } else {
+                    "NotModified"
+                }
+            }
             Self::ConditionalRequestConflict { .. } => "ConditionalRequestConflict",
             Self::NotModified { .. } => "NotModified",
             Self::InvalidRequest { .. } | Self::InvalidRequestHostId { .. } => "InvalidRequest",
@@ -797,6 +877,7 @@ impl ServerError {
     /// Map to HTTP status code.
     pub fn http_status(&self) -> u16 {
         match self {
+            Self::Execution(error) => error.legacy_status(),
             Self::BucketNotFound { .. } => 404,
             Self::BucketAlreadyExists => 409,
             Self::BucketAlreadyOwnedByYou => 409,
@@ -925,6 +1006,15 @@ impl ServerError {
             Self::PreconditionFailed { .. } | Self::UploadPartCopyPreconditionFailed { .. } => 412,
             Self::ConditionalRequestConflict { .. } => 409,
             Self::NotModified { .. } => 304,
+            Self::EvaluatedCondition(evaluation) => {
+                if evaluation.missing_write_subject().is_some() {
+                    404
+                } else if evaluation.precondition_name().is_some() {
+                    412
+                } else {
+                    304
+                }
+            }
             Self::SlowDown => 503,
             _ => 500,
         }

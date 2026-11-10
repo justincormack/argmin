@@ -141,6 +141,8 @@ pub struct S3Response {
     pub stream: Option<ReadHandle>,
     pub(crate) error_diagnostic: Option<ErrorDiagnostic>,
     pub(crate) include_wire_ids: bool,
+    pub(super) contract: Option<Arc<super::contracts::Contract>>,
+    pub(super) mapped_failure: Option<Arc<super::contracts::MappedFailure>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,10 +170,11 @@ pub(crate) struct StsAssumeRoleResponse<'a> {
     pub assumed_role_arn: &'a str,
 }
 
-fn client_error_message(err: &ServerError) -> String {
+pub(super) fn client_error_message(err: &ServerError) -> String {
     const INTERNAL_ERROR_MESSAGE: &str = "We encountered an internal error. Please try again.";
 
     match err {
+        ServerError::Execution(error) => super::contracts::legacy_execution_message(error),
         ServerError::BucketNotFound { .. } => "The specified bucket does not exist".to_string(),
         ServerError::BucketAlreadyExists => "bucket already exists".to_string(),
         ServerError::BucketAlreadyOwnedByYou => "bucket already owned by you".to_string(),
@@ -418,6 +421,11 @@ fn client_error_message(err: &ServerError) -> String {
                 .to_string()
         }
         ServerError::NotModified { .. } => "not modified".to_string(),
+        ServerError::EvaluatedCondition(evaluation) => if evaluation.missing_write_subject().is_some() {
+            "The specified key does not exist.".to_string()
+        } else if evaluation.precondition_name().is_some() {
+            "At least one of the pre-conditions you specified did not hold".to_string()
+        } else { "not modified".to_string() },
         ServerError::SlowDown => "Please reduce your request rate.".to_string(),
         ServerError::BadDigest => "bad digest".to_string(),
         ServerError::ContentMd5Mismatch => {
@@ -667,6 +675,9 @@ impl S3Response {
         let request_id = wire_ids.request_id();
         let host_id = wire_ids.host_id();
         match err {
+            ServerError::Execution(error) => {
+                super::contracts::legacy_execution_error(error, resource, wire_ids)
+            }
             ServerError::BucketNotFound { name } => {
                 let body = xml::no_such_bucket_error_xml(name, request_id, host_id);
                 Self::new(404).chunked_xml_body(body)
@@ -1332,6 +1343,25 @@ impl S3Response {
                 let body = xml::precondition_failed_error_xml(condition, request_id, host_id);
                 Self::new(412).chunked_xml_body(body)
             }
+            ServerError::EvaluatedCondition(evaluation) => {
+                if let Some((bucket, key)) = evaluation.missing_write_subject() {
+                    Self::error_with_ids(
+                        &ServerError::ObjectNotFound {
+                            bucket: bucket.to_string(),
+                            key: key.to_string(),
+                        },
+                        resource,
+                        wire_ids,
+                    )
+                } else if let Some(condition) = evaluation.precondition_name() {
+                    Self::precondition_failed_with_ids(condition, wire_ids)
+                } else {
+                    let (etag, last_modified) = evaluation
+                        .not_modified()
+                        .expect("checked conditional outcome");
+                    Self::not_modified(etag, last_modified)
+                }
+            }
             ServerError::ConditionalRequestConflict { key, condition } => {
                 let body = xml::conditional_request_conflict_error_xml(
                     key, condition, request_id, host_id,
@@ -1532,6 +1562,8 @@ impl S3Response {
             stream: None,
             error_diagnostic: None,
             include_wire_ids: true,
+            contract: None,
+            mapped_failure: None,
         }
     }
 

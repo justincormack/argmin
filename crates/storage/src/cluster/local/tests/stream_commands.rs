@@ -1004,8 +1004,9 @@ fn stream_abort_yields_after_one_pending_drain_before_budget_recheck() {
         .unwrap_err();
     assert!(matches!(
         error,
-        crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention {
-            context: "stream abort initial pending drain retry budget exhausted"
+        crate::ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+            context: "stream abort initial pending drain retry budget exhausted",
+            ..
         })
     ));
     let inserted = inserted.lock().unwrap().clone().unwrap();
@@ -2383,8 +2384,9 @@ fn stream_append_yields_after_one_pending_drain_before_budget_recheck() {
     assert!(
         matches!(
             error,
-            crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention {
-                context: "stream append pending drain retry budget exhausted"
+            crate::ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+                context: "stream append pending drain retry budget exhausted",
+                ..
             })
         ),
         "expected the append budget recheck after one drained contender, got {error:?}"
@@ -2686,8 +2688,9 @@ fn stream_append_install_collision_after_competing_publish_preserves_payload() {
     assert!(
         matches!(
             error,
-            crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention {
-                context: "stream append log conflict retry budget exhausted"
+            crate::ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+                context: "stream append log conflict retry budget exhausted",
+                ..
             })
         ),
         "expected deterministic cleared-slot log conflict exhaustion, got {error:?}"
@@ -3240,8 +3243,9 @@ fn stream_append_unrelated_install_contention_cleans_staged_payload() {
     assert!(
         matches!(
             error,
-            crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention {
-                context: "stream append pending retry budget exhausted"
+            crate::ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+                context: "stream append pending retry budget exhausted",
+                ..
             })
         ),
         "expected deterministic unrelated contention exhaustion, got {error:?}"
@@ -6829,9 +6833,18 @@ fn stream_part_finalize_abandons_expired_install_then_retries_transported_conten
     drop(hook);
 
     assert!(expired.load(Ordering::SeqCst));
+    // The common budget now retains exhaustion rather than synthesizing a
+    // contention error. UploadPart's legacy disposition and all ownership /
+    // cleanup assertions remain unchanged; no scoped PUT exclusion is minted.
+    assert!(error.is_metadata_command_contention());
     assert!(matches!(
         error,
-        crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. })
+        crate::ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+            context: "stream part finalization pending retry budget exhausted",
+            publication: crate::PutPublicationKnowledge::Unspecified,
+            observed_put_mutation: false,
+            observation: None,
+        })
     ));
     assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
     assert_bucket_write_reservations_released(&map, &bucket);

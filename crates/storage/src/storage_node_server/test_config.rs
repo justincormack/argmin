@@ -10335,11 +10335,9 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
         assert_eq!(
             error.kind(),
             match followup {
-                DirectPutPendingInstallResponseLossFollowup::ExpireBudget => {
-                    crate::DirectPutFailureKind::SnapshotReinspectionConflict
-                }
-                DirectPutPendingInstallResponseLossFollowup::UnrelatedContender => {
-                    crate::DirectPutFailureKind::SnapshotReinspectionConflict
+                DirectPutPendingInstallResponseLossFollowup::ExpireBudget
+                | DirectPutPendingInstallResponseLossFollowup::UnrelatedContender => {
+                    crate::DirectPutFailureKind::MetadataCommandContention
                 }
                 DirectPutPendingInstallResponseLossFollowup::IntegrityFailure => {
                     crate::DirectPutFailureKind::InternalError
@@ -10351,17 +10349,31 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
         assert_eq!(
             error.diagnostic_cause_label(),
             match followup {
-                DirectPutPendingInstallResponseLossFollowup::ExpireBudget => {
-                    "snapshot_reinspection_conflict"
-                }
-                DirectPutPendingInstallResponseLossFollowup::UnrelatedContender => {
-                    "snapshot_reinspection_conflict"
+                DirectPutPendingInstallResponseLossFollowup::ExpireBudget
+                | DirectPutPendingInstallResponseLossFollowup::UnrelatedContender => {
+                    "store_metadata_command_contention"
                 }
                 DirectPutPendingInstallResponseLossFollowup::IntegrityFailure => {
                     "store_integrity_failure"
                 }
             }
         );
+        if matches!(
+            followup,
+            DirectPutPendingInstallResponseLossFollowup::ExpireBudget
+                | DirectPutPendingInstallResponseLossFollowup::UnrelatedContender
+        ) {
+            assert_eq!(
+                error.execution_cause(),
+                crate::StorageExecutionCause::Pressure(
+                    crate::StoragePressureCause::RetryWorkExhausted
+                )
+            );
+            assert_eq!(
+                error.publication_knowledge(),
+                crate::PutPublicationKnowledge::PublicationExcluded
+            );
+        }
         assert!(response_lost.load(Ordering::Acquire));
         assert_eq!(
             budget_expired.load(Ordering::Acquire),

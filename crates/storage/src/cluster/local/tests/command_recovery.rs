@@ -3395,7 +3395,7 @@ fn object_generation_pending_drain_cannot_outlive_reservation_budget() {
     assert!(matches!(
         reservation_result,
         Err(ObjectPgActionError::Store(
-            StoreError::MetadataCommandContention { .. }
+            StoreError::MetadataCommandRetryWorkExhausted { .. }
         ))
     ));
     assert_eq!(

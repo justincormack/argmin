@@ -2140,7 +2140,7 @@ fn stream_put_finalize_retries_definitive_command_contention_before_publication(
 }
 
 #[test]
-fn stream_put_finalize_budget_expiry_after_safe_abandonment_returns_snapshot_conflict() {
+fn stream_put_finalize_budget_expiry_after_safe_abandonment_is_pressure() {
     let _serial = lock_metadata_command_apply_hook_test();
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
@@ -2203,10 +2203,15 @@ fn stream_put_finalize_budget_expiry_after_safe_abandonment_returns_snapshot_con
         })
         .unwrap_err();
     assert!(expired.load(Ordering::SeqCst));
-    assert!(matches!(
-        error,
-        crate::ObjectPgActionError::SnapshotReinspectionConflict
-    ));
+    let failure = crate::StreamUploadFailure::from_object_pg_action(error);
+    assert_eq!(
+        failure.execution_cause(),
+        crate::StorageExecutionCause::Pressure(crate::StoragePressureCause::RetryWorkExhausted)
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        crate::PutPublicationKnowledge::PublicationExcluded
+    );
     assert_eq!(action_calls.load(Ordering::SeqCst), 1);
     assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
     for node_id in node_ids {

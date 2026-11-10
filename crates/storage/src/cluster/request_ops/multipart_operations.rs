@@ -492,6 +492,37 @@ impl super::StorageCluster {
                 .for_pg(pg_id);
         let mut same_object_publication_to_project = None;
         let mut same_object_publication_already_projected = None;
+        // Only the current validator belongs to the evaluated PUT subject.
+        // stale_payload_source is the reclaimable null version, which can change
+        // without changing the current version in a versioned bucket. Its identity
+        // must never upgrade optimistic invalidation into a semantic conflict.
+        // Equal validators are not proof of equal object identity: without an
+        // observed change we conservatively retain invalidation/pressure instead.
+        let mut previous_candidate_observation: Option<Option<String>> = None;
+        let mut mutation_conflict_seen = false;
+        macro_rules! observe_stream_put_snapshot_mutation {
+            ($snapshot:expr) => {{
+                let observation = $snapshot.existing_etag.clone();
+                if previous_candidate_observation.as_ref().is_some_and(|previous| previous != &observation) {
+                    mutation_conflict_seen = true;
+                }
+                observation
+            }};
+        }
+        // These exits already exclude publication of our command. Carry an
+        // observed same-subject winner separately from retry-work exhaustion.
+        macro_rules! stream_put_snapshot_failure {
+            () => {{
+                let work_exhausted = finalization_work_budget.work_exhausted();
+                if mutation_conflict_seen {
+                    ObjectPgActionError::ObservedPutMutationConflict { work_exhausted }
+                } else if work_exhausted {
+                    ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted { context: "stream PUT snapshot reinspection work exhausted", publication: crate::PutPublicationKnowledge::PublicationExcluded, observed_put_mutation: false, observation: None })
+                } else {
+                    ObjectPgActionError::SnapshotReinspectionConflict
+                }
+            }};
+        }
 
         let (command, new_pending_command, prepared) = loop {
             let mut projected_same_object_command = None;
@@ -564,14 +595,14 @@ impl super::StorageCluster {
                             same_object_publication_to_project = Some(command.id());
                             continue;
                         }
-                        match self
+                        let contender_outcome = self
                             .drain_pending_object_metadata_command_outcome_for_semantic_projection_with_work_budget(
                                 publisher,
                                 pg_id,
                                 &command,
                                 &mut finalization_work_budget,
-                            )
-                        {
+                            );
+                        match contender_outcome {
                             Ok(PendingMetadataCommandOutcome::Applied) => continue,
                             Ok(
                                 PendingMetadataCommandOutcome::PublishedPendingRecovery
@@ -726,6 +757,14 @@ impl super::StorageCluster {
                         .to_string(),
                 });
             }
+            let current_observation = observe_stream_put_snapshot_mutation!(&storage_snapshot);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if super::retry_test_control::put_workflow_action(self, super::PutWorkflowTestPoint::StreamSnapshotLoaded) { finalization_work_budget.expire_for_test(); }
+            // This fresh snapshot may have crossed the deadline during I/O.
+            // Only an uninstalled candidate can establish publication exclusion
+            // here. An existing exact command must keep its confirmation and
+            // recovery owner even after the request budget expires.
+            if pending_command.is_none() && finalization_work_budget.check_deadline("stream PUT snapshot load crossed work deadline").is_err() { return Err(stream_put_snapshot_failure!()); }
             let prepared = match action(StreamPutFinalizeSnapshot {
                 session: storage_snapshot.session.clone(),
                 existing_etag: storage_snapshot.existing_etag.clone(),
@@ -734,6 +773,7 @@ impl super::StorageCluster {
                 Err(error) => return Ok(Err(error)),
             };
             validate_committed_encryption(&prepared.encryption)?;
+            previous_candidate_observation = Some(current_observation);
             if let Some(projected_same_object_command) = projected_same_object_command {
                 // Keep the winner identity across later command-log contention. Its pending
                 // slot can remain visible on one replica after reinspection has stopped seeing
@@ -768,6 +808,8 @@ impl super::StorageCluster {
                         object_lock: prepared.object_lock,
                         encryption: prepared.encryption.clone(),
                     };
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    let _ = super::retry_test_control::put_workflow_action(self, super::PutWorkflowTestPoint::StreamBeforeBuild);
                     #[cfg(any(test, feature = "test-hooks"))]
                     maybe_run_before_stream_put_finalize_command_id_hook(
                         self.metadata_command_apply_test_hook_scope_id(),
@@ -937,23 +979,24 @@ impl super::StorageCluster {
                 .check("stream PUT snapshot reinspection budget exhausted")
                 .is_err()
             {
-                return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                return Err(stream_put_snapshot_failure!());
             }
             let storage_snapshot = match finalization_route.load_snapshot_until(reinspection_deadline)
             {
                 Ok(snapshot) => snapshot,
                 Err(error) if error.is_operation_deadline_exhaustion() => {
-                    return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                    return Err(stream_put_snapshot_failure!());
                 }
                 Err(error) => return Err(error),
             };
             validate_authorized_snapshot(&storage_snapshot)?;
+            observe_stream_put_snapshot_mutation!(&storage_snapshot);
             #[cfg(test)]
             maybe_run_before_snapshot_reinspection_action_hook(
                 self.metadata_command_apply_test_hook_scope_id(),
             );
             if Instant::now() >= reinspection_deadline {
-                return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                return Err(stream_put_snapshot_failure!());
             }
             match action(StreamPutFinalizeSnapshot {
                 session: storage_snapshot.session,
@@ -962,7 +1005,7 @@ impl super::StorageCluster {
                 Err(error) => return Ok(Err(error)),
                 Ok(prepared) => {
                     validate_committed_encryption(&prepared.encryption)?;
-                    return Err(ObjectPgActionError::SnapshotReinspectionConflict);
+                    return Err(stream_put_snapshot_failure!());
                 }
             }
         }
@@ -3161,7 +3204,7 @@ impl super::StorageCluster {
     ) -> Result<(), ObjectPgActionError> {
         match work_budget.sleep_after_contention(context) {
             Ok(()) => Ok(()),
-            Err(StoreError::MetadataCommandContention { .. }) => {
+            Err(StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. }) => {
                 Err(Self::irrevocable_multipart_command_error(command))
             }
             Err(error) => Err(ObjectPgActionError::Store(error)),
@@ -3178,7 +3221,7 @@ impl super::StorageCluster {
             // object mutation has not been installed. Keep this distinct from
             // commit contention so the coordinator returns SlowDown directly
             // instead of reauthorizing it as OperationAborted.
-            Err(StoreError::MetadataCommandContention { .. }) => {
+            Err(StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. }) => {
                 Err(ObjectPgActionError::MultipartPrepublicationBarrierExhausted)
             }
             Err(error) => Err(ObjectPgActionError::Store(error)),
@@ -3189,7 +3232,7 @@ impl super::StorageCluster {
         error: ObjectPgActionError,
     ) -> ObjectPgActionError {
         match error {
-            ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. }) => {
+            ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. }) => {
                 ObjectPgActionError::MultipartPrepublicationBarrierExhausted
             }
             error => error,
@@ -3486,7 +3529,7 @@ impl super::StorageCluster {
                             }
                         }
                         Err(ObjectPgActionError::Store(
-                            StoreError::MetadataCommandContention { .. },
+                            StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. },
                         )) if pending_command_is_irrevocable => {
                             self.release_auxiliary_multipart_completion_reservation(
                                 pg_id,

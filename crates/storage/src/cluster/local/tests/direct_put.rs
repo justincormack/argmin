@@ -2470,7 +2470,7 @@ fn direct_put_committed_response_loss_retry_returns_existing_commit() {
 }
 
 #[test]
-fn direct_put_budget_expiry_after_pending_install_returns_snapshot_conflict_and_cleans_staging() {
+fn direct_put_budget_expiry_after_pending_install_is_pressure_and_cleans_staging() {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
     let ec_shape = EcShape { k: 2, m: 1 };
@@ -2550,7 +2550,15 @@ fn direct_put_budget_expiry_after_pending_install_returns_snapshot_conflict_and_
     assert!(expired.load(Ordering::SeqCst));
     assert_eq!(
         error.kind(),
-        crate::DirectPutFailureKind::SnapshotReinspectionConflict
+        crate::DirectPutFailureKind::MetadataCommandContention
+    );
+    assert_eq!(
+        error.execution_cause(),
+        crate::StorageExecutionCause::Pressure(crate::StoragePressureCause::RetryWorkExhausted)
+    );
+    assert_eq!(
+        error.publication_knowledge(),
+        crate::PutPublicationKnowledge::PublicationExcluded
     );
     assert_eq!(action_calls.load(Ordering::SeqCst), 1);
     assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
@@ -4832,10 +4840,15 @@ fn direct_put_does_not_evaluate_condition_after_local_snapshot_crosses_deadline(
         )
         .unwrap_err();
 
-    assert!(matches!(
-        error,
-        crate::ObjectPgActionError::SnapshotReinspectionConflict
-    ));
+    let failure = crate::DirectPutFailure::from_object_pg_action(error);
+    assert_eq!(
+        failure.execution_cause(),
+        crate::StorageExecutionCause::Pressure(crate::StoragePressureCause::RetryWorkExhausted)
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        crate::PutPublicationKnowledge::PublicationExcluded
+    );
     assert_eq!(action_calls.load(Ordering::SeqCst), 0);
     assert_eq!(allocator_calls.load(Ordering::SeqCst), 0);
     assert!(pending_metadata_command_for_test(&map, PgId::new(2), &bucket).is_none());
@@ -5661,14 +5674,30 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
             assert_eq!(transferred_wait_hook_calls.load(Ordering::SeqCst), 0);
         }
         DirectPutLateConflictHandoff::ExpireWaitBudget => {
-            assert!(matches!(
-                result,
-                Err(crate::ObjectPgActionError::Store(
-                    StoreError::MetadataCommandContention {
-                        context: "transferred metadata command recovery wait budget exhausted"
-                    }
-                ))
-            ));
+            assert!(
+                matches!(
+                    &result,
+                    Err(crate::ObjectPgActionError::Store(
+                        StoreError::MetadataCommandRetryWorkExhausted {
+                            context: "transferred metadata command recovery wait budget exhausted",
+                            publication: crate::PutPublicationKnowledge::PublicationExcluded,
+                            ..
+                        }
+                    ))
+                ),
+                "{result:?}"
+            );
+            let failure = crate::DirectPutFailure::from_object_pg_action(result.unwrap_err());
+            assert_eq!(
+                failure.execution_cause(),
+                crate::StorageExecutionCause::Pressure(
+                    crate::StoragePressureCause::RetryWorkExhausted
+                )
+            );
+            assert_eq!(
+                failure.publication_knowledge(),
+                crate::PutPublicationKnowledge::PublicationExcluded
+            );
             assert_eq!(action_calls.load(Ordering::SeqCst), 1);
             assert_eq!(transferred_wait_hook_calls.load(Ordering::SeqCst), 2);
             assert!(transferred_wait_recovery_applied.load(Ordering::SeqCst));
@@ -5987,13 +6016,20 @@ fn check_direct_put_version_reservation_churn(finish: VersionReservationChurnFin
         if finish != VersionReservationChurnFinish::Commit {
             if finish == VersionReservationChurnFinish::Expire {
                 let error = result.unwrap_err();
-                assert!(matches!(
-                    error,
-                    crate::ObjectPgActionError::SnapshotReinspectionConflict
-                ));
+                let failure = crate::DirectPutFailure::from_object_pg_action(error);
                 assert_eq!(
-                    crate::DirectPutFailure::from_object_pg_action(error).kind(),
-                    crate::DirectPutFailureKind::SnapshotReinspectionConflict
+                    failure.kind(),
+                    crate::DirectPutFailureKind::MetadataCommandContention
+                );
+                assert_eq!(
+                    failure.execution_cause(),
+                    crate::StorageExecutionCause::Pressure(
+                        crate::StoragePressureCause::RetryWorkExhausted
+                    )
+                );
+                assert_eq!(
+                    failure.publication_knowledge(),
+                    crate::PutPublicationKnowledge::PublicationExcluded
                 );
                 assert_eq!(builds.load(Ordering::SeqCst), CONFLICTS);
                 assert_eq!(actions.load(Ordering::SeqCst), CONFLICTS);
@@ -6057,15 +6093,23 @@ fn check_direct_put_version_reservation_churn(finish: VersionReservationChurnFin
 
 #[test]
 fn published_direct_put_cleanup_allows_two_other_keys_after_recovery() {
-    check_published_direct_put_cleanup_with_two_contenders(false);
+    check_published_direct_put_cleanup_with_two_contenders(false, false);
 }
 
 #[test]
 fn published_direct_put_cleanup_expires_two_other_keys_without_publication() {
-    check_published_direct_put_cleanup_with_two_contenders(true);
+    check_published_direct_put_cleanup_with_two_contenders(true, false);
 }
 
-fn check_published_direct_put_cleanup_with_two_contenders(expire_wait: bool) {
+#[test]
+fn published_direct_put_retry_exhaustion_retains_observation_after_owner_cleanup() {
+    check_published_direct_put_cleanup_with_two_contenders(true, true);
+}
+
+fn check_published_direct_put_cleanup_with_two_contenders(
+    expire_wait: bool,
+    settle_before_cleanup: bool,
+) {
     let _serial = lock_metadata_command_apply_hook_test();
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
@@ -6178,6 +6222,11 @@ fn check_published_direct_put_cleanup_with_two_contenders(expire_wait: bool) {
         (0..2).map(|_| std::sync::mpsc::channel::<()>()).unzip();
     let release_rx: Vec<_> = release_rx.into_iter().map(Mutex::new).collect();
     let pending_id = pending.id();
+    let _retry_limit = expire_wait.then(|| {
+        cluster.test_limit_direct_put_retry_work(
+            crate::cluster::DirectPutRetryWorkTestPoint::PendingDrain,
+        )
+    });
     let wait_hook = cluster.test_install_direct_put_pending_cleanup_retry_hook(Arc::new(
         move |command, budget| {
             if command.id() == pending_id {
@@ -6186,9 +6235,7 @@ fn check_published_direct_put_cleanup_with_two_contenders(expire_wait: bool) {
                 entered_tx_for_hook.send(Ok(())).unwrap();
                 // Dropping the senders also releases these gates on unwinding.
                 let _ = release_rx[index].lock().unwrap().recv();
-                if expire_wait {
-                    budget.expire_for_test();
-                } else {
+                if !expire_wait {
                     // Time spent at the test gate is not request work.
                     budget.reset_for_test(crate::cluster::DIRECT_PUT_METADATA_RETRY_BUDGET);
                 }
@@ -6239,7 +6286,10 @@ fn check_published_direct_put_cleanup_with_two_contenders(expire_wait: bool) {
             pending_metadata_command_for_test(&map, pg_id, &bucket),
             Some(pending.clone())
         );
-        if !expire_wait {
+        if !expire_wait || settle_before_cleanup {
+            // Both contenders already hold a real deferred-drain observation.
+            // Settle only the winner so their own cleanup can complete; retain
+            // that original observation through the actual work-counter exit.
             drop(cleanup_hook.take());
             assert_eq!(
                 cluster
@@ -6255,10 +6305,57 @@ fn check_published_direct_put_cleanup_with_two_contenders(expire_wait: bool) {
             let result = worker.join().unwrap();
             if expire_wait {
                 let error = result.expect_err("contender must exhaust its cleanup retry");
+                if settle_before_cleanup {
+                    assert!(
+                        matches!(
+                            &error,
+                            crate::ObjectPgActionError::Store(
+                                StoreError::MetadataCommandRetryWorkExhausted {
+                                    observation: Some(_),
+                                    ..
+                                }
+                            )
+                        ),
+                        "actual retry exit lost its budget: {error:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            &error,
+                            crate::ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery
+                        ),
+                        "blocked generation cleanup remains the primary error: {error:?}"
+                    );
+                }
+                let failure = crate::DirectPutFailure::from_object_pg_action(error);
                 assert_eq!(
-                    crate::DirectPutFailure::from_object_pg_action(error).kind(),
+                    failure.kind(),
                     crate::DirectPutFailureKind::MetadataCommandContention
                 );
+                if settle_before_cleanup {
+                    assert_eq!(
+                        failure.execution_cause(),
+                        crate::StorageExecutionCause::Pressure(
+                            crate::StoragePressureCause::RetryWorkExhausted
+                        )
+                    );
+                    assert_eq!(
+                        failure.publication_knowledge(),
+                        crate::PutPublicationKnowledge::PublicationExcluded
+                    );
+                    assert!(failure
+                        .diagnostic_cause_chain()
+                        .contains(">retry_observation>"));
+                } else {
+                    assert_eq!(
+                        failure.execution_cause(),
+                        crate::StorageExecutionCause::Unclassified
+                    );
+                    assert_eq!(
+                        failure.publication_knowledge(),
+                        crate::PutPublicationKnowledge::Unspecified
+                    );
+                }
             } else {
                 result
                     .expect("contender must resume after recovery")
@@ -6267,7 +6364,7 @@ fn check_published_direct_put_cleanup_with_two_contenders(expire_wait: bool) {
         }
     });
     drop(wait_hook);
-    if expire_wait {
+    if expire_wait && !settle_before_cleanup {
         assert_eq!(
             pending_metadata_command_for_test(&map, pg_id, &bucket),
             Some(pending.clone())
@@ -6295,6 +6392,30 @@ fn check_published_direct_put_cleanup_with_two_contenders(expire_wait: bool) {
         assert_eq!(
             contender_versions, baseline,
             "failed PUTs changed version history"
+        );
+        for (request, _) in attempts[1..].iter().filter(|_| settle_before_cleanup) {
+            assert_direct_payload_staging_cleaned(
+                &map,
+                &cluster,
+                &request.bucket,
+                &request.key,
+                &request.generation_reservation_id,
+                DirectPayloadTestIdentity {
+                    data_pg_id: request.data_pg_id,
+                    ec: request.ec,
+                    segment_okh: request.segment_okh,
+                    segment_vid: request.segment_vid,
+                },
+            );
+        }
+        assert_direct_payload_shards_exist(
+            &cluster,
+            DirectPayloadTestIdentity {
+                data_pg_id: winner_request.data_pg_id,
+                ec: winner_request.ec,
+                segment_okh: winner_request.segment_okh,
+                segment_vid: winner_request.segment_vid,
+            },
         );
     } else {
         assert_eq!(contender_versions.len(), baseline.len() + 2);

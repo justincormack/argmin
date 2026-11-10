@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# Copyright The Argmin Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""Check the reviewed scoped runtime selector/exit baseline (offline, stdlib only).
+
+This is a lexical change/completeness guard, not whole-program reachability proof.
+Comments, quoted/raw literals and nested delimiters are recognized. Macro bodies
+are pinned, but macro expansion, aliases and dynamic calls are not resolved.
+Private module boundaries and production-path tests supply the complementary proof.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+HTTP = "crates/server-http/src/http/"
+PLAN = ROOT / "plans/s3-error-matching-plan.md"
+START = "<!-- scoped-runtime-baseline:start -->"
+END = "<!-- scoped-runtime-baseline:end -->"
+ROOT_FUNCTIONS = {
+    "router.rs": {"route_service", "route", "parse_bucket_name", "validate_object_key"},
+    "request.rs": {"percent_decode_strict"},
+    "mod.rs": {"handle_s3_request", "handle_service_request", "start_streaming_put_session", "streaming_append_segment", "put_single_segment_object", "finalize_streaming_put", "abort_streaming_put", "s3_response_to_hyper", "streaming", "poll_frame", "drop"},
+    "serve.rs": {"handle", "handle_streaming_put", "ensure_streaming_put_session", "append_streaming_put_buffer", "ingest_streaming_put_payload", "abort_streaming", "finish_streaming_prepare_failure", "response_to_hyper_with_request_body", "is_streaming_write_for_endpoint", "is_scoped_buffered_get"},
+}
+# Transitive budget exits are pinned as owners/helpers, not just the fault
+# injection points. This remains a bounded lexical inventory, not reachability.
+STORAGE_FUNCTIONS = {
+    "crates/storage/src/cluster/payload_operations.rs": {"commit_direct_put_object_from_payload_shards_with_route_validation", "finish_exact_pending_object_metadata_command_with_work_budget", "drain_pending_object_metadata_command_outcome_for_semantic_projection_with_work_budget", "wait_for_transferred_metadata_command_with_work_budget", "wait_for_same_object_direct_put_recovery_with_work_budget"},
+    "crates/storage/src/cluster/metadata_operations.rs": {"install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified", "install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified_inner"},
+    "crates/storage/src/cluster/request_ops/metadata_commands.rs": {"resolve_metadata_command_abandonment_observation", "classify_metadata_command_budget_exhaustion_with_route_mode", "metadata_command_budget_exhaustion_outcome"},
+    "crates/storage/src/cluster/core.rs": {"exhausted"},
+}
+SHARED_SOURCE_PINS = ["crates/server-core/src/error.rs", "crates/auth/src/error.rs", HTTP + "response.rs", HTTP + "xml.rs"]
+RENDER = {"render", "render_with_policy", "render_scoped", "render_legacy", "admission_failed", "conversion_error_document", "legacy_execution_error", "error_with_ids", "error_xml", "client_error_response_with_ids", "internal_error_response", "worker_failed", "error_response", "body_error", "validation_error", "admission_rejected", "abort_response", "conversion_failed", "s3_response_to_hyper", "routing_rejected", "parsing_rejected", "body_collection_rejected"}
+RAW = {"error_with_ids", "error_xml", "client_error_response_with_ids", "internal_error_response", "ConditionalRequestConflict", "OperationAborted", "SlowDown"}
+RAW_LITERAL = re.compile(r'(?:br|r)(#*)"')
+QUOTED_LITERAL = re.compile(r'(?:b)?"(?:\\.|[^"\\])*"', re.S)
+CHAR_LITERAL = re.compile(r"(?:b)?'(?:\\(?:u\{[0-9a-fA-F]+\}|.)|[^'\\])'")
+WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+|::|->|=>")
+
+
+def tokens(source):
+    result, i = [], 0
+    while i < len(source):
+        if source[i].isspace():
+            i += 1
+        elif source.startswith("//", i):
+            end = source.find("\n", i)
+            i = len(source) if end < 0 else end + 1
+        elif source.startswith("/*", i):
+            depth, i = 1, i + 2
+            while depth:
+                if i == len(source):
+                    raise ValueError("unclosed Rust comment")
+                if source.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif source.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            raw = RAW_LITERAL.match(source, i)
+            quoted = QUOTED_LITERAL.match(source, i)
+            char = CHAR_LITERAL.match(source, i)
+            if raw:
+                end = source.find('"' + raw[1], i + len(raw[0]))
+                if end < 0:
+                    raise ValueError("unclosed Rust raw literal")
+                end += 1 + len(raw[1])
+                result.append(source[i:end])
+                i = end
+            elif quoted or char:
+                literal = (quoted or char)[0]
+                result.append(literal)
+                i += len(literal)
+            else:
+                word = WORD.match(source, i)
+                token = word[0] if word else source[i]
+                result.append(token)
+                i += len(token)
+    return result
+
+
+def close(items, start, left="{", right="}"):
+    depth = 0
+    for i in range(start, len(items)):
+        depth += (items[i] == left) - (items[i] == right)
+        if depth == 0:
+            return i
+    raise ValueError("unbalanced Rust delimiter")
+
+
+def functions(items):
+    result = []
+    for i, token in enumerate(items[:-2]):
+        if token != "fn" or not re.fullmatch(r"[A-Za-z_]\w*", items[i + 1]):
+            continue
+        start = i + 2
+        while start < len(items) and items[start] not in {"{", ";"}:
+            if items[start] in {"(", "["}:
+                start = close(items, start, items[start], {"(": ")", "[": "]"}[items[start]]) + 1
+            else:
+                start += 1
+        if start < len(items) and items[start] == "{":
+            result.append((items[i + 1], items[start:close(items, start) + 1]))
+    return result
+
+
+def members(path, name):
+    return members_from_tokens(tokens((ROOT / path).read_text()), name)
+
+
+def members_from_tokens(items, name):
+    start = next(i + 2 for i in range(len(items) - 1) if items[i:i + 2] == ["enum", name])
+    start = items.index("{", start)
+    body = items[start + 1:close(items, start)]
+    names, i = [], 0
+    while i < len(body):
+        if body[i] in {"{", "(", "["}:
+            pairs = {"{": "}", "(": ")", "[": "]"}
+            i = close(body, i, body[i], pairs[body[i]]) + 1
+        elif re.fullmatch(r"[A-Z][A-Za-z_0-9]*", body[i]) and (i == 0 or body[i - 1] in {",", "]"}):
+            names.append(body[i])
+            i += 1
+        else:
+            i += 1
+    if not names or len(names) != len(set(names)):
+        raise ValueError(f"bad enum inventory: {name}")
+    return sorted(names)
+
+
+def references(items, prefix):
+    return {items[i + 2] for i in range(len(items) - 2) if items[i:i + 2] == [prefix, "::"]}
+
+
+def require_protocol_routing_sources(sources, admitted):
+    missing = sources - admitted
+    if missing:
+        raise ValueError(f"routing producer sources lack Protocol/Routing ownership: {sorted(missing)}")
+
+
+def generate():
+    files, exits = {}, {}
+    routing_sources = set()
+    contracts = ROOT / HTTP / "contracts"
+    paths = sorted(p for p in contracts.rglob("*.rs") if "tests" not in p.relative_to(contracts).parts and p.name not in {"testing.rs", "structure_tests.rs"})
+    scoped_functions = {HTTP + name: names for name, names in ROOT_FUNCTIONS.items()} | STORAGE_FUNCTIONS
+    paths += [ROOT / path for path in scoped_functions]
+    for path in paths:
+        relative = str(path.relative_to(ROOT))
+        items = tokens(path.read_text())
+        whole_module = path.is_relative_to(contracts)
+        selected = [(name, body) for name, body in functions(items) if whole_module or name in scoped_functions[relative]]
+        if not whole_module and not scoped_functions[relative] <= {name for name, _ in selected}:
+            raise ValueError(f"missing scoped function in {relative}")
+        if whole_module:
+            files[relative] = hashlib.sha256(" ".join(items).encode()).hexdigest()
+        counts = {}
+        for name, body in selected:
+            counts[name] = counts.get(name, 0) + 1
+            key = f"{relative}::{name}#{counts[name]}"
+            calls = []
+            for i in range(len(body) - 1):
+                if body[i] in RENDER and body[i + 1] == "(":
+                    calls.append(body[i])
+                elif i >= 2 and body[i - 2:i] == ["S3Response", "::"] and body[i + 1] == "(":
+                    calls.append("S3Response::" + body[i])
+            exits[key] = {"tokens_sha256": hashlib.sha256(" ".join(body).encode()).hexdigest(), "render_calls": calls}
+            if relative in {HTTP + "router.rs", HTTP + "request.rs"}:
+                routing_sources |= references(body, "ServerError")
+            if path.name in {"buffered.rs", "streaming.rs"} or (path.name == "serve.rs" and name not in {"handle", "response_to_hyper_with_request_body"}):
+                escaped = set(body) & RAW
+                if escaped:
+                    raise ValueError(f"raw-renderer/cause escape in {key}: {sorted(escaped)}")
+    for relative in SHARED_SOURCE_PINS:
+        files[relative] = hashlib.sha256(" ".join(tokens((ROOT / relative).read_text())).encode()).hexdigest()
+    contract = tokens((contracts / "mod.rs").read_text())
+    mapped = tokens((contracts / "mapped.rs").read_text())
+    # Stage and authority constructors stay private to their checked consumer.
+    for declaration in ["enum Stage", "struct Authority"]:
+        if not re.search(r"^" + declaration + r"\b", (contracts / "mod.rs").read_text(), re.M):
+            raise ValueError(f"non-private {declaration}")
+    for type_name, source in [("Authority", contract), ("Failure", contract), ("MappedFailure", mapped)]:
+        start = next(i + 2 for i in range(len(source) - 1) if source[i:i + 2] == ["struct", type_name])
+        start = source.index("{", start)
+        fields = source[start + 1:close(source, start)]
+        if "pub" in fields:
+            raise ValueError(f"public fields in sealed {type_name}")
+    # Include the actual transitive URI decoder, not only errors spelled in
+    # route() itself. Rebaselining must not waive a missing checked source.
+    routing_arm = next(i + 4 for i in range(len(contract) - 4) if contract[i:i + 4] == ["Stage", "::", "Routing", "=>"])
+    routing_open = contract.index("(", routing_arm)
+    routing_policy = contract[routing_open:close(contract, routing_open, "(", ")") + 1]
+    require_protocol_routing_sources(routing_sources, references(routing_policy, "E"))
+    referenced = references(contract, "E") | references(mapped, "ServerError")
+    auth_referenced = references(mapped, "AuthError")
+    raw_rejected = {"ConditionalRequestConflict", "OperationAborted", "PreconditionFailed", "NotModified"}
+    policy = " ".join(contract)
+    for rejected_arm in [
+        "E :: ConditionalRequestConflict { . . } | E :: OperationAborted => false",
+        "E :: PreconditionFailed { . . } | E :: NotModified { . . } => false",
+    ]:
+        if rejected_arm not in policy:
+            raise ValueError("raw condition/conflict rejection policy changed")
+    selectors = {
+        "ServerError": {name: "rejected raw source: checked execution/evaluation or a later operation contract required" if name in raw_rejected else "policy/selector referenced: checked profile, stage and evidence decide allowance; not coverage" if name in referenced else "deferred: not admitted by scoped Put/Get/Protocol contract" for name in members("crates/server-core/src/error.rs", "ServerError")},
+        "AuthError": {name: "authentication selector referenced: checked owner/stage decide allowance; not coverage" if name in auth_referenced else "not admitted here: consumed earlier or deferred outside this slice" for name in members("crates/auth/src/error.rs", "AuthError")},
+    }
+    return {"schema": 1, "module_tokens": files, "function_exits": exits, "source_selectors": selectors, "protocol_routing_sources": sorted(routing_sources)}
+
+
+def self_test():
+    sample = 'fn scoped() { /* nested /* } */ comment */ let s = r###"error_xml({})"###; response.render(ids); }'
+    body = functions(tokens(sample))[0][1]
+    assert [body[i] for i in range(len(body) - 1) if body[i] in RENDER and body[i + 1] == "("] == ["render"]
+    changed = functions(tokens(sample.replace("response.render(ids);", "S3Response::error_with_ids(err, path, ids); response.render(ids);")))[0][1]
+    assert set(changed) & RAW == {"error_with_ids"}
+    assert hashlib.sha256(" ".join(body).encode()).digest() != hashlib.sha256(" ".join(changed).encode()).digest()
+    assert tokens("fn a<'a>() { let c = '}'; }")[-1] == "}"
+    assert functions(tokens("fn hash(input: &[u8; 8]) -> [u8; 32] { [0; 32] }"))[0][0] == "hash"
+    assert members_from_tokens(tokens('enum E { #[error("})")] First { field: T }, Second(T), Third }'), "E") == ["First", "Second", "Third"]
+    assert members_from_tokens(tokens("enum E { First, AddedSelector }"), "E") != members_from_tokens(tokens("enum E { First }"), "E")
+    require_protocol_routing_sources({"InvalidURI"}, {"InvalidURI", "InvalidRequest"})
+    try:
+        require_protocol_routing_sources({"InvalidURI"}, {"InvalidRequest"})
+    except ValueError:
+        pass
+    else:
+        raise ValueError("missing transitive routing source self-test failed")
+    try:
+        members_from_tokens(tokens("enum E { First, First }"), "E")
+    except ValueError:
+        pass
+    else:
+        raise ValueError("duplicate selector self-test failed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--update-baseline", action="store_true")
+    args = parser.parse_args()
+    try:
+        self_test()
+        current = generate()
+        text = PLAN.read_text()
+        before, tail = text.split(START, 1)
+        baseline, after = tail.split(END, 1)
+        rendered = "\n```json\n" + json.dumps(current, indent=2, sort_keys=True) + "\n```\n"
+        if args.update_baseline:
+            PLAN.write_text(before + START + rendered + END + after)
+        elif baseline != rendered:
+            raise ValueError("scoped selector/exit baseline changed; inspect source and update the plan baseline in the same independently reviewed change")
+        print(f"scoped runtime baseline: {len(current['function_exits'])} function entries, {sum(len(e['render_calls']) for e in current['function_exits'].values())} named rendering/handoff calls, {sum(len(v) for v in current['source_selectors'].values())} source enum members; not a coverage percentage")
+    except (ValueError, OSError, StopIteration, AssertionError) as error:
+        parser.exit(1, f"scoped error contract guard: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

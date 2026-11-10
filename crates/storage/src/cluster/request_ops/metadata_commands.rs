@@ -594,6 +594,14 @@ impl super::StorageCluster {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn test_install_scoped_metadata_command_terminal_slot_removal_hook(&self, hook: MetadataCommandTerminalSlotRemovalTestHook) -> MetadataCommandTerminalSlotRemovalTestHookGuard {
+        let scope_id = self.metadata_command_apply_test_hook_scope_id();
+        let removed = METADATA_COMMAND_TERMINAL_SLOT_REMOVAL_HOOKS.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner()).insert(scope_id, hook);
+        assert!(removed.is_none(), "duplicate terminal-slot control");
+        MetadataCommandTerminalSlotRemovalTestHookGuard { scope_id }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_install_global_metadata_command_terminal_slot_removal_hook(
         &self,
@@ -2915,6 +2923,8 @@ impl super::StorageCluster {
             Err(error)
                 if metadata_command_abandonment_observation_error_is_retryable(&error.source) =>
             {
+                #[cfg(any(test, feature = "test-hooks"))]
+                super::retry_test_control::limit_direct_put_retry_work(self, super::DirectPutRetryWorkTestPoint::AbandonmentObservation, work_budget);
                 let Err(budget_error) = work_budget.sleep_after_contention(
                     "metadata command abandonment observation retry budget exhausted",
                 ) else {
@@ -2930,7 +2940,17 @@ impl super::StorageCluster {
                     MetadataCommandBudgetExhaustionOutcome::PublishedPendingRecovery => Ok(
                         MetadataCommandAbandonmentObservation::PublishedPendingRecovery,
                     ),
-                    MetadataCommandBudgetExhaustionOutcome::Error(error) => Err(error.into()),
+                    MetadataCommandBudgetExhaustionOutcome::Error(mut budget_error) => {
+                        // Only a classified NotPublished result returns the
+                        // original budget. Published/uncertain outcomes retain
+                        // their existing recovery owner and must not be relabelled.
+                        if let StoreError::MetadataCommandRetryWorkExhausted { observation, .. } = &mut budget_error {
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            let _ = super::retry_test_control::put_workflow_action(self, super::PutWorkflowTestPoint::AbandonmentClassified);
+                            *observation = Some(Box::new(crate::error::MetadataRetryObservation::new(super::bucket_snapshot_error_to_object_pg_action_error(error.source))));
+                        }
+                        Err(budget_error.into())
+                    }
                 }
             }
             Err(error) => Err(error.source),

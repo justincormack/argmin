@@ -4022,14 +4022,12 @@ fn begin_bucket_delete_deadline_after_final_visibility_does_not_install_mark_com
     let error = cluster
         .test_begin_bucket_delete_if_current(&bucket)
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            crate::BucketWriteDrainError::Store(StoreError::MetadataCommandContention {
-                context: "bucket delete mark-deleting admission budget exhausted"
-            })
-        ),
-        "deadline after final visibility should return retryable contention, got {error:?}"
+    let crate::BucketWriteDrainError::Store(source) = &error else {
+        panic!("unexpected drain error: {error:?}");
+    };
+    assert_legacy_metadata_retry_budget(
+        source,
+        "bucket delete mark-deleting admission budget exhausted",
     );
     assert_eq!(
         hook_calls.load(Ordering::SeqCst),
@@ -6445,10 +6443,13 @@ fn post_reservation_exact_bucket_frontier_waits_for_published_replica_convergenc
             Some(1),
         )
         .expect_err("published command must not advance the exact-bucket drain frontier");
-    assert!(matches!(
-        error,
-        crate::BucketWriteDrainError::Store(StoreError::MetadataCommandContention { .. })
-    ));
+    let crate::BucketWriteDrainError::Store(source) = &error else {
+        panic!("unexpected drain error: {error:?}");
+    };
+    assert_legacy_metadata_retry_budget(
+        source,
+        "exact bucket object command convergence budget exhausted",
+    );
     assert_eq!(
         cluster
             .test_bucket_delete_post_reservation_next_object_pg_id(&drain)
@@ -6553,10 +6554,13 @@ fn post_reservation_exact_bucket_frontier_waits_for_terminal_slot_cleanup() {
             Some(8),
         )
         .expect_err("deferred terminal cleanup must not advance the exact-bucket drain frontier");
-    assert!(matches!(
-        error,
-        crate::BucketWriteDrainError::Store(StoreError::MetadataCommandContention { .. })
-    ));
+    let crate::BucketWriteDrainError::Store(source) = &error else {
+        panic!("unexpected drain error: {error:?}");
+    };
+    assert_legacy_metadata_retry_budget(
+        source,
+        "exact bucket object command terminal cleanup budget exhausted",
+    );
     assert!(
         cleanup_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0,
         "the bounded drain must reach deferred pending-slot removal"

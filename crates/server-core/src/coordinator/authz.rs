@@ -530,6 +530,7 @@ impl Coordinator {
         Self::ensure_put_object_write_acl_supported(bucket_info, &req.acl)?;
         Self::validate_requested_object_lock_state(bucket_info, req.object_lock)?;
         Ok(AuthorizedPutObjectWrite {
+            conditional_execution: req.object.conditional_execution.clone(),
             bucket: req.object.bucket.name_typed().clone(),
             key: req.object.key_typed().clone(),
             requester: req.object.requester().clone(),

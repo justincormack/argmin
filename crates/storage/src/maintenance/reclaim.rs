@@ -611,6 +611,7 @@ fn store_error_is_retryable(error: &StoreError) -> bool {
     }
     match error {
         StoreError::MetadataCommandContention { .. }
+        | StoreError::MetadataCommandRetryWorkExhausted { .. }
         | StoreError::MetadataCommandLogConflict { .. }
         | StoreError::MetadataCommandLogGap { .. }
         | StoreError::MetadataCommandPendingConflict { .. }
@@ -648,6 +649,7 @@ fn object_payload_reclaim_worker_should_defer(
             | ObjectPgActionError::StaleDirectPutCommitSnapshot
             | ObjectPgActionError::StaleStreamFinalizeSnapshot
             | ObjectPgActionError::SnapshotReinspectionConflict
+            | ObjectPgActionError::ObservedPutMutationConflict { .. }
             | ObjectPgActionError::StaleMultipartCompletionSnapshot
             | ObjectPgActionError::MultipartConditionalRequestConflict
             | ObjectPgActionError::MultipartPrepublicationBarrierExhausted,

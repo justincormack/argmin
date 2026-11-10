@@ -1631,15 +1631,10 @@ fn low_level_put_object_stream_create_bounds_durable_delete_drain_wait() {
         started.elapsed() < Duration::from_secs(12),
         "held durable drain should return within the stream-create retry budget"
     );
-    assert!(
-        matches!(
-            err,
-            crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention {
-                context: "put object stream create retry budget exhausted",
-            })
-        ),
-        "held durable drain should return retryable contention, got {err:?}"
-    );
+    let crate::ObjectPgActionError::Store(source) = &err else {
+        panic!("unexpected stream-create error: {err:?}");
+    };
+    assert_legacy_metadata_retry_budget(source, "put object stream create retry budget exhausted");
 
     let primary_pg = map
         .node(NodeId::new(1))

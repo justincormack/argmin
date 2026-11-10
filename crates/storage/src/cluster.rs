@@ -142,6 +142,17 @@ use crate::{BucketSnapshotLoadError, MetadataError, ObjectPgActionError};
 
 mod local;
 mod request_ops;
+#[cfg(any(test, feature = "test-hooks"))]
+mod retry_test_control;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use retry_test_control::{
+    DirectPutRetryWorkTestGuard, DirectPutRetryWorkTestPoint, PutWorkflowTestGuard,
+    PutWorkflowTestPoint,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) use retry_test_control::{
+    HeldDirectPutTerminal, ObservedDirectPutAttempt, ObservedPendingPut,
+};
 
 include!("cluster/core.rs");
 
