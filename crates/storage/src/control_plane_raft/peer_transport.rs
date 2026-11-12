@@ -129,24 +129,17 @@ impl ControlPlaneRaftPeerRpcResponseTag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ControlPlaneRaftAppendEntriesResponseTag {
     Success,
-    PartialSuccess,
     Conflict,
     HigherVote,
 }
 
 impl ControlPlaneRaftAppendEntriesResponseTag {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 4] = [
-        Self::Success,
-        Self::PartialSuccess,
-        Self::Conflict,
-        Self::HigherVote,
-    ];
+    pub(super) const ALL: [Self; 3] = [Self::Success, Self::Conflict, Self::HigherVote];
 
     pub(super) fn as_u8(self) -> u8 {
         match self {
             Self::Success => 1,
-            Self::PartialSuccess => 2,
             Self::Conflict => 3,
             Self::HigherVote => 4,
         }
@@ -155,7 +148,6 @@ impl ControlPlaneRaftAppendEntriesResponseTag {
     pub(super) fn from_u8(value: u8) -> Result<Self, u8> {
         match value {
             1 => Ok(Self::Success),
-            2 => Ok(Self::PartialSuccess),
             3 => Ok(Self::Conflict),
             4 => Ok(Self::HigherVote),
             value => Err(value),
@@ -252,7 +244,7 @@ pub(crate) enum ControlPlaneRaftPeerRpcRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlPlaneRaftPeerRpcResponse {
-    AppendEntries(AppendEntriesResponse<ControlPlaneRaftTypeConfig>),
+    AppendEntries(AppendResult<ControlPlaneRaftTypeConfig>),
     Vote(VoteResponse<ControlPlaneRaftTypeConfig>),
     TransferLeader(TransferLeaderResponse<ControlPlaneRaftTypeConfig>),
 }
@@ -394,7 +386,7 @@ impl ControlPlaneRaftPeerRpcResponse {
         write_raft_u8(&mut out, self.wire_tag().as_u8());
         match self {
             Self::AppendEntries(response) => {
-                write_raft_append_entries_response(&mut out, response);
+                write_raft_append_entries_response(&mut out, response)?;
             }
             Self::Vote(response) => {
                 write_raft_vote_response(&mut out, response);
@@ -1259,7 +1251,7 @@ impl ControlPlaneRaftPeerTransportPolicy {
         }
         let expected_voters = expected.voter_ids().collect::<BTreeSet<_>>();
         let actual_voters = membership.voter_ids().collect::<BTreeSet<_>>();
-        let actual_learners = membership.learner_ids().collect::<BTreeSet<_>>();
+        let actual_learners = membership.non_write_voter_ids().collect::<BTreeSet<_>>();
         let actual_nodes = membership
             .nodes()
             .map(|(node_id, node)| (*node_id, node.clone()))
@@ -2588,10 +2580,8 @@ impl RaftNetworkV2<ControlPlaneRaftTypeConfig> for ControlPlaneRaftPeerNetwork {
         &mut self,
         rpc: AppendEntriesRequest<ControlPlaneRaftTypeConfig>,
         option: RPCOption,
-    ) -> Result<
-        AppendEntriesResponse<ControlPlaneRaftTypeConfig>,
-        RPCError<ControlPlaneRaftTypeConfig>,
-    > {
+    ) -> Result<AppendResult<ControlPlaneRaftTypeConfig>, RPCError<ControlPlaneRaftTypeConfig>>
+    {
         let deadline = self.effective_rpc_deadline(&option)?;
         self.policy
             .validate_append_entries(

@@ -779,13 +779,43 @@ fn control_plane_openraft_explicit_handles_manage_membership_and_leadership() {
 }
 
 #[test]
+fn control_plane_openraft_intersecting_membership_change_uses_one_entry() {
+    ControlPlaneRaftTypeConfig::run(async {
+        let (leader, follower) =
+            initialized_two_node_authorities("intersecting-membership", 451, 452).await;
+        let before = leader.status().await.unwrap().last_log_id().unwrap();
+        let changed = leader
+            .replace_voters(BTreeSet::from([451]), false)
+            .await
+            .unwrap();
+        assert_eq!(changed.index(), before.index() + 1);
+        let status = leader.status().await.unwrap();
+        assert_eq!(status.effective_voters(), &BTreeSet::from([451]));
+        assert_eq!(status.applied_voters(), &BTreeSet::from([451]));
+        assert_eq!(status.applied_membership_log_id(), Some(changed));
+        assert_eq!(leader.proposal_lease_retry_count_for_test(), 0);
+        leader.shutdown().await.unwrap();
+        follower.shutdown().await.unwrap();
+    });
+}
+
+#[test]
 fn control_plane_openraft_partial_membership_transition_is_not_retried() {
     ControlPlaneRaftTypeConfig::run(async {
         let operation_timeout = Duration::from_secs(2);
-        let (authority1, authority2) = initialized_two_node_authorities(
+        // Three voters to one requires joint consensus: the old quorum {452, 453}
+        // does not intersect the target quorum {451}. Two voters to one now uses
+        // a single entry and cannot exercise a failed final proposal.
+        let ThreeVoterAuthorityFixture {
+            authority1,
+            authority2,
+            authority3,
+            ..
+        } = initialized_three_node_voter_authorities(
             "control-plane-raft-partial-membership-no-retry-test",
             451,
             452,
+            453,
         )
         .await;
         let before_log_id = authority1
@@ -852,7 +882,7 @@ fn control_plane_openraft_partial_membership_transition_is_not_retried() {
         assert_eq!(last_log_id.index(), before_log_id.index() + 1);
         assert_eq!(effective_membership_log_id, Some(last_log_id));
         assert_eq!(joint_config.len(), 2);
-        assert!(joint_config.contains(&BTreeSet::from([451, 452])));
+        assert!(joint_config.contains(&BTreeSet::from([451, 452, 453])));
         assert!(joint_config.contains(&BTreeSet::from([451])));
 
         ControlPlaneRaftTypeConfig::sleep(Duration::from_millis(50)).await;
@@ -864,6 +894,7 @@ fn control_plane_openraft_partial_membership_transition_is_not_retried() {
 
         authority1.shutdown().await.unwrap();
         authority2.shutdown().await.unwrap();
+        authority3.shutdown().await.unwrap();
     });
 }
 
@@ -1522,6 +1553,7 @@ fn control_plane_openraft_restarted_stale_leader_rejects_command_without_quorum(
         let replacement_status = authority2.status().await.unwrap();
         assert_eq!(replacement_status.current_leader(), Some(92));
 
+        let restarted_term = restart_artifact.log_store.vote.unwrap().leader_id.term + 1;
         let (restored_log_store, restored_state_machine) = restart_artifact.restore().unwrap();
         let restored_log_store_for_status = restored_log_store.clone();
         let restarted_raft = Raft::<ControlPlaneRaftTypeConfig, ControlPlaneRaftStateMachine>::new(
@@ -1538,17 +1570,17 @@ fn control_plane_openraft_restarted_stale_leader_rejects_command_without_quorum(
             restored_log_store_for_status,
             "test-cluster",
         );
-        restarted_authority
-            .wait_for_current_leader(
-                91,
-                Duration::from_secs(1),
-                "stale restarted leader restored its local leadership view",
-            )
-            .await
-            .unwrap();
+        wait_for_authority_status_matching(
+            &restarted_authority,
+            Duration::from_secs(1),
+            "stale restarted leader campaigns in a higher term",
+            |status| status.current_term() == Some(restarted_term),
+        )
+        .await;
         let stale_status = restarted_authority.status().await.unwrap();
-        assert_eq!(stale_status.current_leader(), Some(91));
-        assert!(stale_status.linearized_authority_serving());
+        assert_eq!(stale_status.current_leader(), None);
+        assert!(!stale_status.linearized_authority_serving());
+        assert_eq!(stale_status.server_state(), ServerState::Candidate);
         let before = restarted_authority
             .current_control_plane_snapshot()
             .await
@@ -1562,10 +1594,7 @@ fn control_plane_openraft_restarted_stale_leader_rejects_command_without_quorum(
         .await;
         assert!(matches!(
             &confirmation_error,
-            ControlPlaneError::OpenRaftOperation {
-                kind: ControlPlaneRaftOperationErrorKind::QuorumNotEnough,
-                ..
-            }
+            ControlPlaneError::AuthorityNotServing
         ));
 
         let error = expect_bounded_control_plane_raft_error(
@@ -1580,13 +1609,7 @@ fn control_plane_openraft_restarted_stale_leader_rejects_command_without_quorum(
         )
         .await;
         assert!(
-            matches!(
-                &error,
-                ControlPlaneError::OpenRaftOperation {
-                    kind: ControlPlaneRaftOperationErrorKind::QuorumNotEnough,
-                    ..
-                }
-            ),
+            matches!(&error, ControlPlaneError::AuthorityNotServing),
             "stale restarted leader returned unexpected error: {error:?}"
         );
         assert_eq!(
@@ -4076,6 +4099,15 @@ fn control_plane_openraft_restarted_leader_resumes_writes_and_reads() {
             .await
             .unwrap();
 
+        let restarted_status = wait_for_authority_status_matching(
+            &restarted_authority,
+            Duration::from_secs(1),
+            "restarted leader applied its new-term entry before serving",
+            ControlPlaneRaftAuthorityStatus::linearized_authority_serving,
+        )
+        .await;
+        assert!(restarted_status.current_term().unwrap() > bootstrap.log_id().leader_id.term);
+
         let resumed_write = restarted_authority
             .submit_control_plane_command(ControlPlaneCommand::MarkNodeAvailability {
                 node_id: NodeId::new(903),
@@ -4406,6 +4438,14 @@ fn control_plane_openraft_restart_replays_committed_entries() {
         .unwrap();
 
         assert!(raft.is_initialized().await.unwrap());
+        // A restored leader must win a new term and commit its blank entry.
+        raft.wait(Some(Duration::from_secs(1)))
+            .metrics(
+                |metrics| metrics.last_applied == Some(raft_log_id(4, 1, 4)),
+                "restored leader applies its new-term blank after replay",
+            )
+            .await
+            .unwrap();
         let raft_state = raft
             .with_raft_state(|state| {
                 (
@@ -4416,8 +4456,8 @@ fn control_plane_openraft_restart_replays_committed_entries() {
             })
             .await
             .unwrap();
-        assert_eq!(raft_state.0, Some(raft_log_id(3, 1, 3)));
-        assert_eq!(raft_state.1, Some(raft_log_id(3, 1, 3)));
+        assert_eq!(raft_state.0, Some(raft_log_id(4, 1, 4)));
+        assert_eq!(raft_state.1, Some(raft_log_id(4, 1, 4)));
         assert_eq!(raft_state.2, Some(raft_log_id(3, 1, 2)));
         let applied_state = raft
             .with_state_machine(|state_machine| {
@@ -4426,15 +4466,25 @@ fn control_plane_openraft_restart_replays_committed_entries() {
             })
             .await
             .unwrap();
-        assert_eq!(applied_state.0, Some(raft_log_id(3, 1, 3)));
+        assert_eq!(applied_state.0, Some(raft_log_id(4, 1, 4)));
         assert_eq!(applied_state.1.log_id(), &Some(raft_log_id(3, 1, 2)));
         assert_eq!(
             RaftLogStorage::read_committed(&mut restored_log_store)
                 .await
                 .unwrap(),
-            Some(raft_log_id(3, 1, 3))
+            Some(raft_log_id(4, 1, 4))
         );
 
+        assert_eq!(
+            restored_log_store.persisted_vote().unwrap(),
+            Some(Vote::new_committed(4, 1))
+        );
+        assert_eq!(
+            RaftLogReader::try_get_log_entries(&mut restored_log_store, 4..5)
+                .await
+                .unwrap(),
+            vec![blank_entry(4, 1, 4)]
+        );
         raft.shutdown().await.unwrap();
     });
 }

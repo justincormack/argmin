@@ -1761,26 +1761,28 @@ fn control_plane_openraft_durable_single_node_restores_artifact() {
             .store_durable_artifact(&path)
             .unwrap();
 
-        let authority =
-            ControlPlaneRaftAuthority::new_single_node_durable(cluster_name, 1, &path)
-                .await
-                .unwrap();
+        let authority = ControlPlaneRaftAuthority::new_single_node_durable(cluster_name, 1, &path)
+            .await
+            .unwrap();
         assert!(authority.is_initialized().await.unwrap());
         authority
             .wait_for_applied_log_id(
-                raft_log_id(3, 1, 3),
+                raft_log_id(4, 1, 4),
                 Duration::from_secs(1),
-                "durable single-node authority replayed committed suffix",
+                "durable single-node authority replayed suffix and elected a new term",
             )
             .await
             .unwrap();
         let status = authority.status().await.unwrap();
-        assert_eq!(status.applied(), Some(raft_log_id(3, 1, 3)));
-        assert_eq!(status.committed(), Some(raft_log_id(3, 1, 3)));
+        assert_eq!(status.current_term(), Some(4));
+        assert!(status.linearized_authority_serving());
+        assert_eq!(status.applied(), Some(raft_log_id(4, 1, 4)));
+        assert_eq!(status.committed(), Some(raft_log_id(4, 1, 4)));
         assert_eq!(
             status.applied_membership_log_id(),
             Some(raft_log_id(3, 1, 2))
         );
+        authority.shutdown().await.unwrap();
     });
 }
 

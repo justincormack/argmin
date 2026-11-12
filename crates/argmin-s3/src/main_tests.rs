@@ -2396,6 +2396,30 @@ mod tests {
             expected_before_restart,
             "restart must recover the large retained WAL suffix before monitor checkpoint"
         );
+        let restarted_status = harness
+            .control_plane
+            .block_on(harness.authority.status())
+            .expect("restarted retained-log status should read");
+        assert!(restarted_status.current_term() > pre_restart_status.current_term());
+        let previous_binding = expected_before_restart
+            .lease_grant_horizon_authority()
+            .expect("pre-restart heartbeats should establish a lease horizon");
+        let restarted_binding = LeaseHorizonAuthorityBinding::checked_new(
+            previous_binding.clock_generation(),
+            restarted_status.current_term(),
+        )
+        .expect("restarted authority binding should be valid");
+        let ControlPlaneError::PreviousLeaseGrantHorizonStillActive {
+            fenced_until_ms, ..
+        } = expected_before_restart
+            .validate_lease_grant_horizon_rebinding(restarted_binding, now_ms)
+            .expect_err("the new term must wait for the previous lease horizon")
+        else {
+            panic!("restart should be fenced by the previous term's lease horizon");
+        };
+        // Model the restart fence before measuring sustained heartbeat traffic.
+        // The first measured heartbeat still pays for durably rebinding the horizon.
+        now_ms = fenced_until_ms;
         let large_artifact_bytes = harness
             .authority
             .durability_metric_snapshots_for_test()
@@ -2425,6 +2449,26 @@ mod tests {
             .durable_wal_monitor_snapshot_for_test()
             .expect("pre-peering WAL monitor snapshot should read")
             .offsets();
+        // The restart fence outlasts every old node lease. Renew all nodes before
+        // sending Peering proofs so the first reporter cannot complete degraded
+        // peering while the other acting-set members still have expired leases.
+        // Include these recovery writes in the measured durability totals.
+        for node_id in 0..STORAGE_NODE_COUNT {
+            harness
+                .control_plane
+                .refresh_node_heartbeat(
+                    heartbeat(
+                        node_id,
+                        &endpoints[usize::try_from(node_id).unwrap()],
+                        peering_epoch,
+                        Vec::new(),
+                    ),
+                    now_ms,
+                )
+                .expect("post-fence heartbeat should restore the node lease");
+            heartbeat_requests += 1;
+            now_ms += 1;
+        }
         let mut peering_monitor_checkpoint_total = 0_u64;
         let mut post_purge_artifact_bytes = Vec::new();
         for interval in 0..SUSTAINED_PEERING_INTERVALS {
@@ -3865,7 +3909,7 @@ mod tests {
                     .expect("test peer listener should accept");
             });
             let granted = client
-                .send_vote(term, None, false)
+                .send_vote(term, None, None)
                 .expect("test peer vote should receive a response");
             accept.join().expect("test peer accept should finish");
             let worker_deadline = Instant::now() + Duration::from_secs(5);
@@ -4244,8 +4288,7 @@ mod tests {
         assert!(state_path.exists());
         harness.shutdown();
 
-        let mut restarted =
-            raft_durable_test_harness("heartbeat-restart", &state_path);
+        let mut restarted = raft_durable_test_harness("heartbeat-restart", &state_path);
         bootstrap_empty_raft_control_plane(&restarted.control_plane, &config)
             .expect("durable raft control-plane restart bootstrap should be a no-op");
         let restored = restarted
@@ -4271,7 +4314,7 @@ mod tests {
             .block_on(restarted.authority.status())
             .expect("restarted Raft status should read")
             .applied();
-        let refreshed = restarted
+        let error = restarted
             .control_plane
             .refresh_node_heartbeat(
                 node_heartbeat! {
@@ -4285,21 +4328,75 @@ mod tests {
                 },
                 20_400,
             )
-            .expect("fresh post-restart heartbeat should renew live serving state");
+            .expect_err("new Raft term must respect the previous lease horizon");
+        assert!(matches!(
+            error,
+            ControlPlaneError::PreviousLeaseGrantHorizonStillActive {
+                authority_now_ms: 20_400,
+                fenced_until_ms: 41_000,
+            }
+        ));
+        assert_eq!(
+            restarted.control_plane.current_snapshot().unwrap(),
+            restored,
+            "a fenced heartbeat must not change the restored state"
+        );
+
+        let refreshed = restarted
+            .control_plane
+            .refresh_node_heartbeat(
+                node_heartbeat! {
+                    node_id: NodeId::new(1),
+                    node_incarnation: 1,
+                    endpoint: "/tmp/argmin-raft-node-1.sock".to_string(),
+                    observed_epoch: restored.cluster_epoch(),
+                    requested_lease_duration_ms: 600,
+                    cluster_map_history_route_references: Default::default(),
+                    pg_observations: vec![NodePgHeartbeatObservation::for_test(PgId::new(7), PgState::Active, proof)],
+                },
+                41_000,
+            )
+            .expect("heartbeat should establish the new term's horizon after the fence expires");
         assert!(refreshed.lease().serving());
-        assert_eq!(refreshed.lease().lease_deadline_ms(), 21_000);
+        assert_eq!(refreshed.lease().lease_deadline_ms(), 41_600);
+        let applied_after_refresh = restarted
+            .control_plane
+            .block_on(restarted.authority.status())
+            .expect("restarted Raft status should read after refresh")
+            .applied();
+        assert!(
+            applied_after_refresh > applied_before_refresh,
+            "rebinding the lease horizon to the new term must be durable"
+        );
+        let steady_refresh = restarted
+            .control_plane
+            .refresh_node_heartbeat(
+                node_heartbeat! {
+                    node_id: NodeId::new(1),
+                    node_incarnation: 1,
+                    endpoint: "/tmp/argmin-raft-node-1.sock".to_string(),
+                    observed_epoch: restored.cluster_epoch(),
+                    requested_lease_duration_ms: 600,
+                    cluster_map_history_route_references: Default::default(),
+                    pg_observations: vec![NodePgHeartbeatObservation::for_test(PgId::new(7), PgState::Active, proof)],
+                },
+                41_100,
+            )
+            .expect("heartbeat covered by the new term's horizon should stay live");
+        assert!(steady_refresh.lease().serving());
+        assert_eq!(steady_refresh.lease().lease_deadline_ms(), 41_700);
         assert_eq!(
             restarted
-                .control_plane
-                .block_on(restarted.authority.status())
-                .expect("restarted Raft status should read after refresh")
-                .applied(),
-            applied_before_refresh,
-            "post-restart heartbeat covered by the restored horizon should remain volatile"
-        );
-        let runtime_map =
-            ControlPlaneRuntimeMapSource::runtime_map_snapshot(&restarted.control_plane, 20_400)
-                .expect("durable raft runtime map should read after fresh heartbeat");
+            .control_plane
+            .block_on(restarted.authority.status())
+            .expect("restarted Raft status should read after covered refresh")
+            .applied(),
+        applied_after_refresh,
+        "heartbeat covered by the new horizon should remain volatile"
+    );
+    let runtime_map =
+        ControlPlaneRuntimeMapSource::runtime_map_snapshot(&restarted.control_plane, 41_100)
+            .expect("durable raft runtime map should read after fresh heartbeat");
         let restored_route = runtime_map
             .pg_routes()
             .iter()
@@ -4307,7 +4404,7 @@ mod tests {
             .expect("restored runtime map should include PG route");
         assert_eq!(restored_route.state(), PgState::Active);
         assert_eq!(restored_route.primary_node_id(), NodeId::new(1));
-        assert_eq!(restored_route.primary_lease_deadline_ms(), Some(21_000));
+        assert_eq!(restored_route.primary_lease_deadline_ms(), Some(41_700));
 
         restarted.shutdown();
         fs::remove_dir_all(&state_dir).unwrap();
@@ -5604,8 +5701,20 @@ mod tests {
             .runtime
             .block_on(restarted.authority.status())
             .expect("restarted durable status should read");
-        assert_eq!(restored_status.applied_index(), Some(after_applied_index));
-        assert_eq!(restored_status.committed_index(), Some(after_applied_index));
+        // A restarted leader wins a new term and commits a blank entry after the
+        // preserved rejected command, without changing the control-plane state.
+        assert_eq!(
+            restored_status.current_term(),
+            after_status.current_term().map(|term| term + 1)
+        );
+        assert_eq!(
+            restored_status.applied_index(),
+            Some(after_applied_index + 1)
+        );
+        assert_eq!(
+            restored_status.committed_index(),
+            Some(after_applied_index + 1)
+        );
 
         restarted.shutdown();
         fs::remove_dir_all(&state_dir).unwrap();

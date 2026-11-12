@@ -117,7 +117,7 @@ fn control_plane_raft_peer_rpc_vote_request_frames_round_trip() {
     let request = VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 9),
         last_log_id: Some(raft_log_id(3, 7, 8)),
-        leadership_transfer: true,
+        leadership_transfer_from: Some(Vote::<ControlPlaneRaftLeaderId>::new_committed(3, 7)),
     };
     let encoded = ControlPlaneRaftPeerRpcRequest::Vote(request.clone())
         .encode_frame()
@@ -139,13 +139,97 @@ fn control_plane_raft_peer_rpc_vote_request_frames_round_trip() {
 }
 
 #[test]
+fn control_plane_raft_peer_transfer_vote_requires_the_current_authorizing_leader() {
+    ControlPlaneRaftTypeConfig::run(async {
+        let authority =
+            ControlPlaneRaftAuthority::new_single_node_in_memory("transfer-vote-authority", 1)
+                .await
+                .unwrap();
+        let leader = Vote::<ControlPlaneRaftLeaderId>::new_committed(3, 7);
+        let heartbeat = ControlPlaneRaftPeerRpcRequest::AppendEntries(AppendEntriesRequest {
+            vote: leader,
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        })
+        .encode_frame()
+        .unwrap();
+        handle_control_plane_raft_peer_rpc_frame_with_identity(authority.raft(), &heartbeat, None)
+            .await
+            .unwrap();
+        for (authorizer, granted) in [(Vote::new_committed(2, 7), false), (leader, true)] {
+            let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
+                vote: Vote::new(4, 9),
+                last_log_id: None,
+                leadership_transfer_from: Some(authorizer),
+            })
+            .encode_frame()
+            .unwrap();
+            let response = handle_control_plane_raft_peer_rpc_frame_with_identity(
+                authority.raft(),
+                &request,
+                None,
+            )
+            .await
+            .unwrap();
+            let ControlPlaneRaftPeerRpcResponse::Vote(response) =
+                ControlPlaneRaftPeerRpcResponse::decode_frame(&response).unwrap()
+            else {
+                panic!("vote request returned a different response kind")
+            };
+            assert_eq!(response.vote_granted, granted);
+            assert_eq!(
+                response.vote,
+                if granted { Vote::new(4, 9) } else { leader }
+            );
+        }
+        authority.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn control_plane_raft_peer_conflict_hint_rejects_invalid_lengths_and_order() {
+    let log_id = raft_log_id(3, 7, 8);
+    let mut payload = Vec::new();
+    write_raft_append_entries_response(
+        &mut payload,
+        &Err(AppendError::Conflict {
+            log_id,
+            hint: Some(ConflictHint::new(Vec::new())),
+        }),
+    )
+    .unwrap();
+    let count_offset = payload.len() - std::mem::size_of::<u32>();
+    payload[count_offset..].copy_from_slice(&u32::MAX.to_be_bytes());
+    let error = RaftArtifactReader::new(&payload)
+        .read_append_entries_response()
+        .unwrap_err();
+    assert!(
+        matches!(error, ControlPlaneError::CommandDecode { message } if message.contains("exceeds remaining"))
+    );
+
+    for log_ids in [vec![log_id, log_id], vec![log_id, raft_log_id(2, 7, 6)]] {
+        let frame = ControlPlaneRaftPeerRpcResponse::AppendEntries(Err(AppendError::Conflict {
+            log_id,
+            hint: Some(ConflictHint::new(log_ids)),
+        }))
+        .encode_frame()
+        .unwrap();
+        let error = ControlPlaneRaftPeerRpcResponse::decode_frame(&frame).unwrap_err();
+        assert!(
+            matches!(error, ControlPlaneError::CommandDecode { message } if message.contains("strictly increasing"))
+        );
+    }
+}
+
+#[test]
 fn control_plane_raft_peer_auth_policy_wraps_and_verifies_request_frame() {
     let identity =
         ControlPlaneRaftPeerFrameIdentity::new("control-plane-raft-peer-transport-test", 1, 2);
     let request = VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 1),
         last_log_id: Some(raft_log_id(3, 1, 8)),
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     };
     let raw_frame = ControlPlaneRaftPeerRpcRequest::Vote(request.clone())
         .encode_frame_for_peer(&identity)
@@ -184,9 +268,9 @@ fn control_plane_raft_peer_auth_policy_wraps_and_verifies_response_frames() {
     let samples: Vec<(ControlPlaneAuthOperation, Vec<u8>)> = vec![
         (
             ControlPlaneAuthOperation::RaftAppendEntries,
-            ControlPlaneRaftPeerRpcResponse::AppendEntries(AppendEntriesResponse::HigherVote(
+            ControlPlaneRaftPeerRpcResponse::AppendEntries(Err(AppendError::HigherVote(
                 Vote::<ControlPlaneRaftLeaderId>::new(5, 2),
-            ))
+            )))
             .encode_frame_for_peer(&response_identity)
             .unwrap(),
         ),
@@ -248,7 +332,7 @@ fn control_plane_raft_peer_auth_policy_rejects_missing_wrong_or_tampered_auth() 
     let raw_frame = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 1),
         last_log_id: Some(raft_log_id(3, 1, 8)),
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&identity)
     .unwrap();
@@ -353,7 +437,7 @@ fn control_plane_raft_peer_auth_policy_rejects_envelope_payload_binding_mismatch
     let wrong_target_payload = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 1),
         last_log_id: Some(raft_log_id(3, 1, 8)),
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&wrong_target_identity)
     .unwrap();
@@ -383,11 +467,11 @@ fn control_plane_raft_peer_auth_policy_rejects_envelope_payload_binding_mismatch
 
     let response_identity = reverse_raft_peer_frame_identity(&identity);
     let append_response_payload =
-        ControlPlaneRaftPeerRpcResponse::AppendEntries(AppendEntriesResponse::HigherVote(Vote::<
+        ControlPlaneRaftPeerRpcResponse::AppendEntries(Err(AppendError::HigherVote(Vote::<
             ControlPlaneRaftLeaderId,
         >::new(
             4, 1
-        )))
+        ))))
         .encode_frame_for_peer(&response_identity)
         .unwrap();
     let mismatched_response_envelope = test_peer_scoped_credential(2)
@@ -577,7 +661,7 @@ fn control_plane_raft_peer_auth_status_snapshot_exposes_redacted_counters() {
     let raw_frame = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 1),
         last_log_id: Some(raft_log_id(3, 1, 8)),
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&identity)
     .unwrap();
@@ -648,7 +732,7 @@ fn control_plane_raft_peer_auth_status_snapshot_exposes_redacted_counters() {
 
 #[test]
 fn control_plane_raft_peer_rpc_response_frames_round_trip() {
-    let append = AppendEntriesResponse::HigherVote(Vote::<ControlPlaneRaftLeaderId>::new(5, 9));
+    let append = Err(AppendError::HigherVote(Vote::<ControlPlaneRaftLeaderId>::new(5, 9)));
     let encoded = ControlPlaneRaftPeerRpcResponse::AppendEntries(append.clone())
         .encode_frame()
         .unwrap();
@@ -988,7 +1072,7 @@ fn control_plane_raft_peer_rpc_frames_fail_closed_across_direction() {
     let request = VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 9),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     };
     let encoded_request = ControlPlaneRaftPeerRpcRequest::Vote(request)
         .encode_frame()
@@ -1021,7 +1105,7 @@ fn control_plane_raft_peer_rpc_frame_decode_fails_closed() {
     let request = VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 9),
         last_log_id: Some(raft_log_id(3, 7, 8)),
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     };
     let encoded = ControlPlaneRaftPeerRpcRequest::Vote(request)
         .encode_frame()
@@ -1056,7 +1140,7 @@ fn control_plane_raft_peer_rpc_frame_decode_fails_closed() {
             if message.contains("invalid control-plane OpenRaft peer RPC frame magic")
     ));
 
-    for version in [1_u16, 2, 3, 5] {
+    for version in [1_u16, 2, 3, 4, 6] {
         let mut unsupported_version = encoded.clone();
         unsupported_version[CONTROL_PLANE_RAFT_PEER_RPC_MAGIC.len()
             ..CONTROL_PLANE_RAFT_PEER_RPC_MAGIC.len() + 2]
@@ -1305,8 +1389,47 @@ fn control_plane_raft_peer_rpc_v3_catalogue_remains_exact_and_rejected() {
 }
 
 #[test]
-fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
-    assert_eq!(CONTROL_PLANE_RAFT_PEER_RPC_VERSION, 4);
+fn control_plane_raft_peer_rpc_v4_catalogue_remains_exact_and_rejected() {
+    let aggregate = raft_test_decode_hex(include_str!("peer_rpc_v4_current_aggregate.hex"));
+    assert_eq!(
+        (
+            aggregate.len(),
+            raft_test_hex(&checksum::sha256::digest(&aggregate))
+        ),
+        (
+            2_402,
+            "545b8dce4a167aa276609a3c67cb3a5b67baf8d552134c964a89a15ddbaa0826"
+                .to_owned()
+        )
+    );
+
+    let mut offset = 0;
+    let mut expected_sample = 1_u8;
+    while offset < aggregate.len() {
+        assert_eq!(aggregate[offset], expected_sample);
+        offset += 1;
+        let frame_len = u32::from_be_bytes(
+            aggregate[offset..offset + std::mem::size_of::<u32>()]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        offset += std::mem::size_of::<u32>();
+        let frame = &aggregate[offset..offset + frame_len];
+        offset += frame_len;
+        assert!(matches!(
+            raft_peer_rpc_frame_reader_classified(frame),
+            Err(ControlPlaneRaftPeerRpcFrameDecodeError::Format(
+                ControlPlaneRaftPeerRpcFrameFormatError::UnsupportedVersion(4)
+            ))
+        ));
+        expected_sample = expected_sample.checked_add(1).unwrap();
+    }
+    assert_eq!(expected_sample, 21);
+}
+
+#[test]
+fn control_plane_raft_peer_rpc_v5_catalogue_is_exact() {
+    assert_eq!(CONTROL_PLANE_RAFT_PEER_RPC_VERSION, 5);
     assert_raft_peer_rpc_wire_registries_are_complete();
     let optional_capture = ControlPlaneRaftPeerRpcOptionCapture::begin();
     let identity_without_topology =
@@ -1328,11 +1451,9 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
     let mut transfer_response_tags = BTreeSet::new();
     let mut boolean_values = BTreeSet::new();
     let mut entry_payload_tags = BTreeSet::new();
-    let mut append = |
-        frame_tag: ControlPlaneRaftPeerRpcFrameTag,
-        identity: Option<&ControlPlaneRaftPeerFrameIdentity>,
-        frame: Vec<u8>,
-    | {
+    let mut append = |frame_tag: ControlPlaneRaftPeerRpcFrameTag,
+                      identity: Option<&ControlPlaneRaftPeerFrameIdentity>,
+                      frame: Vec<u8>| {
         sample = sample.checked_add(1).unwrap();
         frame_tags.insert(frame_tag);
         identity_branches.insert(ControlPlaneRaftPeerFrameIdentityBranch::from_identity(
@@ -1408,20 +1529,16 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
         decoded.leader_commit,
         append_request_without_previous.leader_commit
     );
-    append(
-        ControlPlaneRaftPeerRpcFrameTag::Request,
-        None,
-        frame,
-    );
+    append(ControlPlaneRaftPeerRpcFrameTag::Request, None, frame);
 
     let vote_request: VoteRequest<ControlPlaneRaftTypeConfig> = VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(22, 11),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     };
     boolean_values.insert(RaftWireBoolean::from_bool(vote_request.vote.committed));
     boolean_values.insert(RaftWireBoolean::from_bool(
-        vote_request.leadership_transfer,
+        vote_request.leadership_transfer_from.is_some(),
     ));
     let request = ControlPlaneRaftPeerRpcRequest::Vote(vote_request.clone());
     request_tags.insert(request.wire_tag());
@@ -1444,11 +1561,11 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
     let pre_vote_request: VoteRequest<ControlPlaneRaftTypeConfig> = VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new_committed(23, 11),
         last_log_id: Some(raft_log_id(22, 11, 34)),
-        leadership_transfer: true,
+        leadership_transfer_from: Some(Vote::<ControlPlaneRaftLeaderId>::new_committed(22, 11)),
     };
     boolean_values.insert(RaftWireBoolean::from_bool(pre_vote_request.vote.committed));
     boolean_values.insert(RaftWireBoolean::from_bool(
-        pre_vote_request.leadership_transfer,
+        pre_vote_request.leadership_transfer_from.is_some(),
     ));
     let request = ControlPlaneRaftPeerRpcRequest::PreVote(pre_vote_request.clone());
     request_tags.insert(request.wire_tag());
@@ -1459,18 +1576,14 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
         panic!("catalogue pre-vote request decoded to another request kind")
     };
     assert_eq!(decoded, pre_vote_request);
-    append(
-        ControlPlaneRaftPeerRpcFrameTag::Request,
-        None,
-        frame,
-    );
+    append(ControlPlaneRaftPeerRpcFrameTag::Request, None, frame);
 
     let transfer_request: TransferLeaderRequest<ControlPlaneRaftTypeConfig> =
         TransferLeaderRequest::new(
-        Vote::<ControlPlaneRaftLeaderId>::new_committed(24, 11),
-        12,
-        None,
-    );
+            Vote::<ControlPlaneRaftLeaderId>::new_committed(24, 11),
+            12,
+            None,
+        );
     boolean_values.insert(RaftWireBoolean::from_bool(
         transfer_request.from_leader().committed,
     ));
@@ -1501,8 +1614,7 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
     boolean_values.insert(RaftWireBoolean::from_bool(
         transfer_request_with_log.from_leader().committed,
     ));
-    let request =
-        ControlPlaneRaftPeerRpcRequest::TransferLeader(transfer_request_with_log.clone());
+    let request = ControlPlaneRaftPeerRpcRequest::TransferLeader(transfer_request_with_log.clone());
     request_tags.insert(request.wire_tag());
     let frame = request.encode_frame().unwrap();
     let ControlPlaneRaftPeerRpcRequest::TransferLeader(decoded) =
@@ -1511,29 +1623,37 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
         panic!("catalogue transfer-leader request decoded to another request kind")
     };
     assert_eq!(decoded, transfer_request_with_log);
-    append(
-        ControlPlaneRaftPeerRpcFrameTag::Request,
-        None,
-        frame,
-    );
+    append(ControlPlaneRaftPeerRpcFrameTag::Request, None, frame);
 
     let append_responses = [
-        AppendEntriesResponse::Success,
-        AppendEntriesResponse::PartialSuccess(None),
-        AppendEntriesResponse::PartialSuccess(Some(raft_log_id(25, 12, 35))),
-        AppendEntriesResponse::Conflict,
-        AppendEntriesResponse::HigherVote(Vote::<ControlPlaneRaftLeaderId>::new_committed(
-            26, 12,
+        Ok(None),
+        Ok(Some(raft_log_id(25, 12, 35))),
+        Err(AppendError::Conflict {
+            log_id: raft_log_id(25, 12, 35),
+            hint: None,
+        }),
+        Err(AppendError::Conflict {
+            log_id: raft_log_id(25, 12, 35),
+            hint: Some(ConflictHint::new(Vec::new())),
+        }),
+        Err(AppendError::Conflict {
+            log_id: raft_log_id(25, 12, 35),
+            hint: Some(ConflictHint::new(vec![
+                raft_log_id(23, 11, 30),
+                raft_log_id(24, 12, 34),
+            ])),
+        }),
+        Err(AppendError::HigherVote(
+            Vote::<ControlPlaneRaftLeaderId>::new_committed(26, 12),
         )),
     ];
     for response in append_responses {
         append_response_tags.insert(control_plane_raft_append_entries_response_tag(&response));
         match &response {
-            AppendEntriesResponse::PartialSuccess(_) => {}
-            AppendEntriesResponse::HigherVote(vote) => {
+            Ok(_) | Err(AppendError::Conflict { log_id: _, hint: _ }) => {}
+            Err(AppendError::HigherVote(vote)) => {
                 boolean_values.insert(RaftWireBoolean::from_bool(vote.committed));
             }
-            AppendEntriesResponse::Success | AppendEntriesResponse::Conflict => {}
         }
         let expected = ControlPlaneRaftPeerRpcResponse::AppendEntries(response);
         response_tags.insert(expected.wire_tag());
@@ -1577,11 +1697,7 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
             ControlPlaneRaftPeerRpcResponse::decode_frame(&frame).unwrap(),
             expected
         );
-        append(
-            ControlPlaneRaftPeerRpcFrameTag::Response,
-            None,
-            frame,
-        );
+        append(ControlPlaneRaftPeerRpcFrameTag::Response, None, frame);
     }
 
     let transfer_responses = [
@@ -1615,11 +1731,8 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
             .encode_frame_for_peer(&identity_with_topology)
             .unwrap();
         assert_eq!(
-            ControlPlaneRaftPeerRpcResponse::decode_frame_for_peer(
-                &frame,
-                &identity_with_topology
-            )
-            .unwrap(),
+            ControlPlaneRaftPeerRpcResponse::decode_frame_for_peer(&frame, &identity_with_topology)
+                .unwrap(),
             expected
         );
         append(
@@ -1637,9 +1750,7 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
         vote: Vote::<ControlPlaneRaftLeaderId>::new_committed(31, 11),
         snapshot: state_machine.build_snapshot().unwrap(),
     };
-    boolean_values.insert(RaftWireBoolean::from_bool(
-        snapshot_request.vote.committed,
-    ));
+    boolean_values.insert(RaftWireBoolean::from_bool(snapshot_request.vote.committed));
     let frame = snapshot_request
         .encode_frame_for_peer(&identity_with_topology)
         .unwrap();
@@ -1672,12 +1783,8 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
         empty_snapshot_request.vote.committed,
     ));
     let frame = empty_snapshot_request.encode_frame().unwrap();
-    let decoded = ControlPlaneRaftPeerSnapshotRequest::decode_frame(
-        &frame,
-        usize::MAX,
-        usize::MAX,
-    )
-    .unwrap();
+    let decoded =
+        ControlPlaneRaftPeerSnapshotRequest::decode_frame(&frame, usize::MAX, usize::MAX).unwrap();
     assert_eq!(decoded.vote, empty_snapshot_request.vote);
     assert_eq!(decoded.snapshot.meta, empty_snapshot_request.snapshot.meta);
     assert_eq!(
@@ -1739,25 +1846,26 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
             .into_iter()
             .collect()
     );
-    assert_eq!(
-        boolean_values,
-        RaftWireBoolean::ALL.into_iter().collect()
-    );
+    assert_eq!(boolean_values, RaftWireBoolean::ALL.into_iter().collect());
     assert_raft_peer_rpc_optional_fields_are_complete(optional_capture.finish());
     assert_eq!(
         entry_payload_tags,
         ControlPlaneRaftEntryPayloadTag::ALL.into_iter().collect()
     );
 
-    assert_eq!(sample, 20);
+    assert_eq!(sample, 21);
+    assert_eq!(
+        aggregate,
+        raft_test_decode_hex(include_str!("peer_rpc_v5_current_aggregate.hex"))
+    );
     assert_eq!(
         (
             aggregate.len(),
             raft_test_hex(&checksum::sha256::digest(&aggregate))
         ),
         (
-            2_402,
-            "545b8dce4a167aa276609a3c67cb3a5b67baf8d552134c964a89a15ddbaa0826".to_owned()
+            2_620,
+            "45ecbb3d91d323efa0ace847d9de4898f11171b5e0ad1e25afaa4f8431427826".to_owned()
         )
     );
 }
@@ -1767,7 +1875,7 @@ fn control_plane_raft_peer_rpc_frame_identity_fails_closed() {
     let request = VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 1),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     };
     let expected = ControlPlaneRaftPeerFrameIdentity::new("control-plane-raft-peer-identity", 1, 2)
         .with_topology(7, "topology-a");
@@ -1860,7 +1968,7 @@ fn control_plane_raft_peer_transport_frame_round_trips() {
     let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 1),
         last_log_id: Some(raft_log_id(3, 1, 7)),
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     });
     let frame = request.encode_frame_for_peer(&identity).unwrap();
     let mut transport = Vec::new();
@@ -2396,7 +2504,7 @@ fn control_plane_raft_peer_server_poison_after_validation_prevents_dispatch() {
     let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 1),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&ControlPlaneRaftPeerFrameIdentity::new(cluster_name, 1, 1))
     .unwrap();
@@ -2462,7 +2570,7 @@ fn control_plane_raft_peer_server_rejects_resigned_auth_versions_before_dispatch
         let raw_request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
             vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 2),
             last_log_id: None,
-            leadership_transfer: false,
+            leadership_transfer_from: None,
         })
         .encode_frame_for_peer(&identity)
         .unwrap();
@@ -2545,12 +2653,12 @@ fn control_plane_raft_peer_server_rejects_authenticated_peer_rpc_versions_before
     let current = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(41, 2),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&identity)
     .unwrap();
 
-    for (index, version) in [1_u16, 2, 3, 5].into_iter().enumerate() {
+    for (index, version) in [1_u16, 2, 3, 4, 6].into_iter().enumerate() {
         let mut unsupported = current.clone();
         unsupported[CONTROL_PLANE_RAFT_PEER_RPC_MAGIC.len()
             ..CONTROL_PLANE_RAFT_PEER_RPC_MAGIC.len() + 2]
@@ -2653,7 +2761,7 @@ fn control_plane_raft_peer_server_rejects_malformed_transport_before_auth_or_dis
     let raw_request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(4, 2),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&identity)
     .unwrap();
@@ -2821,7 +2929,7 @@ fn control_plane_raft_peer_server_response_deadline_starts_after_publication() {
     let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(1, 1),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&identity)
     .unwrap();
@@ -2899,7 +3007,7 @@ fn control_plane_raft_peer_server_response_failure_preserves_durable_mutation() 
     let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: expected_vote,
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&ControlPlaneRaftPeerFrameIdentity::new(cluster_name, 1, 1))
     .unwrap();
@@ -3035,7 +3143,7 @@ fn control_plane_raft_tls_peer_server_authenticates_dispatches_and_requires_alpn
     let raw_request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
         vote: Vote::<ControlPlaneRaftLeaderId>::new(2, 2),
         last_log_id: None,
-        leadership_transfer: false,
+        leadership_transfer_from: None,
     })
     .encode_frame_for_peer(&identity)
     .unwrap();
@@ -3267,7 +3375,7 @@ fn control_plane_raft_peer_transport_rejects_endpoint_mismatch() {
                 VoteRequest {
                     vote: Vote::<ControlPlaneRaftLeaderId>::new(1, 1),
                     last_log_id: None,
-                    leadership_transfer: false,
+                    leadership_transfer_from: None,
                 },
                 RPCOption::new(Duration::from_millis(10)),
             )
@@ -3293,7 +3401,7 @@ fn control_plane_raft_peer_transport_rejects_unconfigured_target() {
                 VoteRequest {
                     vote: Vote::<ControlPlaneRaftLeaderId>::new(1, 1),
                     last_log_id: None,
-                    leadership_transfer: false,
+                    leadership_transfer_from: None,
                 },
                 RPCOption::new(Duration::from_millis(10)),
             )
@@ -3426,7 +3534,7 @@ fn control_plane_raft_peer_network_routes_frames_through_configured_transport() 
                 VoteRequest {
                     vote: Vote::<ControlPlaneRaftLeaderId>::new(7, 1),
                     last_log_id: Some(raft_log_id(6, 1, 10)),
-                    leadership_transfer: false,
+                    leadership_transfer_from: None,
                 },
                 RPCOption::new(Duration::from_secs(1)),
             )
@@ -3485,7 +3593,7 @@ fn control_plane_raft_unix_peer_network_vote_round_trips_framed_identity() {
             };
             assert_eq!(request.vote, Vote::<ControlPlaneRaftLeaderId>::new(7, 1));
             assert_eq!(request.last_log_id, Some(raft_log_id(6, 1, 10)));
-            assert!(!request.leadership_transfer);
+            assert!(request.leadership_transfer_from.is_none());
 
             let response = ControlPlaneRaftPeerRpcResponse::Vote(VoteResponse {
                 vote: Vote::<ControlPlaneRaftLeaderId>::new_committed(8, 2),
@@ -3513,7 +3621,7 @@ fn control_plane_raft_unix_peer_network_vote_round_trips_framed_identity() {
                 VoteRequest {
                     vote: Vote::<ControlPlaneRaftLeaderId>::new(7, 1),
                     last_log_id: Some(raft_log_id(6, 1, 10)),
-                    leadership_transfer: false,
+                    leadership_transfer_from: None,
                 },
                 RPCOption::new(Duration::from_secs(1)),
             )
@@ -3611,7 +3719,7 @@ fn control_plane_raft_unix_peer_network_vote_round_trips_authenticated_response(
                 VoteRequest {
                     vote: Vote::<ControlPlaneRaftLeaderId>::new(7, 1),
                     last_log_id: Some(raft_log_id(6, 1, 10)),
-                    leadership_transfer: false,
+                    leadership_transfer_from: None,
                 },
                 RPCOption::new(Duration::from_secs(1)),
             )
@@ -3693,7 +3801,7 @@ fn control_plane_raft_unix_peer_network_rejects_unauthenticated_response_when_au
                 VoteRequest {
                     vote: Vote::<ControlPlaneRaftLeaderId>::new(7, 1),
                     last_log_id: None,
-                    leadership_transfer: false,
+                    leadership_transfer_from: None,
                 },
                 RPCOption::new(Duration::from_secs(1)),
             )
@@ -3860,7 +3968,7 @@ fn control_plane_raft_unix_peer_network_read_eof_is_unreachable() {
                 VoteRequest {
                     vote: Vote::<ControlPlaneRaftLeaderId>::new(7, 1),
                     last_log_id: None,
-                    leadership_transfer: false,
+                    leadership_transfer_from: None,
                 },
                 RPCOption::new(Duration::from_secs(1)),
             )
@@ -3912,7 +4020,7 @@ fn control_plane_raft_unix_peer_network_stalled_peer_does_not_block_runtime() {
             VoteRequest {
                 vote: Vote::<ControlPlaneRaftLeaderId>::new(7, 1),
                 last_log_id: None,
-                leadership_transfer: false,
+                leadership_transfer_from: None,
             },
             RPCOption::new(Duration::from_millis(50)),
         );
@@ -4027,7 +4135,7 @@ fn control_plane_raft_peer_unix_stream_handler_dispatches_vote() {
             let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
                 vote: Vote::<ControlPlaneRaftLeaderId>::new(3, source_node_id),
                 last_log_id: None,
-                leadership_transfer: false,
+                leadership_transfer_from: None,
             });
             let request_frame = request.encode_frame_for_peer(&client_identity).unwrap();
             write_control_plane_raft_peer_transport_frame(&mut client_stream, &request_frame)
@@ -4186,7 +4294,7 @@ fn control_plane_raft_peer_unix_stream_handler_auto_dispatches_vote() {
             let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
                 vote: Vote::<ControlPlaneRaftLeaderId>::new(3, source_node_id),
                 last_log_id: None,
-                leadership_transfer: false,
+                leadership_transfer_from: None,
             });
             let request_frame = request.encode_frame_for_peer(&client_identity).unwrap();
             write_control_plane_raft_peer_transport_frame(&mut client_stream, &request_frame)
@@ -4256,7 +4364,7 @@ fn control_plane_raft_peer_unix_stream_handler_accepts_configured_source() {
             let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
                 vote: Vote::<ControlPlaneRaftLeaderId>::new(3, source_node_id),
                 last_log_id: None,
-                leadership_transfer: false,
+                leadership_transfer_from: None,
             });
             let request_frame = request.encode_frame_for_peer(&client_identity).unwrap();
             write_control_plane_raft_peer_transport_frame(&mut client_stream, &request_frame)
@@ -4316,7 +4424,7 @@ fn control_plane_raft_peer_unix_stream_handler_rejects_unconfigured_source() {
             let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
                 vote: Vote::<ControlPlaneRaftLeaderId>::new(3, source_node_id),
                 last_log_id: None,
-                leadership_transfer: false,
+                leadership_transfer_from: None,
             });
             let request_frame = request
                 .encode_frame_for_peer(&ControlPlaneRaftPeerFrameIdentity::new(
@@ -4615,7 +4723,7 @@ fn unix_peer_rpc_absolute_deadline_bounds_complete_response_read() {
         let request = ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
             vote: Vote::<ControlPlaneRaftLeaderId>::new(1, 1),
             last_log_id: None,
-            leadership_transfer: false,
+            leadership_transfer_from: None,
         });
         let started = Instant::now();
         let error = network

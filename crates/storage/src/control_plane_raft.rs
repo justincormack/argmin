@@ -31,8 +31,9 @@ use openraft::impls::Vote;
 use openraft::metrics::WaitError;
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, ClientWriteResponse, SnapshotResponse,
-    TransferLeaderError, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, ClientWriteResponse, ConflictHint,
+    SnapshotResponse, TransferLeaderError, TransferLeaderRequest, TransferLeaderResponse,
+    VoteRequest, VoteResponse,
 };
 use openraft::storage::Snapshot;
 use openraft::storage::SnapshotMeta;
@@ -98,7 +99,7 @@ pub type ControlPlaneRaftTerm = u64;
 pub type ControlPlaneRaftLeaderId = LeaderId<ControlPlaneRaftTerm, ControlPlaneRaftNodeId>;
 pub type ControlPlaneRaftLogId = LogId<ControlPlaneRaftLeaderId>;
 pub type ControlPlaneRaftPayload =
-    EntryPayload<ControlPlaneCommand, ControlPlaneRaftNodeId, BasicNode>;
+    EntryPayload<ControlPlaneCommand, Membership<ControlPlaneRaftNodeId, BasicNode>>;
 pub type ControlPlaneRaftEntry = Entry<ControlPlaneRaftLeaderId, ControlPlaneRaftPayload>;
 mod peer_server;
 mod peer_transport;
@@ -2348,10 +2349,8 @@ impl RaftNetworkV2<ControlPlaneRaftTypeConfig> for SingleNodeRaftNetwork {
         &mut self,
         _rpc: AppendEntriesRequest<ControlPlaneRaftTypeConfig>,
         _option: RPCOption,
-    ) -> Result<
-        AppendEntriesResponse<ControlPlaneRaftTypeConfig>,
-        RPCError<ControlPlaneRaftTypeConfig>,
-    > {
+    ) -> Result<AppendResult<ControlPlaneRaftTypeConfig>, RPCError<ControlPlaneRaftTypeConfig>>
+    {
         Err(RPCError::Unreachable(self.unreachable("append_entries")))
     }
 
@@ -2430,8 +2429,8 @@ fn raft_config(
             // implicit purge; the explicit trigger().purge_log() path ignores
             // this retention value and is coordinated with artifact writes.
             max_in_snapshot_log_to_keep: u64::MAX,
-            // Preserve the existing append batching policy. Alpha.37 offers
-            // earlier replication scheduling as an explicit throughput tradeoff.
+            // Preserve the existing append batching policy. Eager replication
+            // scheduling trades throughput for lower write latency.
             broadcast_submitted_on_append: Some(false),
             // Leadership transfer must not inherit a stale target backoff.
             reset_backoff_on_transfer_leader: Some(true),
@@ -3101,7 +3100,7 @@ impl ControlPlaneRaftAuthority {
             .vote(VoteRequest {
                 vote: Vote::new(term, peer_node_id),
                 last_log_id: status.last_log_id(),
-                leadership_transfer: true,
+                leadership_transfer_from: status.persisted_vote(),
             })
             .await
             .map(|response| response.vote_granted)
@@ -5378,7 +5377,7 @@ impl ControlPlaneRaftAuthority {
                         .collect::<BTreeSet<_>>(),
                     effective_membership
                         .membership()
-                        .learner_ids()
+                        .non_write_voter_ids()
                         .collect::<BTreeSet<_>>(),
                 )
             })
@@ -5525,7 +5524,7 @@ impl ControlPlaneRaftAuthority {
                 let voters = membership.membership().voter_ids().collect::<BTreeSet<_>>();
                 let learners = membership
                     .membership()
-                    .learner_ids()
+                    .non_write_voter_ids()
                     .collect::<BTreeSet<_>>();
                 Box::pin(async move {
                     (
@@ -5663,6 +5662,11 @@ fn classify_configured_membership_initialization(
         Err(RaftError::APIError(InitializeError::NotInMembers(error))) => {
             Err(ControlPlaneError::static_topology_failure(format!(
                 "configured OpenRaft initial membership rejected the local node: {error}"
+            )))
+        }
+        Err(RaftError::APIError(InitializeError::InvalidMembership(error))) => {
+            Err(ControlPlaneError::static_topology_failure(format!(
+                "configured OpenRaft initial membership is invalid: {error}"
             )))
         }
         Err(RaftError::Fatal(error)) => Err(openraft_remote_error("initialize", error)),
@@ -5805,6 +5809,7 @@ openraft::declare_raft_types!(
         Term = ControlPlaneRaftTerm,
         LeaderId = ControlPlaneRaftLeaderId,
         Vote = Vote<ControlPlaneRaftLeaderId>,
+        Membership = Membership<ControlPlaneRaftNodeId, BasicNode>,
         Payload = ControlPlaneRaftPayload,
         Entry = ControlPlaneRaftEntry,
 );
@@ -6661,7 +6666,7 @@ const CONTROL_PLANE_RAFT_WAL_FILE_VERSION: u16 = 2;
 #[cfg(test)]
 const CONTROL_PLANE_RAFT_WAL_FILE_FRAME_LEN: usize = 8;
 const CONTROL_PLANE_RAFT_PEER_RPC_MAGIC: &[u8] = b"ARGMINCPRAFTPEER";
-const CONTROL_PLANE_RAFT_PEER_RPC_VERSION: u16 = 4;
+const CONTROL_PLANE_RAFT_PEER_RPC_VERSION: u16 = 5;
 const CONTROL_PLANE_RAFT_PEER_RPC_CHECKSUM_LEN: usize = 8;
 const RAFT_ENTRY_MIN_LEN: usize = 8 + 8 + 8 + 1;
 const RAFT_MEMBERSHIP_CONFIG_MIN_LEN: usize = 4;
@@ -8609,7 +8614,7 @@ impl ControlPlaneRaftRestartArtifact {
     ) -> Result<(), ControlPlaneError> {
         let expected_voters = BTreeSet::from([local_node_id]);
         let configs = membership.get_joint_config();
-        let learners = membership.learner_ids().collect::<BTreeSet<_>>();
+        let learners = membership.non_write_voter_ids().collect::<BTreeSet<_>>();
         if configs.len() == 1 && configs.first() == Some(&expected_voters) && learners.is_empty() {
             return Ok(());
         }
@@ -8624,7 +8629,7 @@ impl ControlPlaneRaftRestartArtifact {
         membership: &Membership<ControlPlaneRaftNodeId, BasicNode>,
     ) -> Result<(), ControlPlaneError> {
         let configs = membership.get_joint_config();
-        let learners = membership.learner_ids().collect::<BTreeSet<_>>();
+        let learners = membership.non_write_voter_ids().collect::<BTreeSet<_>>();
         if configs.is_empty() && learners.is_empty() {
             return Ok(());
         }
@@ -9449,7 +9454,9 @@ define_control_plane_raft_peer_rpc_optional_fields!(
     PeerTopology,
     AppendEntriesPrevLogId,
     AppendEntriesLeaderCommit,
-    AppendEntriesPartialSuccessLogId,
+    AppendEntriesMatchedLogId,
+    AppendEntriesConflictHint,
+    VoteRequestTransferFrom,
     VoteRequestLastLogId,
     VoteResponseLastLogId,
     TransferLeaderRequestLastLogId,
@@ -9766,42 +9773,51 @@ fn write_raft_append_entries_request(
 }
 
 fn control_plane_raft_append_entries_response_tag(
-    response: &AppendEntriesResponse<ControlPlaneRaftTypeConfig>,
+    response: &AppendResult<ControlPlaneRaftTypeConfig>,
 ) -> ControlPlaneRaftAppendEntriesResponseTag {
     match response {
-        AppendEntriesResponse::Success => ControlPlaneRaftAppendEntriesResponseTag::Success,
-        AppendEntriesResponse::PartialSuccess(_) => {
-            ControlPlaneRaftAppendEntriesResponseTag::PartialSuccess
+        Ok(_) => ControlPlaneRaftAppendEntriesResponseTag::Success,
+        Err(AppendError::Conflict { log_id: _, hint: _ }) => {
+            ControlPlaneRaftAppendEntriesResponseTag::Conflict
         }
-        AppendEntriesResponse::Conflict => ControlPlaneRaftAppendEntriesResponseTag::Conflict,
-        AppendEntriesResponse::HigherVote(_) => {
-            ControlPlaneRaftAppendEntriesResponseTag::HigherVote
-        }
+        Err(AppendError::HigherVote(_)) => ControlPlaneRaftAppendEntriesResponseTag::HigherVote,
     }
 }
 
 fn write_raft_append_entries_response(
     out: &mut Vec<u8>,
-    response: &AppendEntriesResponse<ControlPlaneRaftTypeConfig>,
-) {
+    response: &AppendResult<ControlPlaneRaftTypeConfig>,
+) -> Result<(), ControlPlaneError> {
     write_raft_u8(
         out,
         control_plane_raft_append_entries_response_tag(response).as_u8(),
     );
     match response {
-        AppendEntriesResponse::Success => {}
-        AppendEntriesResponse::PartialSuccess(log_id) => {
-            write_raft_peer_option_log_id(
+        Ok(log_id) => write_raft_peer_option_log_id(
+            out,
+            ControlPlaneRaftPeerRpcOptionalField::AppendEntriesMatchedLogId,
+            *log_id,
+        ),
+        Err(AppendError::Conflict { log_id, hint }) => {
+            write_raft_log_id(out, *log_id);
+            write_raft_peer_option_tag(
                 out,
-                ControlPlaneRaftPeerRpcOptionalField::AppendEntriesPartialSuccessLogId,
-                *log_id,
+                ControlPlaneRaftPeerRpcOptionalField::AppendEntriesConflictHint,
+                hint.is_some(),
             );
+            if let Some(hint) = hint {
+                write_raft_u32(
+                    out,
+                    raft_len_as_u32(hint.log_ids.len(), "raft conflict hint")?,
+                );
+                for log_id in &hint.log_ids {
+                    write_raft_log_id(out, *log_id);
+                }
+            }
         }
-        AppendEntriesResponse::Conflict => {}
-        AppendEntriesResponse::HigherVote(vote) => {
-            write_raft_vote(out, *vote);
-        }
+        Err(AppendError::HigherVote(vote)) => write_raft_vote(out, *vote),
     }
+    Ok(())
 }
 
 fn write_raft_vote_request(out: &mut Vec<u8>, request: &VoteRequest<ControlPlaneRaftTypeConfig>) {
@@ -9811,7 +9827,14 @@ fn write_raft_vote_request(out: &mut Vec<u8>, request: &VoteRequest<ControlPlane
         ControlPlaneRaftPeerRpcOptionalField::VoteRequestLastLogId,
         request.last_log_id,
     );
-    write_raft_bool(out, request.leadership_transfer);
+    write_raft_peer_option_tag(
+        out,
+        ControlPlaneRaftPeerRpcOptionalField::VoteRequestTransferFrom,
+        request.leadership_transfer_from.is_some(),
+    );
+    if let Some(vote) = request.leadership_transfer_from {
+        write_raft_vote(out, vote);
+    }
 }
 
 fn write_raft_vote_response(
@@ -10204,19 +10227,44 @@ impl<'a> RaftArtifactReader<'a> {
 
     fn read_append_entries_response(
         &mut self,
-    ) -> Result<AppendEntriesResponse<ControlPlaneRaftTypeConfig>, ControlPlaneError> {
+    ) -> Result<AppendResult<ControlPlaneRaftTypeConfig>, ControlPlaneError> {
         match ControlPlaneRaftAppendEntriesResponseTag::from_u8(self.read_u8()?) {
             Ok(ControlPlaneRaftAppendEntriesResponseTag::Success) => {
-                Ok(AppendEntriesResponse::Success)
+                Ok(Ok(self.read_option_log_id()?))
             }
-            Ok(ControlPlaneRaftAppendEntriesResponseTag::PartialSuccess) => Ok(
-                AppendEntriesResponse::PartialSuccess(self.read_option_log_id()?),
-            ),
             Ok(ControlPlaneRaftAppendEntriesResponseTag::Conflict) => {
-                Ok(AppendEntriesResponse::Conflict)
+                let log_id = self.read_log_id()?;
+                let hint = match RaftWireOptionTag::from_u8(self.read_u8()?) {
+                    Ok(RaftWireOptionTag::Absent) => None,
+                    Ok(RaftWireOptionTag::Present) => {
+                        let count = self.read_collection_len(
+                            "raft conflict hint",
+                            3 * std::mem::size_of::<u64>(),
+                        )?;
+                        let mut log_ids = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            log_ids.push(self.read_log_id()?);
+                        }
+                        if log_ids
+                            .windows(2)
+                            .any(|pair| pair[0].index() >= pair[1].index())
+                        {
+                            return Err(raft_artifact_protocol_error(
+                                "raft conflict hint log indexes must be strictly increasing",
+                            ));
+                        }
+                        Some(ConflictHint::new(log_ids))
+                    }
+                    Err(value) => {
+                        return Err(raft_artifact_protocol_error(format!(
+                            "invalid raft conflict hint option tag {value}"
+                        )))
+                    }
+                };
+                Ok(Err(AppendError::Conflict { log_id, hint }))
             }
             Ok(ControlPlaneRaftAppendEntriesResponseTag::HigherVote) => {
-                Ok(AppendEntriesResponse::HigherVote(self.read_vote()?))
+                Ok(Err(AppendError::HigherVote(self.read_vote()?)))
             }
             Err(value) => Err(raft_artifact_protocol_error(format!(
                 "unknown control-plane OpenRaft peer RPC append_entries response tag {value}"
@@ -10227,13 +10275,10 @@ impl<'a> RaftArtifactReader<'a> {
     fn read_vote_request(
         &mut self,
     ) -> Result<VoteRequest<ControlPlaneRaftTypeConfig>, ControlPlaneError> {
-        let vote = self.read_vote()?;
-        let last_log_id = self.read_option_log_id()?;
-        let leadership_transfer = self.read_bool()?;
         Ok(VoteRequest {
-            vote,
-            last_log_id,
-            leadership_transfer,
+            vote: self.read_vote()?,
+            last_log_id: self.read_option_log_id()?,
+            leadership_transfer_from: self.read_option_vote()?,
         })
     }
 

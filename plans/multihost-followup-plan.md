@@ -791,6 +791,25 @@ stored-membership, entry, or snapshot metadata values encoded by Argmin. The
 peer RPC v4, restart artifact v6, and WAL frame v2 therefore remain current;
 their byte-exact aggregate tests are the format acceptance boundary.
 
+The 2026-11-12 review upgrades the exact pin from alpha.37 to stable 0.10.0,
+including the matching runtime/macros crates and required quorum-set update.
+The adapter explicitly retains majority membership and uses the new membership
+payload parameter and non-write-voter iterator. AppendEntries now carries the
+matched log position or the exact conflict log ID and optional ordered follower
+log samples. Vote and pre-vote requests carry the optional authorizing leader
+vote, preserving the upstream protection against a delayed transfer overriding
+a newer leader's lease. These peer-only grammar changes advance peer RPC to v5;
+the v4 writer's existing exact fingerprint is retained with its captured bytes
+as rejection evidence. Shared leader IDs, votes, entries, majority memberships,
+and snapshot metadata retain their encoded values, so restart artifact v6 and
+WAL frame v2 remain current. Transport framing, authentication envelope v1,
+and Raft TLS ALPN are unchanged. The stable release also requires a restarted
+leader to win a higher-term election, so heartbeat renewal must wait for the
+previous term's lease horizon to expire before durably rebinding it. It can also
+complete intersecting membership changes with one entry. Restart, membership,
+durability, and exact-format tests
+remain the acceptance boundary; no old-format reader is introduced.
+
 ### 4.3 Complete Operational Metrics And Resource Bounds
 
 - add bounded runtime counters for storage RPC connection, session, admission,

@@ -23,7 +23,7 @@ use openraft::errors::{
 };
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::testing::log::{StoreBuilder, Suite as OpenRaftLogSuite};
@@ -257,6 +257,18 @@ fn configured_membership_initialization_rejects_missing_local_node() {
     )))
     .expect_err("a configured membership without the local node must fail closed");
 
+    assert!(matches!(
+        error,
+        ControlPlaneError::StaticTopologyFailure { .. }
+    ));
+}
+
+#[test]
+fn configured_membership_initialization_rejects_invalid_membership() {
+    let error = classify_configured_membership_initialization(Err(RaftError::APIError(
+        InitializeError::InvalidMembership(openraft::errors::EmptyMembership {}.into()),
+    )))
+    .expect_err("invalid membership must fail startup");
     assert!(matches!(
         error,
         ControlPlaneError::StaticTopologyFailure { .. }
@@ -861,10 +873,8 @@ impl RaftNetworkV2<ControlPlaneRaftTypeConfig> for UnreachableRaftNetwork {
         &mut self,
         _rpc: AppendEntriesRequest<ControlPlaneRaftTypeConfig>,
         _option: RPCOption,
-    ) -> Result<
-        AppendEntriesResponse<ControlPlaneRaftTypeConfig>,
-        RPCError<ControlPlaneRaftTypeConfig>,
-    > {
+    ) -> Result<AppendResult<ControlPlaneRaftTypeConfig>, RPCError<ControlPlaneRaftTypeConfig>>
+    {
         Err(RPCError::Unreachable(self.unreachable("append_entries")))
     }
 
@@ -1351,10 +1361,8 @@ impl RaftNetworkV2<ControlPlaneRaftTypeConfig> for InMemoryRaftNetwork {
         &mut self,
         rpc: AppendEntriesRequest<ControlPlaneRaftTypeConfig>,
         _option: RPCOption,
-    ) -> Result<
-        AppendEntriesResponse<ControlPlaneRaftTypeConfig>,
-        RPCError<ControlPlaneRaftTypeConfig>,
-    > {
+    ) -> Result<AppendResult<ControlPlaneRaftTypeConfig>, RPCError<ControlPlaneRaftTypeConfig>>
+    {
         self.max_append_entries_seen
             .fetch_max(rpc.entries.len(), Ordering::Relaxed);
         self.validate_peer("append_entries")?;

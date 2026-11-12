@@ -659,12 +659,12 @@ impl ControlPlaneRaftPeerTestClient {
         &self,
         term: ControlPlaneRaftTerm,
         last_log_id: Option<ControlPlaneRaftLogId>,
-        leadership_transfer: bool,
+        leadership_transfer_from: Option<VoteOf<ControlPlaneRaftTypeConfig>>,
     ) -> Result<bool, ControlPlaneError> {
         let response = self.exchange(ControlPlaneRaftPeerRpcRequest::Vote(VoteRequest {
             vote: Vote::<ControlPlaneRaftLeaderId>::new(term, self.identity.source),
             last_log_id,
-            leadership_transfer,
+            leadership_transfer_from,
         }))?;
         match response {
             ControlPlaneRaftPeerRpcResponse::Vote(response) => Ok(response.vote_granted),
