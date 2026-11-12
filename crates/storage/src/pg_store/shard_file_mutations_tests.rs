@@ -209,9 +209,9 @@ fn shard_file_mutations_allow_concurrent_publishers_and_reclaim_entries() {
     });
     entered_rx.recv_timeout(WAIT).unwrap();
     let entry = gate.entry(&key);
-    assert!(entry.lock.try_read().is_ok());
+    assert!(entry.lock().try_read().is_ok());
     assert!(matches!(
-        entry.lock.try_write(),
+        entry.lock().try_write(),
         Err(TryLockError::WouldBlock)
     ));
     gate.publish(&key, || {});
@@ -220,6 +220,44 @@ fn shard_file_mutations_allow_concurrent_publishers_and_reclaim_entries() {
     resume_tx.send(()).unwrap();
     first.join().unwrap();
     assert!(gate.entries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn shard_file_mutations_reclaim_after_overlapping_finishers() {
+    let gate = ShardFileMutations::default();
+    let key = ShardKey::new(&[0xD6; 16], 21, 0);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
+    let (released_tx, released_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    *gate.after_entry_release.lock().unwrap() = Some(Box::new(move |_| {
+        released_tx.send(()).unwrap();
+        resume_rx.recv_timeout(WAIT).unwrap();
+    }));
+
+    std::thread::scope(|scope| {
+        let first_gate = &gate;
+        let first_key = &key;
+        let first = scope.spawn(move || {
+            first_gate.publish(first_key, || {
+                entered_tx.send(()).unwrap();
+                finish_rx.recv_timeout(WAIT).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(WAIT).unwrap();
+        gate.publish(&key, || {
+            // Both publishers own an entry before either finishes. Pause the
+            // first after releasing the registry mutex but before Drop returns.
+            finish_tx.send(()).unwrap();
+            released_rx.recv_timeout(WAIT).unwrap();
+        });
+        let reclaimed = gate.entries.lock().unwrap().is_empty();
+        // Always release the first finisher before asserting, even on failure.
+        resume_tx.send(()).unwrap();
+        first.join().unwrap();
+        assert!(reclaimed, "the last user must remove the registry entry");
+        assert!(gate.entries.lock().unwrap().is_empty());
+    });
 }
 
 #[test]

@@ -54,7 +54,7 @@ pub(in crate::node_runtime) mod test_hook {
 }
 
 #[cfg(test)]
-type DeleteWaitHook = Box<dyn FnOnce(&ShardKey) + Send>;
+type MutationHook = Box<dyn FnOnce(&ShardKey) + Send>;
 
 #[derive(Default)]
 pub(in crate::node_runtime) struct ShardFileMutations {
@@ -62,15 +62,24 @@ pub(in crate::node_runtime) struct ShardFileMutations {
     // Rebuilt from the PG's durable revocation table before serving file I/O.
     revoked: RwLock<HashSet<ShardKey>>,
     #[cfg(test)]
-    before_delete_wait: Mutex<Option<DeleteWaitHook>>,
+    before_delete_wait: Mutex<Option<MutationHook>>,
     #[cfg(test)]
-    before_publish_wait: Mutex<Option<DeleteWaitHook>>,
+    before_publish_wait: Mutex<Option<MutationHook>>,
+    #[cfg(test)]
+    after_entry_release: Mutex<Option<MutationHook>>,
 }
 
 struct Entry<'a> {
     registry: &'a ShardFileMutations,
     key: ShardKey,
-    lock: Arc<RwLock<()>>,
+    // Taken only by Drop, so its reference can be released under the registry mutex.
+    lock: Option<Arc<RwLock<()>>>,
+}
+
+impl Entry<'_> {
+    fn lock(&self) -> &RwLock<()> {
+        self.lock.as_ref().expect("live entry owns its lock")
+    }
 }
 
 impl ShardFileMutations {
@@ -104,7 +113,7 @@ impl ShardFileMutations {
         Entry {
             registry: self,
             key: key.clone(),
-            lock: Arc::clone(entries.entry(key.clone()).or_default()),
+            lock: Some(Arc::clone(entries.entry(key.clone()).or_default())),
         }
     }
 
@@ -116,7 +125,7 @@ impl ShardFileMutations {
         let entry = self.entry(key);
         // Concurrent exact publications keep the existing hard-link semantics.
         // Poison carries no protected data here: unwind has ended that IO task.
-        let _guard = match entry.lock.try_read() {
+        let _guard = match entry.lock().try_read() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => {
@@ -128,7 +137,10 @@ impl ShardFileMutations {
                         hook(key);
                     }
                 }
-                entry.lock.read().unwrap_or_else(|error| error.into_inner())
+                entry
+                    .lock()
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
             }
         };
         action()
@@ -140,7 +152,7 @@ impl ShardFileMutations {
         action: impl FnOnce() -> T,
     ) -> T {
         let entry = self.entry(key);
-        let _guard = match entry.lock.try_write() {
+        let _guard = match entry.lock().try_write() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => {
@@ -153,7 +165,7 @@ impl ShardFileMutations {
                     }
                 }
                 entry
-                    .lock
+                    .lock()
                     .write()
                     .unwrap_or_else(|error| error.into_inner())
             }
@@ -167,15 +179,27 @@ impl ShardFileMutations {
 impl Drop for Entry<'_> {
     fn drop(&mut self) {
         // The read/write guard drops before this entry. Hold the registry mutex
-        // while deciding whether a waiter/user still owns another strong ref;
-        // acquisition cannot race removal and create a second lock for the key.
+        // while checking and releasing the strong ref. Otherwise two finishers
+        // can each count the other's ref and both skip removal before their
+        // fields drop. Acquisition also cannot race removal and create a second
+        // lock for the key.
         let mut entries = self
             .registry
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if Arc::strong_count(&self.lock) == 2 {
+        let lock = self.lock.take().expect("live entry owns its lock");
+        if Arc::strong_count(&lock) == 2 {
             entries.remove(&self.key);
+        }
+        drop(lock);
+        drop(entries);
+        #[cfg(test)]
+        {
+            let hook = self.registry.after_entry_release.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(&self.key);
+            }
         }
     }
 }

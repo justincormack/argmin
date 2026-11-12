@@ -86,7 +86,9 @@ matching publishers retain the hard-link path's existing concurrency semantics;
 unrelated keys and separate PGs use independent locks. Entries are removed when
 the last active/waiting operation exits, including errors and unwinding.
 
-The registry mutex only protects lock lookup/removal; never hold it across IO.
+The registry mutex protects lock lookup, reference release and removal; never
+hold it across IO. Release each operation's strong reference before unlocking
+the registry, so overlapping finishers cannot both skip last-user cleanup.
 Low-level locked-store callers take the PG mutex **before** the file guard.
 Unlocked file paths must not acquire a PG mutex while holding the file guard,
 and no network request may run under either lock. Captured effect fences are
