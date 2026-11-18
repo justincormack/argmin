@@ -1783,69 +1783,29 @@ impl UnixControlPlaneClient {
         kind: ControlPlaneRpcKind,
         deadline: Instant,
         endpoint_pass: &mut ControlPlaneEndpointPass,
-        mut build_payload: F,
+        build_payload: F,
     ) -> Result<Vec<u8>, ControlPlaneError>
     where
         F: FnMut() -> Result<Vec<u8>, ControlPlaneError>,
     {
         debug_assert_eq!(kind, ControlPlaneRpcKind::RefreshNodeHeartbeat);
-        let mut retry_started = false;
-        let mut last_retryable_error = None;
-        loop {
-            if retry_started && Instant::now() >= deadline {
-                return Err(last_retryable_error
-                    .take()
-                    .expect("heartbeat retry deadline reached after retryable error"));
-            }
-            let now = Instant::now();
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                return match last_retryable_error.take() {
-                    Some(error) => Err(error),
-                    None => Err(ControlPlaneError::RpcUnconfirmed {
-                        message: "heartbeat retry budget expired before the first request"
-                            .to_owned(),
-                    }),
-                };
-            }
-            let read_timeout = remaining.min(CONTROL_PLANE_RPC_LIVENESS_IO_TIMEOUT);
-            let attempt_deadline = now + read_timeout;
-            if endpoint_pass.is_exhausted() {
-                *endpoint_pass = self.endpoint_pass();
-            }
-            let payload = build_payload()?;
-            if Instant::now() >= deadline {
-                return match last_retryable_error.take() {
-                    Some(error) => Err(error),
-                    None => Err(ControlPlaneError::RpcUnconfirmed {
-                        message: "heartbeat retry budget expired before the first request"
-                            .to_owned(),
-                    }),
-                };
-            }
-            match self.send_request_raw_response_with_endpoint_pass_until(
-                kind,
-                &payload,
-                attempt_deadline,
-                endpoint_pass,
-            ) {
-                Ok(payload) => return Ok(payload),
-                Err(error) if error.is_retryable_control_plane_rpc_transport_error() => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(error);
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    retry_started = true;
-                    last_retryable_error = Some(error);
-                    let retry_sleep = CONTROL_PLANE_RPC_LIVENESS_RETRY_BACKOFF.min(remaining / 2);
-                    if !retry_sleep.is_zero() {
-                        std::thread::sleep(retry_sleep);
-                    }
+        retry_control_plane_liveness_request_until(
+            deadline,
+            Instant::now,
+            std::thread::sleep,
+            build_payload,
+            |payload, attempt_deadline| {
+                if endpoint_pass.is_exhausted() {
+                    *endpoint_pass = self.endpoint_pass();
                 }
-                Err(error) => return Err(error),
-            }
-        }
+                self.send_request_raw_response_with_endpoint_pass_until(
+                    kind,
+                    payload,
+                    attempt_deadline,
+                    endpoint_pass,
+                )
+            },
+        )
     }
 
     fn wait_for_metadata_transfer_install_applied(
@@ -5123,6 +5083,65 @@ fn retry_checked_metadata_transfer_fence(
                 let backoff = CONTROL_PLANE_RPC_CHECK_APPLIED_BACKOFF.min(remaining);
                 if !backoff.is_zero() {
                     std::thread::sleep(backoff);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+// Keep the retry policy shared by real transports and deterministic deadline tests.
+fn retry_control_plane_liveness_request_until(
+    deadline: Instant,
+    mut clock_now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut build_payload: impl FnMut() -> Result<Vec<u8>, ControlPlaneError>,
+    mut exchange: impl FnMut(&[u8], Instant) -> Result<Vec<u8>, ControlPlaneError>,
+) -> Result<Vec<u8>, ControlPlaneError> {
+    let mut retry_started = false;
+    let mut last_retryable_error = None;
+    loop {
+        if retry_started && clock_now() >= deadline {
+            return Err(last_retryable_error
+                .take()
+                .expect("heartbeat retry deadline reached after retryable error"));
+        }
+        let now = clock_now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return match last_retryable_error.take() {
+                Some(error) => Err(error),
+                None => Err(ControlPlaneError::RpcUnconfirmed {
+                    message: "heartbeat retry budget expired before the first request"
+                        .to_owned(),
+                }),
+            };
+        }
+        let read_timeout = remaining.min(CONTROL_PLANE_RPC_LIVENESS_IO_TIMEOUT);
+        let attempt_deadline = now + read_timeout;
+        let payload = build_payload()?;
+        if clock_now() >= deadline {
+            return match last_retryable_error.take() {
+                Some(error) => Err(error),
+                None => Err(ControlPlaneError::RpcUnconfirmed {
+                    message: "heartbeat retry budget expired before the first request"
+                        .to_owned(),
+                }),
+            };
+        }
+        match exchange(&payload, attempt_deadline) {
+            Ok(payload) => return Ok(payload),
+            Err(error) if error.is_retryable_control_plane_rpc_transport_error() => {
+                let now = clock_now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                retry_started = true;
+                last_retryable_error = Some(error);
+                let retry_sleep = CONTROL_PLANE_RPC_LIVENESS_RETRY_BACKOFF.min(remaining / 2);
+                if !retry_sleep.is_zero() {
+                    sleep(retry_sleep);
                 }
             }
             Err(error) => return Err(error),

@@ -8209,25 +8209,58 @@ fn unix_control_plane_heartbeat_retry_observes_completed_peering_after_lost_resp
 
 #[test]
 fn unix_control_plane_client_stops_heartbeat_retry_before_lease_window_expires() {
-    let tmp = test_util::tempdir();
-    let socket_path = tmp.path().join("control-plane.sock");
-    let store = FileControlPlaneStore::new(tmp.path().join("control-plane.state"));
-    let mut authority = SingleAuthorityControlPlane::open(store).unwrap();
-    authority
-        .set_node_membership(NodeId::new(1), NodeMembershipState::Active)
-        .unwrap();
-    authority
-        .set_pg_acting_set(PgId::new(7), vec![NodeId::new(1)])
-        .unwrap();
-    let heartbeat_epoch = authority.snapshot().cluster_epoch();
-    let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _addr) = listener.accept().unwrap();
-        let request = read_control_plane_unix_request(&mut stream).unwrap();
-        assert_eq!(request.kind, ControlPlaneRpcKind::RefreshNodeHeartbeat);
-        let response = build_control_plane_unix_response(&mut authority, request, 2_000)
-            .expect("heartbeat refresh should apply before response loss");
-        assert_eq!(response.kind, ControlPlaneRpcKind::RefreshNodeHeartbeat);
+    for overrun in [Duration::ZERO, Duration::from_nanos(1)] {
+        let tmp = test_util::tempdir();
+        let store = FileControlPlaneStore::new(tmp.path().join("control-plane.state"));
+        let mut authority = SingleAuthorityControlPlane::open(store).unwrap();
+        authority
+            .set_node_membership(NodeId::new(1), NodeMembershipState::Active)
+            .unwrap();
+        authority
+            .set_pg_acting_set(PgId::new(7), vec![NodeId::new(1)])
+            .unwrap();
+        let heartbeat = NodeHeartbeat {
+            node_id: NodeId::new(1),
+            node_incarnation: 42,
+            endpoint: "/tmp/argmin-node-1.sock".to_owned(),
+            observed_epoch: authority.snapshot().cluster_epoch(),
+            requested_lease_duration_ms: 1,
+            cluster_map_history_route_scan_generation: std::num::NonZeroU64::new(1).unwrap(),
+            cluster_map_history_route_references: Default::default(),
+            pg_observations: Vec::new(),
+        };
+        let now = std::cell::Cell::new(Instant::now());
+        let deadline = now.get() + Duration::from_millis(heartbeat.requested_lease_duration_ms);
+        let mut attempts = 0;
+        let error = retry_control_plane_liveness_request_until(
+            deadline,
+            || now.get(),
+            |_| panic!("an exhausted lease window must not back off or retry"),
+            || write_node_heartbeat_payload(&heartbeat),
+            |payload, attempt_deadline| {
+                attempts += 1;
+                assert_eq!(attempts, 1, "response loss at expiry must not resend");
+                assert_eq!(attempt_deadline, deadline);
+                // Apply a real encoded request before advancing the simulated
+                // clock. OS scheduling cannot consume the 1 ms setup window.
+                let frame = encode_control_plane_rpc_frame(
+                    ControlPlaneRpcKind::RefreshNodeHeartbeat,
+                    payload,
+                )
+                .unwrap();
+                let request = read_control_plane_unix_request(&mut frame.as_slice()).unwrap();
+                let response = build_control_plane_unix_response(&mut authority, request, 2_000)
+                    .expect("heartbeat refresh should apply before response loss");
+                assert_eq!(response.kind, ControlPlaneRpcKind::RefreshNodeHeartbeat);
+                drop(response);
+                now.set(deadline + overrun);
+                // Use the production reader's EOF classification for the lost response.
+                read_control_plane_rpc_frame(&mut &[][..]).map(|(_, payload)| payload)
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
         assert_eq!(
             authority
                 .snapshot()
@@ -8236,98 +8269,63 @@ fn unix_control_plane_client_stops_heartbeat_retry_before_lease_window_expires()
                 .lease_deadline_ms(),
             Some(2_001)
         );
-        drop(response);
-        drop(stream);
-    });
-
-    let mut client = UnixControlPlaneClient::new(&socket_path);
-    let error = client
-        .refresh_node_heartbeat(
-            NodeHeartbeat {
-                node_id: NodeId::new(1),
-                node_incarnation: 42,
-                endpoint: "/tmp/argmin-node-1.sock".to_owned(),
-                observed_epoch: heartbeat_epoch,
-                requested_lease_duration_ms: 1,
-                cluster_map_history_route_scan_generation: std::num::NonZeroU64::new(1).unwrap(),
-                cluster_map_history_route_references: Default::default(),
-                pg_observations: Vec::new(),
-            },
-            0,
-        )
-        .unwrap_err();
-
-    server.join().unwrap();
-    assert!(
-        error.is_retryable_control_plane_rpc_transport_error(),
-        "heartbeat retry should return its terminal retryable transport error: {error}"
-    );
+        assert!(error.is_retryable_control_plane_rpc_transport_error());
+        assert!(matches!(
+            error,
+            ControlPlaneError::RpcProtocol { diagnostic }
+                if diagnostic.is_truncated_frame_marker()
+        ));
+    }
 }
 
 #[test]
 fn unix_control_plane_client_does_not_send_heartbeat_retry_at_lease_deadline() {
-    let tmp = test_util::tempdir();
-    let socket_path = tmp.path().join("control-plane.sock");
-    let server_socket_path = socket_path.clone();
-    let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-    let store = FileControlPlaneStore::new(tmp.path().join("control-plane.state"));
-    let mut authority = SingleAuthorityControlPlane::open(store).unwrap();
-    authority
-        .set_node_membership(NodeId::new(1), NodeMembershipState::Active)
-        .unwrap();
-    authority
-        .set_pg_acting_set(PgId::new(7), vec![NodeId::new(1)])
-        .unwrap();
-    let heartbeat_epoch = authority.snapshot().cluster_epoch();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _addr) = listener.accept().unwrap();
-        let request = read_control_plane_unix_request(&mut stream).unwrap();
-        assert_eq!(request.kind, ControlPlaneRpcKind::RefreshNodeHeartbeat);
-        drop(stream);
-        drop(listener);
-        std::fs::remove_file(&server_socket_path).unwrap();
+    for overrun in [Duration::ZERO, Duration::from_nanos(1)] {
+        let now = std::cell::Cell::new(Instant::now());
+        let retry_budget = Duration::from_millis(1);
+        let deadline = now.get() + retry_budget;
+        let mut payload_builds = 0;
+        let mut attempts = 0;
+        let mut sleeps = 0;
+        let error = retry_control_plane_liveness_request_until(
+            deadline,
+            || now.get(),
+            |delay| {
+                sleeps += 1;
+                assert_eq!(delay, retry_budget / 2);
+                // Model waking at or beyond the deadline after a response was
+                // lost while there was still time to retry.
+                now.set(deadline + overrun);
+            },
+            || {
+                payload_builds += 1;
+                assert_eq!(
+                    payload_builds, 1,
+                    "expired retry must not prepare a request"
+                );
+                Ok(Vec::new())
+            },
+            |_, attempt_deadline| {
+                attempts += 1;
+                assert_eq!(attempts, 1, "expired retry must not dispatch a request");
+                assert_eq!(attempt_deadline, deadline);
+                Err(ControlPlaneError::io(
+                    "lost heartbeat response",
+                    std::io::Error::from(ErrorKind::ConnectionReset),
+                ))
+            },
+        )
+        .unwrap_err();
 
-        std::thread::sleep(Duration::from_millis(75));
-        let listener = std::os::unix::net::UnixListener::bind(server_socket_path).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let accept_deadline = Instant::now() + Duration::from_millis(75);
-        loop {
-            match listener.accept() {
-                Ok((_stream, _addr)) => return true,
-                Err(error)
-                    if error.kind() == ErrorKind::WouldBlock
-                        && Instant::now() < accept_deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
-                Err(error) => panic!("accept heartbeat retry: {error}"),
-            }
-        }
-    });
-
-    let mut client = UnixControlPlaneClient::new(&socket_path);
-    let refresh = client.refresh_node_heartbeat(
-        NodeHeartbeat {
-            node_id: NodeId::new(1),
-            node_incarnation: 42,
-            endpoint: "/tmp/argmin-node-1.sock".to_owned(),
-            observed_epoch: heartbeat_epoch,
-            requested_lease_duration_ms: 50,
-            cluster_map_history_route_scan_generation: std::num::NonZeroU64::new(1).unwrap(),
-            cluster_map_history_route_references: Default::default(),
-            pg_observations: Vec::new(),
-        },
-        0,
-    );
-    let accepted_retry_after_deadline = server.join().unwrap();
-
-    assert!(!accepted_retry_after_deadline);
-    let error = refresh.unwrap_err();
-    assert!(
-        error.is_retryable_control_plane_rpc_transport_error(),
-        "heartbeat retry should return its terminal retryable transport error: {error}"
-    );
+        assert_eq!(payload_builds, 1);
+        assert_eq!(attempts, 1);
+        assert_eq!(sleeps, 1);
+        assert!(matches!(
+            error,
+            ControlPlaneError::Io { diagnostic }
+                if diagnostic.kind() == ErrorKind::ConnectionReset
+        ));
+    }
 }
 
 #[test]
