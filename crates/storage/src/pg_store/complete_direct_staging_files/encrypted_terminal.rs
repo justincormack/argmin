@@ -12,6 +12,9 @@ mod contender;
 #[path = "encrypted_decision.rs"]
 mod decision;
 
+#[path = "encrypted_request.rs"]
+mod request;
+
 #[path = "encrypted_installation.rs"]
 mod installation;
 use installation::PreparedEncryptedDirectTerminal;
@@ -24,6 +27,7 @@ pub(in crate::node_runtime) struct AcknowledgedEncryptedDirectPayload<'route> {
     work: DirectPutTerminalWork,
     // A drained contender advances the settled prefix, not physical authority.
     // The next snapshot must reconfirm this same window before preparation.
+    // Until inspection succeeds, no successor contender may be captured/drained.
     reinspect_prefix: bool,
 }
 
@@ -93,6 +97,21 @@ impl<'route> EncryptedDirectStagingPayload<'route> {
 
 impl<'route> AcknowledgedEncryptedDirectPayload<'route> {
     #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_refresh_evidence(
+        &self,
+    ) -> (
+        crate::metadata_command::MetadataCommandReplicaState,
+        Vec<u8>,
+        Instant,
+        u64,
+    ) {
+        let writer = self.custody.writer();
+        writer
+            .window
+            .read
+            .test_refresh_evidence(writer.window.terminal.owner.route.topology())
+    }
+    #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_attempts(&self) -> usize {
         self.work.test_attempts()
     }
@@ -139,7 +158,7 @@ impl<'route> AcknowledgedEncryptedDirectPayload<'route> {
                     Custody::Embedded(writer) => writer,
                     Custody::Remote(remote) => &mut remote.writer,
                 };
-                writer.window.read.reinspect_direct_prefix_embedded(
+                writer.window.read.reinspect_prefix_embedded(
                     section,
                     writer.window.terminal.owner.route.topology(),
                     writer.deadline,
@@ -148,13 +167,13 @@ impl<'route> AcknowledgedEncryptedDirectPayload<'route> {
             if let Err(error) = refreshed {
                 return Err(StagingFileHandoffFailure::new(self, error));
             }
-            self.reinspect_prefix = false;
         }
         Self::finish_inspection(
             self.custody.prepare_direct_embedded(section),
             self.encryption,
             self.crc64,
             self.work,
+            self.reinspect_prefix,
         )
     }
 
@@ -163,20 +182,51 @@ impl<'route> AcknowledgedEncryptedDirectPayload<'route> {
         client: &UnixStorageNodeClient,
         session: &UnixStorageNodeMetadataCommandSession,
     ) -> Result<InspectedEncryptedDirectPayload<'route>, StagingFileHandoffFailure<Self>> {
-        if self.reinspect_prefix {
-            return Err(StagingFileHandoffFailure::new(
-                self,
-                Error::Window("post-contender reinspection requires the embedded primary".into()),
-            ));
-        }
         if let Err(error) = self.work.begin_attempt() {
             return Err(StagingFileHandoffFailure::new(self, error.into()));
+        }
+        if self.reinspect_prefix {
+            let refreshed = (|| {
+                DirectStagingPreparation {
+                    custody: &self.custody,
+                }
+                .require_valid()?;
+                let identity = self.custody.preparation_session.as_ref().ok_or_else(|| {
+                    Error::Window(
+                        "post-contender inspection has no original primary session".into(),
+                    )
+                })?;
+                let Custody::Remote(remote) = &mut self.custody.custody else {
+                    return Err(Error::Window(
+                        "remote reinspection requires remote custody".into(),
+                    ));
+                };
+                remote
+                    .writer
+                    .window
+                    .terminal
+                    .owner
+                    .require_primary(client, session)?;
+                remote.writer.window.read.reinspect_direct_prefix_remote(
+                    &remote.writer.window.terminal.owner.route,
+                    client,
+                    session,
+                    identity,
+                    remote.writer.deadline,
+                    remote.cutoff,
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = refreshed {
+                return Err(StagingFileHandoffFailure::new(self, error));
+            }
         }
         Self::finish_inspection(
             self.custody.prepare_direct_remote(client, session),
             self.encryption,
             self.crc64,
             self.work,
+            self.reinspect_prefix,
         )
     }
 
@@ -188,6 +238,7 @@ impl<'route> AcknowledgedEncryptedDirectPayload<'route> {
         encryption: CommittedObjectEncryption,
         crc64: u64,
         work: DirectPutTerminalWork,
+        reinspect_prefix: bool,
     ) -> Result<InspectedEncryptedDirectPayload<'route>, StagingFileHandoffFailure<Self>> {
         let (custody, error) = match result {
             Err(failure) => (*failure.custody, failure.error),
@@ -208,7 +259,7 @@ impl<'route> AcknowledgedEncryptedDirectPayload<'route> {
                 encryption,
                 crc64,
                 work,
-                reinspect_prefix: false,
+                reinspect_prefix,
             },
             error,
         ))
@@ -216,6 +267,21 @@ impl<'route> AcknowledgedEncryptedDirectPayload<'route> {
 }
 
 impl<'route> InspectedEncryptedDirectPayload<'route> {
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_refresh_evidence(
+        &self,
+    ) -> (
+        crate::metadata_command::MetadataCommandReplicaState,
+        Vec<u8>,
+        Instant,
+        u64,
+    ) {
+        let writer = self.custody.prepared.custody.writer();
+        writer
+            .window
+            .read
+            .test_refresh_evidence(writer.window.terminal.owner.route.topology())
+    }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_attempts(&self) -> usize {
         self.work.test_attempts()

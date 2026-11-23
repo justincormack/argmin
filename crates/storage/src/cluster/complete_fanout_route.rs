@@ -441,6 +441,34 @@ impl<'a> CompleteFanoutRoute<'a> {
         Ok(())
     }
 
+    /// Connectivity for the entire captured non-primary cohort. A missing
+    /// remote connection must not silently select that member's local shadow.
+    pub(crate) fn require_complete_replica_clients(
+        &self,
+        clients: &[&UnixStorageNodeClient],
+    ) -> Result<(), StoreError> {
+        self.require_valid()?;
+        let mismatch = || StoreError::RouteCapabilitySubjectMismatch {
+            operation: "complete fanout requires exactly its remote replica clients",
+        };
+        let mut supplied = std::collections::BTreeSet::new();
+        for client in clients {
+            self.require_client(client)?;
+            if client.node_id() == self.primary || !supplied.insert(client.node_id()) {
+                return Err(mismatch());
+            }
+        }
+        for peer in &self.peers {
+            if peer.node_id() != self.primary
+                && (peer.confirmation_embedded_runtime()?.is_none()
+                    != supplied.contains(&peer.node_id()))
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    }
+
     /// The client owner keeps raw epoch selection private. Only this admitted
     /// cohort can select its primary and historical command epoch; the sender
     /// additionally intersects its original work cutoff before opening.

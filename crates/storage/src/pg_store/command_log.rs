@@ -13,7 +13,8 @@ pub(in crate::node_runtime) use complete_pending_inspection::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 pub(in crate::node_runtime) use complete_pending_inspection::{
     AbandonmentHandoffError, AbandonmentHandoffFailure, CompleteAbandonmentHandoff,
@@ -39,6 +40,11 @@ pub(in crate::node_runtime) use complete_pending_inspection::{
 };
 pub(in crate::node_runtime) use complete_pending_inspection::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
+};
+pub(in crate::node_runtime) use complete_pending_inspection::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
 };
 use std::time::Instant;
 

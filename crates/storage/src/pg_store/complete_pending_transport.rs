@@ -16,7 +16,8 @@ pub(in crate::node_runtime) use publication_sender::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 pub(in crate::node_runtime) use publication_sender::{
     AbandonmentHandoffError, AbandonmentHandoffFailure, CompleteAbandonmentHandoff,
@@ -36,6 +37,11 @@ pub(in crate::node_runtime) use publication_sender::{
 };
 pub(in crate::node_runtime) use publication_sender::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
+};
+pub(in crate::node_runtime) use publication_sender::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
 };
 use std::{sync::OnceLock, time::Instant};
 
@@ -122,6 +128,21 @@ impl PublicationDeadline {
 }
 
 impl CompletePendingEvidence {
+    pub(in crate::node_runtime::pg_store) fn encode_contender_response(
+        &self,
+    ) -> Result<Vec<u8>, StagingWindowConfirmationError> {
+        let encoded = self
+            .pending
+            .as_ref()
+            .map(|(context, _)| context.encode_command())
+            .transpose()
+            .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))?;
+        wire::encode(
+            encoded.as_ref().map(|e| (e.checksum_crc64(), e.bytes())),
+            self.publication_started(),
+        )
+        .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))
+    }
     pub(in crate::node_runtime) fn id(&self) -> Option<MetadataCommandId> {
         self.pending.as_ref().map(|(context, _)| context.id())
     }

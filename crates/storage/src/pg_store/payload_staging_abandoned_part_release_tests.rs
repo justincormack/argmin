@@ -24,20 +24,36 @@ enum Endpoint {
 
 #[test]
 fn staging_abandoned_part_release_embedded_preserves_pair_and_exact_proof() {
-    matrix(Endpoint::Embedded);
+    matrix(Endpoint::Embedded, false);
 }
 
 #[test]
 fn staging_abandoned_part_release_unix_retains_uncertainty_and_immutable_cutoff() {
-    matrix(Endpoint::Unix);
+    matrix(Endpoint::Unix, false);
 }
 
 #[test]
 fn staging_abandoned_part_release_tls_retains_uncertainty_and_immutable_cutoff() {
-    matrix(Endpoint::Tls);
+    matrix(Endpoint::Tls, false);
 }
 
-fn matrix(endpoint: Endpoint) {
+#[test]
+fn staging_abandoned_part_retirement_embedded_preserves_pair_and_retries_lost_reply() {
+    matrix(Endpoint::Embedded, true);
+}
+
+#[test]
+fn staging_abandoned_part_retirement_unix_cohort_preserves_pair_and_retries_lost_reply() {
+    matrix(Endpoint::Unix, true);
+}
+
+#[test]
+fn staging_abandoned_part_retirement_tls_cohort_preserves_pair_and_retries_lost_reply() {
+    matrix(Endpoint::Tls, true);
+}
+
+fn matrix(endpoint: Endpoint, retire: bool) {
+    use crate::node_runtime::pg_store::TerminalSlotRetirementObservation as T;
     for count in [0, 2] {
         for origin in ["inspected", "installed", "uncertain"] {
             let dir = test_util::tempdir();
@@ -210,6 +226,15 @@ fn matrix(endpoint: Endpoint) {
                 terminal.retained_finalizer_reservation_observation(),
                 R::NoAttemptObserved
             );
+            if retire {
+                assert!(terminal
+                    .retire_embedded(&section)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("confirmed finalizer release"));
+                assert_eq!(terminal.slot_retirement_observation(), T::NoAttemptObserved);
+                assert_eq!(mixed.observe(), objects);
+            }
             // Raw renewal cannot revive the pair's captured route/work cutoff.
             crate::clock::with_time_and_monotonic_override(
                 now + 120_000,
@@ -237,6 +262,11 @@ fn matrix(endpoint: Endpoint) {
             assert_eq!(observe(), before);
 
             // Conflict must not release another owner even with the same ID.
+            if retire {
+                assert!(terminal.retire_embedded(&section).is_err());
+                assert_eq!(terminal.slot_retirement_observation(), T::NoAttemptObserved);
+                assert_eq!(mixed.observe(), objects);
+            }
             let mutate_token = |token: &str| {
                 let node = mixed.node(bucket_primary);
                 let pg = node.get_pg(bucket_pg).unwrap();
@@ -382,12 +412,78 @@ fn matrix(endpoint: Endpoint) {
                 after,
                 "exact absence/confirmed retries perform no writes"
             );
-            drop(terminal);
-            assert_eq!(observe(), after, "Drop has no release effects");
             assert_eq!(
                 mixed.observe(),
                 objects,
                 "release cannot retire owner resources or pending slot"
+            );
+            if retire {
+                let materialized = || {
+                    (0..5)
+                        .map(|id| {
+                            let node = mixed.node(NodeId::new(id));
+                            let pg = node.get_pg(cleanup.id().pg_id().get()).unwrap();
+                            (
+                                introduction::state(&pg),
+                                pg.metadata_command_replica_state().unwrap(),
+                                complete_maintenance::log_state(&pg),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let retained = materialized();
+                terminal
+                    .test_retire_embedded_with_hook(&section, |point| {
+                        if point == "after-commit" {
+                            return Err(StoreError::OperationDeadlineExceeded {
+                                context: "paired retirement reply lost",
+                            });
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert_eq!(terminal.slot_retirement_observation(), T::Unconfirmed);
+                assert!(complete_pending::observe(
+                    &mixed
+                        .node(NodeId::new(4))
+                        .get_pg(cleanup.id().pg_id().get())
+                        .unwrap()
+                )
+                .iter()
+                .all(Vec::is_empty));
+                assert_eq!(materialized(), retained);
+                terminal.assert_custody_for_test(&mixed.context, &cleanup, &topology(), history);
+                terminal.retire_embedded(&section).unwrap();
+                assert_eq!(terminal.slot_retirement_observation(), T::Retired);
+                let retired = mixed.observe();
+                terminal
+                    .test_retire_embedded_with_hook(&section, |_| {
+                        panic!("confirmed retirement must not redispatch")
+                    })
+                    .unwrap();
+                crate::clock::with_time_and_monotonic_override(
+                    now + 120_000,
+                    monotonic + 120_000,
+                    || {
+                        assert!(terminal.retire_embedded(&section).is_err());
+                        assert_eq!(terminal.slot_retirement_observation(), T::Retired);
+                    },
+                );
+                assert_eq!(mixed.observe(), retired);
+                assert_eq!(materialized(), retained);
+                assert_eq!(
+                    terminal.inspect_retained_custody(&section).unwrap(),
+                    custody
+                );
+                terminal.assert_custody_for_test(&mixed.context, &cleanup, &topology(), history);
+            }
+            let before_drop = mixed.observe();
+            drop(terminal);
+            assert_eq!(observe(), after, "Drop has no release effects");
+            assert_eq!(
+                mixed.observe(),
+                before_drop,
+                "Drop has no retirement effects"
             );
             assert_eq!(mixed.shadows(), shadows);
             for (peer, before) in mixed.remote.iter().zip(bucket_shadows) {

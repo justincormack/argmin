@@ -67,6 +67,14 @@ fn staging_epoch_reset_introduction_reissue_preserves_original_revision() {
 }
 
 pub(super) fn seed_upload(pg: &PgStore, owner: &mut StagingOwnerRecord) {
+    seed_upload_with_encryption(pg, owner, crate::tests::metadata_only_test_encryption());
+}
+
+pub(super) fn seed_upload_with_encryption(
+    pg: &PgStore,
+    owner: &mut StagingOwnerRecord,
+    encryption: crate::ObjectEncryption,
+) {
     if let StagingTarget::UploadPart {
         upload_id,
         upload_generation,
@@ -86,7 +94,7 @@ pub(super) fn seed_upload(pg: &PgStore, owner: &mut StagingOwnerRecord) {
             public_read: false,
             object_lock: ObjectLockState::default(),
             checksum: None,
-            encryption: crate::tests::metadata_only_test_encryption(),
+            encryption,
         })
         .unwrap();
         *upload_generation = pg

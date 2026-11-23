@@ -61,6 +61,46 @@ pub(in super::super::super) struct EncodedContextualCommand<'a> {
 }
 
 impl EncodedContextualCommand<'_> {
+    pub(in crate::node_runtime::pg_store) fn rederive_receiver_part_cleanup(
+        &self,
+        authority: &crate::node_runtime::server::RemotePartInstallationAuthority<'_>,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        id: MetadataCommandId,
+    ) -> Result<ContextualCommand, ContextError> {
+        authority.require_source(
+            pg,
+            self.id(),
+            self.command_sha256(),
+            self.checksum_crc64(),
+            self.topology(),
+        )?;
+        self.context.capture_part_abandonment_in_open_transaction(
+            pg,
+            authority.node().as_u32(),
+            self.topology(),
+            id,
+        )
+    }
+    pub(in crate::node_runtime::pg_store) fn capture_receiver_part_cleanup(
+        &self,
+        authority: &crate::node_runtime::server::RemotePartPreparationAuthority<'_, '_>,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        id: MetadataCommandId,
+    ) -> Result<ContextualCommand, ContextError> {
+        authority.require_source(
+            pg,
+            self.id(),
+            self.command_sha256(),
+            self.checksum_crc64(),
+            self.topology(),
+        )?;
+        self.context.capture_part_abandonment_in_open_transaction(
+            pg,
+            authority.node().as_u32(),
+            self.topology(),
+            id,
+        )
+    }
     pub(in super::super::super) fn require_direct_terminal_installation(
         &self,
         transaction: &crate::node_runtime::pg_store::command_log::PendingInstallationTransaction<
@@ -79,7 +119,24 @@ impl EncodedContextualCommand<'_> {
             });
         }
         let proof = match proof {
+            super::DirectInstallationCheck::StreamPut(proof) => {
+                let invalid = |_| crate::StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "stream PUT terminal installation retained snapshot",
+                };
+                proof
+                    .require_identity(self.id(), self.command_sha256())
+                    .map_err(invalid)?;
+                proof
+                    .require_snapshot(transaction.store(), crate::NodeId::new(node), topology)
+                    .map_err(invalid)?;
+                return self
+                    .context
+                    .require_stream_put_terminal_installation(transaction.store());
+            }
             super::DirectInstallationCheck::Remote(remote) => {
+                return remote.require_context(transaction, node, topology, self.context);
+            }
+            super::DirectInstallationCheck::RemoteStreamPut(remote) => {
                 return remote.require_context(transaction, node, topology, self.context);
             }
             super::DirectInstallationCheck::Embedded(proof) => proof,
@@ -96,8 +153,9 @@ impl EncodedContextualCommand<'_> {
     pub(in super::super::super) fn require_slot_retirement_custody(
         &self,
         pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
     ) -> Result<(), ContextError> {
-        self.context.require_slot_retirement_custody(pg)
+        self.context.require_slot_retirement_custody(pg, node_id)
     }
 
     /// Closed admitted preparation only; the source-owning permit cannot be

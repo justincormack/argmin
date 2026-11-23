@@ -206,6 +206,19 @@ impl PartFinalizationSource {
 }
 
 impl AbandonedPartCleanupCommand {
+    pub(super) fn require_exact_source(&self, expected: &[u8]) -> Result<(), super::ContextError> {
+        let encoded = self
+            .source
+            .0
+            .encode_command()
+            .map_err(|_| super::ContextError::Encoding("abandoned part source encoding"))?;
+        if encoded.bytes() != expected {
+            return Err(super::ContextError::Encoding(
+                "abandoned part exact retained source",
+            ));
+        }
+        Ok(())
+    }
     /// Interpret the required source field of the future cleanup carrier. This
     /// does not authenticate either this field or the enclosing command: current
     /// command-v13 bytes cannot carry it. No current RPC dispatch uses this API.

@@ -21,6 +21,13 @@ use crate::{
 };
 use rusqlite::OptionalExtension;
 
+#[path = "payload_staging_part_retirement.rs"]
+mod retirement;
+pub(super) use retirement::{
+    require_first_retirement, require_published_manifest, require_replacement_retirement,
+    require_unreferenced_manifest,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub(in super::super) enum PartError {
     #[error("staging part publication requires the enclosing command transaction")]

@@ -28,7 +28,14 @@ pub(super) fn check_terminal_handoff(fanout: CompleteFanoutSender<'_>) {
     let id = fanout.id();
     match fanout.into_terminal() {
         Ok(terminal) => {
-            assert!(terminal.work().is_quiescent() || terminal.work().has_reservation_release());
+            assert!(
+                terminal.work().is_quiescent()
+                    || terminal.work().has_reservation_release()
+                    || matches!(
+                        terminal.work().payload,
+                        TerminalPayloadWork::StreamAbort { .. }
+                    )
+            );
             assert_eq!(terminal.id(), id);
             assert_eq!(terminal.installation_observation(), original);
         }

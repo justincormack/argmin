@@ -184,20 +184,47 @@ impl SseS3SegmentTestFixture {
         wrap_context: &[u8],
         ciphertext: &[u8],
     ) -> Vec<u8> {
+        assert_eq!(
+            encryption.key_binding(),
+            crate::ObjectEncryptionKeyBinding::ObjectSubjectV2
+        );
+        self.open_wrapped_payload(encryption, wrap_context, ciphertext)
+    }
+
+    /// In-progress MPUs retain the provisional wrap through UploadPart. Read
+    /// the actual stored DEK, not the fixture's plaintext copy of that key.
+    pub(super) fn open_provisional_payload(
+        &self,
+        encryption: &ObjectEncryption,
+        ciphertext: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(
+            encryption.key_binding(),
+            crate::ObjectEncryptionKeyBinding::ProvisionalV1
+        );
+        self.open_wrapped_payload(encryption, b"argmin:sse-s3:wrap:v1", ciphertext)
+    }
+
+    fn open_wrapped_payload(
+        &self,
+        encryption: &ObjectEncryption,
+        wrap_context: &[u8],
+        ciphertext: &[u8],
+    ) -> Vec<u8> {
         let ObjectEncryption::SseS3(state) = encryption else {
-            panic!("expected committed SSE-S3 fixture");
+            panic!("expected SSE-S3 fixture");
         };
         let mut wrapped = state.wrapped_dek().to_vec();
         let dek = Aes256GcmKey::new(&self.wrapping_key)
             .unwrap()
             .open_in_place(*state.wrap_nonce(), wrap_context, &mut wrapped)
-            .expect("durable committed encryption must unwrap");
+            .expect("durable encryption must unwrap");
         cobblestone::open(
             Cobblestone256Key::new(dek).unwrap(),
             &self.payload_aead_context,
             ciphertext,
         )
-        .expect("durable payload must authenticate after terminal publication")
+        .expect("durable payload must authenticate")
     }
 
     /// Encrypt actual bytes against a storage-minted sole-segment subject.
@@ -207,11 +234,48 @@ impl SseS3SegmentTestFixture {
         subject: &crate::SegmentEncryptionSubject,
         plaintext: &[u8],
     ) {
+        self.encrypt_standard_segment_for_subject(subject, 0, plaintext);
+    }
+
+    pub(super) fn encrypt_standard_segment_for_subject(
+        &mut self,
+        subject: &crate::SegmentEncryptionSubject,
+        segment_index: u32,
+        plaintext: &[u8],
+    ) {
         assert!(subject.matches_standard_object_segment(
             &self.encryption,
-            0,
+            segment_index,
             plaintext.len() as u64
         ));
+        self.encrypt_subject_bytes(subject, plaintext);
+    }
+
+    pub(super) fn encrypt_multipart_segment_for_subject(
+        &mut self,
+        subject: &crate::SegmentEncryptionSubject,
+        upload_id: &crate::UploadId,
+        part_number: u32,
+        generation: GenerationId,
+        segment_index: u32,
+        plaintext: &[u8],
+    ) {
+        assert!(subject.matches_multipart_part_segment(
+            &self.encryption,
+            upload_id,
+            part_number,
+            generation,
+            segment_index,
+            plaintext.len() as u64,
+        ));
+        self.encrypt_subject_bytes(subject, plaintext);
+    }
+
+    fn encrypt_subject_bytes(
+        &mut self,
+        subject: &crate::SegmentEncryptionSubject,
+        plaintext: &[u8],
+    ) {
         self.payload_aead_context = subject.payload_aead_context().to_vec();
         self.storage_bytes = cobblestone::seal(
             &Cobblestone256Key::new(&self.dek).unwrap(),

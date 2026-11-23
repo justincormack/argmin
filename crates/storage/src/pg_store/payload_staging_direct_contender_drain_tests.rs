@@ -10,7 +10,13 @@ use crate::node_runtime::pg_store::{
 
 macro_rules! with_ready {
     (|$f:ident, $ready:ident, $fixture:ident, $admission:ident| $body:block) => {
-        with_request_writer!(4096, |$f, writer, $fixture, $admission| {
+        with_ready!(@setup |_: &Setup| {}, |$f, $ready, $fixture, $admission| $body)
+    };
+    (@setup $setup:expr, |$f:ident, $ready:ident, $fixture:ident, $admission:ident| $body:block) => {
+        with_ready!(@setup $setup, @released false, |$f, $ready, $fixture, $admission| $body)
+    };
+    (@setup $setup:expr, @released $released:expr, |$f:ident, $ready:ident, $fixture:ident, $admission:ident| $body:block) => {
+        with_request_writer!(@setup $setup, @released $released, 4096, |$f, writer, $fixture, $admission| {
             let prepared = writer
                 .prepare_encryption(4096)
                 .unwrap_or_else(|e| panic!("{}", e.error()));
@@ -34,6 +40,24 @@ macro_rules! with_ready {
     };
 }
 
+#[path = "payload_staging_direct_contender_creation_tests.rs"]
+mod creation;
+
+#[path = "payload_staging_direct_contender_publication_tests.rs"]
+mod publication;
+
+#[path = "payload_staging_direct_contender_stream_tests.rs"]
+mod stream;
+
+#[path = "payload_staging_direct_contender_mixed_tests.rs"]
+mod mixed;
+
+#[path = "payload_staging_direct_contender_finish_tests.rs"]
+mod finish;
+
+#[path = "payload_staging_direct_request_loop_tests.rs"]
+mod request_loop;
+
 fn install_next(f: &Setup) -> MetadataCommandId {
     let pg = f
         .map
@@ -48,8 +72,26 @@ fn install_next(f: &Setup) -> MetadataCommandId {
     id
 }
 
+fn assert_next_unstarted(f: &Setup, expected: MetadataCommandId) {
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(expected.pg_id().get()).unwrap();
+    let actual: (u64, bool) = pg
+        .conn
+        .query_row(
+            "SELECT log_index, publication_started FROM metadata_command_pending_slot",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(actual, (expected.log_index().get(), false));
+}
+
 fn physical(f: &Setup) -> Vec<Vec<u8>> {
     let owner = files::load_owner(f);
+    physical_owner(f, &owner)
+}
+
+fn physical_owner(f: &Setup, owner: &StagingOwnerRecord) -> Vec<Vec<u8>> {
     let window = &owner.windows[0];
     window
         .participants
@@ -254,11 +296,18 @@ fn staging_direct_contender_drain_one_effect_at_a_time_retains_payload_and_uncer
             assert_eq!(ready.test_attempts(), attempts);
             assert_eq!(physical(&f), original_files);
             if let Some(next) = next {
-                let captured = ready
+                let failure = ready
                     .inspect_contender_embedded(&section)
-                    .unwrap_or_else(|e| panic!("{}", e.error()));
-                assert_eq!(captured.contender_id(), Some(next));
-                assert_eq!(captured.test_attempts(), attempts + 1);
+                    .err()
+                    .expect("low-level drain also requires winner reinspection");
+                assert!(failure
+                    .error()
+                    .to_string()
+                    .contains("must reinspect the winner"));
+                let ready = failure.into_writer();
+                assert_eq!(ready.test_attempts(), attempts);
+                assert_eq!(ready.test_terminal_bounds(), bounds);
+                assert_next_unstarted(&f, next);
             } else {
                 let inspected = ready
                     .inspect_embedded(&section)
@@ -366,7 +415,7 @@ fn staging_direct_contender_drain_preserves_custody_on_budget_or_deadline_exhaus
 }
 
 #[test]
-fn staging_direct_contender_drain_rejects_clear_and_nonquiescent_slots_before_effects() {
+fn staging_direct_contender_drain_rejects_clear_and_crossed_terminal_slots_before_effects() {
     for terminal_command in [false, true] {
         with_ready!(|f, ready, fixture, admission| {
             let primary = admission
@@ -378,20 +427,6 @@ fn staging_direct_contender_drain_rejects_clear_and_nonquiescent_slots_before_ef
                 .unwrap();
             let section = primary.lock_until(deadline()).unwrap();
             let ready = if terminal_command {
-                let input = terminal_input(fixture.encryption.clone(), fixture.payload_crc64);
-                let inspected = ready
-                    .inspect_embedded(&section)
-                    .unwrap_or_else(|e| panic!("{}", e.error()));
-                let prepared = inspected
-                    .prepare_terminal_embedded(&section, &input)
-                    .unwrap_or_else(|e| panic!("{}", e.error()));
-                let command = prepared.test_command();
-                let ready = prepared
-                    .into_submission()
-                    .into_reinspection()
-                    .unwrap_or_else(|e| panic!("{}", e.error()));
-                let context =
-                    ContextualCommand::decode_field(command, &[1, 0, 0], &topology()).unwrap();
                 let pg = f
                     .map
                     .node(NodeId::new(4))
@@ -399,6 +434,26 @@ fn staging_direct_contender_drain_rejects_clear_and_nonquiescent_slots_before_ef
                     .test_node()
                     .get_pg(ready.id().pg_id().get())
                     .unwrap();
+                // A valid whole-MPU abort is now integrated. A crossed operation
+                // must still be rejected before any attempted application.
+                let dir = test_util::tempdir();
+                let scratch = PgStore::open(dir.path(), ready.id().pg_id().get()).unwrap();
+                let owner = part::initialize(&scratch, 0);
+                let raw = abort::command(&scratch, &owner);
+                let id = complete_node_startup::next(&pg, ready.id().cluster_epoch()).id();
+                let mut payload = raw.payload().clone();
+                let crate::metadata_command::MetadataCommandPayload::AbortMultipartUpload(abort) =
+                    &mut payload
+                else {
+                    unreachable!()
+                };
+                abort.bucket_write_reservation.cluster_epoch = id.cluster_epoch();
+                abort.bucket_write_reservation.operation_kind =
+                    crate::metadata_command::PUT_OBJECT_DIRECT_COMMIT_BUCKET_WRITE_OPERATION_KIND
+                        .into();
+                let command = crate::metadata_command::MetadataCommandEnvelope::new(id, payload);
+                let context =
+                    ContextualCommand::decode_field(command, &[1, 0, 0], &topology()).unwrap();
                 complete_pending::install(&mut context.into_submission(), &pg).unwrap();
                 ready
             } else {
@@ -415,7 +470,7 @@ fn staging_direct_contender_drain_rejects_clear_and_nonquiescent_slots_before_ef
                 .err()
                 .expect("unsupported drain rejected");
             assert!(failure.error().to_string().contains(if terminal_command {
-                "quiescent terminal work"
+                "requires integrated terminal work"
             } else {
                 "requires a captured command"
             }));

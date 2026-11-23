@@ -94,6 +94,11 @@ include!("storage_rpc/metadata_command_codec.rs");
 
 // Candidate complete-context framing; live dispatch still selects the current
 // command grammar. This module returns only borrowed, untrusted wire records.
+#[allow(dead_code)] // Candidate owning sender is not selected yet.
+#[path = "storage_rpc/complete_abandoned_part_install.rs"]
+pub(crate) mod complete_abandoned_part_install;
+#[path = "storage_rpc/complete_abandoned_part_prepare.rs"]
+pub(crate) mod complete_abandoned_part_prepare;
 #[allow(dead_code)] // Candidate complete application; live dispatch remains gated.
 #[path = "storage_rpc/complete_application.rs"]
 pub(crate) mod complete_application;
@@ -132,6 +137,13 @@ pub(crate) mod complete_stream_append_install;
 #[allow(dead_code)] // Candidate framing; owning sender and admitted receiver are not installed.
 pub(crate) mod complete_stream_append_prepare;
 pub(crate) mod complete_stream_file_primary;
+pub(crate) mod complete_stream_put_contender;
+#[allow(dead_code)] // Candidate installation receiver; owning sender and live selection follow.
+pub(crate) mod complete_stream_put_install;
+#[allow(dead_code)] // Candidate terminal sender/receiver; live selection remains gated.
+pub(crate) mod complete_stream_put_prepare;
+#[allow(dead_code)] // Candidate sender/receiver; live selection remains gated.
+pub(crate) mod complete_stream_put_snapshot;
 pub(crate) mod complete_window_primary;
 
 #[path = "storage_rpc/complete_abandonment.rs"]

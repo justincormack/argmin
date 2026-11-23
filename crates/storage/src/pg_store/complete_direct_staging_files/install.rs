@@ -43,6 +43,54 @@ impl<'route> DirectTerminalSubmission<'route> {
 }
 
 impl DirectTerminalSubmission<'_> {
+    pub(in crate::node_runtime::pg_store) fn require_driver_embedded(
+        &self,
+        section: &EmbeddedPublicationSection<'_>,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<(), Error> {
+        let custody = &self.prepared.custody.prepared.custody;
+        DirectStagingPreparation { custody }.require_section(section)?;
+        section.require_effect()?;
+        custody
+            .writer()
+            .window
+            .terminal
+            .owner
+            .route
+            .require_complete_replica_clients(replicas)?;
+        Ok(())
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_driver_remote(
+        &self,
+        primary: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<(), Error> {
+        let custody = &self.prepared.custody.prepared.custody;
+        let permit = DirectStagingPreparation { custody };
+        permit.require_valid()?;
+        let writer = custody.writer();
+        writer
+            .window
+            .terminal
+            .owner
+            .require_primary(primary, session)?;
+        let held = session.borrow_complete_primary(
+            primary,
+            self.id().pg_id(),
+            self.id().cluster_epoch(),
+            writer.deadline,
+        )?;
+        permit.require_remote_session(&held)?;
+        writer
+            .window
+            .terminal
+            .owner
+            .route
+            .require_complete_replica_clients(replicas)?;
+        Ok(())
+    }
     pub(in crate::node_runtime) fn install_remote(
         &mut self,
         client: &UnixStorageNodeClient,

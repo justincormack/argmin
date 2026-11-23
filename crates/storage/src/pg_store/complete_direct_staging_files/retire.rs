@@ -22,6 +22,11 @@ pub(in crate::node_runtime) struct DirectPutTerminalFailure<'route> {
 }
 
 impl<'route> DirectPutTerminalFailure<'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (DirectTerminalPublication<'route>, FanoutError) {
+        (*self.publication, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &FanoutError {
         &self.error
     }
@@ -119,6 +124,48 @@ impl<'route> DirectTerminalPublication<'route> {
 }
 
 impl DirectPutTerminal<'_> {
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_stream_put_outcome(
+        &self,
+    ) -> Result<crate::FinalizeStreamPutOutcome<()>, StoreError> {
+        self.terminal.stream_put_outcome()
+    }
+    pub(in crate::node_runtime::pg_store) fn require_driver_replicas(
+        &self,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<(), StoreError> {
+        self.terminal
+            .owner
+            .route
+            .require_complete_replica_clients(replicas)
+    }
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_outcome_for_context(
+        &self,
+        context: &crate::node_runtime::pg_store::payload_staging::ContextualCommand,
+    ) -> Result<crate::FinalizeDirectPutObjectOutcome, StoreError> {
+        context.direct_put_outcome(&self.terminal)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn completed_outcome(
+        &self,
+        section: &EmbeddedPublicationSection<'_>,
+    ) -> Result<crate::FinalizeDirectPutObjectOutcome, StoreError> {
+        self.require_embedded_progress(section)?;
+        self.terminal.direct_put_outcome()
+    }
+
+    pub(in crate::node_runtime) fn require_embedded_progress(
+        &self,
+        section: &EmbeddedPublicationSection<'_>,
+    ) -> Result<(), StoreError> {
+        self.terminal.require_valid()?;
+        self.terminal
+            .owner
+            .route
+            .require_embedded_section(section)?;
+        section.require_effect()
+    }
     pub(in crate::node_runtime) fn id(&self) -> MetadataCommandId {
         self.terminal.id()
     }

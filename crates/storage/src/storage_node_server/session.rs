@@ -402,9 +402,11 @@ struct StorageNodeSessionMetadataCommandGuard {
     binding: StorageNodeMetadataCommandLockBinding,
     _guard: StorageNodeMetadataCommandGuard,
     direct_preparation: std::cell::Cell<Option<complete_direct_snapshot::DirectPreparationIdentity>>,
+    stream_put_preparation: std::cell::Cell<Option<complete_stream_put_snapshot::StreamPutPreparationIdentity>>,
     introduction_preparation: std::cell::Cell<complete_direct_introduction::IntroductionPreparationState>,
-    introduction_section_identity: Arc<()>,
+    preparation_section_identity: Arc<()>,
     introduction_installation: std::cell::RefCell<Option<Box<complete_direct_introduction::ParkedIntroductionInstallation>>>,
+    abandoned_part_preparation: std::cell::RefCell<Option<Box<complete_abandoned_part_prepare::ParkedPartPreparation>>>,
 }
 
 struct ValidatedReadHandleAcquireRequest {
@@ -496,9 +498,11 @@ impl StorageNodeSession {
                 binding,
                 _guard: guard,
                 direct_preparation: std::cell::Cell::new(None),
+                stream_put_preparation: std::cell::Cell::new(None),
                 introduction_preparation: std::cell::Cell::new(complete_direct_introduction::IntroductionPreparationState::Vacant),
-                introduction_section_identity: Arc::new(()),
+                preparation_section_identity: Arc::new(()),
                 introduction_installation: std::cell::RefCell::new(None),
+                abandoned_part_preparation: std::cell::RefCell::new(None),
             },
         );
         Ok(())

@@ -9,6 +9,15 @@ use crate::node_runtime::pg_store::CompleteRetirementSendError;
 #[path = "encrypted_progress.rs"]
 mod progress;
 
+#[path = "encrypted_outcome.rs"]
+mod outcome;
+#[path = "encrypted_terminal_progress.rs"]
+mod terminal_progress;
+
+#[path = "encrypted_finish.rs"]
+mod finish;
+pub(in crate::node_runtime::pg_store) use finish::DirectRequestFinishFailure;
+
 #[must_use]
 pub(in crate::node_runtime) struct BudgetedDirectOwner<T> {
     owner: T,

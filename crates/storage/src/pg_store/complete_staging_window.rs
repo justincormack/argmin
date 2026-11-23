@@ -11,12 +11,19 @@ use crate::node_runtime::pg_store::payload_staging::CapturedWindowRead;
 use crate::node_runtime::pg_store::{
     StagingWindowConfirmationError as Error, StagingWindowConfirmationObservation,
 };
+#[path = "complete_stream_put_snapshot.rs"]
+mod stream_put_snapshot;
 pub(in crate::node_runtime) use allocation::{
     StreamAppendInstallation, StreamAppendInstallationObservation, StreamAppendInstallationProof,
     StreamAppendPreparation,
 };
 pub(in crate::node_runtime) use files::{
     DirectIntroductionFilePreparation, DirectStagingFileFailure,
+};
+pub(in crate::node_runtime) use stream_put_snapshot::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
 };
 
 #[path = "complete_staging_acknowledgements.rs"]

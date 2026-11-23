@@ -211,6 +211,115 @@ pub(super) fn validate_in_open_transaction(
     prepare_in_open_transaction(pg, configured_topology, envelope).map(|_| ())
 }
 
+/// Read-only custody after an exactly applied Direct PUT release. Removing the
+/// generation reservation closes allocation; it does not retire its cleanup
+/// owner, physical window or bucket-proof responsibility. Applied evidence is
+/// authenticated separately by the enclosing pending-slot removal transaction.
+pub(super) fn require_direct_retirement(
+    pg: &PgStore,
+    topology: &PgTopology,
+    envelope: &MetadataCommandEnvelope,
+) -> Result<(), CloseError> {
+    if pg.conn.is_autocommit() {
+        return Err(CloseError::TransactionRequired);
+    }
+    let MetadataCommandPayload::ReleaseObjectGeneration(command) = envelope.payload() else {
+        return Err(CloseError::CommandBinding);
+    };
+    if !envelope.verify_checksum() || envelope.id().pg_id().get() != pg.pg_id {
+        return Err(CloseError::CommandBinding);
+    }
+    let owner = sql::load(&pg.conn, PgId::new(pg.pg_id), &command.reservation_id)?
+        .ok_or(CloseError::LiveResponsibility)?;
+    owner.validate(topology)?;
+    if owner.subject.target != StagingTarget::DirectPut
+        || owner.subject.bucket != command.bucket
+        || owner.subject.key != command.key
+        || !command_follows(owner.subject.id.introduction, envelope.id())
+        || owner.lifecycle != StagingLifecycle::Retiring(StagingRetirement::Unpublished)
+    {
+        return Err(CloseError::CommandBinding);
+    }
+    let high_water = pg.conn.query_row(
+        "SELECT max_committed_generation FROM object_write_counters WHERE bucket = ?1 AND key = ?2",
+        rusqlite::params![owner.subject.bucket, owner.subject.key], |row| row.get::<_, Option<u64>>(0),
+    ).optional()?.flatten();
+    owner.subject.require_generation_high_water(high_water)?;
+    Ok(())
+}
+
+/// Ordinary abort's exact applied command may surrender its slot only to the
+/// closed owner, never to absence of the live session or an empty manifest.
+/// Source-bearing finalizer abandonment has a separate custody boundary.
+pub(super) fn require_stream_retirement(
+    pg: &PgStore,
+    topology: &PgTopology,
+    envelope: &MetadataCommandEnvelope,
+) -> Result<(), CloseError> {
+    if pg.conn.is_autocommit() {
+        return Err(CloseError::TransactionRequired);
+    }
+    let MetadataCommandPayload::AbortStreamUpload(command) = envelope.payload() else {
+        return Err(CloseError::CommandBinding);
+    };
+    if !envelope.verify_checksum() || envelope.id().pg_id().get() != pg.pg_id {
+        return Err(CloseError::CommandBinding);
+    }
+    let owner = sql::load(&pg.conn, PgId::new(pg.pg_id), &command.session_id)?
+        .ok_or(CloseError::LiveResponsibility)?;
+    owner.validate(topology)?;
+    let subject = &owner.subject;
+    if subject.bucket != command.bucket
+        || subject.key != command.key
+        || !command_follows(subject.id.introduction, envelope.id())
+        || owner.lifecycle != StagingLifecycle::Retiring(StagingRetirement::Unpublished)
+    {
+        return Err(CloseError::CommandBinding);
+    }
+    match (
+        &subject.target,
+        &command.stream_create_bucket_write_reservation,
+        &owner.resources.creation,
+    ) {
+        (StagingTarget::StreamPut, Some(proof), ResourceResponsibility::ReleaseDue(resource))
+            if StagingBucketResource::capture(
+                proof,
+                PgId::new(topology.bucket_pg_for(&command.bucket)),
+            )
+            .identity
+                == resource.identity => {}
+        (StagingTarget::UploadPart { .. }, None, ResourceResponsibility::ReleaseDue(_)) => {}
+        _ => return Err(CloseError::LiveResponsibility),
+    }
+    // Always include the unused window, including a zero-segment abort. Index
+    // order is checked independently so duplicates cannot hide an omitted row.
+    if owner.windows.len() != command.staged_segments.len() + 1 {
+        return Err(CloseError::SelectedPrefix);
+    }
+    for (index, segment) in command.staged_segments.iter().enumerate() {
+        if segment.segment_index as usize != index {
+            return Err(CloseError::SelectedPrefix);
+        }
+        owner.selected_stream_reference(segment)?;
+    }
+    let high_water = pg.conn.query_row(
+        "SELECT max_committed_generation FROM object_write_counters WHERE bucket = ?1 AND key = ?2",
+        rusqlite::params![subject.bucket, subject.key], |row| row.get::<_, Option<u64>>(0),
+    ).optional()?.flatten();
+    subject.require_generation_high_water(high_water)?;
+    let live: bool = pg.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stream_uploads WHERE session_id = ?1)
+         OR EXISTS(SELECT 1 FROM stream_upload_segments WHERE session_id = ?1)
+         OR EXISTS(SELECT 1 FROM object_generation_reservations WHERE reservation_id = ?1)",
+        [&subject.id.attempt],
+        |row| row.get(0),
+    )?;
+    if live {
+        return Err(CloseError::LiveResponsibility);
+    }
+    Ok(())
+}
+
 pub(in super::super) fn apply_in_open_transaction(
     pg: &PgStore,
     configured_topology: &PgTopology,

@@ -729,7 +729,7 @@ fn validate_stream_part_finalize_session(
     }
 }
 
-fn load_stream_put_finalize_snapshot_from_pg(
+pub(in crate::node_runtime) fn load_stream_put_finalize_snapshot_from_pg(
     pg: &PgStore,
     bucket: &BucketName,
     key: &ObjectKey,

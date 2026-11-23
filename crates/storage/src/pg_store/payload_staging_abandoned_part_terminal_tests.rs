@@ -15,6 +15,9 @@ use crate::node_runtime::pg_store::{
 };
 use crate::LocalClusterMap;
 
+#[path = "payload_staging_abandoned_part_retirement_tests.rs"]
+mod retirement;
+
 fn failure() -> StoreError {
     StoreError::OperationDeadlineExceeded {
         context: "injected terminal-handoff predecessor loss",

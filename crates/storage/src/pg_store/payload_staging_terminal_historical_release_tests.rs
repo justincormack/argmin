@@ -8,6 +8,9 @@ use super::*;
 use crate::node_runtime::pg_store::{CompleteTerminalHandoff, TerminalReservationObservation as O};
 use crate::node_runtime::traits::PgMetadataStore;
 
+#[path = "payload_staging_finalizer_retirement_tests.rs"]
+mod finalizer_retirement;
+
 fn require_successful_release_reply(remote: &Remote) {
     remote
         .server
@@ -166,7 +169,7 @@ fn matrix(transport: &str) {
             _ => unreachable!(),
         };
         let mixed = Mixed::with_finalizer_release(&endpoints);
-        with_release(&mixed, history, |admission, terminal, proof| {
+        with_release(&mixed, history, |_, terminal, proof| {
             let before = reservations(&mixed, 4, proof);
             let remote = mixed.peers.iter().find(|p| p.id == NodeId::new(4));
             let _running = remote.map(Remote::run);
@@ -244,29 +247,8 @@ fn matrix(transport: &str) {
                 replies.load(Ordering::SeqCst),
                 if remote.is_some() { 2 } else { 0 }
             );
-            // Proof release never closes outstanding physical work or permits
-            // pending-slot removal, even after exact confirmation.
-            let error = if let Some(remote) = remote {
-                let session = terminal
-                    .open_primary_session(&remote.client, deadline())
-                    .unwrap();
-                terminal
-                    .retire_remote(&remote.client, &session, deadline())
-                    .unwrap_err()
-            } else {
-                let route = admission
-                    .embedded_historical_publication_route(
-                        &mixed.fixture.runtime_map,
-                        mixed.fixture.context.id().pg_id(),
-                    )
-                    .unwrap();
-                let section = route.lock_until(deadline()).unwrap();
-                terminal.retire_embedded(&section, deadline()).unwrap_err()
-            };
-            assert!(
-                error.to_string().contains("terminal work integration"),
-                "{error}"
-            );
+            // Release leaves the owner and slot untouched. Separate retirement
+            // tests require fresh transactional custody validation before removal.
         });
     }
 }

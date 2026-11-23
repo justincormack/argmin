@@ -11,11 +11,13 @@ use crate::cluster::CompleteFanoutRoute;
 use crate::metadata_command::MetadataCommandReplicaState;
 use crate::node_runtime::clients::UnixStorageNodeClient;
 use abandonment::AbandonedPartFinalizerRelease;
+use abandonment::AbandonedPartRetirement;
 pub(in crate::node_runtime) use abandonment::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 pub(in crate::node_runtime) use abandonment::{
     AbandonmentHandoffError, AbandonmentHandoffFailure, CompleteAbandonmentHandoff,
@@ -35,6 +37,11 @@ pub(in crate::node_runtime) use terminal::{
 };
 pub(in crate::node_runtime) use terminal::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
+};
+pub(in crate::node_runtime) use terminal::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
 };
 
 #[path = "complete_unstarted_abandonment_owner.rs"]

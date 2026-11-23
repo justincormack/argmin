@@ -5,7 +5,7 @@
 
 use super::*;
 
-fn endpoints(transport: &str) -> Vec<(u32, bool)> {
+pub(super) fn endpoints(transport: &str) -> Vec<(u32, bool)> {
     match transport {
         "embedded" => vec![],
         "unix" => vec![(4, false)],

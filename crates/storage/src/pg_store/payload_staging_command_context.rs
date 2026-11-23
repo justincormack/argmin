@@ -27,11 +27,18 @@ mod application;
 
 #[path = "payload_staging_direct_terminal.rs"]
 mod direct_terminal;
+#[path = "payload_staging_stream_put_terminal.rs"]
+mod stream_put_terminal;
+pub(in crate::node_runtime) use stream_put_terminal::CapturedStreamPutTerminal;
 #[path = "payload_staging_remote_direct_preparation.rs"]
 mod remote_direct_preparation;
+#[path = "payload_staging_remote_stream_put_preparation.rs"]
+mod remote_stream_put_preparation;
 pub(in crate::node_runtime) use direct_terminal::CapturedDirectTerminal;
 pub(in crate::node_runtime::pg_store) use remote_direct_preparation::DirectInstallationCheck;
 pub(in crate::node_runtime) use remote_direct_preparation::RemoteDirectPreparationQuery;
+pub(in crate::node_runtime::pg_store) use remote_stream_put_preparation::RemoteStreamPutInstallation;
+pub(in crate::node_runtime) use remote_stream_put_preparation::RemoteStreamPutPreparationQuery;
 
 #[path = "payload_staging_context_carrier.rs"]
 mod carrier;
@@ -56,6 +63,8 @@ mod inventory;
 #[path = "payload_staging_context_preparation.rs"]
 mod preparation;
 
+#[path = "payload_staging_direct_outcome.rs"]
+mod direct_outcome;
 #[path = "payload_staging_terminal_custody.rs"]
 mod terminal_custody;
 #[path = "payload_staging_terminal_work.rs"]
@@ -198,6 +207,12 @@ pub(in super::super) enum ContextError {
     #[error(transparent)]
     ObjectRetirement(#[from] super::object::ObjectError),
     #[error(transparent)]
+    PartRetirement(#[from] super::part::PartError),
+    #[error(transparent)]
+    ClosureRetirement(#[from] super::close::CloseError),
+    #[error(transparent)]
+    MultipartRetirement(#[from] super::multipart::MultipartTerminalError),
+    #[error(transparent)]
     Retention(#[from] crate::StoreError),
 }
 
@@ -326,6 +341,18 @@ impl ContextualCommand {
             Input::Described(candidate) => candidate.command().id(),
             Input::AbandonedPart(candidate) => candidate.command().id(),
         }
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_part_cleanup_source(
+        &self,
+        expected: &[u8],
+    ) -> Result<(), ContextError> {
+        let Input::AbandonedPart(cleanup) = &self.input else {
+            return Err(ContextError::Encoding(
+                "expected source-bearing part cleanup",
+            ));
+        };
+        cleanup.require_exact_source(expected)
     }
 
     /// Consuming pre-submission transformation, never recovery or installation

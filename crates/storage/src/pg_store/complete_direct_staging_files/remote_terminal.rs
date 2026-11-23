@@ -11,6 +11,24 @@ pub(in crate::node_runtime) struct RemoteDirectPutTerminal<'route> {
 }
 
 impl<'route> RemoteDirectPutTerminal<'route> {
+    pub(in crate::node_runtime::pg_store) fn require_driver_replicas(
+        &self,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<(), StoreError> {
+        self.terminal
+            .owner
+            .route
+            .require_complete_replica_clients(replicas)
+    }
+    pub(in crate::node_runtime::pg_store) fn completed_outcome(
+        &self,
+        primary: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+    ) -> Result<crate::FinalizeDirectPutObjectOutcome, StoreError> {
+        self.require_remote_progress(primary, session)?;
+        self.terminal.direct_put_outcome()
+    }
+
     pub(super) fn new(
         terminal: CompleteTerminalHandoff<'route>,
         identity: crate::node_client::MetadataCommandSessionIdentity,
@@ -47,6 +65,20 @@ impl<'route> RemoteDirectPutTerminal<'route> {
             });
         }
         session.require_identity(&self.identity)
+    }
+    pub(in crate::node_runtime) fn require_remote_progress(
+        &self,
+        primary: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+    ) -> Result<(), StoreError> {
+        self.require_session(primary, session)?;
+        drop(session.borrow_complete_primary(
+            primary,
+            self.id().pg_id(),
+            self.id().cluster_epoch(),
+            self.terminal.owner.captured_deadline().local,
+        )?);
+        Ok(())
     }
     pub(in crate::node_runtime) fn release_reservation(
         &mut self,

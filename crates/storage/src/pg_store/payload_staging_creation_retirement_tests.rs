@@ -38,7 +38,7 @@ fn staging_terminal_creation_retirement_custody_survives_append_and_restart() {
     let progressed = append::load(&pg, &template);
     assert_eq!(progressed.windows.len(), 2);
     assert_eq!(progressed.references.len(), 1);
-    creation.require_slot_retirement_custody(&pg).unwrap();
+    creation.require_slot_retirement_custody(&pg, 0).unwrap();
     snapshot.finish().unwrap();
     assert_eq!(introduction::state(&pg), expected);
     assert_eq!(pg.conn.total_changes(), changes);

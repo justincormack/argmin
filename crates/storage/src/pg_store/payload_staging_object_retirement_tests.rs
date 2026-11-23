@@ -9,7 +9,125 @@ use crate::metadata_command::{
 };
 
 #[test]
-fn staging_direct_retirement_classifies_overwrites_but_keeps_stream_work_gated() {
+fn staging_stream_retirement_binds_every_selected_segment_and_empty_stream_after_restart() {
+    use super::super::super::command_context::ContextualCommand;
+    for count in [0, 1, 3] {
+        for version in [VersionId::Null, VersionId::from_u64(3)] {
+            let dir = test_util::tempdir();
+            let pg_id = fixture(StagingTarget::StreamPut).subject.object_pg.get();
+            let pg = PgStore::open(dir.path(), pg_id).unwrap();
+            let owner = initialize(&pg, StagingTarget::StreamPut, count);
+            let command = command(&pg, &owner, version);
+            let context =
+                ContextualCommand::decode_field(command.clone(), &[1, 0, 0], &topology()).unwrap();
+            assert!(context.require_slot_retirement_custody(&pg, 0).is_err());
+            apply(&pg, &command).unwrap();
+            assert!(matches!(
+                pg.get_stream_upload(&owner.subject.id.attempt),
+                Err(MetadataError::StreamSessionNotFound { .. })
+            ));
+            pg.conn.execute_batch("COMMIT").unwrap();
+            drop(pg);
+            let pg = PgStore::open(dir.path(), pg_id).unwrap();
+            pg.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let before = introduction::state(&pg);
+            let changes = pg.conn.total_changes();
+            context.require_slot_retirement_custody(&pg, 0).unwrap();
+            for case in 0..7 {
+                let mut bad = payload(&command).clone();
+                match case {
+                    0 => {
+                        bad.bucket_write_reservation.operation_kind =
+                            PUT_OBJECT_DIRECT_COMMIT_BUCKET_WRITE_OPERATION_KIND.into()
+                    }
+                    1 => bad
+                        .bucket_write_reservation
+                        .owner_token
+                        .push_str("-crossed"),
+                    2 => bad.object.ec.m += 1,
+                    3 => bad.object.size += 1,
+                    4 => bad.bucket_write_reservation.bucket_incarnation_generation += 1,
+                    5 => bad.generation_reservation_id = crate::tests::stream_session_id("crossed"),
+                    6 => bad.bucket_write_reservation.operation_kind = "unknown".into(),
+                    _ => unreachable!(),
+                }
+                let bad = MetadataCommandEnvelope::new(
+                    command.id(),
+                    MetadataCommandPayload::CommitDirectPutObject(Box::new(bad)),
+                );
+                assert!(
+                    require_direct_retirement(&pg, &topology(), &bad).is_err(),
+                    "count={count}, case={case}"
+                );
+            }
+            for index in 0..count {
+                let mut bad = payload(&command).clone();
+                bad.segments[index].placement_cluster_epoch = ClusterEpoch::new(99).unwrap();
+                let bad = MetadataCommandEnvelope::new(
+                    command.id(),
+                    MetadataCommandPayload::CommitDirectPutObject(Box::new(bad)),
+                );
+                assert!(
+                    require_direct_retirement(&pg, &topology(), &bad).is_err(),
+                    "segment={index}"
+                );
+            }
+            if count > 0 {
+                let mut bad = payload(&command).clone();
+                bad.segments.pop();
+                bad.object.size = bad.segments.iter().map(|segment| segment.size).sum();
+                let bad = MetadataCommandEnvelope::new(
+                    command.id(),
+                    MetadataCommandPayload::CommitDirectPutObject(Box::new(bad)),
+                );
+                assert!(
+                    require_direct_retirement(&pg, &topology(), &bad).is_err(),
+                    "omitted segment with consistent object size"
+                );
+            }
+            assert_eq!(pg.conn.total_changes(), changes);
+            assert_eq!(introduction::state(&pg), before);
+        }
+    }
+}
+
+#[test]
+fn staging_stream_retirement_rejects_damaged_custody_without_effects() {
+    for count in [0, 3] {
+        for mutation in [
+            "DELETE FROM payload_staging_owners",
+            "DELETE FROM payload_staging_resources",
+            "UPDATE payload_staging_resources SET owner_token = owner_token || '-crossed'",
+            "UPDATE payload_staging_owners SET generation_state = 1",
+            "DELETE FROM object_write_counters",
+            "UPDATE object_write_counters SET max_committed_generation = 1",
+            "UPDATE payload_staging_windows SET ec_m = ec_m + 1",
+        ] {
+            let dir = test_util::tempdir();
+            let pg = PgStore::open(
+                dir.path(),
+                fixture(StagingTarget::StreamPut).subject.object_pg.get(),
+            )
+            .unwrap();
+            let owner = initialize(&pg, StagingTarget::StreamPut, count);
+            let command = command(&pg, &owner, VersionId::Null);
+            apply(&pg, &command).unwrap();
+            require_direct_retirement(&pg, &topology(), &command).unwrap();
+            pg.conn.execute_batch(mutation).unwrap();
+            let before = introduction::state(&pg);
+            let changes = pg.conn.total_changes();
+            assert!(
+                require_direct_retirement(&pg, &topology(), &command).is_err(),
+                "count={count}, {mutation}"
+            );
+            assert_eq!(pg.conn.total_changes(), changes);
+            assert_eq!(introduction::state(&pg), before);
+        }
+    }
+}
+
+#[test]
+fn staging_direct_retirement_classifies_standard_publication_and_overwrites() {
     use super::super::super::command_context::{ContextualCommand, TerminalSlotWork};
     for target in [StagingTarget::DirectPut, StagingTarget::StreamPut] {
         let dir = test_util::tempdir();
@@ -29,7 +147,7 @@ fn staging_direct_retirement_classifies_overwrites_but_keeps_stream_work_gated()
                 if target == StagingTarget::DirectPut {
                     TerminalSlotWork::DirectPutPublication
                 } else {
-                    TerminalSlotWork::Gated
+                    TerminalSlotWork::StreamPutPublication
                 },
             ),
             (
@@ -40,7 +158,7 @@ fn staging_direct_retirement_classifies_overwrites_but_keeps_stream_work_gated()
                 if target == StagingTarget::DirectPut {
                     TerminalSlotWork::DirectPutPublication
                 } else {
-                    TerminalSlotWork::Gated
+                    TerminalSlotWork::StreamPutPublication
                 },
             ),
         ] {
@@ -53,13 +171,20 @@ fn staging_direct_retirement_classifies_overwrites_but_keeps_stream_work_gated()
 
 #[test]
 fn staging_direct_retirement_custody_follows_retained_reference_transitions() {
+    require_reference_transitions(StagingTarget::DirectPut, 1);
+}
+
+#[test]
+fn staging_stream_retirement_custody_follows_retained_reference_transitions() {
+    for count in [0, 1, 3] {
+        require_reference_transitions(StagingTarget::StreamPut, count);
+    }
+}
+
+fn require_reference_transitions(target: StagingTarget, count: usize) {
     let dir = test_util::tempdir();
-    let pg = PgStore::open(
-        dir.path(),
-        fixture(StagingTarget::DirectPut).subject.object_pg.get(),
-    )
-    .unwrap();
-    let owner = initialize(&pg, StagingTarget::DirectPut, 1);
+    let pg = PgStore::open(dir.path(), fixture(target.clone()).subject.object_pg.get()).unwrap();
+    let owner = initialize(&pg, target, count);
     let original = command(&pg, &owner, VersionId::Null);
     apply(&pg, &original).unwrap();
     require_direct_retirement(&pg, &topology(), &original).unwrap();
@@ -120,6 +245,10 @@ fn staging_direct_retirement_custody_follows_retained_reference_transitions() {
     require_direct_retirement(&pg, &topology(), &original).unwrap();
     assert_eq!(pg.conn.total_changes(), changes);
     assert_eq!(introduction::state(&pg), before);
+    if count == 0 {
+        // There is no selected physical manifest to cross for an empty stream.
+        return;
+    }
     pg.conn
         .execute_batch("UPDATE payload_staging_windows SET placement_epoch = placement_epoch + 1")
         .unwrap();

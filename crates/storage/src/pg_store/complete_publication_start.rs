@@ -209,6 +209,30 @@ impl CompletePublicationRequest<'_> {
         self.command.checksum_crc64()
     }
 
+    pub(in crate::node_runtime::pg_store) fn encode_part_preparation(
+        &self,
+        cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
+    ) -> Result<
+        crate::storage_rpc::complete_abandoned_part_prepare::EncodedRequest,
+        StorageRpcPayloadError,
+    > {
+        use crate::storage_rpc::{
+            complete_abandoned_part_prepare as wire, complete_settled_prefix,
+        };
+        wire::encode_request(wire::Request {
+            route: complete_settled_prefix::Request {
+                node: self.node_id,
+                pg: self.id().pg_id(),
+                epoch: self.id().cluster_epoch(),
+                deadline: cutoff,
+                topology: complete_settled_prefix::topology_digest(self.topology()),
+            },
+            source_index: self.id().log_index(),
+            source_checksum: self.checksum_crc64(),
+            source: self.command.bytes(),
+        })
+    }
+
     pub(in crate::node_runtime) fn bound_deadline(
         &self,
         deadline: std::time::Instant,

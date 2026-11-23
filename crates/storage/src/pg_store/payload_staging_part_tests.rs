@@ -225,7 +225,7 @@ fn payload(envelope: &MetadataCommandEnvelope) -> &CommitStreamPartCommand {
     command
 }
 
-fn expected_publication(
+pub(super) fn expected_publication(
     owner: &StagingOwnerRecord,
     command: &MetadataCommandEnvelope,
 ) -> StagingOwnerRecord {
@@ -239,7 +239,7 @@ fn expected_publication(
     expected
 }
 
-fn assert_part(pg: &PgStore, command: &MetadataCommandEnvelope) {
+pub(super) fn assert_part(pg: &PgStore, command: &MetadataCommandEnvelope) {
     let command = payload(command);
     assert_eq!(
         pg.get_multipart_part(&command.part.upload_id, command.part.part_number)

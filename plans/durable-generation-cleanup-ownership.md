@@ -77,11 +77,213 @@ now carries the same budget through those owning handoffs, followed by
 [publication and terminal accounting](#candidate-encrypted-publication-and-terminal-accounting).
 The [bounded publication step](#candidate-encrypted-direct-put-publication-step)
 now derives the next current-command effect from that retained owner. The
+[bounded terminal step](#candidate-encrypted-direct-put-terminal-progress)
+similarly selects exact reservation release before slot retirement without
+renewing authority or losing uncertain outcomes. The
+[consuming result handoff](#candidate-encrypted-direct-put-result-handoff)
+now projects the ordinary Direct PUT response from that exact confirmed command.
+The
 [embedded contender capture](#candidate-encrypted-direct-put-contender-capture)
 retains one exact competing command with the payload and budget. The
 [quiescent contender drain](#candidate-encrypted-direct-put-quiescent-contender-drain)
-now advances that command through embedded publication and exact retirement;
-non-quiescent contenders, remote draining and live selection remain gated. Do not
+now advances that command through embedded publication and exact retirement.
+The [UploadPart creation contender](#candidate-encrypted-direct-put-uploadpart-creation-contender)
+additionally retains the waiting payload through exact creation-proof release.
+The [Direct PUT publication contender](#candidate-encrypted-direct-put-publication-contender)
+now uses the existing committed-owner/displaced-reclaim retirement contract.
+The [mixed contender step](#candidate-encrypted-direct-put-mixed-contender-step)
+adds admitted Unix/TLS replicas under the held embedded primary section;
+the [remote contender capture](#candidate-encrypted-direct-put-remote-contender-capture)
+now retains an exact remote observation under the original held session.
+The [remote contender publication step](#candidate-encrypted-direct-put-remote-contender-publication-step)
+now advances the marker and witness-first cohort under that session. The
+[remote contender terminal step](#candidate-encrypted-direct-put-remote-contender-terminal-step)
+adds exact contender proof release and pending-slot retirement. Other terminal
+families and live selection remain gated. The
+[embedded one-contender driver](#candidate-embedded-one-contender-driver)
+now connects the finite drain, returning owning failure at its first unsuccessful
+step and returning the waiting payload for reinspection after exact retirement.
+The [mixed one-contender driver](#candidate-mixed-one-contender-driver) extends
+that same finite state machine to admitted Unix/TLS replicas without allowing
+connection-list order or local shadow stores to select execution.
+The [remote-primary driver](#candidate-remote-primary-one-contender-driver) now
+uses that same state machine with the captured live primary session, including
+owning failure/resume through release and retirement.
+The [embedded prepared-request driver](#candidate-embedded-prepared-request-driver)
+now connects installation of our own command through consuming response handoff,
+with exact-phase retry and a definitive-nonacceptance-only reinspection exit.
+The [mixed/remote prepared-request driver](#candidate-mixed-and-remote-prepared-request-driver)
+extends that same finite state machine to the exact remote replica set and the
+original held remote-primary session.
+The [bounded request iteration](#candidate-bounded-direct-put-request-iteration)
+joins contender selection, mandatory winner reinspection, retained request
+conditions and prepared publication without renewing custody or retry bounds.
+The
+[remote post-drain reinspection](#candidate-encrypted-direct-put-remote-post-drain-reinspection)
+now refreshes only the settled observation under the same session. The
+[streamed PUT terminal class](#candidate-streamed-put-publication-retirement)
+extends exact retained-manifest custody checks to standard streamed publication.
+The [encrypted streamed-contender canary](#candidate-encrypted-streamed-put-contender-canary)
+now joins that class to the waiting Direct PUT's payload-owning drain and winner
+reinspection.
+The [reservation-only terminal class](#candidate-reservation-only-terminal-class)
+also admits multipart initiation and object-metadata updates after confirmed
+release of their exact command proof.
+The [object deletion terminal class](#candidate-object-deletion-terminal-class)
+adds exact reclaim-custody validation for version deletion and delete-marker
+publication; it does not authorize physical deletion or owner retirement.
+The [first-part publication class](#candidate-first-part-publication-terminal-class)
+admits UploadPart publication only when no previous part is replaced, retaining
+its exact finalization proof and selected manifest through terminal retirement.
+The [Direct PUT release custody check](#candidate-direct-generation-release-retirement-custody)
+requires the closed cleanup owner to survive generation release and slot retirement.
+The [streamed PUT creation custody check](#candidate-streamed-put-creation-retirement-custody)
+also preserves its retained creation proof without releasing it early.
+The [append retirement custody check](#candidate-append-retirement-custody)
+binds quiescent append-slot removal to its selected and next reserved windows.
+The [reclaim-completion custody check](#candidate-reclaim-completion-retirement-custody)
+also preserves the consumed root's exact manifest and resource owners.
+The [encrypted first-part contender canary](#candidate-encrypted-first-part-contender-canary)
+exercises first-part publication while an independent encrypted Direct PUT waits.
+The [part-replacement terminal handoff](#candidate-part-replacement-terminal-handoff)
+now validates the displaced owner's exact retained custody before slot removal,
+including empty parts, with a real encrypted contender through winner reinspection.
+The [ordinary stream-abort handoff](#candidate-ordinary-stream-abort-terminal-handoff)
+likewise preserves selected/unused windows and cleanup obligations before retiring
+PUT or UploadPart abort slots; source-bound abandonment remains separate.
+The [source-bound retirement class](#candidate-source-bound-finalizer-retirement-through-complete-command-custody)
+now permits the existing complete-command holder to retire cleanup after exact
+finalizer release and transactional source/owner validation. The
+[paired terminal holder](#candidate-paired-finalizer-terminal-retirement) now
+retains both commands through embedded-primary retirement, including mixed
+replica cohorts. The [embedded finalizer contender](#candidate-embedded-source-bound-finalizer-contender)
+can now drain an already-pending source-bearing cleanup before winner reinspection;
+the [remote finalizer contender](#candidate-remote-source-bound-finalizer-contender)
+extends that selection to an original held Unix/TLS primary session with a mixed
+replica cohort. The [paired remote retirement boundary](#candidate-paired-remote-terminal-retirement)
+preserves the terminal pair through remote removal; its original tests seeded
+the then-missing preparation/replacement, now connected by the following slices.
+The [remote preparation framing](#candidate-remote-abandoned-part-preparation-framing)
+now binds descriptive replies to exact source bytes, route, prefix and cutoff;
+it does not itself grant installation custody.
+The [receiver capture](#candidate-remote-abandoned-part-receiver-capture) now
+derives the cleanup under admitted primary serialization.
+The [parked preparation](#candidate-connection-owned-abandoned-part-preparation)
+now retains that capture across calls in the original held section. The
+[classified receiver replacement](#candidate-classified-remote-part-replacement)
+adds atomic installation through that SAME owner. The
+[authenticated receiver exchange](#candidate-authenticated-abandoned-part-receiver-exchange)
+now reaches both operations over Unix/TLS. Owning frontend sender transport and
+live selection were still gated at that receiver step. The
+[owning remote pair sender](#candidate-owning-remote-abandoned-part-preparation-and-installation)
+now consumes the all-member handoff through preparation and classified replacement.
+The [remote pair publication/application handoff](#candidate-remote-abandoned-part-publication-and-terminal-handoff)
+now preserves that custody through ordered all-member application. The
+[remote pair terminal effects](#candidate-remote-abandoned-part-release-and-retirement)
+connect exact finalizer release and paired slot retirement under the original
+session and receiver-shortened clocks. This is a complete candidate chain, not
+live publisher/recovery selection. The
+[whole-MPU completion retirement boundary](#candidate-whole-mpu-completion-terminal-retirement)
+now joins selected, omitted/unfinished and displaced custody. Its
+[encrypted contender canary](#candidate-encrypted-whole-mpu-completion-contender)
+exercises the waiting PUT's driver and winner reinspection. Live request/recovery
+selection and autonomous cleanup remain open. The
+[encrypted whole-MPU abort contender](#candidate-encrypted-whole-mpu-abort-contender)
+now connects the abort class to that same driver without deleting retained
+payload or treating abort as an object publication.
+The [embedded streamed-PUT snapshot handoff](#candidate-embedded-streamed-put-finalization-snapshot)
+now starts finalization preparation from retained creation/append custody;
+its [embedded terminal preparation](#candidate-embedded-streamed-put-terminal-preparation)
+now retains the constructed submission with that custody. Its
+[classified embedded installation](#candidate-embedded-streamed-put-terminal-installation)
+retains uncertain and confirmed history through retries. The
+[publication and all-member handoff](#candidate-embedded-streamed-put-terminal-publication-and-handoff)
+now transfer that custody to the existing terminal owner. Streamed-PUT terminal
+[release and retirement](#candidate-embedded-streamed-put-terminal-release-and-retirement)
+now use the original admitted section and immutable cutoffs. The
+[consuming response projection](#candidate-embedded-streamed-put-terminal-response)
+returns exact committed fields only after both confirmations. The
+[bounded embedded terminal driver](#candidate-bounded-embedded-streamed-put-terminal-driver)
+now connects that prepared command to the response while retaining the logical
+preparation value. Its
+[unaccepted reinspection handoff](#candidate-streamed-put-unaccepted-reinspection)
+now discards stale preparation only before observed acceptance and reloads fresh
+winner facts without renewing the original authority. The
+[first one-contender path](#candidate-streamed-put-quiescent-contender-handoff)
+now captures and retires one exact command in the quiescent terminal-work class,
+then requires that reinspection. Its
+[reservation-only extension](#candidate-streamed-put-reservation-only-contender-handoff)
+also releases the contender's exact proof without releasing waiting-stream custody.
+The [deletion extension](#candidate-streamed-put-deletion-contender-handoff)
+retains exact reclaim ownership through deletion/marker contender retirement.
+The [standard-object extension](#candidate-streamed-put-standard-object-contender-handoff)
+also retains selected publication and displaced reclaim ownership for competing
+Direct PUT and streamed-PUT commands.
+The [part-publication extension](#candidate-streamed-put-part-publication-contender-handoff)
+preserves selected and displaced part owners through finalization-proof release.
+The [UploadPart creation extension](#candidate-streamed-put-uploadpart-creation-contender-handoff)
+releases only the new session's creation proof while retaining both sessions'
+generation and cleanup custody.
+The [MPU completion extension](#candidate-streamed-put-multipart-completion-contender-handoff)
+retains selected, omitted, active-session and displaced-object ownership before
+returning the waiting PUT to winner reinspection.
+The [ordinary stream-abort extension](#candidate-streamed-put-stream-abort-contender-handoff)
+retains closed PUT/UploadPart owners through retirement; aborting the waiting
+session itself prevents its subsequent reinspection from resuming publication.
+The [whole-MPU abort extension](#candidate-streamed-put-whole-mpu-abort-contender-handoff)
+retains published, active and previously closed attempts while releasing only
+the abort's own proof. The
+[source-bound finalizer extension](#candidate-streamed-put-source-bound-finalizer-contender-handoff)
+releases the authenticated abandoned finalizer's retained proof without treating
+its cleanup as an ordinary proof-free abort. The
+[embedded outer request driver](#candidate-embedded-streamed-put-outer-request-driver)
+now retains logical preparation with custody, yields after one contender and
+requires winner reinspection without renewing its original work cutoff.
+The [remote streamed-PUT snapshot receiver](#candidate-remote-streamed-put-snapshot-receiver)
+now validates the exact durable window/session and unchanged prefix under a held
+Active-primary section. Its [consuming sender](#candidate-remote-streamed-put-snapshot-sender)
+retains the original session identity, cutoff and custody. The
+[remote terminal-preparation framing](#candidate-remote-streamed-put-terminal-preparation-framing)
+now binds logical inputs to that request and its canonical snapshot digest;
+the [admitted terminal receiver](#candidate-remote-streamed-put-terminal-preparation-receiver)
+revalidates those facts and retains its exact preparation identity on the held
+section. The [consuming terminal sender](#candidate-remote-streamed-put-terminal-preparation-sender)
+now retains the original snapshot/window and validates committed-subject evidence
+and complete-command correspondence. The
+[installation carrier](#candidate-remote-streamed-put-terminal-installation-framing)
+now binds the original preparation and complete command to one confirmation;
+the [admitted installation receiver](#candidate-remote-streamed-put-terminal-installation-receiver)
+now revalidates its exact receiver preparation and durable snapshot within the
+pending-slot transaction. The [consuming installation sender](#candidate-remote-streamed-put-terminal-installation-sender)
+now keeps exact preparation/cutoff/session identity and non-regressing history
+attached to custody. The [remote terminal publication and application owner](#candidate-remote-streamed-put-terminal-publication-and-application)
+now retains that same session through exact marker and ordered member dispatch.
+The [mixed embedded-replica bridge](#candidate-mixed-streamed-put-terminal-application)
+also retains that exact primary borrow through local commit and confirmation.
+The [consuming remote terminal holder](#candidate-remote-streamed-put-terminal-release-and-retirement)
+now preserves that binding through exact proof release and pending-slot
+retirement. The [consuming remote outcome](#candidate-remote-streamed-put-consuming-outcome)
+now requires both confirmations and the original live section before projecting
+the exact command's logical result. The
+[bounded remote finish driver](#candidate-bounded-remote-streamed-put-finish-driver)
+now retains the logical result and phase through exact completion retries.
+The [remote reinspection owner](#candidate-remote-streamed-put-reinspection)
+now refreshes the settled prefix and logical snapshot without changing the
+original stream/window authority. The [remote contender capture boundary](#candidate-remote-streamed-put-contender-capture)
+now retains one exact slot alongside that waiting authority. The
+[bounded remote contender drain](#candidate-bounded-remote-streamed-put-contender-drain)
+handles quiescent, reservation-only and
+[UploadPart-creation work](#candidate-remote-streamed-put-uploadpart-creation-contender)
+and [object deletion](#candidate-remote-streamed-put-deletion-contender), plus
+[standard-object publication](#candidate-remote-streamed-put-object-publication-contender),
+and [first/replacement part publication](#candidate-remote-streamed-put-part-publication-contender),
+plus [whole-MPU completion](#candidate-remote-streamed-put-multipart-completion-contender),
+and [ordinary stream abort](#candidate-remote-streamed-put-ordinary-abort-contender),
+plus [whole-MPU abort](#candidate-remote-streamed-put-multipart-abort-contender),
+returning a mandatory reinspection barrier. Broader remote contender families, outer request-loop integration and
+UploadPart preparation remain open.
+Live dispatch still rejects this candidate operation.
+Do not
 treat the completed physical/terminal chain as permission to switch
 the live publisher in isolation.
 
@@ -11234,6 +11436,4068 @@ prefix-validation tests in 29.708s**. Logs:
 storage boundary and diff checks passed. Full workspace Nextest passed
 **10,940 tests in 799.561s**, with zero failures and six skipped. Full-suite log:
 `/tmp/argmin-contender-drain-full.log`. Changes remain uncommitted.
+
+### Candidate encrypted Direct PUT UploadPart creation contender
+
+The reviewed integration through quiescent contender draining is committed as
+`888fb047` (`feat(storage): checkpoint cleanup ownership integration before
+activation`). It is an intermediate evidence baseline, not live activation.
+
+The next bounded drain family is a described UploadPart-session creation. Its
+complete context already derives `TerminalSlotWork::UploadPartCreation`; this
+classification, not a caller-supplied flag or proof, admits it alongside the
+existing quiescent family. Direct PUT publication and all physical-cleanup or
+retained-finalizer families remain rejected before publication by this bridge.
+
+The same all-member apply handoff retains the waiting encrypted PUT. The closed
+creation-release method requires its original embedded section and work bounds,
+charges the existing budget, then delegates to the terminal owner's exact
+command-proof release. No proof, bucket, replacement deadline or raw terminal
+owner is supplied or returned. Release errors and unwind preserve uncertainty;
+the error retains either the typed authority failure or original bucket-reservation
+failure rather than replacing its diagnostic/cause with a generic display string.
+confirmed repeated release does not dispatch or consume another attempt. Slot
+retirement still requires release confirmation and the receiver's exact durable
+creation-custody validation. It does not remove the live session or retained
+owner; the owner's durable release responsibility remains for its later lifecycle
+transition. Only confirmed exact-slot retirement returns the waiting PUT for
+prefix/snapshot reinspection.
+
+The owner-local regression creates an independent UploadPart session on the same
+object PG while the waiting PUT holds real encrypted files and acknowledgements.
+It checks exact reservation isolation, release-before-retirement, SQLite release
+failure, unwind, lost post-deletion reply with non-mutating retry, original deadline
+and attempt exhaustion, repeated confirmation,
+and refusal to retire after retained-resource corruption. The existing rejection
+canary continues to reject a non-quiescent Direct PUT publication. Compiler probes
+reject release before terminal handoff and caller-selected replacement deadlines.
+
+The first focused run passed three existing contender tests and failed two new
+fixture integrations: the standalone API harness retained unit-valued terminal
+work/error stubs, and out-of-band pre-request upload seeding invalidated the setup's
+prefix cache (`Prefix(ValidationRequired)`). The harness now models the actual
+types; test setup validates its completed seed before starting the request. No
+production cache or opening behavior was changed. A subsequent success-path
+observation needed the owner loader's required read snapshot (`TransactionRequired`).
+The release-fault canary then exposed loss of the underlying diagnostic when the
+new bridge formatted `BucketSnapshotLoadError`; the bridge now preserves the typed
+error, and the canary still requires the exact injected cause. The corrected
+seven-case custody regression passed in **5.596s**; the surrounding contender,
+Unix/TLS release and compiler-boundary run passed **eight tests in 64.757s**.
+Logs: `/tmp/argmin-contender-creation-custody.log` and
+`/tmp/argmin-contender-creation-broad.log`. Formatting, strict all-target/all-feature
+Clippy, the storage boundary checker and diff checks passed. Full workspace
+Nextest passed **10,941 tests in 794.982s**, with zero failures and six skipped
+(`/tmp/argmin-contender-creation-full.log`). This slice is uncommitted.
+
+This adds no command or fsync to the ordinary no-contender PUT path, no wire or
+durable format, no checkpoint-transfer prerequisite, and no live selector change.
+Remote drains, other terminal families, recovery/reissue/abandonment, and the
+production owner loop remain separate integration steps.
+
+### Candidate encrypted Direct PUT publication contender
+
+The embedded drain now also admits `TerminalSlotWork::DirectPutPublication`.
+That classification comes from the retained complete command and its exact
+standalone Direct PUT reservation operation, not caller-selected work flags.
+Publication/application still advances only one marker or replica per call in
+witness-first order. After all-member confirmation, the same owning release
+method handles the contender's command proof without extracting it or detaching
+the waiting request's encrypted payload, reservation, deadline, or attempt budget.
+
+Slot retirement reuses the existing Direct PUT receiver transaction: exact
+applied-command identity, retained selected-object/window references, generation
+high-water fence and release responsibility must hold. Overwrites additionally
+validate the displaced owner's exact reclaim handoff. This step removes only the
+pending slot, not the retained owner or any physical payload. It neither deletes
+reclaimed files synchronously nor infers cleanup completion from proof release.
+Any failed or unconfirmed release/retirement keeps the same terminal holder;
+only confirmed retirement returns the waiting PUT for fresh prefix/snapshot and
+condition evaluation. The release method is now named for command reservation
+release rather than only UploadPart creation.
+
+The test introduces a second request through the actual admitted introduction,
+encryption, shard-file/acknowledgement and terminal-installation APIs, then stops
+that frontend before publication. The waiting request captures and drains its
+exact pending command. Cases cover same-key and same-PG/different-key contenders,
+overwrite of a third real encrypted generation, lost release/retirement replies,
+and corruption of the selected or displaced owner's retained resource custody.
+All replicas must expose a decryptable winner, only the contender's bucket proof
+may disappear, and the waiting owner's physical bytes/resources remain unchanged.
+Fresh reinspection/condition preparation must see the exact winner only for the
+same key. Displaced payload bytes and their exact durable reclaim root survive
+the drain. A zero-segment abort remains a gated terminal family and is rejected
+before effects; the earlier Direct PUT rejection canary has become positive
+publication coverage rather than being removed without replacement.
+
+This does not integrate remote draining, streamed PUT/part finalization, physical
+cleanup, recovery/reissue/abandonment, backoff, or live request selection. No
+format advance, new command/fsync, checkpoint-transfer dependency or cache/lock
+redesign is introduced. The slice is validated and remains uncommitted.
+The first focused build exposed an incorrect test ETag accessor, corrected to
+the existing formatted representation. The initial run then exposed two fixture
+bugs: an overlong session-ID label and a nested acquisition of the same PG guard
+in the gated-abort canary. The latter test was stopped, the owner read moved
+before guard acquisition, and the label shortened. Both corrected runtime tests
+passed (4.972s total); the compiler API canary had passed in the initial run.
+Strict Clippy additionally required boxing the fixture's large error-side
+evidence bundle. These corrections do not change production behavior or relax
+any assertions. The storage boundary checker passed. Final formatting and strict
+all-target/all-feature Clippy passed, followed by the full Nextest suite: 10,942
+passed (nine reported slow), six skipped, in 797.382s. The original six cleanup
+regressions remain skipped; this candidate drain is not live activation or a
+claim that those end-to-end obligations are resolved.
+
+### Candidate encrypted Direct PUT mixed contender step
+
+The existing captured contender owner can now advance its next replica through
+the admitted Unix/TLS client while borrowing the same embedded primary section.
+This reuses the complete fanout sender and its exact context/digest, frozen
+deadline, witness-first ordering and non-regressing application history. The
+caller supplies connectivity, not a target-selection or new deadline authority.
+Marker publication and primary application remain embedded. A remote client is
+rejected before either of those steps, when it is not the derived next member,
+when it is a same-node substitute for the admitted client, or when all members
+are already confirmed. A remote member cannot silently use its local fixture
+shadow as a fallback.
+
+Each entered application consumes the original terminal budget once and returns
+after that one attempt. A malformed authenticated success response leaves that
+replica unconfirmed; neither the primary nor a later replica can overtake it.
+The exact retry uses the same command and does not reapply durable effects.
+Terminal proof release, slot retirement and fresh waiting-request inspection
+continue through the same owning embedded path. This does not broaden terminal
+family eligibility, activate a remote-primary contender loop, or select any live
+publisher/recovery path.
+
+Installed Unix/TLS tests use a real encrypted waiting PUT and quiescent or
+UploadPart-creation contenders. They assert held-primary serialization at the
+remote response boundary, exact retry/non-mutation after a malformed reply,
+wrong-order and crossed-client rejection, preserved local metadata shadows,
+unchanged waiting payload/owner/proof custody, and budget/expiry rejection before
+transport. Compile probes cover the mixed operation without independent node or
+deadline arguments. Fixture data placement is selected before admission on a
+separate PG with embedded participants, so remote metadata endpoints cannot
+accidentally be used through local data-write shadows. The test asserts that
+placement before writing.
+
+Two initial setup errors were corrected without weakening assertions: the
+embedded fixture's fixed thread-local clock was incompatible with real-time RPC
+authentication, and its all-embedded file dispatch was incompatible with remote
+data participants. Real-time setup plus the explicitly separate acting sets
+resolve those errors. Both focused mixed tests passed (8.626s), covering eight
+Unix/TLS subcases. Formatting, strict all-target/all-feature Clippy and boundary
+checks passed. The full Nextest suite passed: 10,944 tests (nine reported slow),
+six skipped, in 805.135s, including the expanded compile probes and both mixed
+regressions. The original six cleanup regressions remain skipped; this does not
+close the activation or autonomous-cleanup gates. The slice is uncommitted.
+
+### Candidate encrypted Direct PUT remote contender capture
+
+The acknowledged encrypted payload can consume into contender inspection on its
+original bound remote-primary session. The inspection borrows that session for
+the entire operation, validates the exact admitted client and session identity,
+and uses the original terminal work budget and immutable deadline. A reconnect
+through the same client does not replace the retained section. Read failures
+return the same payload holder; a captured command cannot be detached through
+the clear-slot transition. No publication, proof release or retirement occurs.
+
+The existing pending-envelope RPC filters by requested epoch. Therefore its
+empty result is not proof that the slot is empty: a historical command may still
+occupy it. Capture first decodes the request-bound complete pending evidence;
+if absent, it performs existing primary-window inspection on the **same held
+session**, descriptor and cutoff. That inspection rejects any pending slot,
+including historical entries, and checks the live retained window. This second
+read does not replace the captured prefix or mint fresh physical authority.
+A present current command is retained after one read; the original unretired
+introduction is rejected. No RPC kind, durable format, command or fsync is added.
+
+The installed Unix/TLS matrix uses the existing real encrypted request fixture
+and covers clear/current/historical slots, an unretired original introduction,
+malformed authenticated responses, crossed clients, same-client reconnect,
+expiry and exhausted terminal budgets. It checks exact
+command bytes, publication-start state, original bounds, preserved payload and
+durable custody, and the distinct one-read/two-read behavior. Compile probes
+cover the consuming operation and reject reuse or a replacement deadline.
+The initial regression exposed an injection error: replacing a response body
+also reset its connection-retention flag. The malformed-response fixture now
+explicitly retains the held connection, allowing it to test context validation
+and same-section retry rather than unintended teardown. The API probe setup was
+also corrected to construct the payload used by the new consuming methods.
+The stronger historical-slot diagnostic exposed a separate fixture issue: its
+raw marker update invalidated prefix validation. The fixture now explicitly
+performs bounded read-only prefix validation after setup and checks that it
+writes nothing, so the negative pins the actual pending barrier. Assertions
+inspect the retained owner-local error detail, not redacted display text.
+The nine-case Unix/TLS matrix passed (17.888s), as did the expanded consuming API
+probes. Formatting, strict all-target/all-feature Clippy and boundary checks
+passed. The full Nextest suite passed: 10,945 tests (nine reported slow), six
+skipped, in 804.630s. The original six cleanup regressions remain skipped; this
+does not close activation or autonomous-cleanup gates. Remote-primary draining
+and its post-contender prefix refresh remain the next candidate work; live
+publisher selection is still gated. The slice is uncommitted.
+
+### Candidate encrypted Direct PUT remote contender publication step
+
+A captured contender can now consume into its drain owner after validating the
+original remote-primary client, session identity, admission and terminal work
+deadline. Embedded and remote construction share the same terminal-family gate
+and freeze the same already-captured monotonic/portable cutoff. The payload,
+command and accumulated work history remain together; no unbudgeted sender is
+exposed.
+
+Each remote progress call performs at most one marker publication or one replica
+application. Next-member selection is shared with the embedded path: designated
+witness, primary, then the remaining admitted members. The caller supplies
+connectivity only. Marker publication uses the original session; remote primary
+application uses that same connection, and remote replica application retains
+the primary borrow through response validation. Embedded replicas use the
+existing closed target that owns a fresh bounded borrow of the same original
+session through local application. Releasing the temporary client-side mutex
+borrow does not release the server's primary section. No remote member can use
+its local fixture shadow as fallback.
+
+Malformed authenticated marker/apply replies retain `Unconfirmed`; exact retries
+cannot skip ahead or repeat durable mutation. Wrong-order/substitute clients,
+session reconnects, expiry and exhausted budgets fail before new effects.
+`ReadyForTerminal` is observational only. This slice does not add a remote
+terminal handoff, proof release, slot retirement, post-drain window refresh or
+live request-loop selection. Those remain the next integration work; no new
+ordinary-path command/fsync, RPC kind, or format version is introduced.
+
+The installed Unix/TLS matrix uses a real encrypted waiting PUT, remote witness
+and primary, and embedded remaining replicas. It covers ordinary progression,
+lost marker/witness/primary replies, exact retry, wrong target/substitute client,
+no shadow fallback, original-session reconnect, deadline/budget rejection,
+held-primary checks during remote responses, and preserved waiting owner,
+reservation and ciphertext. Compile probes cover consuming construction and
+reject sender extraction, reuse and a replacement deadline. An initial marker
+retry assertion incorrectly equated SQLite `total_changes` with durable mutation:
+the existing trial-apply/rollback increments that counter even though every
+durable row is unchanged. The regression now compares exact durable snapshots
+for that retry; already-applied replay still must preserve both snapshots and
+the counter. Later expiry must also preserve the prior `Unconfirmed` history
+without transport. The seven-case Unix/TLS matrix passed (13.645s), as did the
+expanded consuming API probes. Formatting, strict all-target/all-feature Clippy
+and boundary checks passed. The full Nextest suite passed: 10,946 tests (ten
+reported slow), six skipped, in 816.285s. The original six cleanup regressions
+remain skipped; this is not live activation or autonomous cleanup. Remote
+contender proof release/slot retirement and post-drain reinspection remain the
+next work. This slice remains uncommitted.
+
+### Candidate encrypted Direct PUT remote contender terminal step
+
+All-member-confirmed remote contenders can now consume into the same terminal
+holder as embedded contenders, retaining the waiting encrypted PUT, original
+session identity, deadline and accumulated work budget. The shared construction
+derives release/retirement work from the exact command; no independent terminal
+sender or waiting payload can be extracted before retirement confirmation.
+
+Proof release holds a bounded borrow of the original remote-primary section
+across the separate bucket-PG operation. Only the contender's exact proof is
+released. Retirement validates that same session and delegates to the existing
+closed exact-slot sender; it cannot reconnect or renew authority. Each effect
+charges the original request budget. Confirmed release/retirement retries are
+no-ops; ambiguous replies retain uncertainty and prevent early payload return.
+No owner, generation, file or acknowledgement cleanup is introduced here.
+
+The installed Unix/TLS matrix uses a real UploadPart-creation contender on the
+waiting PUT's object PG. It exercises real proof release, release-before-retire,
+lost release and retirement replies, exact retries, crossed clients, expired
+authority, exhausted budgets and same-client reconnect rejection. It checks the
+held primary at both RPC response boundaries and preserves the waiting owner's
+rows, proof and encrypted files. Consuming API probes reject detached terminal
+custody, reuse and caller-selected replacement deadlines.
+
+Remote post-drain prefix/window reinspection remains gated: returning the waiting
+payload marks it as requiring that refresh, and its remote inspection still
+rejects until the next slice implements the read-only confirmation. There is no
+live request-loop switch, new RPC/format or ordinary-path command/fsync. General
+checkpoint transferability remains separate follow-up work, not a prerequisite.
+The initial fixture seeded per-node upload timestamps, producing different
+primary/witness prefixes before this path ran; setup now uses one fixed timestamp
+without overriding clocks during protocol operations. The lost-release injector
+initially targeted legacy reservation release rather than `ProofRelease`; it now
+intercepts the actual operation and pins exact RPC counts. The ten focused
+contender tests passed (22.978s), including the six-case Unix/TLS terminal matrix
+(18.005s). Expanded consuming API probes passed (63.671s). Formatting, strict
+all-target/all-feature Clippy and boundary checks passed. The full Nextest suite
+passed: 10,947 tests (nine reported slow), six skipped, in 803.228s. The six
+original cleanup regressions remain skipped; this does not close live activation
+or autonomous cleanup. Remote post-drain reinspection is the next bounded slice.
+The work remains uncommitted.
+
+### Candidate encrypted Direct PUT remote post-drain reinspection
+
+After exact contender retirement, the waiting encrypted PUT can now reinspect
+under its original post-file primary session. It charges the retained work budget,
+checks the saved session identity before transport, and compares the designated
+witness's settled prefix with the primary's exact-window inspection while holding
+one bounded primary-session borrow. Snapshot preparation then uses that same
+still-held section. No reconnect, next-contender selection or live publisher
+switch is introduced.
+
+Both witness and primary receive the original absolute terminal cutoff, further
+intersected with the retained window and route bounds. The ordinary initial
+confirmation still projects its first cutoff only after local/window bounding;
+reinspection supplies its captured cutoff instead. Only a fully checked matching
+observation replaces the retained prefix. The descriptor, original physical
+session identity, issuer, fence and cutoffs are unchanged; this read does not
+allocate another VID, write metadata, acquire physical authority or add an fsync.
+Cold or inconsistent settled evidence still fails closed through the existing
+bounded inspection contract; this slice does not add startup replay or cache
+repair to remote observation.
+
+Installed Unix/TLS coverage extends the real encrypted waiting-PUT/UploadPart
+contender fixture. Positive cases pin the advanced prefix, unchanged descriptor
+and bounds, absent same-object winner, original budget and unchanged durable
+state/files. Negative cases cover malformed primary replies, primary/witness
+disagreement, expiry, exhausted budget and same-client reconnect; failed refresh
+retains both the original observation and owning payload. A caller-clock advance
+pins non-renewal of both peers' encoded cutoffs. Existing consuming API probes
+continue to prohibit detaching or renewing the payload owner.
+
+The first run reached successful refresh and exposed the obsolete gated-path
+assertion. The clock-step fixture initially also replaced monotonic time; it now
+holds monotonic time separately so the canary tests wire-cutoff preservation,
+not unrelated route expiry. The API fixture's route mock was corrected to match
+the new read signature. Five focused remote/API tests passed (70.097s), followed
+by both extended terminal/refresh matrices including resumed terminal preparation
+(14.077s). Formatting, strict all-target/all-feature Clippy and boundary checks
+passed. Full Nextest validation passed: 10,948 tests (nine reported slow), six
+skipped, in 816.668s. The six original cleanup regressions remain skipped; this
+does not close live activation or autonomous cleanup. Work remains uncommitted.
+Other terminal families and
+the live owner-loop integration remain gated; general checkpoint transfer work
+is a separate follow-up, not an activation prerequisite.
+
+### Candidate streamed PUT publication retirement
+
+Streamed PUT publication now has an explicit terminal class, derived from the
+exact canonical stream-creation reservation operation. It uses the same owning
+contender drain and confirmed-release-before-retirement gates as standalone PUT,
+without conflating its resource identity with the standalone operation. Other
+non-quiescent terminal families remain gated; live publisher selection is still
+off.
+
+The receiver's read-only retirement check now validates the entire standard-object
+selection. Direct PUT retains exactly one segment/window; streamed PUT retains
+one window per selected segment plus its final unused window, including the
+zero-segment case. The command must match the exact target, owner, generation,
+creation proof, aggregate size, codec and EC geometry, and each selected segment
+must match its retained window/reference. Generation high-water evidence and
+any independent displaced-reclaim handoff remain required. Later retirement,
+displacement and reclaim completion may change reference destinations, but do
+not permit changing the authenticated selected manifest. This introduces no new
+transaction, fsync, RPC or persistent format.
+
+Metadata-only component coverage includes zero/one/multiple segments, null and
+numbered versions, restart, independent command/owner/resource corruption,
+omitted segments with recomputed aggregate size, and Object-to-Reclaim-to-
+unreferenced transitions. The existing all-member historical terminal matrices
+now require empty and multi-segment streamed PUT retirement to succeed after
+exact proof release on embedded, Unix and TLS paths, preserving owners and checking ambiguous-release
+retries. These are not new real-payload streamed contender or live S3 request-loop
+canaries. Those owner-loop scenarios and remaining terminal families are still
+integration work. General checkpoint transfer remains an independent follow-up.
+
+The seven focused custody tests passed, followed by 26 focused contender and
+historical-release tests (48.500s). The matrices were then expanded with empty
+and multi-segment transport cases and overwrite/restart retirement checks.
+Formatting, strict all-target/all-feature Clippy and boundary checks passed.
+Full Nextest validation passed: 10,951 tests (nine reported slow), six skipped,
+in 814.795s. All reported slow tests completed successfully. The six original
+cleanup regressions remain skipped; this does not close live activation or
+autonomous cleanup. Changes remain uncommitted.
+
+### Candidate encrypted streamed PUT contender canary
+
+An embedded candidate integration matrix now retains a real encrypted Direct PUT
+while a streamed PUT terminal command wins its object PG. Contender creation and
+appends traverse complete installation, publication, all-member application and
+slot retirement. Storage-owned fixture setup supplies finite allocation and real
+encrypted/EC-encoded files and acknowledgements; this is not a streamed frontend
+or physical-admission activation test. Every segment uses the actual stream's
+bucket incarnation, key, reserved object generation and segment index, and the
+terminal row rewraps the same real DEK for that exact object subject.
+
+The six cases cover a same-key multi-segment winner, another key on the same PG,
+an empty stream, lost creation-proof-release and slot-retirement replies, and a
+conditional request decision rejecting the waiting PUT after winner reinspection.
+Only one contender is drained, one marker/replica effect at a time. Retirement
+requires confirmed release; ambiguous retirement retains the waiting owner until
+exact retry. Reinspection preserves the original deadline/budget and observes
+the exact winner, or no winner for the crossed key. A rejected request decision
+preserves its original error and performs no terminal installation.
+
+Assertions cover every member's published object and retained cleanup owner,
+session removal, decryptability under the persisted wrapped DEK, all data/parity
+files and acknowledgement rows, the waiting payload's unchanged resources and
+generation, exact contender-proof release, and mutation-free reinspection and
+preparation. Empty streams retain their unused window and owner even though
+there is no selected physical payload. Production selectors are unchanged; other
+terminal families, remote real-stream contender coverage, and live owner-loop
+integration remain open. Checkpoint transfer remains a separate follow-up.
+
+The first focused run rejected fixture owner loading outside a read transaction;
+the fixture now holds an explicit build snapshot for those reads. The initial
+five-case run passed (3.576s), before adding acknowledgement retention and the
+conditional-loser case. Five focused request/contender tests then passed (6.529s).
+Final formatting, strict all-target/all-feature Clippy and boundary checks passed.
+The full Nextest suite passed: 10,952 tests (nine reported slow), six skipped, in
+821.077s, including the final per-replica owner/session and retained-budget
+assertions. All reported slow tests completed successfully. The six original
+cleanup regressions remain skipped. Changes remain uncommitted.
+
+### Candidate reservation-only terminal class
+
+`CreateMultipartUpload` and `PutObjectMetadata` now derive a distinct
+reservation-only terminal class. Neither command introduces a physical write
+window, displaces a payload, nor leaves synchronous physical cleanup. Exact
+all-member application evidence and confirmed command-proof release are enough
+to retire their pending slot; they do not acquire authority to remove any owner,
+generation, file or acknowledgement. This is an explicit two-variant whitelist,
+not an inference from a missing reclaim root or an empty cleanup manifest.
+The shared command/proof matcher validates the canonical operation, bucket, key
+and epoch before classifying either command as eligible.
+
+The class is wired into the existing consuming contender drain and both sides
+of closed terminal retirement. Release still retains its original route,
+deadline, uncertainty and proof identity. Retirement is barred before confirmed
+release, and exact release retries do not rewrite or release other reservations.
+Later changes to the upload or object's mutable metadata are not used as replay
+evidence: retirement authenticates the retained exact applied command instead.
+No RPC, persistent format, transaction or fsync is added, and live selection
+remains gated. Abort, part replacement, multipart completion and destructive
+object transitions still need their separate terminal integration.
+
+Classification coverage independently crosses operation, bucket, key and epoch.
+The existing historical all-member matrices now exercise both commands with
+embedded, Unix and TLS primaries and inspected/installed/uncertain submission
+origins. They check the actual upload/ACL mutation, release-before-retirement,
+unconfirmed-release rejection, exact proof deletion, lost replies, preserved
+materialized state and exact pending-slot removal. These are metadata-only
+terminal fixtures, not new live S3 or real-payload contender scenarios.
+
+Validation: the four focused classification/embedded/Unix/TLS tests passed
+(64.718 seconds); formatting, strict all-target/all-feature Clippy and the
+storage boundary checker passed. Full Nextest passed all 10,953 tests in
+840.398 seconds (ten slow, six skipped). Changes remain uncommitted. General
+checkpoint transfer remains a separate follow-up, not an activation prerequisite.
+
+### Candidate object deletion terminal class
+
+`DeleteObjectVersion` and `InsertDeleteMarker` now have an explicit candidate
+terminal class. The command's canonical operation/bucket/key/epoch proof must
+match before admission to the one-contender drain. All-member application and
+confirmed exact command-proof release still precede pending-slot retirement.
+No physical deletion is performed by the terminal holder.
+
+The receiver shares the existing overwrite reclaim-custody validator, deriving
+the displaced subject from the authenticated command rather than independently
+supplied object fields. A live-version delete binds the reclaim generation and
+layout to its target. A marker may displace payload only for the null version.
+Exact reclaim rows, selected retained windows/references, bucket incarnation,
+generation high-water fences and retained resource responsibilities must agree.
+If a later reclaim-completion command consumed the root, the original selected
+manifest must still match the retained unreferenced owners. Missing roots with
+still-referenced owners are not accepted as completion evidence.
+
+Marker-only insertion/deletion has no displaced payload. Its replay identity
+comes from authenticated Applied evidence, not a requirement that the marker
+remain current or the version remain absent after subsequent commands. Current
+delete and explicit-version delete retain their distinct canonical operations.
+
+Metadata-only component tests cover Direct PUT, empty/multi-segment streamed PUT
+and empty/nonempty multipart sources, both live and consumed reclaim states,
+reopen, independent custody corruption, and crossed command/proof targets.
+Installed embedded/Unix/TLS matrices cover inspected, installed and uncertain
+origins, rejection before confirmed release, lost replies, exact retirement and
+preserved materialized state. Lost-retirement-reply tests additionally consume
+the reclaim via a later logged command before retrying; damaged custody must
+reject even when the pending slot is already absent.
+
+This is not a new real-payload or live S3 deletion scenario. Physical exclusion,
+autonomous owner cleanup, part replacement, abort and MPU-completion terminal
+integration, and live request selection remain gated. No format, RPC, extra
+transaction or fsync is added. General checkpoint transfer remains separate
+follow-up work, not an activation prerequisite.
+
+Validation: all 15 focused deletion/overwrite tests passed (46.140 seconds),
+including the strengthened installed-state and crossed-proof/target assertions.
+Formatting, strict all-target/all-feature Clippy, the storage boundary checker
+and diff checks passed. Full Nextest passed all 10,959 tests in 829.515 seconds
+(ten slow, six skipped). Changes remain uncommitted.
+
+### Candidate first-part publication terminal class
+
+An ordinary `CommitStreamPart` with no `existing_part`, no displaced segments,
+initial part generation and an exact canonical finalization proof now has a
+distinct candidate terminal class. Replacement remains gated even when its
+displaced manifest is empty. This is an explicit no-replacement command contract,
+not general permission to treat empty cleanup vectors as quiescent.
+
+After all-member apply, confirmed release of the command's finalization proof
+is required before pending-slot retirement. Under that same removal transaction,
+the receiver reloads and validates the original owner: exact bucket incarnation,
+key, upload ID/generation, part number/payload generation, finalization-resource
+identity, generation high-water fence, terminal lifecycle, window cardinality,
+aggregate size/EC/codec/placement and every selected segment. Empty parts retain
+the unused lookahead window and finalization-epoch placement rule.
+
+Later Part-to-Object-to-Reclaim-to-unreferenced transfers, or replacement by a
+new part, do not erase this command's original manifest binding or release
+responsibilities. The check does not depend on the old part/session still being
+visible. The manifest validator is shared with authenticated abandonment-source
+inspection, preserving that path's existing error mapping. No selected or unused
+physical payload, cleanup owner or resource responsibility is removed by this
+terminal class; autonomous cleanup remains separate gated work.
+
+Metadata-only component tests cover empty/two-segment publication, replacement,
+completion, reclaim and consumed-root states through reopen; independent SQL
+custody corruption; crossed proof/subject/aggregate fields; and rejection of empty
+replacement. Installed embedded/Unix/TLS matrices cover inspected, installed and
+uncertain origins, actual part persistence and session removal, release-before-
+retirement, lost replies and exact slot removal. A damaged-finalization-proof
+regression requires transactional rejection even after a lost retirement reply
+left the slot absent. These are not real-payload or live UploadPart canaries.
+
+No persistent-format/RPC change, new transaction or fsync is added. Live request
+selection, replacement, abort and MPU-completion cleanup remain gated. General
+checkpoint transfer remains separate follow-up, not an activation prerequisite.
+Validation: all 15 focused first-part/shared-custody tests passed (13.045 seconds).
+Formatting, strict all-target/all-feature Clippy, the storage boundary checker
+and diff checks passed. Full Nextest passed all 10,966 tests in 826.941 seconds
+(ten slow, six skipped). Changes remain uncommitted.
+
+### Candidate direct generation-release retirement custody
+
+`ReleaseObjectGeneration` remains an already-admitted quiescent terminal command:
+it carries no bucket reservation proof and performs no physical cleanup. However,
+quiescence does not mean that its cleanup owner may disappear. Before exact slot
+removal (including an absent-slot retry), the receiver checks the retained owner
+inside the same transaction: exact Direct PUT bucket/key/attempt, command ordering,
+`Retiring(Unpublished)` lifecycle, valid original window/participants/resource
+responsibilities and the generation high-water fence. The enclosing boundary still
+requires exact authenticated Applied evidence; owner state alone is not replay
+authorization.
+
+Generation release closes allocation but retains both generation and creation-proof
+cleanup responsibilities. Slot retirement neither deletes that owner/window nor
+releases its bucket proof. This check validates retained structural custody, not a
+new physical-deletion receipt or an independently reconstructed original descriptor.
+It adds no command, transaction, fsync or format change.
+
+Metadata-only component tests cover active-owner rejection, closed-owner preservation
+through reopen, independent custody/high-water damage and crossed command subjects
+and ordering. Installed embedded/Unix/TLS tests use real witness-first all-member
+application with inspected, installed and uncertain origins, checking generation
+release, owner preservation, exact slot removal and untouched original/current bucket
+reservations. A lost-reply regression rejects damaged creation-proof custody even
+when the slot is already absent, without further mutation or hidden Drop retry.
+
+Physical cleanup, autonomous owner retirement and live publisher selection remain
+gated. Checkpoint transfer remains independent follow-up. All seven focused tests
+passed (3.488 seconds). Formatting, strict all-target/all-feature Clippy, the storage
+boundary checker and diff checks passed. Full Nextest passed all 10,973 tests in
+827.799 seconds (ten slow, six skipped). Changes remain uncommitted.
+
+### Candidate streamed PUT creation retirement custody
+
+Streamed PUT creation remains quiescent because its command proof stays with the
+stream, not because no cleanup responsibility exists. Before removing its exact
+creation slot, the receiver now uses the same bounded introduction-custody check
+as Direct PUT and UploadPart creation: original subject/issuer, first window and
+participants, captured creation resource/release route and generation high-water
+fence. This runs inside the slot-removal transaction, also for absent-slot retries.
+It does not scan every later window/reference or require the original session to
+remain live; exact Applied evidence is still checked by the enclosing boundary.
+
+The shared check preserves the original resource identity across lifecycle
+transitions. Direct/streamed PUT creation responsibility is live while Active and
+release-due after publication or closure; UploadPart creation remains release-due
+throughout. Generation responsibility similarly changes from live to release-due.
+The receiver rejects missing/crossed proof material or a resource state inconsistent
+with that lifecycle. A lost retirement reply followed by legitimate append,
+publication or abort must not strand the older creation slot solely because its
+same retained proof has become release-due.
+
+Metadata-only component tests cover creation, append, publication and closure for
+all three targets through reopen, plus independent streamed-PUT owner, first-window,
+participant, proof, route, resource-state and high-water corruption. Installed
+embedded/Unix/TLS matrices cover inspected, installed and uncertain submission
+origins, real all-member creation apply, exact retirement and unchanged live session,
+generation and bucket reservation. Present/absent-slot fault cases reject crossed
+proof custody after a lost reply, without mutation. These tests do not assert
+physical cleanup or live frontend selection.
+
+No new command, transaction, fsync or format change is introduced. Other terminal
+cleanup gates and checkpoint-transfer scope are unchanged. All fourteen focused
+creation/release-retirement tests passed (6.487 seconds). Formatting, strict
+all-target/all-feature Clippy, the storage boundary checker and diff checks passed.
+Full Nextest passed all 10,979 tests in 828.467 seconds (ten slow, six skipped).
+Changes remain uncommitted.
+
+### Candidate append retirement custody
+
+Already-admitted `AppendStreamSegment` terminal work remains quiescent, but its
+slot cannot retire with missing selected-payload or next-window custody. The
+bound descriptor now requires a read-only check inside exact slot removal,
+including absent-slot retries: exact retained subject/issuer, the descriptor's
+next window and participants, the preceding selected window matched to the
+authenticated append segment, lifecycle-appropriate selected reference and
+resource responsibilities, and the durable generation high-water fence.
+
+Work is bounded independently of stream length and accumulated abandoned proofs:
+one owner, two exact indexed windows (at most 32 participants each), one exact
+selected reference, the two fixed creation/finalization resource roles and one
+high-water row. This is not a full-owner/prefix audit. Shared reference-destination
+validation preserves Stream/Part/Object/Reclaim subject rules without inventing
+an append-specific terminal interpretation. Later appends may consume the old
+lookahead; publication/completion/reclaim may move the selected reference; an
+explicit unpublished or published-unreferenced retirement state may remove it.
+None of these transitions may remove either retained window. Exact Applied
+evidence remains mandatory independently of this custody inspection.
+
+Metadata-only component tests use a nonzero selected index and a later append,
+then exercise PUT/UploadPart publication, abort, completion, reclaim and consumed
+reclaim through reopen. Independent owner/window/participant/resource/high-water
+and selected-reference corruptions fail without mutation. Installed embedded,
+Unix and TLS matrices cover both targets and all three submission origins,
+unchanged sessions/generation/bucket reservations, and exact slot removal. Lost
+retirement replies followed by missing selected-reference custody are rejected
+even when the slot is absent; receiver diagnostics distinguish that rejection
+from transport corruption.
+
+No new class, command, transaction, fsync or format is introduced. No physical
+cleanup, owner retirement, worker or live publisher is enabled. General checkpoint
+transfer stays independent. All twenty focused append/creation/release-retirement
+tests passed (13.184 seconds). Formatting, strict all-target/all-feature Clippy,
+the storage boundary checker and diff checks passed. Full Nextest passed all
+10,986 tests in 839.596 seconds (ten slow, six skipped). Changes remain uncommitted.
+
+### Candidate reclaim-completion retirement custody
+
+`DeleteObjectPayloadReclaim` remains already-admitted quiescent terminal work,
+not a physical-cleanup capability. Its exact pending-slot removal now requires
+read-only receiver custody inspection in the same transaction, including absent-
+slot retries. The root must have been consumed, with no live object referencing
+that generation, while the retained owners still cover the command's complete
+standard/multipart reclaim manifest. Original windows, participants, generation
+fences and creation/finalization release responsibilities survive root and slot
+removal. Applied evidence is authenticated separately; absence alone never proves
+successful application or physical deletion.
+
+The check shares the existing displaced-payload validator with overwrite,
+deletion and marker retirement. The reclaim command supplies its own exact
+bucket/key/generation, claim incarnation/kind/epoch and root manifest; it cannot
+borrow a bucket-write proof's classification. Unlike an earlier displacement
+command, this completion must reject a still-present root. Older omitted/replaced
+multipart attempts may remain independent owners but cannot substitute for missing
+manifest coverage. No bucket proof is released by this terminal operation.
+
+Metadata-only component tests cover Direct PUT, empty/two-segment streamed PUT,
+and empty/nonempty multipart roots through reopen, independent owner/resource/
+window/high-water corruption and crossed command/claim/segment fields. Installed
+embedded/Unix/TLS matrices cover all five layouts and inspected, installed and
+uncertain origins, real root-removal apply, exact slot removal and unchanged
+retained state. Lost-reply retries with an absent slot reject missing creation
+custody, including multipart owners, without mutation or hidden retry.
+
+This does not enable physical cleanup, autonomous owner retirement, workers or
+live publisher selection. No command, transaction, fsync or format change is
+added; checkpoint transfer remains separate follow-up.
+
+Validation: all 22 focused reclaim/displacement/deletion retirement tests passed
+(48.153 seconds). Formatting, strict all-target/all-feature Clippy, the storage
+boundary checker and diff checks passed. Full Nextest passed all 10,993 tests in
+839.671 seconds (ten slow, six unchanged skips). Changes remain uncommitted.
+
+### Candidate encrypted first-part contender canary
+
+The waiting Direct PUT now has an owner-local real-ciphertext integration matrix
+for a first UploadPart publication on the same bucket/key and object PG. Creation
+and append traverse complete publication, witness-first application and exact
+slot retirement. Fixture setup seeds a provisional encrypted MPU with a genuinely wrapped
+DEK and encrypts each segment against its exact upload ID, part number, immutable
+part generation and segment index. EC file/acknowledgement seeding is shared with
+the streamed PUT contender fixture; this is not a live streamed-frontend or
+physical-admission test.
+
+The matrix covers empty and two-segment parts, lost finalization-release replies,
+and lost slot-retirement replies. It requires all-member part/manifest visibility,
+session removal, exact remaining finalization custody, and ciphertext readback
+using the persisted upload's DEK. The waiting PUT retains its own owner, files,
+acknowledgements, reservation and immutable terminal bounds. Only the contender's
+finalization proof is released; the creation proof was already released at
+creation. Post-drain reinspection does not mistake a committed part for a current
+object winner, and the waiting PUT can prepare its terminal command without
+changing either payload or materialized ownership.
+
+No production eligibility is widened. Replacement cleanup, whole-MPU terminal
+families, autonomous cleanup and live publisher selection remain gated. General
+checkpoint transfer remains a separate follow-up.
+
+Validation: the first focused run rejected an overlong fixture session label
+before protocol execution; shortening that label corrected the setup. Both
+encrypted stream/part contender tests then passed (4.980 seconds). The full run
+also includes the subsequently tightened exact retained-resource assertions:
+all 10,994 tests passed in 846.408 seconds (ten slow, six unchanged skips).
+Formatting, strict all-target/all-feature Clippy, storage boundary and diff
+checks passed. Changes remain uncommitted.
+
+Review correction: the initial fixture incorrectly rewrapped the MPU's DEK into
+`ObjectSubjectV2` before UploadPart. It now preserves production `ProvisionalV1`
+state through creation, append and first-part publication, asserts that binding
+on every replica, and opens the persisted provisional DEK before payload readback.
+Committed and provisional fixture readers independently require their exact
+binding. The related AWS-facing headerless SSE-C completion test now checks
+keyless GET rejection and exact keyed readback. The internal distinction and
+completion-header/checksum guidance are documented in
+[the invariant guide](../guides/storage-cluster-invariants.md#encryption-binding-through-multipart-completion).
+Correction validation: six focused local tests passed (7.465 seconds). The
+focused AWS run `./scripts/aws-tests --test sse_c
+test_sse_c_complete_multipart_ -- --nocapture` passed all four selected tests
+(5.61 seconds), including headerless completion followed by keyless GET rejection
+and exact keyed payload readback. Full Nextest passed all 10,994 tests in 871.179
+seconds (ten slow, six unchanged skips). Formatting, strict all-target/all-feature
+Clippy, storage boundary and diff checks passed. No production behavior or
+activation gate changed; the corrected slice remains uncommitted.
+
+### Candidate encrypted Direct PUT terminal progress
+
+The budgeted encrypted Direct PUT terminal holder now selects one effect per
+call from its own retained observations: exact bucket-reservation release first,
+then exact pending-slot retirement. Neither failure nor an ambiguous reply
+advances to the next effect. Retries retain the original attempt budget, deadline,
+command custody and confirmations. Confirmed completion performs no new effect
+and spends no attempt, but still validates the original authority. Embedded calls
+require the captured section; Unix/TLS calls require the original client and live
+held session, including after successful retirement. A reopened same-client
+session cannot substitute for it.
+
+The outcome is only command-slot retirement, not durable payload-owner retirement.
+Errors retain their typed authority, reservation or retirement cause. There is no
+internal retry loop, new transaction, frontend activation or cleanup-on-Drop.
+
+Coverage extends the real encrypted empty/one-record/multi-record embedded
+pipeline and Unix/TLS pipeline. It injects reservation deletion failure and lost
+terminal replies, checks one-effect progression and unchanged state on authority
+rejection, preserves exact encrypted readback on all replicas, and exercises
+attempt exhaustion before release and retirement. Repeated confirmed calls,
+expiry, crossed clients, closed sessions and same-client reconnects cannot renew
+authority or issue extra effects. The initial focused assertions incorrectly
+expected nested reservation diagnostics in the intentionally bounded outer
+Display; they now inspect the retained typed cause and the RPC's redacted failure
+classification. The embedded fixture's final reservation expectation now matches
+the completed release. API-shape probes admit both progression methods but reject
+an extra caller-selected deadline.
+
+The first full run stopped at an API-shape fixture dependency mismatch (8,135
+passed, one failed, 2,858 not run): its standalone rustc harness did not link the
+new error derive dependency. The error now uses equivalent standard Rust
+implementations, with matching error traits in the fixture. Four focused tests,
+including that API-shape matrix, subsequently passed (65.378 seconds). Final
+validation: formatting, strict all-target/all-feature Clippy, storage boundary
+and diff checks passed. Full Nextest passed all 10,994 tests in 846.443 seconds
+(ten slow, six unchanged skips), including the expanded API-shape probes.
+Changes remain uncommitted. Live selection, remaining terminal families and
+autonomous cleanup remain gated. Checkpoint transfer is still a separate
+follow-up, not an activation dependency.
+
+### Candidate encrypted Direct PUT result handoff
+
+The budgeted encrypted terminal owner now consumes into the ordinary
+`FinalizeDirectPutObjectOutcome` only after exact command-proof release and slot
+retirement are confirmed. Embedded completion validates the original section;
+Unix/TLS completion validates the captured client and live original session.
+Both check the original terminal-work deadline without charging another effect
+attempt. Any rejected handoff returns the same owner, budget and observations.
+No new storage call, transaction, fsync, authority renewal or Drop cleanup is
+introduced.
+
+Response fields are projected from the retained complete Direct PUT command,
+not caller-supplied metadata or a fresh current-object lookup. The context-level
+projection requires the unforgeable terminal holder, its exact retained context
+identity, Direct PUT terminal classification and confirmed release/retirement.
+An independently decoded context, even with identical bytes, cannot borrow
+another holder's confirmations. The result is response data, not payload-owner
+retirement or further mutation authority.
+
+The encrypted embedded and Unix/TLS chains cover withheld results before release
+and during uncertain release/retirement, original-deadline rejection, crossed
+clients, closed/reopened sessions, successful exact readback and no new effects
+on consuming completion. Embedded success includes nonempty tags. The terminal
+matrix also checks inspected/installed/uncertain origins and standard/multipart
+overwrite stale-generation projection, including a fresh numbered version;
+other terminal families cannot masquerade as Direct PUT results. Compiler probes require consumption, preserve a retry
+owner on failure, and reject pre-terminal access or a replacement deadline.
+
+Validation: five focused runtime/API-shape tests passed (67.710 seconds). The
+expanded overwrite matrix initially used a null-version lookup for the fixture's
+version 42; after making that expected version explicit, all four matrix tests
+passed (26.452 seconds). Formatting, strict all-target/all-feature Clippy,
+storage boundary and diff checks passed. Full Nextest passed all 10,996 tests
+in 838.197 seconds (ten slow, six unchanged skips), including all expanded
+runtime and API-shape coverage. Changes remain uncommitted. This remains
+candidate integration: production owner-loop selection/backoff, remaining
+terminal families and autonomous cleanup are not enabled. General checkpoint
+transfer remains an independent follow-up.
+
+### Candidate embedded one-contender driver
+
+The captured encrypted Direct PUT contender can now consume into an embedded
+one-command driver. It confirms the marker, applies witness-first across the
+captured cohort, transfers into terminal custody, releases only the contender's
+command-owned proof and retires that exact slot. The driver never scans for a
+second command or retries a failed effect internally. Its successful progression
+is finite: one marker, the fixed cohort, proof release when required, then slot
+retirement. Every effect uses the existing original-section/deadline checks and
+shared attempt accounting. It adds no SQL transaction, fsync, new deadline or
+cleanup-on-Drop.
+
+The first error returns an opaque owning failure containing the exact phase,
+waiting ciphertext/encryption evidence, complete command, confirmations and
+original budget. Its only resume operation consumes that same custody; no
+publication owner or payload can be detached to reset uncertainty. Typed causes
+remain available rather than being mapped to an S3 error. Success returns only
+the existing acknowledged payload with required prefix/winner reinspection,
+not a prepared command or permission to skip request conditions.
+
+The runtime matrix uses real encrypted waiting payloads and a five-member cohort.
+It covers lost replies at marker, witness apply, reservation release and slot
+retirement; preserved confirmations and exact retry; attempt/deadline exhaustion;
+expiry between successful witness and primary effects; and a second command
+installed at the first command's retirement boundary. The second slot remains
+unpublished and untouched. Compiler probes require consuming entry/resume and
+reject detachable retry state or replacement deadlines.
+
+The initial successor canary deadlocked by reacquiring the PG mutex from the
+transaction's `after-commit` hook. A debugger stack established that test-only
+recursive acquisition; only that test process was terminated. The successor is
+now installed at a test-only driver boundary after retirement returns and releases
+the PG mutex, but before returning payload custody. All five focused tests then
+passed (71.242 seconds), including the API-shape matrix. Strict Clippy required
+boxing the unequal-sized private phase holders; formatting and strict Clippy now
+pass. Full Nextest passed all **11,000** tests in **845.842 seconds** (ten slow,
+six unchanged skips), including all four new runtime canaries and the expanded
+API-shape matrix. Storage boundary and diff checks also pass. Changes remain
+uncommitted.
+
+Review correction: returning the acknowledged payload originally left its
+`reinspect_prefix` obligation unenforced at contender capture. Both embedded and
+remote capture now reject that state before attempt accounting, session borrowing
+or RPC; drain construction checks the same invariant. Rejected capture returns
+the unchanged owner. Failed prefix or snapshot inspection retains the obligation;
+only successful inspection consumes into the snapshot-bearing owner, whose
+preparation path reevaluates the request. A caller cannot chain two successful
+contender drains or use failed winner inspection to clear this gate.
+
+The successor-slot canary now requires capture rejection rather than accepting
+the next slot as a new contender. It checks exact pending identity, unstarted
+publication, unchanged state/files/deadline/accounting and rejection again after
+failed winner inspection. A corresponding installed Unix/TLS case checks the
+same chain and zero transport on blocked capture. Correction validation: all
+seven focused tests passed in 12.050 seconds; the full workspace suite reported
+**11,001 passed** in **846.921 seconds** (ten slow, six unchanged
+skips). Formatting, strict all-target/all-feature Clippy, storage boundary and
+diff checks pass. The corrected slice remains uncommitted and candidate-only.
+
+This connects the embedded driver only; mixed and remote primary paths retain
+their existing explicit one-step operations. Live
+owner-loop selection/backoff, other terminal families, coordinated activation and
+autonomous cleanup remain gated. General checkpoint transfer remains separate.
+
+### Candidate mixed one-contender driver
+
+The finite contender driver now supports an embedded primary with Unix/TLS
+replicas through the same phase state machine and owning error. The caller
+supplies connectivity, not a node order: the captured route requires exactly
+its remote non-primary clients, rejecting omissions, duplicates, foreign client
+instances, primary entries and connections for embedded members before any
+effect or attempt accounting. The embedded-only entry also rejects a mixed
+cohort rather than beginning publication with incomplete connectivity.
+
+After validation, the driver selects the witness, primary and remaining members
+from its retained confirmation history. Every effect still checks the original
+section/deadline and shared budget. It stops at the first failed response and
+returns the exact phase, payload and history; consuming mixed resume cannot reset
+uncertainty. Rejected connection lists on retry leave all prior confirmations
+unchanged. There is no automatic retry, reconnect of the held primary, new
+durability barrier or independent publication implementation.
+
+Tests use real encrypted waiting payloads and installed Unix/TLS witness and
+trailing replicas, with their connection list deliberately reversed. They pin
+witness-before-primary and primary-before-trailing application, malformed/lost
+reply retry, exact creation-proof release, unmodified waiting ciphertext and
+remote shadows, blocked successor capture until winner inspection, rejection of
+incomplete/duplicate/crossed clients before transport, and original-budget/cutoff
+exhaustion. Compiler probes cover consuming mixed entry/retry and reject deadline
+renewal. All eight focused runtime/API-shape tests passed (74.140 seconds).
+Formatting, strict all-target/all-feature Clippy, storage boundary and diff
+checks pass. Full Nextest passed all **11,004** tests in **853.220 seconds**
+(ten slow, six unchanged skips), including the expanded runtime and API-shape
+coverage. Changes remain uncommitted.
+
+This remains candidate integration. The remote-primary finite driver, live
+request-loop selection/backoff, other terminal families, coordinated activation
+and autonomous cleanup remain separate work. General checkpoint transfer is not
+a dependency and remains in its dedicated follow-up plan.
+
+### Candidate remote-primary one-contender driver
+
+The same finite driver now runs under an original held Unix/TLS primary session,
+with remote or embedded remaining members. A private borrowed transport choice
+selects existing admitted operations; it does not mint command authority or
+introduce a parallel publication implementation. Entry and every resumed attempt
+validate the original client, live session identity, immutable deadline and exact
+remote non-primary connection set. The primary connection is supplied separately;
+it cannot appear in the replica list or be replaced by a newly opened session.
+
+Member order still derives from the retained complete command's confirmations.
+Marker publication, witness-first application, terminal custody, exact command
+proof release and exact slot retirement use the existing bounded operations.
+The first failure returns the same owning phase with uncertainty intact. Invalid
+retry inputs do not alter observations or spend attempts. A confirmed drain
+returns reinspection-required payload custody, never permission to drain a second
+command or renew the request budget. There is no new transaction, fsync, live
+selector, request-error remapping or cleanup-on-Drop.
+
+Installed Unix/TLS tests retain real encrypted waiting files and exercise every
+remote failure phase: marker, witness, primary, proof release and retirement.
+They pin the exact RPC order and one explicit retry, rejection of missing or
+duplicate replica clients and primary-in-replica-list, crossed primary and
+closed/reopened same-client sessions, expiry before transport and budget exhaustion
+after the marker, and an untouched successor slot. Successful cases reinspect the
+winner and run the request decision before new terminal preparation. Compiler
+probes require consuming remote entry/resume and reject replacement deadlines.
+Validation: all 11 focused driver/API tests passed; formatting, strict
+all-target/all-feature Clippy, the storage-boundary checker and `git diff --check`
+passed. The full Nextest suite passed: **11,007 passed, 6 skipped** in 855.558s.
+The six original skipped cleanup regressions remain unchanged; these candidate
+driver tests do not establish autonomous owner retirement or live activation.
+
+The finite contender drivers are now connected for embedded, mixed and
+remote-primary candidate execution. Live request-loop selection/backoff, remaining
+terminal families, coordinated activation and autonomous cleanup are still open.
+Checkpoint transfer remains independent follow-up work, not an activation gate.
+
+### Candidate embedded prepared-request driver
+
+The candidate embedded path now consumes one condition-checked, prepared Direct
+PUT into a finite installation/publication/terminal state machine. It derives
+witness-first application from the retained command and proceeds through exact
+proof release and slot retirement before projecting the response from that same
+command. It invokes the existing effect boundaries and adds no transaction,
+fsync, deadline, condition callback, contender scan or automatic retry.
+
+The first failed operation returns an opaque owner containing the current phase,
+complete command, payload custody, original work accounting and uncertainty.
+Consuming retry resumes only that phase. Only an installation holder with
+`NoAcceptanceObserved` may return the acknowledged payload for fresh inspection
+and request-condition evaluation; neither uncertain installation nor later
+publication/terminal failure permits this reset. Expiry following uncertain
+installation preserves that history. Accepted-command retries never rerun the
+condition callback. This is a request orchestration component, not permission to
+enable the live selector independently of the remaining coordinated work.
+
+Real encrypted five-member tests exercise successful publication, marker and
+witness/primary reply loss, reservation-release failure, retirement reply loss,
+uncertain SQLite COMMIT, definitive pre-install expiry, and exhaustion immediately
+after installation. They verify first-failure return, retained attempt counts,
+no effects from expired retry, readable stored ciphertext on all metadata members,
+exact response projection and fresh condition evaluation only after definitive
+nonacceptance. Compiler probes reject reuse, extraction, cloning and replacement
+deadlines. All four focused runtime tests and the API-shape probes passed.
+Formatting, strict all-target/all-feature Clippy, storage-boundary checks and
+`git diff --check` passed. The full Nextest suite passed: **11,011 passed,
+6 skipped** in 860.493s. The original six skipped cleanup regressions remain
+unchanged and are not claimed fixed by this driver.
+
+The transport extension is recorded below. Joining preparation/reinspection/
+one-contender selection at the request owner loop, remaining terminal families,
+coordinated production selection and autonomous cleanup remain open. Checkpoint
+transfer is not a prerequisite.
+
+### Candidate mixed and remote prepared-request driver
+
+The prepared-request driver now uses the same owning installation/publication/
+terminal state machine for an embedded primary with remote replicas and for a
+held Unix/TLS primary with embedded or remote replicas. Borrowed transport inputs
+do not recreate command authority, reset confirmations, or add a second
+publication implementation. The full remote non-primary client set is validated
+before installation and on every explicit resume: missing, duplicate, foreign
+or primary-as-replica entries fail before effects or attempt accounting. The
+captured cohort, not client-list order, chooses witness, primary and trailing
+members; remote metadata members cannot fall back to local shadow stores.
+
+Remote entry validates the preparation's original client/session identity before
+installation. Each later effect and consuming response handoff retains that
+binding; a closed or same-client reconnected session cannot resume the request.
+The first failed confirmation returns the exact owning phase and original work
+history. Lost installation replies cannot be converted to fresh request
+preparation; later invalid connectivity or expiry cannot erase uncertainty.
+All successful phases remain confirmed and are skipped by explicit retry.
+
+Installed Unix/TLS matrices exercise response loss at installation, marker,
+witness, primary, proof release and slot retirement. They assert the exact RPC
+sequence, held primary admission through dispatch, unchanged state on invalid
+retry, deadline and attempt exhaustion, reconnect rejection, and exact outcome
+projection. Mixed-primary coverage deliberately reverses the client list, checks
+witness/primary/trailing ordering at the receivers and pins unused shadow state.
+Successful cases reread physical shards and decrypt with each replica's committed
+encryption metadata. Compiler probes cover consuming entry/resume and reject
+caller-supplied replacement deadlines. All nine focused driver/API tests passed.
+Formatting, strict all-target/all-feature Clippy, storage-boundary checks and
+`git diff --check` passed. The full Nextest suite passed: **11,015 passed,
+6 skipped** in 870.285s. The original six skipped cleanup regressions remain
+unchanged; this driver does not claim autonomous cleanup or live activation.
+
+The subsequent bounded request iteration joins preparation, definitive
+reinspection and one-contender selection with these finite drivers. Remaining terminal families,
+coordinated live selection and autonomous cleanup remain open; checkpoint transfer
+continues as independent follow-up work. No new ordinary-path transaction/fsync,
+error remapping, automatic retry or cleanup-on-Drop is introduced here.
+
+### Candidate bounded Direct PUT request iteration
+
+`AcknowledgedEncryptedDirectPayload::into_request` consumes the original logical
+input and condition callback together with encrypted physical custody. Its
+non-cloneable owner has one consuming iteration for embedded, mixed and remote
+primary execution. A clear slot leads to authoritative snapshot inspection,
+request-condition evaluation, terminal preparation and the existing finite
+publication driver. A contender instead leads to one exact finite drain, followed
+by an explicit reinspection result; that result is not request success. No next
+contender may be captured before the winner snapshot is inspected. A successor
+that blocks that inspection remains untouched, including on explicit retry.
+
+Failures retain the same logical input/callback and physical or command phase.
+Inspection/decision failures can retry only through a fresh inspection. Only
+definitive installation nonacceptance permits rebuilding; uncertain or accepted
+installation resumes the exact command without reevaluating conditions. Request
+errors remain distinct from storage errors, with no contention-to-condition or
+SlowDown remapping. The caller cannot substitute request inputs, clone custody or
+mint replacement deadlines on retry. The original admitted route, remote session
+identity and work budget continue through contender yield and failure resume.
+
+This is the bounded owning iteration, not an automatic retry/backoff policy or
+live frontend selection. Remaining contender terminal families, coordinated live
+selection and autonomous cleanup are still open. No new transaction/fsync or
+checkpoint-transfer dependency is introduced. Seven runtime canaries cover
+clear-slot completion, one-contender yield, same-key winner condition rejection,
+successor exclusion even after failed reinspection, definitive versus uncertain
+installation, shared deadline/attempt limits, mixed replicas and installed
+Unix/TLS primary/witness peers. Remote cases lose both an installation reply and
+a contender-publication reply after their durable effects. Accepted-command retry
+never reevaluates the condition callback; definitive rejection does. Successful
+mixed/remote cases verify plaintext decryption with persisted encryption metadata.
+Compiler probes exercise the consuming API and reject cloning, custody/input
+extraction, reuse and replacement retry input/deadline.
+
+Formatting, strict all-target/all-feature Clippy, storage-boundary checks and
+`git diff --check` passed. The focused selection passed seven tests before the
+final work-bound and contender-reply additions; the full workspace run then
+passed **11,022 tests (10 slow), 6 skipped** in 870.898s, including all seven
+runtime canaries and the expanded compiler API test. The six original skipped
+cleanup regressions remain unchanged. Next is the coordinated frontend selection
+integration using this owner, after the ordered queue's remaining terminal-family
+prerequisites. Autonomous cleanup is also still open; this slice does not claim
+live activation. The next section closes the part-replacement retirement gate.
+
+### Candidate part-replacement terminal handoff
+
+An ordinary `CommitStreamPart` replacing an existing part now has a separate
+terminal class. The command's new generation counter must be the exact successor
+of the old part counter and its finalization proof must have the canonical
+operation/subject. All-member application and confirmed release of that proof
+remain prerequisites for slot retirement. The retirement transaction validates
+both the newly published owner and the unique displaced owner, including exact
+bucket incarnation, upload generation/ID, part number and independent payload
+generations. The old owner must be Retiring(PublishedUnreferenced), with no
+references, retained creation/finalization/generation obligations, a sufficient
+generation high-water fence and the complete original windows.
+
+The displaced command manifest is checked against those retained windows:
+cardinality (selected segments plus the unused lookahead), segment subjects,
+hashes/VIDs, size, EC, codec and data placement. Aggregate part size/EC/placement
+must agree independently. Empty parts retain their own owner and unused window,
+using their original finalization epoch for aggregate placement. A missing owner
+is never treated as successful cleanup. Both present-slot removal and absent-slot
+confirmation use this validation, so a lost retirement response cannot hide later
+custody damage. The newly published owner may later transfer to Object/Reclaim or
+unreferenced state, under the existing exact selected-manifest contract.
+
+This is a durable cleanup handoff, not synchronous physical deletion or owner
+retirement. The candidate Direct PUT contender driver admits this class only via
+the same release/removal checks. Real encrypted multipart fixtures retain the
+production ProvisionalV1 upload state; empty/nonempty old/new part combinations
+prove new-part plaintext readback and preservation of old/new/waiting file and
+acknowledgement evidence. The waiting request yields after the single replacement
+and reinspects before invoking its original condition callback. No new ordinary-
+path command, transaction, fsync, format or RPC is added. Live selection,
+stream/whole-MPU abort, MPU completion and autonomous cleanup remain open; the
+checkpoint-transfer workstream remains independent.
+
+Validation: the first focused selection passed 56 tests and found one new
+test-fixture error: SQLite rejects a zero generation high-water value before
+semantic validation. The corruption case now uses schema-valid NULL to exercise
+a missing fence. The expanded selection passed 59 tests, including the corrected
+custody matrix and embedded/Unix/TLS retirement, but the new encrypted canary's
+session name exceeded the ID encoding limit. Shortening that fixture name made
+the canary pass, including its readback and custody assertions. No runtime failure
+was waived or assertion relaxed. Formatting, strict all-target/all-feature Clippy,
+the storage-boundary checker and `git diff --check` passed. The full workspace run
+passed **11,030 tests (11 slow), 6 skipped** in 881.092s, including all eight new
+replacement canaries. The six original skipped cleanup regressions are unchanged.
+The next section adds ordinary stream-abort terminal handoff; source-bound
+finalizer abandonment, whole-MPU abort/completion and the remaining coordinated
+frontend/worker activation gates are still separate work.
+
+### Candidate ordinary stream-abort terminal handoff
+
+Ordinary `AbortStreamUpload` now has a distinct terminal-retirement class, for
+both PUT and UploadPart. The class is derived from the retained ordinary context;
+the source-bearing finalizer-abandonment variant cannot enter this class. Exact all-member
+application remains mandatory. PUT must confirm its captured creation-proof
+release before retirement; UploadPart carries no command proof and retains its
+already-release-due creation responsibility in the cleanup owner.
+
+The slot-removal transaction validates the exact bucket/key/session owner,
+introduction ordering, Retiring(Unpublished) lifecycle, original creation and
+generation responsibilities, and durable generation high-water fence. The abort
+manifest must cover exactly the selected windows in index order, including
+session, hash, VID, placement, EC and bounded size, plus one unused window. This
+cardinality rule also applies to an empty abort. No live session, staged segment
+or generation reservation may remain. The same checks run before confirming a
+lost retirement reply when the slot is already absent. The owner and its physical
+windows are retained; no file/acknowledgement deletion or owner retirement occurs.
+Later source-bound finalization responsibility may be retained on that closed
+owner without being released or discarded by ordinary abort retirement.
+
+The candidate waiting-PUT driver admits this class through its existing finite
+one-contender handoff and reinspection barrier. Tests cover empty/nonempty PUT and
+UploadPart, restart, damaged/crossed custody and manifests, proof-release gates,
+embedded/Unix/TLS retirement and present/absent-slot corruption. An encrypted PUT
+contender canary checks that abort removes its live session, preserves exact
+closed ownership and file/acknowledgement evidence, and yields before the waiting
+request's original condition callback runs after reinspection.
+
+No ordinary-path command, transaction, fsync, schema or wire change is added.
+Live selection and autonomous cleanup remain gated. Checkpoint transferability
+remains independent work, not a dependency.
+
+Validation: the initial focused selection passed 30 tests. The first full run
+stopped at 9,127 passed / one failed (1,910 unrun):
+`staging_direct_contender_drain_rejects_clear_and_nonquiescent_slots_before_effects`
+still used ordinary stream abort as its unsupported-family specimen. Its
+`unsupported drain rejected` assertion correctly exposed that outdated fixture
+after this class became eligible. The rejection case now uses still-gated
+whole-MPU abort, retaining its no-effect and custody assertions. The corrected
+focused selection passed all ten tests, including the independent exact-prefix
+ordering negative and source-bound-abandonment gate. Formatting, strict
+all-target/all-feature Clippy, storage-boundary checks and `git diff --check`
+passed. The full rerun passed **11,038 tests (11 slow), 6 skipped** in 880.469s,
+including all eight new ordinary-abort canaries. The six original skipped cleanup
+regressions are unchanged. No failure was waived. The following section begins
+source-bound finalizer-abandonment retirement; the paired owner integration,
+whole-MPU abort/completion and coordinated frontend/worker gates remain open.
+
+### Candidate source-bound finalizer retirement through complete-command custody
+
+The existing complete-command terminal holder now classifies source-bearing
+finalizer cleanup separately from ordinary abort. Its abort command carries no
+creation proof, but retirement additionally requires `Released` for the exact
+retained finalizer proof. `NotRequired` on the abort's own proof channel cannot
+satisfy this gate; missing or uncertain finalizer release rejects before dispatch.
+
+The receiver reuses the existing source-bound custody validator inside the
+pending-slot removal transaction, with the admitted node identity passed through
+the carrier. It authenticates the exact original abandonment evidence, not CRC64
+alone, and requires the retained finalizer proof, owner subject, generation
+high-water fence, absent live session/reservation and exact selected manifest.
+Unpublished cleanup retains every selected window plus the unused window even
+when empty. Published cleanup instead binds the source's complete manifest while
+preserving Part/Object/Reclaim destinations and additional finalizer obligations.
+The outer removal boundary still requires the exact Applied cleanup identity.
+Absent-slot confirmation repeats the same validation: proof-release success and
+a lost removal response cannot mask subsequent custody damage.
+
+The existing restart/compaction, empty-window, crossed-source and published-owner
+corruption matrices also exercise this removal-time component. New complete-holder
+tests cover embedded, Unix and TLS historical primaries across installed,
+inspected and uncertain origins, proof-release gates, lost removal replies,
+non-regressing confirmations and damaged proof/window custody for present and
+absent slots. Materialized owners, references, obligations and the applied prefix
+remain unchanged; only the exact pending slot and its side indexes retire.
+
+This is the shared receiver/historical-holder slice, not completion of every
+source-bound frontend path. The next slices below add paired-holder retirement
+and embedded-primary waiting-PUT integration. Remote-primary source-bound
+contender selection remains gated before live frontend/worker activation.
+No new transaction, fsync, wire format or physical
+deletion is introduced. Checkpoint transfer remains independent.
+
+Validation: 21 focused custody/release/retirement tests passed. The first full
+run exposed an obsolete receiver-negative specimen: it used source-bound
+finalizer cleanup, now deliberately eligible, as the unsupported command. The
+matrix now uses a coherent, exactly applied whole-MPU abort, which remains gated,
+and retains its rejection/non-mutation assertions; its focused run passed.
+Formatting, strict all-target/all-feature Clippy, the storage boundary checker
+and `git diff --check` passed. The final full Nextest run passed all 11,042 tests
+in 876.510 seconds, with the same six original skips unchanged.
+
+### Candidate paired finalizer terminal retirement
+
+`AbandonedPartTerminalHandoff`, which consumes the complete original pair only
+after confirmed installation, publication and every original member's application,
+now supports embedded-primary pending-slot retirement. It requires confirmed exact
+finalizer release before lending a private, borrowed `AbandonedPartRetirement`
+permit to the existing closed retirement bridge. There is no independently
+supplied command, replacement sender, mutable observation or renewed deadline at
+that boundary. The original source/cleanup pair stays owned throughout the call,
+including errors and unwind. Its captured work/route cutoff reaches the existing
+final SQLite pre-effect and pre-commit checks.
+
+The holder records retirement uncertainty before mutation, keeps it across
+rollback, unwind and lost replies, and confirms only exact removal/absence after
+transactional retained-custody validation. Confirmed retries validate their
+section and authority but never redispatch or regress confirmation. Drop performs
+no effects. Removal retires only the exact pending slot and side indexes; owners,
+windows, references, resource obligations, authenticated source history and the
+applied prefix remain unchanged.
+
+The matrix covers empty/nonempty cleanups, inspected/installed/uncertain origins,
+embedded and Unix/TLS replica cohorts, local/remote exact finalizer release,
+lost retirement replies, confirmation monotonicity and no hidden Drop retry.
+Independent negatives cover crossed admission, damaged proof/window custody on
+present and absent slots, rollback/unwind at all three transaction hooks, and a
+work deadline expiring at SQL while the original primary section remains live.
+
+This slice does not add remote-primary paired preparation/retirement or connect
+the waiting-PUT contender driver (the embedded path is covered next). It introduces no format bump, new transaction,
+fsync, physical deletion or live selector. Those integrations and autonomous
+physical cleanup remain gated; checkpoint transfer remains independent.
+Validation: all 18 focused handoff/release/retirement tests passed. The first full
+run exposed missing dependency stubs in the standalone handoff API compile
+fixture, not a runtime failure. Updated those stubs and added independent probes
+for the allowed retirement call, forged permit, early retirement, history reset,
+permit extraction and caller-selected deadline; the API-shape test passed.
+Formatting, strict all-target/all-feature Clippy, the storage boundary checker
+and `git diff --check` passed. The final full Nextest run passed all 11,048 tests
+in 889.813 seconds, with the same six original skips unchanged.
+
+### Candidate embedded source-bound finalizer contender
+
+An encrypted waiting PUT may now select one already-pending `AbandonedPart`
+complete context under its embedded primary section. The complete carrier retains
+the authenticated source together with the cleanup throughout marker, cohort
+application, release and retirement; no ordinary abort or fresh cleanup-only
+sender is reconstructed. This does not abandon a newly observed finalizer or
+create its cleanup follow-up.
+
+The contender's reservation observation selects its actual obligation. For this
+class that is the retained finalizer proof, not the proof-free abort's
+`NotRequired` status. Release is attempted only after every original member has
+applied, uses the waiting request's original work accounting and immutable cutoff,
+and preserves uncertainty on unwind/lost replies. Retirement reuses exact
+source/owner/proof validation and leaves physical cleanup responsibility durable.
+Only confirmed retirement returns the waiting payload, with mandatory prefix
+reinspection and the original condition callback before another contender or
+publication. No loop can silently choose a successor or renew its budget.
+
+Real provisional-MPU ciphertext canaries cover empty/nonempty cleanup, interrupted
+and lost finalizer release, lost retirement confirmation, exact owning retries,
+retained windows/release obligations on every replica, unchanged waiting payload
+and reservation, ciphertext/DEK readback, and refusal to capture a successor before
+winner reinspection. The request-driver canary also verifies that the original
+condition callback runs only on the subsequent reinspection iteration.
+
+At this slice's completion remote-primary source-bound contender selection was
+explicitly rejected; the following slice adds its installed transport matrix.
+Remote-primary paired preparation/retirement remains separate. There is no live
+selector, format bump, additional fsync,
+physical deletion or checkpoint-transfer dependency in this slice.
+Validation: the three new finalizer-contender tests and both existing encrypted
+part-publication/replacement tests passed. The standalone API-shape fixture
+initially failed because an introduction stub still returned unit terminal work;
+updated its dependency stubs to model the retained-finalizer classification, then
+all six focused tests (including the full API-shape matrix) passed. Formatting,
+strict all-target/all-feature Clippy, the storage boundary checker and
+`git diff --check` passed. Full Nextest passed all 11,051 tests in 884.310 seconds,
+with the same six original skips unchanged.
+
+### Candidate remote source-bound finalizer contender
+
+The encrypted waiting-PUT contender path can now select an already-pending
+source-bearing cleanup through its original held Unix/TLS primary session. It
+uses the same complete-context carrier and all-member application order as the
+embedded path. The terminal release chooses the retained finalizer proof rather
+than the ordinary abort's `NotRequired` disposition; its selected observation is
+preserved through failed replies and owning retries. No reconnect, independent
+sender, renewed cutoff or second-contender loop is introduced.
+
+Installed Unix/TLS tests use a remote primary and witness with three embedded
+remaining replicas. Setup creates an empty metadata-only UploadPart session and
+records a genuine cryptographically bound source tombstone on every member,
+then installs its source-bearing cleanup. This is discovery of an existing
+cleanup, **not** remote paired abandonment preparation. The waiting PUT has real
+encrypted files and acknowledgements; their bytes and its reservation/owner stay
+unchanged. The embedded canaries above supply the nonempty provisional-MPU
+ciphertext/readback evidence.
+
+The remote matrix checks exact finalizer release before retirement, lost marker,
+witness/primary apply, release and retirement replies, explicit no-mutation
+retries, retained windows and exact
+finalization responsibility on every replica, original work/session authority,
+and rejection of another contender until winner reinspection. The finite driver
+then reevaluates the original condition callback before terminal preparation.
+At this slice's completion, remote-primary paired preparation/retirement and live
+publisher selection remained gated; the following slice adds only the paired
+terminal retirement boundary. No physical cleanup, format change, new fsync or checkpoint-transfer work
+is included. The first focused execution reached retirement but failed winner
+reinspection because the owner-local tombstone setup had not run explicit prefix
+validation. The fixture now runs normal recovery validation after recording its
+tombstones, preserving the production witness check. All five focused tests
+passed, including 22 Unix/TLS schedules for the new finalizer matrix. Formatting,
+strict all-target/all-feature Clippy and the storage boundary checker passed;
+`git diff --check` passed. Full Nextest passed all 11,052 tests in 886.272 seconds,
+with the same six original skips unchanged.
+
+### Candidate paired remote terminal retirement
+
+The source/cleanup terminal holder now has a closed remote retirement operation,
+reusing the existing authenticated complete-command removal RPC. It requires
+confirmed release of the exact retained finalizer proof, the original admitted
+primary client, a bounded held primary section, and the original immutable
+work/route cutoff. It borrows the pair's opaque retirement permit; it does not
+reconstruct a standalone sender or detach either command. The first admitted
+retirement attempt binds its session identity. Later attempts cannot reconnect,
+renew authority, reset `Unconfirmed`, or redispatch confirmed `Retired` work.
+
+This is terminal-boundary integration, **not remote preparation or replacement**.
+The installed Unix/TLS fixture records genuine all-member source abandonment,
+explicitly seeds the missing replacement step using an owner-test seam, then
+performs real complete cleanup publication/application before lending the paired
+terminal holder to retirement. Metadata-only empty and nonempty manifests cover
+release gating, crossed primary, lost reply, exact absent-slot retry, damaged
+finalizer custody, expiry, reconnect rejection, retained source history and no
+Drop effects. Compiler probes cover the closed remote operation, no replacement
+deadline, no session-history reset and no preterminal removal API.
+
+Remote preparation must still mint the cleanup under receiver authority, retain
+its exact prepared identity and session through replacement/publication, and
+feed that original binding into terminal custody. The terminal-only fixture does
+not establish those earlier guarantees. No production selector, wire version,
+physical cleanup or new durability transaction is introduced here. The first
+focused run identified two fixture issues: the literal-construction compile probe
+omitted the new private session field, and the remote setup selected the generic
+route configuration rather than the finalizer fixture's epoch/PG configuration.
+Both were corrected without weakening runtime validation. The installed Unix/TLS
+matrix (ten schedules) and the updated compile-fail API matrix passed. Formatting,
+strict all-target/all-feature Clippy, the storage boundary checker and diff checks
+passed. Full Nextest passed all 11,053 tests in 893.403 seconds, with the same six
+original skips unchanged.
+
+### Candidate remote abandoned-part preparation framing
+
+The bounded `APCQ`/`APCR` V1 codec now carries a read-only preparation request
+and response. The request retains the exact complete source bytes, reported CRC,
+source index, primary/PG/epoch/topology and absolute cutoff. The response echoes
+the route, binds the entire request by SHA-256, carries the durable prefix and
+cleanup bytes with their own SHA-256, and may only shorten the cutoff. The prefix
+must cover the source in the requested epoch and permit a next command index.
+Length checks precede payload decoding; borrowed views avoid another payload copy.
+
+These are descriptive framing guarantees, not preparation or installation
+authority. The admitted receiver must still validate the source's complete bytes,
+checksum, exact pending identity and unstarted abandonment evidence, then derive
+the cleanup from durable state under primary serialization. The eventual owning
+sender must decode the returned command, require its ID to follow the captured
+prefix and its context to retain that exact source, and retain the original
+session/cutoff/history through replacement. No message kind, receiver dispatch,
+replacement mutation, standalone submission or production selector is added here.
+
+Independent literal request and state-v10 response specimens pin the outer
+grammar only, using deliberately opaque small command bodies. Real
+complete-command/version-vector composites belong to the admitted receiver
+integration; these fixtures do not claim that coverage. Four focused tests cover
+every request binding (including different source bytes with the same reported
+CRC), crossed response route/prefix/cutoff, unknown versions, all truncations,
+trailing bytes, tampered hashes, exact aggregate caps and oversized lengths.
+The next slice is receiver-owned preparation and its retained response identity,
+followed by same-session owning transport and transactional replacement.
+
+Validation: all four focused tests passed. Formatting, strict all-target/all-feature
+Clippy, the storage boundary checker and diff checks passed. Full workspace
+Nextest passed **11,057 tests** in **897.226 seconds**, with the same six original
+skips unchanged. Logs are retained at
+`/tmp/argmin-part-preparation-codec-{focused,fmt,clippy,boundaries,full}.log`.
+
+### Candidate remote abandoned-part receiver capture
+
+The read-only receiver now mints an exact-store/source preparation authority only
+after validating Active admission in its own gate, current-primary PG/epoch and
+topology, and the original held session in its own serialization domain. An
+unheld, foreign-domain, retained-cleanup, replica or Peering section cannot enter
+capture. Client authority is bound once before source comparison and intersected
+with the captured server route. The local I/O attempt remains a separate bounded
+deadline; it is not converted into a fresh portable duration. The response only
+shortens the captured absolute authority for inter-host skew.
+
+Storage loads the existing complete pending source and its side indexes in one
+read snapshot. It compares the reported ID, CRC and SHA-256 against that locally
+validated exact command, requires an unstarted durable abandonment tombstone,
+derives the next index from the current prefix, and uses the existing durable
+part-cleanup builder. The source/context representation and raw pending inspection
+remain private; no general decoder or independent cleanup constructor is exposed.
+Expiry is checked again after capture/snapshot teardown and before returning the
+response. The private prepared scope borrows the original query, session and
+admission and cannot lend its response after its cutoff.
+
+This is receiver-local capture, **not socket dispatch, all-member sender custody,
+receiver installation continuation or remote replacement**. Tests seed the
+primary's durable tombstone explicitly; they do not claim that doing so establishes
+an all-member handoff. Empty/two-segment cases cover positive exact cleanup bytes,
+crossed route/index/CRC/source, both admission domains/classes, current-primary
+role, missing/damaged slot/scope/index/tombstone and publication-start evidence.
+Deterministic expiry before store access and after capture covers client-first
+and server-first cutoffs, with a positive still-live client authority assertion
+in the latter case. Every schedule compares materialized state and SQLite change
+counts; preparation and Drop perform no durable mutation.
+
+Append-only APCQ/APCR1 composites now contain real complete command14/context1
+finalizer and source2 cleanup bodies with log-hash1/state10. Literal comparisons
+and independent complete-context decoding complement the prior small framing
+specimens. They remain metadata-only, not authenticated transport evidence.
+
+During focused validation, compilation exposed private pending-inspection and
+context/error boundaries; the receiver uses a private inspection child and opaque
+error wrapper instead of widening those representations. The first positive run
+also caught projection of the short receiver I/O timeout through the clock-skew
+allowance. That was corrected to the established separate local-attempt and
+absolute-authority contract. All ten focused preparation/framing regressions
+then passed, including the expanded crossed-field matrix.
+
+Final validation passed: formatting, strict all-target/all-feature Clippy, the
+storage boundary checker and diff checks. Full workspace Nextest passed
+**11,059 tests** in **896.339 seconds**, with the same six original skips
+unchanged. Logs: `/tmp/argmin-remote-part-prepare-{regression,fmt,clippy,boundaries,full}.log`.
+
+The connection-owned slices below now retain this response identity and local
+deadline through exclusive same-session continuation and classified receiver
+installation. The owning sender/replacement exchange remains next. Descriptive response
+bytes are not independently installable authority. Live selection, physical
+cleanup and checkpoint-transfer work are unchanged.
+
+### Candidate connection-owned abandoned-part preparation
+
+An admitted read-only capture can now be consumed into one parked abandoned-part
+preparation in its original held PG section. It retains the exact request and
+response bytes, route, section identity, query fence/deadline, server fence,
+local I/O deadline and conservative absolute response cutoff. No clock is rebound
+or recomputed during parking or continuation. The existing section identity is
+now neutrally named and shared with the introduction path; no second identity
+registry, durable transaction or fsync is introduced.
+
+Continuation lends that same owner exclusively through a private mutable borrow,
+without taking/reinserting it or reconstructing a standalone command/submission.
+It revalidates Active admission, the exact held current-primary section, topology,
+request/response bytes and all original bounds. Invalid frames, expiry, overlapping
+loans and unwind leave the preparation parked. Further preparation is rejected
+before store access; captures outstanding before parking cannot overwrite it or
+produce a fresh response afterward. Closing the held section drops this read-only
+preparation. It cannot be resumed through a reopened section with equal scalars.
+
+Owner-local empty/nonempty schedules cover successful parking and repeated exact
+loans after the original query is dropped, independent resealed response changes,
+request deadline extension, crossed PG/admission, overlap, unwind and stale
+captures. The local-attempt expiry canary keeps the wire/query fence valid; the
+reopen canary also moves the opaque preparation into a new section through a
+test-only seam and requires identity rejection before expiry. Materialized state
+and SQLite change counts stay unchanged. Non-Clone assertions compile in the
+standard test target. This is not authenticated socket or replacement coverage.
+
+Validation: 23 focused preparation/introduction regressions passed. Formatting,
+strict all-target/all-feature Clippy, the storage boundary checker and diff
+checks passed. Full workspace Nextest passed **11,059 tests** in **898.044
+seconds**, with the same six original skips unchanged. Logs:
+`/tmp/argmin-part-parking-{regression,fmt,clippy,boundaries,full}.log`.
+
+The next slice below adds classified replacement to this SAME connection-owned
+owner. The owning source/cleanup sender and wire exchange remain open.
+Descriptive bytes alone remain insufficient to install a command.
+Production activation and physical cleanup are unchanged; checkpoint transfer
+remains the separate, non-prerequisite workstream.
+
+### Candidate classified remote part replacement
+
+The exclusive parked continuation now installs the prepared source-bearing
+cleanup through a private, receiver-minted authority. Its source/response bytes,
+section identity, captured clocks and installation observation stay together in
+the original connection owner. No independently supplied command pair or
+production callback can enter this boundary. Uncertainty is recorded before SQL
+entry and survives failure, lost confirmation and unwind; later failed admission
+does not erase it. A confirmed installation is non-regressing and does not
+redispatch, while still requiring valid retained admission on another call.
+
+Embedded and remote replacement share one transaction behind a closed admission
+enum. It validates the exact pending source, scope and side indexes, its unstarted
+tombstone, the captured settled prefix and the cleanup's absent terminal state.
+It rederives the current cleanup closure under the transaction before replacing
+the slot and all protection indexes atomically. An uncertain exact-cleanup retry
+validates existing protection without repairing damage or rewriting the slot.
+Both the final UPDATE and commit recheck original authority. Transaction teardown
+uses the existing rollback/connection-retirement boundary. This adds no ordinary
+write-path transaction, schema/wire revision, publication, replica apply, resource
+release or physical cleanup.
+
+Receiver-local regressions cover empty/nonempty manifests, exact encoded cleanup,
+pre-effect/mid-update/pre-commit failure, actual injected COMMIT failure, lost
+post-commit confirmation, unwind, reborrowed uncertainty, damaged exact replay,
+and confirmed non-redispatch despite subsequent damage. A coherent append after
+preparation with an unchanged prefix pins transactional closure rederivation.
+Expiry canaries stop immediately before the UPDATE and commit, expire only the
+original short local attempt and assert longer route/query/wire authority remains
+valid. Owner/resource state and command-log prefix remain unchanged throughout.
+These tests use the real admitted receiver and SQLite transaction, not sockets
+or an all-member source-to-cleanup sender.
+
+Validation: 15 focused preparation/replacement regressions passed. Formatting,
+strict all-target/all-feature Clippy, the storage boundary checker and diff checks
+passed. Full workspace Nextest passed **11,061 tests** in **893.177 seconds**, with
+the same six original skips unchanged. Logs:
+`/tmp/argmin-part-install-{focused,fmt,clippy,boundaries,full}.log`.
+
+The receiver exchange below now reaches this boundary over authenticated RPC.
+Next: connect the owning remote sender, preserving the all-member abandonment
+handoff, original session and uncertain acceptance across transport failure.
+Live selection remains gated. Checkpoint transfer remains independent.
+
+### Candidate authenticated abandoned-part receiver exchange
+
+Candidate kinds 187/188 now dispatch preparation and replacement over the normal
+authenticated Unix/TLS session. Both are frontend-only and Progress-admitted,
+with separate exact request caps. Normal production dispatch remains unsupported;
+only the existing complete-operation test selector enables them. This extends the
+pending RPC 36→37 cutover, without changing historical evidence or metadata formats.
+
+Preparation consumes its capture into the original held section before returning
+the descriptive response. Installation carries that exact request/response pair;
+the receiver must find the original parked owner before entering the shared
+replacement transaction. Neither a resealed changed exchange nor a new session
+can recreate it. Fixed-size confirmation binds the entire installation request
+by SHA-256 and is returned only after observed installation. A lost socket reply
+does not undo the durable replacement. A failed transactional reply retains the
+same receiver owner for explicit exact retry; no RPC handler retries implicitly.
+
+Installed receiver tests cover authenticated Unix/TLS, empty/nonempty manifests,
+crossed source preparation, independently resealed source/prefix/cutoff/command
+continuations, duplicate preparation, exact installation/retry, pre-effect,
+mid-update, pre-commit and lost-post-commit confirmation, preparation/install socket
+reply loss, and rejection after section reopen. They assert unchanged owners,
+reservations, command-log prefix, replicas and shadow stores. Rollback assertions
+compare durable state, since SQLite's cumulative change count includes rolled-back
+writes; pre-effect rejection and exact retry additionally pin the change count.
+Independent immutable grammar and four complete RPC request/response composites
+pin lengths, checksums, confirmations and nested versions. Role, production-gate
+and exact-at-cap framed-admission tests cover the two new kinds.
+
+Validation: all nine focused codec, receiver, role, selector and admission tests
+passed; formatting, strict all-target/all-feature Clippy, the storage-boundary
+checker and `git diff --check` passed. Full workspace Nextest passed all 11,067
+tests in 896.288 seconds, with the same six original skips unchanged.
+Logs: `/tmp/argmin-part-rpc-{focused-2,fmt,clippy,boundaries,full}.log`.
+
+This is receiver-exchange coverage, not an owning sender or an end-to-end
+all-member abandonment-to-cleanup handoff. Next implement the
+consuming frontend preparation/sender: retain the original all-member handoff,
+session identity, first cutoff and both command histories; validate the returned
+complete source/cleanup linkage; invalidate the held transport on any failed
+post-success validation; classify replacement acceptance without losing custody.
+No live activation, physical cleanup or checkpoint-transfer work is added here.
+
+### Candidate owning remote abandoned-part preparation and installation
+
+The all-member abandonment handoff now consumes into a remote owning pair over
+the original admitted Unix/TLS preparation session. The holder retains both the
+original source history and the prepared cleanup, exact request/response bytes,
+session identity, and the original work cutoff shortened by the receiver's
+absolute cutoff. No public command/submission extraction, session replacement or
+caller-selected retry deadline is offered. A historical source cannot use this
+current-primary builder to mint a new-epoch follow-up.
+
+While the authenticated successful response still holds the transport mutex,
+the sender checks the complete cleanup grammar, canonical bytes/SHA-256, exact
+embedded original source and the immediate successor of the reported prefix.
+It then rechecks authority and the shortened cutoff. Every error or unwind after
+successful preparation closes the session, so an inaccessible parked receiver
+owner cannot be left on a reusable connection. Preparation failure returns the
+original all-member handoff without resetting installation history or releasing
+any resource. The same validation guard now also names its existing Direct PUT
+use generically; its teardown behavior is unchanged.
+
+Installation borrows exclusively from the owning pair. It records uncertainty
+before transport, restores only the previous observation on proven non-dispatch,
+and confirms only the exact request-bound reply. Server errors, lost/malformed
+replies and unwind retain uncertainty. Confirmed installation validates current
+authority but never redispatches or regresses. A failed/closed original transport
+cannot reconnect through this holder. No new SQL transaction, fsync, wire kind
+or format version is introduced; the preceding receiver and frozen wire evidence
+are reused unchanged.
+
+Runtime coverage uses real all-member tombstones, embedded trailing replicas,
+Unix/TLS primary and remote witness, empty/nonempty manifests and inspected,
+installed and uncertain source origins. It checks read-only preparation, exact
+replacement/retry, transactional failure before effects/after update/before and
+after commit, bad/lost confirmation, lost preparation reply, canonical crossed
+source and successor, expiry, closed-session rejection and pre-dispatch
+rejection/unwind. Durable owners, resources, log prefix, replica state and local
+shadows remain unchanged. Compiler probes pin consuming ownership and reject
+cloning, extraction, replacement session/deadline and independently minted attempts.
+
+Validation: seven focused sender/API tests passed. The initial compiler probe
+failed because its transport stub sat outside the real `node_runtime` visibility
+boundary; moving the stub implementation into that boundary fixed the fixture
+without widening production visibility. Formatting, strict all-target/all-feature
+Clippy, storage-boundary and diff checks passed. Full workspace Nextest passed
+all **11,072 tests**, six original skips unchanged, in **901.292 seconds**,
+including the final strengthened uncertainty/confirmation regression assertions.
+Logs: `/tmp/argmin-part-sender-{focused-3,fmt,clippy,boundaries,full}.log`.
+
+The following slice connects this same remote pair to publication, ordered
+application and the paired terminal holder without seeding a fresh publication
+submission or resetting either history.
+
+### Candidate remote abandoned-part publication and terminal handoff
+
+The remote pair now publishes its exact cleanup and applies it witness-first,
+then on the primary, then on trailing replicas. Every operation borrows the
+original primary session and validates its identity, admitted route and retained
+clocks. The primary transport borrow remains held through remote or embedded
+replica outcomes. A failed original primary connection cannot be replaced; a
+replica connection may reconnect under that same held primary section.
+
+Publication and application reuse the existing owning attempt protocols and the
+pair's observations. Proven non-dispatch restores the preceding observation;
+malformed/lost replies and unwind retain uncertainty; confirmation cannot regress.
+Both wire operations clamp their cutoff to the receiver's retained absolute bound
+as well as the original source deadline. Recreating a request or changing wall
+time cannot extend that bound. No new command, wire grammar, transaction or
+ordinary-path fsync is introduced.
+
+Only confirmed installation, marker publication and every original member's
+application permit consuming the pair into `RemotePartTerminalHandoff`. That
+opaque wrapper retains both commands, source and cleanup histories, original
+session and shortened deadlines. Failure returns the same owning pair; no bare
+terminal owner, renewed submission or independently selectable session escapes.
+At this slice it provided observations only; the following slice connects exact
+finalizer release and paired pending-slot retirement while preserving this
+binding. It is not physical deletion or staging-owner retirement authority.
+
+Coverage starts from real all-member abandonment, not seeded replacement. Unix
+and TLS primaries, remote witnesses and embedded trailing replicas cover empty
+and nonempty manifests and inspected/installed/uncertain origins. Tests enforce
+ordering and all-member handoff, exact source/proof custody, canonical state/log
+agreement, malformed and lost confirmations, primary no-reconnect, replica
+reconnect, pre-dispatch failure/unwind, expiry and embedded commit failure/unwind.
+Application replay must perform no writes. Publication retries preserve durable
+state but repeat their rolled-back validation trial and marker update; SQLite's
+`total_changes` includes those attempted writes, so it is not a zero-work claim.
+Compiler probes reject extraction, replacement sessions/deadlines and reuse of
+the consumed owner. Separate wire checks pin the retained receiver cutoff for
+publication and application across forward/backward wall-clock changes.
+
+Validation: all 12 focused sender/publication/API/cutoff tests passed. The initial
+publication-retry assertion incorrectly treated SQLite `total_changes` as durable
+mutation evidence; inspection confirmed the rolled-back validation trial, and
+the corrected assertion pins durable-state equality while application replays
+retain the stricter no-write check. Formatting, strict all-target/all-feature
+Clippy, storage-boundary and diff checks passed. Full workspace Nextest passed
+all **11,078 tests**, six original skips unchanged, in **909.509 seconds**.
+Logs: `/tmp/argmin-part-publish-{focused-2,fmt,clippy,boundaries,full}.log`.
+
+Whole-MPU terminal integration, live frontend/recovery selection and autonomous
+cleanup remain open. Checkpoint transfer remains a separate, non-prerequisite
+workstream.
+
+### Candidate remote abandoned-part release and retirement
+
+The remote terminal wrapper now offers closed, no-argument finalizer release
+and pending-slot retirement. Both borrow the original preparation session and
+validate its live identity and captured authority; neither accepts a replacement
+session or a renewed deadline. The private preparation binding is shared only
+inside the owning preparation subtree. It cannot be extracted or independently
+constructed by callers.
+
+Release derives the exact finalizer proof from the retained source-bound cleanup.
+The receiver-shortened local and absolute cutoffs reach the existing bucket-PG
+release operation, while the original primary session borrow remains held through
+its result. Errors and unwind retain uncertainty; confirmed release does not
+redispatch. Slot retirement requires that confirmation, borrows the existing
+paired retirement permit and clamps the wire cutoff to the retained absolute
+bound as well as the local deadline. Its receiver still validates exact applied
+source/owner custody transactionally before removing the slot and indexes.
+Confirmed retirement does not redispatch or regress. Expiry/closed-session errors
+preserve every earlier confirmation.
+
+Installed Unix/TLS tests now start with actual all-member abandonment and perform
+remote preparation, classified replacement, publication, witness-first application,
+finalizer release and slot retirement without seeding an intermediate terminal
+holder. Empty/nonempty manifests and all source origins pin exact proof release,
+independent-reservation preservation, no replica-slot mutation, unchanged retained
+owner/resource/log state, and no Drop effects. Fault cases cover conflicting
+reservation ownership, malformed/lost replies, damaged terminal custody,
+pre-dispatch rejection/unwind, shortened-cutoff expiry while original source
+authority remains valid, and rejection after reopening a primary connection.
+Wire observations verify release and retirement cutoffs, including retirement
+after a forward wall-clock change. API probes reject preterminal effects and
+caller-selected sessions or deadlines.
+
+Validation: all 28 focused tests passed. Initial fixture compilation corrected
+node-ID/store and typed-deadline access. The first installed clock-shift canary
+advanced beyond RPC authentication's one-second future-skew allowance, closing
+the transport before retirement; it now uses a 100ms shift while larger clock
+changes remain covered by transport-only tests. The final full run includes the
+additional exact pending-side-index removal assertion. Formatting, strict
+all-target/all-feature Clippy, storage-boundary and diff checks passed. Full
+workspace Nextest passed all **11,081 tests**, six original skips unchanged,
+in **912.612 seconds**.
+Logs: `/tmp/argmin-part-terminal-{focused-3,fmt,clippy,boundaries,full}.log`.
+
+No new format, transaction/fsync, physical deletion or
+owner-retirement protocol is added. The candidate chain is connected; live
+frontend/recovery selection, remaining whole-MPU terminal integration and the
+autonomous cleanup worker are still open. Checkpoint transfer is separate and
+is not an activation prerequisite.
+
+### Candidate whole-MPU abort terminal retirement
+
+Whole-upload abort now has an explicit candidate terminal class. After all-member
+application and confirmed release of its exact command reservation, the existing
+embedded/Unix/TLS terminal holder may surrender the paired pending slot. The
+receiver validates retained custody in that same transaction, including retries
+after a lost removal reply; row absence alone is not evidence of safe cleanup.
+
+Every committed part must retain its unique unreferenced owner, complete selected
+windows and unused tail, aggregate size/EC/placement, codec, generation fence and
+resource responsibilities. This shares the existing replacement-part manifest
+validator. Every unfinished session must retain its exact closed unpublished
+owner and ordered segment windows, including empty sessions. All command segment
+rows must partition into the listed unique parts/sessions. The upload inventory
+must contain only closed, unreferenced attempts, with no live upload/part/session
+or generation-reservation residue. Previously closed attempts remain durable
+cleanup responsibility. An upload with no attempts still requires its generation
+high-water fence.
+
+Owner-local regressions cover empty/nonempty manifests, reopen, corruption of
+owners/windows/participants/resources/counters, crossed part geometry/session
+subjects, duplicate and orphan rows, and read-only rejection. Installed historical
+embedded/Unix/TLS cases cover all terminal origins, proof-release uncertainty,
+retirement and retained-state preservation. A lost-removal-reply case corrupts
+custody before retry and requires rejection with unchanged state whether the slot
+is present or already absent.
+
+Validation: all **22** focused tests passed, including the installed historical
+release/retirement matrices. The first run exposed two test setup/expectation
+errors: a corruption case deleted a nonexistent additional-finalizer row, and
+the post-release matrix still expected whole-MPU abort to be gated. The former
+now corrupts the actual generation responsibility and asserts every fault changes
+rows; the latter pins successful retirement only after confirmed proof release.
+Formatting, strict all-target/all-feature Clippy, storage-boundary and diff checks
+passed. The first full run stopped after 8,981 tests (8,980 passed) because the
+receiver's ineligible-command matrix still used whole-MPU abort and asserted
+`Gated`. That negative now uses an exactly applied whole-MPU completion, preserving
+the rejection assertion for a genuinely unintegrated family. That focused
+receiver regression passed. Formatting and strict Clippy passed again; the
+admitted full workspace rerun passed all **11,088 tests**, six original skips
+unchanged, in **913.244 seconds**. Logs:
+`/tmp/argmin-mpu-abort-{focused-2,receiver,fmt,clippy-2,boundaries,full-2}.log`.
+
+No format, new command/fsync, physical deletion or
+owner-retirement protocol is introduced. Whole-MPU completion, live frontend and
+recovery selection, and autonomous cleanup remain open. Checkpoint transfer stays
+in its separate, non-prerequisite workstream.
+
+### Candidate completion selected-part custody
+
+Completion retirement is being integrated in three obligations: selected parts
+backing the completed object, omitted/unfinished attempts, and displaced-object
+reclaim. This slice adds only the first validator, compiled under `cfg(test)`
+inside the storage owner. It does not change terminal classification, grant
+retirement authority, or select production publication/recovery.
+
+Inside a required metadata transaction, the validator binds the complete
+completion command's selected manifest to the unique retained owners. It checks
+upload/object generation and incarnation, part VID, topology, version, aggregate
+size/EC/placement, payload codec, every segment/window and integrity witness,
+the unused window, resource responsibilities and generation high-water fences.
+The live upload/part rows must be absent. Orphan/duplicate/out-of-order selected
+rows fail closed. Exact Applied evidence remains a separate enclosing requirement;
+this read-only check cannot establish application from row absence.
+
+Object references may later move to reclaim or become unreferenced, but every
+selected part must remain covered by its original owner and immutable windows.
+Cross-part destination compatibility also reflects the atomic completion,
+displacement and reclaim transactions: independent valid owners cannot represent
+a partial transfer. Empty retained parts have no destination rows and can be
+compatible with either Object or Reclaim; explicit unreferencing must still agree.
+Owner closure while Object references remain live is permitted.
+
+Metadata-only tests use actual completion/delete/reclaim components, null and
+numbered versions, empty/nonempty parts and SQLite reopen. Corruption matrices
+cover independent subject/geometry changes, missing obligations, coherent
+window/reference substitutions and split atomic destinations. Tests explicitly
+keep completion classified `Gated` after selected custody succeeds. The next
+slice must add omitted/session and stale-payload custody before enabling
+completion slot retirement. No new format, command, fsync or physical effect.
+
+Validation: all **26** focused completion, overwrite and abort-retirement tests
+passed, including the four new selected-custody matrices. Formatting, strict
+all-target/all-feature Clippy, storage-boundary and diff checks passed. The full
+workspace suite was not rerun for this test-only prerequisite; the preceding
+abort integration's 11,088-test full result remains the last full baseline, not
+evidence for these new tests. No commit was made. Logs:
+`/tmp/argmin-completion-selected-{focused-2,fmt,clippy,boundaries}.log`.
+
+### Candidate whole-MPU completion terminal retirement
+
+The selected-part prerequisite now joins omitted/unfinished and displaced-object
+custody in the existing terminal retirement boundary. Completion has an explicit
+candidate class requiring all-member application and confirmed release of the
+exact completion reservation. Embedded and authenticated Unix/TLS retirement use
+the same read-only custody checks inside the existing slot-removal transaction,
+including lost-reply retries where the slot is already absent.
+
+All owners for the upload retain their subject, incarnation, upload/payload
+generation, codec, topology and high-water fence. Selected owners remain covered
+by the preceding exact manifest validator. Other attempts must be closed and
+unreferenced. Omitted parts require unique owners and complete ordered manifests,
+aggregate geometry and unused windows, with no overlap with selected part
+numbers. Unfinished sessions require their exact closed owners, selected windows
+and immutable encryption lineage; both the committed successor and exact
+provisional SSE-C completion alternative are supported. Previously closed
+attempts remain retained obligations. Duplicate/orphan manifests, missing
+resources and residual live sessions/staging rows/reservations fail closed.
+Completed-object rows sharing an upload ID are not mistaken for staging residue.
+
+Overwrite completion also validates the independent standard/multipart reclaim
+handoff through the existing displacement checker, now bound directly to the
+authenticated completion command. Root consumption is not owner retirement:
+the old owners and physical windows must remain verifiable after reclaim and
+restart. No physical deletion, owner removal, new format, metadata command or
+fsync is added. Live frontend/recovery selection and autonomous cleanup remain
+open; checkpoint transfer remains a separate non-prerequisite workstream.
+
+Coverage includes empty/nonempty completion through installed historical
+embedded/Unix/TLS handoffs, proof-release uncertainty, missing omitted/session
+custody on present/absent-slot retries, crossed manifests, restored staging rows,
+standard/multipart overwrite and consumed-reclaim restart, and metadata-only
+SSE-C provisional/committed completion lineages. The receiver's former
+ineligible-completion case now tests missing omitted-owner custody after exact
+application; completion is no longer an ineligible family.
+
+Validation: 28 focused completion/retirement tests passed (14.302 seconds),
+followed by formatting, all-target/all-feature Clippy with warnings denied,
+the storage boundary checker and `git diff --check`. The full Nextest suite
+passed: **11,100 tests, 6 skipped** (914.747 seconds). Logs:
+`/tmp/argmin-completion-terminal-focused-3.log` and
+`/tmp/argmin-completion-terminal-full.log`.
+
+Initial compilation caught an ordered-set use of the
+non-ordered `GenerationId` wrapper; the local key now uses its scalar identity.
+The first executable selection exposed an overly broad residue query which
+included completed-object segments. It now selects only the reserved staging
+version, with an explicit restored-staging-row regression.
+
+### Candidate encrypted whole-MPU completion contender
+
+The completion retirement class is now exercised through the existing encrypted
+Direct PUT one-contender driver. Storage-owned fixture setup publishes selected
+parts 3/11 and omitted part 7, then stages an unfinished replacement of part 3
+and an empty part-15 attempt. Creation, append and part publication use complete
+command application; physical seeding and completion-command assembly are
+test-only and do not claim live MPU frontend activation or S3 part-size validation.
+
+The upload remains ProvisionalV1 throughout part staging/publication. Completion
+rewraps the fixture's real DEK to the exact object subject. On every replica,
+the test checks the completed object and exact manifest, reconstructs its
+systematic ciphertext from the referenced files and authenticates/decrypts it
+using the persisted committed encryption. Omitted and unfinished file bytes and
+acknowledgements remain unchanged, as do the independent waiting PUT's payload
+and owner. Complete owner-record equality checks retained windows, destinations
+and resource obligations rather than inferring cleanup from removed sessions.
+Payload-bearing part fixtures use binary CRC64 ETags; completion's composite
+ETag and each part CRC are checked against decrypted readback.
+
+Empty and multi-segment cases require a distinct reinspection return after the
+contender completes, before invoking the original request condition callback.
+That callback observes the completed object's ETag and its rejection remains a
+request error, with no subsequent publication or hidden Drop cleanup. Lost
+completion-proof release and post-commit retirement replies retain owning
+uncertainty until exact retry; the original terminal bounds and accumulated
+attempts survive the payload handoff. These canaries exercise embedded-primary
+orchestration; the preceding installed Unix/TLS completion-retirement matrix
+covers that receiver boundary, not a new encrypted remote-MPU frontend claim.
+
+The candidate contender driver now explicitly admits the integrated completion
+class through its existing shared publication/terminal owners. No live selection,
+format, metadata command or fsync changes. Streamed finalization preparation,
+live publisher/recovery selection and autonomous cleanup remain separate work.
+Validation: all **59** focused contender/completion tests passed in **45.185s**,
+followed by formatting, strict all-target/all-feature Clippy, storage boundary
+checks and `git diff --check`. After the API fixture correction below and a
+repeat of the cheap checks, the full workspace run passed **11,102 tests,
+6 skipped** in **917.911s**. Its log is
+`/tmp/argmin-completion-contender-full-2.log` and focused evidence is in
+`/tmp/argmin-completion-contender-focused-4.log`.
+
+The first focused run rejected an overlength test session
+label; it was shortened without changing the ID parser. The next run reached
+the still-gated contender class and rejected it before draining. The class is
+now connected to the existing validated completion-retirement boundary.
+The first full run then found the standalone API compiler fixture still lacked
+that enum variant (`E0599` in the positive encryption-loop probe): 8,137 passed,
+one failed and 2,964 were not run. Its enum stub now includes the production
+variant; the positive/negative API assertions are unchanged.
+
+### Candidate encrypted whole-MPU abort contender
+
+The encrypted Direct PUT contender driver now explicitly admits the integrated
+whole-MPU abort class. It uses the existing publication/application and terminal
+owners: all-member application, exact abort-proof release and transactional
+retained-custody validation precede pending-slot retirement. This is still a
+candidate path, not live request/recovery selection or autonomous cleanup.
+
+Owner-local fixtures publish two encrypted parts, leave an unfinished replacement
+and an empty session, and close another attempt before the whole-upload abort.
+All payloads retain their actual provisional MPU encryption lineage. Empty and
+multi-segment cases compare complete owner records across every replica, including
+the earlier closed attempt, and verify all file bytes and acknowledgement rows
+remain unchanged. Ciphertext is authenticated/decrypted both before and after
+abort using the exact encryption retained by its command. Removing live upload,
+part, session and generation-reservation rows is not taken as owner retirement.
+
+The waiting Direct PUT yields after one abort, then reinspects the empty object
+snapshot before invoking its original condition callback. It cannot report the
+abort as its own success or publish speculatively. Independent waiting-payload
+ownership, files, acknowledgement rows and bucket reservation remain unchanged,
+including after the returned request error is dropped. Lost witness-apply,
+proof-release and post-commit slot-removal replies retain owning uncertainty;
+exact retry converges without a second witness mutation or renewed work bounds.
+
+The previous unsupported-abort rejection canary now supplies a crossed operation
+proof and still requires rejection before effects. The standalone compiler
+fixture includes the new candidate class without changing its API assertions.
+Existing installed Unix/TLS abort-retirement tests cover that receiver boundary;
+this slice's new encrypted orchestration canaries use an embedded primary.
+No format, metadata command, fsync or physical cleanup operation is added.
+Validation: all three new/updated focused tests passed in **3.398s**, followed
+by all **48** broader contender/request-loop/abort-retirement tests in
+**44.509s**. Formatting, strict all-target/all-feature Clippy, storage boundary
+checks and `git diff --check` passed. Full workspace Nextest passed **11,104
+tests, 6 skipped**, in **924.384s**. Logs:
+`/tmp/argmin-multipart-abort-contender-focused.log` and
+`/tmp/argmin-multipart-abort-contender-broader.log`, with the full result in
+`/tmp/argmin-multipart-abort-contender-full.log`.
+
+### Candidate embedded streamed-PUT finalization snapshot
+
+Finalization preparation now has a consuming embedded entry from the confirmed
+creation/append successor window. A private permit borrows that owner while the
+original admitted primary section loads one SQLite snapshot. It checks the
+captured settled prefix rather than silently draining a contender, and binds
+the exact active owner/window, allocation issuer, generation reservation,
+high-water fence, creation-proof custody and staged references. Supplied session
+comparison evidence is not authority: it must match durable state, including
+immutable encryption material and the allocator. An allocated-but-unpublished
+segment is rejected even when the caller supplies its current advanced cursor.
+
+The result retains the complete command/history and window with the storage
+snapshot. Only the introduction/append ID and current ETag are observable in
+production; raw snapshot inspection is test-only. Failure returns the original
+owner, without renewed deadlines or cleanup on Drop. UploadPart comparison and
+window subjects are rejected independently, and remote-window custody cannot
+be converted through this embedded path. No command ID, write sequence, slot,
+file, acknowledgement, reservation release or extra durable transaction is
+created. Existing snapshot-loading logic is reused under the held section.
+
+Owner-local metadata-only tests cover empty creation and appended streams under
+installed, inspected and uncertain submission history, exact existing-object
+capture with a different same-PG key, stale session/encryption/generation/cursor
+evidence, expired authority, pending/cold prefixes, crossed multipart inputs and
+a real allocated-but-unpublished cursor. Full state and SQLite change counts
+remain unchanged across success, failure and Drop. Compiler probes cover the
+consuming entry, private custody/snapshot fields, non-Clone behavior and absence
+of a caller-selected replacement deadline. These are snapshot/custody tests,
+not payload decryption or successful terminal-publication evidence.
+
+Next: build the streamed-PUT terminal command through this holder, revalidating
+the captured session, generation, references and current object atomically;
+then retain the same owner through classified installation and publication.
+Remote PUT and UploadPart finalization preparation remain separate integration
+steps. Live selection and autonomous cleanup remain gated; checkpoint transfer
+is a separate non-prerequisite workstream. No schema or format changes.
+
+Validation: all **six** focused tests passed in **92.593s**, including the
+compiler API probes. Formatting, strict all-target/all-feature Clippy, the
+storage boundary checker and `git diff --check` passed. After the fixture
+correction below, all **13** selected snapshot/allocation/bridge-API tests passed
+in **10.091s**, the cheap checks were repeated, and full workspace Nextest passed
+**11,109 tests, 6 skipped**, in **930.450s**. Logs:
+`/tmp/argmin-stream-put-snapshot-focused-3.log`,
+`/tmp/argmin-stream-put-snapshot-focused-4.log` and
+`/tmp/argmin-stream-put-snapshot-full-2.log`.
+The first compile found a test helper's private visibility; its test-only
+sibling visibility was corrected. The initial two runtime tests then passed
+before extending the matrix and compiler probes. The first full run stopped
+after **8,055 passes and one failure**: the embedded node bridge's standalone
+compiler fixture lacked stubs for the two new snapshot types (`E0425` in its
+positive `borrowed` probe). Those dependency stubs are now present; the bridge's
+positive/negative assertions are unchanged. Failure evidence is retained in
+`/tmp/argmin-stream-put-snapshot-full.log`.
+
+### Candidate embedded streamed-PUT terminal preparation
+
+The reviewed snapshot holder now owns its storage-minted provisional encryption
+subject and lends it for terminal rewrapping. Its consuming terminal-preparation
+entry requires `CommittedObjectEncryption` evidence matching both that exact
+subject and immutable encryption material. A same-codec committed state for a
+different bucket, key, incarnation or generation cannot authorize preparation;
+nor can changed wrapped-key material under the original wrap nonce.
+
+The private borrowed permit must pass the original admitted-primary checks.
+One SQLite read snapshot revalidates the captured prefix, session, generation,
+unconsumed successor cursor, retained owner/references and complete current-object
+snapshot before assembling the command. Size and aggregate plaintext CRC come
+from the ordered staged segments; CRC disagreement rejects the logical input.
+Every persisted witness is validated without data-PG access. The exact segment
+placements/witnesses and creation proof are copied from retained state, and
+object EC geometry comes from the window, including empty streams. Version-mode
+selection and committed encryption are checked before reading the next sequence
+and index. Timestamp and any displacement-root time are storage-generated.
+The existing owner-aware publication/displacement and pending-inventory validators
+run before the new ordinary complete submission is returned.
+
+The prepared holder retains that submission with the original snapshot/window
+and deadlines. It exposes only the new command ID in production, not a raw
+envelope or independently resettable submission. Failure returns the original
+snapshot. Preparation and Drop perform no SQL writes, file/acknowledgement
+effects, reservation release or pending installation. There is no new metadata
+command kind, format change, fsync or live publisher selection.
+
+Owner-local metadata-only regressions cover zero/one/two-segment command
+derivation under all three versioning modes, exact field/manifest/proof/time
+binding and aggregate CRC checked against concatenated logical bytes. Crossed
+encryption subjects/material, CRC/version errors, expired authority and a
+successor pending command retain the original snapshot without mutation.
+A real allocation after capture proves preparation revalidates the cursor;
+a crossed ETag snapshot separately pins exact conditional-snapshot comparison.
+Successful null-version overwrite cases cover both standard and multipart
+predecessors under disabled and suspended versioning. Nonempty metadata-only
+manifests and their retained owners pin the complete emitted reclaim root,
+including its storage-generated timestamp (distinct from the zero timestamp in
+the captured snapshot and the predecessor's last-modified time). All five
+replicas retain both predecessor and incoming ownership unchanged through
+preparation and prepared-holder Drop; this does not claim installation or
+physical cleanup coverage.
+Compiler probes cover private minting, consumption, non-Clone, inaccessible
+command/custody and absence of a replacement-deadline parameter. These fixtures
+do not write payload or claim encrypted readback/full publication coverage.
+
+Next: consuming classified installation, with transactional revalidation and
+uncertainty retained in this holder, then publication and terminal handoff.
+Remote streamed PUT and UploadPart preparation, coordinated live selection and
+autonomous cleanup remain open. Checkpoint transfer remains a separate,
+non-prerequisite workstream.
+
+Validation: all eleven focused runtime/compiler tests passed (100.421 seconds);
+formatting, strict all-target/all-feature Clippy, storage boundary checks and
+`git diff --check` passed. The full Nextest suite passed **11,113 tests, six
+skipped** (927.698 seconds), including all four new terminal-preparation
+regressions. Logs: `/tmp/argmin-stream-put-terminal-focused-3.log` and
+`/tmp/argmin-stream-put-terminal-full.log`. An initial compile caught a
+private-module path at the node bridge, corrected using a narrow type re-export
+without widening module visibility before the successful validation runs.
+
+Overwrite-coverage review follow-up: all six terminal-preparation tests passed
+(7.276 seconds), followed by formatting, strict all-target/all-feature Clippy,
+storage boundary checks and the full Nextest suite: **11,115 passed, six
+skipped** (925.189 seconds). Logs:
+`/tmp/argmin-stream-put-overwrite-focused-5.log` and
+`/tmp/argmin-stream-put-overwrite-full.log`. Initial test-fixture failures were
+corrected for bounded session labels, transaction-scoped owner observations and
+the predecessor's consumed write sequence; no production behavior changed.
+
+### Candidate embedded streamed-PUT terminal installation
+
+The prepared streamed-PUT terminal now consumes into one installation holder,
+retaining the original snapshot/window/predecessor history beside the exact
+complete submission. The production API exposes ID and scalar installation
+observation, not command/context extraction, history reset, replacement clocks
+or a cleanup transition. The admitted embedded bridge lends a private proof
+bound to that holder's command ID/SHA-256 and original route/source identity.
+
+The existing classified slot transaction accepts a distinct streamed-PUT proof
+alongside the existing direct-object proof variants. Before insertion or an
+uncertain exact retry it reloads the captured applied prefix, stable session and
+unconsumed cursor, generation reservation, retained owner/references and complete
+current-object snapshot. The complete command must still occupy the next log
+position and use the current next write sequence. Shared owner-aware validation
+checks the selected manifest and any displaced predecessor. Scope and both side
+indexes remain part of exact-existing confirmation; neither empty-slot evidence
+nor a damaged index can silently reset custody.
+
+The original captured absolute cutoff is intersected into the SQL effect fence,
+and the original work deadline reaches the final pre-insert check. A definitive
+rejection preserves the prior observation, while commit ambiguity or unwind
+records Unconfirmed before returning. Exact retry may confirm it. Confirmed
+installation short-circuits only after validating the supplied admitted section
+and source identity; expiry or later damaged durable state cannot erase that
+historical success. This is not authorization to publish from stale authority.
+No Drop cleans payload or releases resources, and installation does not apply
+the terminal command or advance the log. There is no new schema, wire format,
+metadata command or additional ordinary-path transaction/fsync.
+
+Regressions cover empty/nonempty streams, exact installed bytes/scope/indexes,
+non-regressing confirmation, lost replies with independently damaged indexes or
+scope, commit failure/unwind, crossed sections, session/cursor/generation/owner/
+current-object/sequence changes and expiry at the SQLite effect boundary. The
+deadline canary keeps the original stream window valid while expiring the
+shorter captured operation authority. Compiler probes pin consuming/non-Clone
+ownership, private proof minting, no detached preparation and no renewal input.
+Fixtures remain metadata-only and claim no shard I/O or live publication.
+
+Next: consuming publication and terminal handoff, followed by remote streamed
+PUT/UploadPart and coordinated live selection/cleanup. Checkpoint transfer
+remains a separate non-prerequisite.
+
+Validation: all 20 focused terminal-installation and API-shape tests passed,
+including the existing direct-object installation regressions. Formatting,
+all-target/all-feature Clippy with warnings denied, the storage boundary checker
+and `git diff --check` passed. The full Nextest suite passed all 11,121 tests
+(6 skipped) in 915.038 seconds. Logs: `/tmp/argmin-stream-put-install-focused-2.log`,
+`/tmp/argmin-stream-put-install-clippy.log`, and
+`/tmp/argmin-stream-put-install-full.log`.
+
+### Candidate embedded streamed-PUT terminal publication and handoff
+
+Confirmed terminal installation now consumes into one publication holder. Failed
+handoff returns the identical submission and its installation history. Successful
+handoff retains the snapshot/window/predecessor custody with the complete sender;
+there is no detachable sender, context, route or renewed-deadline input. This
+no-effect transfer can retain expired custody, but every subsequent effect checks
+the original authority. The sender uses the captured window's monotonic deadline
+and absolute portable cutoff directly, including any receiver shortening, rather
+than projecting a fresh remaining duration.
+
+Embedded marker publication and application reuse the existing classified sender
+and admitted section. The designated witness must confirm before primary apply;
+primary confirmation must precede remaining replicas. Marker/apply errors and
+unwind retain uncertain history. A lost successful reply cannot satisfy the
+all-member check, and a later expiry cannot erase either uncertainty or confirmed
+success. Exact replay confirms without replaying metadata mutations.
+
+Once the original cohort confirms the exact terminal, a consuming handoff derives
+terminal work from that retained command and preserves the original route,
+complete submission and journals in the existing terminal owner. It drops only
+resolved predecessor/snapshot bookkeeping. Each applied member retains exact
+published object references and resource responsibilities. No handoff or Drop
+deletes payload, releases reservations, removes the pending slot or retires a
+staging owner. There is no schema/wire change or new transaction/fsync protocol.
+
+Tests cover empty/nonempty streams and all versioning modes, exact per-member
+objects/references/resources, witness-first ordering, foreign sections, damaged
+scope/side indexes, original cutoff preservation, lost marker/apply replies,
+unwind, non-mutating replay and all-member-only terminal transfer. Compiler probes
+cover consuming/non-Clone ownership, inaccessible sender/custody, failure recovery
+and absent deadline-renewal parameters. These fixtures are metadata-only, not
+payload decryption or live-request evidence.
+
+Validation: all 22 focused terminal/publication and compiler API tests passed.
+Formatting, all-target/all-feature Clippy with warnings denied, the storage
+boundary checker and `git diff --check` passed. The full Nextest suite passed all
+11,126 tests (6 skipped) in 918.683 seconds. Logs:
+`/tmp/argmin-stream-put-publication-focused.log`,
+`/tmp/argmin-stream-put-publication-clippy-final.log`, and
+`/tmp/argmin-stream-put-publication-full.log`.
+
+Next: connect streamed-PUT reservation release and exact slot retirement through
+this terminal owner, then remote streamed PUT/UploadPart and coordinated live
+selection/autonomous cleanup. Checkpoint transfer remains independent and is not
+an activation prerequisite.
+
+### Candidate embedded streamed-PUT terminal release and retirement
+
+All-member publication now returns a narrow streamed-PUT terminal holder rather
+than exposing the generic terminal owner. Its only production effects are exact
+creation-reservation release and pending-slot retirement through the original
+admitted embedded section. Neither method accepts a proof, command, callback or
+replacement deadline. No conversion extracts the generic owner or resets sender
+history. The shared terminal protocol supplies the original monotonic/portable
+cutoffs and keeps independent release and retirement observations.
+
+Release targets the exact `put-object-stream-create` proof from the authenticated
+terminal command, at its bucket PG and captured epoch. An independent same-bucket
+reservation remains untouched. A failed, interrupted or lost-successful release
+remains Unconfirmed and cannot authorize retirement; exact absence retry can
+confirm release. Published object references and retained resource responsibility
+remain intact on every object-PG member.
+
+The existing slot-removal transaction validates complete identity, scope, side
+indexes and applied evidence together with the retained streamed-PUT owner,
+manifest/resources and any independent displaced reclaim custody. It checks the
+original cutoff beside DELETE and COMMIT. A lost retirement reply preserves
+Unconfirmed; retry of an absent slot still requires exact retained custody.
+Confirmed retirement is historical evidence and never redispatches against a
+successor. No terminal effect or Drop deletes shards, acknowledgements, objects,
+reclaim roots or staging owners. There is no added schema, wire format or ordinary
+path transaction/fsync; this connects the existing release/retirement protocol.
+
+Coverage includes empty/nonempty streams and all versioning modes, exact-proof
+release with a same-bucket canary, release failure/unwind/lost reply, retirement
+failure/unwind before deletion/commit and after commit, independently shorter
+terminal-cutoff expiry, crossed-section non-mutation, corrupted owner rejection
+with present/absent slots, and retained standard/multipart overwrite roots and
+owners. Compiler probes pin private terminal custody, non-Clone ownership,
+closed effect methods and no deadline renewal or remote reinterpretation.
+These are metadata-only fixtures, not physical readback or live-request evidence.
+Validation: all 28 focused terminal/retirement and compiler API tests passed.
+The first focused run exposed two new-test expectation errors (the carried
+stream-creation proof uses `ReleaseCommandProof`, and the outer error Display
+redacts its cause); corrected assertions independently pin the exact creation
+proof and typed lost-reply error. Formatting, all-target/all-feature Clippy with
+warnings denied, the storage boundary checker and `git diff --check` passed.
+The full Nextest suite passed all 11,133 tests (6 skipped) in 934.709 seconds.
+Logs: `/tmp/argmin-stream-put-retirement-focused-2.log`,
+`/tmp/argmin-stream-put-retirement-clippy-final.log`, and
+`/tmp/argmin-stream-put-retirement-full.log`.
+
+The response-projection step is recorded below; bounded owner-driver integration
+remains open.
+
+### Candidate embedded streamed-PUT terminal response
+
+The narrow terminal holder now consumes into the ordinary streamed-PUT response
+only after exact creation-reservation release and pending-slot retirement are
+confirmed. It validates the original embedded section, route domain, monotonic
+work deadline and captured absolute portable cutoff. Failure returns the same
+non-Clone terminal holder with both observations intact; it does not reconstruct
+custody, renew authority or perform cleanup. The response is a no-effect step and
+adds no schema, wire format, transaction or fsync.
+
+The response projects version, committed encryption, tags, size, storage-generated
+timestamp and displaced generation from the exact authenticated command retained
+by the publication holder. It does not reload a potentially newer object row or
+accept an independently decoded equivalent context. Direct PUT and streamed PUT
+remain separately classified. The candidate returns
+`FinalizeStreamPutOutcome<()>`: this closes storage's committed-field projection,
+not the frontend's logical preparation value. The future owner driver must retain
+that value separately rather than fabricate it from later metadata.
+
+Coverage pins unresolved/lost-reply release and retirement, non-regressing
+confirmation on projection failure, foreign sections, original-cutoff expiry,
+detached equivalent contexts, both crossed publisher classes, empty/nonempty
+streams in all versioning modes, and exact standard/multipart displaced
+generations. A later object-row timestamp mutation proves projection uses the
+retained command rather than current metadata. Every projection test checks
+non-mutation; compiler probes pin consuming success, private non-Clone failure
+custody and no caller-selected deadline. These are metadata-only fixtures, not
+physical readback or live frontend evidence.
+
+Validation: all 31 focused streamed-PUT/direct-result and compiler API tests
+passed in 116.479 seconds. Formatting, all-target/all-feature Clippy with warnings
+denied, the storage boundary checker and `git diff --check` passed. The full
+Nextest suite passed all 11,138 tests (6 skipped) in 935.937 seconds.
+Logs: `/tmp/argmin-stream-put-outcome-focused.log`,
+`/tmp/argmin-stream-put-outcome-clippy-final.log`, and
+`/tmp/argmin-stream-put-outcome-full.log`.
+
+The bounded prepared-command driver is recorded below. Contender/reinspection
+integration and remote streamed PUT/UploadPart remain open.
+
+### Candidate bounded embedded streamed-PUT terminal driver
+
+The prepared streamed-PUT command can now consume through installation,
+publication, witness-first/all-member apply, exact reservation release, pending
+slot retirement and response projection in one bounded pass. The driver retains
+the frontend's logical preparation value alongside its current owning phase;
+success returns that same value with the exact committed response fields. It
+does not invoke a preparation callback or reread current metadata to invent a
+response. This is the prepared-command finish step, not yet the outer request's
+condition/reinspection or contender-drain loop.
+
+Each invocation attempts installation, marker publication, each original member,
+release and retirement at most once, skipping already-confirmed work. The only
+iteration is over the finite original acting set, ordered witness, primary, then
+remaining members. There is no internal retry or contender adoption. The first
+error returns an opaque non-Clone failure owning the same phase and logical
+value, including uncertain installation/publication/application or terminal
+observations. Retry accepts only an admitted section, never replacement command,
+payload, value, cohort or deadline. Original monotonic and absolute portable
+cutoffs remain in the lower owning protocol and are rechecked at every effect
+and final SQL boundary; this driver creates no fresh work budget. Its embedded
+cohort is preflighted before installation, and every later phase revalidates the
+original section. Drop performs no reservation or physical cleanup.
+
+Coverage includes empty/nonempty completion with logical-value identity and
+exact response assertions; first-error stopping and exact retry across phase
+boundaries; lost installation, marker, primary-apply and retirement replies;
+witness-before-primary ordering and skipping confirmed work; foreign-section
+and immutable-cutoff rejection without mutation; and inert failure Drop.
+Compiler probes enforce consuming entry, private phase/value custody, non-Clone
+failure and absence of reset/deadline-renewal adapters. These remain
+metadata-only candidate fixtures, not live frontend or physical readback tests.
+No schema, wire format or ordinary-path fsync was added.
+
+Validation: all 36 focused streamed-PUT and compiler API tests passed in
+120.215 seconds. The initial focused run caught a new-test assertion that tried
+to match the deliberately redacted bucket-release diagnostic; it now pins the
+typed underlying cause. Formatting, all-target/all-feature Clippy with warnings
+denied, the storage boundary checker and `git diff --check` passed. The full
+Nextest suite passed all 11,144 tests (6 skipped) in 939.840 seconds.
+Logs: `/tmp/argmin-stream-put-finish-focused-final.log`,
+`/tmp/argmin-stream-put-finish-clippy-final.log`, and
+`/tmp/argmin-stream-put-finish-full.log`.
+
+The unaccepted reinspection handoff is recorded below. One-contender drain
+integration, remote streamed PUT/UploadPart, and coordinated live selection and
+autonomous cleanup remain open.
+
+### Candidate streamed-PUT unaccepted reinspection
+
+A terminal submission can now consume into an opaque reinspection owner only
+when its observation is `NoAcceptanceObserved`. `Unconfirmed` and `Installed`
+return the same submission unchanged; they cannot discard a possibly accepted
+command or detach its history. The bounded finish driver's corresponding
+transition is restricted to that unaccepted installation phase. It discards the
+old logical preparation value on successful transition, forcing the caller to
+make a fresh request decision from newly loaded facts rather than carrying a
+stale successful condition result into the response. Rejected transitions retain
+both value and original phase.
+
+The reinspection owner contains the old snapshot privately but exposes no
+terminal constructor, raw window, command, logical value or caller-selected
+session evidence. Its only progress operation reconfirms the settled primary/
+witness prefix through the existing bounded read-only validator and loads a new
+finalization snapshot using the original captured complete session and generation
+as comparison evidence. The descriptor, session identity, generation, physical
+grant, route domain and monotonic/portable cutoffs do not change. Failure retains
+the owner for same-authority retry; no stale snapshot becomes externally usable.
+Success returns a fresh preparation snapshot with current ETag/displacement facts.
+
+A pending contender remains a barrier: this step does not publish, apply,
+abandon or remove it. It is the prerequisite for one-contender integration, not
+that integration itself. Tests use an owner-local coherent object replacement
+and an independently applied prefix-advancing command to exercise winner
+reinspection; they do not claim to drain the winner through the new driver.
+
+Coverage pins unaccepted/uncertain/installed transitions; retained original
+history and deadlines; standard/multipart winner facts and later command index;
+pending-slot non-mutation; complete-session substitution rejection; foreign
+sections and a shortened confirmation cutoff while section authority is still
+valid; and logical-value destruction only on the allowed transition. Compiler
+probes reject stale preparation, detached snapshot/owner access, reuse and
+deadline renewal. These are metadata-only candidate tests. No schema, wire
+format, additional ordinary-path transaction/fsync or live selector changed.
+
+Validation: all 12 focused reinspection/finish and compiler API tests passed in
+118.183 seconds. Formatting, all-target/all-feature Clippy with warnings denied,
+the storage boundary checker and `git diff --check` passed. The full Nextest
+suite passed all 11,149 tests (6 skipped) in 942.565 seconds.
+Logs: `/tmp/argmin-stream-put-reinspection-focused.log`,
+`/tmp/argmin-stream-put-reinspection-clippy-final.log`, and
+`/tmp/argmin-stream-put-reinspection-full.log`.
+
+The first quiescent one-contender handoff is recorded below. Broader contender
+classes and the outer request loop remain open.
+
+### Candidate streamed-PUT quiescent contender handoff
+
+Unaccepted reinspection custody can now inspect one exact current-epoch pending
+command under the original admitted embedded primary section. Inspection checks
+the waiting stream's durable owner/window, original session and generation,
+then the complete slot and indexes; it rejects the still-pending predecessor.
+The two read snapshots remain inside the same primary serialization section.
+No epoch-filtered absence is treated as a clear slot. Capture retains both the
+waiting stream and complete contender evidence without exposing either as an
+independent command, route or physical grant.
+
+The first connected class is exactly `TerminalSlotWork::Quiescent`: terminal
+work that requires no proof release, payload deletion or reclaim handoff (proofs
+that must remain with a stream stay retained). Every other class fails before
+publication rather than inferring eligibility from an empty payload vector.
+This is not yet full streamed-PUT contender support. Each call attempts at most
+one marker, each original member once in witness/primary/remaining order, and
+the exact slot retirement. The first error returns the same owning phase and
+history. Sender construction inherits both captured cutoffs; retries cannot
+renew authority, replace the original cohort or adopt another command. Drop
+does not clean payload or release the waiting stream's generation reservation.
+
+Successful retirement, or an observed clear slot, returns a distinct
+reinspection-only type. It has no contender-capture or terminal-preparation
+method. A successor installed before reinspection remains a barrier, not a
+second drain. Only fresh primary/witness/session reinspection returns logical
+facts usable for a new terminal preparation. The outer request loop's fresh
+condition evaluation remains a separate integration gate.
+
+Coverage uses real complete `ReserveObjectVersion` contenders on a five-member
+cohort, empty/nonempty waiting streams, clear-slot non-mutation, lost marker/
+apply/retirement replies, exact retry, a later successor barrier, explicit
+payload-terminal rejection, changed waiting-session rejection, foreign section,
+short original confirmation cutoff and damaged slot scope. Tests assert retained
+stream owners and generation reservations. Compiler probes pin consuming capture,
+private phase/custody, no renewal and mandatory reinspection before another
+capture/preparation. These are metadata-only fixtures, not physical readback or
+live frontend evidence. No durable-format, ordinary-path fsync or live selector
+changed.
+
+Initial focused validation passed all 10 contender/reinspection/window API
+tests. The first full run exposed a separate embedded-publication compiler
+fixture missing the new `capture_contender_in_store` stub (E0599 in its positive
+compile probe): 8,055 passed, one failed and 3,098 were not run. That fixture is
+updated. This was a fixture integration error in this slice, not an ignored or
+retried runtime failure.
+
+Final validation: all 11 focused contender/reinspection and both compiler API
+tests passed in 120.817 seconds. Formatting, all-target/all-feature Clippy with
+warnings denied, the storage boundary checker and `git diff --check` passed.
+The fresh full Nextest suite passed all 11,154 tests (6 skipped) in 944.485 seconds.
+Logs: `/tmp/argmin-stream-put-contender-focused-final.log`,
+`/tmp/argmin-stream-put-contender-clippy-final.log`,
+`/tmp/argmin-stream-put-contender-boundaries.log`, and
+`/tmp/argmin-stream-put-contender-full-final.log`. The initial failed full run is
+retained separately at `/tmp/argmin-stream-put-contender-full.log`.
+
+The reservation-only extension is recorded below. Payload/reference-custody
+families remain separate integration work.
+
+### Candidate streamed-PUT reservation-only contender handoff
+
+The same one-contender owner now admits exactly `TerminalSlotWork::ReservationOnly`
+alongside `Quiescent`. This connects multipart initiation and object-metadata
+updates, not arbitrary commands with an empty payload vector. Other terminal
+families still reject before publication. No source-finalizer proof or physical
+cleanup authority is inferred or extracted from the waiting stream.
+
+After witness/primary/remaining application is confirmed, the existing terminal
+holder releases only the captured contender's exact command proof. Slot retirement
+follows only confirmed release. A release failure returns the same terminal phase,
+including its `Unconfirmed` observation and typed cause. Lost release replies retry
+that same proof; confirmed release is skipped after a later retirement failure.
+Both original local and portable publication cutoffs reach release; the owner
+cannot renew either cutoff or choose a replacement command. Successful retirement
+still returns only mandatory winner-reinspection custody, not another drain or
+stale terminal preparation. No ordinary-path fsync, durable format or live selector
+changes.
+
+Metadata-only regressions cover both command families with a waiting streamed PUT
+on the same key and five-member cohort. Exact reservation canaries distinguish the
+contender, waiting stream and an independent proof. The matrix covers SQL release
+failure, lost release reply, retirement failure, partial apply followed by inert
+Drop, and expiry after all-member apply but before release while the original
+section/physical window remain valid. Assertions retain the waiting session,
+owner and generation, prove the contender's metadata is visible, and require
+fresh reinspection. These are not encrypted-payload readback or live frontend
+tests.
+
+Validation: all eight focused contender tests passed in 6.999 seconds, and both
+compiler API tests passed in 119.038 seconds. Formatting, all-target/all-feature
+Clippy with warnings denied, the storage boundary checker and `git diff --check`
+passed. The full Nextest suite passed all 11,157 tests (6 skipped) in 937.208
+seconds. Logs: `/tmp/argmin-stream-put-reservation-focused-2.log`,
+`/tmp/argmin-stream-put-reservation-api.log`,
+`/tmp/argmin-stream-put-reservation-clippy-final.log`,
+`/tmp/argmin-stream-put-reservation-boundaries.log`, and
+`/tmp/argmin-stream-put-reservation-full.log`.
+
+The first payload/reference-custody extension is recorded below.
+
+### Candidate streamed-PUT deletion contender handoff
+
+The one-contender path now also admits `TerminalSlotWork::ObjectDeletion`.
+Current/explicit-version deletion and delete-marker commands use the existing
+complete-command fanout, exact proof release and transactional retirement
+validation. Deletion transfers payload protection to durable reclaim references;
+this drain neither deletes shards nor retires staging owners. The receiver
+validates exact displaced ownership and reclaim custody before removing the
+pending slot, even when the command proof has already been released. Marker-only
+publication does not invent a reclaim obligation for an undisplaced version.
+
+Success still yields only winner-reinspection custody. The original section,
+cohort and immutable cutoffs remain binding; failure retains the exact command
+and monotonic release/retirement observations. No format, ordinary-path fsync,
+physical deletion or live selector changes.
+
+Metadata-only integration tests cover standard and multipart predecessor payloads
+with a distinct waiting streamed PUT on the same object: current deletion,
+explicit null-version deletion, null-marker replacement and numbered-marker
+publication. All five replicas must retain the exact expected root and owner
+references (or the unchanged object references for an undisplacing marker),
+while the waiting session/owner/generation and its bucket proof survive. Lost
+release replies converge without repeating a confirmed mutation. Separate
+regressions pause after release, remove a reclaim root or the displaced owner's
+reference, and require retirement rejection with unchanged pending custody,
+reservations and waiting owner; Drop performs no hidden retry. These tests do
+not claim physical payload readback or autonomous reclaim convergence.
+
+Validation: all 10 focused contender tests passed in 14.927 seconds. Formatting,
+all-target/all-feature Clippy with warnings denied, the storage boundary checker
+and `git diff --check` passed. The full Nextest suite passed all 11,159 tests
+(6 skipped) in 936.011 seconds, including the compiler API probes.
+Logs: `/tmp/argmin-stream-put-deletion-focused.log`,
+`/tmp/argmin-stream-put-deletion-clippy-final.log`,
+`/tmp/argmin-stream-put-deletion-boundaries.log`, and
+`/tmp/argmin-stream-put-deletion-full.log`.
+
+The standard-object publication extension is recorded below.
+
+### Candidate streamed-PUT standard-object contender handoff
+
+The existing one-contender path now admits `DirectPutPublication` and
+`StreamPutPublication`. Both continue through exact all-member apply, the
+contender's command-proof release and the existing custody-checked retirement
+transaction. Selected object references and independent displaced reclaim
+references must survive; release alone cannot retire a damaged slot. The waiting
+stream keeps its own session, generation reservation, proof and cleanup owner.
+No physical deletion, durable-owner retirement, authority renewal or live
+selection is added. Multipart and abort terminal classes remain gated.
+
+Metadata-only tests introduce independent same-key Direct PUT and streamed-PUT
+attempts using complete introduction/append application, with distinct session,
+generation and reservation identities. They cover fresh publication, standard
+and multipart overwrites, empty streams and multi-segment streams. Every replica
+must retain the exact selected manifest and published owner, plus any displaced
+root and reclaim-bound owner. Lost release replies converge through the same
+terminal holder without another bucket mutation. Fresh reinspection must observe
+the winner's ETag, and a subsequent waiting-stream preparation must name that
+winner's generation in its new displacement root. Preparation does not apply it.
+
+Separate tests stop retirement after confirmed release, remove either a selected
+reference or displaced multipart root, and require exact retry to reject without
+retiring the slot or changing waiting custody; Drop performs no hidden cleanup.
+The remaining-class rejection canary now uses an ordinary stream abort, since
+standard-object publication is intentionally supported. These tests do not claim
+encrypted payload readback or live frontend activation.
+
+Validation: all **12** focused contender tests passed in **13.846s**. Formatting,
+strict all-target/all-feature Clippy, the storage boundary checker and diff checks
+passed. Full workspace Nextest passed all **11,161** tests (**10** slow,
+**6** existing skips) in **944.669s**. No failed test was retried. The initial
+focused build caught two test-only API spelling errors (`ObjectEtag::format`
+and matching the reclaim enum for its generation); these were corrected before
+the successful focused run. This slice remains uncommitted with the preceding
+reviewed candidate integration.
+
+Logs: `/tmp/argmin-stream-put-object-focused-2.log`,
+`/tmp/argmin-stream-put-object-clippy.log`,
+`/tmp/argmin-stream-put-object-boundaries.log`, and
+`/tmp/argmin-stream-put-object-full.log`.
+
+The part-publication extension is recorded below.
+
+### Candidate streamed-PUT part-publication contender handoff
+
+The waiting streamed-PUT contender path now admits `FirstPartPublication` and
+`PartReplacementPublication`. It uses the same finite all-member application,
+exact finalization-proof release and custody-checked pending-slot retirement as
+the existing terminal handoff. Replacement does not delete displaced shards:
+the old part's exact owner becomes `Retiring(PublishedUnreferenced)`, retaining
+all physical windows and resource obligations. Neither successful release nor
+an empty manifest substitutes for that durable custody. The waiting stream's
+session, generation, proof and owner remain independent and unchanged.
+
+Metadata-only fixtures create a same-key MPU with provisional encryption, then
+introduce and append independent part attempts through complete application.
+They cover empty and multi-segment first parts, empty-to-populated,
+populated-to-empty and populated-to-populated replacements. All replicas must
+retain the exact selected part/segments, published owner and displaced owner.
+Lost finalizer-release replies retain uncertainty and retry without a second
+bucket mutation. Mandatory reinspection observes the unchanged current-object
+ETag; subsequent waiting-PUT preparation still displaces that original object,
+not the newly published part. No payload encryption/readback is claimed.
+
+Separate corruption cases stop after confirmed release, then remove a selected
+reference or a displaced window, including an empty displaced part's sole future
+window. Retry must leave the pending slot and waiting-stream custody intact;
+Drop performs no hidden retry or deletion. The ordinary-abort rejection canary
+continues to pin the remaining terminal-class gate. No protocol/schema change,
+extra fsync, autonomous physical cleanup or live frontend selection is added.
+
+Validation: all **14** focused contender tests passed in **14.230s**. Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,163** tests (**10** slow, **6** existing
+skips) in **943.061s**. No failed test was retried. The initial focused build
+caught a test-only private-field access; the fixture now uses the existing
+`CreateMultipartUploadCommand::upload()` accessor. After focused validation,
+redundant clone-to-clone assertions were removed; the full durable-owner equality
+continues to pin retained windows/resources and passed in the full run.
+This slice remains uncommitted with the preceding reviewed candidate integration.
+
+Logs: `/tmp/argmin-stream-put-part-focused-2.log`,
+`/tmp/argmin-stream-put-part-clippy-final.log`,
+`/tmp/argmin-stream-put-part-boundaries.log`, and
+`/tmp/argmin-stream-put-part-full.log`.
+
+The UploadPart creation extension is recorded below.
+
+### Candidate streamed-PUT UploadPart creation contender handoff
+
+The one-contender path now admits described `UploadPartCreation` commands.
+Unlike streamed-PUT creation, UploadPart creation releases its exact bucket
+creation reservation after all-member application. Its active session, generation
+reservation, initial physical window and cleanup owner remain durable. The owner
+retains the creation proof's release responsibility; a successful release is not
+permission to remove that owner. Existing transactional retirement checks require
+the command-bound initial window, subject, creation proof and generation fence.
+
+Metadata-only tests introduce an independent same-key MPU and part session while
+the streamed PUT waits. A witness-only application failure must leave all bucket
+proofs intact. Lost release replies and post-release retirement failures preserve
+their distinct observations and converge without duplicate bucket mutation.
+All five members must retain the exact new session and owner; the waiting
+stream's generation, session, proof and owner survive. The resulting owner is
+reinspection-only, and fresh preparation sees no current object created by the
+part-session command. No payload readback or physical deletion is claimed.
+
+Separate cases stop after confirmed release and then remove the new cleanup
+owner or its initial window, or cross its retained creation token. Retirement
+retry rejects without changing the slot, bucket records or waiting custody;
+Drop performs no hidden retry. The remaining whole-MPU/abort classes still reject
+before publication. No protocol/schema change, additional fsync, autonomous
+cleanup or live selection is added.
+
+Validation: all **16** focused contender tests passed in **14.390s**. Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,165** tests (**10** slow, **6** existing
+skips) in **940.580s**. The initial build caught a test-only import path, corrected
+to the existing crate re-export. The next focused run passed 14 tests and failed
+the two new tests during fixture setup: their descriptive session label encoded
+to 48 bytes, exceeding the fixed session-ID length. Shortening that label fixed
+the construction error before the successful focused and full runs; no runtime
+assertion was weakened. This slice remains uncommitted with the preceding
+reviewed candidate integration.
+
+Logs: `/tmp/argmin-stream-put-creation-focused-3.log`,
+`/tmp/argmin-stream-put-creation-clippy.log`,
+`/tmp/argmin-stream-put-creation-boundaries.log`, and
+`/tmp/argmin-stream-put-creation-full.log`.
+
+The MPU completion extension is recorded below.
+
+### Candidate streamed-PUT multipart-completion contender handoff
+
+The streamed-PUT one-contender path now admits `MultipartCompletion`. The existing
+all-member application and exact completion-proof release feed the shared
+custody-checked retirement transaction. Selected part owners retain their
+completed-object references; omitted parts retain unreferenced cleanup ownership;
+active part sessions retain closed unpublished cleanup ownership; independently
+displaced standard/multipart objects retain their exact reclaim roots and owners.
+Already-closed attempts remain unchanged. The waiting streamed PUT retains its
+own session, generation reservation, proof and cleanup owner throughout.
+
+Metadata-only tests cover zero- and two-segment parts with fresh publication,
+standard overwrite and multipart overwrite. Each MPU has two selected parts, an
+omitted part, an active replacement of a selected part, an empty active session
+and an already-closed attempt. Their generations are independent. The current
+MPU upload ID is distinct from the historical multipart predecessor. All five
+replicas must contain the exact completion manifest and retained owner states.
+Lost completion-release replies converge through the same holder without another
+bucket mutation. Mandatory winner reinspection observes the completed ETag, and
+the waiting PUT's subsequent preparation builds the exact completed MPU reclaim
+manifest. That preparation is not applied.
+
+Post-release corruption cases independently remove a selected reference, omitted
+window, active-session window or displaced reclaim root. Each retry must reject
+without retiring the pending slot or changing bucket records/waiting custody;
+Drop has no hidden effects. These fixtures make no ciphertext/readback claim.
+No physical cleanup, schema/protocol change, extra fsync or live selection is
+added; abort contender classes remain gated.
+
+Validation: all **18** focused contender tests passed in **15.642s**. Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,167** tests (**10** slow, **6** existing
+skips) in **954.411s**. The initial focused build caught an incorrect test-helper
+name, corrected to `multipart_upload_id`; no test failure or weakened assertion
+was involved. This slice remains uncommitted with the preceding reviewed
+candidate integration.
+
+Logs: `/tmp/argmin-stream-put-completion-focused-2.log`,
+`/tmp/argmin-stream-put-completion-clippy.log`,
+`/tmp/argmin-stream-put-completion-boundaries.log`, and
+`/tmp/argmin-stream-put-completion-full.log`.
+
+The ordinary stream-abort extension is recorded below.
+
+### Candidate streamed-PUT stream-abort contender handoff
+
+The one-contender driver now admits ordinary `StreamAbort`. All-member apply
+closes the exact PUT or UploadPart session while preserving its unpublished
+cleanup owner, selected and unused windows, and resource-release responsibilities.
+PUT abort releases its exact stream-creation proof before retirement; UploadPart
+abort has no command proof to release. The shared retirement transaction still
+requires the complete retained owner, including the unused future window.
+No physical deletion or staging-owner removal is added.
+
+Metadata-only regressions cover independent PUT and UploadPart sessions with zero
+or two appended segments. They compare exact closed owners on all five replicas,
+confirm session/segment/generation removal, retain the enclosing MPU, and verify
+the waiting stream's independent owner and reservation. A lost PUT release reply
+must be confirmed without a second bucket mutation. UploadPart abort must never
+enter command-proof release. Removing the unused window after apply/release must
+prevent retirement without changing the waiting owner, bucket records or slot;
+Drop has no hidden effects.
+
+A separate contender aborts the waiting PUT itself. It must converge and retain
+the closed cleanup owner, but mandatory reinspection and its retry must reject
+without reviving the session or preparing another publication. This preserves
+ephemeral client-session semantics rather than requiring session survival.
+Whole-MPU abort remains a before-effects rejection canary; source-bound
+abandonment is also still gated. These fixtures make no payload/readback claim.
+There is no schema, wire-format, fsync or live-selector change.
+
+Validation: all **21** focused contender tests passed in **15.908s**. Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,170** tests (**11** slow, **6** existing
+skips) in **951.773s**, including the final same-session proof-release canary.
+The initial focused run passed 20 tests and failed the
+new ordinary-abort matrix at a proof-accessor unwrap. Its fixture incorrectly used
+the primary-command-proof accessor, which deliberately excludes stream-creation
+release proofs. The fixture now seeds and observes the abort's exact creation
+proof independently; the release and non-mutation assertions are retained.
+This slice remains uncommitted with the preceding reviewed candidate integration.
+
+Logs: `/tmp/argmin-stream-put-abort-focused-2.log`,
+`/tmp/argmin-stream-put-abort-clippy.log`,
+`/tmp/argmin-stream-put-abort-boundaries.log`, and
+`/tmp/argmin-stream-put-abort-full.log`.
+
+The whole-MPU abort extension is recorded below.
+
+### Candidate streamed-PUT whole-MPU abort contender handoff
+
+The embedded one-contender driver now admits `MultipartAbort`. It reuses the
+all-member application, exact abort-proof release and custody-checked retirement
+transaction. Published parts become unreferenced retiring owners, active sessions
+become unpublished retiring owners, and already-closed attempts remain unchanged.
+Their windows and resource responsibilities survive removal of the upload,
+manifests, sessions and generation reservations. The independent waiting PUT
+retains its session, owner and proof, then must reinspect before another terminal
+preparation. No physical cleanup or owner removal is added.
+
+Metadata-only tests cover a completely empty upload and uploads with zero- or
+two-segment parts. The latter contain three published parts, an active replacement,
+an empty active session and an already-closed attempt, all on independent
+generations. Exact owner states are checked on all five replicas; the upload
+keeps provisional MPU encryption until abort, and no object winner is invented.
+Lost proof-release replies require exact confirmation without a second bucket
+mutation. A lost witness-apply reply leaves other replicas unchanged and prevents
+early release; retry converges that same command. A lost retirement reply retains
+confirmed release and converges without releasing again.
+
+After release, independently removing a published payload/unused window, active
+payload/unused window, empty active window or previously closed window must block
+retirement, leaving the slot, waiting owner and bucket records unchanged. The
+remaining gate canary installs a real source-bound abandoned-finalizer cleanup
+and requires rejection before any contender effects. Existing completion tests
+share only the owner-local attempt setup; they still assert their own complete
+selected/omitted manifests and terminal outcomes.
+
+There is no schema, protocol, fsync or live-selector change. These tests make no
+payload/readback claim. All **24** focused contender tests passed in **16.532s**;
+formatting, strict all-target/all-feature Clippy, boundary and diff checks passed.
+Full workspace Nextest passed all **11,173** tests (**10** slow, **6** existing
+skips) in **949.186s**. The first focused build caught
+test-only macro scope and nonexistent raw-context-accessor errors, corrected
+without widening production APIs. The next run passed 23 tests and rejected the
+new gate fixture before its assertion because it paired a second admission with
+the original held section. The fixture helper now lends that original admission
+to the abandonment setup; no admission check was relaxed.
+
+This slice remains uncommitted with the preceding reviewed candidate integration.
+Logs: `/tmp/argmin-stream-put-mpu-abort-focused-3.log`,
+`/tmp/argmin-stream-put-mpu-abort-clippy.log`,
+`/tmp/argmin-stream-put-mpu-abort-boundaries.log`, and
+`/tmp/argmin-stream-put-mpu-abort-full.log`.
+
+The source-bound finalizer extension is recorded below.
+
+### Candidate streamed-PUT source-bound finalizer contender handoff
+
+The one-contender driver now admits `AbandonedPart`. It retains the complete
+source-bearing cleanup through all-member application, then selects the retained
+finalizer release path from the authenticated terminal work. Ordinary command
+proof absence is not interpreted as release completion. Errors preserve that
+independent observation, including an ambiguous release reply; a confirmed
+release is not repeated after retirement failure. The same receiver-side source,
+tombstone, manifest and resource-custody checks still precede exact slot removal.
+
+Metadata-only tests cover empty and two-segment attempts, both unpublished and
+already published by a competing finalizer. The latter uses a separately
+identified abandoned finalizer proof while retaining the winner's exact part,
+references, original proof and encryption metadata. The former closes the session
+but retains every window and both creation/finalization duties. Tests compare
+complete owners across all five replicas, retain the waiting PUT's independent
+generation and proof, and require fresh reinspection before another preparation.
+No object winner is invented by part cleanup.
+
+Lost witness-apply replies prevent early release; a pre-release failure reports
+the retained proof as unattempted rather than not-required. Lost release and
+retirement replies converge through the same holder without another release
+mutation. Post-release removal of empty/populated unused windows or the exact
+finalizer proof, and corruption of payload window/reference identity, block
+retirement without hidden Drop effects or mutation of the waiting owner, bucket
+records or pending slot. The previous source-bound gate canary is replaced by
+these positive convergence and negative custody tests.
+
+There is no physical cleanup, staging-owner removal, schema/protocol change,
+extra fsync or live-selector change. These fixtures make no payload/readback
+claim. All **26** focused contender tests passed in **17.739s**; formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,175** tests (**10** slow, **6** existing
+skips) in **945.456s**. The initial focused run used an already-built
+fixture with a 32-byte corruption hash and failed SQLite's 16-byte hash constraint;
+the fixture now uses the actual hash width and window-index column.
+
+This slice remains uncommitted with the preceding reviewed candidate integration.
+Logs: `/tmp/argmin-stream-put-finalizer-focused-2.log`,
+`/tmp/argmin-stream-put-finalizer-clippy.log`,
+`/tmp/argmin-stream-put-finalizer-boundaries.log`, and
+`/tmp/argmin-stream-put-finalizer-full.log`.
+
+The bounded outer streamed-PUT request loop follows below. Remote streamed PUT, UploadPart and coordinated live
+selection/autonomous cleanup remain open. Checkpoint transfer remains independent,
+not a prerequisite.
+
+### Candidate embedded streamed-PUT outer request driver
+
+The candidate now has a consuming, bounded outer driver. It retains the logical
+callback with the exact waiting window/session or terminal failure, and copies
+the original confirmed monotonic and portable wall cutoffs solely for checking
+the outer iteration. It does not start another timeout or acquire replacement
+authority. Lower operations continue checking their admitted section and final
+effect fences. There is no internal retry, sleep or all-command drain loop.
+
+An advance captures at most one contender. Completion yields the original
+request in a reinspection-only state, not successful PUT output. The following
+advance must reconfirm the settled prefix and load the exact original session
+before invoking the callback with fresh logical facts and its storage-owned
+encryption subject. A successor slot blocks this barrier even on repeated retry;
+it cannot silently select another contender. The callback returns the commit
+input, matching committed encryption evidence and logical response value. Terminal
+construction revalidates these under the existing mutation boundary.
+
+Failures keep the request and typed lower cause. Request-decision errors are not
+remapped into storage errors. A terminal failure may discard its logical value
+only through the existing definitive-nonacceptance handoff; uncertain or installed
+commands keep their exact phase and response value and never rerun the callback.
+Finishing publication still requires all-member confirmation, reservation release
+and exact slot retirement. There is no physical cleanup, owner retirement,
+schema/protocol change, new fsync or live-selector change.
+
+Metadata-only regressions cover ordinary success, definitive pre-install failure,
+lost installation/marker/apply/retirement replies, release failure, a lost
+contender-apply reply, mandatory yield and successor barriers, winner-driven
+precondition rejection, and expiration of the original shorter cutoff while the
+underlying section remains valid. Compiler probes cover consuming advancement,
+private state, non-cloneability and no retry-time deadline replacement. These are
+not payload-readback or frontend activation claims.
+
+All **31** focused request/contender tests passed in **18.289s**. Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,180** tests (**10** slow, **6** existing
+skips) in **947.562s**, including the compiler API-shape probes. Logs:
+`/tmp/argmin-stream-put-request-focused.log`,
+`/tmp/argmin-stream-put-request-clippy.log`,
+`/tmp/argmin-stream-put-request-boundaries.log`, and
+`/tmp/argmin-stream-put-request-full.log`.
+
+This slice remains uncommitted with the preceding reviewed candidate integration.
+Remote streamed-PUT snapshot framing follows below; its admitted receiver and
+owning sender, terminal integration, UploadPart and coordinated live selection/autonomous cleanup remain open.
+Checkpoint transfer remains an independent follow-up, not an activation dependency.
+
+### Candidate remote streamed-PUT snapshot framing
+
+The first remote slice adds an unselected, read-only SPSQ/SPSR V1 codec. Requests
+carry the original route and absolute cutoff, window descriptor, settled-prefix
+state, complete expected PUT session and reserved generation. Replies bind the
+SHA-256 of every request byte and reuse the existing finalization snapshot
+grammar. Both response directions require the captured stable session and
+generation; a matching digest cannot excuse substituted encryption, allocator,
+cleanup deadline, incarnation, object/session labels or crossed staged-segment
+subjects. Request validation rejects UploadPart/non-InProgress sessions, crossed
+or empty prefix state and zero cutoffs. Proof-lease refresh retains the same
+stable-identity comparison as embedded finalization.
+
+This slice introduced framing only, not a new route or snapshot authority. It did
+not inspect durable state, allocate IDs, mint an encryption subject, mutate SQLite
+or dispatch an RPC. No message kind was assigned or existing discriminator
+overloaded. The receiver below must prove Active-primary admission, the held original section,
+exact durable descriptor/session/generation and unchanged settled prefix, while
+intersecting its captured route fence with the immutable wire cutoff. The consuming
+sender must bind the original remote session identity and retain custody on every
+failure. Those requirements are not satisfied merely by decoding this carrier.
+
+Tests freeze independent complete request/reply literals with descriptor V1,
+canonical state V10 and SSE-S3 V5. They cover independent request-field crossings,
+malicious replies with the correct request digest, target/prefix rejection through
+both encoders and decoders, every truncation, trailing data, wrong versions,
+nested/aggregate limits and a response exactly at the existing frame payload cap
+including its success envelope. Empty and populated segment manifests are covered;
+the at-cap string is a framing canary, not an assertion about valid S3 ETags.
+The format ledger records the dependency/version policy and exact specimen hashes.
+
+All **5** focused codec tests passed in **0.126s**. Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. Full
+workspace Nextest passed all **11,185** tests (**10** slow, **6** existing skips)
+in **956.695s**. Logs: `/tmp/argmin-stream-put-remote-codec-focused.log`,
+`/tmp/argmin-stream-put-remote-codec-clippy.log`,
+`/tmp/argmin-stream-put-remote-codec-boundaries.log`, and
+`/tmp/argmin-stream-put-remote-codec-full.log`.
+
+The initial four-test run had three passes and exposed
+that shared WPRI encoding permits a zero deadline; SPSQ now rejects that value
+explicitly on both encoding and decoding. No live behavior or predecessor evidence
+was changed. This remains uncommitted with the reviewed integration work.
+
+The admitted receiver follows below. Its consuming sender and terminal chain,
+UploadPart and live selection/autonomous cleanup remain open; checkpoint transfer
+remains independent.
+
+### Candidate remote streamed-PUT snapshot receiver
+
+The read-only SPSQ/SPSR receiver now has distinct frontend-only Progress operation
+**189**, extending the existing uncommitted RPC **36 → 37** change. Candidate-test
+servers select it; live dispatch returns `UnsupportedOperation`. No existing wire
+discriminator is overloaded and the prior payload specimens remain unchanged.
+
+Only the server owner can mint the private capture authority. It checks the exact
+admission domain and Active class, current primary route, and held current-primary
+section, then binds the exact query and locked store. The immutable absolute client
+cutoff, descriptor cutoff, server route fence and I/O deadline intersect before PG
+lock acquisition. Cold-prefix validation retains its cumulative work/deadline
+bounds. Under one read snapshot the receiver requires the exact confirmed prefix,
+durable owner/window/issuer, generation reservation, stable session and unconsumed
+cursor before loading finalization facts. It rechecks authority and allocation
+lifetime after read teardown and response encoding, before returning success.
+There is no allocation, terminal preparation, pending installation or physical
+effect; a decoded response is not a new publication capability.
+
+Installed authenticated Unix/TLS tests exercise empty and appended windows,
+independent crossed request fields (including same-PG bucket/key substitutions),
+changed durable reservations/windows/cursors/issuers, missing primary section,
+retained-cleanup and foreign-domain permits, disabled live dispatch, bounded PG
+mutex waits, and both client-first and server-first expiry after capture. Successful repeat captures
+match the authoritative snapshot and leave canonical/local state unchanged.
+
+All **11** focused codec/receiver tests passed in **9.051s**. Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. Full
+workspace Nextest passed all **11,191** tests (**11** slow, **6** existing skips)
+in **961.891s**, including final literal framed evidence, role/admission inventory
+and disabled-live-selector checks. Logs:
+`/tmp/argmin-stream-put-snapshot-receiver-focused.log`,
+`/tmp/argmin-stream-put-snapshot-receiver-clippy.log`,
+`/tmp/argmin-stream-put-snapshot-receiver-boundaries.log`, and
+`/tmp/argmin-stream-put-snapshot-receiver-full.log`.
+
+The initial four-test receiver run passed three tests and caught an ineffective
+new encryption-substitution fixture: its replacement was identical to the
+original. The canary now supplies independent material and asserts the encoded
+request changed before transport. That initial failure is retained in
+`/tmp/argmin-stream-put-snapshot-receiver-initial.log`; no existing test was
+relaxed or retried without diagnosis. This remains uncommitted with the reviewed
+integration work.
+
+The consuming remote snapshot sender follows below. Remote terminal preparation/
+installation, UploadPart, live selection and autonomous cleanup remain open.
+Checkpoint transfer remains a separate subsequent workstream.
+
+### Candidate remote streamed-PUT snapshot sender
+
+`ConfirmedStagingWindow::prepare_stream_put_remote` now consumes the original
+confirmed window into the same opaque prepared-snapshot holder as embedded
+preparation. It borrows only the original held primary session, validating its
+private identity under the deadline-aware session mutex before transport. A
+same-client, same-node/PG/epoch reopened section cannot substitute. There is no
+session opener, reconnect fallback, caller-selected retry deadline or detached
+snapshot API on this handoff.
+
+The request derives its descriptor, settled prefix and absolute cutoff from the
+retained window. PUT target, session/object/incarnation, generation, unconsumed
+cursor and codec must match that window before sending. The receiver still owns
+durable session/encryption validation. On response, the sender validates the exact
+request digest, stable session/generation and manifest subjects, rechecks retained
+authority, and mints the encryption subject from that authenticated snapshot.
+The holder retains both logical facts and original command/window history;
+terminal construction must still revalidate the snapshot atomically.
+
+Every failure returns the intact confirmed window. Malformed read-only replies
+can be retried on the same usable session with the same cutoff; no preparation
+is parked server-side. Lost replies and connection-close dispositions preserve
+custody but cannot reconnect or mint a replacement session. Drop performs no
+cleanup or reservation release. No durable schema/wire version changes or extra
+write transactions are added, and production selection remains gated.
+
+Installed authenticated Unix/TLS tests cover empty/appended windows across
+installed, inspected and previously uncertain origins; independent malformed
+reply fields with exact-request correlation across retries; pretransport crossed
+inputs/client and expiry; same-client reopened sections; and lost/closed replies.
+They assert retained history/deadline and unchanged durable/local state, including
+after Drop. Compiler API probes pin consuming ownership, private snapshot/custody,
+non-cloneability, unchanged retry deadlines and failure handback.
+
+All **10** focused sender/receiver tests passed in **14.407s**. Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,196** tests (**10** slow, **6** existing
+skips) in **943.378s**, including the extended compiler API-shape matrix.
+Logs: `/tmp/argmin-stream-put-snapshot-sender-focused.log`,
+`/tmp/argmin-stream-put-snapshot-sender-clippy.log`,
+`/tmp/argmin-stream-put-snapshot-sender-boundaries.log`, and
+`/tmp/argmin-stream-put-snapshot-sender-full.log`.
+
+The initial focused run passed nine tests and failed inside the new malicious-peer
+injector: the production encoder correctly rejected its inconsistent session/
+segment pairing before transport. The session substitution now remains internally
+coherent, while the independent crossed-segment case mutates encoded bytes to
+reach the client decoder. The initial failure is retained in
+`/tmp/argmin-stream-put-snapshot-sender-initial.log`; no existing test was relaxed.
+This slice remains uncommitted with the reviewed integration work.
+
+Next: remote streamed-PUT terminal preparation with receiver-owned timestamps and
+atomic snapshot/session/manifest revalidation, then installation/publication and
+the outer remote retry loop. UploadPart, live activation and autonomous cleanup
+remain open; checkpoint transfer stays independent.
+
+### Candidate remote streamed-PUT terminal-preparation framing
+
+SPTQ/SPTR V1 adds a bounded wire contract for terminal preparation. The request
+contains the complete original SPSQ snapshot request, SHA-256 of the canonical
+nested finalization snapshot body, and the existing terminal logical-input
+grammar. The original session already carries provisional encryption; there is
+no separately supplied provisional state, generation or size. Request validation
+requires provisional-to-committed encryption lineage and valid version selection.
+These are comparisons of untrusted descriptions, not durable or cryptographic
+authentication of a wrapped DEK. The reply binds SHA-256 of every request byte and
+the exact primary node/PG/epoch, then borrows the complete-command context without
+decoding it into installation authority.
+
+The commit input retains the 2 MiB bound; the request cap additionally accounts
+for the nested snapshot carrier, digest and framing. Response bounds include the
+complete-command carrier and six-byte RPC success envelope. Hashing the canonical
+snapshot uses a shared borrowed encoder, avoiding a clone of the whole snapshot
+without changing its existing wire representation. No message kind or dispatch
+is assigned in this slice. No new transaction, durable format, timestamp or
+command ID is generated, and no previous evidence is replaced. The format ledger
+records independent literal composite fixtures and version dependencies.
+
+Tests cover exact request binding (logical metadata, versioning, encryption and
+snapshot subjects), independently crossed response routes, encryption lineage
+and version-selection rejection in both directions, every truncation, trailing
+data, unknown versions, per-field and aggregate caps, a commit input exactly at
+its bound, and a maximal borrowed command response. The canonical snapshot hash
+is pinned independently of the request-bound outer response. These are framing
+tests, not evidence of an admitted terminal operation.
+
+The admitted receiver implemented below must rederive that exact canonical snapshot under
+the original held Active-primary section and compare the full session,
+generation, manifest and displaced payload before constructing a command. It
+must preserve the captured deadline, generate write sequence/command identity
+and Last-Modified/reclaim timestamps itself, recheck authority after serialization,
+and park an exact request/response preparation identity for installation. The
+installation check must not rebuild expectations using a caller-supplied
+timestamp. The consuming sender must retain snapshot/window custody on failure
+and invalidate the session if a successful parked response fails validation.
+Only those later boundaries may turn this description into publication authority.
+
+All **12** focused terminal/snapshot codec tests passed in **0.130s**.
+Formatting, strict all-target/all-feature Clippy, storage boundary and diff
+checks passed. Full workspace Nextest passed all **11,202** tests (**10** slow,
+**6** existing skips) in **958.892s**. Logs:
+`/tmp/argmin-stream-put-prepare-codec-focused.log`,
+`/tmp/argmin-stream-put-prepare-codec-clippy.log`,
+`/tmp/argmin-stream-put-prepare-codec-boundaries.log`, and
+`/tmp/argmin-stream-put-prepare-codec-full.log`.
+
+The first focused build caught a new test-only `NodeId::get` typo; it now uses
+`as_u32`. The subsequent eleven-test capture run passed before literal evidence
+and the SSE-C canary were finalized. No existing failure was relaxed or blindly
+retried. This remains uncommitted with the reviewed integration work.
+
+Remote installation/publication, the outer retry loop, UploadPart, live selection
+and autonomous cleanup remain open. Checkpoint transfer remains independent.
+
+### Candidate remote streamed-PUT terminal-preparation receiver
+
+SPTQ/SPTR now uses distinct frontend-only Progress operation **190**, extending
+the existing uncommitted RPC **36 → 37** transition. Candidate-test dispatch
+selects the admitted receiver; live dispatch returns `UnsupportedOperation`.
+No prior discriminator or literal payload specimen is replaced.
+
+The snapshot receiver's private authority now admits either a snapshot query or
+its immutable enclosing terminal request. Both require the exact Active permit
+domain, current primary route and held current-primary section. Terminal
+authority additionally captures SHA-256 of the complete preparation request.
+Original wire, descriptor, server-route and I/O cutoffs intersect before the
+deadline-aware PG lock. Cold-prefix validation retains its work/deadline bounds.
+Its storage failures now use the existing prefix-error mapper, preserving
+integrity and timeout classifications rather than flattening them into contention.
+
+Under one read snapshot the receiver requires the exact confirmed prefix,
+owner/window/issuer, generation reservation, stable session and unconsumed
+cursor, then reloads all finalization facts and compares their canonical digest.
+The shared terminal builder validates encryption lineage, plaintext CRC and shard
+integrity witnesses; it derives write sequence, command identity, Last-Modified
+and displaced-root timestamps from storage. Complete-context object and pending
+inventory validation runs before serialization. After read teardown it rechecks
+authority and allocation lifetime before retaining the exact request/complete-
+command SHA-256 pair on the original held section. A subsequent preparation may
+replace that pair; failures preserve any preceding pair, and releasing the
+section discards it. This bounded in-memory identity is not durable ownership or
+a cache. Future installation must compare it and revalidate durable facts, not
+reconstruct expected timestamps from untrusted command bytes.
+
+No pending slot, command log, acknowledgement, payload or reservation is mutated.
+Wire inputs prove only descriptive encryption lineage; the consuming sender must
+still retain committed-encryption evidence and validate the complete response.
+That sender and installation are not implemented by this receiver slice.
+
+Installed authenticated Unix/TLS tests cover zero/one appended segments and all
+three versioning selections, exact logical/segment command contents, receiver
+timestamps, repeat preparation, missing/crossed admission, request substitutions,
+durable reservation/window/session/manifest changes after capture, allocation
+lifetime replacement, PG lock contention, independent client-first/server-first
+expiry after serialization, and a successful response lost before delivery.
+Success asserts the exact retained preparation identity; failure asserts that an
+earlier identity is not overwritten. Canonical and local durable snapshots remain
+unchanged, and read transactions are closed. Existing shared-builder overwrite
+tests still cover standard and multipart predecessors; the new remote canaries
+do not claim separate overwrite coverage or payload decryption.
+
+Framing tests append literal RPC V37/kind 190 headers around the unchanged
+version-vector payload fixtures and cover exact-cap/one-over request admission.
+All **21** focused receiver/framing/admission tests passed in **14.437s**.
+Formatting, strict all-target/all-feature Clippy, storage boundary and diff
+checks passed. Full workspace Nextest passed all **11,209** tests (**10** slow,
+**6** existing skips) in **967.926s**. Logs:
+`/tmp/argmin-stream-put-prepare-receiver-focused-final.log`,
+`/tmp/argmin-stream-put-prepare-receiver-clippy-final.log`,
+`/tmp/argmin-stream-put-prepare-receiver-boundaries.log`, and
+`/tmp/argmin-stream-put-prepare-receiver-full.log`.
+
+The initial eighteen-test run passed. A strengthened durable-segment corruption
+assertion then expected the terminal digest diagnostic, but cold-prefix validation
+correctly rejected the corrupted canonical state first. Pinning that rejection's
+integrity classification exposed the shared receiver's generic contention mapping
+for nested prefix storage failures; it now uses the existing prefix-error mapper.
+The exact diagnostic and non-mutation checks remain required. The failing runs are
+retained in `/tmp/argmin-stream-put-prepare-receiver-capture.log` and
+`/tmp/argmin-stream-put-prepare-receiver-focused.log`. Clippy also required boxing
+both descriptive query variants; no lint or regression was suppressed. This
+slice remains uncommitted with the reviewed integration work.
+
+The next slice below implements the consuming sender. Installation/publication
+and the outer retry loop remain open, along with UploadPart, live activation and
+autonomous cleanup. Checkpoint transfer is independent.
+
+### Candidate remote streamed-PUT terminal-preparation sender
+
+`PreparedStreamPutSnapshot::prepare_terminal_remote` consumes the prepared
+snapshot, retaining the original window, installation history, session identity
+and immutable deadline. It requires the storage-minted committed-encryption
+evidence to match the exact captured canonical subject and supplied encryption
+before transport. A new section through the same client is not a substitute.
+The snapshot holder now retains the exact original SPSQ bytes; terminal preparation
+uses those bytes and the canonical captured snapshot digest rather than rebuilding
+the request from a possibly renewed session returned by the peer.
+
+Successful replies must match the full request digest and primary route, decode
+as an ordinary complete terminal command at exactly captured-prefix + 1, and
+match the retained subject, full selected manifest, witnesses, creation proof,
+logical inputs and displaced payload. The authoritative builder and reply
+validator share pure command assembly. Storage-generated sequence and timestamp
+are descriptive authenticated response values, not independently established
+installation authority: the future installer must match the receiver's parked
+request/complete-command SHA-256 pair and revalidate durable state. Remote
+preparations cannot use the embedded installer.
+
+The owning terminal retains the exact preparation request with its submission.
+Errors return the original snapshot without cleanup or renewed authority.
+After a successful RPC envelope, an RAII guard closes that exact connection if
+validation fails, unwinds or expires; the inaccessible parked preparation cannot
+remain on a reusable session. A lost/closed connection cannot reconnect through
+the retained holder. An explicit reusable error permits a retry of the same
+request/cutoff without losing prior custody observations.
+
+Installed Unix/TLS tests cover empty/appended streams, all three versioning
+selections and installed/inspected/uncertain origins; independent crossed
+bucket/key/generation/incarnation/encryption evidence; foreign clients and
+same-client reopened sessions; pretransport expiry; checksummed crossed complete
+commands, malformed successful replies and no reuse afterward; lost/closed
+responses; and an exact-request rejection retry. Success and failure preserve
+canonical/local durable state. These metadata-only tests do not claim payload
+decryption or additional remote overwrite coverage; existing shared-builder
+standard/multipart overwrite canaries remain required.
+
+All **58** focused sender/receiver/terminal/codec tests passed in **54.226s**;
+the initial five sender tests also passed. Formatting, strict all-target/all-
+feature Clippy, storage boundary and diff checks passed. The first full run
+stopped after **8,139** passes on the standalone handoff API compiler fixture:
+its dependency stubs omitted the new preparation codec, session method and
+response validator. Those stubs are now updated, with independent compiler
+probes for remote terminal consumption, private custody, non-Clone ownership,
+failure retry and rejection of caller-selected deadlines. The failed run is
+preserved in `/tmp/argmin-stream-put-terminal-sender-full.log`. The repaired
+compiler regression passed alone in **131.329s**, and the final full workspace
+run passed all **11,215** tests (**11** slow, **6** existing skips) in **976.220s**.
+Formatting, strict all-target/all-feature Clippy, boundary and diff checks were
+repeated successfully after the fixture repair. Compiler-probe activity was
+inspected during the long test; it completed in **466.488s** in the full run.
+Other logs:
+`/tmp/argmin-stream-put-terminal-sender-focused-final.log`,
+`/tmp/argmin-stream-put-terminal-sender-api.log`,
+`/tmp/argmin-stream-put-terminal-sender-clippy-final.log`,
+`/tmp/argmin-stream-put-terminal-sender-boundaries-final.log`, and
+`/tmp/argmin-stream-put-terminal-sender-full-final.log`.
+
+No new schema, wire grammar, literal fixture or live selector changes.
+Next: exact remote installation against the held receiver
+preparation identity, then publication/retirement and the outer retry loop.
+UploadPart, live activation and autonomous cleanup remain open. Checkpoint
+transfer remains an independent workstream.
+
+### Candidate remote streamed-PUT terminal-installation framing
+
+`storage_rpc/complete_stream_put_install.rs` defines **SPIQ/SPIC V1**. A request
+contains magic/version, a length-prefixed exact SPTQ preparation, and the borrowed
+complete-command carrier (node/epoch/PG/checksum/length/bytes). It validates the
+command carrier's route against the original preparation's snapshot route. Its
+confirmation contains its own magic/version and SHA-256 of the **whole** request,
+including original cutoff, snapshot digest, logical inputs and complete command.
+Missing or malformed confirmation is not nonacceptance evidence.
+
+The cap includes the maximum preparation plus maximum complete command and all
+framing overhead. Nested preparation and command bounds remain independently
+enforced. Decoding borrows the outer preparation/command bytes; it does not
+construct a command authority or consult storage. Literal outer headers and a
+literal command framing specimen compose with the unchanged frozen
+SPTQ1/SPSQ1/descriptor1/state10/SSE-S3-5 bytes. The 1,086-byte composite and exact
+38-byte confirmation are independently pinned; no predecessor evidence changes.
+
+Tests cover every request/reply truncation, unknown outer/nested versions,
+trailing data, empty/oversized fields, independently crossed routes, jointly
+changed routes with stale confirmations, logical/session/generation/snapshot/
+topology/cutoff substitutions, command bytes/checksum changes, Direct PUT and
+append cross-protocol rejection, SSE-C lineage and crossed-mode rejection, and
+simultaneous maximum logical input and complete-command payload. These are
+framing tests with an opaque command specimen, not installation, crypto, or
+durable ownership evidence. No RPC kind is assigned in this slice; exact-cap
+framed admission belongs with the receiver registration, not this codec test.
+
+Next, admit a distinct candidate operation under the exact Active-primary
+domain and original held section. Bind the receiver's private preparation
+request/complete-command digest identity into the installation capability.
+Inside the pending-slot transaction, validate that identity (or the exact
+already-installed bytes), the current session/generation/window, complete
+snapshot digest, command position/sequence and retained command correspondence.
+Derive no timestamp authority from the request itself. Fresh and exact-existing
+paths must check scope and all side indexes; the original intersected deadline
+must reach the final SQL pre-effect check. Only successful installation may
+produce SPIC. The consuming sender must preserve uncertain custody/history,
+reject reconnection and keep confirmed installation non-regressing.
+
+All **24** focused snapshot/preparation/installation codec tests passed in
+**0.148s**; the initial five-test installation selection also passed. Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Full workspace Nextest passed all **11,221** tests (**11** slow, **6** existing
+skips) in **977.988s**. Logs:
+`/tmp/argmin-stream-put-install-codec-focused-final.log`,
+`/tmp/argmin-stream-put-install-codec-clippy.log`,
+`/tmp/argmin-stream-put-install-codec-boundaries.log`, and
+`/tmp/argmin-stream-put-install-codec-full.log`. No failure was suppressed or
+retried. The slow compiler-probe and TLS matrix processes were inspected while
+running and completed successfully.
+
+This is only the transport prerequisite: no server
+dispatch, installation method, selector, durable schema or live format changes.
+Remote publication/retirement, outer retries, UploadPart, live activation and
+autonomous cleanup remain open; checkpoint transfer remains independent.
+
+### Candidate remote streamed-PUT terminal-installation receiver
+
+The distinct candidate **StagingStreamPutInstall (191)** admits SPIQ/SPIC V1 on
+the exact Active-primary admission domain and held current-primary section. It
+is frontend-only with Progress admission; production still returns
+UnsupportedOperation. Registration extends the pending RPC **36 → 37** change,
+not a second version increment. Exact-cap/one-over framed admission and literal
+V37/kind-191 request/confirmation headers append to the unchanged SPIQ/SPIC
+payload evidence.
+
+The receiver mints a private request-bound installation proof, not a caller
+callback. Fresh installation requires the held section's exact preparation and
+complete-command SHA-256 pair. Exact durable slot bytes can establish origin on
+receiver-only replay, but neither pathway treats rebuilding a command with its
+supplied timestamp as timestamp authority. Within the same SQLite transaction
+as slot and side-index insertion, it reloads the confirmed owner/window, exact
+session/generation, settled prefix, complete finalization snapshot, command
+position and next write sequence. It rebuilds the expected terminal using the
+shared stream builder and requires exact equality. Scope and both side indexes
+remain mandatory on exact retry; damage is rejected rather than repaired.
+Bounded cold-prefix preflight owns a separate read snapshot under the same held
+primary section; it does not open a nested read snapshot inside the write
+transaction. The changed-state matrix injects after that preflight, proving the
+transactional reload rather than merely an earlier digest rejection.
+
+The original portable request cutoff, captured server route fence and local
+operation deadline reach the final pre-effect check. No deadline is renewed.
+Only successful transaction completion emits SPIC. A lost reply leaves the
+complete pending command and ownership intact; this receiver interface grants
+no sender permission to reconnect, infer nonacceptance or discard custody.
+
+Receiver tests exercise empty/appended streams over installed authenticated
+Unix and TLS: admission-domain/class and held-section rejection, fresh install,
+exact retry, missing side indexes/NULL or crossed scope, resealed timestamps and
+independent command-field substitutions, reopened-section rejection, changed
+durable reservation/window/session cursor/cleanup deadline/segment/sequence/
+issuer on fresh and exact retry, independent client/server expiry at the final
+SQLite effect, deferred-constraint commit failure/rollback and retry, and
+lost-success replay. Metadata-only fixture material supplies
+no new claim of cryptographic readback or sender-owned encryption evidence.
+
+Validation: all **71** focused receiver/sender/codec/authentication tests passed
+in **53.260s**. Formatting, strict all-target/all-feature Clippy, storage boundary
+checks and `git diff --check` passed. Full workspace Nextest passed all
+**11,229** tests (**11** slow, **6** existing skips) in **971.909s**. The
+API-shape compiler-probe test's advancing rustc children were inspected; it
+completed in **420.727s**.
+
+The initial receiver run exposed a nested read-snapshot attempt from inside the
+pending write transaction (five failures, one pass). Splitting bounded preflight
+from transactional reload corrected it. The next run passed twelve of thirteen
+tests; the remaining assertion expected an installation diagnostic but observed
+an earlier canonical-state digest rejection. Moving the deliberate corruption
+to a deterministic **post-preflight** hook established the intended transactional
+canary rather than weakening its assertion. No failure was suppressed or blindly
+retried. Logs:
+`/tmp/argmin-stream-put-install-receiver-focused.log`,
+`/tmp/argmin-stream-put-install-receiver-focused-corrected.log`,
+`/tmp/argmin-stream-put-install-receiver-focused-final.log`,
+`/tmp/argmin-stream-put-install-receiver-clippy.log`,
+`/tmp/argmin-stream-put-install-receiver-boundaries.log`, and
+`/tmp/argmin-stream-put-install-receiver-full.log`.
+
+Next: the consuming remote installer must
+retain original custody and session identity across uncertain outcomes, then
+remote publication/release/retirement and the outer retry loop. UploadPart,
+live activation and autonomous cleanup remain open. Checkpoint transfer remains
+an independent workstream, not an activation prerequisite.
+
+### Candidate remote streamed-PUT terminal-installation sender
+
+`StreamPutTerminalSubmission::install_remote` operates only on the owning
+terminal holder produced by consuming the prepared snapshot. It retains the
+predecessor window/custody, exact SPTQ preparation and complete command, original
+session identity, immutable work cutoff and installation history. A private
+proof binds those values; the session transport receives only a borrowed attempt
+which cannot outlive or detach the mutable history and custody.
+
+Client/primary identity, original held session and deadline are validated before
+dispatch. The SPIQ request is rebuilt from **retained exact bytes**, not a new
+snapshot, command or deadline. Before attempting transport, history becomes
+Unconfirmed. Only explicit local NotSent evidence restores the previous history
+(which may itself already be Unconfirmed). Generic remote errors, transport
+ambiguity, malformed/crossed confirmation and unwind retain uncertainty. Exact
+SPIC confirmation alone records Installed. A confirmed retry still validates
+the supplied session and authority, but does not redispatch or regress success
+when durable indexes are subsequently damaged. Closed/reopened sessions never
+replace the original section; a successful confirmation on a now-closed session
+remains historical success, not permission to resume effects through another.
+
+Installed confirmation permits the existing consuming, effect-free publication
+handoff. Unconfirmed holders cannot take that handoff and are returned intact.
+No Drop path releases reservations, removes staging owners or deletes payload.
+Remote publication/apply/release/retirement and remote contender/reinspection
+remain subsequent slices; this sender does not enable them or live dispatch.
+
+Installed authenticated Unix/TLS tests cover empty/appended streams with
+installed/inspected/uncertain predecessor origins, one-send confirmed retries,
+post-confirmation damaged indexes and expiry, foreign clients and reopened
+sections, lost replies versus confirmed-but-closed replies, malformed digest/
+purpose/empty confirmations, post-commit remote errors, SQL commit rejection,
+exact same-request retries, and NotSent/unwind transitions preserving prior
+history. Existing compiler probes are extended for remote installation, rejected
+deadline replacement and absence of a history-reset API. These fixtures are
+metadata-only custody evidence, not new cryptographic payload readback claims.
+
+Validation: the 13 focused sender/receiver tests passed; the consuming API-shape
+probe passed independently and again in the full suite. `cargo fmt --all --
+--check`, strict all-target/all-feature Clippy, the storage-boundary checker and
+`git diff --check` passed. Full `cargo nextest run`: **11,235 passed, 6 skipped**
+in 974.470 seconds. The initial commit-rejection canary incorrectly expected the
+server's SQLite diagnostic in the deliberately redacted client error; it now
+asserts that diagnostic at the server and the typed Internal RPC error at the
+client. A test-only enum-name compile error while making that correction was
+also corrected before these successful runs; no production error mapping changed.
+Evidence: `/tmp/argmin-stream-put-install-sender-focused-verified.log`,
+`/tmp/argmin-stream-put-install-sender-clippy-final.log`,
+`/tmp/argmin-stream-put-install-sender-boundaries.log`, and
+`/tmp/argmin-stream-put-install-sender-full.log`.
+
+No wire/schema/version changes or new format fixtures are needed: the sender
+consumes the already pinned SPIQ/SPIC V1 / RPC V37 kind 191.
+Next: remote streamed-PUT terminal publication and member application, followed
+by proof release/slot retirement and the remote outer retry loop. UploadPart,
+live activation and autonomous cleanup remain open. Checkpoint transfer remains
+independent and is not an activation prerequisite.
+
+### Candidate remote streamed-PUT terminal publication and application
+
+The confirmed installation holder consumes into the existing publication owner;
+its remote methods now delegate to the shared complete-command sender without
+extracting the sender or predecessor custody. Every attempt checks the admitted
+primary/client, immutable cutoff and exact original session identity, and holds
+the primary-session borrow through dispatch and confirmation classification.
+Primary application uses that same held transport; other remote members must
+match the original admitted client set. The shared witness-before-primary and
+primary-before-remaining-members order remains mandatory.
+
+Marker/application ambiguity retains Unconfirmed history; only explicit NotSent
+restores the prior observation. Exact replies confirm their respective effect,
+and subsequent failed retries cannot erase confirmation. An uncertain witness
+cannot authorize primary application. Non-primary transport reconnection may
+retry exact committed application; primary reconnection cannot replace the
+original held section. All retries use the original complete command and cutoff.
+
+Embedded publication/application and the embedded terminal handoff reject remote
+custody. In particular, all-member success cannot discard the remote identity
+into an embedded-only proof-release/retirement holder. This slice retains the
+publication owner until the separate remote terminal handoff is integrated;
+Drop has no cleanup effects. There is no new RPC, schema, version or format
+specimen, and live dispatch remains disabled.
+
+Installed authenticated Unix/TLS regressions cover empty/appended streams and
+all predecessor origins; exact object/reference transfer and no-mutation replay;
+marker trial-apply rollback; crossed clients, expiry and reopened sessions;
+malformed/generic-error/lost confirmations, partial fanout and confirmed-but-closed
+primary responses; NotSent/unwind; and a paused replica confirmation proving the
+original primary session remains borrowed. API probes require the remote methods
+and reject caller-supplied replacement deadlines. These are metadata-only
+custody fixtures, not physical ciphertext readback claims.
+
+Validation: all 11 focused remote/embedded publication tests passed.
+Formatting, strict all-target/all-feature Clippy, the storage-boundary checker
+and diff checks passed. The first full run stopped after 8,140 passes at the new
+API probe: its name-prefix setup omitted the snapshot/input/evidence locals.
+The setup now includes the publication/application probes; the corrected API
+test passed independently in 133.747 seconds and again in the full suite.
+Final `cargo nextest run`: **11,241 passed, 6 skipped** in 990.626 seconds.
+The initial new ambiguous-confirmation canary changed the trailing
+replica-state digest rather than command identity; it was corrected to mutate
+the decoded confirmation's `command_sha256`, then passed. A test helper's
+initial reference to an intentionally unexported holder type was replaced by
+inferred method calls rather than widening the production API.
+
+Evidence: `/tmp/argmin-stream-put-publication-focused-final.log`,
+`/tmp/argmin-stream-put-publication-api-final.log`,
+`/tmp/argmin-stream-put-publication-clippy-verified.log`,
+`/tmp/argmin-stream-put-publication-boundaries-final.log`, and
+`/tmp/argmin-stream-put-publication-full-verified.log`.
+
+Next: mixed embedded-member application under the retained
+remote primary, then remote proof release/slot retirement and the remote outer
+retry loop. UploadPart, live activation and autonomous cleanup remain open.
+Checkpoint transfer remains independent, not an activation prerequisite.
+
+### Candidate mixed streamed-PUT terminal application
+
+The remote terminal publication owner now applies to genuinely embedded members
+without selecting a new primary section or exposing its retained session
+identity. The captured window privately constructs the shared embedded-replica
+target with its original identity and immutable deadline. The target retains the
+primary-session borrow while the embedded runtime obtains PG serialization,
+applies the exact complete command and classifies confirmation. Custody is
+rechecked after target acquisition. The admitted route rejects remote members,
+the primary itself and nonmembers at this bridge; callers cannot supply a
+replacement runtime, fence, session identity or cutoff.
+
+The shared witness-first ordering and non-regressing per-member history apply
+unchanged. A locally committed witness with a lost confirmation remains
+Unconfirmed and cannot authorize primary application. Retry replays the exact
+command without repeated mutations. Before-commit failure, post-commit lost
+confirmation and unwind retain the owning holder; Drop does not clean up.
+All-member confirmation still cannot use the embedded terminal handoff to discard
+the original remote section. Remote release/retirement remains the next slice.
+
+Installed Unix/TLS-primary matrices cover an embedded witness and a later
+embedded replica, empty/appended streams and all predecessor origins. They
+assert exact object and retained-reference transfer, isolation from every other
+member and remote shadow store, unchanged replay, rejected crossed/remote/
+primary/nonmember targets and reopened/expired primary sessions. Failure
+canaries check durable state on both sides of commit, retained uncertainty and
+confirmed-history non-regression. A paused after-commit confirmation proves a
+competing primary-session borrow times out until local confirmation finishes.
+Compiler probes pin the bridge and reject replacement deadlines. These remain
+metadata-only custody tests, not physical ciphertext readback evidence.
+
+Validation: all five focused mixed-member/API-shape tests passed in
+146.221 seconds. Formatting, strict all-target/all-feature Clippy, the storage
+boundary checker and diff checks passed. Full `cargo nextest run`: **11,245
+passed, 6 skipped** in 1002.753 seconds, including all four new mixed-member
+tests and the consuming API-shape probe. Evidence:
+`/tmp/argmin-mixed-stream-put-focused.log`,
+`/tmp/argmin-mixed-stream-put-clippy.log`,
+`/tmp/argmin-mixed-stream-put-boundaries.log`, and
+`/tmp/argmin-mixed-stream-put-full.log`.
+No format/version changes, live publisher selection,
+autonomous cleanup, session-resumption guarantees or checkpoint-transfer work
+are introduced. Next: the consuming remote terminal holder, exact proof release
+and pending-slot retirement, followed by the remote request retry loop and the
+remaining UploadPart integration.
+
+### Candidate remote streamed-PUT terminal release and retirement
+
+All-member confirmed publication now consumes into `RemoteStreamPutTerminal`.
+The handoff checks the original remote preparation, window authority and cohort
+completion before moving any custody. Missing or ambiguous member confirmation,
+expiry or crossed origin returns the unchanged publication owner. Only after
+success does it discard resolved snapshot bookkeeping and consume the captured
+window's original session identity into the opaque terminal holder. The retained
+complete command, route, cutoff and installation/application histories remain
+together; no generic terminal, identity or resettable sender is exposed.
+
+Reservation release validates the original primary/client/session and immutable
+cutoff, then holds that primary borrow throughout the separate bucket-PG proof
+release and confirmation. Only the command's exact proof is released. Failure
+and lost confirmation retain Unconfirmed release responsibility, blocking slot
+retirement until an exact retry confirms absence. Retirement borrows the same
+original section once, including on confirmed retries, and uses the shared
+checked removal/absence protocol. It cannot reconnect or replace the cutoff.
+Malformed, rejected or closed retirement replies preserve uncertainty rather
+than treating disappearance as confirmation. Slot retirement does not delete
+payload, the published owner, its references or retained resource obligations.
+Drop has no cleanup effects.
+
+Installed Unix/TLS matrices cover empty/appended streams and every predecessor
+origin, with both remote and embedded object-PG members. They verify exact proof
+release while retaining an unrelated reservation, release-before-retirement,
+all-member reference preservation, exact absence retries, SQL rejection and
+post-effect uncertainty, paused bucket confirmation retaining the primary borrow,
+and crossed/expired/closed/reopened-session rejection before and after success.
+Consuming API probes reject owner/identity extraction, cloning and deadline
+replacement. These remain metadata-only custody fixtures, not physical payload
+readback or autonomous cleanup evidence.
+
+Validation: all 13 focused terminal/API-shape tests passed in 155.096
+seconds. Formatting, strict all-target/all-feature Clippy, the storage boundary
+checker and diff checks passed. Full `cargo nextest run`: **11,251 passed,
+6 skipped** in 1016.549 seconds, including all six new terminal tests and the
+consuming API-shape probe. Evidence:
+`/tmp/argmin-stream-put-terminal-focused-final.log`,
+`/tmp/argmin-stream-put-terminal-clippy-final.log`,
+`/tmp/argmin-stream-put-terminal-boundaries.log`, and
+`/tmp/argmin-stream-put-terminal-full.log`.
+The initial focused run exposed a stale compile-probe stub
+for held retirement and a reconnect assertion against a deliberately redacted
+error string. The fixture now includes the held method and the assertion matches
+the exact typed subject-mismatch error; no production error mapping changed.
+Next at this slice: consuming remote logical outcome and the bounded remote request driver,
+then contender/reinspection retry integration and the remaining UploadPart work.
+No wire/schema/version change or live selection is introduced. Checkpoint
+transfer remains an independent workstream, not an activation prerequisite.
+
+### Candidate remote streamed-PUT consuming outcome
+
+`RemoteStreamPutTerminal::into_outcome_remote` consumes the original terminal
+holder. It validates primary/client/session identity and the immutable cutoff,
+then acquires a deadline-bounded borrow of the original live session through
+the shared exact-command projection. Identity alone cannot make a closed section
+usable. The shared projection requires confirmed reservation release and slot
+retirement; an absent row or lost reply is not a confirmation. It returns only
+the retained command's version, encryption, tags, size, timestamp and displaced
+generation. It performs no RPC, metadata read or durable mutation.
+
+Any rejection returns an opaque failure retaining the same terminal, session
+identity, cutoff and installation/application/release/retirement history.
+Consuming recovery from that failure cannot reconstruct a fresh sender or renew
+authority. Drop performs no cleanup. This is the logical result boundary, not
+the outer request driver or permission to activate production dispatch.
+
+Installed Unix/TLS regressions cover missing and ambiguous release/retirement
+confirmations, exact absence retries, crossed/expired/closed/reopened sessions,
+and response projection after later metadata changes. Empty and appended streams
+cover installed, inspected and uncertain predecessor origins with mixed remote
+and embedded members. Assertions retain the owner references, compare all result
+fields, count zero response-projection RPCs and check durable non-mutation.
+Compile probes pin consumption, opaque failure ownership and no deadline input.
+These are metadata-only custody tests, not payload-decryption evidence.
+
+Validation: all four focused runtime/API-shape tests passed in 143.154 seconds.
+Formatting, strict all-target/all-feature Clippy, the storage boundary checker
+and diff checks passed. Full `cargo nextest run`: **11,254 passed, 6 skipped**
+in 1012.129 seconds, including all new regressions and the API-shape test.
+Evidence: `/tmp/argmin-stream-put-outcome-focused.log`,
+`/tmp/argmin-stream-put-outcome-clippy.log`,
+`/tmp/argmin-stream-put-outcome-boundaries.log`, and
+`/tmp/argmin-stream-put-outcome-full.log`. The first focused compile caught a
+missing test-module import, corrected before these successful runs.
+Next: bounded remote finish driver, then one-contender/reinspection request
+integration and the remaining UploadPart work. Live dispatch stays disabled;
+checkpoint transfer remains independent, not a prerequisite.
+
+### Candidate bounded remote streamed-PUT finish driver
+
+`PreparedStreamPutTerminal::finish_remote` consumes the prepared command and
+logical decision value into one finite completion pass. Before installation it
+checks the original live primary session, captured cutoff and exact remote
+replica-client set. The latter distinguishes truly embedded members from local
+shadows of remote members; omitted, duplicated, foreign or primary-as-replica
+connections cannot silently select a different transport or cohort.
+
+The pass installs the exact prepared command, confirms publication, applies
+the captured cohort in witness/primary/remaining-member order, releases the
+exact bucket proof, retires the pending slot, then consumes the checked remote
+outcome. Caller connection order does not select application order. Each closed
+operation checks its original authority and deadline; the pass introduces no
+retry loop, contender drain, renewed cutoff or independent allocation.
+
+A failed step returns `RemoteStreamPutFinishFailure<T>` owning its exact
+installation, publication or terminal phase together with the original logical
+value and typed error. Terminal preflight rejection is classified by the next
+unfinished obligation: `Release` before release confirmation,
+`Retirement(NotSent)` before slot-retirement confirmation, and `Result` only
+after both are confirmed. Expiry and session-rejection tests pin those variants
+and their wrapped store causes, rather than the redacted release error display.
+`retry_remote` consumes this owner, validates connections
+and original authority again, skips confirmed effects and attempts each remaining
+effect at most once. Ambiguous effects remain in their owning phase and require
+exact confirmation; no public command, value or resettable sender extraction is
+provided. Drop performs no cleanup. The outer request decision and mandatory
+winner-reinspection loop remain separate unfinished integration, not an implicit
+retry inside this helper.
+
+Metadata-only installed Unix/TLS tests cover empty/appended streams, all three
+predecessor custody origins and all-remote/mixed cohorts. They assert exact result
+fields, witness-first dispatch despite shuffled input clients, unchanged remote
+shadows, preserved published-owner references, exact reservation release and slot
+removal. Lost-reply matrices cover installation, marker, witness, primary,
+remaining replica, release and retirement; each failed call dispatches only one
+attempt at the fault, retries skip confirmed predecessors and do not reapply
+durable effects, and the non-Clone logical value survives through success.
+Crossed/missing/duplicate clients fail before installation; expiry, closed and
+reopened original sessions preserve each failed phase without more effects.
+Compile probes reject reuse, extraction, cloning, reset and deadline replacement.
+
+Validation: all five focused runtime/API-shape tests passed in 160.133 seconds.
+Formatting, strict all-target/all-feature Clippy, the storage boundary checker
+and diff checks passed. Full `cargo nextest run`: **11,258 passed, 6 skipped**
+in 1036.832 seconds. Evidence:
+`/tmp/argmin-stream-put-remote-finish-focused-final.log`,
+`/tmp/argmin-stream-put-remote-finish-clippy-final.log`,
+`/tmp/argmin-stream-put-remote-finish-boundaries.log`, and
+`/tmp/argmin-stream-put-remote-finish-full.log`.
+The initial runtime matrix caught an overly strong SQLite `total_changes`
+assertion: marker replay performs trial apply/rollback, increasing the primary
+counter by 27 while leaving every durable snapshot unchanged. The corrected
+test checks unchanged durable state for every phase, permits the rolled-back
+primary trial only for marker replay, and still requires exact counters on all
+other members/phases and exactly one retry RPC. The initial failure is retained
+in `/tmp/argmin-stream-put-remote-finish-focused.log`. Fixture type wiring and
+three Clippy `expect_err` suggestions were also corrected before final checks.
+Review correction validation (terminal preflight error stages): all five focused
+tests passed in 37.085 seconds; formatting, strict all-target/all-feature Clippy,
+boundary and diff checks passed. Full `cargo nextest run`: **11,259 passed,
+6 skipped** in 1036.248 seconds. Evidence:
+`/tmp/argmin-stream-put-finish-stage-focused-final.log`,
+`/tmp/argmin-stream-put-finish-stage-clippy.log`,
+`/tmp/argmin-stream-put-finish-stage-boundaries.log`, and
+`/tmp/argmin-stream-put-finish-stage-full.log`.
+The initial extended expiry test exposed its display-string assumption:
+`BucketSnapshotLoadError` redacts the wrapped deadline error. It now asserts the
+actual stage and wrapped `StoreError`; no error-display contract was changed.
+No wire/schema change or production selection is introduced. Next: remote one-contender and
+winner-reinspection request integration, then remaining UploadPart work.
+Checkpoint transfer remains independent, not an activation prerequisite.
+
+### Candidate remote streamed-PUT reinspection
+
+`StreamPutReinspection::reinspect_remote` consumes waiting custody and refreshes
+only its settled-prefix observation using the existing window-confirmation RPC.
+The window's original session identity stays private and is validated before
+inspection and again before accepting the observation. The original descriptor,
+issuer, generation, physical authority and local/portable cutoffs do not change;
+the confirmed witness must remain the same. This does not allocate another window
+or renew the session on a new connection.
+
+The owner then reloads a fresh snapshot over the original held primary session,
+comparing the durable record to the entire original stream session and generation.
+The existing snapshot RPC binds the response to the refreshed prefix and immutable
+deadline. Only successful fresh loading returns a terminal-preparable snapshot.
+A failed refresh or snapshot response retains reinspection-only custody; retry
+cannot substitute caller-selected session evidence or use the old snapshot for
+terminal preparation. An updated prefix retained across a failed snapshot reply
+does not bypass the next fresh snapshot load.
+
+Metadata-only installed Unix/TLS tests cover empty/appended streams and all three
+predecessor origins, with an applied successor on every member followed by a
+terminal command built at the refreshed index. They check unchanged descriptor,
+cutoffs, session, generation, encryption subject and custody history, alongside
+no durable mutations or shadow-store access. Pending commands, changed sessions,
+missing generation reservations, crossed snapshot replies, foreign clients,
+expiry, closed sessions and reconnects fail without detaching custody. API probes
+pin consuming retry, private ownership, no deadline argument and no preparation
+from the waiting holder. The successor in this slice is a quiescent metadata
+command; this is not yet an end-to-end contender drain or changed-object winner
+projection test.
+
+Validation: all five focused runtime/API tests passed (152.471s); formatting,
+strict all-target/all-feature Clippy and storage boundary checks passed. The full
+Nextest suite passed all 11,263 tests (6 skipped, 1070.022s). No
+wire/schema/version changes or live selection. Next: remote contender capture/drain,
+mandatory winner reinspection and the outer request decision loop, followed by remaining UploadPart
+integration. Checkpoint transfer remains independent, not a prerequisite.
+
+### Candidate remote streamed-PUT contender capture
+
+`StreamPutReinspection::inspect_contender_remote` consumes the waiting snapshot
+into one retained contender observation. It requires the original primary client,
+session identity and immutable cutoffs before transport and response acceptance.
+Errors retain reinspection-only custody with an explicit capture retry; no command,
+waiting owner or stale terminal preparation can be detached from this handoff.
+
+The frontend-only candidate RPC kind 192 uses the existing frozen SPSQ V1 request
+and a separate SPCR V1 response binding its complete SHA-256. The receiver requires
+Active admission in its own domain and the held current-primary section. It checks
+the exact durable owner/window, session, issuer and generation before loading the
+complete current slot and its indexes. Both read snapshots remain under the same
+primary serialization and PG mutex. Historical slots are not projected as empty.
+Unlike snapshot refresh, this operation must tolerate a present contender and does
+not mint a settled-prefix observation or new physical authority. Both server and
+delegated deadlines are checked again before the response returns.
+
+Installed Unix/TLS metadata-only tests cover clear, unstarted and started slots,
+empty/appended waiting streams and all predecessor origins. They pin the exact
+command bytes/marker and unchanged descriptor, prefix and cutoffs. Corrupt owner,
+session, generation, scope or dependency rows fail without mutation; crossed
+request/response subjects, foreign/expired/reconnected sessions and invalid
+admission fail closed. API probes pin consumption, private custody and the absence
+of a terminal-preparation or deadline-renewal escape. Framing tests append literal
+SPCR evidence using the frozen SPSQ request and bound both request and reply sizes.
+
+Validation: all 12 focused tests passed (168.040s), followed by formatting,
+strict all-target/all-feature Clippy and storage boundary checks. The full
+Nextest suite passed all 11,271 tests (6 skipped, 1033.184s).
+The first focused run exposed a new fixture setup mistake:
+the startup helper marks publication started, so it could not seed the unstarted
+case. The corrected fixture installs an unstarted context first and sets the marker
+only for the started case. No production behavior was relaxed.
+
+This slice only captures: remote contender publication/drain, release, retirement,
+mandatory winner reinspection and the outer decision loop remain next. Live
+selection stays disabled; no schema change or checkpoint-transfer dependency is added.
+
+### Candidate bounded remote streamed-PUT contender drain
+
+`StreamPutContender::finish_remote` makes one finite pass over the captured
+contender. Before any effect it validates the original primary client/session,
+immutable local/portable cutoffs and exact remote-replica connection set. Missing
+connections cannot select frontend shadows. This first slice admits only
+`Quiescent` and `ReservationOnly` terminal work; broader families fail before the
+publication marker and keep captured custody. In particular, empty manifests do
+not establish permission to omit cleanup obligations.
+
+The driver retains the captured command and original cutoff through marker
+confirmation, witness-first/primary/remaining-cohort application, exact contender
+reservation release and pending-slot retirement. Remote operations retain the
+original primary borrow; embedded replicas use the existing closed session-bound
+target. A failure returns its owning phase and all prior observations. Explicit
+retry skips confirmed steps; missing/foreign connections or expiry cannot reset
+uncertainty. Waiting-stream reservations, generation and staged state remain with
+the waiting owner and are not released by the contender's terminal work.
+
+Success, including an originally clear slot, yields the separate
+`RemoteStreamPutAfterContender` type. Its only transition is fresh reinspection.
+The corresponding failure wrapper exposes only that same reinspection retry: it
+does not expose the generic capture retry, old snapshot or waiting holder. Thus a
+successor installed before reinspection blocks the request rather than being
+drained in an internal loop. Outer work-budget/condition decisions remain a later
+integration; this driver cannot renew their captured deadline.
+
+Metadata-only Unix/TLS tests cover quiescent and MPU-creation reservation-only
+contenders, all predecessor origins, mixed and entirely remote cohorts, and
+shuffled connection inputs. They check exact application order, release of only
+the contender proof, preserved waiting/canary reservations, all-member convergence,
+no shadow-store mutation and refreshed prefix with unchanged window/cutoffs.
+Lost marker, witness, primary, release and retirement confirmations retain their
+precise observations and retry only the unconfirmed steps. Invalid connection
+sets, expiry, reconnect, unintegrated deletion work and a newly installed successor
+have non-mutation canaries. Compiler probes pin consumption and the mandatory
+reinspection barrier, including the failed-reinspection case.
+
+Validation: all seven focused runtime/API tests passed (162.676s); formatting,
+strict all-target/all-feature Clippy and storage boundary checks passed. The full
+Nextest suite passed all 11,277 tests (1,036.452s), with six skipped.
+No format/schema changes or live selection. Next: expand the
+remote contender families with their exact cleanup/release tests, then wire the
+outer request loop and remaining UploadPart integration. Checkpoint transfer stays
+an independent workstream, not an activation prerequisite.
+
+### Candidate remote streamed-PUT UploadPart-creation contender
+
+The finite remote contender drain now admits `UploadPartCreation`. It uses the
+existing exact command-proof release and retirement checks; there is no new
+physical cleanup path. All-member application first establishes the new part
+session, generation reservation and active staging owner. Creation-proof release
+must be confirmed before retiring the pending slot, and retirement validates the
+retained owner/window/proof custody. The waiting PUT keeps its independent
+session, generation, staged state and reservation. Success still yields only
+fresh reinspection, not another contender drain.
+
+Metadata-only Unix/TLS tests seed the enclosing MPU through complete-command
+application and retain its provisional encryption state. The matrix covers empty
+and appended waiting streams and all predecessor origins; every member must hold
+the exact new session and matching cleanup owner, including its future window,
+live generation and creation-release obligation. Lost witness/primary replies
+leave a partial cohort with no reservation release. Lost release and retirement
+replies retain their exact observations, and retries skip confirmed work without
+renewing the cutoff. The tests independently preserve the waiting and canary
+reservations and frontend shadow stores. Owner, future-window and creation-proof
+corruption after release must block retirement without deleting the slot; Drop
+must not retry. This is not payload-encryption or physical-reclamation evidence.
+
+Validation: all 15 focused remote-contender tests passed (39.714s). Formatting,
+strict all-target/all-feature Clippy and storage boundary checks passed. The full
+Nextest suite passed all 11,280 tests (1,038.136s), with six skipped.
+No wire/schema change or live selection. The next families
+are object publication/deletion and multipart terminal cleanup; outer request-loop
+and UploadPart preparation integration remain open. Checkpoint transfer remains
+an independent workstream, not an activation prerequisite.
+
+### Candidate remote streamed-PUT deletion contender
+
+The finite remote drain now admits `ObjectDeletion`: current/specific version
+deletion and delete-marker publication. All-member application transfers exact
+payload references into independent durable reclaim custody before the command's
+proof is released. Pending-slot retirement checks that custody; the contender
+driver never performs physical deletion. A numbered marker that does not replace
+the null version preserves its existing object references and creates no reclaim.
+The waiting streamed PUT retains its own session, generation, staging windows,
+references and reservation throughout. Its next transition is fresh reinspection,
+which must expose the new current-object state for condition evaluation.
+
+Metadata-only Unix/TLS tests cover standard and multipart predecessors with
+current deletion, specific-null deletion, null markers and numbered markers.
+They compare exact reclaim roots and complete retained owners on every actual
+member, preserve waiting/canary reservations and frontend shadows, and require
+the old ETag to disappear from the refreshed comparison snapshot without changing
+the waiting stream's encryption subject, generation, segments or cutoffs. Lost
+witness, release and retirement replies retain the exact phase; retries repeat
+only the unconfirmed step, and expiry causes no further effects. Deleting either
+the reclaim root or its retained reference after release blocks retirement and
+preserves the pending slot, including on Drop. Physical deletion/readback is not
+claimed by these fixtures. The unsupported-family non-mutation canary now uses
+ordinary stream abort rather than deletion.
+
+Validation: all 18 focused remote-contender tests passed (43.425s). Formatting,
+strict all-target/all-feature Clippy and storage boundary checks passed. The full
+Nextest suite passed all 11,283 tests (1,058.343s), with six skipped.
+No wire/schema change or live selection. Object publication
+and multipart terminal cleanup families, the outer request loop and UploadPart
+preparation remain open. Checkpoint transfer stays a separate workstream.
+
+### Candidate remote streamed-PUT object-publication contender
+
+The finite remote drain now admits `DirectPutPublication` and
+`StreamPutPublication`. Both retain exact selected-object custody and any
+independent displaced-payload reclaim handoff through all-member application,
+command-proof release and pending-slot retirement. Neither this driver nor Drop
+deletes payload. The waiting PUT retains its original session, generation,
+window/segment state, encryption subject, reservation and immutable cutoffs.
+Successful draining still requires reinspection before any further publication
+decision.
+
+Metadata-only Unix/TLS tests cover a Direct PUT contender, an empty streamed PUT
+and a two-segment streamed PUT, each with no predecessor or a standard/multipart
+null-version predecessor. Independent introduction/append commands establish the
+contender's durable owner and a distinct reservation identity before terminal
+publication. Every actual member must retain the exact selected owner and segment
+manifest; displaced owners must preserve their windows/resources and exact
+reclaim bindings. The winner's session and generation reservation are gone while
+the waiting stream's complete owner remains unchanged. Reinspection must return
+the winner's ETag, and subsequent remote terminal preparation must name that
+winner as the next displaced generation rather than reuse the original snapshot.
+
+Lost witness, release and retirement replies retain phase-specific uncertainty;
+expiry does not dispatch or reset it, and retries skip confirmed work. Selected
+reference loss and displaced reclaim-root loss independently prevent retirement
+after release and leave the pending slot intact. Waiting/canary reservations and
+frontend shadow stores remain unchanged. These fixtures assert metadata custody,
+not ciphertext decryptability or physical reclamation.
+
+Validation: all 21 focused contender tests passed (47.000s); formatting, strict
+all-target/all-feature Clippy and the storage boundary checker passed. Full
+Nextest passed all 11,286 tests (6 skipped) in 1063.161s.
+No wire/schema change or live selection. Multipart terminal
+families, the outer request loop and UploadPart preparation remain open.
+Checkpoint transfer remains a separate workstream, not an activation prerequisite.
+
+### Candidate remote streamed-PUT part-publication contender
+
+The finite remote contender drain now admits `FirstPartPublication` and
+`PartReplacementPublication`. The existing terminal protocol applies the exact
+command to every actual member before releasing its finalization proof and
+retiring the slot. The selected part retains its full published owner; replacement
+retains every displaced window and resource obligation as
+`Retiring(PublishedUnreferenced)`, including an empty part's future window. This
+is a durable cleanup handoff, not physical deletion. The waiting PUT's original
+session, generation, owner, encryption subject and immutable cutoffs remain intact.
+
+Metadata-only Unix/TLS tests use the production MPU `ProvisionalV1` lineage and
+cover first empty/two-segment parts and empty-to-populated, populated-to-empty and
+populated-to-populated replacement. They compare complete selected/displaced
+owners on all five actual members, retain independent/waiting reservation canaries,
+and require reinspection of the unchanged current object before another terminal
+preparation. That preparation must still displace the original current object,
+not the new multipart part. These are metadata-custody tests, not encrypted
+readback or physical cleanup evidence.
+
+Lost witness-apply, release and retirement replies retain phase-specific history;
+expiry dispatches nothing, retries skip confirmed work, and frontend shadow stores
+remain unchanged. Missing selected references or displaced windows (including an
+empty displaced part) reject retirement after proof release, leave the pending
+slot intact, and trigger no hidden Drop retry.
+
+Validation: all 24 focused remote contender tests passed (51.081s); formatting,
+strict all-target/all-feature Clippy and the storage boundary checker passed.
+Full Nextest passed all 11,289 tests (6 skipped) in 1051.885s.
+No wire/schema change or live selection. Multipart completion,
+abort/finalizer contender families, the outer request loop and UploadPart
+preparation remain open. Checkpoint transfer remains a separate workstream,
+not an activation prerequisite.
+
+### Candidate remote streamed-PUT multipart-completion contender
+
+The finite remote contender drain now admits `MultipartCompletion`. Exact
+all-member application transfers selected part references to the completed
+object while preserving cleanup ownership for omitted parts, active attempts,
+empty active attempts and already-closed attempts. A displaced standard or
+multipart object retains its exact reclaim handoff. The driver releases only
+the completion command's proof, validates all applicable retained custody before
+slot retirement, and returns a reinspection-only owner. It performs no payload
+deletion and does not renew the waiting PUT's original session/window authority.
+
+Metadata-only Unix/TLS tests establish the upload with provisional encryption,
+independently introduce each part attempt, and complete selected parts 3/11 while
+omitting part 7 and closing active attempts 3/15. An already-closed attempt 20
+must remain unchanged. Empty and two-segment cases cover no prior object and
+standard/multipart null-version overwrite. Complete owner/resource/window
+equality and selected manifest equality are checked on all five actual members;
+the waiting PUT and independent reservation canaries remain unchanged. Reinspection
+must observe the completed MPU's ETag and preserve the original stream subject,
+segments and cutoffs. Its next terminal preparation must construct the exact
+multipart reclaim for that winner, not reuse the pre-completion snapshot.
+
+Lost witness/primary apply, release and retirement confirmations retain their
+phase-specific observations. Expiry sends nothing; explicit retries skip
+confirmed steps. Separate damage cases remove selected references, omitted or
+active windows (including the empty active attempt), or either displaced reclaim
+root. Each must block retirement after proof release, retain the pending slot,
+and perform no hidden Drop retry. Frontend shadow stores remain untouched.
+These tests are metadata-custody evidence, not payload decryption or physical
+reclamation evidence.
+
+Bulk part-history fixture setup runs before primary-session acquisition. The
+waiting stream's next append is then captured at the actual next log position
+and published through the real remote handoff; only after its snapshot is loaded
+is the competing completion installed. This avoids spending the session's idle
+I/O timeout on raw test setup while preserving the intended snapshot-to-contender
+interleaving. Production timeouts and immutable cutoffs are unchanged.
+
+Validation: all 27 focused remote contender tests passed (54.691s); formatting,
+strict all-target/all-feature Clippy and the storage boundary checker passed.
+Full Nextest passed all 11,292 tests (6 skipped) in 1068.710s.
+No wire/schema change or live selection. Remote abort and
+source-bearing finalizer contenders, the outer request loop and UploadPart
+preparation remain open. Checkpoint transfer remains a separate workstream,
+not an activation prerequisite.
+
+### Candidate remote streamed-PUT ordinary-abort contender
+
+The finite remote contender driver now admits ordinary `StreamAbort` commands,
+for both streamed PUT and UploadPart sessions. All actual members must retain the
+exact closed owner, including every allocated and future window and all resource
+obligations. PUT abort releases only its captured stream-creation proof. UploadPart
+abort has no command proof: it performs no release RPC or bucket-row mutation.
+Neither case deletes physical payload or retires its durable cleanup owner.
+Whole-MPU abort and source-bearing finalizer abandonment remain separately gated.
+
+Metadata-only Unix/TLS tests cover empty and two-segment independent sessions,
+same-object current-version preservation and exact waiting-owner equality across
+five actual members. Reinspection preserves the original stream/window subject,
+cutoffs and comparison facts; subsequent terminal preparation still displaces the
+original current object. A separate own-abort case converges and releases the
+waiting PUT's proof, but both initial and retried reinspection reject resuming
+that now-closed session without mutation.
+
+Lost witness/primary application, release (PUT only) and retirement replies retain
+phase-specific uncertainty. Expiry dispatches nothing, retries skip confirmed
+steps, and independent reservation canaries and frontend shadow stores survive.
+The corruption matrix removes the unused future window immediately after the
+primary's authenticated apply response, before retirement. It checks both an
+empty abort and a populated one for both targets. Retirement must reject after
+all-member application and any required release; retry and Drop preserve the
+slot and remaining custody. The proofless UploadPart branch reaches this check
+without inventing a release phase or first retiring the slot.
+
+Bulk fixture staging occurs before primary acquisition, followed by a real
+waiting-append publication at the actual next log position. The abort itself is
+installed only after the waiting snapshot is captured. These fixtures assert
+metadata custody and release behavior, not payload decryption or physical cleanup.
+
+Validation: all 31 focused remote streamed-PUT contender tests passed in 55.918s;
+formatting, strict all-target/all-feature Clippy, the storage boundary checker,
+and diff checks passed. The full Nextest suite passed all 11,296 tests in
+1,071.458s (6 skipped). No wire/schema change or live selection. Whole-MPU abort,
+source-bearing finalizer contenders, the outer request loop and UploadPart
+preparation remain open. Checkpoint transfer remains a separate workstream,
+not an activation prerequisite.
+
+### Candidate remote streamed-PUT multipart-abort contender
+
+The finite remote contender driver now admits ordinary `MultipartAbort`. It
+publishes and applies the exact whole-upload cleanup across every actual member,
+releases only the abort command's proof, and retires the slot only after retained
+custody validation. Published parts become unreferenced cleanup owners; active
+sessions close with every allocated and unused future window retained. Previously
+closed attempts remain intact. Command retirement deletes neither physical
+payload nor durable cleanup ownership. Source-bearing finalizer abandonment is
+still separately gated.
+
+Metadata-only Unix/TLS regressions cover an entirely empty MPU, zero-segment
+parts/sessions and populated attempts. The populated fixture contains three
+published parts, an active replacement, an empty active session and a previously
+closed attempt, using the production provisional MPU encryption lineage. Each
+runs beside a waiting streamed PUT with no current object, a standard current
+object or a multipart current object. All-member assertions compare complete
+retained owners, waiting custody and exact reservation canaries. Reinspection
+preserves the waiting snapshot and original subject/cutoffs while refreshing the
+prefix. Its subsequent terminal command still displaces precisely the original
+object manifest, with only the storage-generated reclaim timestamp refreshed.
+
+Lost witness/primary apply, proof-release and retirement replies retain typed
+phase observations. The partial-apply cases compare changed and untouched
+members independently; release cannot run early. Expired retries perform no
+effects or history reset, and a valid retry repeats only the unconfirmed step.
+Corruption cases remove allocated or unused windows from published, active,
+empty-active and previously closed owners after application and proof release.
+Retirement must reject, retain its slot and custody, and neither retry nor Drop
+may repeat already-confirmed work or hide another cleanup attempt.
+
+Validation: all 34 focused remote streamed-PUT contender tests passed in 60.071s.
+Formatting, strict all-target/all-feature Clippy, the storage boundary checker
+and diff checks passed. The full Nextest suite passed all 11,299 tests in
+1,073.895s (6 skipped). These fixtures make no physical-deletion or payload-readback
+claim. No schema/wire changes or live selection. Source-bearing finalizer
+contenders, the outer remote request loop and UploadPart preparation remain open.
+Checkpoint transfer remains a separate workstream, not an activation prerequisite.
 
 ## Coordinated Integration Checklist — 2026-11-03
 

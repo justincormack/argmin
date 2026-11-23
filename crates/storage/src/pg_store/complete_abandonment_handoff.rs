@@ -11,11 +11,13 @@ use super::*;
 #[path = "complete_abandonment_preparation.rs"]
 mod preparation;
 pub(in crate::node_runtime) use preparation::AbandonedPartFinalizerRelease;
+pub(in crate::node_runtime::pg_store) use preparation::AbandonedPartRetirement;
 pub(in crate::node_runtime) use preparation::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 
 #[must_use = "retain abandoned command custody until the admitted follow-up protocol completes"]

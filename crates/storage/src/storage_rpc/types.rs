@@ -189,6 +189,12 @@ pub(crate) enum StorageRpcMessageKind {
     StagingDirectInstall = 184,
     StagingDirectIntroductionPrepare = 185,
     StagingDirectIntroductionInstall = 186,
+    StagingAbandonedPartPrepare = 187,
+    StagingAbandonedPartInstall = 188,
+    StagingStreamPutSnapshot = 189,
+    StagingStreamPutPrepare = 190,
+    StagingStreamPutInstall = 191,
+    StagingStreamPutContender = 192,
 }
 
 /// Opaque diagnostic identifying a failure reported by a storage node.
@@ -353,6 +359,12 @@ impl StorageRpcMessageKind {
             Self::StagingDirectInstall => "staging direct terminal installation",
             Self::StagingDirectIntroductionPrepare => "staging direct introduction preparation",
             Self::StagingDirectIntroductionInstall => "staging direct introduction installation",
+            Self::StagingAbandonedPartPrepare => "staging abandoned part preparation",
+            Self::StagingAbandonedPartInstall => "staging abandoned part installation",
+            Self::StagingStreamPutSnapshot => "staging stream PUT snapshot",
+            Self::StagingStreamPutPrepare => "staging stream PUT terminal preparation",
+            Self::StagingStreamPutInstall => "staging stream PUT terminal installation",
+            Self::StagingStreamPutContender => "staging stream PUT contender capture",
             Self::ShardRepairWrite => "shard repair write",
             Self::ShardRead => "shard read",
             Self::ShardHistoricalRead => "shard historical read",
@@ -772,6 +784,12 @@ impl StorageRpcMessageKind {
             184 => Ok(Self::StagingDirectInstall),
             185 => Ok(Self::StagingDirectIntroductionPrepare),
             186 => Ok(Self::StagingDirectIntroductionInstall),
+            187 => Ok(Self::StagingAbandonedPartPrepare),
+            188 => Ok(Self::StagingAbandonedPartInstall),
+            189 => Ok(Self::StagingStreamPutSnapshot),
+            190 => Ok(Self::StagingStreamPutPrepare),
+            191 => Ok(Self::StagingStreamPutInstall),
+            192 => Ok(Self::StagingStreamPutContender),
             _ => Err(StorageRpcFrameError::UnknownMessageKind(value)),
         }
     }

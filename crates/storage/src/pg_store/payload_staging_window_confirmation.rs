@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "payload_staging_direct_terminal_command.rs"]
 mod direct_terminal;
+#[path = "payload_staging_stream_put_terminal_command.rs"]
+mod stream_put_terminal;
 
 impl StagingWindowConfirmationRequest<'_> {
     pub(in crate::node_runtime::pg_store) fn require_direct_snapshot_response(
@@ -417,6 +419,92 @@ impl StagingWindowConfirmationRequest<'_> {
             self.subject.payload_generation,
         )
         .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_stream_put_snapshot_inputs(
+        &self,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<(), StagingWindowConfirmationError> {
+        let crate::types::ExpectedStreamAppendState::PutObject {
+            session,
+            generation_id,
+        } = expected
+        else {
+            return Err(StagingWindowConfirmationError::Window(
+                "stream PUT snapshot input target".into(),
+            ));
+        };
+        if self.subject.target != StagingTarget::StreamPut
+            || session.target != crate::StreamUploadTarget::PutObject
+            || session.state != crate::StreamUploadState::InProgress
+            || session.session_id != self.subject.id.attempt
+            || session.bucket != self.subject.bucket
+            || session.key != self.subject.key
+            || session.bucket_incarnation_generation != self.subject.bucket_incarnation
+            || *generation_id != self.subject.payload_generation
+            || session.next_segment_vid != self.window.start
+            || session.encryption.payload_codec() != self.window.geometry.codec
+        {
+            return Err(StagingWindowConfirmationError::Window(
+                "stream PUT snapshot input subject/cursor/codec".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_put_finalize_snapshot(
+        &self,
+        pg: &PgStore,
+        node: NodeId,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::StreamPutFinalizeStorageSnapshot, StagingWindowConfirmationError> {
+        let invalid = |why: &str| {
+            StagingWindowConfirmationError::Window(format!(
+                "stream PUT finalization snapshot: {why}"
+            ))
+        };
+        if self.subject.target != StagingTarget::StreamPut {
+            return Err(invalid("target"));
+        }
+        let crate::types::ExpectedStreamAppendState::PutObject {
+            session: captured, ..
+        } = expected
+        else {
+            return Err(invalid("comparison target"));
+        };
+        sql::require_current_window(
+            &pg.conn,
+            self.subject,
+            self.window,
+            self.creation,
+            self.topology,
+        )
+        .map_err(|e| invalid(&e.to_string()))?;
+        if pg.stream_allocation_issuer(node)? != self.subject.issuer {
+            return Err(invalid("issuer"));
+        }
+        let owner = sql::load(&pg.conn, self.subject.object_pg, &self.subject.id.attempt)
+            .map_err(|e| invalid(&e.to_string()))?
+            .ok_or_else(|| invalid("owner"))?;
+        owner
+            .validate(self.topology)
+            .map_err(|e| invalid(&e.to_string()))?;
+        let session = preparation::validate_session(pg, &owner, expected)
+            .map_err(|e| invalid(&e.to_string()))?;
+        // Unlike append, finalization must not tolerate cursor advancement or an
+        // allocated-but-unpublished final segment.
+        if !captured.has_same_stable_identity(&session)
+            || session.next_segment_vid != self.window.start
+        {
+            return Err(invalid("exact session/cursor"));
+        }
+        crate::node_runtime::client_facade::load_stream_put_finalize_snapshot_from_pg(
+            pg,
+            &self.subject.bucket,
+            &self.subject.key,
+            &self.subject.id.attempt,
+        )
+        .map_err(|e| invalid(&e.to_string()))
     }
 
     /// Pure descriptor/placement validation. This returns no write authority;

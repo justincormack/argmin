@@ -14,24 +14,52 @@ use crate::node_runtime::traits::PgMetadataStore;
 #[path = "payload_staging_terminal_historical_command_release_fault_tests.rs"]
 mod faults;
 
+#[path = "payload_staging_release_handoff_tests.rs"]
+mod release_handoff;
+
+#[path = "payload_staging_reclaim_handoff_tests.rs"]
+mod reclaim_handoff;
+
+#[path = "payload_staging_stream_abort_handoff_tests.rs"]
+mod stream_abort_handoff;
+
+use deletion_retirement::Operation as Deletion;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     DirectPut,
+    ReleaseDirect,
+    Reclaim(u8),
     OverwriteStandard,
     OverwriteMultipart,
     StreamPut,
+    EmptyStreamPut,
+    CreateMultipart,
+    UpdateMetadata,
+    Deletion(u8, Deletion),
     CreatePart,
+    FirstPart(usize),
     ReplacePart,
+    ReplaceEmptyPart,
     AbortPut,
+    EmptyAbortPut,
     CompleteMultipart,
+    EmptyCompleteMultipart,
     AbortMultipart,
+    EmptyAbortMultipart,
     RetainPut,
+    AppendPut,
+    AppendPart,
     AbortPart,
+    EmptyAbortPart,
 }
 
-const RELEASES: [Case; 7] = [
+const RELEASES: [Case; 10] = [
     Case::DirectPut,
     Case::StreamPut,
+    Case::EmptyStreamPut,
+    Case::CreateMultipart,
+    Case::UpdateMetadata,
     Case::CreatePart,
     Case::ReplacePart,
     Case::AbortPut,
@@ -46,8 +74,49 @@ fn context_for(
     let _clock = crate::clock::test_time_override_guard(2_000);
     let mut described = None;
     let command = match case {
+        Case::Reclaim(kind) => {
+            let (_, command) = reclaim::setup(pg, kind, crate::VersionId::Null);
+            MetadataCommandEnvelope::new(
+                MetadataCommandId::new(
+                    command.id().cluster_epoch(),
+                    command.id().pg_id(),
+                    MetadataCommandLogIndex::new(2).unwrap(),
+                ),
+                command.payload().clone(),
+            )
+        }
+        Case::AppendPut | Case::AppendPart => {
+            let owner = append::initialize(
+                pg,
+                if case == Case::AppendPut {
+                    StagingTarget::StreamPut
+                } else {
+                    multipart_target()
+                },
+            );
+            let command = append::command(&owner);
+            // Anchor the metadata-only introduction with complete-prefix
+            // evidence, not a legacy applied-command record in a candidate log.
+            complete_application::anchor(pg, command.id());
+            fresh_append_capture::prepare(pg, &owner);
+            described = Some(ContextualCommand::from_described(candidate::capture(
+                pg,
+                &owner,
+                command.clone(),
+                true,
+            )));
+            command
+        }
+        Case::ReleaseDirect => {
+            let owner = object::initialize(pg, StagingTarget::DirectPut, 1);
+            close::command(pg, &owner)
+        }
+        Case::CreateMultipart | Case::UpdateMetadata => {
+            terminal_work::reservation_only_command(pg, case == Case::CreateMultipart)
+        }
         Case::OverwriteStandard => displaced_retirement::setup(pg, 1, 2),
         Case::OverwriteMultipart => displaced_retirement::setup(pg, 2, 2),
+        Case::Deletion(kind, operation) => deletion_retirement::setup(pg, kind, operation),
         Case::CreatePart | Case::RetainPut => {
             let mut owner = fixture(if case == Case::CreatePart {
                 multipart_target()
@@ -71,7 +140,7 @@ fn context_for(
             )));
             command
         }
-        Case::DirectPut | Case::StreamPut => {
+        Case::DirectPut | Case::StreamPut | Case::EmptyStreamPut => {
             let owner = object::initialize(
                 pg,
                 if case == Case::DirectPut {
@@ -79,27 +148,42 @@ fn context_for(
                 } else {
                     StagingTarget::StreamPut
                 },
-                1,
+                if case == Case::EmptyStreamPut { 0 } else { 2 },
             );
             object::command(pg, &owner, crate::VersionId::from_u64(42))
         }
-        Case::ReplacePart => {
-            let old = part::initialize(pg, 1);
+        Case::ReplacePart | Case::ReplaceEmptyPart => {
+            let old = part::initialize(pg, usize::from(case == Case::ReplacePart));
             part::apply(pg, &part::command(pg, &old)).unwrap();
             let new = part::next_attempt(pg, &old, 1);
             part::command(pg, &new)
         }
-        Case::AbortPut | Case::AbortPart => {
-            let owner = if case == Case::AbortPut {
-                object::initialize(pg, StagingTarget::StreamPut, 1)
+        Case::FirstPart(count) => {
+            let owner = part::initialize(pg, count);
+            part::command(pg, &owner)
+        }
+        Case::AbortPut | Case::AbortPart | Case::EmptyAbortPut | Case::EmptyAbortPart => {
+            let count = usize::from(matches!(case, Case::AbortPut | Case::AbortPart));
+            let owner = if matches!(case, Case::AbortPut | Case::EmptyAbortPut) {
+                object::initialize(pg, StagingTarget::StreamPut, count)
             } else {
-                part::initialize(pg, 1)
+                part::initialize(pg, count)
             };
             close::command(pg, &owner)
         }
-        Case::CompleteMultipart | Case::AbortMultipart => {
-            let owners = completion::setup(pg, 1);
-            let command = if case == Case::CompleteMultipart {
+        Case::CompleteMultipart
+        | Case::EmptyCompleteMultipart
+        | Case::AbortMultipart
+        | Case::EmptyAbortMultipart => {
+            let owners = completion::setup(
+                pg,
+                usize::from(!matches!(
+                    case,
+                    Case::EmptyAbortMultipart | Case::EmptyCompleteMultipart
+                )),
+            );
+            let command = if matches!(case, Case::CompleteMultipart | Case::EmptyCompleteMultipart)
+            {
                 completion::command(pg, &owners[0], crate::VersionId::from_u64(42))
             } else {
                 abort::command(pg, &owners[0])
@@ -320,12 +404,148 @@ fn matrix_cases(transport: &str, cases: &[Case]) {
                         let pg = node
                             .get_pg(mixed.fixture.context.id().pg_id().get())
                             .unwrap();
+                        if case == Case::CreateMultipart {
+                            let StagingTarget::UploadPart { upload_id, .. } = multipart_target()
+                            else {
+                                unreachable!()
+                            };
+                            let upload = pg.get_multipart_upload(&upload_id).unwrap();
+                            assert_eq!(upload.state, crate::UploadState::InProgress);
+                            assert_eq!(upload.object_generation_id, GenerationId::MIN);
+                        } else if case == Case::UpdateMetadata {
+                            let owner = fixture(StagingTarget::DirectPut);
+                            let crate::StoredObject::Live(object) = pg
+                                .get_object_version(
+                                    &owner.subject.bucket,
+                                    &owner.subject.key,
+                                    crate::VersionId::Null,
+                                )
+                                .unwrap()
+                            else {
+                                unreachable!()
+                            };
+                            assert!(object.public_read, "metadata update must actually apply");
+                        }
+                        if let Case::Deletion(_, operation) = case {
+                            let owner = fixture(StagingTarget::DirectPut);
+                            let version = match operation {
+                                Deletion::Current | Deletion::NullMarker => crate::VersionId::Null,
+                                Deletion::Version => crate::VersionId::from_u64(42),
+                                Deletion::NumberedMarker | Deletion::DeleteMarker => {
+                                    crate::VersionId::from_u64(99)
+                                }
+                            };
+                            let stored = pg.get_object_version(
+                                &owner.subject.bucket,
+                                &owner.subject.key,
+                                version,
+                            );
+                            if matches!(operation, Deletion::NullMarker | Deletion::NumberedMarker)
+                            {
+                                assert!(
+                                    matches!(stored, Ok(crate::StoredObject::DeleteMarker(_))),
+                                    "marker must actually apply: {stored:?}"
+                                );
+                            } else {
+                                assert!(
+                                    matches!(stored, Err(crate::MetadataError::ObjectNotFound)),
+                                    "version must actually be deleted: {stored:?}"
+                                );
+                            }
+                            if matches!(
+                                operation,
+                                Deletion::NumberedMarker | Deletion::DeleteMarker
+                            ) {
+                                assert!(
+                                    matches!(
+                                        pg.get_object_version(
+                                            &owner.subject.bucket,
+                                            &owner.subject.key,
+                                            crate::VersionId::Null
+                                        ),
+                                        Ok(crate::StoredObject::Live(_))
+                                    ),
+                                    "marker-only operations must retain live payload"
+                                );
+                            }
+                        }
+                        if let Case::FirstPart(count) = case {
+                            let template = fixture(multipart_target());
+                            let StagingTarget::UploadPart {
+                                upload_id,
+                                part_number,
+                                ..
+                            } = &template.subject.target
+                            else {
+                                unreachable!()
+                            };
+                            let committed = pg.get_multipart_part(upload_id, *part_number).unwrap();
+                            assert_eq!(committed.generation, 0);
+                            assert_eq!(
+                                pg.get_multipart_part_segments_for_upload_part(
+                                    &template.subject.bucket,
+                                    &template.subject.key,
+                                    upload_id,
+                                    *part_number
+                                )
+                                .unwrap()
+                                .len(),
+                                count
+                            );
+                            assert!(matches!(
+                                pg.get_stream_upload(&template.subject.id.attempt),
+                                Err(crate::MetadataError::StreamSessionNotFound { .. })
+                            ));
+                        }
                         introduction::state(&pg)
                     })
                     .collect();
                 let remote = mixed.peers.iter().find(|p| p.id == NodeId::new(4));
                 let replies = remote.map(corrupt_first_success);
                 let _running = remote.map(Remote::run);
+                let retire = |terminal: &mut CompleteTerminalHandoff<'_>| {
+                    if let Some(remote) = remote {
+                        let session = terminal
+                            .open_primary_session(&remote.client, deadline())
+                            .unwrap();
+                        terminal.retire_remote(&remote.client, &session, deadline())
+                    } else {
+                        let route = admission
+                            .embedded_historical_publication_route(
+                                &mixed.fixture.runtime_map,
+                                mixed.fixture.context.id().pg_id(),
+                            )
+                            .unwrap();
+                        let section = route.lock_until(deadline()).unwrap();
+                        terminal.retire_embedded(&section, deadline())
+                    }
+                };
+                if matches!(
+                    case,
+                    Case::CreateMultipart
+                        | Case::UpdateMetadata
+                        | Case::Deletion(..)
+                        | Case::FirstPart(_)
+                        | Case::ReplacePart
+                        | Case::ReplaceEmptyPart
+                        | Case::AbortPut
+                        | Case::EmptyAbortPut
+                        | Case::AbortMultipart
+                        | Case::EmptyAbortMultipart
+                        | Case::CompleteMultipart
+                        | Case::EmptyCompleteMultipart
+                ) {
+                    let error = retire(terminal).unwrap_err();
+                    assert!(
+                        error.to_string().contains("terminal work integration"),
+                        "{error}"
+                    );
+                    assert_eq!(
+                        mixed.observe(),
+                        objects,
+                        "unreleased proof cannot retire the slot"
+                    );
+                }
                 terminal.release_retained_finalizer_reservation().unwrap();
                 assert_eq!(reservations(&mixed, 4, &proof), before);
                 assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -334,6 +554,24 @@ fn matrix_cases(transport: &str, cases: &[Case]) {
                 .is_err());
                 assert_eq!(terminal.reservation_observation(), O::Unconfirmed);
                 assert_eq!(reservations(&mixed, 4, &proof), before);
+                if matches!(
+                    case,
+                    Case::CreateMultipart
+                        | Case::UpdateMetadata
+                        | Case::Deletion(..)
+                        | Case::FirstPart(_)
+                        | Case::ReplacePart
+                        | Case::ReplaceEmptyPart
+                        | Case::AbortPut
+                        | Case::EmptyAbortPut
+                ) {
+                    retire(terminal).unwrap_err();
+                    assert_eq!(
+                        mixed.observe(),
+                        objects,
+                        "unconfirmed proof cannot retire the slot"
+                    );
+                }
                 let (result, first_cutoffs) =
                     UnixStorageNodeClient::test_observe_proof_release_deadlines(|| {
                         terminal.release_reservation()
@@ -379,25 +617,25 @@ fn matrix_cases(transport: &str, cases: &[Case]) {
                         "no redispatch after confirmation"
                     );
                 }
-                let retirement = if let Some(remote) = remote {
-                    let session = terminal
-                        .open_primary_session(&remote.client, deadline())
-                        .unwrap();
-                    terminal.retire_remote(&remote.client, &session, deadline())
-                } else {
-                    let route = admission
-                        .embedded_historical_publication_route(
-                            &mixed.fixture.runtime_map,
-                            mixed.fixture.context.id().pg_id(),
-                        )
-                        .unwrap();
-                    let section = route.lock_until(deadline()).unwrap();
-                    terminal.retire_embedded(&section, deadline())
-                };
+                let retirement = retire(terminal);
                 if matches!(
                     case,
                     Case::CreatePart
                         | Case::DirectPut
+                        | Case::StreamPut
+                        | Case::EmptyStreamPut
+                        | Case::CreateMultipart
+                        | Case::UpdateMetadata
+                        | Case::Deletion(..)
+                        | Case::FirstPart(_)
+                        | Case::ReplacePart
+                        | Case::ReplaceEmptyPart
+                        | Case::AbortPut
+                        | Case::EmptyAbortPut
+                        | Case::AbortMultipart
+                        | Case::EmptyAbortMultipart
+                        | Case::CompleteMultipart
+                        | Case::EmptyCompleteMultipart
                         | Case::OverwriteStandard
                         | Case::OverwriteMultipart
                 ) {
@@ -406,6 +644,17 @@ fn matrix_cases(transport: &str, cases: &[Case]) {
                         terminal.slot_retirement_observation(),
                         crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Retired
                     );
+                    if matches!(
+                        case,
+                        Case::DirectPut | Case::OverwriteStandard | Case::OverwriteMultipart
+                    ) {
+                        assert_direct_outcome(&mixed, terminal, case);
+                    } else {
+                        assert!(
+                            terminal.direct_put_outcome().is_err(),
+                            "another terminal family cannot return Direct PUT success"
+                        );
+                    }
                     for (id, expected) in [2, 4].into_iter().zip(&materialized) {
                         let node = mixed.node(id);
                         let pg = node
@@ -432,6 +681,70 @@ fn matrix_cases(transport: &str, cases: &[Case]) {
             });
         }
     }
+}
+
+fn assert_direct_outcome(mixed: &Mixed, terminal: &CompleteTerminalHandoff<'_>, case: Case) {
+    let before = mixed.observe();
+    let error = mixed
+        .fixture
+        .context
+        .direct_put_outcome(terminal)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("exact released and retired command"),
+        "{error}"
+    );
+    let outcome = terminal.direct_put_outcome().unwrap();
+    let subject = fixture(StagingTarget::DirectPut).subject;
+    let node = mixed.node(4);
+    let pg = node.get_pg(subject.object_pg.get()).unwrap();
+    let version = if case == Case::DirectPut {
+        crate::VersionId::from_u64(42)
+    } else {
+        crate::VersionId::Null
+    };
+    let crate::StoredObject::Live(object) = pg
+        .get_object_version(&subject.bucket, &subject.key, version)
+        .unwrap()
+    else {
+        panic!("published live object")
+    };
+    assert_eq!(outcome.version_id, object.version_id);
+    assert_eq!(outcome.encryption, object.encryption);
+    assert_eq!(outcome.live_tags, object.tags);
+    assert_eq!(outcome.live_size, object.size);
+    assert_eq!(outcome.live_last_modified, object.last_modified);
+    let query = match case {
+        Case::DirectPut => None,
+        Case::OverwriteStandard => Some(
+            "SELECT generation_id FROM object_segments_reclaims WHERE bucket = ?1 AND key = ?2",
+        ),
+        Case::OverwriteMultipart => {
+            Some("SELECT generation_id FROM multipart_reclaims WHERE bucket = ?1 AND key = ?2")
+        }
+        _ => unreachable!(),
+    };
+    let stale = query.map(|sql| {
+        GenerationId::new(
+            pg.conn
+                .query_row(
+                    sql,
+                    rusqlite::params![subject.bucket.as_str(), subject.key.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+        )
+        .unwrap()
+    });
+    assert_eq!(outcome.stale_generation_id, stale);
+    drop(pg);
+    assert_eq!(
+        mixed.observe(),
+        before,
+        "outcome projection performs no mutation"
+    );
 }
 
 #[test]
@@ -465,13 +778,269 @@ fn staging_displaced_retirement_tls_complete_handoff() {
     matrix_cases("tls", &[Case::OverwriteStandard, Case::OverwriteMultipart]);
 }
 
+const DELETIONS: [Case; 7] = [
+    Case::Deletion(0, Deletion::Current),
+    Case::Deletion(2, Deletion::Version),
+    Case::Deletion(4, Deletion::Version),
+    Case::Deletion(1, Deletion::NullMarker),
+    Case::Deletion(4, Deletion::NullMarker),
+    Case::Deletion(0, Deletion::NumberedMarker),
+    Case::Deletion(0, Deletion::DeleteMarker),
+];
+
+#[test]
+fn staging_deletion_retirement_embedded_complete_handoff() {
+    matrix_cases("embedded", &DELETIONS);
+}
+
+#[test]
+fn staging_deletion_retirement_unix_complete_handoff() {
+    matrix_cases("unix", &DELETIONS);
+}
+
+#[test]
+fn staging_deletion_retirement_tls_complete_handoff() {
+    matrix_cases("tls", &DELETIONS);
+}
+
+#[test]
+fn staging_first_part_retirement_embedded_complete_handoff() {
+    matrix_cases("embedded", &[Case::FirstPart(0), Case::FirstPart(2)]);
+}
+
+#[test]
+fn staging_replacement_part_retirement_embedded_complete_handoff() {
+    matrix_cases("embedded", &[Case::ReplacePart, Case::ReplaceEmptyPart]);
+}
+
+#[test]
+fn staging_replacement_part_retirement_unix_complete_handoff() {
+    matrix_cases("unix", &[Case::ReplacePart, Case::ReplaceEmptyPart]);
+}
+
+#[test]
+fn staging_replacement_part_retirement_tls_complete_handoff() {
+    matrix_cases("tls", &[Case::ReplacePart, Case::ReplaceEmptyPart]);
+}
+
+#[test]
+fn staging_multipart_abort_retirement_embedded_complete_handoff() {
+    matrix_cases(
+        "embedded",
+        &[Case::AbortMultipart, Case::EmptyAbortMultipart],
+    );
+}
+
+#[test]
+fn staging_multipart_abort_retirement_unix_complete_handoff() {
+    matrix_cases("unix", &[Case::AbortMultipart, Case::EmptyAbortMultipart]);
+}
+
+#[test]
+fn staging_multipart_abort_retirement_tls_complete_handoff() {
+    matrix_cases("tls", &[Case::AbortMultipart, Case::EmptyAbortMultipart]);
+}
+
+#[test]
+fn staging_multipart_completion_retirement_embedded_complete_handoff() {
+    matrix_cases(
+        "embedded",
+        &[Case::CompleteMultipart, Case::EmptyCompleteMultipart],
+    );
+}
+#[test]
+fn staging_multipart_completion_retirement_unix_complete_handoff() {
+    matrix_cases(
+        "unix",
+        &[Case::CompleteMultipart, Case::EmptyCompleteMultipart],
+    );
+}
+#[test]
+fn staging_multipart_completion_retirement_tls_complete_handoff() {
+    matrix_cases(
+        "tls",
+        &[Case::CompleteMultipart, Case::EmptyCompleteMultipart],
+    );
+}
+
+#[test]
+fn staging_part_and_multipart_abort_retirement_damaged_owner_blocks_present_and_absent_slot() {
+    for case in [
+        Case::ReplacePart,
+        Case::ReplaceEmptyPart,
+        Case::AbortMultipart,
+        Case::EmptyAbortMultipart,
+    ] {
+        for absent in [false, true] {
+            let (mixed, proof) = setup(case, &[(2, false)]);
+            let proof = proof.unwrap();
+            with_terminal(&mixed, "installed", deadline(), |admission, terminal| {
+                seed(&mixed, &proof);
+                terminal.release_reservation().unwrap();
+                let route = admission
+                    .embedded_historical_publication_route(
+                        &mixed.fixture.runtime_map,
+                        terminal.id().pg_id(),
+                    )
+                    .unwrap();
+                let section = route.lock_until(deadline()).unwrap();
+                if absent {
+                    terminal
+                        .test_retire_embedded_with_hook(&section, deadline(), |point| {
+                            if point == "after-commit" {
+                                return Err(StoreError::OperationDeadlineExceeded {
+                                    context: "replacement retirement reply lost",
+                                });
+                            }
+                            Ok(())
+                        })
+                        .unwrap_err();
+                }
+                let node = mixed.node(4);
+                let pg = node.get_pg(terminal.id().pg_id().get()).unwrap();
+                let old = fixture(multipart_target()).subject.id.attempt;
+                assert_eq!(
+                    pg.conn
+                        .execute(
+                            "DELETE FROM payload_staging_resources WHERE attempt = ?1 AND role = 1",
+                            [&old]
+                        )
+                        .unwrap(),
+                    1
+                );
+                drop(pg);
+                let before = mixed.observe();
+                terminal
+                    .retire_embedded(&section, deadline())
+                    .expect_err("lost displaced custody cannot retire or confirm absence");
+                assert_eq!(mixed.observe(), before);
+                assert_eq!(
+                    terminal.slot_retirement_observation(),
+                    crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Unconfirmed
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn staging_multipart_completion_retirement_rechecks_omitted_and_session_custody_on_absence_retry() {
+    for case in [Case::CompleteMultipart, Case::EmptyCompleteMultipart] {
+        for absent in [false, true] {
+            for damage in [
+                "DELETE FROM payload_staging_owners WHERE part_number = 7",
+                "DELETE FROM payload_staging_owners WHERE part_number = 15",
+                "DELETE FROM payload_staging_resources WHERE role = 1 AND attempt IN (SELECT attempt FROM payload_staging_owners WHERE part_number = 7)",
+            ] {
+                let (mixed, proof) = setup(case, &[(2, false)]);
+                with_terminal(&mixed, "installed", deadline(), |admission, terminal| {
+                    seed(&mixed, proof.as_ref().unwrap());
+                    terminal.release_reservation().unwrap();
+                    let route = admission.embedded_historical_publication_route(&mixed.fixture.runtime_map, terminal.id().pg_id()).unwrap();
+                    let section = route.lock_until(deadline()).unwrap();
+                    if absent {
+                        terminal.test_retire_embedded_with_hook(&section, deadline(), |point| {
+                            if point == "after-commit" {
+                                Err(StoreError::OperationDeadlineExceeded { context: "completion retirement reply lost" })
+                            } else { Ok(()) }
+                        }).unwrap_err();
+                    }
+                    let node = mixed.node(4);
+                    let pg = node.get_pg(terminal.id().pg_id().get()).unwrap();
+                    let changes = pg.conn.total_changes();
+                    pg.conn.execute_batch(damage).unwrap();
+                    assert!(pg.conn.total_changes() > changes);
+                    drop(pg);
+                    let before = mixed.observe();
+                    terminal.retire_embedded(&section, deadline()).expect_err("missing cleanup custody cannot confirm retirement");
+                    assert_eq!(mixed.observe(), before);
+                    assert_eq!(terminal.slot_retirement_observation(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Unconfirmed);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn staging_first_part_retirement_unix_complete_handoff() {
+    matrix_cases("unix", &[Case::FirstPart(0), Case::FirstPart(2)]);
+}
+
+#[test]
+fn staging_first_part_retirement_tls_complete_handoff() {
+    matrix_cases("tls", &[Case::FirstPart(0), Case::FirstPart(2)]);
+}
+
+#[test]
+fn staging_first_part_retirement_slot_retry_rejects_lost_finalization_custody() {
+    use crate::node_runtime::pg_store::TerminalSlotRetirementObservation as Retired;
+    for count in [0, 2] {
+        for absent in [false, true] {
+            let (mixed, proof) = setup(Case::FirstPart(count), &[(2, false)]);
+            let proof = proof.unwrap();
+            with_terminal(&mixed, "installed", deadline(), |admission, terminal| {
+                seed(&mixed, &proof);
+                terminal.release_reservation().unwrap();
+                let route = admission
+                    .embedded_historical_publication_route(
+                        &mixed.fixture.runtime_map,
+                        terminal.id().pg_id(),
+                    )
+                    .unwrap();
+                let section = route.lock_until(deadline()).unwrap();
+                if absent {
+                    terminal
+                        .test_retire_embedded_with_hook(&section, deadline(), |point| {
+                            if point == "after-commit" {
+                                return Err(StoreError::OperationDeadlineExceeded {
+                                    context: "first part retirement reply lost",
+                                });
+                            }
+                            Ok(())
+                        })
+                        .unwrap_err();
+                }
+                let node = mixed.node(4);
+                let pg_id = terminal.id().pg_id().get();
+                let before = {
+                    let pg = node.get_pg(pg_id).unwrap();
+                    assert_eq!(
+                        pg.conn
+                            .execute("DELETE FROM payload_staging_resources WHERE role = 1", [])
+                            .unwrap(),
+                        1
+                    );
+                    (pg.conn.total_changes(), complete_pending::observe(&pg))
+                };
+                terminal
+                    .test_retire_embedded_with_hook(&section, deadline(), |_| {
+                        panic!("lost finalization custody reached DELETE")
+                    })
+                    .unwrap_err();
+                assert_eq!(terminal.slot_retirement_observation(), Retired::Unconfirmed);
+                let pg = node.get_pg(pg_id).unwrap();
+                assert_eq!(
+                    (pg.conn.total_changes(), complete_pending::observe(&pg)),
+                    before
+                );
+                assert_eq!(before.1.iter().all(Vec::is_empty), absent);
+            });
+        }
+    }
+}
+
 #[test]
 fn staging_displaced_retirement_lost_reply_then_logged_reclaim_completion_converges() {
     use crate::metadata_command::{
         DeleteObjectPayloadReclaimCommand, MetadataCommandId, MetadataCommandLogIndex,
         MetadataCommandPayload, ObjectPayloadReclaimClaimProof, ObjectPayloadReclaimCommand,
     };
-    for case in [Case::OverwriteStandard, Case::OverwriteMultipart] {
+    for case in [
+        Case::OverwriteStandard,
+        Case::OverwriteMultipart,
+        Case::Deletion(2, Deletion::Current),
+        Case::Deletion(4, Deletion::NullMarker),
+    ] {
         let (mixed, proof) = setup(case, &[(2, false)]);
         let proof = proof.unwrap();
         with_terminal(&mixed, "installed", deadline(), |admission, terminal| {
@@ -501,7 +1070,8 @@ fn staging_displaced_retirement_lost_reply_then_logged_reclaim_completion_conver
                 let generation = crate::GenerationId::new(generation).unwrap();
                 let key =
                     crate::ObjectKey::try_from(proof.target_context.as_deref().unwrap()).unwrap();
-                let payload = if case == Case::OverwriteStandard {
+                let payload = if matches!(case, Case::OverwriteStandard | Case::Deletion(0..=2, _))
+                {
                     ObjectPayloadReclaimCommand::Segments(
                         pg.get_object_segments_reclaim(&proof.bucket, &key, generation)
                             .unwrap()
@@ -561,7 +1131,12 @@ fn staging_displaced_retirement_lost_reply_then_logged_reclaim_completion_conver
 #[test]
 fn staging_displaced_retirement_transaction_rejects_lost_old_custody_on_absence_retry() {
     use crate::node_runtime::pg_store::TerminalSlotRetirementObservation as Retired;
-    for case in [Case::OverwriteStandard, Case::OverwriteMultipart] {
+    for case in [
+        Case::OverwriteStandard,
+        Case::OverwriteMultipart,
+        Case::Deletion(2, Deletion::Current),
+        Case::Deletion(4, Deletion::NullMarker),
+    ] {
         for absent in [false, true] {
             let (mixed, proof) = setup(case, &[(2, false)]);
             let proof = proof.unwrap();
@@ -618,7 +1193,7 @@ fn staging_displaced_retirement_transaction_rejects_lost_old_custody_on_absence_
 }
 
 #[test]
-fn staging_historical_command_release_does_not_release_live_put_or_admit_payload_only_abort() {
+fn staging_historical_command_release_does_not_release_live_put_or_invent_abort_part_proof() {
     for endpoints in [vec![], vec![(4, false)], vec![(4, true)]] {
         let (mixed, proof) = setup(Case::RetainPut, &endpoints);
         let proof = proof.unwrap();
@@ -632,21 +1207,11 @@ fn staging_historical_command_release_does_not_release_live_put_or_admit_payload
         });
         let (mixed, proof) = setup(Case::AbortPart, &endpoints);
         assert!(proof.is_none());
-        with_fanout(&mixed, "uncertain", deadline(), |_, owner| {
+        with_terminal(&mixed, "uncertain", deadline(), |_, terminal| {
             let before = mixed.observe();
-            let original = owner.installation_observation();
-            let failure = owner
-                .into_terminal()
-                .err()
-                .expect("physical-only cleanup stays gated");
-            assert!(failure
-                .error()
-                .to_string()
-                .contains("non-quiescent work integration"));
-            let owner = failure.into_fanout();
-            assert_eq!(owner.installation_observation(), original);
-            assert!(owner.completion().is_ok());
-            drop(owner);
+            assert_eq!(terminal.reservation_observation(), O::NotRequired);
+            assert!(!terminal.work().has_reservation_release());
+            terminal.release_reservation().unwrap();
             assert_eq!(mixed.observe(), before);
         });
     }

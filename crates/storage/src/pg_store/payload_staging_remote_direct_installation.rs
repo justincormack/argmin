@@ -11,6 +11,10 @@ use crate::storage_rpc::complete_direct_install as install;
 pub(in crate::node_runtime::pg_store) enum DirectInstallationCheck<'a, 'b> {
     Embedded(&'a crate::node_runtime::pg_store::DirectTerminalInstallationProof<'a, 'b>),
     Remote(&'a RemoteDirectInstallation<'a, 'b>),
+    // Streamed standard objects share CommitDirectPutObject and the same slot
+    // transaction, but must retain their distinct session/snapshot authority.
+    StreamPut(&'a crate::node_runtime::pg_store::StreamPutTerminalInstallationProof<'a, 'b>),
+    RemoteStreamPut(&'a super::super::RemoteStreamPutInstallation<'a, 'b>),
 }
 
 pub(in crate::node_runtime::pg_store) struct RemoteDirectInstallation<'a, 'wire> {

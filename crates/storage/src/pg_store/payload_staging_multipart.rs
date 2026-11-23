@@ -22,6 +22,14 @@ use crate::types::{
 use crate::{MetadataError, ObjectLayout, StoredObject, StreamUploadTarget, UploadState};
 use rusqlite::OptionalExtension;
 
+#[path = "payload_staging_multipart_retirement.rs"]
+mod retirement;
+pub(super) use retirement::require_abort_retirement;
+
+#[path = "payload_staging_completion_retirement.rs"]
+pub(super) mod completion_retirement;
+pub(super) use completion_retirement::require_completion_retirement;
+
 #[derive(Debug, thiserror::Error)]
 pub(in super::super) enum MultipartTerminalError {
     #[error("staging multipart terminal operation requires the enclosing command transaction")]
@@ -40,6 +48,8 @@ pub(in super::super) enum MultipartTerminalError {
     DisplacedPayload,
     #[error(transparent)]
     Displacement(#[from] object::ObjectError),
+    #[error(transparent)]
+    PartCustody(#[from] part::PartError),
     #[error(transparent)]
     Invariant(#[from] StagingInvariant),
     #[error(transparent)]

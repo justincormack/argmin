@@ -18,6 +18,14 @@ pub(in crate::node_runtime) struct EncryptedDirectDecisionFailure<'route, E> {
 }
 
 impl<'route, E> EncryptedDirectDecisionFailure<'route, E> {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        InspectedEncryptedDirectPayload<'route>,
+        EncryptedDirectDecisionError<E>,
+    ) {
+        (*self.custody, self.error)
+    }
     pub(in crate::node_runtime) fn request_error(&self) -> Option<&E> {
         match &self.error {
             EncryptedDirectDecisionError::Request(error) => Some(error),

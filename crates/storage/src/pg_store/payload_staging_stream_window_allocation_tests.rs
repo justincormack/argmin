@@ -82,7 +82,7 @@ pub(super) fn setup_live_with_floor(
     }
 }
 
-fn with_confirmed(
+pub(super) fn with_confirmed(
     f: &Setup,
     history: &str,
     action: impl FnOnce(
@@ -128,6 +128,22 @@ pub(super) fn with_confirmed_owned(
     count: usize,
     duration: Duration,
     action: impl FnOnce(
+        crate::cluster::EmbeddedPublicationSection<'_>,
+        Vec<crate::node_runtime::pg_store::ConfirmedStagingWindow<'_>>,
+    ),
+) {
+    with_confirmed_admission(f, history, count, duration, |_, section, windows| {
+        action(section, windows)
+    });
+}
+
+pub(super) fn with_confirmed_admission(
+    f: &Setup,
+    history: &str,
+    count: usize,
+    duration: Duration,
+    action: impl FnOnce(
+        &crate::StorageClusterRouteAdmission,
         crate::cluster::EmbeddedPublicationSection<'_>,
         Vec<crate::node_runtime::pg_store::ConfirmedStagingWindow<'_>>,
     ),
@@ -230,7 +246,7 @@ pub(super) fn with_confirmed_owned(
                 .unwrap_or_else(|e| panic!("{}", e.error())),
         );
     }
-    action(section, windows);
+    action(&admission, section, windows);
 }
 
 pub(super) fn inputs(

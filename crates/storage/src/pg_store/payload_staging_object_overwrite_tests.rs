@@ -123,6 +123,8 @@ fn staging_object_overwrite_atomically_retains_exact_old_windows_and_resources_t
                 assert_eq!(append::load(&pg, &next), expected(&next, &replacement));
                 let before = introduction::state(&pg);
                 let changes = pg.conn.total_changes();
+                super::super::object::require_direct_retirement(&pg, &topology(), &replacement)
+                    .unwrap();
                 assert!(matches!(
                     apply(&pg, &replacement),
                     Err(ObjectError::CommandBinding)
@@ -137,6 +139,8 @@ fn staging_object_overwrite_atomically_retains_exact_old_windows_and_resources_t
                 assert_reclaim(&pg, &first);
                 assert_eq!(append::load(&pg, &old), retained(&published));
                 assert_eq!(append::load(&pg, &next), expected(&next, &replacement));
+                super::super::object::require_direct_retirement(&pg, &topology(), &replacement)
+                    .unwrap();
             }
         }
     }

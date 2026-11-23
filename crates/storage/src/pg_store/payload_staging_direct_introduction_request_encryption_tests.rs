@@ -30,9 +30,13 @@ macro_rules! with_request_writer {
         with_request_writer!(@released false, $size, |$f, $writer, $fixture, $admission| $body)
     }};
     (@released $released:expr, $size:expr, |$f:ident, $writer:ident, $fixture:ident, $admission:ident| $body:block) => {{
+        with_request_writer!(@setup |_: &Setup| {}, @released $released, $size, |$f, $writer, $fixture, $admission| $body)
+    }};
+    (@setup $setup:expr, @released $released:expr, $size:expr, |$f:ident, $writer:ident, $fixture:ident, $admission:ident| $body:block) => {{
         let _clock = crate::clock::test_time_override_guard(2_000);
         let ($f, owner, proof) = inputs();
         prepare_bucket(&$f, &proof);
+        ($setup)(&$f);
         let before = reservations(&$f, &proof.bucket);
         let $admission = $f.handle.admit_current_route().unwrap();
         let route = $admission.active_put_object_route(&proof.bucket, &owner.subject.key).unwrap();
@@ -63,6 +67,9 @@ macro_rules! with_request_writer {
 
 #[path = "payload_staging_direct_contender_drain_tests.rs"]
 mod contender_drain;
+
+#[path = "payload_staging_direct_request_finish_tests.rs"]
+mod request_finish;
 
 #[test]
 fn staging_encrypted_request_contender_capture_retains_exact_command_payload_and_budget() {
@@ -219,7 +226,8 @@ fn staging_encrypted_request_embedded_publishes_readable_payload_and_retires_exa
             fixture.encrypt_for_subject(prepared.encryption_subject(), &plaintext);
             let wrap_context = prepared.object_encryption_subject().dek_wrap_subject().aead_context().to_vec();
             let evidence = fixture.committed_encryption_evidence(prepared.object_encryption_subject());
-            let input = terminal_input(evidence.encryption().clone(), fixture.payload_crc64);
+            let mut input = terminal_input(evidence.encryption().clone(), fixture.payload_crc64);
+            input.tags = Some(crate::tests::object_tags("<Tagging><TagSet><Tag><Key>outcome</Key><Value>retained</Value></Tag></TagSet></Tagging>"));
             let mut payload = prepared.bind_ciphertext(fixture.storage_bytes.clone(), evidence)
                 .unwrap_or_else(|e| panic!("{}", e.error()));
             let owner = files::load_owner(&f);
@@ -313,12 +321,50 @@ fn staging_encrypted_request_embedded_publishes_readable_payload_and_retires_exa
             assert_eq!(publication.test_attempts(), 11, "ready observation performs no effect");
             assert_eq!(members(&f), applied);
             crate::clock::with_time_override(bounds.1, || publication.advance_embedded(&section)).expect_err("readiness must still check the original deadline");
-            let mut terminal = publication.into_terminal().unwrap_or_else(|e| panic!("{}", e.error()));
+            let terminal = publication.into_terminal().unwrap_or_else(|e| panic!("{}", e.error()));
             assert_eq!(terminal.test_attempts(), 11);
-            terminal.release_reservation().unwrap();
+            let failure = terminal.into_outcome_embedded(&section).expect_err("unreleased command cannot return success");
+            assert!(failure.error().to_string().contains("released and retired command"));
+            let mut terminal = failure.into_writer();
+            assert_eq!(terminal.test_attempts(), 11);
+            let bucket_pg = topology().bucket_pg_for(&owner.subject.bucket);
+            let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+            node.get_pg(bucket_pg).unwrap().conn.execute_batch("CREATE TEMP TRIGGER terminal_release_failure BEFORE DELETE ON bucket_write_reservations BEGIN SELECT RAISE(ABORT, 'terminal progress release fault'); END;").unwrap();
+            let before = members(&f);
+            let error = terminal.advance_embedded(&section).unwrap_err();
+            let cause = std::error::Error::source(&error).unwrap().downcast_ref::<crate::BucketSnapshotLoadError>().unwrap();
+            let crate::BucketSnapshotLoadError::Metadata(cause) = cause else { panic!("expected metadata release failure: {cause:?}") };
+            assert!(cause.to_string().contains("terminal progress release fault"), "{cause}");
             assert_eq!(terminal.test_attempts(), 12);
-            terminal.retire_embedded(&section).unwrap();
+            assert_eq!(terminal.reservation(), crate::node_runtime::pg_store::TerminalReservationObservation::Unconfirmed);
+            assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::NoAttemptObserved);
+            assert_eq!(members(&f), before);
+            node.get_pg(bucket_pg).unwrap().conn.execute_batch("DROP TRIGGER terminal_release_failure").unwrap();
+            let failure = terminal.into_outcome_embedded(&section).expect_err("uncertain release cannot return success");
+            let mut terminal = failure.into_writer();
+            assert_eq!(terminal.test_attempts(), 12);
+            assert_eq!(terminal.reservation(), crate::node_runtime::pg_store::TerminalReservationObservation::Unconfirmed);
+            assert!(!terminal.advance_embedded(&section).unwrap().is_complete());
             assert_eq!(terminal.test_attempts(), 13);
+            assert_eq!(terminal.reservation(), crate::node_runtime::pg_store::TerminalReservationObservation::Released);
+            assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::NoAttemptObserved, "release step must not also retire");
+            terminal.test_advance_embedded_with_hook(&section, |point| {
+                if point == "after-commit" { return Err(StoreError::OperationDeadlineExceeded { context: "terminal progress retirement reply lost" }); }
+                Ok(())
+            }).unwrap_err();
+            assert_eq!(terminal.test_attempts(), 14);
+            assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Unconfirmed);
+            let retired = members(&f);
+            let failure = terminal.into_outcome_embedded(&section).expect_err("lost retirement reply is not success");
+            let mut terminal = failure.into_writer();
+            assert_eq!(terminal.test_attempts(), 14);
+            assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Unconfirmed);
+            assert!(terminal.advance_embedded(&section).unwrap().is_complete());
+            assert_eq!(terminal.test_attempts(), 15);
+            for _ in 0..2 { assert!(terminal.advance_embedded(&section).unwrap().is_complete()); }
+            assert_eq!(terminal.test_attempts(), 15, "confirmed observation must not retry effects");
+            crate::clock::with_time_override(bounds.1, || terminal.advance_embedded(&section)).expect_err("complete observation is still authority bound");
+            assert_eq!(members(&f), retired);
             assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Retired);
             let mut stored = Vec::new();
             for (index, node) in window.participants.files.iter().enumerate().take(usize::from(window.geometry.ec.k)) {
@@ -338,10 +384,32 @@ fn staging_encrypted_request_embedded_publishes_readable_payload_and_retires_exa
                 if id == 4 { assert!(complete_pending::observe(&pg).iter().all(Vec::is_empty)); }
             }
             let after = members(&f);
-            drop(terminal);
-            assert_eq!(members(&f), after, "terminal Drop must not perform cleanup");
+            let failure = crate::clock::with_time_override(bounds.1, || terminal.into_outcome_embedded(&section)).expect_err("expired completion cannot return success");
+            let terminal = failure.into_writer();
+            assert_eq!(terminal.test_attempts(), 15);
+            let outcome = terminal.into_outcome_embedded(&section).unwrap_or_else(|e| panic!("{}", e.error()));
+            assert_outcome(&outcome, &command);
+            assert_eq!(members(&f), after, "consuming completion must not perform cleanup or mutate metadata");
         });
     }
+}
+
+pub(super) fn assert_outcome(
+    outcome: &crate::FinalizeDirectPutObjectOutcome,
+    command: &crate::metadata_command::MetadataCommandEnvelope,
+) {
+    let crate::metadata_command::MetadataCommandPayload::CommitDirectPutObject(commit) =
+        command.payload()
+    else {
+        panic!("direct commit")
+    };
+    assert_eq!(outcome.version_id, commit.object.version_id);
+    assert_eq!(outcome.encryption, commit.object.encryption);
+    assert_eq!(outcome.live_tags, commit.object.tags);
+    assert_eq!(outcome.live_size, commit.object.size);
+    assert_eq!(outcome.live_last_modified, commit.last_modified_millis);
+    assert!(commit.stale_payload.is_none());
+    assert_eq!(outcome.stale_generation_id, None);
 }
 
 fn terminal_input(encryption: crate::ObjectEncryption, crc: u64) -> crate::StreamPutCommitInput {
@@ -579,17 +647,10 @@ fn staging_encrypted_publication_budget_exhaustion_preserves_each_effect_owner()
                 let before = members(&f);
                 let proof = terminal.reservation();
                 let slot = terminal.retirement();
-                if stage == "release" {
-                    assert!(matches!(terminal.release_reservation().unwrap_err(),
-                        crate::BucketSnapshotLoadError::Store(StoreError::MetadataCommandContention {
-                            context: "encrypted direct terminal attempt budget"
-                        })));
-                } else {
-                    assert!(matches!(terminal.retire_embedded(&section).unwrap_err(),
-                        crate::node_runtime::pg_store::CompleteRetirementSendError::NotSent(StoreError::MetadataCommandContention {
-                            context: "encrypted direct terminal attempt budget"
-                        })));
-                }
+                let error = terminal.advance_embedded(&section).unwrap_err();
+                let cause = std::error::Error::source(&error).unwrap();
+                let diagnostic = if let Some(crate::BucketSnapshotLoadError::Store(error)) = cause.downcast_ref::<crate::BucketSnapshotLoadError>() { error.to_string() } else { cause.to_string() };
+                assert!(diagnostic.contains("encrypted direct terminal attempt budget"), "{diagnostic}");
                 assert_eq!(terminal.test_attempts(), count);
                 assert_eq!(terminal.reservation(), proof);
                 assert_eq!(terminal.retirement(), slot);

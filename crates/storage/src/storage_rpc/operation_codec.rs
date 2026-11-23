@@ -2198,19 +2198,25 @@ pub(crate) fn decode_stream_put_finalize_snapshot_request(
 pub(crate) fn encode_stream_put_finalize_snapshot_response(
     response: &StorageRpcStreamPutFinalizeSnapshotResponse,
 ) -> Result<Vec<u8>, StorageRpcPayloadError> {
+    encode_stream_put_finalize_storage_snapshot(&response.snapshot)
+}
+
+fn encode_stream_put_finalize_storage_snapshot(
+    snapshot: &StreamPutFinalizeStorageSnapshot,
+) -> Result<Vec<u8>, StorageRpcPayloadError> {
     validate_stream_put_finalize_snapshot_identity(
         &StorageRpcObjectRequest {
             node_id: NodeId::new(0),
             cluster_epoch: ClusterEpoch::new(1).expect("nonzero epoch"),
             pg_id: PgId::new(0),
-            bucket: response.snapshot.session.bucket.clone(),
-            key: response.snapshot.session.key.clone(),
+            bucket: snapshot.session.bucket.clone(),
+            key: snapshot.session.key.clone(),
         },
-        &response.snapshot.session.session_id,
-        &response.snapshot,
+        &snapshot.session.session_id,
+        snapshot,
     )?;
     let mut out = Vec::new();
-    put_stream_put_finalize_storage_snapshot(&mut out, &response.snapshot);
+    put_stream_put_finalize_storage_snapshot(&mut out, snapshot);
     Ok(out)
 }
 

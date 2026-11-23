@@ -242,7 +242,7 @@ impl CompletePublicationRequest<'_> {
             // A released bucket proof is not transported as authority. The
             // receiver independently requires its exact durable retry owner in
             // this same transaction, including on absence/lost-reply retries.
-            command.require_slot_retirement_custody(pg)?;
+            command.require_slot_retirement_custody(pg, node)?;
             let mut removal = if slot.is_some() {
                 Some(pg.conn.prepare_cached("DELETE FROM metadata_command_pending_slot WHERE singleton = 0 AND cluster_epoch = ?1 AND pg_id = ?2 AND log_index = ?3 AND command_checksum = ?4 AND command_bytes = ?5 AND scope_bucket = ?6 AND publication_started = 1")
                     .map_err(|error| database("prepare exact complete pending retirement", error))?)

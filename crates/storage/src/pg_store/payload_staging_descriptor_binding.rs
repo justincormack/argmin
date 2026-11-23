@@ -76,12 +76,7 @@ impl BoundIntroductionDescriptor<'_> {
         pg: &PgStore,
     ) -> Result<(), introduction::IntroductionError> {
         let expected = &self.descriptor.0;
-        if pg.pg_id != expected.subject.object_pg.get()
-            || !matches!(
-                expected.subject.target,
-                StagingTarget::DirectPut | StagingTarget::UploadPart { .. }
-            )
-        {
+        if pg.pg_id != expected.subject.object_pg.get() {
             return Err(introduction::IntroductionError::CommandBinding);
         }
         sql::require_creation_retirement(&pg.conn, expected, self.topology)?;
@@ -178,6 +173,26 @@ impl AppendDescriptor {
 }
 
 impl BoundAppendDescriptor<'_> {
+    pub(in super::super::super) fn require_retirement_custody(
+        &self,
+        pg: &PgStore,
+    ) -> Result<(), append::AppendError> {
+        let MetadataCommandPayload::AppendStreamSegment(command) = self.command.payload() else {
+            unreachable!("bound append")
+        };
+        if pg.pg_id != self.descriptor.subject.object_pg.get() {
+            return Err(append::AppendError::CommandBinding);
+        }
+        sql::require_append_retirement(
+            &pg.conn,
+            &self.descriptor.subject,
+            &self.descriptor.window,
+            &command.segment,
+            self.topology,
+        )?;
+        Ok(())
+    }
+
     pub(in super::super) fn inputs(
         &self,
     ) -> (

@@ -12,6 +12,10 @@ use rusqlite::{params, types::FromSql, types::ValueRef, Connection, OptionalExte
 
 use super::super::command_log::{MetadataCheckpointTableBlock, MetadataCheckpointValue};
 
+#[path = "payload_staging_append_retirement.rs"]
+mod append_retirement;
+pub(super) use append_retirement::require_append_retirement;
+
 /// Both exact-route enumeration and its summary use this projection. Retained
 /// ownership survives sessions, manifests and reservations; neither lifecycle,
 /// selected-reference presence nor an expired cutoff permits pruning its routes.
@@ -1471,7 +1475,8 @@ pub(super) fn load(
 
 /// Retiring the creation slot must leave its exact durable cleanup owner intact.
 /// Validate only the immutable introduction and its creation obligation (live
-/// for Direct PUT, release-due for UploadPart):
+/// for active Direct/streamed PUT, release-due after terminal transfer and for
+/// UploadPart):
 /// later appends/terminal transitions may legitimately extend this owner before
 /// a lost retirement reply is retried. No unbounded manifest/history scan and no
 /// reservation release or owner mutation occurs here.
@@ -1534,15 +1539,25 @@ pub(super) fn require_creation_retirement(
     let retained = read_resource(rows.next()?.ok_or(PersistenceError::Row(
         "creation retirement resource missing",
     ))?)?;
-    let proof = match (&subject.target, &retained) {
-        (StagingTarget::DirectPut, ResourceResponsibility::Live(proof))
-        | (StagingTarget::UploadPart { .. }, ResourceResponsibility::ReleaseDue(proof)) => proof,
+    let active = owner.lifecycle == StagingLifecycle::Active;
+    if !matches!(
+        (&owner.resources.generation, active),
+        (ResourceResponsibility::Live(_), true) | (ResourceResponsibility::ReleaseDue(_), false)
+    ) {
+        return Err(StagingInvariant::Resource.into());
+    }
+    let retain_live = active && !matches!(subject.target, StagingTarget::UploadPart { .. });
+    let proof = match (&retained, retain_live) {
+        (ResourceResponsibility::Live(proof), true)
+        | (ResourceResponsibility::ReleaseDue(proof), false) => proof,
+        _ => return Err(StagingInvariant::Resource.into()),
+    };
+    let original = match &expected.resources.creation {
+        ResourceResponsibility::Live(proof) | ResourceResponsibility::ReleaseDue(proof) => proof,
         _ => return Err(StagingInvariant::Resource.into()),
     };
     proof.validate(subject, subject.creation_operation())?;
-    if retained != expected.resources.creation
-        || proof.release_pg.get() != topology.bucket_pg_for(&subject.bucket)
-    {
+    if proof != original || proof.release_pg.get() != topology.bucket_pg_for(&subject.bucket) {
         return Err(PersistenceError::Row(
             "creation retirement resource differs",
         ));

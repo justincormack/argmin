@@ -9,6 +9,70 @@ use super::*;
 use crate::node_runtime::clients::{UnixStorageNodeClient, UnixStorageNodeMetadataCommandSession};
 
 impl CompletePublicationSender {
+    pub(in crate::node_runtime::pg_store) fn retire_abandoned_part_remote(
+        scope: AbandonedPartRetirement<'_>,
+        held: &mut crate::node_client::CompletePrimarySessionBorrow<'_>,
+    ) -> Result<(), CompleteRetirementSendError> {
+        let (route, request, cutoff, observation) = scope.into_parts();
+        let terminal = TerminalSlotRetirementAuthority {
+            route,
+            id: request.id(),
+            sha256: request.command_sha256(),
+            cutoff: CapturedPublicationDeadline {
+                local: cutoff.0,
+                portable: cutoff.1,
+            },
+        };
+        terminal
+            .require_request(&request)
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        let transport = request.prepare_transport_with_upper_bound(cutoff.0, cutoff.1);
+        let previous = *observation;
+        *observation = TerminalSlotRetirementObservation::Unconfirmed;
+        held.send_complete_retirement(CompleteRetirementAttempt {
+            transport: &transport,
+            terminal: &terminal,
+            observation,
+            previous,
+        })
+    }
+
+    /// Borrow the original source/cleanup owner; never reconstruct an ordinary
+    /// cleanup sender with independent installation or release history.
+    pub(in crate::node_runtime::pg_store) fn retire_abandoned_part(
+        scope: AbandonedPartRetirement<'_>,
+        section: &crate::cluster::EmbeddedPublicationSection<'_>,
+        #[cfg(test)] hook: impl FnMut(&'static str) -> Result<(), StoreError>,
+    ) -> Result<(), CompleteRetirementSendError> {
+        let (route, request, cutoff, observation) = scope.into_parts();
+        let cutoff = CapturedPublicationDeadline {
+            local: cutoff.0,
+            portable: cutoff.1,
+        };
+        route
+            .require_embedded_section(section)
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        let terminal = TerminalSlotRetirementAuthority {
+            route,
+            id: request.id(),
+            sha256: request.command_sha256(),
+            cutoff,
+        };
+        terminal
+            .require_request(&request)
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        let transport = request.prepare_transport(cutoff.local);
+        *observation = TerminalSlotRetirementObservation::Unconfirmed;
+        transport.retire_embedded(
+            section,
+            &terminal,
+            #[cfg(test)]
+            hook,
+        )?;
+        *observation = TerminalSlotRetirementObservation::Retired;
+        Ok(())
+    }
+
     pub(in crate::node_runtime::pg_store) fn retire_remote_direct_introduction(
         scope: crate::node_runtime::pg_store::payload_staging::RemoteIntroductionRetirementScope<
             '_,
@@ -286,6 +350,14 @@ impl CompleteTerminalHandoff<'_> {
         self.with_retirement_attempt(deadline, |attempt| {
             session.send_complete_retirement(attempt)
         })
+    }
+
+    pub(in crate::node_runtime::pg_store) fn retire_remote_held(
+        &mut self,
+        held: &mut crate::node_client::CompletePrimarySessionBorrow<'_>,
+        deadline: Instant,
+    ) -> Result<(), CompleteRetirementSendError> {
+        self.with_retirement_attempt(deadline, |attempt| held.send_complete_retirement(attempt))
     }
 
     fn with_retirement_attempt(

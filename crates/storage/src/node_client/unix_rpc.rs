@@ -4341,6 +4341,18 @@ impl UnixStorageNodeClient {
 }
 
 impl MetadataCommandInspectionNodeClient for UnixStorageNodeClient {
+    fn complete_settled_witness_prefix_with_cutoff_until(
+        &self,
+        pg_id: PgId,
+        epoch: ClusterEpoch,
+        deadline: Instant,
+        cutoff: StorageRpcOperationDeadline,
+    ) -> Result<MetadataCommandReplicaState, StoreError> {
+        UnixStorageNodeClient::complete_settled_witness_prefix_with_cutoff_until(
+            self, pg_id, epoch, deadline, cutoff,
+        )
+    }
+
     fn complete_settled_witness_prefix_until(
         &self,
         pg_id: PgId,

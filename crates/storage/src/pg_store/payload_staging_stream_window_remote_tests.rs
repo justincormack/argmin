@@ -32,7 +32,25 @@ pub(in super::super) fn setup(
     setup_with_endpoints(target, appended, [(4, tls), (0, !tls)])
 }
 
-pub(super) fn setup_with_endpoints<const N: usize>(
+pub(in super::super) fn setup_with_endpoints<const N: usize>(
+    target: StagingTarget,
+    appended: bool,
+    endpoints: [(u32, bool); N],
+) -> (
+    test_util::TempDir,
+    Mixed,
+    Option<BucketWriteReservationProof>,
+) {
+    from_setup(
+        super::super::allocation::setup_live(target.clone(), false),
+        target,
+        appended,
+        endpoints,
+    )
+}
+
+pub(in super::super) fn from_setup<const N: usize>(
+    setup: Setup,
     target: StagingTarget,
     appended: bool,
     endpoints: [(u32, bool); N],
@@ -47,7 +65,7 @@ pub(super) fn setup_with_endpoints<const N: usize>(
         map,
         handle,
         context,
-    } = super::super::allocation::setup_live(target.clone(), false);
+    } = setup;
     let mut f = Mixed::from_settled_fixture(map, handle, context, endpoints);
     let mut owner = fresh_capture::template(target);
     let node = f.node(NodeId::new(4));

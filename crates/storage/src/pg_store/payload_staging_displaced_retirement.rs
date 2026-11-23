@@ -1,7 +1,7 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Inspect an applied overwrite's independent reclaim handoff. No cleanup or
+//! Inspect an applied publication/deletion's independent reclaim handoff. No cleanup or
 //! owner mutation: even a consumed root must leave exact retained windows and
 //! release obligations. The caller owns the slot-removal transaction.
 use super::*;
@@ -13,7 +13,6 @@ pub(super) fn require_displacement(
     pg: &PgStore,
     topology: &PgTopology,
     envelope: &MetadataCommandEnvelope,
-    command: &CommitDirectPutObjectCommand,
     expected: &ObjectPayloadReclaimCommand,
 ) -> Result<(), ObjectError> {
     let mut manifests = BTreeMap::<Option<u32>, Vec<Segment>>::new();
@@ -72,10 +71,75 @@ pub(super) fn require_displacement(
             (&root.bucket, &root.key, root.generation_id)
         }
     };
-    if bucket != &command.object.bucket
-        || key != &command.object.key
-        || generation == command.object.generation_id
-        || !command.object.version_id.is_null()
+    // Derive the expected subject from the authenticated command, not a
+    // caller-selected target. The enclosing boundary proves exact application.
+    let (command_bucket, command_key, incarnation, target_matches) = match envelope.payload() {
+        MetadataCommandPayload::CommitMultipartObject(command) => (
+            &command.object.bucket,
+            &command.object.key,
+            command
+                .bucket_write_reservation
+                .bucket_incarnation_generation,
+            command.object.version_id.is_null()
+                && generation != command.object.generation_id
+                && command.stale_payload.as_ref() == Some(expected),
+        ),
+        MetadataCommandPayload::CommitDirectPutObject(command) => (
+            &command.object.bucket,
+            &command.object.key,
+            command
+                .bucket_write_reservation
+                .bucket_incarnation_generation,
+            command.object.version_id.is_null()
+                && generation != command.object.generation_id
+                && command.stale_payload.as_ref() == Some(expected),
+        ),
+        MetadataCommandPayload::DeleteObjectVersion(command) => (
+            &command.bucket,
+            &command.key,
+            command
+                .bucket_write_reservation
+                .bucket_incarnation_generation,
+            matches!(&command.target,
+            crate::metadata_command::DeleteObjectVersionTarget::Live {
+                generation_id, layout, payload,
+            } if *generation_id == generation && payload == expected
+                && match (layout, expected) {
+                    (ObjectLayout::Standard, ObjectPayloadReclaimCommand::Segments(_)) => true,
+                    (ObjectLayout::MultipartManifest { parts_count }, ObjectPayloadReclaimCommand::Multipart(root)) =>
+                        parts_count.get() as usize == root.parts.len(),
+                    _ => false,
+                }),
+        ),
+        MetadataCommandPayload::InsertDeleteMarker(command) => (
+            &command.bucket,
+            &command.key,
+            command
+                .bucket_write_reservation
+                .bucket_incarnation_generation,
+            command.version_id.is_null() && command.stale_payload.as_ref() == Some(expected),
+        ),
+        MetadataCommandPayload::DeleteObjectPayloadReclaim(command) => (
+            &command.bucket,
+            &command.key,
+            command.reclaim_claim.bucket_incarnation_generation,
+            command.generation_id == generation
+                && command.payload == *expected
+                && command.reclaim_claim.reclaim_kind == expected.kind()
+                && command.reclaim_claim.cluster_epoch <= envelope.id().cluster_epoch()
+                && !command.reclaim_claim.claim_id.is_empty()
+                && !command.reclaim_claim.owner_token.is_empty(),
+        ),
+        _ => return Err(ObjectError::CommandBinding),
+    };
+    if bucket != command_bucket
+        || key != command_key
+        || !target_matches
+        || incarnation == 0
+        || envelope
+            .payload()
+            .primary_bucket_write_reservation_proof()
+            .is_some_and(|proof| !envelope.bucket_write_reservation_subject_matches(proof))
     {
         return Err(ObjectError::DisplacedOwner);
     }
@@ -95,6 +159,14 @@ pub(super) fn require_displacement(
         (_, None, None) => false,
         _ => return Err(ObjectError::DisplacedOwner),
     };
+    if present
+        && matches!(
+            envelope.payload(),
+            MetadataCommandPayload::DeleteObjectPayloadReclaim(_)
+        )
+    {
+        return Err(ObjectError::DisplacedOwner);
+    }
     if pg.conn.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE bucket = ?1 AND key = ?2 AND generation_id = ?3 AND status = 0)",
         rusqlite::params![bucket, key, generation.get()], |r| r.get::<_, bool>(0))?
     {
@@ -116,11 +188,10 @@ pub(super) fn require_displacement(
     for owner in &owners {
         owner.validate(topology)?;
         owner.subject.require_generation_high_water(high_water)?;
-        if owner.subject.bucket_incarnation
-            != command
-                .bucket_write_reservation
-                .bucket_incarnation_generation
+        if owner.subject.bucket_incarnation != incarnation
             || !command_follows(owner.subject.id.introduction, envelope.id())
+            || matches!(envelope.payload(), MetadataCommandPayload::DeleteObjectPayloadReclaim(command)
+                if owner.subject.originating_epoch > command.reclaim_claim.cluster_epoch)
         {
             return Err(ObjectError::DisplacedOwner);
         }

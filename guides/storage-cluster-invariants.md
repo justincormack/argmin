@@ -133,6 +133,46 @@ Every public `StorageCluster` operation must fit one of these classes:
   enforced at open/bind. See [PG Store Recovery
   Boundary](#pg-store-recovery-boundary) below.
 
+## Encryption binding through multipart completion
+
+SSE-S3 and SSE-C both encrypt payloads with Cobblestone. The separate
+`ProvisionalV1` / `ObjectSubjectV2` discriminator describes DEK wrapping and
+encrypted checksum metadata, not a choice of payload cipher or plaintext mode.
+In-progress MPUs retain `ProvisionalV1` through UploadPart. Each part's payload
+already authenticates its storage-owned object/upload/part/generation/segment
+subject; provisional wrapping does not mean unauthenticated payload.
+
+At object publication the crypto owner normally rewraps the **same DEK** and
+seals checksum metadata under purpose-separated contexts derived from the exact
+object subject. This produces `ObjectSubjectV2` without rewriting payload shards.
+An in-progress MPU must not be seeded with this committed successor: production
+write resumption requires provisional state. Payload-bearing tests must unwrap
+the persisted key using the appropriate binding, not bypass wrapping with a
+fixture's plaintext DEK.
+
+SSE-C has one compatibility exception: completion without repeated customer-key
+headers is allowed in the non-checksum case (subject to authorization and bucket
+policy). The server cannot rewrap the DEK without that key, so completion retains
+the **exact** provisional upload encryption state. It must not substitute another
+state or invent committed evidence. Subsequent payload reads still require the
+customer key and authenticate the payload's original subjects. This exception
+does not apply to SSE-S3 or standard PUT publication.
+
+For integrations we control, prefer supplying the original SSE-C header triad
+over HTTPS on completion, and use the supported multipart checksum protocol.
+Providing the key lets Argmin establish the additional committed-object binding;
+checksums independently provide client/server integrity validation. This is
+guidance, not an extra S3 acceptance requirement or a claim that AWS uses our
+internal binding scheme. The API reference requires customer-key headers for
+checksum-enabled completion and notes additional bucket-policy requirements.
+See [AWS CompleteMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html)
+and [AWS's SSE-C multipart examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/specifying-s3-c-encryption.html).
+
+The AWS-facing `test_sse_c_complete_multipart_allows_missing_headers` covers
+successful completion, rejection of a keyless GET, and exact keyed GET readback;
+`test_sse_c_complete_multipart_checksum_requires_headers` pins the checksum
+negative. These live in [sse_c.rs](../crates/s3-tests/tests/sse_c.rs).
+
 ## PG Store Recovery Boundary
 
 This section states the current recovery boundary for local PG metadata stores.
@@ -368,6 +408,249 @@ retirement invalidates local prefix validation, exact retirement retry does not
 restore it: explicit complete-state recovery is required before confirmation.
 Remote append preparation/installation and candidate Direct PUT terminal paths
 are described below. Live frontend selection remains gated.
+
+Candidate embedded streamed-PUT finalization snapshot preparation consumes the
+confirmed successor window after creation/append retirement. It retains the
+original complete-command history and immutable deadlines. Under the original
+admitted primary section and one object-PG read snapshot, it requires the same
+settled prefix, active owner/window, issuer, generation reservation and complete
+session comparison evidence, including the allocation cursor. Every durable
+staged segment must match the owner's retained references. An allocated but
+unpublished segment blocks preparation even if the supplied comparison evidence
+contains the advanced cursor. UploadPart and remote-window custody cannot be
+reinterpreted as embedded PUT authority. Only the current ETag is exposed as a
+logical observation; the storage snapshot remains inseparable from custody.
+Failure returns the original window, and neither preparation nor Drop mutates
+metadata or cleans payload. Remote PUT and UploadPart finalization preparation
+and live selection remain open.
+
+That embedded snapshot can now consume itself into a prepared streamed-PUT
+terminal command. The snapshot owner mints and retains the provisional encryption
+subject; preparation requires committed-encryption evidence bound to that exact
+subject and immutable material. Under the same admitted primary and a single
+read transaction, reload the session/generation/manifest/current-object facts
+and require exact snapshot equality. Derive size, aggregate plaintext CRC,
+segment witnesses/placements, object EC geometry and creation reservation from
+retained state, not independent caller DTOs. Read the next sequence/index and
+mint the timestamp only after validation. The new complete submission remains
+with the original snapshot/window; neither command nor custody can be extracted
+in production. Preparation and Drop have no durable effects.
+
+The candidate embedded streamed-PUT installation step consumes that prepared
+holder into one submission owner. Only a private borrowed proof can accompany
+its exact complete-command identity into the classified pending-slot transaction.
+Inside that transaction, require the captured applied prefix, session/cursor,
+generation reservation, current-object snapshot and retained owner/manifest, and
+the still-current command position and write sequence. An uncertain exact retry
+may already occupy the slot, but must validate its scope and both side indexes.
+Intersect the original captured cutoff into the effect fence and carry the
+original work deadline to the final pre-insert check. Commit ambiguity or unwind
+retains Unconfirmed; a later definitive rejection cannot erase it. Confirmed
+installation never regresses, but is not a current publication authorization.
+Drop performs no cleanup or reservation release. Confirmed installation now
+consumes into a candidate publication holder retaining that snapshot/window and
+the original complete-submission history. The shared sender inherits the captured
+monotonic and absolute portable cutoffs without recomputing either. Every embedded
+effect validates the original section and authority; application follows the
+designated witness, primary, then remaining members. Lost replies or unwind retain
+uncertainty and prevent the all-member handoff until exact confirmation. Only
+after every member confirms may the holder consume into the existing terminal
+owner, dropping resolved predecessor/snapshot bookkeeping but no durable owner,
+reference or resource obligation. This handoff itself neither releases reservations
+nor retires the pending slot. Its narrow streamed-PUT terminal owner now exposes
+separate admitted embedded release and retirement operations, with no raw proof,
+generic terminal extraction or caller-selected deadline. Release uses only the
+command's exact stream-creation proof; uncertain release blocks retirement until
+confirmed. The existing retirement transaction checks the exact complete slot,
+side indexes, applied evidence, published owner/resources and independent displaced
+reclaim custody, including on an absent-slot retry. Original cutoffs reach the
+final delete/commit checks. Lost replies and unwind retain uncertainty; confirmed
+retries never target a successor slot. Objects, reclaim roots and staging owners
+survive release/retirement and Drop. Consuming streamed-PUT response projection
+requires both confirmations and the original section/cutoffs. It projects only
+the exact retained committed command, not a later object lookup or detached
+equivalent context; failure returns the same terminal holder and history without
+effects. The candidate supplies storage response fields with a unit logical
+value; frontend preparation-value custody is still a driver responsibility.
+The bounded embedded prepared-command driver now retains that logical value
+through installation, marker publication, witness/primary/remaining apply,
+release, retirement and result. Each call makes at most one attempt per effect
+and stops at the first error, returning the same owning phase/value. Retry cannot
+reset history or supply another deadline, command or cohort. There is no internal
+contender drain or fresh work budget. Only an installation phase with no observed
+acceptance can discard its stale command/logical preparation and consume into
+reinspection. That private owner must reconfirm primary/witness and reload fresh
+logical facts against its original captured session/generation before another
+terminal preparation; it cannot expose the old snapshot or renew physical
+authority. Uncertain/installed transitions retain the original holder. A pending
+contender still blocks reinspection without being drained. A separate consuming
+capture now retains one exact contender with the waiting stream and can finish
+the quiescent, reservation-only, object-deletion, standard-object-publication,
+part-publication, UploadPart-creation, MPU-completion, ordinary stream-abort and
+whole-MPU-abort and source-bound abandoned-finalizer terminal-work classes, under
+the original
+section and cutoffs. Contenders release
+only their own required command proof after all-member apply and before exact
+slot retirement; an independent waiting stream's proof and cleanup owner remain retained.
+Release errors preserve their typed cause and owning phase; uncertain release
+must be confirmed by exact retry,
+while a confirmed release is not repeated after retirement failure. Deletion and
+marker contenders additionally require their exact displaced owner/reclaim
+custody in the retirement transaction. They do not delete physical payload or
+retire staging owners; an undisplacing marker retains the old object references.
+Competing Direct PUT and streamed-PUT publication likewise validate both selected
+object ownership and independent displaced reclaim custody before retirement.
+Reinspection observes that winner before another preparation can name it as the
+next displaced object. The waiting stream's independent cleanup owner and
+resources survive. First/replacement part contenders likewise release only their
+finalization proof and retain exact selected-part and displaced-owner custody;
+even an empty displaced part retains its physical windows and resource duties.
+They perform no physical deletion and cannot change current-object precondition
+facts without a separate object command. UploadPart creation releases its own
+creation proof only after all-member apply; both sessions retain their generations
+and cleanup owners. Slot retirement still requires the new session's exact
+initial window and retained creation-proof custody. MPU completion retains exact
+selected-object, omitted-part, closed-session and independently displaced reclaim
+ownership before retirement; reinspection sees the completed object before the
+waiting PUT can prepare its displacement. Ordinary stream abort retains its exact
+closed unpublished owner, selected and unused windows, and release obligations.
+PUT abort releases its creation proof; UploadPart abort requires no command-proof
+release. If the abort targets the waiting PUT itself, it converges normally but
+mandatory reinspection rejects rather than reviving that session. Whole-MPU abort
+retains exact published-part, active-session and previously closed cleanup owners
+and their windows after removing the upload's live metadata. It releases only its
+own abort proof; the independent waiting PUT survives and must reinspect before
+another preparation. Source-bound abandoned-finalizer cleanup releases its
+retained finalizer proof, not an absent ordinary command proof. Its source,
+tombstone, selected manifest and exact retained resource custody remain required
+through slot retirement. Unpublished cleanup closes the attempt while keeping
+its windows; cleanup of an already published attempt preserves the winning part
+and references and adds the independent abandoned proof obligation.
+Its bounded pass stops at the first
+error and retains the same phase for retry. Retirement returns a distinct
+reinspection-only type with no second-drain or stale-preparation method; a later
+successor remains a barrier. Unsupported terminal work still rejects before
+publication. The embedded outer streamed-PUT driver now owns the callback,
+original monotonic/wall cutoffs and phase together. Each advance either finishes
+the exact owned terminal command or drains one contender and yields. The next
+advance must reinspect the winner before reevaluating request facts; a newly
+installed successor blocks that reinspection rather than becoming a second drain.
+Request errors remain separate from storage failures. Only definitive nonacceptance
+discards the old logical result; ambiguous/accepted work retries its exact command
+and preserves that result without invoking the callback again. No retry renews
+the captured work interval or yields detachable physical authority. This is still
+candidate-only: remote streamed PUT, UploadPart and live selection remain open.
+The streamed-PUT snapshot carrier now has an admitted candidate-only Unix/TLS
+receiver. A private authority binds its exact Active admission domain, held
+current-primary section, store and request. One read snapshot validates the
+durable window/issuer, generation reservation, stable session, unconsumed cursor
+and unchanged settled prefix. Server/client/descriptor/work cutoffs intersect;
+authority is rechecked after snapshot teardown before success. Neither decoding
+nor the returned DTO grants publication authority. The consuming remote sender
+now retains original session identity, custody and immutable cutoff, requiring
+the exact held session before transport and checking response/request correspondence
+before minting an opaque prepared snapshot. Read failures return the original
+window; a lost/closed session cannot be reconnected, and Drop does not clean up.
+The candidate terminal receiver now revalidates that exact snapshot/session and
+generation under the same admitted primary section and one SQLite read snapshot.
+It uses the shared builder's CRC/witness and lineage checks, derives sequence and
+timestamps in storage, and rechecks authority after serialization/read teardown.
+Before returning it retains the exact preparation-request and complete-command
+SHA-256 pair on the held section; releasing the section drops that identity.
+Decoded inputs and replies still grant no installation or cryptographic subject
+authority. The consuming terminal sender now binds committed-encryption evidence
+to the captured subject and validates exact complete-command correspondence at
+the captured prefix's successor. Its holder retains the original snapshot request,
+deadline, session identity and preparation bytes. Failed successful-response
+validation closes the session, preserving custody without leaving an inaccessible
+parked preparation on a reusable connection. Remote preparations cannot use the
+embedded installer. Live dispatch remains gated.
+The candidate SPIQ/SPIC installation codec now carries the exact original
+preparation beside the complete command, validates matching routes, and binds
+confirmation to the full request digest. The candidate kind-191 receiver now
+requires exact Active-primary admission and a held section. Its private proof
+checks the receiver-minted preparation identity (or exact durable slot bytes)
+before using the authenticated timestamp for command reassembly. Inside the
+pending-slot transaction it reloads the exact owner/window/session/generation,
+prefix and finalization snapshot and checks command sequence/correspondence.
+Fresh installation and exact retry both require scope and side-index integrity;
+the immutable client/server/work bounds reach the final SQL effect check.
+Lost replies retain the pending command and custody. The consuming remote
+installer now borrows exact command/preparation and mutable history from the
+owning holder; it cannot detach the original window, session or cutoff. NotSent
+restores only the prior observation, while malformed replies, generic remote
+errors and ambiguous dispatch preserve Unconfirmed. Exact confirmation records
+non-regressing Installed history. Confirmed retries validate current authority
+but do not redispatch; closed or reconnected sessions cannot resume effects.
+Unconfirmed holders cannot transfer to publication, and Drop never cleans up.
+Remote terminal publication/member application now borrows that same original
+primary session through confirmation, validates the admitted target client and
+uses the shared witness-first application order. Ambiguous responses retain
+custody and history; confirmed application never regresses on a failed retry.
+Remote custody cannot use embedded publication or discard its session binding
+through the embedded terminal handoff. Mixed embedded-member application also
+retains that primary borrow through local commit and confirmation, using the
+window's private session identity and cutoff and the admitted member runtime.
+An uncertain embedded witness cannot authorize primary application. All-member
+confirmation now consumes into a remote terminal holder retaining the original
+session identity, complete command and cutoff. Exact bucket-proof release holds
+that primary section through its separate bucket-PG confirmation. Pending-slot
+retirement requires confirmed release and the original live section; it removes
+neither published payload nor durable ownership. Lost replies retain uncertainty,
+and receiver-only exact replay does not authorize reconnecting an owning sender
+or treating failure as absence. Consuming remote outcome projection requires
+both confirmations and a bounded borrow of that original live section. It
+returns fields from the exact retained command, not later metadata; failure
+retains the same custody and history without cleanup or renewed authority.
+The remote finish driver retains the logical preparation value with that custody
+through one bounded completion pass. Before installation it validates the exact
+remote replica connections; missing connections cannot select local shadows.
+It uses the captured witness-first order, skips confirmed work on explicit
+retries and returns the same owning phase on error. It cannot renew the cutoff,
+drain a contender or repeat request preparation. Remote reinspection now refreshes
+the primary/witness prefix and reloads logical facts against the original stream
+session and generation, keeping the exact window, session identity and cutoffs.
+Failure retains reinspection-only custody, never a terminal-preparable old snapshot.
+Remote contender capture now retains an exact current slot with the waiting
+snapshot. The receiver validates the durable owner/session/generation under its
+held Active-primary section, including scope and side-index validation, and binds
+the reply to the complete request. It refreshes neither prefix nor authority.
+The finite remote drain now handles quiescent, reservation-only, UploadPart
+creation, object-deletion, standard-object publication, first/replacement part
+publication, whole-MPU completion, ordinary stream-abort and whole-MPU abort contenders,
+preserving the original section/cutoffs and confirmed or uncertain phases through
+publication, ordered application, exact release and retirement. Other terminal
+families remain rejected before effects. Part creation retains its new session,
+generation and exact cleanup owner; retirement requires confirmed creation-proof
+release and validates the retained custody. It never releases the waiting PUT's
+proof. Object deletion transfers exact payload references into durable reclaim
+custody; retirement validates that handoff without deleting payload. A numbered
+marker preserves any undisplaced null-version references. Reinspection must load
+the new current-object comparison rather than reuse the old ETag. Direct/streamed
+object publication retains both the selected object's exact owner and any
+displaced reclaim custody before retirement; the refreshed snapshot must identify
+the winner for subsequent condition checks and displacement. Part publication
+retains the selected part owner and all displaced part windows/resources before
+retirement, without deleting payload or changing the current object. It releases
+only the contender's finalization proof and still requires reinspection of the
+waiting PUT's original session and current-object comparison. Whole-MPU completion
+retains selected object references, omitted/active cleanup ownership and any
+displaced reclaim handoff; only its completion proof is released. Reinspection
+must identify the completed object before another condition or displacement
+decision. Ordinary stream abort retains the complete closed owner, including the
+unused future window. PUT abort releases only its stream-creation proof;
+UploadPart abort has no command proof and performs no bucket release. Aborting
+the waiting PUT itself may converge, but subsequent reinspection cannot revive
+its closed session. Whole-MPU abort retains all published, active and previously
+closed attempt owners, releases only its abort proof and leaves the current
+object and waiting PUT unchanged. Retirement validates retained allocated and
+future windows; it never deletes payload or cleanup owners. Source-bearing
+abandonment stays gated.
+Both successful
+draining and failed
+post-drain reinspection expose only a reinspection transition, not capture of a
+successor. Broader remote drain coverage and outer request-loop integration remain
+open; live dispatch stays disabled.
 
 Candidate Direct PUT post-write snapshot preparation consumes acknowledged
 physical custody. A private permit binds the original admitted primary domain,
@@ -812,6 +1095,19 @@ selected on retry. Remote connections cannot select a different next node.
 Once complete, readiness is a deadline/section-checked observation with no effect;
 the existing consuming handoff still proves terminal authority. There is no
 internal retry, contender drain, proof release or slot retirement in this step.
+After the consuming handoff, the encrypted terminal owner separately advances
+one effect per call: exact command-proof release, then exact slot retirement.
+Unconfirmed release cannot advance to retirement. Confirmed completion is still
+deadline- and section/session-bound, but performs no effect and consumes no
+attempt. This retires only the command slot, not durable payload ownership; it
+does not activate a production retry loop.
+The terminal owner can then consume into the ordinary Direct PUT response DTO.
+It must still pass its original section/session and deadline checks; rejected
+handoff preserves the same owning holder. Response fields come only from its
+retained complete command after confirmed reservation release and slot retirement.
+An independently decoded context cannot reuse those confirmations. Projection
+does not query a newer object, spend an effect attempt, mutate durable state or
+retire payload owners.
 The acknowledged encrypted owner can capture one exact contender under the
 admitted embedded primary section, retaining it with the original payload and
 budget. Only a clear-slot observation returns to snapshot inspection; a present
@@ -821,8 +1117,261 @@ A quiescent contender can then consume into a bounded embedded drain: one marker
 or witness-first replica application per call, followed by all-member handoff
 and a separate exact-slot retirement. The request's payload, deadline and budget
 remain attached throughout; only confirmed retirement returns that payload for
-reinspection. Non-quiescent contenders fail closed before publication. The drain
-never selects a second command or changes the remote/live request-loop gates.
+reinspection. Described UploadPart creation is also admitted through its existing
+terminal-work classification: after all-member apply, a separate budgeted method
+releases only its command-owned creation proof before exact-slot retirement.
+Release errors/unwind retain uncertainty; a confirmed retry does no new work.
+The receiver still requires exact durable session/owner custody before retirement.
+Standalone and streamed PUT publication are admitted through distinct derived
+terminal classes. Their command proof must be released before the receiver checks exact
+selected-owner custody and any displaced-payload reclaim handoff and retires the
+slot. Streamed publication binds every selected segment and the exact window
+count (selected segments plus one unused window); empty streams retain that one
+window and their release obligations. Object size, codec and EC geometry must
+match the retained selection. Later Object-to-Reclaim-to-unreferenced transitions
+do not discard the original manifest binding. No owner or physical payload is
+removed by this drain. A returned waiting
+PUT must freshly inspect the winner; another key on the same PG is not a winner
+for its request.
+The embedded contender driver connects those steps for exactly the captured
+command. Successful effects advance through its finite cohort; the first error
+returns owning phase/confirmation/payload/budget custody without an internal
+retry. Consuming resume retains that same history and original cutoff. Exact slot
+retirement returns the waiting payload for fresh inspection, never scans another
+slot, and cannot drain a successor installed at the retirement boundary. The
+returned owner rejects further contender capture/draining until winner inspection
+succeeds; a failed inspection preserves this obligation. Embedded and remote
+capture enforce it before attempt accounting or transport, returning unchanged
+custody on rejection. The
+driver adds no durability barrier or cleanup-on-Drop. The same driver now handles
+mixed replicas after checking that supplied clients are exactly the captured
+route's remote non-primary members. Missing/duplicate/crossed connections reject
+before any effect; list order cannot override witness-first application, and no
+remote member can fall back to its local shadow. Mixed retry retains the same
+phase, confirmations, payload and budget. The same finite driver also supports
+a remote primary by borrowing its original client and live held session for each
+bounded operation. Reconnect cannot replace that identity, nor may the primary
+be supplied as a replica connection. Publication/release/retirement failures
+retain their exact phase for consuming resume; no automatic retry or second
+contender drain is performed. Live request-loop selection remains gated.
+For its own prepared command, the embedded candidate request driver consumes
+installation, witness-first publication, exact reservation release and slot
+retirement through response projection. The first error returns owning custody
+at that phase; resume uses the original work budget and does not reevaluate
+already-accepted conditions. Only definitive installation nonacceptance can
+return payload custody for fresh inspection and a new condition decision.
+Uncertain installation cannot be downgraded by a later deadline rejection.
+This driver does not select/drain contenders or enable live publisher selection.
+The same prepared-request driver supports mixed replicas and a remote primary.
+It validates the exact remote non-primary client set before installation and on
+resume, derives member order from captured confirmations, and never substitutes
+a remote member's local shadow. Remote installation, publication, terminal work
+and response projection remain bound to the original held primary session; a
+same-client reconnect is not equivalent authority. Invalid retry inputs preserve
+phase, uncertainty and work history without performing an effect.
+The bounded request iteration above these drivers owns the original logical
+input and condition callback as well as custody. Each iteration either completes
+that request, drains one captured contender and yields for winner reinspection,
+or returns an owning failure. Reinspection must precede another contender drain;
+a successor blocking it cannot be drained through retry. Only definitive
+nonacceptance permits a fresh decision/preparation. Accepted or uncertain commands
+resume unchanged, and request errors remain separate from storage failures.
+Neither yield nor failure resets work bounds. This candidate is not live publisher
+selection and does not introduce an automatic retry policy.
+Multipart initiation and object-metadata updates have a separate reservation-only
+class: exact applied-command evidence and confirmed release of their canonical
+command proof permit slot retirement without payload cleanup. This is restricted
+to those two command kinds, never inferred from empty cleanup lists; crossed
+operation/bucket/key/epoch proofs remain gated. It does not retire cleanup owners
+or depend on later mutable upload/object state as replay evidence.
+Version deletion and delete-marker publication have an explicit deletion class:
+after exact proof release, retirement validates any displaced payload's durable
+reclaim handoff using the same retained-manifest checks as overwrite. A consumed
+reclaim root still requires exact unreferenced-owner custody; it is not inferred
+from root absence alone. Marker-only operations rely on exact Applied evidence,
+not later visible object/marker state. This class neither deletes shards nor
+retires cleanup owners, and current versus specific deletion keep their exact
+canonical proof operations.
+First-time part publication is admitted only with no replaced part, no displaced
+segments and the initial part generation. After exact finalization-proof release,
+slot retirement requires the original published owner, selected manifest,
+aggregate geometry and retained proof identity. Later part/object/reclaim
+transfers cannot discard that binding. Part replacement has a distinct candidate
+class: after confirmed finalization-proof release, the removal transaction must
+additionally find the unique displaced owner, in PublishedUnreferenced retirement,
+with no live references and all original windows and release responsibilities.
+Its exact upload/part/payload identity, incarnation, generation fence, manifest,
+size, EC, codec and aggregate placement remain bound to the replacement command.
+An empty old part still requires that owner and its lookahead window; absence is
+not evidence of cleanup. Neither class deletes physical payload or removes owners.
+This transfers pending-command protection to validated durable ownership only;
+autonomous physical cleanup and live publisher selection remain gated.
+Ordinary stream abort has a separate retirement class for PUT and UploadPart.
+Under the removal transaction, the receiver requires the exact closed unpublished
+owner, creation/generation obligations, high-water fence, all selected segment
+windows in order and the unused window, even for an empty abort. Live session,
+segment or generation-reservation residue rejects retirement. PUT's exact
+creation proof must be confirmed released before dispatch; UploadPart has no
+abort proof, but its owner retains the original creation-release responsibility.
+Retirement neither deletes shards/acknowledgements nor removes the owner. Absent-
+slot confirmation repeats the same custody checks. Source-bound finalizer
+abandonment is not eligible through this ordinary-abort class.
+Whole-upload abort has its own candidate retirement class. Confirmed release of
+the exact abort proof precedes dispatch. Inside the existing slot-removal
+transaction, each committed part must retain its exact unreferenced owner and
+complete manifest/geometry; each unfinished session must retain its closed
+unpublished owner, ordered selected windows and unused tail. Empty parts and
+sessions still require custody. Duplicate subjects, orphan manifest segments,
+live upload/session/generation residue, missing resource obligations or missing
+generation fences reject retirement, including absent-slot confirmation. Earlier
+closed attempts remain independently retained obligations. No owner or physical
+payload is deleted by this transition.
+The encrypted Direct PUT contender driver admits this whole-upload abort class
+through those same owning handoffs. It yields after that exact abort and requires
+winner reinspection before evaluating the waiting request; abort itself publishes
+no object. Earlier closed attempts retain their independent owners alongside the
+newly closed parts and sessions. Uncertain application, release or removal cannot
+detach either the abort command or the waiting encrypted payload.
+Whole-upload completion now joins selected-part, omitted/unfinished and
+displaced-object custody in a distinct candidate retirement class. Confirmed
+completion-proof release precedes dispatch. The slot-removal transaction checks
+selected Object/Reclaim/unreferenced manifests and atomic part-transfer
+consistency; unique omitted-part owners and closed unfinished sessions retain
+all windows and resource obligations. Unfinished-session encryption must match
+the completion lineage, including the exact provisional SSE-C alternative.
+Duplicate/orphan manifest rows and live staging/reservation residue fail closed;
+completed-object segment rows are distinguished from the reserved staging
+version. A stale standard or multipart payload must retain its independent
+reclaim handoff, even after that root has been consumed. Absent-slot confirmation
+repeats all custody checks. This is pending-slot retirement only: physical
+cleanup, owner retirement and live publisher/recovery selection remain gated.
+The encrypted Direct PUT contender driver admits this completion class through
+the same owning publication and terminal handoffs. It drains only the captured
+completion, then yields for winner reinspection before evaluating the waiting
+PUT's original conditions. Owner-local encrypted canaries retain selected,
+omitted and unfinished payloads and verify committed-DEK readback, exact resource
+custody and lost-release/removal retry; they are not live MPU frontend activation.
+Source-bearing finalizer cleanup instead has its own class on the existing
+complete-command terminal holder. Slot retirement requires confirmed release of
+that exact retained finalizer proof, independently of the abort's proof-free
+disposition. Inside the removal transaction the receiver authenticates the
+source's abandonment evidence and validates exact proof custody, high-water
+fence, manifest/windows and current reference destination. Published owners retain
+their Part/Object/Reclaim references; unpublished owners retain selected and
+unused windows. An absent-slot retry repeats these checks without repairing
+damage or inferring custody from absence. This class grants no physical deletion
+or owner retirement. The paired source/cleanup terminal holder also lends a
+private retirement permit after confirmed finalizer release. Its embedded-primary
+operation retains both commands, all-member application evidence and the original
+deadline; it cannot reconstruct a standalone cleanup sender. Retirement uncertainty
+survives failures/unwind, and confirmed retirement never redispatches. Unix/TLS
+replicas may participate in that cohort. The paired holder also has a remote
+retirement boundary: after exact finalizer release, it binds the first admitted
+retirement session and retains that identity, original cutoff and observations
+through retry. Its receiver validates the exact retained source/owner custody.
+The older terminal tests explicitly seed preparation/replacement; they do not
+claim that the whole remote pair is connected end to end.
+Candidate preparation framing binds descriptive replies to exact source bytes,
+route, prefix and a non-extending cutoff. It does not supply receiver admission
+or installation custody; the paired sender must retain the original
+session and validate the returned cleanup's complete source context and index.
+Read-only receiver capture now admits the exact Active-primary section, compares
+that request against its validated pending source and unstarted tombstone, and
+derives cleanup in one bounded snapshot. The descriptive response alone grants
+no installation authority. Its local I/O deadline is retained separately from the captured absolute
+response cutoff; neither may be renewed by subsequent handoffs.
+The candidate receiver can now park that read-only preparation in the original
+held section and lend it exclusively across calls. Exact request/response bytes,
+section identity and captured clocks survive errors and unwind without a
+take/reinsert. Stale captures and reopened sections cannot replace it. Its private
+continuation can now enter classified replacement through receiver-minted
+exact-store authority. Installation uncertainty is retained before SQL and survives
+failure/unwind; confirmed installation does not redispatch or regress. Embedded
+and remote receivers share one transaction that rederives the closure, validates
+the abandoned source/prefix and replaces the slot plus protection indexes together.
+Exact retry validates rather than repairs protection. Original deadlines are
+checked immediately before mutation and commit. Candidate kinds 187/188 now reach
+this receiver over authenticated Unix/TLS, with frontend-only roles and Progress
+admission. Preparation parks before reply; installation requires the exact parked
+exchange and same session. Confirmations bind the complete installation request.
+Resealed crossings and reopened sessions cannot recreate that authority. Ordinary
+production dispatch remains unsupported. The consuming frontend sender now keeps
+the original all-member handoff through preparation and classified installation.
+It validates the exact complete source, immediate successor position and canonical
+cleanup before accepting the reply; failed successful-response validation closes
+the original transport. The installed pair retains the session, first cutoff and
+non-regressing acceptance history, without exposing command/submission extraction
+or accepting a replacement session/deadline. That pair now drives remote
+publication and witness-first application while borrowing the original primary
+session through each member's outcome. All-member confirmation consumes it into
+an opaque terminal wrapper retaining both histories and shortened clocks. Its
+closed release and retirement operations retain the original primary-session
+borrow through each result. Exact finalizer release must be confirmed before
+paired slot retirement; neither operation can renew the receiver-shortened
+cutoff, reconnect the primary, or erase uncertainty/confirmation. The full
+candidate chain is now tested without seeded replacement or terminal handoff;
+live selection stays gated.
+A waiting PUT may drain an already-pending
+source-bearing cleanup using the complete carrier, which retains its authenticated
+source. Its release observation tracks the finalizer proof, not the abort's
+proof-free disposition. After exact retirement it must reinspect the winner and
+reevaluate its original conditions before another drain. This does not derive new
+abandonment cleanup. Remote-primary contender selection retains the original held
+Unix/TLS session through mixed-cohort apply, finalizer release and retirement;
+the owning remote preparation/replacement sender now has its own complete
+publication-to-retirement chain, preserving both command histories throughout.
+Direct PUT generation release remains quiescent but must retain its closed,
+unpublished cleanup owner. Slot retirement validates that owner, original window,
+resource responsibilities and generation high-water fence under the removal
+transaction, including absent-slot retries. It does not release the retained
+creation proof, delete physical payload, or remove cleanup ownership.
+Streamed PUT creation-slot retirement also checks the original bounded introduction
+custody, without releasing the live stream's creation proof. Retrying an older
+creation after append or terminal transfer preserves the exact original resource
+identity while requiring live versus release-due responsibility to match the owner
+lifecycle. UploadPart's creation responsibility stays release-due throughout.
+Append-slot retirement checks the exact selected and next reserved windows under
+the same removal transaction. The inspection is bounded to those windows, their
+participants, the selected reference and fixed resource roles; it does not scan
+the growing stream history. Later legitimate reference transfers or explicit
+unreferenced retirement are accepted without losing either immutable window.
+Reclaim-completion slot retirement requires the consumed root's complete manifest
+to remain covered by unreferenced owners with their windows and release obligations.
+The receiver rejects a still-present root, missing manifest coverage or damaged
+custody, including on absent-slot retry. This is not a physical-deletion receipt
+or permission to remove those owners.
+Other non-quiescent contenders fail closed before publication.
+The drain never selects a second command. Under the same borrowed embedded
+primary section, its next replica can use the exact admitted Unix/TLS client.
+This does not let the caller select another member: marker/primary effects stay
+embedded, witness-first order and the original work cutoff/budget still apply,
+and a remote reply failure retains that replica's uncertainty for exact retry.
+Live request-loop selection remains gated.
+Remote contender capture alone is available on the original bound primary
+session, with its retained deadline and terminal budget. A current command is
+captured exactly; an empty epoch-filtered pending reply additionally requires
+strict primary-window inspection under that same held section, so a historical
+slot cannot masquerade as clear. These are read-only observations, not new
+physical or publication authority. Failure returns the original payload owner;
+reconnecting through the same client cannot replace its bound session.
+A captured remote contender can advance one marker or one witness-first cohort
+application per call. Marker/primary effects use that original connection;
+remote replicas retain its borrow through confirmation, and embedded replicas
+use the existing closed same-session target. The caller cannot choose a different
+next member, renew the budget/deadline, or use an embedded shadow for a remote
+member. Uncertain replies retain exact retry history. All-member confirmation
+can consume into terminal custody without detaching the waiting PUT. Exact
+contender proof release retains the original primary borrow across the bucket-PG
+operation; retirement uses the same bound session and the closed exact-slot
+sender. Both effects charge the original budget, preserve uncertainty on failure
+and never reconnect or renew authority. Only confirmed retirement returns the
+waiting payload, marked as requiring post-drain reinspection. No owner or physical
+cleanup is performed by this terminal step. Remote reinspection validates the
+same saved post-file session before transport, holds it across designated-witness
+and primary inspection, and updates only a fully confirmed matching prefix.
+Both peers receive the original absolute cutoff, never a renewed duration.
+Failures retain the waiting owner and previous observation. This does not select
+another contender or silently repair cold/inconsistent remote prefix evidence.
 After a drain, snapshot inspection must reconfirm the same durable window at
 the new primary/witness prefix. Only that observation changes; the original
 physical descriptor, issuer, deadline and effect fence do not. The no-contender
@@ -1428,7 +1977,8 @@ and resolved only by exact retry. Confirmed retirement never redispatches, even
 if another slot appears; Drop does nothing. No extra transaction, fsync, wire
 encoding or detached command is introduced.
 
-UploadPart creation is the sole additional reservation-bearing retirement case.
+UploadPart creation was the initial additional reservation-bearing retirement case;
+the integrated terminal families are enumerated in the candidate contract above.
 The sender requires exact creation-reservation release confirmation; missing or
 ambiguous release cannot dispatch retirement. The receiver does not trust a wire
 claim that release succeeded. In the existing slot-deletion transaction it checks
@@ -1439,7 +1989,7 @@ slot disappears. Validation also runs on absent-slot retries, uses bounded index
 reads, and allows subsequent owner progress without mistaking it for loss of the
 immutable introduction. Neither retirement nor confirmed release removes the
 owner/resource row, grants physical access, or preserves a client session across
-failure. All other reservation/payload-bearing terminal cases remain gated.
+failure. Terminal families not explicitly integrated above remain gated.
 
 Only owner tests select these paths,
 and live dispatch still rejects this grammar. Physical cleanup, other non-quiescent/owner

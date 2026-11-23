@@ -12,6 +12,13 @@ use crate::node_runtime::pg_store::payload_staging::ContextError;
 use crate::node_runtime::pg_store::payload_staging::EncodedContextualCommand;
 use crate::node_runtime::pg_store::{MetadataCommandStartupDisposition, PgStore};
 
+#[path = "complete_abandoned_part_remote_sender.rs"]
+mod remote_sender;
+pub(in crate::node_runtime) use remote_sender::{
+    RemotePartInstallationAttempt, RemotePartTerminalFailure, RemotePartTerminalHandoff,
+    RemotePreparedAbandonedPart,
+};
+
 #[path = "complete_abandonment_installation.rs"]
 mod installation;
 pub(in crate::node_runtime) use installation::{
@@ -24,6 +31,7 @@ pub(in crate::node_runtime) use publication::AbandonedPartPublication;
 #[path = "complete_abandoned_part_terminal.rs"]
 mod terminal;
 pub(in crate::node_runtime) use terminal::AbandonedPartFinalizerRelease;
+pub(in crate::node_runtime::pg_store) use terminal::AbandonedPartRetirement;
 pub(in crate::node_runtime) use terminal::{
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff,
 };
@@ -49,6 +57,12 @@ impl std::error::Error for AbandonedPartPreparationError {
 impl From<StoreError> for AbandonedPartPreparationError {
     fn from(error: StoreError) -> Self {
         Self(error.into())
+    }
+}
+
+impl From<ContextError> for AbandonedPartPreparationError {
+    fn from(error: ContextError) -> Self {
+        Self(error)
     }
 }
 
@@ -79,6 +93,30 @@ pub(in crate::node_runtime) struct AbandonedPartPreparationFailure<'route> {
 }
 
 impl<'route> CompleteAbandonmentHandoff<'route> {
+    /// Terminal-boundary fixture only: callers seed and verify the actual
+    /// cleanup slot/application separately. Not remote preparation authority.
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_applied_remote_cleanup(
+        self,
+        cleanup: ContextualCommand,
+        prefix: MetadataCommandReplicaState,
+    ) -> PreparedAbandonedPart<'route> {
+        let applications = self
+            .owner
+            .owner
+            .route
+            .nodes()
+            .map(|node| (node, ApplicationObservation::Applied))
+            .collect();
+        PreparedAbandonedPart {
+            owner: self,
+            candidate: Candidate { cleanup, prefix },
+            installation: AbandonedPartInstallationObservation::Installed,
+            publication: PublicationObservation::MarkerConfirmed,
+            applications,
+        }
+    }
+
     pub(in crate::node_runtime) fn prepare_part_cleanup(
         self,
         section: &EmbeddedPublicationSection<'_>,

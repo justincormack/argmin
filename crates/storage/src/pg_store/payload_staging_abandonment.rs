@@ -361,7 +361,8 @@ pub(super) fn inspect_terminal_custody_in_open_transaction(
                 StagingRetirement::PublishedRetained | StagingRetirement::PublishedUnreferenced
             )
     ) {
-        require_published_source_manifest(&owner, source)?;
+        super::part::require_published_manifest(&owner, source)
+            .map_err(|_| AbandonmentError::PublishedManifest)?;
     }
     if owner.lifecycle == StagingLifecycle::Retiring(StagingRetirement::Unpublished) {
         // Even an empty unpublished manifest owns exactly one unused lookahead
@@ -385,49 +386,6 @@ pub(super) fn inspect_terminal_custody_in_open_transaction(
         owner.references.len(),
         owner.resources.abandoned_finalizations.len(),
     ))
-}
-
-/// A published cleanup has no abort manifest. Bind the retained projection to
-/// the authenticated finalizer instead, even after publication transferred its
-/// destinations or removed references. Structural window/reference agreement
-/// alone cannot detect a coherent substitution of size or placement.
-fn require_published_source_manifest(
-    owner: &StagingOwnerRecord,
-    source: &crate::metadata_command::CommitStreamPartCommand,
-) -> Result<(), AbandonmentError> {
-    if owner.windows.len() != source.segments.len() + 1 {
-        return Err(AbandonmentError::PublishedManifest);
-    }
-    for (index, segment) in source.segments.iter().enumerate() {
-        let window = &owner.windows[index];
-        if segment.version_id != crate::MULTIPART_PART_SEGMENT_STAGING_VERSION_ID.to_u64()
-            || segment.segment_index as usize != index
-            || segment.segment_okh != window.segment_hash
-            || segment.segment_vid != window.start
-            || segment.size > window.geometry.logical_bound
-            || segment.data_pg_id != window.participants.data_pg.get()
-            || segment.placement_cluster_epoch != window.participants.placement_epoch
-            || segment.ec_k != window.geometry.ec.k
-            || segment.ec_m != window.geometry.ec.m
-            || window.geometry.codec != source.upload.encryption.payload_codec()
-        {
-            return Err(AbandonmentError::PublishedManifest);
-        }
-        // Owner validation has already pinned cardinality, ordering and the
-        // destination identity appropriate to the current lifecycle. A later
-        // Part -> Object -> Reclaim transition must not change payload identity.
-        if let Some(reference) = owner.references.get(index) {
-            if reference.window_index != segment.segment_index
-                || reference.segment_hash != segment.segment_okh
-                || reference.physical_vid != segment.segment_vid
-                || reference.logical_size != segment.size
-                || Some(reference.stored_size) != window.geometry.codec.stored_size(segment.size)
-            {
-                return Err(AbandonmentError::PublishedManifest);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Build from the exact durable owner in the caller's pinned read snapshot.

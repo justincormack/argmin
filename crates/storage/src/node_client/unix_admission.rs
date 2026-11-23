@@ -582,6 +582,12 @@ pub(crate) fn storage_rpc_admission_class(
         | StorageRpcMessageKind::StagingDirectInstall
         | StorageRpcMessageKind::StagingDirectIntroductionPrepare
         | StorageRpcMessageKind::StagingDirectIntroductionInstall
+        | StorageRpcMessageKind::StagingAbandonedPartPrepare
+        | StorageRpcMessageKind::StagingAbandonedPartInstall
+        | StorageRpcMessageKind::StagingStreamPutSnapshot
+        | StorageRpcMessageKind::StagingStreamPutPrepare
+        | StorageRpcMessageKind::StagingStreamPutInstall
+        | StorageRpcMessageKind::StagingStreamPutContender
         | StorageRpcMessageKind::ShardRepairWrite
         | StorageRpcMessageKind::ShardAckRecord
         | StorageRpcMessageKind::ShardAckValidate
@@ -1263,6 +1269,19 @@ mod tests {
 
     #[test]
     fn shard_write_uses_progress_admission_class() {
+        for kind in [
+            StorageRpcMessageKind::StagingAbandonedPartPrepare,
+            StorageRpcMessageKind::StagingAbandonedPartInstall,
+            StorageRpcMessageKind::StagingStreamPutSnapshot,
+            StorageRpcMessageKind::StagingStreamPutPrepare,
+            StorageRpcMessageKind::StagingStreamPutInstall,
+            StorageRpcMessageKind::StagingStreamPutContender,
+        ] {
+            assert_eq!(
+                storage_rpc_admission_class(kind),
+                UnixStorageNodeRpcAdmissionClass::Progress
+            );
+        }
         assert_eq!(
             storage_rpc_admission_class(StorageRpcMessageKind::StagingDirectInstall),
             UnixStorageNodeRpcAdmissionClass::Progress

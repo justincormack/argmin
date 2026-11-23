@@ -9,6 +9,145 @@ use crate::metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload};
 use crate::node_runtime::pg_store::PgStore;
 use crate::VersionId;
 
+pub(super) fn reservation_only_command(pg: &PgStore, multipart: bool) -> MetadataCommandEnvelope {
+    use crate::metadata_command::{
+        CreateMultipartUploadCommand, PutObjectMetadataCommand, PutObjectMetadataMutation,
+        CREATE_MULTIPART_UPLOAD_BUCKET_WRITE_OPERATION_KIND,
+        PUT_OBJECT_METADATA_BUCKET_WRITE_OPERATION_KIND,
+    };
+    use crate::node_runtime::traits::PgMetadataStore;
+    let template = fixture(StagingTarget::DirectPut);
+    if multipart {
+        let StagingTarget::UploadPart { upload_id, .. } = multipart_target() else {
+            unreachable!()
+        };
+        MetadataCommandEnvelope::new(
+            template.subject.id.introduction,
+            MetadataCommandPayload::CreateMultipartUpload(Box::new(
+                CreateMultipartUploadCommand::from_request_with_bucket_write_reservation_for_test(
+                    crate::CreateMultipartUploadReq {
+                        upload_id,
+                        bucket: template.subject.bucket.clone(),
+                        key: template.subject.key.clone(),
+                        tags: None,
+                        metadata_blob: Default::default(),
+                        system_metadata_blob: Default::default(),
+                        initiator: crate::OwnerIdentity::from_principal("owner"),
+                        owner: crate::OwnerIdentity::from_principal("owner"),
+                        acl_grants: Default::default(),
+                        public_read: false,
+                        object_lock: Default::default(),
+                        checksum: None,
+                        encryption: crate::tests::metadata_only_test_encryption(),
+                    },
+                    GenerationId::MIN,
+                    None,
+                    1_000,
+                    proof(
+                        &template.subject,
+                        CREATE_MULTIPART_UPLOAD_BUCKET_WRITE_OPERATION_KIND,
+                    ),
+                ),
+            )),
+        )
+    } else {
+        let owner = object::initialize(pg, StagingTarget::DirectPut, 1);
+        let published = object::command(pg, &owner, VersionId::Null);
+        object::apply(pg, &published).unwrap();
+        let crate::StoredObject::Live(stored) = pg
+            .get_object_version(&owner.subject.bucket, &owner.subject.key, VersionId::Null)
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        MetadataCommandEnvelope::new(
+            MetadataCommandId::new(
+                published.id().cluster_epoch(),
+                published.id().pg_id(),
+                MetadataCommandLogIndex::new(published.id().log_index().get() + 1).unwrap(),
+            ),
+            MetadataCommandPayload::PutObjectMetadata(Box::new(
+                PutObjectMetadataCommand::from_live_object_and_mutation(
+                    stored,
+                    PutObjectMetadataMutation::PutAcl {
+                        acl_grants: Default::default(),
+                        public_read: true,
+                    },
+                    proof(
+                        &owner.subject,
+                        PUT_OBJECT_METADATA_BUCKET_WRITE_OPERATION_KIND,
+                    ),
+                ),
+            )),
+        )
+    }
+}
+
+#[test]
+fn staging_reservation_only_terminal_class_binds_exact_operation_and_subject() {
+    for multipart in [false, true] {
+        let dir = test_util::tempdir();
+        let pg = PgStore::open(
+            dir.path(),
+            fixture(StagingTarget::DirectPut).subject.object_pg.get(),
+        )
+        .unwrap();
+        let command = reservation_only_command(&pg, multipart);
+        let context =
+            ContextualCommand::decode_field(command.clone(), &[1, 0, 0], &topology()).unwrap();
+        assert_eq!(
+            context.terminal_slot_work(),
+            TerminalSlotWork::ReservationOnly
+        );
+        assert!(context.terminal_work().has_reservation_release());
+        assert_eq!(context.terminal_work().payload, TerminalPayloadWork::None);
+        assert!(!context.terminal_work().durable_reclaim_handoff);
+        for crossed in ["operation", "bucket", "key", "epoch"] {
+            let mut proof = command
+                .payload()
+                .primary_bucket_write_reservation_proof()
+                .unwrap()
+                .clone();
+            match crossed {
+                "operation" => proof.operation_kind = "put-object-direct-commit".into(),
+                "bucket" => proof.bucket = crate::tests::bucket_name("crossed"),
+                "key" => proof.target_context = Some("crossed".into()),
+                "epoch" => {
+                    proof.cluster_epoch = ClusterEpoch::new(proof.cluster_epoch.get() + 1).unwrap()
+                }
+                _ => unreachable!(),
+            }
+            let payload = match command.payload() {
+                MetadataCommandPayload::CreateMultipartUpload(create) => {
+                    MetadataCommandPayload::CreateMultipartUpload(Box::new(
+                        crate::metadata_command::CreateMultipartUploadCommand::from_parts_for_test(
+                            create.upload().clone(),
+                            proof,
+                        ),
+                    ))
+                }
+                MetadataCommandPayload::PutObjectMetadata(update) => {
+                    let mut update = update.clone();
+                    update.bucket_write_reservation = proof;
+                    MetadataCommandPayload::PutObjectMetadata(update)
+                }
+                _ => unreachable!(),
+            };
+            let bad = ContextualCommand::decode_field(
+                MetadataCommandEnvelope::new(command.id(), payload),
+                &[1, 0, 0],
+                &topology(),
+            )
+            .unwrap();
+            assert_eq!(
+                bad.terminal_slot_work(),
+                TerminalSlotWork::Gated,
+                "{multipart}: {crossed}"
+            );
+        }
+    }
+}
+
 fn ordinary(command: MetadataCommandEnvelope) -> TerminalWorkObservation {
     ContextualCommand::decode_field(command, &[1, 0, 0], &topology())
         .unwrap()
@@ -68,6 +207,11 @@ fn staging_terminal_work_source_bound_abort_keeps_the_additional_finalization_ob
             durable_reclaim_handoff: false,
             retained_finalization_proof: false,
         };
+        assert_eq!(
+            context.terminal_slot_work(),
+            TerminalSlotWork::AbandonedPart,
+            "source-bound abort cannot use ordinary abort retirement"
+        );
         assert_eq!(ordinary, expected);
         assert_eq!(
             context.terminal_work(),

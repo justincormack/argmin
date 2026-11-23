@@ -121,6 +121,16 @@ fn observe(
     (introduction::state(pg), pg.conn.total_changes())
 }
 
+// Exercise the actual removal-time component as well as the diagnostic path.
+// The enclosing terminal protocol separately proves exact Applied evidence and
+// finalizer release; this helper does not mint a removal permit.
+fn retirement_accepts(context: &ContextualCommand, pg: &PgStore) -> bool {
+    let snapshot = pg.command_build_snapshot().unwrap();
+    let accepted = context.require_slot_retirement_custody(pg, 0).is_ok();
+    snapshot.finish().unwrap();
+    accepted
+}
+
 #[test]
 fn staging_terminal_custody_preserves_closed_and_published_owners_through_restart_and_compaction() {
     for published in [false, true] {
@@ -157,6 +167,7 @@ fn staging_terminal_custody_preserves_closed_and_published_owners_through_restar
                     if published { count } else { 0 }
                 );
                 assert_eq!(result.additional_finalizers, usize::from(published));
+                assert!(retirement_accepts(&context, &pg));
                 assert_eq!(observe(&pg), before);
                 assert_eq!(pg.metadata_command_replica_state().unwrap(), prefix);
                 assert!(pg.conn.is_autocommit());
@@ -199,6 +210,7 @@ fn staging_terminal_custody_rejects_damaged_retention_without_repair() {
             context.inspect_abandoned_part_custody(&pg, 0).is_err(),
             "accepted {sql}"
         );
+        assert!(!retirement_accepts(&context, &pg), "retirement accepted {sql}");
         assert_eq!(observe(&pg), before, "inspection repaired {sql}");
         assert_eq!(pg.metadata_command_replica_state().unwrap(), prefix);
         assert!(pg.conn.is_autocommit());
@@ -222,6 +234,7 @@ fn staging_terminal_custody_empty_unpublished_cleanup_rejects_extra_window() {
     let original = context.inspect_abandoned_part_custody(&pg, 0).unwrap();
     assert_eq!(original.retained_windows, 1);
     assert_eq!(original.selected_references, 0);
+    assert!(retirement_accepts(&context, &pg));
 
     // Owner-local corruption: add a structurally coherent window without any
     // authenticated append/cleanup manifest authorizing that retained prefix.
@@ -270,6 +283,7 @@ fn staging_terminal_custody_empty_unpublished_cleanup_rejects_extra_window() {
         let error = context
             .inspect_abandoned_part_custody(&pg, 0)
             .expect_err("empty unpublished cleanup accepted an extra retained window");
+        assert!(!retirement_accepts(&context, &pg));
         assert!(
             error
                 .to_string()
@@ -333,6 +347,7 @@ fn staging_terminal_custody_binds_published_payload_to_authenticated_source_mani
         if structurally_valid {
             assert!(error.to_string().contains("authenticated source manifest"), "{sql}: {error}");
         }
+        assert!(!retirement_accepts(&context, &pg), "retirement accepted {sql}");
         assert_eq!(observe(&pg), before, "inspection repaired {sql}");
         assert_eq!(pg.metadata_command_replica_state().unwrap(), prefix);
         assert!(pg.conn.is_autocommit());
@@ -393,6 +408,7 @@ fn staging_terminal_custody_preserves_completed_object_and_reclaim_destinations(
             assert_eq!(observation.retained_windows, count + 1);
             assert_eq!(observation.selected_references, count);
             assert_eq!(observation.additional_finalizers, 1);
+            assert!(retirement_accepts(&context, &pg));
             assert_eq!(observe(&pg), before);
             assert!(pg.conn.is_autocommit());
         }
@@ -422,6 +438,10 @@ fn staging_terminal_custody_rejects_crossed_complete_context_and_caller_transact
     let changed = context(&crossed, &cleanup);
     let before = observe(&pg);
     assert!(changed.inspect_abandoned_part_custody(&pg, 0).is_err());
+    assert!(
+        !retirement_accepts(&changed, &pg),
+        "retirement must authenticate the exact abandoned source"
+    );
     let MetadataCommandPayload::AbortStreamUpload(mut crossed_cleanup) = cleanup.payload().clone()
     else {
         unreachable!()

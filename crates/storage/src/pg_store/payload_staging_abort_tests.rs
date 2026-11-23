@@ -74,7 +74,11 @@ fn apply(pg: &PgStore, command: &MetadataCommandEnvelope) -> Result<(), AbortErr
     apply_in_open_transaction(pg, &topology(), &decoded)
 }
 
-fn assert_aborted(pg: &PgStore, command: &MetadataCommandEnvelope, owners: &[StagingOwnerRecord]) {
+pub(super) fn assert_aborted(
+    pg: &PgStore,
+    command: &MetadataCommandEnvelope,
+    owners: &[StagingOwnerRecord],
+) {
     let command = payload(command);
     assert!(matches!(
         pg.get_multipart_upload(&command.upload_id),

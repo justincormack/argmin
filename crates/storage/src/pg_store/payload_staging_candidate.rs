@@ -242,7 +242,7 @@ impl DescribedStagingCommand {
 }
 
 impl BoundStagingCandidate<'_> {
-    pub(in super::super) fn require_creation_retirement(
+    pub(in super::super) fn require_retirement_custody(
         &self,
         pg: &PgStore,
     ) -> Result<(), CandidateBindingError> {
@@ -250,7 +250,9 @@ impl BoundStagingCandidate<'_> {
             BoundDescriptor::Introduction(bound) => {
                 bound.require_creation_retirement(pg).map_err(Into::into)
             }
-            BoundDescriptor::Append(_) => Err(CandidateBindingError::CommandKind),
+            BoundDescriptor::Append(bound) => {
+                bound.require_retirement_custody(pg).map_err(Into::into)
+            }
         }
     }
 

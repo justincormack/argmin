@@ -87,7 +87,10 @@ impl PreparedAbandonedPart<'_> {
         Ok(state)
     }
 
-    fn require_cleanup_application_order(&self, node: NodeId) -> Result<(), FanoutError> {
+    pub(in super::super) fn require_cleanup_application_order(
+        &self,
+        node: NodeId,
+    ) -> Result<(), FanoutError> {
         let sender = &self.owner.owner.owner;
         let primary = sender.route.primary();
         let witness = sender.witness();

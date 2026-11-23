@@ -58,6 +58,17 @@ impl RemotePrimaryWindowWitness<'_> {
         &self,
         deadline: Instant,
     ) -> Result<MetadataCommandReplicaState, StoreError> {
+        self.remote_prefix_with_cutoff_until(
+            deadline,
+            crate::storage_rpc::StorageRpcOperationDeadline::from_instant(deadline),
+        )
+    }
+
+    pub(crate) fn remote_prefix_with_cutoff_until(
+        &self,
+        deadline: Instant,
+        cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
+    ) -> Result<MetadataCommandReplicaState, StoreError> {
         self.route.require_valid()?;
         if self.peer.confirmation_embedded_runtime()?.is_some() {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
@@ -67,10 +78,11 @@ impl RemotePrimaryWindowWitness<'_> {
         let state = self
             .peer
             .metadata_command_inspection_client()
-            .complete_settled_witness_prefix_until(
+            .complete_settled_witness_prefix_with_cutoff_until(
                 self.route.pg_id(),
                 self.route.epoch(),
                 deadline,
+                cutoff,
             )?;
         self.route.require_valid()?;
         Ok(state)

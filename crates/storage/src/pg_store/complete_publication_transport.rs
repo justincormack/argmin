@@ -28,6 +28,20 @@ impl CompletePublicationConfirmation<'_> {
 }
 
 impl CompletePublicationRequest<'_> {
+    /// A retained receiver bound may only shorten the source owner's original
+    /// clocks. Never reconstruct this absolute bound from remaining duration.
+    pub(in crate::node_runtime::pg_store) fn prepare_transport_with_upper_bound(
+        &self,
+        deadline: Instant,
+        cutoff: StorageRpcOperationDeadline,
+    ) -> CompletePublicationTransport<'_> {
+        let mut transport = self.prepare_transport(deadline);
+        transport.portable.portable_wall_valid_until_ms = transport
+            .portable
+            .portable_wall_valid_until_ms
+            .min(cutoff.portable_wall_valid_until_ms);
+        transport
+    }
     pub(in crate::node_runtime) fn prepare_transport(
         &self,
         deadline: Instant,
@@ -67,6 +81,11 @@ impl CompletePublicationRequest<'_> {
 }
 
 impl CompletePublicationTransport<'_> {
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_application_request(&self) -> Vec<u8> {
+        self.encode_application_request().unwrap()
+    }
+
     pub(in crate::node_runtime::pg_store) fn encode_replica_abandonment_request(
         &self,
         attempt: &crate::node_runtime::pg_store::CompleteReplicaAbandonmentAttempt<'_>,

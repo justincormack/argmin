@@ -150,6 +150,33 @@ impl CompleteFanoutRoute<'_> {
         client: &UnixStorageNodeClient,
         session: &UnixStorageNodeMetadataCommandSession,
         deadline: Instant,
+        #[cfg(test)] hook: impl FnMut(&'static str),
+    ) -> Result<
+        (
+            StagingWindowConfirmationObservation,
+            Instant,
+            crate::storage_rpc::StorageRpcOperationDeadline,
+        ),
+        StagingWindowConfirmationError,
+    > {
+        self.inspect_staging_window_remote_with_cutoff(
+            request,
+            client,
+            session,
+            deadline,
+            None,
+            #[cfg(test)]
+            hook,
+        )
+    }
+
+    pub(in crate::node_runtime) fn inspect_staging_window_remote_with_cutoff(
+        &self,
+        request: &StagingWindowConfirmationRequest<'_>,
+        client: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+        deadline: Instant,
+        portable: Option<crate::storage_rpc::StorageRpcOperationDeadline>,
         #[cfg(test)] mut hook: impl FnMut(&'static str),
     ) -> Result<
         (
@@ -161,19 +188,20 @@ impl CompleteFanoutRoute<'_> {
     > {
         use crate::storage_rpc::{
             complete_settled_prefix as witness_wire, complete_window_primary as wire,
-            StorageRpcOperationDeadline,
         };
         let deadline = self.window_confirmation_deadline(client, deadline)?;
         let (deadline, fence) =
             request.bind_deadline(self.pg_id(), self.topology(), self.epoch(), deadline)?;
-        let (deadline, portable) = self.intersect_deadline(
-            deadline,
-            StorageRpcOperationDeadline::from_instant(deadline),
-        );
+        let portable = portable.unwrap_or_else(|| {
+            crate::storage_rpc::StorageRpcOperationDeadline::from_instant(deadline)
+        });
+        let (deadline, portable) = self.intersect_deadline(deadline, portable);
         let require = || -> Result<(), StoreError> {
             self.require_valid()?;
             fence.require_valid_for(self.epoch())?;
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline
+                || crate::clock::current_time_millis() >= portable.portable_wall_valid_until_ms
+            {
                 return Err(StoreError::OperationDeadlineExceeded {
                     context: "remote primary window confirmation",
                 });
@@ -209,7 +237,7 @@ impl CompleteFanoutRoute<'_> {
                 read.finish()?;
                 prefix
             } else {
-                peer.remote_prefix_until(deadline)?
+                peer.remote_prefix_with_cutoff_until(deadline, portable)?
             };
             Some(prefix)
         } else {

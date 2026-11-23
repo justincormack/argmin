@@ -3839,7 +3839,7 @@
 
     #[test]
     fn storage_node_server_direct_introduction_prepare_requires_candidate_selector() {
-        for kind in [StorageRpcMessageKind::StagingDirectIntroductionPrepare, StorageRpcMessageKind::StagingDirectIntroductionInstall] {
+        for kind in [StorageRpcMessageKind::StagingDirectIntroductionPrepare, StorageRpcMessageKind::StagingDirectIntroductionInstall, StorageRpcMessageKind::StagingAbandonedPartPrepare, StorageRpcMessageKind::StagingAbandonedPartInstall, StorageRpcMessageKind::StagingStreamPutSnapshot, StorageRpcMessageKind::StagingStreamPutPrepare, StorageRpcMessageKind::StagingStreamPutInstall, StorageRpcMessageKind::StagingStreamPutContender] {
         for candidate in [false, true] {
             let tmp = test_util::tempdir();
             let config = test_config(&tmp);
@@ -3858,6 +3858,12 @@
             if !candidate {
                 assert_eq!(error.message, match kind {
                     StorageRpcMessageKind::StagingDirectIntroductionPrepare => "staging direct introduction preparation is not activated",
+                    StorageRpcMessageKind::StagingAbandonedPartPrepare => "staging abandoned part preparation is not activated",
+                    StorageRpcMessageKind::StagingAbandonedPartInstall => "staging abandoned part installation is not activated",
+                    StorageRpcMessageKind::StagingStreamPutSnapshot => "staging stream PUT snapshot is not activated",
+                    StorageRpcMessageKind::StagingStreamPutPrepare => "staging stream PUT terminal preparation is not activated",
+                    StorageRpcMessageKind::StagingStreamPutInstall => "staging stream PUT terminal installation is not activated",
+                    StorageRpcMessageKind::StagingStreamPutContender => "staging stream PUT contender capture is not activated",
                     _ => "staging direct introduction installation is not activated",
                 });
             }

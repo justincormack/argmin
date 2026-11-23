@@ -629,9 +629,17 @@ pub(in crate::node_runtime) use complete_stream_append_prepare::RemoteStreamAppe
 #[path = "storage_node_server/complete_direct_snapshot.rs"]
 mod complete_direct_snapshot;
 pub(in crate::node_runtime) use complete_direct_snapshot::RemoteDirectSnapshotAuthority;
+#[path = "storage_node_server/complete_stream_put_snapshot.rs"]
+mod complete_stream_put_snapshot;
+pub(in crate::node_runtime) use complete_stream_put_snapshot::RemoteStreamPutSnapshotAuthority;
+#[allow(dead_code)] // Read-only candidate; owning transport and replacement remain gated.
+#[path = "storage_node_server/complete_abandoned_part_prepare.rs"]
+mod complete_abandoned_part_prepare;
 #[allow(dead_code)] // Read-only receiver prerequisite; transport and live selection remain gated.
 #[path = "storage_node_server/complete_direct_introduction.rs"]
 mod complete_direct_introduction;
+pub(in crate::node_runtime) use complete_abandoned_part_prepare::RemotePartInstallationAuthority;
+pub(in crate::node_runtime) use complete_abandoned_part_prepare::RemotePartPreparationAuthority;
 pub(in crate::node_runtime) use complete_direct_introduction::DirectIntroductionResponseScope;
 #[cfg(test)]
 pub(in crate::node_runtime) use complete_direct_introduction::ParkedIntroductionTest;
@@ -732,7 +740,9 @@ impl StorageNodeConnectionHandler {
             || complete_staging_ack_receiver::test_lose_reply(response)
             || complete_stream_append_prepare::test_lose_reply(response)
             || complete_direct_snapshot::test_lose_reply(response)
+            || complete_stream_put_snapshot::test_lose_reply(response)
             || complete_direct_introduction::test_lose_reply(response)
+            || complete_abandoned_part_prepare::test_lose_reply(response)
         {
             stream
                 .shutdown(std::net::Shutdown::Both)
@@ -1976,6 +1986,18 @@ impl StorageNodeConnectionHandler {
             StorageRpcMessageKind::StagingDirectSnapshot => {
                 self.staging_direct_snapshot_dispatch(session, route_permit, &frame.payload)
             }
+            StorageRpcMessageKind::StagingStreamPutSnapshot => {
+                self.staging_stream_put_snapshot_dispatch(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingStreamPutContender => {
+                self.staging_stream_put_contender_dispatch(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingStreamPutPrepare => {
+                self.staging_stream_put_prepare_dispatch(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingStreamPutInstall => {
+                self.staging_stream_put_install_dispatch(session, route_permit, &frame.payload)
+            }
             StorageRpcMessageKind::StagingDirectPrepare => {
                 self.staging_direct_prepare_dispatch(session, route_permit, &frame.payload)
             }
@@ -1984,6 +2006,12 @@ impl StorageNodeConnectionHandler {
             }
             StorageRpcMessageKind::StagingDirectIntroductionPrepare => {
                 self.staging_direct_introduction_dispatch(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingAbandonedPartPrepare => {
+                self.staging_abandoned_part_prepare_dispatch(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingAbandonedPartInstall => {
+                self.staging_abandoned_part_install_dispatch(session, route_permit, &frame.payload)
             }
             StorageRpcMessageKind::StagingDirectIntroductionInstall => self
                 .staging_direct_introduction_install_dispatch(

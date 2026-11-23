@@ -73,6 +73,40 @@ impl<'route> DirectTerminalSubmission<'route> {
 }
 
 impl DirectTerminalPublication<'_> {
+    pub(in crate::node_runtime::pg_store) fn require_driver_replicas(
+        &self,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<(), StoreError> {
+        self.custody
+            .prepared
+            .custody
+            .writer()
+            .window
+            .terminal
+            .owner
+            .route
+            .require_complete_replica_clients(replicas)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn apply_mixed(
+        &mut self,
+        section: &EmbeddedPublicationSection<'_>,
+        target: &UnixStorageNodeClient,
+    ) -> Result<MetadataCommandReplicaState, FanoutError> {
+        self.require_embedded_progress(section)?;
+        let writer = self.custody.prepared.custody.writer();
+        let route = &writer.window.terminal.owner.route;
+        route.require_client(target)?;
+        if target.node_id() == route.primary() {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "direct mixed application requires a remote replica",
+            }
+            .into());
+        }
+        require_cohort_application_order(route, &self.sender, target.node_id())?;
+        self.sender
+            .apply_remote_replica_in_cohort(route, target, writer.deadline)
+    }
     pub(in crate::node_runtime) fn require_embedded_progress(
         &self,
         section: &EmbeddedPublicationSection<'_>,

@@ -45,6 +45,54 @@ macro_rules! terminal {
 }
 
 #[test]
+fn staging_direct_terminal_outcome_rejects_detached_context_after_retirement() {
+    with_writer_and_section(
+        StagingTarget::DirectPut,
+        false,
+        |f, owner, mut writer, section| {
+            let (mut terminal, command) = terminal!(f, owner, writer, section);
+            assert!(
+                terminal.completed_outcome(section).is_err(),
+                "released but unretired is not success"
+            );
+            terminal.retire_embedded(section).unwrap();
+            let before = changes(f);
+            let error = terminal.test_stream_put_outcome().unwrap_err();
+            assert!(
+                error.to_string().contains("stream PUT result requires"),
+                "{error}"
+            );
+            let detached =
+                crate::node_runtime::pg_store::payload_staging::ContextualCommand::decode_field(
+                    command.clone(),
+                    &[1, 0, 0],
+                    &topology(),
+                )
+                .unwrap();
+            let error = terminal.test_outcome_for_context(&detached).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exact released and retired command"),
+                "{error}"
+            );
+            // Even byte-identical independently decoded custody cannot borrow this
+            // terminal owner's confirmation to project its own result.
+            let outcome = terminal.completed_outcome(section).unwrap();
+            let crate::metadata_command::MetadataCommandPayload::CommitDirectPutObject(commit) =
+                command.payload()
+            else {
+                panic!("direct commit")
+            };
+            assert_eq!(outcome.encryption, commit.object.encryption);
+            assert_eq!(outcome.live_size, commit.object.size);
+            assert_eq!(outcome.live_last_modified, commit.last_modified_millis);
+            assert_eq!(changes(f), before);
+        },
+    );
+}
+
+#[test]
 fn staging_direct_terminal_slot_retirement_rechecks_cutoff_beside_delete_and_commit() {
     let now = crate::clock::current_time_millis();
     let clock = crate::clock::test_time_override_guard(now);

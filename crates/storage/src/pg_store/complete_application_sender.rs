@@ -271,6 +271,15 @@ impl CompletePublicationSender {
 }
 
 impl CompletePublicationTransport<'_> {
+    pub(super) fn send_application_held(
+        &self,
+        held: &mut crate::node_client::CompletePrimarySessionBorrow<'_>,
+        observation: &mut ApplicationObservation,
+    ) -> Result<MetadataCommandReplicaState, CompleteApplicationSendError> {
+        self.with_application_attempt(observation, |attempt| {
+            held.send_complete_application(attempt)
+        })
+    }
     /// Closed transport reuse for an owning cleanup pair. The caller retains
     /// its source, cohort and history; no fresh sender/submission is created.
     pub(super) fn send_application_in_fanout(

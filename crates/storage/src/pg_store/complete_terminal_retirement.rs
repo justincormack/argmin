@@ -71,9 +71,26 @@ impl TerminalSlotRetirementAuthority<'_> {
 impl CompleteTerminalHandoff<'_> {
     fn require_retirement_work(&self) -> Result<(), StoreError> {
         if !matches!(self.slot_work, TerminalSlotWork::Quiescent)
+            && !(self.slot_work == TerminalSlotWork::AbandonedPart
+                && self.reservation == TerminalReservationObservation::NotRequired
+                && self.retained_finalizer_reservation == TerminalReservationObservation::Released)
+            && !(self.slot_work == TerminalSlotWork::StreamAbort
+                && matches!(
+                    self.reservation,
+                    TerminalReservationObservation::NotRequired
+                        | TerminalReservationObservation::Released
+                ))
             && !(matches!(
                 self.slot_work,
-                TerminalSlotWork::UploadPartCreation | TerminalSlotWork::DirectPutPublication
+                TerminalSlotWork::UploadPartCreation
+                    | TerminalSlotWork::DirectPutPublication
+                    | TerminalSlotWork::StreamPutPublication
+                    | TerminalSlotWork::ReservationOnly
+                    | TerminalSlotWork::ObjectDeletion
+                    | TerminalSlotWork::FirstPartPublication
+                    | TerminalSlotWork::PartReplacementPublication
+                    | TerminalSlotWork::MultipartAbort
+                    | TerminalSlotWork::MultipartCompletion
             ) && self.reservation == TerminalReservationObservation::Released)
         {
             return Err(StoreError::RouteCapabilitySubjectMismatch {

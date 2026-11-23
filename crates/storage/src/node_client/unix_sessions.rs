@@ -5,9 +5,12 @@ use super::*;
 
 #[cfg(test)]
 thread_local! {
+    static RETIREMENT_DEADLINES: std::cell::RefCell<Option<Vec<StorageRpcOperationDeadline>>> = const { std::cell::RefCell::new(None) };
+    static PART_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static INTRODUCTION_RETIRE_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static INTRODUCTION_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static DIRECT_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static STREAM_PUT_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static APPEND_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static APPEND_PUBLISH_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static APPEND_APPLY_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -15,6 +18,23 @@ thread_local! {
 
 #[cfg(test)]
 impl UnixStorageNodeMetadataCommandSession {
+    pub(in crate::node_runtime) fn test_observe_retirement_deadlines<T>(
+        action: impl FnOnce() -> T,
+    ) -> (T, Vec<StorageRpcOperationDeadline>) {
+        struct Reset(Option<Vec<StorageRpcOperationDeadline>>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RETIREMENT_DEADLINES.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        let _reset = Reset(RETIREMENT_DEADLINES.with(|slot| slot.replace(Some(Vec::new()))));
+        let result = action();
+        let observed = RETIREMENT_DEADLINES.with(|slot| slot.take().unwrap());
+        (result, observed)
+    }
+    pub(in crate::node_runtime) fn test_part_install_before_dispatch(&self, unwind: bool) {
+        PART_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
+    }
     pub(in crate::node_runtime) fn test_introduction_retire_before_dispatch(&self, unwind: bool) {
         INTRODUCTION_RETIRE_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
     }
@@ -23,6 +43,9 @@ impl UnixStorageNodeMetadataCommandSession {
     }
     pub(in crate::node_runtime) fn test_direct_install_before_dispatch(&self, unwind: bool) {
         DIRECT_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
+    }
+    pub(in crate::node_runtime) fn test_stream_put_install_before_dispatch(&self, unwind: bool) {
+        STREAM_PUT_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
     }
     pub(in crate::node_runtime) fn test_append_install_before_dispatch(&self, unwind: bool) {
         APPEND_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
@@ -83,13 +106,13 @@ pub(crate) struct CompletePrimarySessionBorrow<'a> {
 /// Successful preparation has already claimed receiver custody. Until the
 /// owning decoder accepts it, every error/unwind must invalidate this exact
 /// connection rather than strand an inaccessible preparation on a reusable one.
-pub(in crate::node_runtime) struct UnvalidatedDirectIntroductionReply<'a> {
+pub(in crate::node_runtime) struct UnvalidatedParkedPreparationReply<'a> {
     held: CompletePrimarySessionBorrow<'a>,
     bytes: Vec<u8>,
     validated: bool,
 }
 
-impl UnvalidatedDirectIntroductionReply<'_> {
+impl UnvalidatedParkedPreparationReply<'_> {
     pub(in crate::node_runtime) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -98,7 +121,7 @@ impl UnvalidatedDirectIntroductionReply<'_> {
         require_metadata_command_operation_deadline(self.held.deadline)?;
         if self.held.inner.released {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
-                operation: "direct introduction preparation lost held section",
+                operation: "parked preparation lost held section",
             });
         }
         self.validated = true;
@@ -106,7 +129,7 @@ impl UnvalidatedDirectIntroductionReply<'_> {
     }
 }
 
-impl Drop for UnvalidatedDirectIntroductionReply<'_> {
+impl Drop for UnvalidatedParkedPreparationReply<'_> {
     fn drop(&mut self) {
         if !self.validated {
             self.held.inner.released = true;
@@ -116,6 +139,63 @@ impl Drop for UnvalidatedDirectIntroductionReply<'_> {
 }
 
 impl<'a> CompletePrimarySessionBorrow<'a> {
+    pub(in crate::node_runtime) fn install_abandoned_part(
+        &mut self,
+        attempt: crate::node_runtime::pg_store::RemotePartInstallationAttempt<'_>,
+    ) -> Result<(), StoreError> {
+        if let Err(error) = attempt.require_session(self) {
+            return Err(attempt.not_sent(error));
+        }
+        let kind = StorageRpcMessageKind::StagingAbandonedPartInstall;
+        let deadline = self.deadline.min(attempt.deadline());
+        #[cfg(test)]
+        let deadline = match PART_INSTALL_BEFORE_DISPATCH.with(|slot| slot.replace(None)) {
+            Some(true) => panic!("injected abandoned part installation unwind"),
+            Some(false) => Instant::now(),
+            None => deadline,
+        };
+        match self.session.rpc_request_result_locked(
+            &mut self.inner,
+            kind,
+            attempt.bytes().to_vec(),
+            deadline,
+        ) {
+            Err(StorageRpcRequestDispatchFailure::NotSent(error)) => Err(attempt.not_sent(error)),
+            Err(StorageRpcRequestDispatchFailure::MayHaveApplied(error)) => Err(error),
+            Ok(Err(error)) => Err(self.session.rpc_response_error(kind, error)),
+            Ok(Ok(reply)) => attempt.confirm(&reply),
+        }
+    }
+    pub(in crate::node_runtime) fn prepare_abandoned_part(
+        mut self,
+        request: &crate::storage_rpc::complete_abandoned_part_prepare::EncodedRequest,
+    ) -> Result<UnvalidatedParkedPreparationReply<'a>, StoreError> {
+        let route = request.route();
+        if route.node != self.session.node_id
+            || route.pg != self.session.pg_id
+            || route.epoch != self.session.cluster_epoch
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "abandoned part original primary section",
+            });
+        }
+        let kind = StorageRpcMessageKind::StagingAbandonedPartPrepare;
+        let bytes = self
+            .session
+            .rpc_request_result_locked(
+                &mut self.inner,
+                kind,
+                request.bytes().to_vec(),
+                self.deadline,
+            )
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|e| self.session.rpc_response_error(kind, e))?;
+        Ok(UnvalidatedParkedPreparationReply {
+            held: self,
+            bytes,
+            validated: false,
+        })
+    }
     pub(in crate::node_runtime) fn install_direct_introduction(
         &mut self,
         attempt: crate::node_runtime::pg_store::RemoteDirectIntroductionAttempt<'_, '_>,
@@ -151,7 +231,7 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
     pub(in crate::node_runtime) fn prepare_direct_introduction(
         mut self,
         request: &crate::storage_rpc::complete_direct_introduction::EncodedRequest,
-    ) -> Result<UnvalidatedDirectIntroductionReply<'a>, StoreError> {
+    ) -> Result<UnvalidatedParkedPreparationReply<'a>, StoreError> {
         let route = request.route();
         if route.node != self.session.node_id
             || route.pg != self.session.pg_id
@@ -172,7 +252,7 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
             )
             .map_err(StorageRpcRequestDispatchFailure::into_source)?
             .map_err(|e| self.session.rpc_response_error(kind, e))?;
-        Ok(UnvalidatedDirectIntroductionReply {
+        Ok(UnvalidatedParkedPreparationReply {
             held: self,
             bytes,
             validated: false,
@@ -211,6 +291,78 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
             Ok(Ok(reply)) => attempt.confirm(&reply),
         }
     }
+    pub(in crate::node_runtime) fn install_stream_put_terminal(
+        &mut self,
+        attempt: crate::node_runtime::pg_store::RemoteStreamPutInstallationAttempt<'_, '_>,
+    ) -> Result<(), crate::node_runtime::pg_store::StagingWindowConfirmationError> {
+        if let Err(error) = attempt.require_session(self) {
+            return Err(attempt.not_sent(error));
+        }
+        let kind = StorageRpcMessageKind::StagingStreamPutInstall;
+        let deadline = self.deadline.min(attempt.deadline());
+        #[cfg(test)]
+        let deadline = match STREAM_PUT_INSTALL_BEFORE_DISPATCH.with(|slot| slot.replace(None)) {
+            Some(true) => panic!("injected stream PUT installation unwind before transport"),
+            Some(false) => Instant::now(),
+            None => deadline,
+        };
+        match self.session.rpc_request_result_locked(
+            &mut self.inner,
+            kind,
+            attempt.bytes().to_vec(),
+            deadline,
+        ) {
+            Err(StorageRpcRequestDispatchFailure::NotSent(error)) => {
+                Err(attempt.not_sent(error.into()))
+            }
+            Err(StorageRpcRequestDispatchFailure::MayHaveApplied(error)) => {
+                Err(attempt.unconfirmed(error))
+            }
+            Ok(Err(error)) => {
+                Err(attempt.unconfirmed(self.session.rpc_response_error(kind, error)))
+            }
+            Ok(Ok(reply)) => attempt.confirm(&reply),
+        }
+    }
+    pub(in crate::node_runtime) fn prepare_stream_put_terminal(
+        mut self,
+        client: &UnixStorageNodeClient,
+        permit: &crate::node_runtime::pg_store::StreamPutTerminalPreparation<'_, '_>,
+    ) -> Result<
+        crate::node_runtime::pg_store::CapturedStreamPutTerminal,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.session.require_origin(client)?;
+        permit.require_remote_session(&self)?;
+        let request = permit.remote_request()?;
+        let kind = StorageRpcMessageKind::StagingStreamPutPrepare;
+        let bytes = self
+            .session
+            .rpc_request_result_locked(
+                &mut self.inner,
+                kind,
+                request.bytes().to_vec(),
+                self.deadline.min(permit.deadline()),
+            )
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|e| self.session.rpc_response_error(kind, e))?;
+        // The peer has parked its exact preparation. Invalid successful replies
+        // (including decoder unwind/late expiry) must close this very session.
+        let reply = UnvalidatedParkedPreparationReply {
+            held: self,
+            bytes,
+            validated: false,
+        };
+        let captured = crate::node_runtime::pg_store::CapturedStreamPutTerminal::decode_remote(
+            permit,
+            &reply.held,
+            request,
+            reply.bytes(),
+        )?;
+        reply.finish_validation()?;
+        Ok(captured)
+    }
+
     pub(in crate::node_runtime) fn prepare_direct_terminal(
         &mut self,
         client: &UnixStorageNodeClient,
@@ -241,6 +393,65 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
         }
         crate::node_runtime::pg_store::CapturedDirectTerminal::decode_remote(permit, self, &reply)
     }
+    pub(in crate::node_runtime) fn prepare_stream_put_snapshot(
+        &mut self,
+        client: &UnixStorageNodeClient,
+        permit: &crate::node_runtime::pg_store::StreamPutSnapshotPreparation<'_, '_>,
+    ) -> Result<
+        crate::node_runtime::pg_store::StreamPutStagingSnapshot,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.session.require_origin(client)?;
+        permit.require_remote_session(self)?;
+        let request = permit.remote_request()?;
+        let kind = StorageRpcMessageKind::StagingStreamPutSnapshot;
+        let reply = self
+            .session
+            .rpc_request_result_locked(
+                &mut self.inner,
+                kind,
+                request.bytes().to_vec(),
+                self.deadline.min(permit.deadline()),
+            )
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|e| self.session.rpc_response_error(kind, e))?;
+        if self.inner.released {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "remote stream PUT snapshot lost held section",
+            }
+            .into());
+        }
+        permit.capture_remote_reply(self, &request, &reply)
+    }
+
+    pub(in crate::node_runtime) fn inspect_stream_put_contender(
+        &mut self,
+        client: &UnixStorageNodeClient,
+        permit: &crate::node_runtime::pg_store::StreamPutSnapshotPreparation<'_, '_>,
+    ) -> Result<
+        crate::node_runtime::pg_store::CompletePendingEvidence,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.session.require_origin(client)?;
+        permit.require_remote_session(self)?;
+        let request = permit.remote_request()?;
+        let kind = StorageRpcMessageKind::StagingStreamPutContender;
+        let deadline = self.deadline.min(permit.deadline());
+        let reply = self
+            .session
+            .rpc_request_result_locked(&mut self.inner, kind, request.bytes().to_vec(), deadline)
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|e| self.session.rpc_response_error(kind, e))?;
+        require_metadata_command_operation_deadline(deadline)?;
+        if self.inner.released {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "stream contender lost held section",
+            }
+            .into());
+        }
+        permit.capture_remote_contender_reply(self, &request, &reply)
+    }
+
     pub(in crate::node_runtime) fn prepare_direct_snapshot(
         &mut self,
         client: &UnixStorageNodeClient,
@@ -270,6 +481,42 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
             .into());
         }
         permit.capture_remote_reply(client, self, &request, &reply)
+    }
+
+    pub(in crate::node_runtime) fn inspect_direct_contender(
+        &mut self,
+        client: &UnixStorageNodeClient,
+        permit: &crate::node_runtime::pg_store::DirectStagingPreparation<'_, '_>,
+    ) -> Result<
+        crate::node_runtime::pg_store::CompletePendingEvidence,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.session.require_origin(client)?;
+        permit.require_remote_session(self)?;
+        let scope = permit.contender_scope()?;
+        let kind = StorageRpcMessageKind::MetadataCommandPendingEnvelope;
+        let bytes = self
+            .session
+            .encode_metadata_command_state_request(self.session.pg_id);
+        let deadline = self.deadline.min(permit.deadline());
+        let reply = self
+            .session
+            .rpc_request_result_locked(&mut self.inner, kind, bytes, deadline)
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|e| self.session.rpc_response_error(kind, e))?;
+        require_metadata_command_operation_deadline(deadline)?;
+        if self.inner.released {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "direct contender lost held section",
+            }
+            .into());
+        }
+        let pending = scope.decode_response(&reply).map_err(|e| {
+            self.session
+                .rpc_payload_error("decode direct contender response", e.to_string())
+        })?;
+        permit.require_remote_contender(client, self, &pending)?;
+        Ok(pending)
     }
     pub(in crate::node_runtime) fn send_complete_retirement(
         &mut self,
@@ -1210,6 +1457,38 @@ impl UnixStorageNodeMetadataCommandSession {
         session.send_stream_allocation(attempt)
     }
     #[cfg(test)]
+    pub(in crate::node_runtime) fn test_stream_put_snapshot_request(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result(StorageRpcMessageKind::StagingStreamPutSnapshot, payload)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_stream_put_contender_request(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result(StorageRpcMessageKind::StagingStreamPutContender, payload)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_stream_put_install_request(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result(StorageRpcMessageKind::StagingStreamPutInstall, payload)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_stream_put_prepare_request(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result(StorageRpcMessageKind::StagingStreamPutPrepare, payload)
+    }
+
+    #[cfg(test)]
     pub(in crate::node_runtime) fn test_direct_snapshot_request(
         &self,
         payload: Vec<u8>,
@@ -1223,6 +1502,22 @@ impl UnixStorageNodeMetadataCommandSession {
         payload: Vec<u8>,
     ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
         self.rpc_request_result(StorageRpcMessageKind::StagingDirectInstall, payload)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_abandoned_part_request(
+        &self,
+        install: bool,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result(
+            if install {
+                StorageRpcMessageKind::StagingAbandonedPartInstall
+            } else {
+                StorageRpcMessageKind::StagingAbandonedPartPrepare
+            },
+            payload,
+        )
     }
 
     #[cfg(test)]
@@ -1342,6 +1637,16 @@ impl UnixStorageNodeMetadataCommandSession {
             Ok(payload) => payload,
             Err(error) => return Err(attempt.not_sent(error)),
         };
+        #[cfg(test)]
+        RETIREMENT_DEADLINES.with(|slot| {
+            if let Some(observed) = slot.borrow_mut().as_mut() {
+                observed.push(
+                    crate::storage_rpc::complete_retirement::decode_request(&payload)
+                        .unwrap()
+                        .deadline,
+                );
+            }
+        });
         match self.rpc_request_result_locked(inner, KIND, payload, deadline) {
             Ok(Ok(response)) => attempt.confirm(&response),
             Ok(Err(error)) => Err(attempt.unconfirmed(self.rpc_response_error(KIND, error))),

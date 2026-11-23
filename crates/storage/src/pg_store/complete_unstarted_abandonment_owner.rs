@@ -7,11 +7,13 @@
 
 use super::*;
 pub(in crate::node_runtime) use handoff::AbandonedPartFinalizerRelease;
+pub(in crate::node_runtime::pg_store) use handoff::AbandonedPartRetirement;
 pub(in crate::node_runtime) use handoff::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 
 #[path = "complete_abandonment_handoff.rs"]

@@ -49,6 +49,27 @@ impl ContextualSubmission {
 // This opaque value has no public producer or extractor. Only the consuming
 // handoff above constructs it, and the publication sender keeps it private.
 impl SubmittedPublicationEvidence {
+    pub(in crate::node_runtime::pg_store) fn stream_put_outcome(
+        &self,
+        terminal: &crate::node_runtime::pg_store::CompleteTerminalHandoff<'_>,
+    ) -> Result<crate::FinalizeStreamPutOutcome<()>, crate::StoreError> {
+        self.submission.context.stream_put_outcome(terminal)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn holds_result_context(
+        &self,
+        context: &crate::node_runtime::pg_store::payload_staging::ContextualCommand,
+    ) -> bool {
+        std::ptr::eq(context, &self.submission.context)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn direct_put_outcome(
+        &self,
+        terminal: &crate::node_runtime::pg_store::CompleteTerminalHandoff<'_>,
+    ) -> Result<crate::FinalizeDirectPutObjectOutcome, crate::StoreError> {
+        self.submission.context.direct_put_outcome(terminal)
+    }
+
     pub(in crate::node_runtime::pg_store) fn encode_stream_allocation(
         &self,
         node: crate::NodeId,

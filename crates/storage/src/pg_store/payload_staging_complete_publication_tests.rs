@@ -91,6 +91,8 @@ mod abandoned_part_publication;
 mod abandoned_part_release;
 #[path = "payload_staging_abandoned_part_remote_tests.rs"]
 mod abandoned_part_remote;
+#[path = "payload_staging_abandoned_part_remote_retirement_tests.rs"]
+mod abandoned_part_remote_retirement;
 #[path = "payload_staging_abandoned_part_terminal_tests.rs"]
 mod abandoned_part_terminal;
 #[path = "payload_staging_abandonment_handoff_tests.rs"]
@@ -101,6 +103,18 @@ mod abandonment_installation;
 mod abandonment_preparation;
 #[path = "payload_staging_abandonment_remote_tests.rs"]
 mod abandonment_remote;
+#[path = "payload_staging_remote_part_installation_tests.rs"]
+mod remote_part_installation;
+#[path = "payload_staging_remote_part_preparation_tests.rs"]
+mod remote_part_preparation;
+#[path = "payload_staging_remote_part_publication_tests.rs"]
+mod remote_part_publication;
+#[path = "payload_staging_remote_part_rpc_tests.rs"]
+mod remote_part_rpc;
+#[path = "payload_staging_remote_part_sender_tests.rs"]
+mod remote_part_sender;
+#[path = "payload_staging_remote_part_terminal_tests.rs"]
+mod remote_part_terminal;
 #[path = "payload_staging_replica_abandonment_tests.rs"]
 mod replica_abandonment;
 #[path = "payload_staging_replica_abandonment_receiver_tests.rs"]

@@ -6,8 +6,10 @@ pub mod crc64 { pub fn checksum(_: &[u8]) -> u64 { 0 } }
 pub use types::CommittedObjectEncryption;
 pub type GenerationId = u64;
 #[derive(Clone)] pub struct DirectPutCommitSnapshot;
+pub struct StreamPutFinalizeStorageSnapshot { pub existing_etag: Option<String>, pub session: StreamUploadRecord, pub generation_id: u64 }
 #[derive(Clone)] pub struct StreamPutCommitInput { pub encryption: ObjectEncryption }
 pub struct ObjectEncryptionSubject;
+impl ObjectEncryptionSubject { pub fn standard_object(_: u64, _: &String, _: &String, _: u64, _: &ObjectEncryption) -> Self { Self } }
 pub struct SegmentEncryptionSubject(ObjectEncryptionSubject);
 impl SegmentEncryptionSubject {
     pub fn standard_object(subject: ObjectEncryptionSubject, _: u32, _: u64) -> Self { Self(subject) }
@@ -32,6 +34,8 @@ mod node_runtime {
             pub fn require(&self, _: &StagingAcknowledgementBatch<'_, '_>, _: &PgStore) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
         }
         impl EmbeddedPublicationAuthority<'_> {
+            pub fn require_stream_put_terminal(&self, _: &StreamPutTerminalPreparation<'_, '_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+            pub fn require_stream_put_snapshot(&self, _: &StreamPutSnapshotPreparation<'_, '_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
             pub fn direct_reinspection_bounds(&self, _: &DirectStagingPreparation<'_, '_>) -> Result<(std::time::Instant, crate::types::AdmittedRouteEffectFence), StagingWindowConfirmationError> { unimplemented!() }
             pub fn require_direct_terminal(&self, _: &DirectTerminalPreparation<'_, '_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
             pub fn require_direct_preparation(&self, _: &DirectStagingPreparation<'_, '_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
@@ -46,13 +50,14 @@ mod node_runtime {
         type MetadataCommandReplicaState = ();
         #[derive(PartialEq)] pub enum PublicationObservation { NoAttemptObserved, Unconfirmed, MarkerConfirmed }
         #[derive(PartialEq)] pub enum ApplicationObservation { NoAttemptObserved, Unconfirmed, Applied }
-        pub struct FanoutError;
+        #[derive(Debug)] pub struct FanoutError;
         impl std::fmt::Display for FanoutError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("fanout error") } }
+        impl std::error::Error for FanoutError {}
         impl From<StoreError> for FanoutError { fn from(_: StoreError) -> Self { Self } }
         impl From<StagingWindowConfirmationError> for FanoutError { fn from(_: StagingWindowConfirmationError) -> Self { Self } }
         fn require_cohort_application_order(_: &Route, _: &Sender, _: u32) -> Result<(), FanoutError> { Ok(()) }
         fn require_cohort_completion(_: &Route, _: &Sender) -> Result<(), FanoutError> { Ok(()) }
-        fn terminal_work_for_handoff(_: &Route, _: &Sender) -> Result<((), ()), FanoutError> { Ok(((), ())) }
+        fn terminal_work_for_handoff(_: &Route, _: &Sender) -> Result<(TerminalWorkObservation, payload_staging::TerminalSlotWork), FanoutError> { Ok((TerminalWorkObservation { retained_finalization_proof: false }, payload_staging::TerminalSlotWork::Quiescent)) }
         #[derive(PartialEq)] pub struct MetadataCommandId;
         impl MetadataCommandId { pub fn pg_id(&self) -> u32 { 0 } pub fn cluster_epoch(&self) -> u64 { 1 } }
         pub struct PgStore;
@@ -62,9 +67,10 @@ mod node_runtime {
             pub fn publication_started(&self) -> bool { false }
             pub fn into_publication_sender(self, _: NodeId, _: Instant) -> CompletePublicationSender { Sender { source: PublicationSource::Inspected(self) } }
         }
-        pub struct CompletePendingRequest;
-        impl CompletePendingRequest {
-            pub fn new(_: u32, _: u64, _: &()) -> Result<Self, String> { Ok(Self) }
+        pub struct CompletePendingRequest<'a>(&'a ());
+        impl<'a> CompletePendingRequest<'a> {
+            pub fn decode_response(&self, _: &[u8]) -> Result<CompletePendingEvidence, String> { unimplemented!() }
+            pub fn new(_: u32, _: u64, topology: &'a ()) -> Result<Self, String> { Ok(Self(topology)) }
             pub fn read_current_slot(&self, _: &PgStore, _: u32) -> Result<CompletePendingEvidence, String> { unimplemented!() }
         }
         pub struct Snapshot;
@@ -88,6 +94,8 @@ mod node_runtime {
             RouteCapabilitySubjectMismatch { operation: &'static str },
         }
         #[derive(Debug)] pub enum StagingWindowConfirmationError { Window(String) }
+        impl std::fmt::Display for StagingWindowConfirmationError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") } }
+        impl std::error::Error for StagingWindowConfirmationError {}
         impl From<StoreError> for StagingWindowConfirmationError { fn from(_: StoreError) -> Self { Self::Window(String::new()) } }
         pub struct StagingWindowConfirmationObservation;
         pub struct StagingWindowInspectionDescription;
@@ -98,6 +106,7 @@ mod node_runtime {
         }
         pub mod payload_staging {
             use super::*;
+            #[derive(PartialEq)] pub enum TerminalSlotWork { Quiescent, UploadPartCreation, DirectPutPublication, StreamPutPublication, ReservationOnly, ObjectDeletion, FirstPartPublication, PartReplacementPublication, StreamAbort, MultipartAbort, MultipartCompletion, AbandonedPart, Gated }
             pub struct DirectIntroductionWindowScope<'a, 'section, 'route>(std::marker::PhantomData<(&'a (), &'section (), &'route ())>);
             pub struct RemoteIntroductionWindowScope<'a, 'route>(std::marker::PhantomData<(&'a (), &'route ())>);
             impl<'a, 'route> RemoteIntroductionWindowScope<'a, 'route> {
@@ -115,6 +124,17 @@ mod node_runtime {
                 pub(in crate::node_runtime::pg_store) fn into_parts(self) -> (&'a CompletePublicationSender, &'section EmbeddedPublicationSection<'route>, Instant) { unimplemented!() }
             }
             pub struct CapturedDirectTerminal;
+            pub struct CapturedStreamPutTerminal;
+            impl CapturedStreamPutTerminal {
+                pub fn remote_preparation_digest(&self) -> Result<[u8;32], StagingWindowConfirmationError> { Ok([0;32]) }
+                pub fn install_remote(&mut self, _: &StreamPutTerminalInstallationProof<'_, '_>, _: &mut CompletePrimarySessionBorrow<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn into_publication_sender(self, _: u32, _: &CapturedWindowRead) -> CompletePublicationSender { unimplemented!() }
+                pub fn installation(&self) -> StreamPutTerminalInstallationObservation { unimplemented!() }
+                pub fn digest(&self) -> Result<[u8;32], StagingWindowConfirmationError> { Ok([0;32]) }
+                pub fn install_in_store(&mut self, _: &StreamPutTerminalInstallationProof<'_, '_>, _: &PgStore, _: &super::super::engine::EmbeddedPublicationAuthority<'_>, _: &CompletePublicationRequest<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn id(&self) -> MetadataCommandId { MetadataCommandId }
+                pub fn capture(_: &StreamPutTerminalPreparation<'_, '_>, _: &PgStore, _: &super::super::engine::EmbeddedPublicationAuthority<'_>, _: &CompletePublicationRequest<'_>) -> Result<Self, StagingWindowConfirmationError> { unimplemented!() }
+            }
             impl CapturedDirectTerminal {
                 pub fn remote_preparation_digest(&self) -> Result<[u8;32], StagingWindowConfirmationError> { Ok([0;32]) }
                 pub fn install_remote(&mut self, _: &DirectTerminalInstallationProof<'_, '_>, _: &mut CompletePrimarySessionBorrow<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
@@ -141,7 +161,17 @@ mod node_runtime {
             pub struct CapturedWindowRead;
             pub struct StagingAcknowledgementRecords { pub pg: crate::PgId, pub primary: crate::NodeId, pub epoch: crate::ClusterEpoch, pub rows: Vec<(crate::ShardKey, crate::WriteAck)> }
             impl CapturedWindowRead {
-                pub fn reinspect_direct_prefix_embedded(&mut self, _: &EmbeddedPublicationSection<'_>, _: &(), _: Instant) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn into_remote_session_identity(self) -> Option<crate::node_client::MetadataCommandSessionIdentity> { None }
+                pub fn stream_put_embedded_replica_target(&self, _: &Route, _: &UnixStorageNodeClient, _: &UnixStorageNodeMetadataCommandSession, _: u32) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn require_stream_put_terminal_response(&self, _: &(), _: &crate::StreamPutFinalizeStorageSnapshot, _: &crate::StreamPutCommitInput, _: MetadataCommandId, _: &crate::metadata_command::CommitDirectPutObjectCommand) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn stream_put_snapshot_request(&self, _: u32, _: u32, _: &(), _: &crate::types::ExpectedStreamAppendState) -> Result<crate::storage_rpc::complete_stream_put_snapshot::EncodedRequest, StagingWindowConfirmationError> { unimplemented!() }
+                pub fn require_stream_put_contender_owner(&self, _: &PgStore, _: u32, _: &(), _: &crate::types::ExpectedStreamAppendState) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn publication_cutoff(&self) -> crate::storage_rpc::StorageRpcOperationDeadline { unimplemented!() }
+                pub fn require_stream_put_terminal_snapshot(&self, _: &PgStore, _: u32, _: &(), _: &crate::StreamPutFinalizeStorageSnapshot) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn stream_put_terminal_command(&self, _: &PgStore, _: &CompletePublicationRequest<'_>, _: &crate::StreamPutFinalizeStorageSnapshot, _: &crate::StreamPutCommitInput) -> Result<crate::metadata_command::CommitDirectPutObjectCommand, StagingWindowConfirmationError> { unimplemented!() }
+                pub fn stream_put_finalize_snapshot(&self, _: &PgStore, _: u32, _: &(), _: &crate::types::ExpectedStreamAppendState) -> Result<crate::StreamPutFinalizeStorageSnapshot, StagingWindowConfirmationError> { unimplemented!() }
+                pub fn reinspect_direct_prefix_remote(&mut self, _: &Route, _: &UnixStorageNodeClient, _: &UnixStorageNodeMetadataCommandSession, _: &crate::node_client::MetadataCommandSessionIdentity, _: Instant, _: crate::storage_rpc::StorageRpcOperationDeadline) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn reinspect_prefix_embedded(&mut self, _: &EmbeddedPublicationSection<'_>, _: &(), _: Instant) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
                 pub fn direct_encoding_geometry(&self, _: &(), _: u64) -> Result<([u8;16], crate::GenerationId, crate::EcShape), StagingWindowConfirmationError> { unimplemented!() }
                 pub fn direct_ciphertext_size(&self, _: &(), _: u64) -> Result<u64, StagingWindowConfirmationError> { unimplemented!() }
                 pub fn require_direct_terminal_response(&self, _: &(), _: &DirectStagingManifest, _: &crate::StreamPutCommitInput, _: &crate::DirectPutCommitStorageSnapshot, _: &crate::metadata_command::CommitDirectPutObjectCommand) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
@@ -154,6 +184,7 @@ mod node_runtime {
                 pub fn require_append_response(&self, _: &ContextualCommand, _: &crate::metadata_command::AppendStreamSegmentCommand, _: &(), _: super::super::payload_placement::PayloadPlacementInput<'_>, _: u64) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
                 pub fn file_descriptor(&self, _: &()) -> Result<Vec<u8>, StagingWindowConfirmationError> { Ok(Vec::new()) }
                 pub fn require_remote_session(&self, _: &CompletePrimarySessionBorrow<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+                pub fn reinspect_stream_put_prefix_remote(&mut self, _: &Route, _: &UnixStorageNodeClient, _: &UnixStorageNodeMetadataCommandSession) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
                 pub fn inspect_direct_files_remote(&self, _: &mut CompletePrimarySessionBorrow<'_>, _: u32, _: u32, _: &()) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
                 pub fn acknowledgement_batch(&self, _: &(), _: u64, _: &std::collections::BTreeMap<u8, crate::WriteAck>) -> Result<StagingAcknowledgementRecords, StagingWindowConfirmationError> { unimplemented!() }
                 pub fn require_stream_files(&self, _: &PgStore, _: u32, _: &(), _: &crate::StreamUploadSegmentRecord, _: &crate::types::ExpectedStreamAppendState) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
@@ -170,12 +201,16 @@ mod node_runtime {
             pub fn prepare_confirmed_stream_window(_: &PgStore, _: super::super::payload_placement::PayloadPlacementInput<'_>, _: &StreamWindowAllocationPermit<'_, '_>, _: &super::super::engine::EmbeddedPublicationAuthority<'_>, _: &CompletePublicationRequest<'_>) -> Result<crate::StreamUploadSegmentRecord, StagingWindowConfirmationError> { unimplemented!() }
         }
         pub struct EmbeddedPublicationSection<'a>(&'a ());
+        impl EmbeddedPublicationSection<'_> { pub fn install_stream_put_terminal(&self, _: &CompletePublicationRequest<'_>, _: StreamPutTerminalInstallation<'_, '_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) } }
+        impl EmbeddedPublicationSection<'_> { pub fn prepare_stream_put_terminal(&self, _: &StreamPutTerminalPreparation<'_, '_>) -> Result<payload_staging::CapturedStreamPutTerminal, StagingWindowConfirmationError> { unimplemented!() } }
+        impl EmbeddedPublicationSection<'_> { pub fn prepare_stream_put_snapshot(&self, _: &StreamPutSnapshotPreparation<'_, '_>) -> Result<StreamPutStagingSnapshot, StagingWindowConfirmationError> { unimplemented!() } }
         impl EmbeddedPublicationSection<'_> { pub fn deadline(&self) -> Instant { Instant::now() } }
         impl EmbeddedPublicationSection<'_> {
             pub fn introduction_identity(&self) -> crate::cluster::EmbeddedPublicationSectionIdentity { unimplemented!() }
             pub fn install_direct_terminal(&self, _: &CompletePublicationRequest<'_>, _: DirectTerminalInstallation<'_, '_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
             pub fn prepare_direct_terminal(&self, _: &DirectTerminalPreparation<'_, '_>) -> Result<payload_staging::CapturedDirectTerminal, StagingWindowConfirmationError> { unimplemented!() }
             pub fn inspect_direct_contender(&self, _: &DirectStagingPreparation<'_, '_>) -> Result<CompletePendingEvidence, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn inspect_stream_put_contender(&self, _: &StreamPutSnapshotPreparation<'_, '_>) -> Result<CompletePendingEvidence, StagingWindowConfirmationError> { unimplemented!() }
             pub fn prepare_acknowledged_direct_payload(&self, _: &DirectStagingPreparation<'_, '_>) -> Result<DirectStagingSnapshot, StagingWindowConfirmationError> { unimplemented!() }
             pub fn application_target(&self, _: u32) -> Result<(), StoreError> { Ok(()) }
             pub fn install_acknowledged_stream_append(&self, _: &CompletePublicationRequest<'_>, _: StreamAppendInstallation<'_, '_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
@@ -198,6 +233,11 @@ mod node_runtime {
         pub struct MetadataCommandSessionIdentity;
         pub struct CompletePrimarySessionBorrow<'a>(&'a ());
         impl CompletePrimarySessionBorrow<'_> {
+            pub fn inspect_stream_put_contender(&mut self, _: &UnixStorageNodeClient, _: &StreamPutSnapshotPreparation<'_, '_>) -> Result<CompletePendingEvidence, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn prepare_stream_put_terminal(self, _: &UnixStorageNodeClient, _: &StreamPutTerminalPreparation<'_, '_>) -> Result<payload_staging::CapturedStreamPutTerminal, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn prepare_stream_put_snapshot(&mut self, _: &UnixStorageNodeClient, _: &StreamPutSnapshotPreparation<'_, '_>) -> Result<StreamPutStagingSnapshot, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn inspect_direct_contender(&mut self, _: &UnixStorageNodeClient, _: &DirectStagingPreparation<'_, '_>) -> Result<CompletePendingEvidence, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn inspect_window_primary(&mut self, _: crate::storage_rpc::complete_window_primary::Request<'_>, _: Option<NodeId>) -> Result<(), StagingWindowConfirmationError> { unimplemented!() }
             pub fn prepare_direct_terminal(&mut self, _: &UnixStorageNodeClient, _: &DirectTerminalPreparation<'_, '_>) -> Result<payload_staging::CapturedDirectTerminal, StagingWindowConfirmationError> { unimplemented!() }
             pub fn prepare_direct_snapshot(&mut self, _: &UnixStorageNodeClient, _: &DirectStagingPreparation<'_, '_>) -> Result<DirectStagingSnapshot, StagingWindowConfirmationError> { unimplemented!() }
             pub fn require_identity(&self, _: &MetadataCommandSessionIdentity) -> Result<(), StoreError> { Ok(()) }
@@ -223,6 +263,7 @@ mod node_runtime {
             pub fn staging_payload_encoder(&self) -> Result<Encoder, StoreError> { Ok(Encoder) }
             pub fn embedded_replica_target_in_session(&self, _: &UnixStorageNodeClient, _: &UnixStorageNodeMetadataCommandSession, _: &MetadataCommandSessionIdentity, _: u32, _: Instant) -> Result<(), StoreError> { Ok(()) }
             pub fn require_client(&self, _: &UnixStorageNodeClient) -> Result<(), StoreError> { Ok(()) }
+            pub fn require_complete_replica_clients(&self, _: &[&UnixStorageNodeClient]) -> Result<(), StoreError> { Ok(()) }
             pub fn require_staging_ack_client(&self, _: crate::PgId, _: crate::NodeId, _: &UnixStorageNodeClient) -> Result<(), StoreError> { Ok(()) }
             pub fn require_staging_file_client(&self, _: &crate::cluster::ShardLocation, _: &UnixStorageNodeClient) -> Result<(), StoreError> { Ok(()) }
             pub fn embedded_staging_ack_runtime(&self, _: crate::PgId, _: crate::NodeId, _: crate::ClusterEpoch) -> Result<&crate::node::LocalNodeRuntime, StoreError> { unimplemented!() }
@@ -240,8 +281,8 @@ mod node_runtime {
         trait Quiescence { fn is_quiescent(&self) -> bool; }
         impl Quiescence for () { fn is_quiescent(&self) -> bool { true } }
         impl Context {
-            pub fn terminal_work(&self) {}
-            pub fn terminal_slot_work(&self) {}
+            pub fn terminal_work(&self) -> TerminalWorkObservation { TerminalWorkObservation { retained_finalization_proof: false } }
+            pub fn terminal_slot_work(&self) -> payload_staging::TerminalSlotWork { payload_staging::TerminalSlotWork::Quiescent }
             pub fn encode_stream_allocation(&self, _: u32, _: &payload_staging::CapturedWindowRead, _: &crate::PrepareStreamUploadSegmentAppendReq, _: &crate::types::ExpectedStreamAppendState) -> Result<Vec<u8>, StagingWindowConfirmationError> { unimplemented!() }
             pub fn require_stream_allocation_window(&self, _: &PgStore, _: &crate::PrepareStreamUploadSegmentAppendReq) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
             pub fn capture_window_read_embedded(&self, _: &EmbeddedPublicationSection<'_>, _: Instant) -> Result<payload_staging::CapturedWindowRead, StagingWindowConfirmationError> { unimplemented!() }
@@ -255,6 +296,7 @@ mod node_runtime {
         impl Sender {
             pub fn require_cohort_subject(&self, _: &Route) -> Result<(), StoreError> { Ok(()) }
             pub fn apply_embedded_in_cohort(&mut self, _: &Route, _: &EmbeddedPublicationSection<'_>, _: NodeId, _: Instant) -> Result<(), FanoutError> { Ok(()) }
+            pub fn apply_remote_replica_in_cohort(&mut self, _: &Route, _: &UnixStorageNodeClient, _: Instant) -> Result<(), FanoutError> { Ok(()) }
             pub fn id(&self) -> Option<MetadataCommandId> { Some(MetadataCommandId) }
             pub fn observation(&self) -> PublicationObservation { PublicationObservation::NoAttemptObserved }
             pub fn application_observation(&self, _: u32) -> ApplicationObservation { ApplicationObservation::NoAttemptObserved }
@@ -271,30 +313,43 @@ mod node_runtime {
         type Portable = crate::storage_rpc::StorageRpcOperationDeadline;
         type CapturedPublicationDeadline = Cutoff;
         impl Owner {
+            pub fn publish_embedded(&mut self, _: &EmbeddedPublicationSection<'_>, _: Instant) -> Result<(), FanoutError> { Ok(()) }
+            pub fn apply_embedded(&mut self, _: &EmbeddedPublicationSection<'_>, _: u32, _: Instant) -> Result<(), FanoutError> { Ok(()) }
             pub fn open_primary_session(&self, _: &UnixStorageNodeClient, _: Instant) -> Result<UnixStorageNodeMetadataCommandSession, StoreError> { unimplemented!() }
             pub fn work_deadline(&self) -> Instant { Instant::now() }
             pub fn captured_deadline(&self) -> Cutoff { Cutoff { local: Instant::now(), portable: Portable { portable_wall_valid_until_ms: 0 } } }
             pub fn require_primary(&self, _: &UnixStorageNodeClient, _: &UnixStorageNodeMetadataCommandSession) -> Result<(), StoreError> { Ok(()) }
         }
         #[derive(PartialEq)] pub enum TerminalSlotRetirementObservation { Retired }
-        pub enum CompleteRetirementSendError { NotSent(StoreError) }
+        #[derive(Debug)] pub enum CompleteRetirementSendError { NotSent(StoreError) }
         impl std::fmt::Display for CompleteRetirementSendError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("retirement error") } }
+        impl std::error::Error for CompleteRetirementSendError {}
+        impl std::fmt::Display for StoreError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") } }
+        impl std::error::Error for StoreError {}
         pub struct CompleteTerminalHandoff<'a> { owner: Owner, retirement: TerminalSlotRetirementObservation, lifetime: &'a () }
-        pub type TerminalWorkObservation = ();
-        pub type TerminalReservationObservation = ();
+        pub struct TerminalWorkObservation { pub retained_finalization_proof: bool }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum TerminalReservationObservation { NotRequired, NoAttemptObserved, Unconfirmed, Released }
         impl<'a> CompleteTerminalHandoff<'a> {
-            pub fn work(&self) -> TerminalWorkObservation {}
-            pub fn reservation_observation(&self) -> TerminalReservationObservation {}
+            pub fn stream_put_outcome(&self) -> Result<crate::FinalizeStreamPutOutcome<()>, StoreError> { unimplemented!() }
+            pub fn direct_put_outcome(&self) -> Result<crate::FinalizeDirectPutObjectOutcome, StoreError> { Ok(crate::FinalizeDirectPutObjectOutcome) }
+            pub fn work(&self) -> TerminalWorkObservation { TerminalWorkObservation { retained_finalization_proof: false } }
+            pub fn retained_finalizer_reservation_observation(&self) -> TerminalReservationObservation { TerminalReservationObservation::NotRequired }
+            pub fn release_retained_finalizer_reservation(&mut self) -> Result<(), crate::BucketSnapshotLoadError> { Ok(()) }
+            pub fn reservation_observation(&self) -> TerminalReservationObservation { TerminalReservationObservation::NotRequired }
             pub fn release_reservation(&mut self) -> Result<(), crate::BucketSnapshotLoadError> { Ok(()) }
             pub fn application_observation(&self, _: u32) -> ApplicationObservation { ApplicationObservation::Applied }
             pub fn slot_retirement_observation(&self) -> TerminalSlotRetirementObservation { TerminalSlotRetirementObservation::Retired }
             pub fn retire_embedded(&mut self, _: &EmbeddedPublicationSection<'_>, _: Instant) -> Result<(), CompleteRetirementSendError> { Ok(()) }
             pub fn retire_remote(&mut self, _: &UnixStorageNodeClient, _: &UnixStorageNodeMetadataCommandSession, _: Instant) -> Result<(), CompleteRetirementSendError> { Ok(()) }
-            fn from_confirmed_owner(owner: CompleteFanoutSender<'a>, _: (), _: ()) -> Self { Self { owner, retirement: TerminalSlotRetirementObservation::Retired, lifetime: &() } }
+            pub fn retire_remote_held(&mut self, _: &mut crate::node_client::CompletePrimarySessionBorrow<'_>, _: Instant) -> Result<(), CompleteRetirementSendError> { Ok(()) }
+            fn from_confirmed_owner(owner: CompleteFanoutSender<'a>, _: TerminalWorkObservation, _: payload_staging::TerminalSlotWork) -> Self { Self { owner, retirement: TerminalSlotRetirementObservation::Retired, lifetime: &() } }
             pub fn id(&self) -> MetadataCommandId { MetadataCommandId }
             pub fn require_valid(&self) -> Result<(), StoreError> { Ok(()) }
         }
         #[path = "OWNER_PATH"] mod window;
+        pub(in crate::node_runtime) use window::{StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalPreparation};
+        pub(in crate::node_runtime) use window::{StreamPutTerminalInstallation, StreamPutTerminalInstallationProof, StreamPutTerminalInstallationObservation};
         pub(in crate::node_runtime) use window::{DirectStagingPreparation, DirectStagingSnapshot, DirectTerminalPreparation, DirectTerminalInstallation, DirectTerminalInstallationObservation, DirectTerminalInstallationProof};
         pub(in crate::node_runtime) use window::{StreamAppendInstallation, StreamAppendInstallationProof, StreamAppendInstallationObservation, StreamAppendPreparation, RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch, StreamStagingFileWriter, DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt, RemoteStreamAllocationAttempt, AllocatedStreamWindow, StreamWindowAllocationFailure, StreamWindowAllocationPermit, ConfirmedStagingWindow, StagingWindowHandoffFailure};
         mod sibling {
@@ -310,17 +365,40 @@ mod node_client { pub use crate::node_runtime::pg_store::{CompletePrimarySession
 pub struct PrepareStreamUploadSegmentAppendReq { pub session_id: String, pub segment_index: u32, pub size: u64, pub segment_crc64: u64, pub payload_crc64: u64 }
 #[derive(Clone)] pub struct StreamUploadSegmentRecord { pub session_id: String, pub segment_index: u32, pub size: u64, pub segment_crc64: u64, pub payload_crc64: u64, pub data_pg_id: u32, pub ec_k: u8, pub ec_m: u8, pub segment_okh: [u8;16], pub segment_vid: u64, pub shard_integrity: Option<()> }
 #[derive(Clone)] pub struct ObjectEncryption;
+pub struct FinalizeDirectPutObjectOutcome;
+pub struct FinalizeStreamPutOutcome<T> { pub value: T, pub version_id: (), pub encryption: ObjectEncryption, pub live_tags: (), pub live_size: u64, pub live_last_modified: u64, pub stale_generation_id: Option<u64> }
 impl ObjectEncryption { pub fn segment_stored_size(&self, _: u64) -> Option<u64> { Some(20) } }
 pub struct EcShape { pub k: u8, pub m: u8 }
-#[derive(Clone)] pub struct StreamUploadRecord { pub bucket: String, pub key: String, pub target: (), pub encryption: ObjectEncryption }
+#[derive(Clone)] pub struct StreamUploadRecord { pub bucket: String, pub key: String, pub target: (), pub encryption: ObjectEncryption, pub bucket_incarnation_generation: u64 }
 mod metadata_command { pub struct CommitDirectPutObjectCommand; pub struct AppendStreamSegmentCommand { pub bucket: String, pub key: String, pub target: (), pub segment: crate::StreamUploadSegmentRecord } }
 pub type NodeId = u32;
-pub struct BucketSnapshotLoadError;
+#[derive(Debug)] pub struct BucketSnapshotLoadError;
+impl std::fmt::Display for BucketSnapshotLoadError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("bucket snapshot error") } }
+impl std::error::Error for BucketSnapshotLoadError {}
 impl From<node_runtime::pg_store::StoreError> for BucketSnapshotLoadError { fn from(_: node_runtime::pg_store::StoreError) -> Self { Self } }
 pub type PgTopology = ();
 pub type PgId = u32;
 pub type ClusterEpoch = u64;
 mod storage_rpc {
+    pub mod complete_stream_put_contender {
+        pub fn decode_response<'a>(_: &[u8], _: &'a [u8]) -> Result<&'a [u8], String> { unimplemented!() }
+    }
+    pub mod complete_stream_put_prepare {
+        pub struct EncodedRequest;
+        pub struct Request<'a> { pub snapshot_request: &'a [u8], pub snapshot_sha256: [u8;32], pub commit: crate::StreamPutCommitInput }
+        pub fn snapshot_digest(_: &crate::StreamPutFinalizeStorageSnapshot) -> Result<[u8;32], String> { unimplemented!() }
+        pub fn encode_request(_: &Request<'_>) -> Result<EncodedRequest, String> { unimplemented!() }
+    }
+    pub mod complete_stream_put_snapshot {
+        pub struct EncodedRequest;
+        impl EncodedRequest {
+            pub fn bytes(&self) -> &[u8] { &[] }
+            pub fn decode_response(&self, _: &[u8]) -> Result<crate::StreamPutFinalizeStorageSnapshot, String> { unimplemented!() }
+        }
+    }
+    pub mod complete_window_primary {
+        pub struct Request<'a> { pub route: super::complete_settled_prefix::Request, pub descriptor: &'a [u8] }
+    }
     pub struct StorageRpcDirectPutCommitSnapshotResponse { pub snapshot: crate::DirectPutCommitStorageSnapshot }
     pub fn encode_direct_put_commit_snapshot_response(_: &StorageRpcDirectPutCommitSnapshotResponse) -> Vec<u8> { Vec::new() }
     pub mod complete_direct_prepare {
@@ -386,7 +464,7 @@ mod types {
         pub fn matches(&self, _: &crate::ObjectEncryptionSubject, _: &crate::ObjectEncryption) -> bool { true }
         pub fn encryption(&self) -> &crate::ObjectEncryption { &crate::ObjectEncryption }
     }
-    #[derive(Clone)] pub enum ExpectedStreamAppendState { PutObject { session: crate::StreamUploadRecord }, UploadPart { session: crate::StreamUploadRecord } }
+    #[derive(Clone)] pub enum ExpectedStreamAppendState { PutObject { session: crate::StreamUploadRecord, generation_id: u64 }, UploadPart { session: crate::StreamUploadRecord } }
     pub struct SegmentShardIntegrityWitness;
     impl SegmentShardIntegrityWitness {
         pub fn durable_record(&self) {}

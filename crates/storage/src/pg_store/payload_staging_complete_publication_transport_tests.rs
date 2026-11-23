@@ -275,6 +275,39 @@ fn staging_complete_publication_repreparation_cannot_renew_holder_deadline() {
 }
 
 #[test]
+fn staging_complete_publication_retained_receiver_cutoff_bounds_publication_and_application() {
+    let clock = crate::clock::test_time_override_guard(50_000);
+    let (_dir, _pg, context) = complete_application::setup(5);
+    let pending = pending(&context);
+    let request = pending
+        .publication_request(NodeId::new(4), &topology())
+        .unwrap();
+    let original = Instant::now() + Duration::from_secs(60);
+    let original_bytes = request
+        .prepare_transport(original)
+        .encode_request()
+        .unwrap();
+    let original_cutoff = wire::decode_request(&original_bytes).unwrap().deadline;
+    let retained = StorageRpcOperationDeadline {
+        portable_wall_valid_until_ms: 55_000,
+    };
+    let shortened = original - Duration::from_secs(10);
+    for wall in [50_000, 60_000, 1] {
+        clock.set(wall);
+        let transport = request.prepare_transport_with_upper_bound(shortened, retained);
+        let bytes = transport.encode_request().unwrap();
+        let cutoff = wire::decode_request(&bytes).unwrap().deadline;
+        assert!(cutoff.portable_wall_valid_until_ms <= retained.portable_wall_valid_until_ms);
+        assert!(
+            cutoff.portable_wall_valid_until_ms <= original_cutoff.portable_wall_valid_until_ms
+        );
+        let application = transport.test_application_request();
+        let application = rpc::complete_application::decode_request(&application).unwrap();
+        assert_eq!(application.deadline, cutoff);
+    }
+}
+
+#[test]
 fn staging_complete_publication_expired_holder_cannot_be_reprepared() {
     let clock = crate::clock::test_time_override_guard(50_000);
     let (_dir, _pg, context) = complete_application::setup(5);

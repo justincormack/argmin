@@ -8,6 +8,33 @@ use crate::StoredObject;
 
 const INSTALL: Kind = Kind::StagingDirectIntroductionInstall;
 
+#[macro_use]
+#[path = "payload_staging_direct_contender_remote_tests.rs"]
+mod contender;
+
+#[macro_use]
+#[path = "payload_staging_direct_contender_remote_progress_tests.rs"]
+mod contender_progress;
+
+#[macro_use]
+#[path = "payload_staging_direct_contender_remote_terminal_tests.rs"]
+mod contender_terminal;
+
+#[path = "payload_staging_direct_contender_remote_finalizer_tests.rs"]
+mod contender_finalizer;
+
+#[macro_use]
+#[path = "payload_staging_direct_contender_remote_finish_tests.rs"]
+mod contender_finish;
+
+#[macro_use]
+#[path = "payload_staging_direct_request_remote_finish_tests.rs"]
+mod request_finish;
+
+#[macro_use]
+#[path = "payload_staging_direct_request_remote_loop_tests.rs"]
+mod request_loop;
+
 fn serve(primary: &fanout_mixed::Remote) -> application_sender::RunningReplica {
     // Bucket RPCs use the ordinary connection pool, independently of the held
     // primary session. Serve both concurrently as production does; accept_one
@@ -26,6 +53,32 @@ fn staging_encrypted_request_unix_tls_publishes_readable_payload_after_uncertain
 }
 
 fn encrypted_request(complete: bool) {
+    encrypted_request_case(complete, None);
+}
+
+fn encrypted_request_case(complete: bool, contender_case: Option<&str>) {
+    encrypted_request_case_with_outcome(complete, contender_case, false);
+}
+
+#[test]
+fn staging_encrypted_request_unix_tls_consumes_confirmed_outcome_without_new_effects() {
+    encrypted_request_case_with_outcome(true, None, true);
+}
+
+fn encrypted_request_case_with_outcome(
+    complete: bool,
+    contender_case: Option<&str>,
+    consume_outcome: bool,
+) {
+    encrypted_request_with_driver(complete, contender_case, consume_outcome, None);
+}
+
+fn encrypted_request_with_driver(
+    complete: bool,
+    contender_case: Option<&str>,
+    consume_outcome: bool,
+    driver_case: Option<&str>,
+) {
     for tls in [false, true] {
         let (
             Setup {
@@ -40,6 +93,9 @@ fn encrypted_request(complete: bool) {
         let f =
             fanout_mixed::Mixed::from_settled_fixture(map, handle, context, [(0, tls), (4, tls)]);
         prepare_bucket(&f, &proof);
+        if contender_case.is_some_and(|case| case.starts_with("terminal-")) {
+            contender_terminal::seed_upload(&f);
+        }
         let before = reservations(&f, &proof.bucket);
         let primary = f.remote(NodeId::new(4)).unwrap();
         let _running: Vec<_> = f.remote.iter().map(serve).collect();
@@ -207,6 +263,24 @@ fn encrypted_request(complete: bool) {
             let bounds = ready.test_terminal_bounds();
             assert!(bounds.1 < owner.maximum_cutoff_ms);
             let held = ready.open_primary_session(&primary.client).unwrap();
+            if let Some(case) = driver_case.filter(|case| case.starts_with("loop-")) {
+                check_request_remote_loop!(f, primary, file_peer, ready, held, input, owner, fixture, wrap_context, systematic, plaintext, case);
+                return Ok(());
+            }
+            if let Some(case) = contender_case {
+                let physical = || window.participants.files.iter().enumerate().map(|(index, node)| {
+                    f.node(*node).read_shard_file(window.participants.data_pg.get(),
+                        &crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8)).unwrap()
+                }).collect::<Vec<_>>();
+                let before_files = physical();
+                if case.starts_with("drain-") || case.starts_with("terminal-") {
+                    check_remote_contender_progress!(f, primary, ready, held, bounds, case, route, owner, input);
+                } else {
+                    check_remote_contender!(f, primary, ready, held, bounds, case, route);
+                }
+                assert_eq!(physical(), before_files, "capture and Drop preserve every ciphertext shard");
+                return Err("request ended after contender inspection");
+            }
             let mut inspected = ready
                 .inspect_remote(&primary.client, &held)
                 .unwrap_or_else(|e| panic!("{}", e.error()));
@@ -286,6 +360,31 @@ fn encrypted_request(complete: bool) {
             );
             assert_eq!(commit.segments[0].segment_crc64, fixture.storage_crc64);
             assert!(commit.segments[0].shard_integrity.is_some());
+            if let Some(case) = driver_case {
+                check_request_remote_finish!(f, primary, file_peer, terminal, held, route, command, bounds, case);
+                if complete {
+                    systematic.clear();
+                    for (index, node_id) in window.participants.files.iter().enumerate().take(usize::from(window.geometry.ec.k)) {
+                        let key = crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8);
+                        systematic.extend(f.node(*node_id).read_shard_file(window.participants.data_pg.get(), &key).unwrap());
+                    }
+                    systematic.truncate(fixture.storage_bytes.len());
+                    assert_eq!(systematic, fixture.storage_bytes);
+                    for id in 0..5 {
+                        let node = f.node(NodeId::new(id));
+                        let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
+                        object::assert_object(&pg, &command);
+                        let StoredObject::Live(row) = pg.get_object_version(&owner.subject.bucket, &owner.subject.key, crate::VersionId::Null).unwrap() else { panic!("live") };
+                        assert_eq!(fixture.open_committed_payload(&row.encryption, &wrap_context, &systematic), plaintext);
+                        let snapshot = pg.command_build_snapshot().unwrap();
+                        assert_eq!(append::load(&pg, &owner), object::expected(&owner, &command));
+                        snapshot.finish().unwrap();
+                        if id == 4 { assert!(complete_pending::observe(&pg).iter().all(Vec::is_empty)); }
+                    }
+                }
+                assert_eq!(evaluations.get(), 3, "accepted-command driver must not reevaluate conditions");
+                return if complete { Ok(()) } else { Err("request driver retained custody") };
+            }
             if complete {
                 let mut submission = terminal.into_submission();
                 let attempts = submission.test_attempts();
@@ -421,10 +520,65 @@ fn encrypted_request(complete: bool) {
                 assert_eq!(terminal.test_attempts(), attempts + 11);
                 assert_eq!(terminal.test_cutoff().0, bounds.0);
                 assert!(terminal.test_cutoff().1 <= bounds.1);
-                terminal.release_reservation(&primary.client, &held).unwrap();
+                let releases = Arc::new(AtomicUsize::new(0));
+                let retirements = Arc::new(AtomicUsize::new(0));
+                let release_count = Arc::clone(&releases);
+                let retirement_count = Arc::clone(&retirements);
+                primary.server.set_response_frame_test_hook(Arc::new(move |kind, frame| {
+                    let count = match kind {
+                        Kind::ProofRelease => &release_count,
+                        Kind::MetadataCommandPendingSlotRemove => &retirement_count,
+                        _ => return,
+                    };
+                    if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        frame.payload = rpc::encode_storage_rpc_error_response(&rpc::StorageRpcErrorResponse {
+                            code: rpc::StorageRpcErrorCode::ResourceExhausted,
+                            message: "injected after terminal progress effect".into(),
+                        }).unwrap();
+                        rpc::set_storage_rpc_response_connection_reusable(&mut frame.payload, true).unwrap();
+                    }
+                }));
+                let before = f.observe();
+                terminal.advance_remote(&file_peer.client, &held).expect_err("wrong primary must not release");
+                assert_eq!(terminal.test_attempts(), attempts + 11);
+                assert_eq!(releases.load(Ordering::SeqCst), 0);
+                assert_eq!(f.observe(), before);
+                let error = terminal.advance_remote(&primary.client, &held).unwrap_err();
+                let cause = std::error::Error::source(&error).unwrap().downcast_ref::<crate::BucketSnapshotLoadError>().unwrap();
+                let crate::BucketSnapshotLoadError::Store(cause) = cause else { panic!("expected transport release failure: {cause:?}") };
+                assert!(matches!(cause, StoreError::StorageRpcResourceExhausted { node_id: 4, operation: "proof release", .. }), "{cause}");
                 assert_eq!(terminal.test_attempts(), attempts + 12);
-                terminal.retire(&primary.client, &held).unwrap();
+                assert_eq!(terminal.reservation(), crate::node_runtime::pg_store::TerminalReservationObservation::Unconfirmed);
+                assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::NoAttemptObserved);
+                assert_eq!(retirements.load(Ordering::SeqCst), 0, "uncertain release cannot retire");
+                let failure = terminal.into_outcome_remote(&primary.client, &held).expect_err("uncertain release cannot return success");
+                let mut terminal = failure.into_writer();
+                assert_eq!(terminal.test_attempts(), attempts + 12);
+                assert_eq!(terminal.reservation(), crate::node_runtime::pg_store::TerminalReservationObservation::Unconfirmed);
+                crate::clock::with_time_override(bounds.1, || terminal.advance_remote(&primary.client, &held)).expect_err("uncertain release cannot renew deadline");
+                assert_eq!(terminal.test_attempts(), attempts + 12);
+                assert_eq!(releases.load(Ordering::SeqCst), 1);
+                assert!(!terminal.advance_remote(&primary.client, &held).unwrap().is_complete());
                 assert_eq!(terminal.test_attempts(), attempts + 13);
+                assert_eq!(releases.load(Ordering::SeqCst), 2);
+                assert_eq!(retirements.load(Ordering::SeqCst), 0, "one effect per call");
+                terminal.advance_remote(&primary.client, &held).expect_err("retirement reply lost");
+                assert_eq!(terminal.test_attempts(), attempts + 14);
+                assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Unconfirmed);
+                let retired = f.observe();
+                let failure = terminal.into_outcome_remote(&primary.client, &held).expect_err("uncertain retirement cannot return success");
+                let mut terminal = failure.into_writer();
+                assert_eq!(terminal.test_attempts(), attempts + 14);
+                assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Unconfirmed);
+                assert!(terminal.advance_remote(&primary.client, &held).unwrap().is_complete());
+                assert_eq!(terminal.test_attempts(), attempts + 15);
+                for _ in 0..2 { assert!(terminal.advance_remote(&primary.client, &held).unwrap().is_complete()); }
+                assert_eq!(terminal.test_attempts(), attempts + 15);
+                assert_eq!(releases.load(Ordering::SeqCst), 2);
+                assert_eq!(retirements.load(Ordering::SeqCst), 2);
+                crate::clock::with_time_override(bounds.1, || terminal.advance_remote(&primary.client, &held)).expect_err("confirmed completion remains deadline bound");
+                terminal.advance_remote(&file_peer.client, &held).expect_err("confirmed completion still requires exact primary");
+                assert_eq!(f.observe(), retired);
                 assert_eq!(terminal.retirement(), crate::node_runtime::pg_store::TerminalSlotRetirementObservation::Retired);
                 // Read physical bytes again after all terminal effects, not just
                 // the pre-publication buffer retained above.
@@ -447,7 +601,41 @@ fn encrypted_request(complete: bool) {
                     if id == 4 { assert!(complete_pending::observe(&pg).iter().all(Vec::is_empty)); }
                 }
                 let retired = f.observe();
+                let failure = crate::clock::with_time_override(bounds.1, || terminal.into_outcome_remote(&primary.client, &held)).expect_err("expired completion cannot return success");
+                let terminal = failure.into_writer();
+                let failure = terminal.into_outcome_remote(&file_peer.client, &held).expect_err("crossed client cannot return success");
+                let mut terminal = failure.into_writer();
+                assert_eq!(terminal.test_attempts(), attempts + 15);
+                if consume_outcome {
+                    let outcome = terminal.into_outcome_remote(&primary.client, &held).unwrap_or_else(|e| panic!("{}", e.error()));
+                    let crate::metadata_command::MetadataCommandPayload::CommitDirectPutObject(commit) = command.payload() else { panic!("direct commit") };
+                    assert_eq!(outcome.version_id, commit.object.version_id);
+                    assert_eq!(outcome.encryption, commit.object.encryption);
+                    assert_eq!(outcome.live_tags, commit.object.tags);
+                    assert_eq!(outcome.live_size, commit.object.size);
+                    assert_eq!(outcome.live_last_modified, commit.last_modified_millis);
+                    assert!(commit.stale_payload.is_none());
+                    assert_eq!(outcome.stale_generation_id, None);
+                } else {
+                held.test_close_primary_section();
+                terminal.advance_remote(&primary.client, &held).expect_err("closed section cannot confirm progress");
+                let failure = terminal.into_outcome_remote(&primary.client, &held).expect_err("closed section cannot return success");
+                let mut terminal = failure.into_writer();
+                let replacement = primary.client.open_metadata_command_critical_section_until(f.context.id().pg_id(), deadline()).unwrap();
+                let error = terminal.advance_remote(&primary.client, &replacement).unwrap_err();
+                assert!(error.to_string().contains("original remote primary session"), "{error}");
+                assert_eq!(terminal.test_attempts(), attempts + 15);
+                assert_eq!(releases.load(Ordering::SeqCst), 2);
+                assert_eq!(retirements.load(Ordering::SeqCst), 2);
+                let failure = terminal.into_outcome_remote(&primary.client, &replacement).expect_err("reconnected section cannot return success");
+                assert!(failure.error().to_string().contains("original remote primary session"));
+                let terminal = failure.into_writer();
+                assert_eq!(terminal.test_attempts(), attempts + 15);
+                drop(replacement);
                 drop(terminal);
+                }
+                assert_eq!(releases.load(Ordering::SeqCst), 2);
+                assert_eq!(retirements.load(Ordering::SeqCst), 2);
                 assert_eq!(f.observe(), retired);
             } else {
                 let mut submission = terminal.into_submission();
@@ -473,7 +661,20 @@ fn encrypted_request(complete: bool) {
         .unwrap();
         assert_eq!(result.is_ok(), complete);
         let retained = reservations(&f, &proof.bucket);
-        assert_eq!(retained.len(), before.len() + usize::from(!complete));
+        assert_eq!(
+            retained.len(),
+            before.len()
+                + usize::from(!complete)
+                + usize::from(matches!(
+                    contender_case,
+                    Some(
+                        "terminal-reconnect"
+                            | "terminal-driver-budget"
+                            | "terminal-driver-expired"
+                            | "terminal-driver-reconnect"
+                    )
+                ))
+        );
         for record in before {
             assert!(retained.contains(&record));
         }

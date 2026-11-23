@@ -23,7 +23,9 @@ fn payload(envelope: &MetadataCommandEnvelope) -> &DeleteObjectPayloadReclaimCom
     command
 }
 
-fn completion_from_delete(envelope: &MetadataCommandEnvelope) -> MetadataCommandEnvelope {
+pub(super) fn completion_from_delete(
+    envelope: &MetadataCommandEnvelope,
+) -> MetadataCommandEnvelope {
     let MetadataCommandPayload::DeleteObjectVersion(delete) = envelope.payload() else {
         unreachable!()
     };

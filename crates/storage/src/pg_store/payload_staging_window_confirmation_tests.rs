@@ -16,6 +16,10 @@ mod remote;
 mod allocation;
 #[path = "payload_staging_direct_file_tests.rs"]
 mod files;
+#[path = "payload_staging_stream_put_snapshot_tests.rs"]
+mod stream_put_snapshot;
+#[path = "payload_staging_stream_put_terminal_tests.rs"]
+mod stream_put_terminal;
 
 #[path = "payload_staging_embedded_file_dispatch_tests.rs"]
 mod embedded_dispatch;

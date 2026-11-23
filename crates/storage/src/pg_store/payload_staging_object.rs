@@ -22,7 +22,10 @@ use rusqlite::OptionalExtension;
 
 #[path = "payload_staging_object_retirement.rs"]
 mod retirement;
-pub(super) use retirement::require_direct_retirement;
+pub(super) use retirement::{
+    require_completion_displacement, require_deletion_retirement, require_direct_retirement,
+    require_reclaim_retirement,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(in super::super) enum ObjectError {

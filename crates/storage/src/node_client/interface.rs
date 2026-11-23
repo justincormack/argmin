@@ -1661,6 +1661,20 @@ pub(crate) trait MetadataCommandInspectionNodeClient: Send + Sync {
         })
     }
 
+    /// Reinspection must preserve the originating operation's absolute cutoff.
+    /// Never fall back to reprojecting the local deadline in an older adapter.
+    fn complete_settled_witness_prefix_with_cutoff_until(
+        &self,
+        _pg_id: PgId,
+        _epoch: ClusterEpoch,
+        _deadline: Instant,
+        _cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
+    ) -> Result<MetadataCommandReplicaState, StoreError> {
+        Err(StoreError::RouteCapabilitySubjectMismatch {
+            operation: "fixed-cutoff complete witness inspection unavailable",
+        })
+    }
+
     fn max_metadata_command_log_index(
         &self,
         pg_id: PgId,

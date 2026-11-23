@@ -88,6 +88,7 @@ pub(super) fn new_attempt(
         unreachable!()
     };
     create.bucket_write_reservation = creation;
+    create.session.encryption = pg.get_multipart_upload(upload_id).unwrap().encryption;
     super::super::descriptor::apply_introduction_for_test(
         pg,
         &topology(),

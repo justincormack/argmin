@@ -3,10 +3,12 @@
 
 //! Consuming, no-effect handoff of the original source/cleanup pair after every
 //! admitted member confirms cleanup application. No reconstruction as an ordinary
-//! sender, source extraction, slot retirement or cleanup-on-Drop. The closed
-//! finalizer release borrows this owner and retains its independent history.
+//! sender, source extraction or cleanup-on-Drop. Closed finalizer release and
+//! slot retirement borrow this owner and retain their independent histories.
 
 use super::*;
+use crate::node_client::MetadataCommandSessionIdentity;
+use crate::node_runtime::clients::{UnixStorageNodeClient, UnixStorageNodeMetadataCommandSession};
 use crate::node_runtime::pg_store::payload_staging::TerminalWorkObservation;
 use crate::BucketSnapshotLoadError;
 
@@ -20,6 +22,35 @@ pub(in crate::node_runtime) struct AbandonedPartTerminalHandoff<'route> {
     owner: PreparedAbandonedPart<'route>,
     work: TerminalWorkObservation,
     retained_finalizer_reservation: TerminalReservationObservation,
+    retirement: TerminalSlotRetirementObservation,
+    remote_retirement_session: Option<MetadataCommandSessionIdentity>,
+}
+
+/// Only the all-member terminal holder, after exact finalizer release, can lend
+/// this permit. Its request and mutable history cannot outlive the owning pair.
+pub(in crate::node_runtime::pg_store) struct AbandonedPartRetirement<'a> {
+    route: &'a CompleteFanoutRoute<'a>,
+    request: CompletePublicationRequest<'a>,
+    cutoff: CapturedPublicationDeadline,
+    observation: &'a mut TerminalSlotRetirementObservation,
+}
+
+impl<'a> AbandonedPartRetirement<'a> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (
+        &'a CompleteFanoutRoute<'a>,
+        CompletePublicationRequest<'a>,
+        (Instant, crate::storage_rpc::StorageRpcOperationDeadline),
+        &'a mut TerminalSlotRetirementObservation,
+    ) {
+        (
+            self.route,
+            self.request,
+            (self.cutoff.local, self.cutoff.portable),
+            self.observation,
+        )
+    }
 }
 
 /// Borrowed only inside the terminal owner's closed release operation. Neither
@@ -54,6 +85,8 @@ impl<'route> PreparedAbandonedPart<'route> {
             owner: self,
             work,
             retained_finalizer_reservation: TerminalReservationObservation::NoAttemptObserved,
+            retirement: TerminalSlotRetirementObservation::NoAttemptObserved,
+            remote_retirement_session: None,
         })
     }
 
@@ -85,6 +118,9 @@ impl<'route> PreparedAbandonedPart<'route> {
 }
 
 impl<'route> AbandonedPartTerminalFailure<'route> {
+    pub(super) fn into_parts(self) -> (PreparedAbandonedPart<'route>, FanoutError) {
+        (*self.owner, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &FanoutError {
         &self.error
     }
@@ -95,6 +131,169 @@ impl<'route> AbandonedPartTerminalFailure<'route> {
 }
 
 impl AbandonedPartTerminalHandoff<'_> {
+    /// Only the remote preparation holder retains this opaque binding. Keep its
+    /// exact session borrowed through the cross-PG release result and preserve
+    /// the receiver-shortened clocks at the actual reservation effect boundary.
+    pub(super) fn release_remote_bound(
+        &mut self,
+        binding: &super::remote_sender::Binding<'_>,
+    ) -> Result<(), BucketSnapshotLoadError> {
+        let _held = binding.borrow_primary(&self.owner.owner)?;
+        self.release_with_cutoff(binding.cutoff())
+    }
+
+    pub(super) fn retire_remote_bound(
+        &mut self,
+        binding: &super::remote_sender::Binding<'_>,
+    ) -> Result<(), CompleteRetirementSendError> {
+        let not_sent = CompleteRetirementSendError::NotSent;
+        let mut held = binding
+            .borrow_primary(&self.owner.owner)
+            .map_err(not_sent)?;
+        if self.retained_finalizer_reservation != TerminalReservationObservation::Released {
+            return Err(not_sent(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "abandoned part retirement requires confirmed finalizer release",
+            }));
+        }
+        if self.retirement == TerminalSlotRetirementObservation::Retired {
+            return Ok(());
+        }
+        let permit = super::publication::AbandonedPartPublication {
+            source: &self.owner.owner,
+            candidate: &self.owner.candidate,
+            installation: &self.owner.installation,
+        };
+        let request = CompletePublicationRequest::abandoned_part_cleanup_request(&permit)
+            .map_err(not_sent)?;
+        CompletePublicationSender::retire_abandoned_part_remote(
+            AbandonedPartRetirement {
+                route: &self.owner.owner.owner.owner.route,
+                request,
+                cutoff: binding.cutoff(),
+                observation: &mut self.retirement,
+            },
+            &mut held,
+        )
+    }
+
+    /// Bind the first admitted retirement session, then retain that identity
+    /// through uncertain replies. Preparation remains a separate gated path;
+    /// this method neither opens nor replaces a connection.
+    pub(in crate::node_runtime) fn retire_remote(
+        &mut self,
+        primary: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+    ) -> Result<(), CompleteRetirementSendError> {
+        let not_sent = CompleteRetirementSendError::NotSent;
+        self.require_valid().map_err(not_sent)?;
+        if self.retained_finalizer_reservation != TerminalReservationObservation::Released {
+            return Err(not_sent(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "abandoned part retirement requires confirmed finalizer release",
+            }));
+        }
+        let fanout = &self.owner.owner.owner.owner;
+        fanout.require_primary(primary, session).map_err(not_sent)?;
+        if let Some(identity) = &self.remote_retirement_session {
+            session.require_identity(identity).map_err(not_sent)?;
+        }
+        let mut held = session
+            .borrow_complete_primary(
+                primary,
+                self.cleanup_id().pg_id(),
+                self.cleanup_id().cluster_epoch(),
+                fanout.work_deadline(),
+            )
+            .map_err(not_sent)?;
+        if self.retirement == TerminalSlotRetirementObservation::Retired {
+            return Ok(());
+        }
+        self.remote_retirement_session
+            .get_or_insert_with(|| session.identity());
+        let permit = super::publication::AbandonedPartPublication {
+            source: &self.owner.owner,
+            candidate: &self.owner.candidate,
+            installation: &self.owner.installation,
+        };
+        let request = CompletePublicationRequest::abandoned_part_cleanup_request(&permit)
+            .map_err(not_sent)?;
+        CompletePublicationSender::retire_abandoned_part_remote(
+            AbandonedPartRetirement {
+                route: &fanout.route,
+                request,
+                cutoff: fanout.captured_deadline(),
+                observation: &mut self.retirement,
+            },
+            &mut held,
+        )
+    }
+
+    pub(in crate::node_runtime) fn slot_retirement_observation(
+        &self,
+    ) -> TerminalSlotRetirementObservation {
+        self.retirement
+    }
+
+    pub(in crate::node_runtime) fn retire_embedded(
+        &mut self,
+        section: &EmbeddedPublicationSection<'_>,
+    ) -> Result<(), CompleteRetirementSendError> {
+        self.retire_embedded_inner(
+            section,
+            #[cfg(test)]
+            |_| Ok(()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_retire_embedded_with_hook(
+        &mut self,
+        section: &EmbeddedPublicationSection<'_>,
+        hook: impl FnMut(&'static str) -> Result<(), StoreError>,
+    ) -> Result<(), CompleteRetirementSendError> {
+        self.retire_embedded_inner(section, hook)
+    }
+
+    fn retire_embedded_inner(
+        &mut self,
+        section: &EmbeddedPublicationSection<'_>,
+        #[cfg(test)] hook: impl FnMut(&'static str) -> Result<(), StoreError>,
+    ) -> Result<(), CompleteRetirementSendError> {
+        self.require_valid()
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        if self.retained_finalizer_reservation != TerminalReservationObservation::Released {
+            return Err(CompleteRetirementSendError::NotSent(
+                StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "abandoned part retirement requires confirmed finalizer release",
+                },
+            ));
+        }
+        let permit = super::publication::AbandonedPartPublication {
+            source: &self.owner.owner,
+            candidate: &self.owner.candidate,
+            installation: &self.owner.installation,
+        };
+        permit
+            .require_embedded_section(section)
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        if self.retirement == TerminalSlotRetirementObservation::Retired {
+            return Ok(());
+        }
+        let fanout = &self.owner.owner.owner.owner;
+        let request = CompletePublicationRequest::abandoned_part_cleanup_request(&permit)
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        CompletePublicationSender::retire_abandoned_part(
+            AbandonedPartRetirement {
+                route: &fanout.route,
+                request,
+                cutoff: fanout.captured_deadline(),
+                observation: &mut self.retirement,
+            },
+            section,
+            #[cfg(test)]
+            hook,
+        )
+    }
+
     /// Fresh local diagnostics only; never sufficient to authorize retirement.
     pub(in crate::node_runtime) fn inspect_retained_custody(
         &self,
@@ -116,6 +315,13 @@ impl AbandonedPartTerminalHandoff<'_> {
     pub(in crate::node_runtime) fn release_retained_finalizer_reservation(
         &mut self,
     ) -> Result<(), BucketSnapshotLoadError> {
+        self.release_with_cutoff(self.owner.owner.owner.owner.captured_deadline())
+    }
+
+    fn release_with_cutoff(
+        &mut self,
+        cutoff: CapturedPublicationDeadline,
+    ) -> Result<(), BucketSnapshotLoadError> {
         self.require_valid()?;
         if self.retained_finalizer_reservation == TerminalReservationObservation::Released {
             return Ok(());
@@ -125,7 +331,7 @@ impl AbandonedPartTerminalHandoff<'_> {
             AbandonedPartFinalizerRelease {
                 route: &fanout.route,
                 cleanup: &self.owner.candidate.cleanup,
-                cutoff: fanout.captured_deadline(),
+                cutoff,
                 observation: &mut self.retained_finalizer_reservation,
             },
         )

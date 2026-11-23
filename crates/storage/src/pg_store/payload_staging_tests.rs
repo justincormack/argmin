@@ -164,8 +164,26 @@ mod preparation;
 #[path = "payload_staging_close_tests.rs"]
 mod close;
 
+#[path = "payload_staging_release_retirement_tests.rs"]
+mod release_retirement;
+
+#[path = "payload_staging_put_creation_retirement_tests.rs"]
+mod put_creation_retirement;
+
+#[path = "payload_staging_append_retirement_tests.rs"]
+mod append_retirement;
+
+#[path = "payload_staging_reclaim_retirement_tests.rs"]
+mod reclaim_retirement;
+
 #[path = "payload_staging_part_tests.rs"]
 mod part;
+
+#[path = "payload_staging_part_retirement_tests.rs"]
+mod part_retirement;
+
+#[path = "payload_staging_stream_abort_retirement_tests.rs"]
+mod stream_abort_retirement;
 
 #[path = "payload_staging_object_tests.rs"]
 mod object;
@@ -175,6 +193,9 @@ mod object_overwrite;
 
 #[path = "payload_staging_displaced_retirement_tests.rs"]
 mod displaced_retirement;
+
+#[path = "payload_staging_deletion_retirement_tests.rs"]
+mod deletion_retirement;
 
 #[path = "payload_staging_completion_tests.rs"]
 mod completion;
@@ -202,6 +223,15 @@ mod epoch_order;
 
 #[path = "payload_staging_abort_tests.rs"]
 mod abort;
+
+#[path = "payload_staging_multipart_retirement_tests.rs"]
+mod multipart_retirement;
+
+#[path = "payload_staging_completion_retirement_tests.rs"]
+mod completion_retirement;
+
+#[path = "payload_staging_completion_terminal_retirement_tests.rs"]
+mod completion_terminal_retirement;
 
 pub(super) fn topology() -> PgTopology {
     PgTopology::new(&[0, 1, 2, 3, 4, 5, 6, 7]).unwrap()

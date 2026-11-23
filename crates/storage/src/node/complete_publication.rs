@@ -51,6 +51,25 @@ pub(in crate::node_runtime) struct EmbeddedPublicationAuthority<'a> {
 }
 
 impl EmbeddedPublicationAuthority<'_> {
+    pub(in crate::node_runtime) fn stream_put_terminal_installation_deadline(
+        &self,
+        proof: &crate::node_runtime::pg_store::StreamPutTerminalInstallationProof<'_, '_>,
+    ) -> Result<Instant, crate::node_runtime::pg_store::StagingWindowConfirmationError> {
+        proof.require_section(self.section)?;
+        Ok(self.deadline)
+    }
+    pub(in crate::node_runtime) fn require_stream_put_terminal(
+        &self,
+        permit: &crate::node_runtime::pg_store::StreamPutTerminalPreparation<'_, '_>,
+    ) -> Result<(), crate::node_runtime::pg_store::StagingWindowConfirmationError> {
+        permit.require_section(self.section)
+    }
+    pub(in crate::node_runtime) fn require_stream_put_snapshot(
+        &self,
+        permit: &crate::node_runtime::pg_store::StreamPutSnapshotPreparation<'_, '_>,
+    ) -> Result<(), crate::node_runtime::pg_store::StagingWindowConfirmationError> {
+        permit.require_section(self.section)
+    }
     pub(in crate::node_runtime) fn direct_reinspection_bounds(
         &self,
         permit: &crate::node_runtime::pg_store::DirectStagingPreparation<'_, '_>,
@@ -153,6 +172,42 @@ impl EmbeddedPublicationAuthority<'_> {
 }
 
 impl EmbeddedPublicationSection<'_> {
+    pub(in crate::node_runtime) fn install_stream_put_terminal(
+        &self,
+        request: &CompletePublicationRequest<'_>,
+        attempt: crate::node_runtime::pg_store::StreamPutTerminalInstallation<'_, '_>,
+    ) -> Result<(), crate::node_runtime::pg_store::StagingWindowConfirmationError> {
+        attempt.require_section(self)?;
+        self.with_authority(request, attempt.deadline(), |pg, authority| {
+            attempt.execute_in_store(pg, authority, request)
+        })
+    }
+    pub(in crate::node_runtime) fn prepare_stream_put_terminal(
+        &self,
+        permit: &crate::node_runtime::pg_store::StreamPutTerminalPreparation<'_, '_>,
+    ) -> Result<
+        crate::node_runtime::pg_store::CapturedStreamPutTerminal,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        permit.require_section(self)?;
+        let request = permit.publication_request()?;
+        self.with_authority(&request, permit.deadline(), |pg, authority| {
+            permit.capture_in_store(pg, authority, &request)
+        })
+    }
+    pub(in crate::node_runtime) fn prepare_stream_put_snapshot(
+        &self,
+        permit: &crate::node_runtime::pg_store::StreamPutSnapshotPreparation<'_, '_>,
+    ) -> Result<
+        crate::node_runtime::pg_store::StreamPutStagingSnapshot,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        permit.require_section(self)?;
+        let request = permit.publication_request()?;
+        self.with_authority(&request, permit.deadline(), |pg, authority| {
+            permit.capture_in_store(pg, authority, &request)
+        })
+    }
     pub(in crate::node_runtime) fn install_direct_terminal(
         &self,
         request: &CompletePublicationRequest<'_>,
@@ -179,6 +234,19 @@ impl EmbeddedPublicationSection<'_> {
     pub(in crate::node_runtime) fn inspect_direct_contender(
         &self,
         permit: &crate::node_runtime::pg_store::DirectStagingPreparation<'_, '_>,
+    ) -> Result<
+        crate::node_runtime::pg_store::CompletePendingEvidence,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        permit.require_section(self)?;
+        let request = permit.publication_request()?;
+        self.with_authority(&request, permit.deadline(), |pg, authority| {
+            permit.capture_contender_in_store(pg, authority, &request)
+        })
+    }
+    pub(in crate::node_runtime) fn inspect_stream_put_contender(
+        &self,
+        permit: &crate::node_runtime::pg_store::StreamPutSnapshotPreparation<'_, '_>,
     ) -> Result<
         crate::node_runtime::pg_store::CompletePendingEvidence,
         crate::node_runtime::pg_store::StagingWindowConfirmationError,

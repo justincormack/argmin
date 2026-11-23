@@ -12,7 +12,8 @@ pub(in crate::node_runtime) use transport::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 pub(in crate::node_runtime) use transport::{
     AbandonmentHandoffError, AbandonmentHandoffFailure, CompleteAbandonmentHandoff,
@@ -37,7 +38,14 @@ pub(in crate::node_runtime) use transport::{
 pub(in crate::node_runtime) use transport::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
+pub(in crate::node_runtime) use transport::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
+};
 
+#[path = "payload_staging_remote_part_preparation.rs"]
+mod remote_part_preparation;
 #[path = "complete_pending_transport.rs"]
 mod transport;
 pub(in crate::node_runtime) use transport::ApplicationObservation;

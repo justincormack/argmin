@@ -21,6 +21,7 @@ mod contextual;
 pub(in crate::node_runtime) use contextual::RemoteDirectInstallationAttempt;
 pub(in crate::node_runtime) use contextual::RemoteDirectIntroductionAttempt;
 pub(in crate::node_runtime) use contextual::RemoteStreamAppendInstallationAttempt;
+pub(in crate::node_runtime) use contextual::RemoteStreamPutInstallationAttempt;
 
 pub(in super::super) use contextual::CompletePendingReplacement;
 pub(in super::super) use contextual::ContextualSubmission;

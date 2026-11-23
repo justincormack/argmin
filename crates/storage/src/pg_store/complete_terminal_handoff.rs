@@ -20,7 +20,14 @@ pub(in crate::node_runtime) use window::{
 pub(in crate::node_runtime) use window::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
+pub(in crate::node_runtime) use window::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
+};
 
+#[path = "complete_direct_outcome.rs"]
+mod direct_outcome;
 #[path = "complete_terminal_reservation.rs"]
 mod reservation;
 #[path = "complete_terminal_retirement.rs"]
@@ -110,7 +117,11 @@ fn terminal_work_for_handoff(
     // command/source custody for its independent reservation release. A
     // release alone never authorizes physical cleanup. Creation retirement
     // additionally requires exact retained resource/window custody.
-    if route.is_historical() && !work.is_quiescent() && !work.has_reservation_release() {
+    if route.is_historical()
+        && !work.is_quiescent()
+        && !work.has_reservation_release()
+        && slot_work != TerminalSlotWork::StreamAbort
+    {
         return Err(StoreError::RouteCapabilitySubjectMismatch {
             operation: "historical terminal handoff still requires non-quiescent work integration",
         }

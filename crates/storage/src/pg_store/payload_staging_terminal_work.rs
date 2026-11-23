@@ -11,7 +11,7 @@ use crate::metadata_command::{
 };
 
 /// Eligibility derived only from the retained complete command, never supplied
-/// by a caller. Creation and Direct PUT additionally require confirmed release
+/// by a caller. Creation and standard-object publication require confirmed release
 /// at the sender and exact durable custody at the receiver, including an
 /// overwrite's independent displaced-payload reclaim handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +19,27 @@ pub(in crate::node_runtime::pg_store) enum TerminalSlotWork {
     Quiescent,
     UploadPartCreation,
     DirectPutPublication,
+    StreamPutPublication,
+    /// These exact command kinds neither transfer payload references nor leave
+    /// physical cleanup behind. Applied evidence plus confirmed proof release
+    /// is sufficient; this is not inferred from an empty cleanup vector.
+    ReservationOnly,
+    /// Payload ownership is transferred to independent reclaim, never deleted
+    /// by this terminal holder. Marker-only cases carry no physical manifest.
+    ObjectDeletion,
+    /// No replaced part exists.
+    FirstPartPublication,
+    /// The displaced part's exact unreferenced owner must retain all physical
+    /// windows and resource responsibility, even for an empty displaced part.
+    PartReplacementPublication,
+    /// Ordinary abort retains closed ownership, not finalizer-abandonment custody.
+    StreamAbort,
+    /// Every part/session retains closed cleanup ownership after whole-MPU abort.
+    MultipartAbort,
+    /// Selected, omitted/session and displaced payload custody must all survive.
+    MultipartCompletion,
+    /// Authenticated abandoned finalizer plus cleanup, never an ordinary abort.
+    AbandonedPart,
     Gated,
 }
 
@@ -47,7 +68,7 @@ pub(in crate::node_runtime) enum TerminalPayloadWork {
     },
     // Completion's physical exclusion and autonomous retry remain separate
     // activation gates. This is deliberately not folded into None or a claim
-    // that retained owner rows alone permit pending-slot removal.
+    // that diagnostic counts alone permit pending-slot removal.
     MultipartCompletion {
         omitted_parts: usize,
         omitted_segments: usize,
@@ -105,6 +126,54 @@ impl ContextualCommand {
                         == crate::metadata_command::PUT_OBJECT_DIRECT_COMMIT_BUCKET_WRITE_OPERATION_KIND))
         {
             TerminalSlotWork::DirectPutPublication
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::CommitDirectPutObject(commit)
+                if commit.bucket_write_reservation.operation_kind
+                        == crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND))
+        {
+            TerminalSlotWork::StreamPutPublication
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::CreateMultipartUpload(_) | P::PutObjectMetadata(_))
+                && command.payload().primary_bucket_write_reservation_proof()
+                    .is_some_and(|proof| command.bucket_write_reservation_subject_matches(proof)))
+        {
+            TerminalSlotWork::ReservationOnly
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::DeleteObjectVersion(_) | P::InsertDeleteMarker(_))
+                && command.payload().primary_bucket_write_reservation_proof()
+                    .is_some_and(|proof| command.bucket_write_reservation_subject_matches(proof)))
+        {
+            TerminalSlotWork::ObjectDeletion
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::CommitStreamPart(part)
+                if part.existing_part.is_none() && part.displaced_segments.is_empty()
+                    && part.part.generation == 0
+                    && command.bucket_write_reservation_subject_matches(&part.bucket_write_reservation)))
+        {
+            TerminalSlotWork::FirstPartPublication
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::CommitStreamPart(part)
+                if part.existing_part.as_ref().is_some_and(|old| old.generation.checked_add(1) == Some(part.part.generation))
+                    && command.bucket_write_reservation_subject_matches(&part.bucket_write_reservation)))
+        {
+            TerminalSlotWork::PartReplacementPublication
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::AbortStreamUpload(_)))
+        {
+            TerminalSlotWork::StreamAbort
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::AbortMultipartUpload(abort)
+                if command.bucket_write_reservation_subject_matches(&abort.bucket_write_reservation)
+                    && abort.has_consistent_subject()))
+        {
+            TerminalSlotWork::MultipartAbort
+        } else if matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::CommitMultipartObject(complete)
+                if command.bucket_write_reservation_subject_matches(&complete.bucket_write_reservation)))
+        {
+            TerminalSlotWork::MultipartCompletion
+        } else if matches!(&self.input, Input::AbandonedPart(_)) {
+            TerminalSlotWork::AbandonedPart
         } else {
             TerminalSlotWork::Gated
         }
@@ -113,17 +182,33 @@ impl ContextualCommand {
     pub(in crate::node_runtime::pg_store) fn require_slot_retirement_custody(
         &self,
         pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
     ) -> Result<(), super::ContextError> {
         match self.terminal_slot_work() {
             TerminalSlotWork::Quiescent => {
-                // Direct introduction has no terminal command proof to release,
-                // but its slot still protects the exact durable cleanup owner.
+                // Direct introduction has no command proof to release; streamed
+                // PUT creation retains its proof. Both slots still protect the
+                // exact durable cleanup owner.
                 // Quiescent work must not mean that missing custody is valid.
                 if let Input::Described(candidate) = &self.input {
-                    if matches!(candidate.command().payload(), P::ReserveObjectGeneration(_)) {
-                        candidate
-                            .bind(&self.topology)?
-                            .require_creation_retirement(pg)?;
+                    candidate
+                        .bind(&self.topology)?
+                        .require_retirement_custody(pg)?;
+                }
+                if let Input::Ordinary(command) = &self.input {
+                    if matches!(command.payload(), P::ReleaseObjectGeneration(_)) {
+                        super::super::close::require_direct_retirement(
+                            pg,
+                            &self.topology,
+                            command,
+                        )?;
+                    }
+                    if matches!(command.payload(), P::DeleteObjectPayloadReclaim(_)) {
+                        super::super::object::require_reclaim_retirement(
+                            pg,
+                            &self.topology,
+                            command,
+                        )?;
                     }
                 }
                 Ok(())
@@ -134,17 +219,78 @@ impl ContextualCommand {
                 };
                 candidate
                     .bind(&self.topology)?
-                    .require_creation_retirement(pg)?;
+                    .require_retirement_custody(pg)?;
                 Ok(())
             }
-            TerminalSlotWork::DirectPutPublication => {
+            TerminalSlotWork::DirectPutPublication | TerminalSlotWork::StreamPutPublication => {
                 let Input::Ordinary(command) = &self.input else {
                     unreachable!("classified ordinary Direct PUT")
                 };
                 super::super::object::require_direct_retirement(pg, &self.topology, command)?;
                 Ok(())
             }
+            // The enclosing retirement transaction authenticates exact applied
+            // command evidence. These variants do not remove or introduce a
+            // physical-payload owner, even if their live metadata later changes.
+            TerminalSlotWork::ReservationOnly => Ok(()),
+            TerminalSlotWork::ObjectDeletion => {
+                let Input::Ordinary(command) = &self.input else {
+                    unreachable!("classified ordinary deletion/marker")
+                };
+                super::super::object::require_deletion_retirement(pg, &self.topology, command)?;
+                Ok(())
+            }
             TerminalSlotWork::Gated => Err(super::ContextError::CommandKind),
+            TerminalSlotWork::AbandonedPart => {
+                let Input::AbandonedPart(candidate) = &self.input else {
+                    unreachable!("classified source-bearing cleanup")
+                };
+                super::super::abandonment::inspect_terminal_custody_in_open_transaction(
+                    pg,
+                    node_id,
+                    candidate.bind(&self.topology)?,
+                )?;
+                Ok(())
+            }
+            TerminalSlotWork::StreamAbort => {
+                let Input::Ordinary(command) = &self.input else {
+                    unreachable!("classified ordinary stream abort")
+                };
+                super::super::close::require_stream_retirement(pg, &self.topology, command)?;
+                Ok(())
+            }
+            TerminalSlotWork::MultipartAbort => {
+                let Input::Ordinary(command) = &self.input else {
+                    unreachable!("classified ordinary multipart abort")
+                };
+                super::super::multipart::require_abort_retirement(pg, &self.topology, command)?;
+                Ok(())
+            }
+            TerminalSlotWork::MultipartCompletion => {
+                let Input::Ordinary(command) = &self.input else {
+                    unreachable!("classified ordinary multipart completion")
+                };
+                super::super::multipart::require_completion_retirement(
+                    pg,
+                    &self.topology,
+                    command,
+                )?;
+                Ok(())
+            }
+            TerminalSlotWork::FirstPartPublication => {
+                let Input::Ordinary(command) = &self.input else {
+                    unreachable!("classified ordinary first part")
+                };
+                super::super::part::require_first_retirement(pg, &self.topology, command)?;
+                Ok(())
+            }
+            TerminalSlotWork::PartReplacementPublication => {
+                let Input::Ordinary(command) = &self.input else {
+                    unreachable!("classified ordinary part replacement")
+                };
+                super::super::part::require_replacement_retirement(pg, &self.topology, command)?;
+                Ok(())
+            }
         }
     }
 

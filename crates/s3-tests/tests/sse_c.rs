@@ -2112,6 +2112,25 @@ fn test_sse_c_complete_multipart_allows_missing_headers() {
             .await;
         result.unwrap();
 
+        // Headerless completion must preserve SSE-C encryption, not merely
+        // acknowledge completion. Reads still require the original key.
+        let missing_key = client.get_object().bucket(&bucket).key("obj").send().await;
+        assert_eq!(err_status(&missing_key), 400);
+        let get = with_sse_c_headers!(
+            client.get_object().bucket(&bucket).key("obj"),
+            key_b64,
+            key_md5_b64
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(get.sse_customer_algorithm(), Some("AES256"));
+        assert_eq!(get.sse_customer_key_md5(), Some(key_md5_b64.as_str()));
+        assert_eq!(
+            get.body.collect().await.unwrap().into_bytes().as_ref(),
+            b"secret"
+        );
+
         cleanup(&bucket, "obj").await;
     });
 }

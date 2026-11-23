@@ -12,9 +12,9 @@ mod application;
 /// Only the owning, installed pair can lend this permit. Publication authority
 /// alone cannot substitute another cleanup or discard the source certificate.
 pub(in crate::node_runtime) struct AbandonedPartPublication<'a, 'route> {
-    source: &'a CompleteAbandonmentHandoff<'route>,
-    candidate: &'a Candidate,
-    installation: &'a AbandonedPartInstallationObservation,
+    pub(super) source: &'a CompleteAbandonmentHandoff<'route>,
+    pub(super) candidate: &'a Candidate,
+    pub(super) installation: &'a AbandonedPartInstallationObservation,
 }
 
 impl PreparedAbandonedPart<'_> {

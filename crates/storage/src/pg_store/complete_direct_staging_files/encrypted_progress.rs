@@ -31,17 +31,77 @@ impl BudgetedDirectOwner<DirectTerminalPublication<'_>> {
         &mut self,
         section: &EmbeddedPublicationSection<'_>,
     ) -> Result<DirectPublicationProgress, FanoutError> {
+        self.advance_embedded_inner(
+            section,
+            None,
+            #[cfg(test)]
+            |_, _| Ok(()),
+        )
+    }
+
+    fn advance_embedded_inner(
+        &mut self,
+        section: &EmbeddedPublicationSection<'_>,
+        target: Option<&UnixStorageNodeClient>,
+        #[cfg(test)] mut hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
+    ) -> Result<DirectPublicationProgress, FanoutError> {
         self.budget.require_deadline()?;
         self.owner.require_embedded_progress(section)?;
+        if let Some(target) = target {
+            if self.publication() != PublicationObservation::MarkerConfirmed
+                || self.owner.next_application() != Some(target.node_id())
+            {
+                return Err(unexpected_target());
+            }
+            self.budget.begin_attempt()?;
+            self.owner.apply_mixed(section, target)?;
+            return Ok(DirectPublicationProgress::ReplicaApplied(target.node_id()));
+        }
         if self.publication() != PublicationObservation::MarkerConfirmed {
+            #[cfg(not(test))]
             self.publish_embedded(section)?;
+            #[cfg(test)]
+            {
+                self.budget.begin_attempt()?;
+                self.owner
+                    .test_publish(section, |point| hook("marker", point))?;
+            }
             return Ok(DirectPublicationProgress::MarkerConfirmed);
         }
         if let Some(node) = self.owner.next_application() {
+            #[cfg(not(test))]
             self.apply_embedded(section, node)?;
+            #[cfg(test)]
+            {
+                self.budget.begin_attempt()?;
+                self.owner
+                    .test_apply(section, node, |point| hook("application", point))?;
+            }
             return Ok(DirectPublicationProgress::ReplicaApplied(node));
         }
         Ok(DirectPublicationProgress::ReadyForTerminal)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_advance_embedded(
+        &mut self,
+        section: &EmbeddedPublicationSection<'_>,
+        hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
+    ) -> Result<DirectPublicationProgress, FanoutError> {
+        self.advance_embedded_inner(section, None, hook)
+    }
+
+    pub(in crate::node_runtime) fn advance_mixed(
+        &mut self,
+        section: &EmbeddedPublicationSection<'_>,
+        target: &UnixStorageNodeClient,
+    ) -> Result<DirectPublicationProgress, FanoutError> {
+        self.advance_embedded_inner(
+            section,
+            Some(target),
+            #[cfg(test)]
+            |_, _| Ok(()),
+        )
     }
 
     /// The caller supplies a connection only, never a node-selection authority.

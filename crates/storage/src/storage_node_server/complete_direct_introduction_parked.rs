@@ -55,7 +55,7 @@ impl RemoteIntroductionInstallationInput<'_> {
             },
             identity: self.identity,
             fence: self.fence,
-            section: Arc::clone(&held.introduction_section_identity),
+            section: Arc::clone(&held.preparation_section_identity),
             state,
         }));
         Ok(())
@@ -89,7 +89,7 @@ impl StorageNodeConnectionHandler {
         let retained = slot
             .as_mut()
             .ok_or_else(|| store_error_response(unavailable()))?;
-        if !Arc::ptr_eq(&retained.section, &held.introduction_section_identity)
+        if !Arc::ptr_eq(&retained.section, &held.preparation_section_identity)
             || retained.identity.request != encoded.digest()
             || retained.identity.response
                 != crate::storage_rpc::complete_stream_allocation::digest(response)

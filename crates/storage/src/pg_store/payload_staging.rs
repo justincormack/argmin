@@ -87,11 +87,13 @@ pub(super) use submission::{CompletePendingReplacement, SubmissionError};
 pub(in crate::node_runtime) use submission::RemoteDirectInstallationAttempt;
 pub(in crate::node_runtime) use submission::RemoteDirectIntroductionAttempt;
 pub(in crate::node_runtime) use submission::RemoteStreamAppendInstallationAttempt;
+pub(in crate::node_runtime) use submission::RemoteStreamPutInstallationAttempt;
 
 #[path = "payload_staging_command_context.rs"]
 mod command_context;
 pub(super) use command_context::ApplicationError;
 pub(in crate::node_runtime) use command_context::CapturedDirectTerminal;
+pub(in crate::node_runtime) use command_context::CapturedStreamPutTerminal;
 pub(super) use command_context::CapturedWindowRead;
 pub(crate) use command_context::CommandContextCodecAuthority;
 pub(crate) use command_context::CompleteTerminalReservationRelease;
@@ -100,6 +102,7 @@ pub(super) use command_context::ContextualCommand;
 pub(in crate::node_runtime::pg_store) use command_context::DirectInstallationCheck;
 pub(super) use command_context::EncodedContextualCommand;
 pub(in crate::node_runtime) use command_context::RemoteDirectPreparationQuery;
+pub(in crate::node_runtime) use command_context::RemoteStreamPutPreparationQuery;
 pub(in crate::node_runtime) use command_context::{
     AbandonedPartCustodyError, AbandonedPartCustodyObservation,
 };
@@ -128,6 +131,9 @@ mod preparation;
 pub(super) use preparation::prepare_confirmed_stream_window;
 #[path = "payload_staging_remote_direct_snapshot.rs"]
 mod remote_direct_snapshot;
+#[path = "payload_staging_remote_stream_put_snapshot.rs"]
+mod remote_stream_put_snapshot;
+pub(in crate::node_runtime) use remote_stream_put_snapshot::RemoteStreamPutSnapshotQuery;
 #[path = "payload_staging_remote_preparation.rs"]
 mod remote_preparation;
 pub(in crate::node_runtime) use remote_direct_snapshot::RemoteDirectSnapshotQuery;
@@ -884,57 +890,67 @@ impl StagingOwnerRecord {
             {
                 return Err(StagingInvariant::Reference);
             }
-            match &reference.destination {
-                StagingDestination::Stream => {
-                    if self.lifecycle != StagingLifecycle::Active
-                        || self.subject.target == StagingTarget::DirectPut
-                    {
-                        return Err(StagingInvariant::Lifecycle);
-                    }
+            self.validate_reference_destination(reference)?;
+        }
+        Ok(())
+    }
+
+    // Shared by full-owner validation and bounded retirement inspection of an
+    // exact selected window. Cardinality/order are enforced by their callers.
+    fn validate_reference_destination(
+        &self,
+        reference: &StagingReference,
+    ) -> Result<(), StagingInvariant> {
+        match &reference.destination {
+            StagingDestination::Stream => {
+                if self.lifecycle != StagingLifecycle::Active
+                    || self.subject.target == StagingTarget::DirectPut
+                {
+                    return Err(StagingInvariant::Lifecycle);
                 }
-                StagingDestination::Part {
-                    upload_id,
-                    part_number,
-                    payload_generation,
-                } => {
-                    let StagingTarget::UploadPart {
-                        upload_id: expected_upload,
-                        part_number: expected_part,
-                        ..
-                    } = &self.subject.target
-                    else {
-                        return Err(StagingInvariant::Reference);
-                    };
-                    if upload_id != expected_upload
-                        || part_number != expected_part
-                        || *payload_generation != self.subject.payload_generation
-                    {
-                        return Err(StagingInvariant::Reference);
-                    }
-                    if self.lifecycle == StagingLifecycle::Active {
-                        return Err(StagingInvariant::Lifecycle);
-                    }
+            }
+            StagingDestination::Part {
+                upload_id,
+                part_number,
+                payload_generation,
+            } => {
+                let StagingTarget::UploadPart {
+                    upload_id: expected_upload,
+                    part_number: expected_part,
+                    ..
+                } = &self.subject.target
+                else {
+                    return Err(StagingInvariant::Reference);
+                };
+                if upload_id != expected_upload
+                    || part_number != expected_part
+                    || *payload_generation != self.subject.payload_generation
+                {
+                    return Err(StagingInvariant::Reference);
                 }
-                StagingDestination::Object {
-                    generation,
-                    part_number,
+                if self.lifecycle == StagingLifecycle::Active {
+                    return Err(StagingInvariant::Lifecycle);
                 }
-                | StagingDestination::Reclaim {
-                    generation,
-                    part_number,
-                } => {
-                    let expected_part = match self.subject.target {
-                        StagingTarget::DirectPut | StagingTarget::StreamPut => None,
-                        StagingTarget::UploadPart { part_number, .. } => Some(part_number),
-                    };
-                    if *generation != self.subject.published_generation()
-                        || *part_number != expected_part
-                    {
-                        return Err(StagingInvariant::Reference);
-                    }
-                    if self.lifecycle == StagingLifecycle::Active {
-                        return Err(StagingInvariant::Lifecycle);
-                    }
+            }
+            StagingDestination::Object {
+                generation,
+                part_number,
+            }
+            | StagingDestination::Reclaim {
+                generation,
+                part_number,
+            } => {
+                let expected_part = match self.subject.target {
+                    StagingTarget::DirectPut | StagingTarget::StreamPut => None,
+                    StagingTarget::UploadPart { part_number, .. } => Some(part_number),
+                };
+                if *generation != self.subject.published_generation()
+                    || *part_number != expected_part
+                {
+                    return Err(StagingInvariant::Reference);
+                }
+                if self.lifecycle == StagingLifecycle::Active {
+                    return Err(StagingInvariant::Lifecycle);
                 }
             }
         }

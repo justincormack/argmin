@@ -234,9 +234,9 @@ fn staging_retirement_receiver_wire_expiry_inside_transaction_is_nonmutating() {
 }
 
 #[test]
-fn staging_retirement_receiver_rejects_ineligible_missing_applied_and_corrupt_slot() {
+fn staging_retirement_receiver_rejects_missing_custody_applied_and_corrupt_slot() {
     for mode in [
-        "ineligible",
+        "completion-custody",
         "unapplied",
         "scope",
         "marker",
@@ -248,8 +248,50 @@ fn staging_retirement_receiver_rejects_ineligible_missing_applied_and_corrupt_sl
         "legacy-dispatch",
     ] {
         let dir = test_util::tempdir();
-        let case = if mode == "ineligible" { 2 } else { 1 };
-        let (server, client, config, context) = if mode == "legacy-dispatch" {
+        let (server, client, config, context) = if mode == "completion-custody" {
+            // Exact application alone is insufficient: every omitted owner
+            // must survive independently of the pending command.
+            let mut config = config(0);
+            config.cluster_epoch = ClusterEpoch::new(7).unwrap();
+            for route in &mut config.pg_routes {
+                route.cluster_epoch = config.cluster_epoch;
+            }
+            let (server, client, config) = installed_config(&dir, config, true);
+            let node = server.test_storage_node();
+            let pg = node
+                .get_pg(fixture(StagingTarget::DirectPut).subject.object_pg.get())
+                .unwrap();
+            let owners = completion::setup(&pg, 0);
+            let raw = completion::command(&pg, &owners[0], crate::VersionId::from_u64(42));
+            let command = MetadataCommandEnvelope::new(
+                MetadataCommandId::new(
+                    config.cluster_epoch,
+                    raw.id().pg_id(),
+                    MetadataCommandLogIndex::new(1).unwrap(),
+                ),
+                raw.payload().clone(),
+            );
+            let context =
+                ContextualCommand::decode_field(command, &[1, 0, 0], &topology()).unwrap();
+            assert_eq!(
+                context.terminal_slot_work(),
+                TerminalSlotWork::MultipartCompletion
+            );
+            complete_application::anchor(&pg, context.id());
+            install(&pg, &context);
+            drop(pg);
+            let evidence = pending(&context);
+            let request = evidence
+                .publication_request(config.node_id, &topology())
+                .unwrap();
+            server
+                .test_with_complete_publication_authority(&request, deadline(), |pg, authority| {
+                    request.start(pg, authority)
+                })
+                .unwrap()
+                .unwrap();
+            (server, client, config, context)
+        } else if mode == "legacy-dispatch" {
             let (server, client, config) = installed_config(&dir, config(0), false);
             let node = server.test_storage_node();
             let pg = node
@@ -260,7 +302,7 @@ fn staging_retirement_receiver_rejects_ineligible_missing_applied_and_corrupt_sl
             drop(node);
             (server, client, config, context)
         } else {
-            application_rpc::setup(false, case, false, &dir)
+            application_rpc::setup(false, 1, false, &dir)
         };
         let node = server.test_storage_node();
         let pg_id = context.id().pg_id();
@@ -269,6 +311,7 @@ fn staging_retirement_receiver_rejects_ineligible_missing_applied_and_corrupt_sl
             apply(&pg, &context);
         }
         let damage = match mode {
+            "completion-custody" => "DELETE FROM payload_staging_owners WHERE part_number = 7",
             "scope" => "UPDATE metadata_command_pending_slot SET scope_bucket = NULL",
             "marker" => "UPDATE metadata_command_pending_slot SET publication_started = 0",
             "route-index" => "DELETE FROM metadata_command_pending_route_dependencies",

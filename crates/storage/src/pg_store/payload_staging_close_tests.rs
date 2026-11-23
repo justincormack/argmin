@@ -81,7 +81,7 @@ fn apply(pg: &PgStore, command: &MetadataCommandEnvelope) -> Result<(), CloseErr
     apply_in_open_transaction(pg, &topology(), &decoded)
 }
 
-fn expected_closed(owner: &StagingOwnerRecord) -> StagingOwnerRecord {
+pub(super) fn expected_closed(owner: &StagingOwnerRecord) -> StagingOwnerRecord {
     // Independent expected state, not the production transition constructor.
     let mut expected = owner.clone();
     expected.lifecycle = StagingLifecycle::Retiring(StagingRetirement::Unpublished);

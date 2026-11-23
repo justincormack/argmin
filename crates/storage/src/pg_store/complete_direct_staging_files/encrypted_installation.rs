@@ -8,6 +8,7 @@ use super::*;
 #[path = "encrypted_publication.rs"]
 mod publication;
 use publication::BudgetedDirectOwner;
+pub(super) use publication::DirectRequestFinishFailure;
 
 #[must_use]
 pub(in crate::node_runtime) struct PreparedEncryptedDirectTerminal<'route> {

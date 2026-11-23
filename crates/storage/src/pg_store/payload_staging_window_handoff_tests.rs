@@ -183,6 +183,10 @@ pub(super) mod allocation_remote;
 mod direct_file_primary;
 #[path = "payload_staging_remote_direct_snapshot_tests.rs"]
 mod direct_snapshot_receiver;
+#[path = "payload_staging_remote_stream_put_snapshot_tests.rs"]
+mod stream_put_snapshot_receiver;
+#[path = "payload_staging_remote_stream_put_snapshot_sender_tests.rs"]
+mod stream_put_snapshot_sender;
 
 #[path = "payload_staging_stream_file_primary_tests.rs"]
 mod stream_file_primary;

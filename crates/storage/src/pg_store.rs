@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(in crate::node_runtime) use command_log::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
+};
+
+pub(in crate::node_runtime) use command_log::{
     DirectIntroductionFilePreparation, DirectStagingFileFailure,
 };
 pub(in crate::node_runtime) use command_log::{
@@ -14,6 +20,7 @@ pub(in crate::node_runtime) use command_log::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use payload_staging::CapturedStreamAppend;
+pub(in crate::node_runtime) use payload_staging::CapturedStreamPutTerminal;
 /// PgStore — per-PG shard I/O and object metadata, backed by filesystem + SQLite.
 ///
 /// Owns a single `rusqlite::Connection` to the per-PG `metadata.db` and manages
@@ -186,11 +193,14 @@ pub(in crate::node_runtime) use payload_staging::RemoteDirectPreparationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectSnapshotQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAllocationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAppendQuery;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamPutPreparationQuery;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamPutSnapshotQuery;
 
 pub(in crate::node_runtime) use payload_staging::CapturedDirectIntroductionCore;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectInstallationAttempt;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectIntroductionAttempt;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAppendInstallationAttempt;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamPutInstallationAttempt;
 pub(in crate::node_runtime) use payload_staging::{
     AbandonedPartCustodyError, AbandonedPartCustodyObservation, StagingWindowConfirmationError,
     StagingWindowConfirmationObservation, StagingWindowConfirmationRequest,
@@ -241,7 +251,8 @@ pub(in crate::node_runtime) use command_log::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 #[allow(unused_imports)]
 // Candidate cohort types; only owner tests select them until activation.

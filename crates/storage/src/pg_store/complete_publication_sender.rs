@@ -16,7 +16,8 @@ pub(in crate::node_runtime) use fanout::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
     AbandonedPartTerminalFailure, AbandonedPartTerminalHandoff, PreparedAbandonedPart,
-    PreparedAbandonedPartBorrow,
+    PreparedAbandonedPartBorrow, RemotePartInstallationAttempt, RemotePartTerminalFailure,
+    RemotePartTerminalHandoff, RemotePreparedAbandonedPart,
 };
 pub(in crate::node_runtime) use fanout::{
     AbandonmentHandoffError, AbandonmentHandoffFailure, CompleteAbandonmentHandoff,
@@ -36,6 +37,11 @@ pub(in crate::node_runtime) use fanout::{
 };
 pub(in crate::node_runtime) use fanout::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
+};
+pub(in crate::node_runtime) use fanout::{
+    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
+    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
+    StreamPutTerminalPreparation,
 };
 use placement::NodeId;
 use std::collections::BTreeMap;

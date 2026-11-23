@@ -18,6 +18,10 @@ pub(in crate::node_runtime) use remote_append::RemoteStreamAppendInstallationAtt
 mod remote_direct;
 pub(in crate::node_runtime) use remote_direct::RemoteDirectInstallationAttempt;
 
+#[path = "payload_staging_remote_stream_put_submission.rs"]
+mod remote_stream_put;
+pub(in crate::node_runtime) use remote_stream_put::RemoteStreamPutInstallationAttempt;
+
 #[path = "payload_staging_remote_introduction_submission.rs"]
 mod remote_introduction;
 pub(in crate::node_runtime) use remote_introduction::RemoteDirectIntroductionAttempt;
@@ -202,7 +206,33 @@ impl ContextualSubmission {
         deadline: std::time::Instant,
         proof: &crate::node_runtime::pg_store::DirectTerminalInstallationProof<'_, '_>,
     ) -> Result<(), super::SubmissionError> {
-        self.install_with_direct(pg, node_id, topology, fence, Some(deadline), Some(proof))
+        self.install_with_direct(
+            pg,
+            node_id,
+            topology,
+            fence,
+            Some(deadline),
+            Some(super::super::DirectInstallationCheck::Embedded(proof)),
+        )
+    }
+
+    pub(in super::super::super) fn install_stream_put_terminal(
+        &mut self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
+        topology: &crate::PgTopology,
+        fence: crate::types::AdmittedRouteEffectFence,
+        deadline: std::time::Instant,
+        proof: &crate::node_runtime::pg_store::StreamPutTerminalInstallationProof<'_, '_>,
+    ) -> Result<(), super::SubmissionError> {
+        self.install_with_direct(
+            pg,
+            node_id,
+            topology,
+            fence,
+            Some(deadline),
+            Some(super::super::DirectInstallationCheck::StreamPut(proof)),
+        )
     }
 
     fn install_with_direct(
@@ -212,7 +242,7 @@ impl ContextualSubmission {
         topology: &crate::PgTopology,
         effect_fence: crate::types::AdmittedRouteEffectFence,
         operation_deadline: Option<std::time::Instant>,
-        direct: Option<&crate::node_runtime::pg_store::DirectTerminalInstallationProof<'_, '_>>,
+        direct: Option<super::super::DirectInstallationCheck<'_, '_>>,
     ) -> Result<(), super::SubmissionError> {
         use super::SubmissionError;
         use crate::node_runtime::pg_store::PendingMetadataCommandSlotInsertError as Failure;
@@ -234,7 +264,7 @@ impl ContextualSubmission {
             topology,
             effect_fence,
             operation_deadline,
-            direct.map(super::super::DirectInstallationCheck::Embedded),
+            direct,
         ) {
             Ok(()) => {
                 self.installation = InstallationObservation::Installed;

@@ -11,6 +11,7 @@ use crate::BucketSnapshotLoadError;
 #[cfg(test)]
 thread_local! {
     static INTERRUPT_BEFORE_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_RELEASE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +120,13 @@ impl CompleteTerminalHandoff<'_> {
                 evidence.release_terminal_reservation(authority)?
             }
         }
+        #[cfg(test)]
+        if LOSE_RELEASE_REPLY.with(|flag| flag.replace(false)) {
+            return Err(StoreError::OperationDeadlineExceeded {
+                context: "terminal reservation release reply lost",
+            }
+            .into());
+        }
         *observation = TerminalReservationObservation::Released;
         Ok(())
     }
@@ -157,6 +165,35 @@ impl CompleteTerminalHandoff<'_> {
         &mut self,
     ) -> Result<(), BucketSnapshotLoadError> {
         self.test_interrupt_release(ReservationKind::Command)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_lose_reservation_release_reply(
+        &mut self,
+    ) -> Result<(), BucketSnapshotLoadError> {
+        self.test_lose_release_reply(ReservationKind::Command)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_lose_retained_finalizer_release_reply(
+        &mut self,
+    ) -> Result<(), BucketSnapshotLoadError> {
+        self.test_lose_release_reply(ReservationKind::RetainedFinalizer)
+    }
+
+    #[cfg(test)]
+    fn test_lose_release_reply(
+        &mut self,
+        kind: ReservationKind,
+    ) -> Result<(), BucketSnapshotLoadError> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LOSE_RELEASE_REPLY.with(|flag| flag.set(self.0));
+            }
+        }
+        let _reset = Reset(LOSE_RELEASE_REPLY.with(|flag| flag.replace(true)));
+        self.release_reservation_kind(kind)
     }
 
     #[cfg(test)]
