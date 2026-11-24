@@ -15499,6 +15499,35 @@ claim. No schema/wire changes or live selection. Source-bearing finalizer
 contenders, the outer remote request loop and UploadPart preparation remain open.
 Checkpoint transfer remains a separate workstream, not an activation prerequisite.
 
+### Staging-window compiler-probe scheduling
+
+The staging-window API regression had accumulated 545 sequential `rustc`
+invocations, each reparsing the same fixture and production owner modules. The
+last full-suite run took 539.423s for that one test. This was repeated compiler
+work, not a storage operation waiting for convergence.
+
+The same 545 probe bodies and expected error codes now live in an explicit case
+inventory. Two previously duplicate diagnostic labels distinguish terminal
+handoff from preparation; no probe was removed. Ten independently scheduled tests
+group cases by expected diagnostic, compiling at most 16 probes per invocation
+(40 owner compilations total). Successful cases compile separately from failures;
+different error classes are not combined because compiler phases can suppress
+later diagnostics. Each negative must emit its exact expected code on its own
+generated source line. Shared-fixture/production errors cannot stand in for probe
+rejection. Additional unnumbered errors on that probe do not count as the required
+code. An inventory test rejects duplicate names, empty groups and unassigned
+diagnostics; a real compiler canary makes one of two same-code negatives legal
+and requires the harness to detect it despite the other error remaining.
+
+This changes test scheduling only, not production authority or activation gates.
+Validation: all 12 replacement tests passed in 3.430s with normal scheduling and
+13.436s with one test thread. Under full-suite load the slowest group took 5.183s;
+all 11,310 suite tests passed in 1,054.362s (6 skipped). The prior 539.423s and
+focused timings are not a controlled same-load benchmark, but the one-thread run
+also establishes that the improvement is not merely parallel scheduling.
+Formatting, strict all-target/all-feature Clippy, storage boundary checks and
+diff checks passed.
+
 ## Coordinated Integration Checklist — 2026-11-03
 
 This is the current execution checklist, consolidated from the contract and

@@ -135,6 +135,23 @@ work:
 The operation classes and bridge-era invariants are documented in
 [storage-cluster-invariants.md](storage-cluster-invariants.md).
 
+### Compiler-checked staging-window boundaries
+
+Run `cargo nextest run -p storage -E 'test(staging_window_handoff_api_)'` for
+the staging-window ownership/visibility probes. The case inventory is in
+`pg_store/complete_staging_window/api_cases.rs`. Named tests group probes by
+expected compiler diagnostic, with bounded batches to avoid reparsing the
+production owner modules once per case. Nextest controls concurrency; the
+harness does not start an additional worker pool.
+
+Keep valid probes separate from invalid probes and preserve per-probe diagnostic
+identity: a batch failing with some expected error is insufficient. Every
+negative must produce its own expected error code at its own generated source
+line. The harness tests exercise a negative becoming legal, wrong diagnostics
+and errors outside the probe. Add new cases to an existing diagnostic group, or
+add a named group; the inventory test rejects unassigned classes and duplicate
+case names.
+
 ## Storage Metadata Test Setup
 
 Prefer production request paths when creating ordinary metadata state in tests.

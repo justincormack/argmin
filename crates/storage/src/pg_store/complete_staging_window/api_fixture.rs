@@ -354,9 +354,11 @@ mod node_runtime {
         pub(in crate::node_runtime) use window::{StreamAppendInstallation, StreamAppendInstallationProof, StreamAppendInstallationObservation, StreamAppendPreparation, RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch, StreamStagingFileWriter, DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt, RemoteStreamAllocationAttempt, AllocatedStreamWindow, StreamWindowAllocationFailure, StreamWindowAllocationPermit, ConfirmedStagingWindow, StagingWindowHandoffFailure};
         mod sibling {
             use super::*;
+            /* PROBES_BEGIN */
             fn probe<'a>(terminal: CompleteTerminalHandoff<'a>, confirmed: ConfirmedStagingWindow<'a>, failure: StagingWindowHandoffFailure<'a>, section: &EmbeddedPublicationSection<'_>, owned_section: EmbeddedPublicationSection<'_>, client: &UnixStorageNodeClient, session: &UnixStorageNodeMetadataCommandSession, allocated: AllocatedStreamWindow<'a>, allocation_failure: StreamWindowAllocationFailure<'a>, request: &crate::PrepareStreamUploadSegmentAppendReq, expected: &crate::types::ExpectedStreamAppendState, prepared_intro: window::DirectIntroductionFilePreparation<'a>) {
                 PROBE
             }
+            /* PROBES_END */
         }
     }
 }
