@@ -7,6 +7,9 @@ use super::*;
 use crate::node_client::CompletePrimarySessionBorrow;
 use crate::node_runtime::pg_store::TerminalSlotRetirementObservation;
 
+#[path = "complete_stream_put_request_remote.rs"]
+mod request;
+
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamPutAfterContender<'route> {
     waiting: StreamPutReinspection<'route>,
@@ -104,6 +107,7 @@ impl<'route> StreamPutContender<'route> {
                     | TerminalSlotWork::MultipartCompletion
                     | TerminalSlotWork::StreamAbort
                     | TerminalSlotWork::MultipartAbort
+                    | TerminalSlotWork::AbandonedPart
             ) {
                 return Err(self.fail(Error::Window(
                     "remote stream contender terminal work is not integrated".into(),
@@ -169,7 +173,7 @@ impl<'route> StreamPutContender<'route> {
                         // The closed target retains the original session borrow.
                         drop(held);
                         let custody = &self.waiting.snapshot.custody;
-                        let target = custody.read.stream_put_embedded_replica_target(
+                        let target = custody.read.stream_embedded_replica_target(
                             &owner.route,
                             primary,
                             session,
@@ -205,7 +209,12 @@ impl<'route> StreamPutContender<'route> {
                 Ok(held) => held,
                 Err(error) => return Err(self.fail(error)),
             };
-            if let Err(error) = owner.release_reservation() {
+            let released = if owner.work().retained_finalization_proof {
+                owner.release_retained_finalizer_reservation()
+            } else {
+                owner.release_reservation()
+            };
+            if let Err(error) = released {
                 return Err(self.failed(StreamPutContenderError::Release(error)));
             }
         }

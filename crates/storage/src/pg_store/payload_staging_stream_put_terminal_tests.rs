@@ -16,11 +16,184 @@ pub(super) fn seed_predecessor(f: &Setup, multipart: bool) -> StagingOwnerRecord
     owner
 }
 
+pub(super) fn seed_standard_predecessor_for(f: &Setup, template: &StagingOwnerRecord) {
+    seed_predecessor_for(f, template, false);
+}
+
+pub(super) fn seed_predecessor_for(
+    f: &Setup,
+    template: &StagingOwnerRecord,
+    multipart: bool,
+) -> (
+    StagingOwnerRecord,
+    crate::metadata_command::ObjectPayloadReclaimCommand,
+) {
+    let mut template = template.clone();
+    if !multipart {
+        template.subject.target = StagingTarget::DirectPut;
+    }
+    let (owner, segment) = if multipart {
+        let StagingTarget::UploadPart { upload_id, .. } = &mut template.subject.target else {
+            unreachable!()
+        };
+        *upload_id = crate::tests::multipart_upload_id("prior-object");
+        overwrite::predecessor_with_generations(
+            template,
+            GenerationId::new(3).unwrap(),
+            GenerationId::new(2).unwrap(),
+        )
+    } else {
+        overwrite::predecessor_from(template)
+    };
+    let root = overwrite::seed(f, &owner, &segment);
+    (owner, root)
+}
+
+// Reuse the metadata-only publication fixtures for both kinds of waiting
+// stream. Only this test module exposes their construction/assertion helpers.
+pub(super) fn stage_object_contender(
+    f: &Setup,
+    owner: StagingOwnerRecord,
+    count: usize,
+) -> StagingOwnerRecord {
+    installation::contender::object_publication::stage(f, owner, count)
+}
+
+pub(super) fn object_contender_command(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+    stale: Option<&crate::metadata_command::ObjectPayloadReclaimCommand>,
+) -> crate::metadata_command::MetadataCommandEnvelope {
+    installation::contender::object_publication::command(f, owner, stale)
+}
+
+pub(super) fn assert_object_contender(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+    command: &crate::metadata_command::MetadataCommandEnvelope,
+    old: Option<&StagingOwnerRecord>,
+) {
+    installation::contender::object_publication::assert_winner(f, owner, command, old);
+}
+
+pub(super) fn retained_part_predecessor() -> (StagingOwnerRecord, crate::StreamUploadSegmentRecord)
+{
+    let (mut owner, segment) =
+        overwrite::predecessor_from(fresh_capture::template(multipart_target()));
+    let StagingTarget::UploadPart {
+        upload_id,
+        part_number,
+        ..
+    } = &owner.subject.target
+    else {
+        unreachable!()
+    };
+    for reference in &mut owner.references {
+        reference.destination = StagingDestination::Part {
+            upload_id: upload_id.clone(),
+            part_number: *part_number,
+            payload_generation: owner.subject.payload_generation,
+        };
+    }
+    owner.validate(&topology()).unwrap();
+    (owner, segment)
+}
+
+pub(super) use installation::contender::deletion::Operation as DeletionOperation;
+
+pub(super) fn stream_abort_contender_command(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+) -> crate::metadata_command::MetadataCommandEnvelope {
+    installation::contender::stream_abort::command(f, owner)
+}
+
+pub(super) fn assert_stream_abort_contender(f: &Setup, owner: &StagingOwnerRecord) {
+    installation::contender::stream_abort::assert_closed(f, owner);
+}
+
+pub(super) fn completion_contender_template(
+    f: &Setup,
+    waiting: &StagingOwnerRecord,
+) -> StagingOwnerRecord {
+    installation::contender::multipart_completion::template(f, waiting)
+}
+
+pub(super) fn stage_completion_contender(
+    f: &Setup,
+    waiting: &StagingOwnerRecord,
+    template: &StagingOwnerRecord,
+    count: usize,
+) -> Vec<StagingOwnerRecord> {
+    installation::contender::multipart_completion::stage_attempts_for(f, waiting, template, count)
+}
+
+pub(super) fn completion_contender_command(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+    stale: Option<&crate::metadata_command::ObjectPayloadReclaimCommand>,
+) -> crate::metadata_command::MetadataCommandEnvelope {
+    installation::contender::multipart_completion::command_for(f, owner, stale)
+}
+
+pub(super) fn assert_completion_contender(
+    f: &Setup,
+    command: &crate::metadata_command::MetadataCommandEnvelope,
+    owners: &[StagingOwnerRecord],
+    old: Option<&StagingOwnerRecord>,
+) {
+    installation::contender::multipart_completion::assert_complete(f, command, owners, old);
+}
+
+pub(super) fn deletion_contender_command(
+    f: &Setup,
+    old: &StagingOwnerRecord,
+    operation: DeletionOperation,
+) -> crate::metadata_command::MetadataCommandEnvelope {
+    installation::contender::deletion::command(f, old, operation)
+}
+
+pub(super) fn assert_deletion_contender(
+    f: &Setup,
+    old: &StagingOwnerRecord,
+    command: &crate::metadata_command::MetadataCommandEnvelope,
+) {
+    installation::contender::deletion::assert_handoff(f, old, command);
+}
+
+pub(super) fn part_contender_command(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+) -> crate::metadata_command::MetadataCommandEnvelope {
+    installation::contender::part_publication::command(f, owner)
+}
+
+pub(super) fn assert_part_contender(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+    command: &crate::metadata_command::MetadataCommandEnvelope,
+    old: Option<&StagingOwnerRecord>,
+) {
+    installation::contender::part_publication::assert_publication(f, owner, command, old);
+}
+
 #[path = "payload_staging_stream_put_terminal_install_tests.rs"]
 mod installation;
 
 fn setup_segments(count: usize) -> Setup {
-    let mut f = allocation::setup_live(StagingTarget::StreamPut, false);
+    setup_segments_for(StagingTarget::StreamPut, count)
+}
+
+pub(super) fn setup_segments_for(target: StagingTarget, count: usize) -> Setup {
+    setup_segments_with_floor(target, count, None)
+}
+
+pub(super) fn setup_segments_with_floor(
+    target: StagingTarget,
+    count: usize,
+    floor: Option<u64>,
+) -> Setup {
+    let mut f = allocation::setup_live_with_floor(target.clone(), false, floor);
     for segment_index in 0..count {
         for member in 0..5 {
             let node = f.map.node(NodeId::new(member)).unwrap().test_node();
@@ -29,7 +202,7 @@ fn setup_segments(count: usize) -> Setup {
         }
         let node = f.map.node(NodeId::new(4)).unwrap().test_node();
         let pg = node.get_pg(f.context.id().pg_id().get()).unwrap();
-        let template = fresh_capture::template(StagingTarget::StreamPut);
+        let template = fresh_capture::template(target.clone());
         let transaction = pg.command_build_snapshot().unwrap();
         let owner = append::load(&pg, &template);
         transaction.finish().unwrap();

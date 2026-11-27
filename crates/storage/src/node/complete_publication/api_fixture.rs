@@ -84,10 +84,37 @@ mod node_runtime {
         pub struct CapturedStreamAppend;
         pub struct DirectStagingSnapshot;
         pub struct StreamPutStagingSnapshot;
+        pub struct StreamPartStagingSnapshot;
+        pub struct CapturedStreamPartTerminal;
+        pub struct StreamPartTerminalPreparation<'a, 'b>(&'a &'b ());
+        impl StreamPartTerminalPreparation<'_, '_> {
+            pub fn require_section(&self, _: &cluster::EmbeddedPublicationSection<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+            pub fn deadline(&self) -> Instant { Instant::now() }
+            pub fn publication_request(&self) -> Result<CompletePublicationRequest<'_>, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn capture_in_store(&self, _: &PgStore, _: &engine::EmbeddedPublicationAuthority<'_>, _: &CompletePublicationRequest<'_>) -> Result<CapturedStreamPartTerminal, StagingWindowConfirmationError> { unimplemented!() }
+        }
+        pub struct StreamPartSnapshotPreparation<'a, 'b>(&'a &'b ());
+        impl StreamPartSnapshotPreparation<'_, '_> {
+            pub fn require_section(&self, _: &crate::cluster::EmbeddedPublicationSection<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+            pub fn deadline(&self) -> std::time::Instant { std::time::Instant::now() }
+            pub fn publication_request(&self) -> Result<CompletePublicationRequest<'_>, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn capture_in_store(&self, _: &PgStore, _: &engine::EmbeddedPublicationAuthority<'_>, _: &CompletePublicationRequest<'_>) -> Result<StreamPartStagingSnapshot, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn capture_contender_in_store(&self, _: &PgStore, _: &engine::EmbeddedPublicationAuthority<'_>, _: &CompletePublicationRequest<'_>) -> Result<CompletePendingEvidence, StagingWindowConfirmationError> { unimplemented!() }
+        }
         pub mod payload_staging { pub struct CapturedStreamPutTerminal; }
         pub use payload_staging::CapturedStreamPutTerminal;
         pub struct StreamPutTerminalPreparation<'a, 'b>(&'a &'b ());
         pub struct StreamPutTerminalInstallationProof<'a, 'b>(&'a &'b ());
+        pub struct StreamPartTerminalInstallationProof<'a, 'b>(&'a &'b ());
+        impl StreamPartTerminalInstallationProof<'_, '_> {
+            pub fn require_section(&self, _: &crate::cluster::EmbeddedPublicationSection<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+        }
+        pub struct StreamPartTerminalInstallation<'a, 'b>(&'a &'b ());
+        impl StreamPartTerminalInstallation<'_, '_> {
+            pub fn deadline(&self) -> Instant { Instant::now() }
+            pub fn require_section(&self, _: &crate::cluster::EmbeddedPublicationSection<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+            pub fn execute_in_store(self, _: &PgStore, _: &engine::EmbeddedPublicationAuthority<'_>, _: &CompletePublicationRequest<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
+        }
         impl StreamPutTerminalInstallationProof<'_, '_> {
             pub fn require_section(&self, _: &crate::cluster::EmbeddedPublicationSection<'_>) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
         }

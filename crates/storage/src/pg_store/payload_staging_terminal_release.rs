@@ -21,6 +21,30 @@ pub(crate) struct CompleteTerminalReservationRelease<'a> {
 }
 
 impl ContextualCommand {
+    /// Observation only: a contender must not consume the waiting request's
+    /// independently owned proof, including through an authenticated source.
+    pub(in crate::node_runtime::pg_store) fn terminal_releases_reservation(
+        &self,
+        waiting: &BucketWriteReservationProof,
+    ) -> bool {
+        let releases = |command: &crate::metadata_command::MetadataCommandEnvelope| match command
+            .payload()
+            .bucket_write_reservation_disposition()
+        {
+            R::ReleaseOnApply(proof) | R::ReleaseStreamCreationOnApply(proof) => {
+                proof.has_same_stable_identity(waiting)
+            }
+            R::NoCommandProof | R::RetainForStream(_) => false,
+        };
+        match &self.input {
+            Input::Ordinary(command) => releases(command),
+            Input::Described(candidate) => releases(candidate.command()),
+            Input::AbandonedPart(candidate) => {
+                releases(candidate.command()) || releases(candidate.source.draft())
+            }
+        }
+    }
+
     pub(in crate::node_runtime::pg_store) fn release_terminal_reservation(
         &self,
         authority: TerminalReservationAuthority<'_>,

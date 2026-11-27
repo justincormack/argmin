@@ -34,6 +34,8 @@ groups! {
     staging_window_handoff_api_trait_bounds => Some("E0277"),
     staging_window_handoff_api_private_types => Some("E0603"),
     staging_window_handoff_api_type_boundaries => Some("E0308"),
+    staging_window_handoff_api_exclusive_reservation => Some("E0499"),
+    staging_window_handoff_api_reservation_lifetime => Some("E0597"),
 }
 
 #[test]
@@ -244,7 +246,17 @@ fn staging_window_handoff_api_batch_requires_each_negative_independently() {
 }
 
 fn prepare_probe(name: &str, probe: &str) -> String {
-    if name.starts_with("remote-stream-terminal")
+    if name.starts_with("part-remote-reinspection")
+        || name.starts_with("stream-part-contender-remote")
+    {
+        format!("let s = confirmed.prepare_stream_part_remote(client, session, expected).ok().unwrap(); let p = s.bind_remote_terminal(&crate::StreamPartFinalizeInput::fixture(), None, scope).ok().unwrap(); let terminal = p.prepare(client, session).ok().unwrap(); {probe}")
+    } else if name.starts_with("stream-part-reinspection")
+        || name.starts_with("stream-part-contender")
+    {
+        format!("let snapshot = confirmed.prepare_stream_part_embedded(section, expected).ok().unwrap(); let terminal = snapshot.prepare_terminal_in_scope(section, &crate::StreamPartFinalizeInput::fixture(), None, scope).ok().unwrap(); {probe}")
+    } else if name.starts_with("remote-stream-request") {
+        format!("let snapshot = confirmed.prepare_stream_put_remote(client, session, expected).ok().unwrap(); let request = snapshot.into_remote_request(|_, _| Ok::<_, ()>((crate::StreamPutCommitInput {{ encryption: crate::ObjectEncryption }}, crate::CommittedObjectEncryption, ()))); {probe}")
+    } else if name.starts_with("remote-stream-terminal")
         || name.starts_with("remote-stream-publication")
         || name.starts_with("remote-stream-application")
     {

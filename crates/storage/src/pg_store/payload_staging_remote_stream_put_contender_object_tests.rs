@@ -88,7 +88,7 @@ pub(super) fn with_prepared_scene<T>(
     });
 }
 
-pub(super) fn apply_all(f: &Mixed, context: &ContextualCommand) {
+pub(in super::super::super) fn apply_all(f: &Mixed, context: &ContextualCommand) {
     for n in 0..5 {
         apply(
             &f.node(NodeId::new(n))
@@ -101,7 +101,10 @@ pub(super) fn apply_all(f: &Mixed, context: &ContextualCommand) {
 
 // After bulk pre-session fixture setup, make the waiting stream's next append
 // the final command used by the real remote publication/retirement handoff.
-pub(super) fn prepare_next_waiting_append(f: &mut Mixed, waiting: &StagingOwnerRecord) {
+pub(in super::super::super) fn prepare_next_waiting_append(
+    f: &mut Mixed,
+    waiting: &StagingOwnerRecord,
+) {
     let node = f.node(NodeId::new(4));
     let pg = node.get_pg(waiting.subject.object_pg.get()).unwrap();
     fresh_append_capture::prepare(&pg, waiting);
@@ -120,7 +123,7 @@ pub(super) fn prepare_next_waiting_append(f: &mut Mixed, waiting: &StagingOwnerR
     ));
 }
 
-pub(super) fn load(f: &Mixed, owner: &StagingOwnerRecord) -> StagingOwnerRecord {
+pub(in super::super::super) fn load(f: &Mixed, owner: &StagingOwnerRecord) -> StagingOwnerRecord {
     let node = f.node(NodeId::new(4));
     let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
     let read = pg.command_build_snapshot().unwrap();
@@ -135,7 +138,7 @@ fn stage(f: &Mixed, target: StagingTarget, count: usize) -> StagingOwnerRecord {
     stage_attempt(f, owner, count)
 }
 
-pub(super) fn stage_attempt(
+pub(in super::super::super) fn stage_attempt(
     f: &Mixed,
     mut owner: StagingOwnerRecord,
     count: usize,
@@ -203,7 +206,7 @@ pub(super) fn stage_attempt(
     owner
 }
 
-fn install_publication(
+pub(super) fn install_publication(
     f: &Mixed,
     owner: &StagingOwnerRecord,
     waiting: &crate::StreamPutFinalizeStorageSnapshot,
@@ -271,7 +274,7 @@ fn install_publication(
     (command, context)
 }
 
-fn assert_winner(
+pub(in super::super::super) fn assert_winner(
     f: &Mixed,
     winner: &StagingOwnerRecord,
     command: &MetadataCommandEnvelope,

@@ -538,6 +538,9 @@ mod complete_publication;
 #[path = "node/direct_introduction.rs"]
 mod direct_introduction;
 pub(in crate::node_runtime) use direct_introduction::DirectIntroductionAuthority;
+#[path = "node/stream_introduction.rs"]
+mod stream_introduction;
+pub(in crate::node_runtime) use stream_introduction::StreamIntroductionAuthority;
 #[path = "node/staging_window_confirmation.rs"]
 mod staging_window_confirmation;
 pub(in crate::node_runtime) use complete_publication::{

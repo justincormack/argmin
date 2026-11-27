@@ -46,7 +46,11 @@ pub(super) fn competitor(f: &Setup, target: StagingTarget, count: usize) -> Stag
 
 // The caller establishes any enclosing MPU first. The waiting stream and
 // independent contenders all use this exact same object subject/PG.
-pub(super) fn stage(f: &Setup, mut owner: StagingOwnerRecord, count: usize) -> StagingOwnerRecord {
+pub(in super::super::super) fn stage(
+    f: &Setup,
+    mut owner: StagingOwnerRecord,
+    count: usize,
+) -> StagingOwnerRecord {
     let (_, context) = prepare_introduction(f, &mut owner);
     apply_all(f, &context);
     owner = load(f, &owner);
@@ -119,7 +123,7 @@ pub(super) fn prepare_introduction(
     }
 }
 
-pub(super) fn command(
+pub(in super::super::super) fn command(
     f: &Setup,
     owner: &StagingOwnerRecord,
     stale: Option<&ObjectPayloadReclaimCommand>,
@@ -146,7 +150,7 @@ pub(super) fn command(
     MetadataCommandEnvelope::new(id, MetadataCommandPayload::CommitDirectPutObject(commit))
 }
 
-fn assert_winner(
+pub(in super::super::super) fn assert_winner(
     f: &Setup,
     contender: &StagingOwnerRecord,
     command: &MetadataCommandEnvelope,

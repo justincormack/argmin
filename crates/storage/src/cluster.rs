@@ -154,6 +154,16 @@ include!("cluster/route_admission.rs");
 
 include!("cluster/operation_routes.rs");
 
+#[allow(dead_code)] // Candidate UploadPart preparation; no live publisher switch.
+mod stream_part_finalization_scope;
+pub(crate) use stream_part_finalization_scope::{
+    StreamPartFinalizationBinding, StreamPartFinalizationScope,
+};
+
+#[allow(dead_code)] // Candidate creation custody; no live publisher switch.
+mod stream_introduction_scope;
+pub(crate) use stream_introduction_scope::StreamIntroductionScope;
+
 include!("cluster/runtime_map.rs");
 
 include!("cluster/runtime_map_tests.rs");

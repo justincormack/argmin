@@ -8,22 +8,22 @@ use super::*;
 mod reservation;
 
 #[path = "payload_staging_stream_put_contender_deletion_tests.rs"]
-mod deletion;
+pub(in super::super) mod deletion;
 
 #[path = "payload_staging_stream_put_contender_object_tests.rs"]
-mod object_publication;
+pub(in super::super) mod object_publication;
 
 #[path = "payload_staging_stream_put_contender_part_tests.rs"]
-mod part_publication;
+pub(in super::super) mod part_publication;
 
 #[path = "payload_staging_stream_put_contender_creation_tests.rs"]
 mod part_creation;
 
 #[path = "payload_staging_stream_put_contender_completion_tests.rs"]
-mod multipart_completion;
+pub(in super::super) mod multipart_completion;
 
 #[path = "payload_staging_stream_put_contender_abort_tests.rs"]
-mod stream_abort;
+pub(in super::super) mod stream_abort;
 
 #[path = "payload_staging_stream_put_contender_multipart_abort_tests.rs"]
 mod multipart_abort;

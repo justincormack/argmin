@@ -250,13 +250,19 @@ fn message_kind_request_max_payload_len(
         StorageRpcMessageKind::StagingDirectPrepare => complete_direct_prepare::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingDirectInstall => complete_direct_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingDirectIntroductionPrepare => complete_direct_introduction::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingStreamIntroductionPrepare => complete_stream_introduction::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingStreamIntroductionInstall => complete_stream_introduction_install::REQUEST_BYTES,
         StorageRpcMessageKind::StagingDirectIntroductionInstall => complete_direct_introduction_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingAbandonedPartPrepare => complete_abandoned_part_prepare::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingAbandonedPartInstall => complete_abandoned_part_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPutSnapshot => complete_stream_put_snapshot::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingStreamPartSnapshot => complete_stream_part_snapshot::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingStreamPartPrepare => complete_stream_part_prepare::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingStreamPartInstall => complete_stream_part_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPutPrepare => complete_stream_put_prepare::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPutInstall => complete_stream_put_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPutContender => complete_stream_put_contender::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingStreamPartContender => complete_stream_part_contender::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::ReadHandlesAcquire => {
             STORAGE_RPC_MAX_READ_HANDLE_ACQUIRE_PAYLOAD_LEN
         }

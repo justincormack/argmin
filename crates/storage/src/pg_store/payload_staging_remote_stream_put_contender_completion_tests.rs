@@ -21,6 +21,30 @@ pub(super) fn stage_attempts(f: &mut Mixed, count: usize) -> Vec<StagingOwnerRec
     apply_all(f, &f.context);
     let (waiting, _, _) = allocation_remote::inputs(f, StagingTarget::StreamPut);
     let template = part_publication::seed_upload(f);
+    let owners = stage_owner_set(f, &template, count);
+    for (index, owner) in owners.iter().enumerate() {
+        assert_eq!(owner.subject.bucket, waiting.subject.bucket);
+        assert_eq!(owner.subject.key, waiting.subject.key);
+        assert_ne!(
+            owner.subject.payload_generation,
+            waiting.subject.payload_generation
+        );
+        for other in &owners[..index] {
+            assert_ne!(
+                owner.subject.payload_generation,
+                other.subject.payload_generation
+            );
+        }
+    }
+    object_publication::prepare_next_waiting_append(f, &waiting);
+    owners
+}
+
+pub(in super::super::super) fn stage_owner_set(
+    f: &Mixed,
+    template: &StagingOwnerRecord,
+    count: usize,
+) -> Vec<StagingOwnerRecord> {
     let mut owners = Vec::new();
     for (number, state, segments, attempt) in [
         (3, "published", count, "selected-3"),
@@ -51,21 +75,6 @@ pub(super) fn stage_attempts(f: &mut Mixed, count: usize) -> Vec<StagingOwnerRec
         }
         owners.push(load(f, &owner));
     }
-    for (index, owner) in owners.iter().enumerate() {
-        assert_eq!(owner.subject.bucket, waiting.subject.bucket);
-        assert_eq!(owner.subject.key, waiting.subject.key);
-        assert_ne!(
-            owner.subject.payload_generation,
-            waiting.subject.payload_generation
-        );
-        for other in &owners[..index] {
-            assert_ne!(
-                owner.subject.payload_generation,
-                other.subject.payload_generation
-            );
-        }
-    }
-    object_publication::prepare_next_waiting_append(f, &waiting);
     owners
 }
 
@@ -135,7 +144,7 @@ fn prepare(
     (command, context)
 }
 
-fn assert_complete(
+pub(in super::super::super) fn assert_complete(
     f: &Mixed,
     command: &MetadataCommandEnvelope,
     owners: &[StagingOwnerRecord],

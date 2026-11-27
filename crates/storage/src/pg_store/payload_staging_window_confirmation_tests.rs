@@ -16,6 +16,12 @@ mod remote;
 mod allocation;
 #[path = "payload_staging_direct_file_tests.rs"]
 mod files;
+#[path = "payload_staging_stream_part_scope_tests.rs"]
+mod stream_part_scope;
+#[path = "payload_staging_stream_part_snapshot_tests.rs"]
+mod stream_part_snapshot;
+#[path = "payload_staging_stream_part_terminal_tests.rs"]
+mod stream_part_terminal;
 #[path = "payload_staging_stream_put_snapshot_tests.rs"]
 mod stream_put_snapshot;
 #[path = "payload_staging_stream_put_terminal_tests.rs"]
@@ -39,6 +45,8 @@ mod acknowledgements;
 
 #[path = "payload_staging_direct_introduction_tests.rs"]
 mod direct_introduction;
+#[path = "payload_staging_stream_introduction_tests.rs"]
+mod stream_introduction;
 
 struct Setup {
     _dir: test_util::TempDir,

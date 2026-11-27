@@ -34,12 +34,10 @@ impl StreamPutTerminalPublication<'_> {
         let owner = &custody.terminal.owner;
         owner.require_primary(primary, session)?;
         require_cohort_application_order(&owner.route, &self.sender, node)?;
-        let target = custody.read.stream_put_embedded_replica_target(
-            &owner.route,
-            primary,
-            session,
-            node,
-        )?;
+        let target =
+            custody
+                .read
+                .stream_embedded_replica_target(&owner.route, primary, session, node)?;
         // Target acquisition may wait for the original primary mutex. Recheck
         // all custody after that wait, and hold the target through confirmation.
         custody.require_valid()?;

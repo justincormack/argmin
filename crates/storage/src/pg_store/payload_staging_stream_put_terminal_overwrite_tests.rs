@@ -8,12 +8,26 @@ use crate::metadata_command::ObjectPayloadReclaimCommand;
 pub(super) fn predecessor(
     multipart: bool,
 ) -> (StagingOwnerRecord, crate::StreamUploadSegmentRecord) {
-    let mut old = fixture(if multipart {
+    predecessor_from(fixture(if multipart {
         multipart_target()
     } else {
         StagingTarget::DirectPut
-    });
-    old.subject.payload_generation = GenerationId::new(2).unwrap();
+    }))
+}
+
+pub(super) fn predecessor_from(
+    old: StagingOwnerRecord,
+) -> (StagingOwnerRecord, crate::StreamUploadSegmentRecord) {
+    predecessor_with_generations(old, GenerationId::new(2).unwrap(), GenerationId::MIN)
+}
+
+pub(super) fn predecessor_with_generations(
+    mut old: StagingOwnerRecord,
+    payload_generation: GenerationId,
+    enclosing_generation: GenerationId,
+) -> (StagingOwnerRecord, crate::StreamUploadSegmentRecord) {
+    let multipart = matches!(old.subject.target, StagingTarget::UploadPart { .. });
+    old.subject.payload_generation = payload_generation;
     old.subject.originating_epoch = ClusterEpoch::new(4).unwrap();
     old.subject.id = StagingOwnerId {
         attempt: crate::tests::stream_session_id("prior-terminal"),
@@ -27,7 +41,7 @@ pub(super) fn predecessor(
         upload_generation, ..
     } = &mut old.subject.target
     {
-        *upload_generation = GenerationId::MIN;
+        *upload_generation = enclosing_generation;
     }
     old.windows = vec![window(&old.subject, 0, old.subject.first_vid())];
     old.reserved_end = old.windows[0].end;

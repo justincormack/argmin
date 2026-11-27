@@ -110,7 +110,7 @@ fn retained(
     records
 }
 
-fn assert_closed_pg(pg: &PgStore, owner: &StagingOwnerRecord) {
+pub(in super::super::super) fn assert_closed_pg(pg: &PgStore, owner: &StagingOwnerRecord) {
     let read = pg.command_build_snapshot().unwrap();
     assert_eq!(append::load(pg, owner), close::expected_closed(owner));
     assert!(matches!(
@@ -146,7 +146,7 @@ fn assert_closed_pg(pg: &PgStore, owner: &StagingOwnerRecord) {
     read.finish().unwrap();
 }
 
-fn assert_closed(f: &Mixed, owner: &StagingOwnerRecord) {
+pub(in super::super::super) fn assert_closed(f: &Mixed, owner: &StagingOwnerRecord) {
     for n in 0..5 {
         assert_closed_pg(
             &f.node(NodeId::new(n))

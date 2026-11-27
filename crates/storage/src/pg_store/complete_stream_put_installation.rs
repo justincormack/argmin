@@ -11,6 +11,7 @@ mod remote;
 
 #[path = "complete_stream_put_publication.rs"]
 mod publication;
+use publication::RemoteStreamPutFinishFailure;
 use publication::StreamPutFinishFailure;
 
 #[path = "complete_stream_put_reinspection.rs"]

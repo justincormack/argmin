@@ -9,6 +9,7 @@ use crate::metadata_command::{MetadataTransferCommand, PendingMetadataCommandIns
 use crate::storage_rpc::{
     decode_metadata_command_checkpoint_payload, encode_metadata_command_checkpoint_payload,
 };
+pub(crate) use complete_pending_inspection::StreamPartRequestCustody;
 pub(in crate::node_runtime) use complete_pending_inspection::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
@@ -42,9 +43,14 @@ pub(in crate::node_runtime) use complete_pending_inspection::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use complete_pending_inspection::{
-    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
-    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
-    StreamPutTerminalPreparation,
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation, StreamPutSnapshotPreparation, StreamPutStagingSnapshot,
+    StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
+    StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
+};
+pub(in crate::node_runtime) use complete_pending_inspection::{
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
 };
 use std::time::Instant;
 

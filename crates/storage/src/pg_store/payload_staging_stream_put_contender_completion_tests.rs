@@ -16,6 +16,22 @@ pub(super) fn stage_attempts(
     count: usize,
 ) -> Vec<StagingOwnerRecord> {
     let template = part_publication::seed_upload(f, waiting);
+    stage_attempts_for(f, waiting, &template, count)
+}
+
+pub(in super::super::super) fn template(
+    f: &Setup,
+    waiting: &StagingOwnerRecord,
+) -> StagingOwnerRecord {
+    part_publication::seed_upload(f, waiting)
+}
+
+pub(in super::super::super) fn stage_attempts_for(
+    f: &Setup,
+    waiting: &StagingOwnerRecord,
+    template: &StagingOwnerRecord,
+    count: usize,
+) -> Vec<StagingOwnerRecord> {
     let mut owners = Vec::new();
     // Selected 3/11, omitted 7; active replacement 3, empty active 15,
     // and an already-closed 20. Every attempt has an independent generation.
@@ -77,6 +93,20 @@ fn prepare(
     stale: Option<&ObjectPayloadReclaimCommand>,
 ) -> (Vec<StagingOwnerRecord>, MetadataCommandEnvelope) {
     let owners = stage_attempts(f, waiting, count);
+    let command = command_for(f, &owners[0], stale);
+    let commit = completion::payload(&command);
+    assert_eq!(commit.stream_uploads.len(), 2);
+    assert_eq!(commit.selected_streaming_segments.len(), count * 2);
+    assert_eq!(commit.omitted_streaming_segments.len(), count);
+    assert_eq!(commit.stream_upload_segments.len(), count);
+    (owners, command)
+}
+
+pub(in super::super::super) fn command_for(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+    stale: Option<&ObjectPayloadReclaimCommand>,
+) -> MetadataCommandEnvelope {
     let id = next(f).id();
     let pg = f
         .map
@@ -85,7 +115,7 @@ fn prepare(
         .test_node()
         .get_pg(id.pg_id().get())
         .unwrap();
-    let raw = completion::command(&pg, &owners[0], VersionId::Null);
+    let raw = completion::command(&pg, owner, VersionId::Null);
     let MetadataCommandPayload::CommitMultipartObject(mut commit) = raw.payload().clone() else {
         unreachable!()
     };
@@ -107,17 +137,10 @@ fn prepare(
     );
     assert_eq!(commit.omitted_parts.len(), 1);
     assert_eq!(commit.omitted_parts[0].part_number, 7);
-    assert_eq!(commit.stream_uploads.len(), 2);
-    assert_eq!(commit.selected_streaming_segments.len(), count * 2);
-    assert_eq!(commit.omitted_streaming_segments.len(), count);
-    assert_eq!(commit.stream_upload_segments.len(), count);
-    (
-        owners,
-        MetadataCommandEnvelope::new(id, MetadataCommandPayload::CommitMultipartObject(commit)),
-    )
+    MetadataCommandEnvelope::new(id, MetadataCommandPayload::CommitMultipartObject(commit))
 }
 
-fn assert_complete(
+pub(in super::super::super) fn assert_complete(
     f: &Setup,
     command: &MetadataCommandEnvelope,
     owners: &[StagingOwnerRecord],

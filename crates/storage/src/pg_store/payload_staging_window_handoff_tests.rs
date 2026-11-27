@@ -83,19 +83,41 @@ fn run_terminal(
     history: &str,
     action: impl FnOnce(&Mixed, Primary<'_>, CompleteTerminalHandoff<'_>),
 ) {
-    let id = f.context.id();
-    if let Some(proof) = &proof {
-        let node = f.node(NodeId::new(4));
-        let pg = node
-            .get_pg(topology().bucket_pg_for(&proof.bucket))
-            .unwrap();
-        terminal_release::seed_pg_reservations(&pg, proof, None);
+    let admission = f.handle.admit_current_route().unwrap();
+    if let Some(proof) = proof {
+        terminal_release::seed_pg_reservations(
+            &f.node(NodeId::new(4))
+                .get_pg(topology().bucket_pg_for(&proof.bucket))
+                .unwrap(),
+            proof,
+            None,
+        );
     }
+    let _servers: Vec<_> = f
+        .remote
+        .iter()
+        .map(|remote| {
+            application_sender::RunningReplica::start_concurrent(
+                Arc::clone(&remote.server),
+                remote.tls,
+            )
+        })
+        .collect();
+    run_terminal_on_admission(f, proof, history, &admission, action);
+}
+
+fn run_terminal_on_admission(
+    f: &Mixed,
+    proof: Option<&BucketWriteReservationProof>,
+    history: &str,
+    admission: &crate::StorageClusterRouteAdmission,
+    action: impl FnOnce(&Mixed, Primary<'_>, CompleteTerminalHandoff<'_>),
+) {
+    let id = f.context.id();
     if history == "inspected" {
         let node = f.node(NodeId::new(4));
         install(&node.get_pg(id.pg_id().get()).unwrap(), &f.context);
     }
-    let admission = f.handle.admit_current_route().unwrap();
     let remote = f.remote(NodeId::new(4));
     let sender = if remote.is_some() {
         fanout_remote_primary::owner(f, history, deadline())
@@ -124,16 +146,6 @@ fn run_terminal(
         .unwrap_or_else(|(_, e)| panic!("{e}"));
     // Bucket release uses a separate connection while the object-PG primary
     // session remains held. A serial accept_one loop cannot serve that flow.
-    let _servers: Vec<_> = f
-        .remote
-        .iter()
-        .map(|remote| {
-            application_sender::RunningReplica::start_concurrent(
-                Arc::clone(&remote.server),
-                remote.tls,
-            )
-        })
-        .collect();
     let route = remote.is_none().then(|| {
         admission
             .embedded_publication_route(NodeId::new(4), id.pg_id(), id.cluster_epoch())
@@ -183,6 +195,10 @@ pub(super) mod allocation_remote;
 mod direct_file_primary;
 #[path = "payload_staging_remote_direct_snapshot_tests.rs"]
 mod direct_snapshot_receiver;
+#[path = "payload_staging_remote_stream_part_snapshot_tests.rs"]
+mod stream_part_snapshot_receiver;
+#[path = "payload_staging_remote_stream_part_snapshot_sender_tests.rs"]
+mod stream_part_snapshot_sender;
 #[path = "payload_staging_remote_stream_put_snapshot_tests.rs"]
 mod stream_put_snapshot_receiver;
 #[path = "payload_staging_remote_stream_put_snapshot_sender_tests.rs"]

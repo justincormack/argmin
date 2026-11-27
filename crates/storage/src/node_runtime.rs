@@ -15,6 +15,8 @@ use crate::metadata_command::{
 use crate::types::{BucketName, ObjectKey, PgId, SessionId};
 
 pub(crate) use pg_store::DirectPutRequestCustody;
+pub(crate) use pg_store::StreamIntroductionRequestCustody;
+pub(crate) use pg_store::StreamPartRequestCustody;
 
 /// PG containing payload shard data for an object segment or multipart part.
 ///

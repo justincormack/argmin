@@ -297,11 +297,25 @@ fn validate_displaced(
     Ok(())
 }
 
-pub(in super::super) fn apply_in_open_transaction(
+struct PartTransition {
+    owner: StagingOwnerRecord,
+    after: StagingOwnerRecord,
+    displaced: Option<(StagingOwnerRecord, StagingOwnerRecord)>,
+}
+
+pub(in super::super) fn validate_in_open_transaction(
     pg: &PgStore,
     configured_topology: &PgTopology,
     envelope: &MetadataCommandEnvelope,
 ) -> Result<(), PartError> {
+    prepare_transition(pg, configured_topology, envelope).map(|_| ())
+}
+
+fn prepare_transition(
+    pg: &PgStore,
+    configured_topology: &PgTopology,
+    envelope: &MetadataCommandEnvelope,
+) -> Result<PartTransition, PartError> {
     if pg.conn.is_autocommit() {
         return Err(PartError::TransactionRequired);
     }
@@ -310,7 +324,7 @@ pub(in super::super) fn apply_in_open_transaction(
     };
     let owner = sql::load(&pg.conn, PgId::new(pg.pg_id), &command.session_id)?
         .ok_or(PartError::LiveResponsibility)?;
-    let checked = owner.validate(configured_topology)?;
+    owner.validate(configured_topology)?;
     if !envelope.verify_checksum()
         || envelope.id().pg_id() != owner.subject.object_pg
         || !command_follows(owner.subject.id.introduction, envelope.id())
@@ -324,7 +338,7 @@ pub(in super::super) fn apply_in_open_transaction(
         PgId::new(configured_topology.bucket_pg_for(&owner.subject.bucket)),
     );
     let after = owner.published_part(&finalization)?;
-    let checked_after = after.validate(configured_topology)?;
+    after.validate(configured_topology)?;
     let displaced = if let Some(part) = &command.existing_part {
         let old = sql::owner_for_part(
             &pg.conn,
@@ -336,10 +350,33 @@ pub(in super::super) fn apply_in_open_transaction(
         old.validate(configured_topology)?;
         validate_displaced(pg, &owner, &old, part, &command.displaced_segments, command)?;
         let retired = old.unreferenced_part()?;
+        retired.validate(configured_topology)?;
         Some((old, retired))
     } else {
         None
     };
+    Ok(PartTransition {
+        owner,
+        after,
+        displaced,
+    })
+}
+
+pub(in super::super) fn apply_in_open_transaction(
+    pg: &PgStore,
+    configured_topology: &PgTopology,
+    envelope: &MetadataCommandEnvelope,
+) -> Result<(), PartError> {
+    let PartTransition {
+        owner,
+        after,
+        displaced,
+    } = prepare_transition(pg, configured_topology, envelope)?;
+    let MetadataCommandPayload::CommitStreamPart(command) = envelope.payload() else {
+        return Err(PartError::CommandBinding);
+    };
+    let checked = owner.validate(configured_topology)?;
+    let checked_after = after.validate(configured_topology)?;
     let checked_displaced = displaced
         .as_ref()
         .map(|(old, retired)| -> Result<_, StagingInvariant> {

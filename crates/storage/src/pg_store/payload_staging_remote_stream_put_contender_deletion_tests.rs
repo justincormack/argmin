@@ -11,7 +11,7 @@ use crate::node_runtime::pg_store::payload_staging::TerminalSlotWork;
 use crate::VersionId;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Operation {
+pub(in super::super::super) enum Operation {
     Current,
     SpecificNull,
     NullMarker,
@@ -60,12 +60,11 @@ fn with_predecessor(
     });
 }
 
-fn install_deletion(
+pub(in super::super::super) fn command(
     f: &Mixed,
     old: &StagingOwnerRecord,
-    waiting: &crate::StreamPutFinalizeStorageSnapshot,
     operation: Operation,
-) -> (MetadataCommandEnvelope, ContextualCommand) {
+) -> MetadataCommandEnvelope {
     let node = f.node(NodeId::new(4));
     let pg = node.get_pg(old.subject.object_pg.get()).unwrap();
     let id = complete_node_startup::next(&pg, f.context.id().cluster_epoch()).id();
@@ -100,7 +99,18 @@ fn install_deletion(
         }
         _ => unreachable!(),
     }
-    let command = MetadataCommandEnvelope::new(id, payload);
+    MetadataCommandEnvelope::new(id, payload)
+}
+
+fn install_deletion(
+    f: &Mixed,
+    old: &StagingOwnerRecord,
+    waiting: &crate::StreamPutFinalizeStorageSnapshot,
+    operation: Operation,
+) -> (MetadataCommandEnvelope, ContextualCommand) {
+    let command = command(f, old, operation);
+    let node = f.node(NodeId::new(4));
+    let pg = node.get_pg(old.subject.object_pg.get()).unwrap();
     let context =
         ContextualCommand::decode_field(command.clone(), &[1, 0, 0], &topology()).unwrap();
     assert_eq!(
@@ -130,7 +140,9 @@ fn install_deletion(
     (command, context)
 }
 
-fn reclaim(command: &MetadataCommandEnvelope) -> Option<&ObjectPayloadReclaimCommand> {
+pub(in super::super::super) fn reclaim(
+    command: &MetadataCommandEnvelope,
+) -> Option<&ObjectPayloadReclaimCommand> {
     match command.payload() {
         MetadataCommandPayload::DeleteObjectVersion(c) => match &c.target {
             DeleteObjectVersionTarget::Live { payload, .. } => Some(payload),
@@ -154,7 +166,11 @@ pub(super) fn waiting_owners(f: &Mixed) -> Vec<StagingOwnerRecord> {
         .collect()
 }
 
-fn assert_handoff(f: &Mixed, old: &StagingOwnerRecord, command: &MetadataCommandEnvelope) {
+pub(in super::super::super) fn assert_handoff(
+    f: &Mixed,
+    old: &StagingOwnerRecord,
+    command: &MetadataCommandEnvelope,
+) {
     let mut retained = old.clone();
     if reclaim(command).is_some() {
         retained.lifecycle = StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);

@@ -16,6 +16,7 @@ use retirement::StreamPutTerminal;
 
 #[path = "complete_stream_put_remote_terminal.rs"]
 mod remote_terminal;
+pub(in crate::node_runtime) use remote_terminal::RemoteStreamPutFinishFailure;
 use remote_terminal::RemoteStreamPutTerminal;
 
 #[must_use]

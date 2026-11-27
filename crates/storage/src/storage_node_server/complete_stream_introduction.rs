@@ -1,0 +1,248 @@
+// Copyright The Argmin Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Read-only capture parked under one admitted primary-session guard before reply.
+//! No independently supplied context, install callback or live selector exists.
+use super::*;
+use crate::node_runtime::payload_placement::PayloadPlacementInput;
+use crate::node_runtime::pg_store::{ParkedStreamIntroduction, PgStore, StreamIntroductionError};
+use crate::storage_rpc::StorageRpcPayloadError;
+use crate::storage_rpc::{
+    complete_settled_prefix::topology_digest, complete_stream_introduction as wire,
+};
+use crate::types::AdmittedRouteEffectFence;
+#[path = "complete_stream_introduction_install.rs"]
+mod installation;
+pub(in crate::node_runtime) use installation::RemoteStreamIntroductionInstallationAuthority;
+
+#[cfg(test)]
+#[path = "complete_stream_introduction_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+thread_local! { static LOSE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(super) fn test_lose_reply(response: &StorageRpcFrame) -> bool {
+    matches!(
+        response.kind,
+        StorageRpcMessageKind::StagingStreamIntroductionPrepare
+            | StorageRpcMessageKind::StagingStreamIntroductionInstall
+    ) && LOSE_REPLY.with(|s| s.replace(false))
+}
+#[cfg(test)]
+impl StorageNodeServer {
+    pub(in crate::node_runtime) fn test_lose_stream_introduction_reply() {
+        LOSE_REPLY.with(|s| s.set(true));
+    }
+}
+
+pub(in crate::node_runtime) struct RemoteStreamIntroductionAuthority<'a> {
+    handler: &'a StorageNodeConnectionHandler,
+    session: &'a StorageNodeSession,
+    _admission: &'a StorageNodeRouteAdmissionPermit,
+    store: &'a PgStore,
+    request: &'a wire::Request,
+    binding: StorageNodeMetadataCommandLockBinding,
+    fence: AdmittedRouteEffectFence,
+    deadline: Instant,
+}
+impl RemoteStreamIntroductionAuthority<'_> {
+    pub(in crate::node_runtime) fn require_capture(&self, pg: &PgStore) -> Result<(), StoreError> {
+        if !std::ptr::eq(pg, self.store)
+            || pg.pg_id() != self.request.route.pg.get()
+            || !holds_original_primary(self.handler, self.session, self.binding)
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "remote stream introduction original store/section",
+            });
+        }
+        self.fence.require_valid_for(self.request.route.epoch)?;
+        if Instant::now() >= self.deadline {
+            return Err(StoreError::OperationDeadlineExceeded {
+                context: "remote stream introduction captured cutoff",
+            });
+        }
+        Ok(())
+    }
+    pub(in crate::node_runtime) fn request(&self) -> &wire::Request {
+        self.request
+    }
+    pub(in crate::node_runtime) fn topology(&self) -> &crate::PgTopology {
+        self.handler.node.pg_topology()
+    }
+    pub(in crate::node_runtime) fn placement(&self) -> PayloadPlacementInput<'_> {
+        PayloadPlacementInput::from_server_config(&self.handler.config)
+    }
+    pub(in crate::node_runtime) fn fence(&self) -> AdmittedRouteEffectFence {
+        self.fence
+    }
+    pub(in crate::node_runtime) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub(in crate::node_runtime) fn section_identity(&self) -> Arc<()> {
+        Arc::clone(
+            &self.session.metadata_command_guards[&self.binding.pg_id].preparation_section_identity,
+        )
+    }
+}
+fn holds_original_primary(
+    handler: &StorageNodeConnectionHandler,
+    session: &StorageNodeSession,
+    binding: StorageNodeMetadataCommandLockBinding,
+) -> bool {
+    Arc::ptr_eq(&handler.node, &session.node)
+        && session
+            .metadata_command_guards
+            .get(&binding.pg_id)
+            .is_some_and(|held| {
+                held.binding == binding
+                    && !held._guard.released
+                    && Arc::ptr_eq(
+                        &held._guard.locks.state,
+                        &handler.metadata_command_locks.state,
+                    )
+            })
+}
+fn capture_error(error: StreamIntroductionError) -> StorageRpcErrorResponse {
+    match error {
+        StreamIntroductionError::Store(error) => store_error_response(error),
+        error => StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::MetadataCommandContention,
+            message: error.to_string(),
+        },
+    }
+}
+impl StorageNodeConnectionHandler {
+    fn park_stream_introduction(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        request: &wire::Request,
+        #[cfg(test)] mut hook: impl FnMut(&'static str),
+    ) -> Result<Vec<u8>, StorageRpcErrorResponse> {
+        let started = Instant::now();
+        let route_fence =
+            StorageNodeRouteFence::current(&self.config, self.current_route_map_lease());
+        self.validate_active_admission(admission, "stream introduction capture")?;
+        let route = request.route;
+        self.validate_pg_route(route.node, route.epoch, route.pg)?;
+        self.validate_primary_pg(route.pg, "stream introduction capture")?;
+        if route.topology != topology_digest(self.node.pg_topology()) {
+            return Err(StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::PayloadDecode,
+                message: "stream introduction topology".into(),
+            });
+        }
+        let binding = StorageNodeMetadataCommandLockBinding {
+            pg_id: route.pg,
+            cluster_epoch: route.epoch,
+            authority: StorageNodeMetadataCommandLockAuthority::CurrentPrimary,
+        };
+        if !holds_original_primary(self, session, binding) {
+            return Err(StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::MetadataCommandContention,
+                message: "stream introduction requires original held primary section".into(),
+            });
+        }
+        let held = session
+            .metadata_command_guards
+            .get(&route.pg)
+            .expect("validated section");
+        if held.stream_introduction.borrow().is_some() {
+            return Err(StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::MetadataCommandContention,
+                message: "stream introduction preparation already claimed".into(),
+            });
+        }
+        let cutoff = route.deadline.portable_wall_valid_until_ms;
+        let fence = route_fence
+            .intersect_effect_fence(AdmittedRouteEffectFence::bind_portable(
+                route.epoch,
+                cutoff,
+                cutoff,
+            ))
+            .map_err(store_error_response)?;
+        fence
+            .require_valid_for(route.epoch)
+            .map_err(store_error_response)?;
+        let mut deadline = route.deadline.local_deadline().min(
+            started
+                .checked_add(storage_node_rpc_io_timeout(self.rpc_auth.as_deref()))
+                .unwrap_or(started),
+        );
+        if let Some(cutoff) = route_fence.local_valid_until_monotonic_ms {
+            deadline = deadline.min(
+                Instant::now()
+                    .checked_add(Duration::from_millis(
+                        cutoff.saturating_sub(crate::clock::monotonic_time_millis()),
+                    ))
+                    .unwrap_or(started),
+            );
+        }
+        #[cfg(test)]
+        hook("before store");
+        let captured = {
+            let pg = self
+                .node
+                .get_pg_until(route.pg.get(), deadline)
+                .map_err(store_error_response)?;
+            let authority = RemoteStreamIntroductionAuthority {
+                handler: self,
+                session,
+                _admission: admission,
+                store: &pg,
+                request,
+                binding,
+                fence,
+                deadline,
+            };
+            ParkedStreamIntroduction::capture(
+                &authority,
+                &pg,
+                #[cfg(test)]
+                &mut hook,
+            )
+            .map_err(capture_error)?
+        };
+        #[cfg(test)]
+        hook("before parking");
+        let captured = Box::new(captured);
+        let response = captured.response().to_vec();
+        #[cfg(test)]
+        hook("after response materialization");
+        // Materialization can outlive receiver-local authority even when the
+        // portable cutoff is still valid. Check after all allocations, beside
+        // parking, so neither the owner nor a success escapes after expiry.
+        captured.require_valid().map_err(store_error_response)?;
+        // Same synchronous handler, same held guard: there is no reconnect,
+        // second claim or detached preparation identity between capture and park.
+        *held.stream_introduction.borrow_mut() = Some(captured);
+        Ok(response)
+    }
+    pub(super) fn staging_stream_introduction_dispatch(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, StorageRpcPayloadError> {
+        #[cfg(test)]
+        if self.complete_log_operations {
+            let action = || -> Result<Vec<u8>, StorageRpcErrorResponse> {
+                let request = wire::decode_request(bytes).map_err(|e| StorageRpcErrorResponse {
+                    code: StorageRpcErrorCode::PayloadDecode,
+                    message: e.to_string(),
+                })?;
+                self.park_stream_introduction(session, admission, &request, |_| {})
+            };
+            return match action() {
+                Ok(bytes) => Ok(encode_storage_rpc_success_response(&bytes)),
+                Err(error) => encode_storage_rpc_error_response(&error),
+            };
+        }
+        let _ = (session, admission, bytes);
+        encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::UnsupportedOperation,
+            message: "staging stream introduction is not activated".into(),
+        })
+    }
+}

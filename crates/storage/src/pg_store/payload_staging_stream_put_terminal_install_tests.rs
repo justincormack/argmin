@@ -39,7 +39,7 @@ mod publication;
 mod reinspection;
 
 #[path = "payload_staging_stream_put_contender_tests.rs"]
-mod contender;
+pub(super) mod contender;
 
 fn retained(f: &Setup, owner: &StagingOwnerRecord) {
     for member in 0..5 {

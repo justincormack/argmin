@@ -218,7 +218,7 @@ pub(super) fn apply(pg: &PgStore, command: &MetadataCommandEnvelope) -> Result<(
     apply_in_open_transaction(pg, &topology(), &decoded)
 }
 
-fn payload(envelope: &MetadataCommandEnvelope) -> &CommitStreamPartCommand {
+pub(super) fn payload(envelope: &MetadataCommandEnvelope) -> &CommitStreamPartCommand {
     let MetadataCommandPayload::CommitStreamPart(command) = envelope.payload() else {
         unreachable!()
     };

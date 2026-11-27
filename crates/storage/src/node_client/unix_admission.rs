@@ -581,13 +581,19 @@ pub(crate) fn storage_rpc_admission_class(
         | StorageRpcMessageKind::StagingDirectPrepare
         | StorageRpcMessageKind::StagingDirectInstall
         | StorageRpcMessageKind::StagingDirectIntroductionPrepare
+        | StorageRpcMessageKind::StagingStreamIntroductionPrepare
+        | StorageRpcMessageKind::StagingStreamIntroductionInstall
         | StorageRpcMessageKind::StagingDirectIntroductionInstall
         | StorageRpcMessageKind::StagingAbandonedPartPrepare
         | StorageRpcMessageKind::StagingAbandonedPartInstall
         | StorageRpcMessageKind::StagingStreamPutSnapshot
+        | StorageRpcMessageKind::StagingStreamPartSnapshot
+        | StorageRpcMessageKind::StagingStreamPartPrepare
+        | StorageRpcMessageKind::StagingStreamPartInstall
         | StorageRpcMessageKind::StagingStreamPutPrepare
         | StorageRpcMessageKind::StagingStreamPutInstall
         | StorageRpcMessageKind::StagingStreamPutContender
+        | StorageRpcMessageKind::StagingStreamPartContender
         | StorageRpcMessageKind::ShardRepairWrite
         | StorageRpcMessageKind::ShardAckRecord
         | StorageRpcMessageKind::ShardAckValidate
@@ -1270,12 +1276,18 @@ mod tests {
     #[test]
     fn shard_write_uses_progress_admission_class() {
         for kind in [
+            StorageRpcMessageKind::StagingStreamIntroductionPrepare,
+            StorageRpcMessageKind::StagingStreamIntroductionInstall,
             StorageRpcMessageKind::StagingAbandonedPartPrepare,
             StorageRpcMessageKind::StagingAbandonedPartInstall,
             StorageRpcMessageKind::StagingStreamPutSnapshot,
+            StorageRpcMessageKind::StagingStreamPartSnapshot,
+            StorageRpcMessageKind::StagingStreamPartPrepare,
+            StorageRpcMessageKind::StagingStreamPartInstall,
             StorageRpcMessageKind::StagingStreamPutPrepare,
             StorageRpcMessageKind::StagingStreamPutInstall,
             StorageRpcMessageKind::StagingStreamPutContender,
+            StorageRpcMessageKind::StagingStreamPartContender,
         ] {
             assert_eq!(
                 storage_rpc_admission_class(kind),

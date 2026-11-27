@@ -6,7 +6,10 @@ use super::*;
 use crate::metadata_command::MetadataCommandEnvelope;
 use crate::node_runtime::pg_store::TerminalReservationObservation;
 
-fn command(f: &Setup, owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
+pub(in super::super::super) fn command(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+) -> MetadataCommandEnvelope {
     let id = next(f).id();
     let pg = f
         .map
@@ -94,7 +97,7 @@ fn reservations(
     )
 }
 
-fn assert_closed(f: &Setup, owner: &StagingOwnerRecord) {
+pub(in super::super::super) fn assert_closed(f: &Setup, owner: &StagingOwnerRecord) {
     for member in 0..5 {
         let pg = f
             .map

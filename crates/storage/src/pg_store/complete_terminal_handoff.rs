@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::node_runtime::pg_store::payload_staging::{TerminalSlotWork, TerminalWorkObservation};
+pub(crate) use window::StreamPartRequestCustody;
 pub(in crate::node_runtime) use window::{
     DirectIntroductionFilePreparation, DirectStagingFileFailure,
 };
@@ -21,9 +22,14 @@ pub(in crate::node_runtime) use window::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use window::{
-    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
-    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
-    StreamPutTerminalPreparation,
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation, StreamPutSnapshotPreparation, StreamPutStagingSnapshot,
+    StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
+    StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
+};
+pub(in crate::node_runtime) use window::{
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
 };
 
 #[path = "complete_direct_outcome.rs"]
@@ -67,6 +73,78 @@ pub(in crate::node_runtime) struct CompleteTerminalHandoff<'route> {
 pub(in crate::node_runtime) struct TerminalHandoffFailure<'route> {
     owner: Box<CompleteFanoutSender<'route>>,
     error: FanoutError,
+}
+
+impl CompletePublicationSender {
+    pub(in crate::node_runtime::pg_store) fn remote_stream_introduction_terminal<'route>(
+        transfer: crate::node_runtime::pg_store::payload_staging::RemoteStreamIntroductionTerminalTransfer<'route>,
+    ) -> Result<CompleteTerminalHandoff<'route>, (
+        Box<crate::node_runtime::pg_store::payload_staging::RemoteStreamIntroductionTerminalTransfer<'route>>,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    )>{
+        let checked = (|| {
+            let (sender, route) = transfer.parts();
+            sender.require_cohort_subject(route)?;
+            require_cohort_completion(route, sender)?;
+            terminal_work_for_handoff(route, sender)
+        })();
+        let (work, slot_work) = match checked {
+            Ok(work) => work,
+            Err(error) => {
+                return Err((
+                    Box::new(transfer),
+                    crate::node_runtime::pg_store::StagingWindowConfirmationError::Window(
+                        error.to_string(),
+                    ),
+                ))
+            }
+        };
+        let (sender, route) = transfer.into_parts();
+        Ok(CompleteTerminalHandoff::from_confirmed_owner(
+            CompleteFanoutSender { sender, route },
+            work,
+            slot_work,
+        ))
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_introduction_terminal<'section, 'route>(
+        transfer: crate::node_runtime::pg_store::payload_staging::StreamIntroductionTerminalTransfer<'section, 'route>,
+    ) -> Result<
+        CompleteTerminalHandoff<'route>,
+        (
+            Box<
+                crate::node_runtime::pg_store::payload_staging::StreamIntroductionTerminalTransfer<
+                    'section,
+                    'route,
+                >,
+            >,
+            crate::node_runtime::pg_store::StagingWindowConfirmationError,
+        ),
+    > {
+        let checked = (|| {
+            let (sender, route) = transfer.parts();
+            sender.require_cohort_subject(route)?;
+            require_cohort_completion(route, sender)?;
+            terminal_work_for_handoff(route, sender)
+        })();
+        let (work, slot_work) = match checked {
+            Ok(work) => work,
+            Err(error) => {
+                return Err((
+                    Box::new(transfer),
+                    crate::node_runtime::pg_store::StagingWindowConfirmationError::Window(
+                        error.to_string(),
+                    ),
+                ))
+            }
+        };
+        let (sender, route) = transfer.into_parts();
+        Ok(CompleteTerminalHandoff::from_confirmed_owner(
+            CompleteFanoutSender { sender, route },
+            work,
+            slot_work,
+        ))
+    }
 }
 
 impl<'route> CompleteFanoutSender<'route> {

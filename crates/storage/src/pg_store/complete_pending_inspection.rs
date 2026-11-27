@@ -8,6 +8,7 @@
 use super::*;
 use crate::PgTopology;
 use payload_staging::ContextualCommand;
+pub(crate) use transport::StreamPartRequestCustody;
 pub(in crate::node_runtime) use transport::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
@@ -39,9 +40,14 @@ pub(in crate::node_runtime) use transport::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use transport::{
-    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
-    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
-    StreamPutTerminalPreparation,
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation, StreamPutSnapshotPreparation, StreamPutStagingSnapshot,
+    StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
+    StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
+};
+pub(in crate::node_runtime) use transport::{
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
 };
 
 #[path = "payload_staging_remote_part_preparation.rs"]

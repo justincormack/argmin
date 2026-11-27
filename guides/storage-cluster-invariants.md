@@ -617,7 +617,8 @@ held Active-primary section, including scope and side-index validation, and bind
 the reply to the complete request. It refreshes neither prefix nor authority.
 The finite remote drain now handles quiescent, reservation-only, UploadPart
 creation, object-deletion, standard-object publication, first/replacement part
-publication, whole-MPU completion, ordinary stream-abort and whole-MPU abort contenders,
+publication, whole-MPU completion, ordinary stream-abort, whole-MPU abort and
+source-bound abandoned-finalizer contenders,
 preserving the original section/cutoffs and confirmed or uncertain phases through
 publication, ordered application, exact release and retirement. Other terminal
 families remain rejected before effects. Part creation retains its new session,
@@ -645,12 +646,357 @@ its closed session. Whole-MPU abort retains all published, active and previously
 closed attempt owners, releases only its abort proof and leaves the current
 object and waiting PUT unchanged. Retirement validates retained allocated and
 future windows; it never deletes payload or cleanup owners. Source-bearing
-abandonment stays gated.
+finalizer cleanup retains the authenticated abandoned command through application,
+release and retirement. It releases only that source's finalization proof, not
+the waiting stream's proof or a previously published finalizer's proof. Unpublished
+attempts retain closed cleanup ownership; published parts retain their selected
+references plus the additional abandoned-proof obligation. Retirement revalidates
+that exact source-bound custody, including empty cleanup manifests. This drain
+consumes an already-pending cleanup; it does not itself authorize abandonment or
+delete physical payload.
 Both successful
 draining and failed
 post-drain reinspection expose only a reinspection transition, not capture of a
-successor. Broader remote drain coverage and outer request-loop integration remain
-open; live dispatch stays disabled.
+successor. The remote request driver composes these into one consuming outer
+advance: drain at most one contender and yield, then require winner reinspection
+before the logical callback or terminal preparation. A successor cannot bypass
+that barrier. Uncertain/accepted own commands retain their exact phase and logical
+response value; only authoritative nonacceptance permits a fresh decision. Every
+advance/retry uses the original cutoffs and primary session, without reconnect or
+hidden retry on Drop. UploadPart terminal publication and coordinated live
+integration remain open; live dispatch stays disabled.
+
+Candidate embedded UploadPart finalization starts with consuming read-only capture
+under the original primary section. One object-PG snapshot validates the confirmed
+prefix, exact owner/window, enclosing upload, session, part-generation reservation
+and high-water fence. The session cursor must equal the unused future window start;
+an allocated but unpublished segment prevents finalization. Exact staged and
+displaced part manifests stay private beside custody and immutable cutoffs. Only
+logical checksum, encryption mode, size and CRC facts are exposed. Failure returns
+the original window and Drop has no cleanup effects. Capture neither acquires a
+finalization proof nor commits MPU encryption or publishes metadata. Later terminal
+construction must revalidate these facts atomically; capture is not write authority.
+
+Candidate embedded UploadPart terminal preparation now performs that read-only
+revalidation under the original primary section. It builds the exact part and
+staged/displaced manifests, incrementing the predecessor generation with checked
+overflow and taking Last-Modified from storage. Payload generation and placement
+are retained facts, and MPU encryption is unchanged. Its finalization proof is
+subject-checked comparison input, not acquired bucket authority. The existing
+request owner remains responsible for the reservation: the prepared holder has
+no installation, publication, release or detached command entry. Failure returns the
+snapshot and Drop performs no effects. Preparation shares part application's
+read-only owner/manifest validation, including replacement ownership.
+
+The candidate request-bound preparation additionally borrows an owning UploadPart
+finalization scope. The admitted multipart route acquires the canonical bucket
+reservation before object-PG serialization. The scope binds upload/session/part,
+original admission and captured effect fence; preparation retains an exclusive
+borrow, so its command cannot outlive the scope or coexist with a second binding
+of that reservation. A read-only preparation may be discarded and retried while
+the scope remains live and no acceptance was observed. The request-bound holder
+alone may install through the existing complete-slot transaction, which rechecks
+the exact retained snapshot and command identity and intersects window,
+reservation and operation cutoffs at SQL mutation. Its private custody history
+records uncertainty before the effect-capable call. Normal return releases only
+an authoritatively unaccepted proof, with release failure taking precedence over
+the request error and no hidden Drop retry; unwind makes the same decision.
+Uncertain/installed custody survives return and unwind, cannot regress after a
+retry failure and prevents fresh scope rebinding. Confirmed installation can now
+be consumed into candidate embedded publication while retaining that same borrow,
+snapshot, exact command and immutable cutoff. Marker confirmation precedes
+witness-first application; every member of the captured cohort must confirm before
+terminal handoff. Errors and unwind retain marker/application uncertainty and
+cannot free the finalization proof. The terminal owner releases only the exact
+command proof before retiring the pending slot, retaining release/retirement
+history across lost replies. Selected part references, retained windows and
+durable release obligations survive slot retirement. Drop does not retry effects
+or rearm the request scope. A consuming result now requires that exact command's
+confirmed release and retirement, projects its storage-generated part timestamp
+without reloading mutable metadata, and preserves the caller's non-Clone logical
+value. The embedded finish driver makes one finite pass through installation,
+marker, witness/primary/remaining replicas, release, retirement and result. Its
+failure retains the exclusive scope borrow, value and exact failing phase; retry
+skips confirmed work without renewing authority or adopting a contender. Remote
+equivalents, outer request/reinspection integration and live dispatch remain open.
+The candidate UploadPart snapshot wire codec binds the complete request digest,
+session, provisional MPU, part generation and previous-part identity. It is only
+comparison evidence. The candidate admitted receiver now validates the durable
+owner/window, issuer, session/MPU and exact settled prefix under a held current-
+primary section and one read snapshot. It requires this server's Active admission,
+bounds PG waiting/cold validation by the intersected client/server cutoffs and
+rechecks authority after read-snapshot teardown. Unix/TLS tests select this
+read-only receiver; live dispatch remains unsupported. The consuming candidate
+sender now retains the original confirmed window, exact remote session identity,
+prefix and immutable cutoff. It validates descriptor-bound UploadPart/MPU input
+before transport and checks the correlated reply before exposing logical
+finalization facts. Every error returns the original owner, including malformed,
+lost or closed replies; retries cannot reconnect or renew authority. Snapshot and
+request bytes remain private beside custody. Drop performs no cleanup. Remote
+request-bound terminal preparation and finish integration remain open.
+The candidate terminal-preparation codec now carries the original snapshot
+request/digest, size/CRC, optional checksum and exact finalization proof without
+duplicating the upload/session subject or accepting caller timestamps. It checks
+description consistency only. The candidate admitted receiver now reloads and
+compares the exact snapshot under the original current-primary section, validates
+proof correspondence and derives the terminal command with storage-selected
+position and timestamp. It retains request/command SHA-256 in that section only
+after snapshot teardown and final authority checks; failure leaves the previous
+identity unchanged. Preparation performs no durable mutation. Installation must
+require this identity and rederive the facts. The owning sender must still
+preserve the exclusive finalization-reservation borrow and its admission. The
+consuming remote sender now binds that borrow to the exact original admission,
+then retains it through both prepared-command success and owning retry failures.
+It requires the original session, immutable cutoff and exact command/snapshot
+correspondence; invalid successful replies close the parked session. Remote
+preparations cannot use embedded installation. The future remote installation
+must require the receiver's preparation identity as well as revalidated facts.
+Candidate installation framing now retains the original preparation and exact
+command bytes, with a positive confirmation bound to the complete request digest.
+This codec does not grant installation authority. The test-selected installation
+receiver now requires its Active primary admission and held section, original
+client/server/work cutoffs, and the exact retained preparation/command identity
+(or exact durable pending-command evidence on retry). It rederives all mutable
+session/MPU/owner/window/part facts inside the pending-slot transaction, including
+on exact retry, and validates scope and side indexes. Confirmation follows commit;
+failure or reply loss does not authorize frontend cleanup. This step does not
+apply the terminal command or release the finalization proof. The candidate
+installation sender now retains the exclusive scope borrow, original session,
+preparation and command. It marks scope and command uncertainty before dispatch;
+only proven non-dispatch restores prior history, and cannot erase an earlier
+uncertain outcome. Exact confirmation records non-regressing installation and
+enables the consuming publication handoff. Reconnect and renewed deadlines are
+rejected. Scope exit releases only authoritatively unaccepted proofs; Drop does
+not clean up uncertain/installed payloads. Candidate remote publication now
+retains that exclusive borrow through marker and witness-first remote member
+confirmation. It validates the original session and rechecks finalization
+authority after bounded session acquisition. The primary session stays borrowed
+through replica replies; replica reconnect never authorizes primary replacement.
+Per-effect uncertainty and confirmed history survive retry failures. Remote
+custody cannot use the embedded terminal handoff. Embedded witnesses and later
+replicas now use targets derived from the captured cohort and original remote
+session; the target holds that session borrow through local confirmation.
+Finalization authority is rechecked after target acquisition. Crossed, remote or
+primary node selections cannot become embedded targets. Uncertain local apply
+retains the finalization proof and blocks dependent application. Confirmed
+all-member application now consumes into a remote terminal retaining the same
+exclusive borrow and primary-session identity. It releases the exact command's
+finalization proof through the historical bucket route while holding that
+object-primary session, then retires the slot only after release confirmation.
+Both authorities are rechecked after bounded session acquisition. Lost replies
+retain uncertainty; neither terminal nor request-scope Drop retries release.
+Closed/reopened sessions cannot resume effects. Confirmed custody now consumes
+into the exact command-derived UploadPart result without an RPC or mutable part
+lookup. The finite finish driver retains its logical value and failing phase,
+skips confirmed work on consuming retry and never reconnects or renews authority.
+Terminal preflight reports the next unfinished release, retirement or result
+stage. Outer request/reinspection integration and live selection remain open.
+For embedded UploadPart, only authoritatively unaccepted terminal work can now
+consume into reinspection. That holder retains the exclusive finalization
+binding, original window and cutoffs, refreshes the settled prefix, and compares
+the full original session/MPU and part payload generation before exposing new
+logical facts. Rebuilt commands use the same proof; reinspection and preparation
+failures retain its borrow. Uncertain or installed work cannot discard its
+command through this path. Remote reinspection now refreshes through the original
+Unix/TLS primary session, rechecks finalization authority after waits, and reuses
+that exclusive binding for preparation. Reconnect and deadline renewal remain
+forbidden. Embedded contender capture now retains one exact complete pending
+slot (or validated absence) beside the waiting UploadPart and its exclusive
+finalizer binding. It validates the durable session, MPU, generation and owner
+without refreshing the waiting prefix; damaged scope or side indexes fail
+closed. Capture is read-only and exposes neither detached pending evidence nor
+effect authority. A consuming embedded drain admits the existing quiescent,
+reservation-only, UploadPart-creation, standard-object-publication,
+first/replacement-part-publication, object-deletion, MPU-completion, ordinary
+stream-abort, whole-MPU-abort and source-bound abandoned-finalizer
+terminal-work classes, retaining the
+exact command through publication,
+witness-first application and retirement, and never releases the waiting
+UploadPart's finalization proof. Reservation-only work releases only the captured
+contender's proof after all-member apply and before slot retirement. Release
+failure or reply loss retains terminal custody; confirmed release is skipped on
+retry. The original captured cutoff bounds release as well as publication.
+UploadPart creation similarly releases only the new session's creation proof;
+retirement requires its exact durable owner/window/resource custody and generation
+high-water fence to survive independently of the waiting finalizer. It does not
+require ephemeral session/reservation rows to remain unchanged across later
+lifecycle transitions.
+Direct PUT and streamed-PUT publication use their existing selected-owner and
+displaced-reclaim retirement checks. They release only the contender's command
+proof; the waiting MPU/session and finalizer remain independent, including when
+the contender overwrites a multipart object. No payload is deleted by this drain.
+Part publication similarly retains the exact selected part owner and any
+displaced owner's windows/resources. Reinspection must observe the new part and
+displacement manifest when the contender replaced the waiting target; publication
+of another part does not change that target's command payload.
+Object deletion and delete-marker publication similarly release only their own
+command proof. Retirement checks exact reclaim ownership when payload is
+displaced; numbered-marker application leaves the historical object binding
+unchanged instead. They do not
+terminalize the waiting MPU; reinspection rebuilds its unchanged part payload.
+MPU completion releases only its own command proof and preserves selected,
+omitted, active and displaced cleanup ownership. Completing an independent MPU
+leaves the waiting UploadPart usable; completing the same MPU instead transfers
+its owner to unpublished retirement and removes its ephemeral session. Mandatory
+reinspection then rejects the inactive frontier while retaining the request's
+finalizer borrow. Outer request composition must map that terminal outcome to the
+appropriate S3 error; this candidate handoff does not yet supply that mapping.
+Ordinary stream abort retains its closed owner's windows/resources for later
+cleanup. PUT abort releases its creation proof; UploadPart abort has no command
+proof and skips release entirely. Aborting another session preserves the waiting
+part command. Aborting the waiting session rejects subsequent reinspection while
+retaining cleanup custody and the request-owned finalizer; the MPU itself remains
+in progress. Whole-MPU abort retains every published/active/closed attempt's
+cleanup owner and releases only its own command proof. An independent MPU abort
+preserves the waiting part; aborting its own MPU rejects subsequent reinspection
+while retaining the waiting finalizer until its request scope ends. Source-bound
+abandoned-finalizer cleanup releases only its authenticated source proof, retains
+exact cleanup ownership and preserves any already-published part. The context
+must not release the waiting request's own stable proof identity; such a contender
+is rejected before publication. Another finalizer for the same waiting session
+may close that session, requiring reinspection to reject it without revival while
+the separate request-owned finalizer remains held.
+Success returns reinspection-only custody; its
+failure type also permits only reinspection retry, so a successor cannot become
+a second drain. Candidate remote UploadPart capture now uses the original held
+primary session and immutable deadline, retaining the exclusive finalizer and
+original prefix. It validates the waiting session/upload/generation/window and
+the complete pending slot, without refreshing authority or performing effects.
+Malformed replies return the same owning retry holder. Candidate remote drain
+now handles quiescent, reservation-only, UploadPart-creation, object deletion,
+multipart completion, ordinary/whole-MPU abort and part/standard-object publication contenders through
+the original held session, with witness-first finite-cohort apply, the contender's
+own proof release and exact slot retirement. Failed phases retain their observations; confirmed
+effects are skipped on retry. Success, including an absent slot, returns only
+reinspection authority. UploadPart creation retains the new session's exact
+owner/window, generation responsibility and release-due creation resource before
+retirement; its ephemeral creation proof is released independently of the waiting
+request's finalizer. Same-part and different-part attempts preserve the waiting
+session and MPU, and mandatory reinspection rebuilds with the original finalizer.
+Direct PUT and streamed-PUT publication preserve the waiting part while retaining
+the winner's exact object references and displaced standard/multipart reclaim
+ownership; retirement fails closed if any of that custody is missing. The waiting
+part must be reinspected before another contender or terminal preparation.
+First/replacement part publication preserves selected and displaced owners,
+including empty displaced parts. Same-part winners must be loaded by reinspection
+before rebuilding the waiting terminal; different-part publication does not
+change its manifest. A contender may not release the waiting finalizer. If an
+independently authorized finalizer publishes the same session, subsequent
+reinspection rejects the closed session without reviving it or releasing the
+waiting request's proof.
+Object deletion and null-marker displacement retain exact standard/multipart
+reclaim ownership before slot retirement without changing the waiting part.
+Numbered markers retain the old live version's object ownership instead of
+creating reclaim work. Deletion releases only its own proof; reinspection keeps
+the waiting part's original finalizer and payload.
+Multipart completion preserves exact selected-object, omitted-part, active-attempt
+and displaced-object custody before retirement. An independent MPU leaves the
+waiting part usable; completion of its own MPU closes the waiting session and
+retains its unpublished cleanup owner. Reinspection must reject that inactive
+frontier without releasing the waiting request's separate finalizer. This is
+metadata-custody validation, not physical cleanup or payload-readback evidence.
+Ordinary remote stream abort retains the closed owner's exact windows/resources.
+PUT abort releases only its creation proof; UploadPart abort sends no release RPC
+and does not mutate bucket reservations. Aborting the waiting session leaves its
+MPU in progress but rejects reinspection without reviving the session or releasing
+the request's finalizer. Missing unused-window custody blocks slot retirement.
+Whole-MPU abort preserves every published/active/closed attempt's retained cleanup
+windows and releases only its own abort proof. It leaves the current object and
+its retained owner unchanged. An independent MPU abort leaves the waiting part
+usable; aborting its own MPU rejects reinspection without reviving the session or
+releasing its separate request-owned finalizer. Missing allocated or unused
+windows prevent retirement, including those of previously closed attempts.
+Remote source-bound abandonment retains the authenticated source's exact finalizer
+obligation on every replica before releasing it. Published parts retain their
+selected references; unpublished attempts close into cleanup custody. The waiting
+request's separate finalizer remains held. A source that aliases that proof is
+rejected before publication. Cleanup of the waiting attempt prevents revival on
+reinspection. Missing or source-crossed owner/window/proof custody blocks slot
+retirement, including empty unpublished and already-published attempts.
+The candidate embedded outer request owner advances one contender or its own
+terminal publication at a time, retaining the exclusive finalizer and original
+cutoffs. A drained contender always yields to winner reinspection; even a failed
+reinspection cannot authorize draining its successor. Definitively unaccepted
+installation may discard the logical decision and reprepare. Uncertain or later
+phases retain the original command/value and retry only their unfinished work.
+The remote outer owner preserves the same one-contender/reinspection boundary,
+using only the original held primary session and cutoff. Failed preparation
+retains its exact request and logical value; uncertain installation and later
+phases retain command/value custody. Explicit retry never renews authority or
+reconnects, and only definitive non-acceptance permits a fresh decision.
+Coordinated live integration remains a separate step.
+Terminal-preparation dispatch is selected only by tests, not live publishers.
+
+Fresh stream-session introduction has a separate read-only embedded candidate.
+Its private authority binds the held active-primary section to the actual PG
+store. A single snapshot validates the PUT/UploadPart precondition and builds
+the complete command plus initial retained window, deriving generation, issuer,
+placement, command position and timestamp in storage. The returned holder keeps
+the submission and immutable cutoffs private and borrows the section. Owning
+installation now uses that same section and actual store, bounding PG acquisition
+and the final SQLite effect by the captured deadline/fence. Its acceptance history
+never resets after uncertainty or confirmed installation; Drop performs no cleanup.
+Installation alone does not apply a session/owner. Confirmed installation can now
+consume itself into a publication holder that retains the original section,
+cohort, command and both cutoffs. Marker confirmation precedes witness apply,
+then primary apply, then the remaining original replicas. Partial apply and lost
+confirmations retain per-member history; exact retries cannot renew authority or
+recreate fresh installation custody. All-member completion is only a scalar
+observation: it cannot release a proof, retire the pending slot or authorize
+physical writes. Creation applies the exact session, generation reservation and
+retained initial window atomically on each replica, preserving PUT's live creation
+proof versus UploadPart's release-due creation proof. Frontend proof custody,
+terminal handoff and the remote mirror are separate gates. The embedded candidate
+now has an exact-request creation scope acquired before object-PG serialization.
+It releases only definitively unaccepted proofs; uncertain/confirmed installation
+prevents frontend release, including during unwind. All-member publication can
+consume itself into a terminal wrapper borrowing the original section and cutoffs.
+PUT keeps its live session proof; UploadPart must confirm its exact creation-proof
+release before retiring the slot. Lost replies retain retry custody, and retirement
+preserves the session, generation and cleanup window/resources. The wrapper has
+no cleanup-on-Drop. Confirmed retirement can now consume the wrapper into exact
+primary/witness window confirmation while retaining the original section and
+cutoffs. The confirmed wrapper consumes into the existing stream allocator on
+that same section, not directly into physical-write permission. Failed
+confirmation preserves the terminal owner; no detachable descriptor or refreshed
+deadline is exposed. The remote mirror remains required before live selection:
+its bounded logical preparation carrier now feeds a shared admitted read-only
+capture algorithm. The receiver parks one exact preparation under the original
+Active-primary session guard before replying. The owning sender retains that
+session's identity, request/reply, validated complete command and original
+shortened bounds; malformed successful replies invalidate the session. A second
+claim cannot replace the preparation, and reconnect cannot revive its sender.
+The test-gated preparation RPC does not install or apply commands. Its candidate
+installation continuation now consumes the sender preparation and installs only
+the exact owner parked in that same primary session. A fixed-size digest ticket
+cannot reconstruct a missing preparation or renew its deadlines. Receiver and
+sender histories preserve uncertainty and never regress confirmed installation;
+the original fence/work cutoff reaches SQLite. This writes only the pending slot
+and side indexes, not session/owner creation or payloads. Confirmed installation
+can now consume into candidate remote publication/apply, retaining its original
+primary section and immutable bounds across the existing RPCs. Exact admitted
+cohort members apply witness-first, then primary, then trailing replicas;
+unconfirmed replies cannot advance that ordering. Embedded replicas retain the
+same primary session through confirmation, and remote endpoints cannot fall back
+to local shadows. Apply creates matching session/generation/owner state, but
+cohort observation and Drop do not release creation proofs or retire the slot.
+The candidate remote request entry now binds its original frontend admission and
+creation proof to that owning installation history. Preparation alone leaves
+release with the frontend; installation arms uncertainty before transport or
+unwind. Later NotSent or rejection cannot erase earlier uncertainty, and confirmed
+publication leaves frontend custody Installed. Uncertain/installed scope exit
+cannot release the proof. All-member remote publication can now consume into
+closed terminal release/retirement on that original held session. PUT retains
+its Live creation proof; UploadPart releases only its distinct creation proof
+before exact slot retirement. Unconfirmed replies retain progress, confirmed
+retries skip effects, and reconnect/expiry cannot renew authority. Session,
+window and generation ownership survive slot removal. Consuming remote window
+handoff now requires confirmed retirement and exact primary/witness evidence,
+retaining the original terminal on failure. First allocation uses the same
+session and immutable cutoff; a reconnected session cannot substitute. Ambiguous
+allocation replies retain non-retryable custody rather than a fresh allocator.
+Physical-file handoff and live introduction selection remain gated. The UploadPart finalizer
+scope does not own its distinct session-creation proof.
 
 Candidate Direct PUT post-write snapshot preparation consumes acknowledged
 physical custody. A private permit binds the original admitted primary domain,

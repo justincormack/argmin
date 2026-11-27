@@ -76,6 +76,27 @@ impl<'route> RemoteStreamPutTerminal<'route> {
 }
 
 impl<'route, T> RemoteStreamPutFinishFailure<'route, T> {
+    /// Only definitive nonacceptance permits discarding the prepared value.
+    /// Uncertain/accepted commands retain the exact phase and value on failure.
+    pub(in crate::node_runtime) fn into_reinspection(
+        self,
+    ) -> Result<StreamPutReinspection<'route>, Self> {
+        match self.phase {
+            Phase::Installation(owner) => match owner.into_reinspection() {
+                Ok(owner) => Ok(owner),
+                Err(owner) => Err(Self {
+                    phase: Phase::Installation(owner),
+                    value: self.value,
+                    error: self.error,
+                }),
+            },
+            phase => Err(Self {
+                phase,
+                value: self.value,
+                error: self.error,
+            }),
+        }
+    }
     pub(in crate::node_runtime) fn error(&self) -> &RemoteStreamPutFinishError {
         &self.error
     }

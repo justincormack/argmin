@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "payload_staging_direct_terminal_command.rs"]
 mod direct_terminal;
+#[path = "payload_staging_stream_part_terminal_command.rs"]
+mod stream_part_terminal;
 #[path = "payload_staging_stream_put_terminal_command.rs"]
 mod stream_put_terminal;
 
@@ -421,6 +423,53 @@ impl StagingWindowConfirmationRequest<'_> {
         .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))
     }
 
+    pub(in crate::node_runtime::pg_store) fn require_stream_part_snapshot_inputs(
+        &self,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<(), StagingWindowConfirmationError> {
+        let invalid = || {
+            StagingWindowConfirmationError::Window(
+                "stream UploadPart snapshot input subject/cursor/codec".into(),
+            )
+        };
+        let (
+            StagingTarget::UploadPart {
+                upload_id,
+                upload_generation,
+                part_number,
+            },
+            crate::types::ExpectedStreamAppendState::UploadPart {
+                session,
+                upload,
+                part_generation_id,
+            },
+        ) = (&self.subject.target, expected)
+        else {
+            return Err(invalid());
+        };
+        if !matches!(&session.target, crate::StreamUploadTarget::UploadPart {
+            upload_id: id, part_number: number,
+        } if id == upload_id && number == part_number)
+            || upload.upload_id != *upload_id
+            || upload.object_generation_id != *upload_generation
+            || upload.bucket != self.subject.bucket
+            || upload.key != self.subject.key
+            || upload.state != crate::UploadState::InProgress
+            || upload.encryption != session.encryption
+            || session.state != crate::StreamUploadState::InProgress
+            || session.session_id != self.subject.id.attempt
+            || session.bucket != self.subject.bucket
+            || session.key != self.subject.key
+            || session.bucket_incarnation_generation != self.subject.bucket_incarnation
+            || *part_generation_id != self.subject.payload_generation
+            || session.next_segment_vid != self.window.start
+            || session.encryption.payload_codec() != self.window.geometry.codec
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub(in crate::node_runtime::pg_store) fn require_stream_put_snapshot_inputs(
         &self,
         expected: &crate::types::ExpectedStreamAppendState,
@@ -503,6 +552,69 @@ impl StagingWindowConfirmationRequest<'_> {
             &self.subject.bucket,
             &self.subject.key,
             &self.subject.id.attempt,
+        )
+        .map_err(|e| invalid(&e.to_string()))
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_part_finalize_snapshot(
+        &self,
+        pg: &PgStore,
+        node: NodeId,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::StreamUploadPartStorageSnapshot, StagingWindowConfirmationError> {
+        let invalid = |why: &str| {
+            StagingWindowConfirmationError::Window(format!(
+                "stream UploadPart finalization snapshot: {why}"
+            ))
+        };
+        let StagingTarget::UploadPart {
+            upload_id,
+            part_number,
+            ..
+        } = &self.subject.target
+        else {
+            return Err(invalid("target"));
+        };
+        let crate::types::ExpectedStreamAppendState::UploadPart {
+            session: captured, ..
+        } = expected
+        else {
+            return Err(invalid("comparison target"));
+        };
+        sql::require_current_window(
+            &pg.conn,
+            self.subject,
+            self.window,
+            self.creation,
+            self.topology,
+        )
+        .map_err(|e| invalid(&e.to_string()))?;
+        if pg.stream_allocation_issuer(node)? != self.subject.issuer {
+            return Err(invalid("issuer"));
+        }
+        let owner = sql::load(&pg.conn, self.subject.object_pg, &self.subject.id.attempt)
+            .map_err(|e| invalid(&e.to_string()))?
+            .ok_or_else(|| invalid("owner"))?;
+        owner
+            .validate(self.topology)
+            .map_err(|e| invalid(&e.to_string()))?;
+        // This validates the complete enclosing upload, its exact generation,
+        // encryption/session lineage, reservation/high-water fence and selected
+        // stream references in the same held read transaction.
+        let session = preparation::validate_session(pg, &owner, expected)
+            .map_err(|e| invalid(&e.to_string()))?;
+        if !captured.has_same_stable_identity(&session)
+            || session.next_segment_vid != self.window.start
+        {
+            return Err(invalid("exact session/cursor"));
+        }
+        crate::node_runtime::client_facade::load_stream_part_finalize_snapshot_from_pg(
+            pg,
+            &self.subject.bucket,
+            &self.subject.key,
+            upload_id,
+            &self.subject.id.attempt,
+            *part_number,
         )
         .map_err(|e| invalid(&e.to_string()))
     }

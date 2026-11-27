@@ -1,10 +1,17 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) use command_log::StreamPartRequestCustody;
 pub(in crate::node_runtime) use command_log::{
-    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
-    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
-    StreamPutTerminalPreparation,
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
+};
+
+pub(in crate::node_runtime) use command_log::{
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation, StreamPutSnapshotPreparation, StreamPutStagingSnapshot,
+    StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
+    StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
 };
 
 pub(in crate::node_runtime) use command_log::{
@@ -20,6 +27,7 @@ pub(in crate::node_runtime) use command_log::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use payload_staging::CapturedStreamAppend;
+pub(in crate::node_runtime) use payload_staging::CapturedStreamPartTerminal;
 pub(in crate::node_runtime) use payload_staging::CapturedStreamPutTerminal;
 /// PgStore — per-PG shard I/O and object metadata, backed by filesystem + SQLite.
 ///
@@ -189,17 +197,32 @@ pub(crate) use payload_staging::CommandContextCodecAuthority;
 #[cfg(test)]
 pub(in crate::node_runtime) use payload_staging::DirectIntroductionInstallation;
 pub(crate) use payload_staging::DirectPutRequestCustody;
+pub(in crate::node_runtime) use payload_staging::ParkedStreamIntroduction;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectPreparationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectSnapshotQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAllocationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAppendQuery;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamIntroductionSubmission;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamPartPreparationQuery;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamPartSnapshotQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamPutPreparationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamPutSnapshotQuery;
+#[cfg(test)]
+pub(in crate::node_runtime) use payload_staging::StreamIntroductionInstallation;
+pub(crate) use payload_staging::StreamIntroductionRequestCustody;
+pub(in crate::node_runtime) use payload_staging::{
+    CapturedStreamIntroduction, StreamIntroductionError,
+};
+pub(in crate::node_runtime) use payload_staging::{
+    RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
+};
 
 pub(in crate::node_runtime) use payload_staging::CapturedDirectIntroductionCore;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectInstallationAttempt;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectIntroductionAttempt;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAppendInstallationAttempt;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamIntroductionAttempt;
+pub(in crate::node_runtime) use payload_staging::RemoteStreamPartInstallationAttempt;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamPutInstallationAttempt;
 pub(in crate::node_runtime) use payload_staging::{
     AbandonedPartCustodyError, AbandonedPartCustodyObservation, StagingWindowConfirmationError,

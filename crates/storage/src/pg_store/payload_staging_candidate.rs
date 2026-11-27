@@ -180,6 +180,19 @@ impl DescribedStagingCommand {
             if descriptor.matches_remote_direct_request(request, self.command.id(), cutoff))
     }
 
+    pub(super) fn matches_remote_stream_request(
+        &self,
+        request: &crate::storage_rpc::complete_stream_introduction::Request,
+        cutoff: u64,
+    ) -> bool {
+        matches!(&self.descriptor, CommandDescriptor::Introduction(descriptor)
+            if descriptor.matches_remote_stream_request(request, self.command.id(), cutoff))
+            && matches!(self.command.payload(), MetadataCommandPayload::CreateStreamUpload(command)
+                if command.matches_request(&request.logical)
+                    && command.cleanup_after == request.cleanup_after
+                    && command.bucket_write_reservation == request.proof)
+    }
+
     /// Compare retained inputs without lending either candidate or allocating
     /// another serialized description. Command position/payload match separately.
     pub(super) fn has_same_context(&self, other: &Self) -> bool {

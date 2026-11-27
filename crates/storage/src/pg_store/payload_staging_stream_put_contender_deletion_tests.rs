@@ -10,7 +10,7 @@ use crate::metadata_command::{
 use crate::node_runtime::pg_store::TerminalReservationObservation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Operation {
+pub(in super::super::super::super) enum Operation {
     Current,
     SpecificNull,
     NullMarker,
@@ -24,7 +24,11 @@ fn setup(multipart: bool) -> (Setup, StagingOwnerRecord) {
     (f, old)
 }
 
-fn command(f: &Setup, old: &StagingOwnerRecord, operation: Operation) -> MetadataCommandEnvelope {
+pub(in super::super::super) fn command(
+    f: &Setup,
+    old: &StagingOwnerRecord,
+    operation: Operation,
+) -> MetadataCommandEnvelope {
     let id = next(f).id();
     let pg = f
         .map
@@ -89,7 +93,11 @@ fn reclaim(command: &MetadataCommandEnvelope) -> Option<&ObjectPayloadReclaimCom
     }
 }
 
-fn assert_handoff(f: &Setup, old: &StagingOwnerRecord, command: &MetadataCommandEnvelope) {
+pub(in super::super::super) fn assert_handoff(
+    f: &Setup,
+    old: &StagingOwnerRecord,
+    command: &MetadataCommandEnvelope,
+) {
     let mut expected = old.clone();
     if reclaim(command).is_some() {
         expected.lifecycle = StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);

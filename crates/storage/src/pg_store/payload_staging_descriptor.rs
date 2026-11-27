@@ -58,6 +58,61 @@ pub(in super::super) struct AppendDescriptor {
 }
 
 impl IntroductionDescriptor {
+    pub(super) fn matches_remote_stream_request(
+        &self,
+        request: &crate::storage_rpc::complete_stream_introduction::Request,
+        id: MetadataCommandId,
+        cutoff: u64,
+    ) -> bool {
+        let subject = &self.0.subject;
+        let target = match (
+            &subject.target,
+            &request.logical.target,
+            &request.precondition,
+        ) {
+            (StagingTarget::StreamPut, crate::StreamUploadTarget::PutObject, _) => true,
+            (
+                StagingTarget::UploadPart {
+                    upload_id,
+                    part_number,
+                    upload_generation,
+                },
+                crate::StreamUploadTarget::UploadPart {
+                    upload_id: expected_id,
+                    part_number: expected_part,
+                },
+                crate::storage_rpc::StorageRpcCreateStreamUploadPrecondition::UploadPart {
+                    expected_upload,
+                },
+            ) => {
+                upload_id == expected_id
+                    && part_number == expected_part
+                    && *upload_generation == expected_upload.object_generation_id
+            }
+            _ => false,
+        };
+        target
+            && subject.id.introduction == id
+            && subject.id.attempt == request.logical.session_id
+            && subject.bucket == request.logical.bucket
+            && subject.key == request.logical.key
+            && subject.bucket_incarnation == request.proof.bucket_incarnation_generation
+            && subject.object_pg == request.route.pg
+            && subject.originating_epoch == request.route.epoch
+            && subject.issuer.node_id == request.route.node
+            && cutoff <= self.cutoff_ms()
+            && match (&subject.target, &self.0.resources.creation) {
+                (StagingTarget::StreamPut, ResourceResponsibility::Live(resource))
+                | (
+                    StagingTarget::UploadPart { .. },
+                    ResourceResponsibility::ReleaseDue(resource),
+                ) => {
+                    *resource == StagingBucketResource::capture(&request.proof, resource.release_pg)
+                }
+                _ => false,
+            }
+    }
+
     pub(super) fn matches_remote_direct_request(
         &self,
         request: &crate::storage_rpc::complete_direct_introduction::Request,

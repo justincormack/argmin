@@ -137,6 +137,16 @@ pub(crate) mod complete_stream_append_install;
 #[allow(dead_code)] // Candidate framing; owning sender and admitted receiver are not installed.
 pub(crate) mod complete_stream_append_prepare;
 pub(crate) mod complete_stream_file_primary;
+#[allow(dead_code)] // Candidate carrier; remote owner/dispatch integration remains gated.
+#[path = "storage_rpc/complete_stream_introduction.rs"]
+pub(crate) mod complete_stream_introduction;
+#[path = "storage_rpc/complete_stream_introduction_install.rs"]
+pub(crate) mod complete_stream_introduction_install;
+pub(crate) mod complete_stream_part_contender;
+#[allow(dead_code)] // Candidate installation receiver; owning sender and live selection follow.
+pub(crate) mod complete_stream_part_install;
+pub(crate) mod complete_stream_part_prepare;
+pub(crate) mod complete_stream_part_snapshot;
 pub(crate) mod complete_stream_put_contender;
 #[allow(dead_code)] // Candidate installation receiver; owning sender and live selection follow.
 pub(crate) mod complete_stream_put_install;

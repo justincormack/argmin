@@ -14,7 +14,9 @@ pub(in crate::node_runtime::pg_store) enum DirectInstallationCheck<'a, 'b> {
     // Streamed standard objects share CommitDirectPutObject and the same slot
     // transaction, but must retain their distinct session/snapshot authority.
     StreamPut(&'a crate::node_runtime::pg_store::StreamPutTerminalInstallationProof<'a, 'b>),
+    StreamPart(&'a crate::node_runtime::pg_store::StreamPartTerminalInstallationProof<'a, 'b>),
     RemoteStreamPut(&'a super::super::RemoteStreamPutInstallation<'a, 'b>),
+    RemoteStreamPart(&'a super::super::RemoteStreamPartInstallation<'a, 'b>),
 }
 
 pub(in crate::node_runtime::pg_store) struct RemoteDirectInstallation<'a, 'wire> {

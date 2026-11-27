@@ -27,16 +27,23 @@ mod application;
 
 #[path = "payload_staging_direct_terminal.rs"]
 mod direct_terminal;
+#[path = "payload_staging_stream_part_terminal.rs"]
+mod stream_part_terminal;
 #[path = "payload_staging_stream_put_terminal.rs"]
 mod stream_put_terminal;
+pub(in crate::node_runtime) use stream_part_terminal::CapturedStreamPartTerminal;
 pub(in crate::node_runtime) use stream_put_terminal::CapturedStreamPutTerminal;
 #[path = "payload_staging_remote_direct_preparation.rs"]
 mod remote_direct_preparation;
+#[path = "payload_staging_remote_stream_part_preparation.rs"]
+mod remote_stream_part_preparation;
 #[path = "payload_staging_remote_stream_put_preparation.rs"]
 mod remote_stream_put_preparation;
 pub(in crate::node_runtime) use direct_terminal::CapturedDirectTerminal;
 pub(in crate::node_runtime::pg_store) use remote_direct_preparation::DirectInstallationCheck;
 pub(in crate::node_runtime) use remote_direct_preparation::RemoteDirectPreparationQuery;
+pub(in crate::node_runtime::pg_store) use remote_stream_part_preparation::RemoteStreamPartInstallation;
+pub(in crate::node_runtime) use remote_stream_part_preparation::RemoteStreamPartPreparationQuery;
 pub(in crate::node_runtime::pg_store) use remote_stream_put_preparation::RemoteStreamPutInstallation;
 pub(in crate::node_runtime) use remote_stream_put_preparation::RemoteStreamPutPreparationQuery;
 
@@ -235,6 +242,21 @@ pub(in super::super) struct ContextualCommand {
 }
 
 impl ContextualCommand {
+    pub(super) fn require_remote_stream_introduction(
+        &self,
+        request: &crate::storage_rpc::complete_stream_introduction::Request,
+        cutoff: u64,
+    ) -> Result<(), ContextError> {
+        if self.id().pg_id() != request.route.pg
+            || self.id().cluster_epoch() != request.route.epoch
+            || !matches!(&self.input, Input::Described(candidate) if candidate.matches_remote_stream_request(request, cutoff))
+        {
+            return Err(ContextError::Encoding(
+                "stream introduction reply differs from request",
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn require_remote_direct_introduction(
         &self,
         request: &crate::storage_rpc::complete_direct_introduction::Request,

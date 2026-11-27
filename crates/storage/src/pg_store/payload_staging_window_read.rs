@@ -91,6 +91,26 @@ impl CapturedWindowRead {
             .stream_put_finalize_snapshot(pg, node, expected)?;
         Ok(())
     }
+    pub(in crate::node_runtime::pg_store) fn require_stream_part_contender_owner(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node: crate::NodeId,
+        topology: &crate::PgTopology,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<(), Error> {
+        self.require_valid()?;
+        if self.remote_session.is_some() {
+            return Err(Error::Window(
+                "embedded contender cannot replace a remote window session".into(),
+            ));
+        }
+        // Inspect a contender without adopting changed session/MPU authority or
+        // advancing the waiting request's settled-prefix observation.
+        self.descriptor
+            .request(topology)?
+            .stream_part_finalize_snapshot(pg, node, expected)?;
+        Ok(())
+    }
     pub(in crate::node_runtime::pg_store) fn require_stream_put_terminal_snapshot(
         &self,
         pg: &crate::node_runtime::pg_store::PgStore,
@@ -140,6 +160,72 @@ impl CapturedWindowRead {
         self.descriptor
             .request(request.topology())?
             .stream_put_terminal_command(pg, snapshot, input)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_stream_part_terminal_snapshot(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node: crate::NodeId,
+        topology: &crate::PgTopology,
+        snapshot: &crate::StreamUploadPartStorageSnapshot,
+    ) -> Result<(), Error> {
+        self.require_valid()?;
+        // An exact uncertain retry may occupy the slot. Validate the original
+        // applied prefix and all snapshot facts without requiring an empty slot.
+        if pg.metadata_command_replica_state()? != self.observation.prefix {
+            return Err(Error::PrefixDisagreement);
+        }
+        let expected = crate::types::ExpectedStreamAppendState::UploadPart {
+            session: snapshot.auth_snapshot.session.clone(),
+            upload: Box::new(snapshot.auth_snapshot.upload.clone()),
+            part_generation_id: snapshot.part_generation_id,
+        };
+        let current = self
+            .descriptor
+            .request(topology)?
+            .stream_part_finalize_snapshot(pg, node, &expected)?;
+        if current != *snapshot {
+            return Err(Error::Window(
+                "stream UploadPart terminal snapshot changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_part_terminal_command(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        request: &crate::node_runtime::pg_store::CompletePublicationRequest<'_>,
+        snapshot: &crate::StreamUploadPartStorageSnapshot,
+        input: &crate::StreamPartFinalizeInput<'_>,
+        checksum: Option<&crate::ChecksumBytes>,
+        proof: &crate::metadata_command::BucketWriteReservationProof,
+    ) -> Result<crate::metadata_command::CommitStreamPartCommand, Error> {
+        let expected = crate::types::ExpectedStreamAppendState::UploadPart {
+            session: snapshot.auth_snapshot.session.clone(),
+            upload: Box::new(snapshot.auth_snapshot.upload.clone()),
+            part_generation_id: snapshot.part_generation_id,
+        };
+        let current = self.stream_part_finalize_snapshot(
+            pg,
+            request.node_id(),
+            request.topology(),
+            &expected,
+        )?;
+        if current != *snapshot {
+            return Err(Error::Window(
+                "stream UploadPart terminal snapshot changed".into(),
+            ));
+        }
+        self.descriptor
+            .request(request.topology())?
+            .stream_part_terminal_command(
+                snapshot,
+                input,
+                checksum,
+                proof,
+                request.id().cluster_epoch(),
+            )
     }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_refresh_evidence(
@@ -215,7 +301,7 @@ impl CapturedWindowRead {
     /// Reconfirm only the observation after another command has settled. Keep
     /// the exact descriptor, issuer, both original cutoffs and effect fence.
     /// No new physical allocation or write authority is created.
-    pub(in crate::node_runtime::pg_store) fn reinspect_stream_put_prefix_remote(
+    pub(in crate::node_runtime::pg_store) fn reinspect_stream_prefix_remote(
         &mut self,
         route: &CompleteFanoutRoute<'_>,
         client: &UnixStorageNodeClient,
@@ -264,6 +350,44 @@ impl CapturedWindowRead {
             section.reinspect_staging_window(&request, deadline.min(self.deadline))?;
         self.require_valid()?;
         self.observation = observation;
+        Ok(())
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_stream_part_terminal_response(
+        &self,
+        topology: &crate::PgTopology,
+        snapshot: &crate::StreamUploadPartStorageSnapshot,
+        input: &crate::StreamPartFinalizeInput<'_>,
+        checksum: Option<&crate::ChecksumBytes>,
+        proof: &crate::metadata_command::BucketWriteReservationProof,
+        terminal: (
+            crate::metadata_command::MetadataCommandId,
+            &crate::metadata_command::CommitStreamPartCommand,
+        ),
+    ) -> Result<(), Error> {
+        let (id, command) = terminal;
+        self.require_valid()?;
+        if id.cluster_epoch() != self.epoch
+            || self.observation.prefix.applied_log_index.checked_add(1)
+                != Some(id.log_index().get())
+        {
+            return Err(Error::Window(
+                "remote UploadPart terminal command position".into(),
+            ));
+        }
+        let mut expected = self
+            .descriptor
+            .request(topology)?
+            .stream_part_terminal_command(snapshot, input, checksum, proof, self.epoch)?;
+        // Only the receiver selects this timestamp. Its section-local retained
+        // preparation digest must also match at installation, not merely this
+        // descriptive response comparison.
+        expected.part.last_modified = command.part.last_modified;
+        if command != &expected {
+            return Err(Error::Window(
+                "remote UploadPart terminal command correspondence".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -429,7 +553,7 @@ impl CapturedWindowRead {
         Ok(())
     }
 
-    pub(in crate::node_runtime::pg_store) fn stream_put_embedded_replica_target<'a>(
+    pub(in crate::node_runtime::pg_store) fn stream_embedded_replica_target<'a>(
         &'a self,
         route: &'a CompleteFanoutRoute<'_>,
         primary: &UnixStorageNodeClient,
@@ -438,7 +562,7 @@ impl CapturedWindowRead {
     ) -> Result<crate::cluster::EmbeddedApplicationTarget<'a>, Error> {
         self.require_valid()?;
         let identity = self.remote_session.as_ref().ok_or_else(|| {
-            Error::Window("remote stream PUT application requires remote window custody".into())
+            Error::Window("remote stream application requires remote window custody".into())
         })?;
         // The identity stays private. Only a target holding the exact primary
         // session borrow escapes, bounded by the window's original cutoff.
@@ -552,6 +676,50 @@ impl CapturedWindowRead {
             .direct_commit_snapshot(pg, node)
     }
 
+    pub(in crate::node_runtime::pg_store) fn stream_part_snapshot_request(
+        &self,
+        node: crate::NodeId,
+        pg: crate::PgId,
+        topology: &crate::PgTopology,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::storage_rpc::complete_stream_part_snapshot::EncodedRequest, Error> {
+        self.require_valid()?;
+        let window = self.descriptor.request(topology)?;
+        window.require_stream_part_snapshot_inputs(expected)?;
+        let crate::types::ExpectedStreamAppendState::UploadPart {
+            session,
+            upload,
+            part_generation_id,
+        } = expected
+        else {
+            unreachable!("validated UploadPart comparison")
+        };
+        let descriptor = window.encode_descriptor()?;
+        crate::storage_rpc::complete_stream_part_snapshot::encode_request(
+            &crate::storage_rpc::complete_stream_part_snapshot::Request {
+                window: crate::storage_rpc::complete_window_primary::Request {
+                    route: crate::storage_rpc::complete_settled_prefix::Request {
+                        node,
+                        pg,
+                        epoch: self.epoch,
+                        topology: crate::storage_rpc::complete_settled_prefix::topology_digest(
+                            topology,
+                        ),
+                        deadline: crate::storage_rpc::StorageRpcOperationDeadline {
+                            portable_wall_valid_until_ms: self.portable_cutoff_ms,
+                        },
+                    },
+                    descriptor: &descriptor,
+                },
+                prefix: self.observation.prefix,
+                session: session.clone(),
+                part_generation: *part_generation_id,
+                upload: (**upload).clone(),
+            },
+        )
+        .map_err(|e| Error::Window(e.to_string()))
+    }
+
     pub(in crate::node_runtime::pg_store) fn stream_put_snapshot_request(
         &self,
         node: crate::NodeId,
@@ -610,6 +778,24 @@ impl CapturedWindowRead {
         self.descriptor
             .request(topology)?
             .stream_put_finalize_snapshot(pg, node, expected)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_part_finalize_snapshot(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node: crate::NodeId,
+        topology: &crate::PgTopology,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::StreamUploadPartStorageSnapshot, Error> {
+        if self.remote_session.is_some() {
+            return Err(Error::Window(
+                "embedded part finalization cannot replace a remote window session".into(),
+            ));
+        }
+        self.require_store_prefix(pg, node, topology)?;
+        self.descriptor
+            .request(topology)?
+            .stream_part_finalize_snapshot(pg, node, expected)
     }
 
     pub(in crate::node_runtime::pg_store) fn direct_manifest(

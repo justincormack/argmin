@@ -11,6 +11,18 @@ use crate::node_runtime::pg_store::payload_staging::CapturedWindowRead;
 use crate::node_runtime::pg_store::{
     StagingWindowConfirmationError as Error, StagingWindowConfirmationObservation,
 };
+#[path = "complete_stream_part_snapshot.rs"]
+mod stream_part_snapshot;
+pub(crate) use stream_part_snapshot::StreamPartRequestCustody;
+pub(in crate::node_runtime) use stream_part_snapshot::{
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation,
+};
+pub(in crate::node_runtime) use stream_part_snapshot::{
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
+};
+
 #[path = "complete_stream_put_snapshot.rs"]
 mod stream_put_snapshot;
 pub(in crate::node_runtime) use allocation::{
@@ -273,6 +285,11 @@ impl ConfirmedStagingWindow<'_> {
 }
 
 impl<'route> StagingWindowHandoffFailure<'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (CompleteTerminalHandoff<'route>, Error) {
+        (*self.terminal, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error
     }

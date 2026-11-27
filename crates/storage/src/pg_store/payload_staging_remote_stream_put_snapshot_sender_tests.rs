@@ -19,7 +19,7 @@ mod reinspection;
 mod contender;
 
 #[path = "payload_staging_remote_stream_put_contender_drain_tests.rs"]
-mod contender_drain;
+pub(super) mod contender_drain;
 
 fn with_window(
     tls: bool,

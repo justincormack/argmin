@@ -21,10 +21,16 @@ pub(in crate::node_runtime) use remote_direct::RemoteDirectInstallationAttempt;
 #[path = "payload_staging_remote_stream_put_submission.rs"]
 mod remote_stream_put;
 pub(in crate::node_runtime) use remote_stream_put::RemoteStreamPutInstallationAttempt;
+#[path = "payload_staging_remote_stream_part_submission.rs"]
+mod remote_stream_part;
+pub(in crate::node_runtime) use remote_stream_part::RemoteStreamPartInstallationAttempt;
 
 #[path = "payload_staging_remote_introduction_submission.rs"]
 mod remote_introduction;
 pub(in crate::node_runtime) use remote_introduction::RemoteDirectIntroductionAttempt;
+#[path = "payload_staging_remote_stream_introduction_submission.rs"]
+mod remote_stream_introduction;
+pub(in crate::node_runtime) use remote_stream_introduction::RemoteStreamIntroductionAttempt;
 
 #[path = "payload_staging_introduction_response.rs"]
 mod introduction_response;
@@ -232,6 +238,25 @@ impl ContextualSubmission {
             fence,
             Some(deadline),
             Some(super::super::DirectInstallationCheck::StreamPut(proof)),
+        )
+    }
+
+    pub(in super::super::super) fn install_stream_part_terminal(
+        &mut self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
+        topology: &crate::PgTopology,
+        fence: crate::types::AdmittedRouteEffectFence,
+        deadline: std::time::Instant,
+        proof: &crate::node_runtime::pg_store::StreamPartTerminalInstallationProof<'_, '_>,
+    ) -> Result<(), super::SubmissionError> {
+        self.install_with_direct(
+            pg,
+            node_id,
+            topology,
+            fence,
+            Some(deadline),
+            Some(super::super::DirectInstallationCheck::StreamPart(proof)),
         )
     }
 

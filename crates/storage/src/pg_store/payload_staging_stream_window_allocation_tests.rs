@@ -17,6 +17,10 @@ pub(super) fn setup_live_with_floor(
     appended: bool,
     floor: Option<u64>,
 ) -> Setup {
+    // These rows model one replicated MPU creation, not five independent
+    // requests. Pin its timestamp before seeding any member; remote fixtures
+    // clone the primary while embedded replicas retain their own seeded rows.
+    let _clock = crate::clock::test_time_override_guard(crate::clock::current_time_millis());
     let dir = test_util::tempdir();
     let (map, handle) = embedded::embedded(&dir, 1, PgState::Active, RouteMapValidity::Forever);
     let mut template = fresh_capture::template(target);
@@ -27,17 +31,43 @@ pub(super) fn setup_live_with_floor(
         let digest = pg.metadata_command_replica_state().unwrap().state_digest;
         pg.initialize_metadata_transfer_empty_state(member, config(1).cluster_epoch, digest)
             .unwrap();
+        // The generation floor represents work after the enclosing upload was
+        // created, including prior parts. Keep that upload's identity stable.
+        introduction::seed_upload(&pg, &mut template);
         if let Some(floor) = floor {
-            pg.conn.execute("INSERT INTO object_write_counters (bucket,key,next_write_sequence,max_committed_generation) VALUES (?1,?2,1,?3)", rusqlite::params![template.subject.bucket, template.subject.key, floor]).unwrap();
-        }
-        if member != 4 {
-            introduction::seed_upload(&pg, &mut template);
+            pg.conn.execute("INSERT INTO object_write_counters (bucket,key,next_write_sequence,max_committed_generation) VALUES (?1,?2,1,?3) ON CONFLICT(bucket,key) DO UPDATE SET max_committed_generation = MAX(max_committed_generation, excluded.max_committed_generation)", rusqlite::params![template.subject.bucket, template.subject.key, floor]).unwrap();
         }
     }
     let node = map.node(NodeId::new(4)).unwrap().test_node();
+    if let StagingTarget::UploadPart { upload_id, .. } = &template.subject.target {
+        let expected = node
+            .get_pg(pg_id.get())
+            .unwrap()
+            .get_multipart_upload(upload_id)
+            .unwrap();
+        for member in 0..5 {
+            assert_eq!(
+                map.node(NodeId::new(member))
+                    .unwrap()
+                    .test_node()
+                    .get_pg(pg_id.get())
+                    .unwrap()
+                    .get_multipart_upload(upload_id)
+                    .unwrap(),
+                expected,
+                "fixture must seed one exact MPU on every embedded replica",
+            );
+        }
+    }
     let context = {
         let pg = node.get_pg(pg_id.get()).unwrap();
-        let command = fresh_capture::candidate(&pg, &mut template);
+        template.subject.payload_generation = pg
+            .next_generation_id(&template.subject.bucket, &template.subject.key)
+            .unwrap();
+        template.subject.issuer = pg
+            .stream_allocation_issuer(template.subject.issuer.node_id)
+            .unwrap();
+        let command = introduction::command(&template);
         ContextualCommand::from_described(candidate::capture(&pg, &template, command, false))
     };
     for member in 0..5 {
@@ -148,6 +178,22 @@ pub(super) fn with_confirmed_admission(
         Vec<crate::node_runtime::pg_store::ConfirmedStagingWindow<'_>>,
     ),
 ) {
+    let admission = f.handle.admit_current_route().unwrap();
+    with_confirmed_on_admission(f, history, count, duration, &admission, action);
+}
+
+pub(super) fn with_confirmed_on_admission(
+    f: &Setup,
+    history: &str,
+    count: usize,
+    duration: Duration,
+    admission: &crate::StorageClusterRouteAdmission,
+    action: impl FnOnce(
+        &crate::StorageClusterRouteAdmission,
+        crate::cluster::EmbeddedPublicationSection<'_>,
+        Vec<crate::node_runtime::pg_store::ConfirmedStagingWindow<'_>>,
+    ),
+) {
     let id = f.context.id();
     if matches!(
         f.context.terminal_slot_work(),
@@ -159,13 +205,23 @@ pub(super) fn with_confirmed_admission(
             proof(&template.subject, template.subject.creation_operation())
         };
         let node = f.map.node(NodeId::new(4)).unwrap().test_node();
-        terminal_release::seed_pg_reservations(
-            &node
-                .get_pg(topology().bucket_pg_for(&resource.bucket))
-                .unwrap(),
-            &resource,
-            None,
-        );
+        let pg = node
+            .get_pg(topology().bucket_pg_for(&resource.bucket))
+            .unwrap();
+        if pg.head_bucket(&resource.bucket).is_ok() {
+            // Request-bound terminal fixtures acquire finalization authority
+            // before entering this section. Do not recreate their bucket or
+            // replace the independent reservations already held there.
+            assert!(
+                pg.durable_bucket_write_reservations(&resource.bucket)
+                    .unwrap()
+                    .iter()
+                    .any(|record| resource.matches_record(record)),
+                "preseeded creation must retain the exact creation proof"
+            );
+        } else {
+            terminal_release::seed_pg_reservations(&pg, &resource, None);
+        }
     }
     if history == "inspected" {
         install(
@@ -178,7 +234,6 @@ pub(super) fn with_confirmed_admission(
             &f.context,
         );
     }
-    let admission = f.handle.admit_current_route().unwrap();
     let sender = fanout_embedded::sender(&f.map, &f.context, history, deadline());
     if history == "uncertain" {
         f.map
@@ -246,7 +301,7 @@ pub(super) fn with_confirmed_admission(
                 .unwrap_or_else(|e| panic!("{}", e.error())),
         );
     }
-    action(&admission, section, windows);
+    action(admission, section, windows);
 }
 
 pub(super) fn inputs(

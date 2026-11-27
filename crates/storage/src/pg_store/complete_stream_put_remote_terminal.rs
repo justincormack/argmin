@@ -11,6 +11,7 @@ mod outcome;
 
 #[path = "complete_stream_put_remote_finish.rs"]
 mod finish;
+pub(in crate::node_runtime) use finish::RemoteStreamPutFinishFailure;
 
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamPutTerminal<'route> {

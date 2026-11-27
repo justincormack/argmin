@@ -91,7 +91,7 @@ fn prepare(
     (command, context)
 }
 
-fn assert_aborted(
+pub(in super::super::super) fn assert_aborted(
     f: &Mixed,
     command: &MetadataCommandEnvelope,
     owners: &[StagingOwnerRecord],

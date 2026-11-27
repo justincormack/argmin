@@ -9,6 +9,23 @@ use crate::node_runtime::pg_store::CompleteTerminalHandoff;
 use crate::{FinalizeDirectPutObjectOutcome, StoreError};
 
 impl ContextualCommand {
+    pub(in crate::node_runtime::pg_store) fn stream_part_outcome(
+        &self,
+        terminal: &CompleteTerminalHandoff<'_>,
+    ) -> Result<crate::FinalizeStreamPartOutcome<()>, StoreError> {
+        terminal.require_stream_part_result_context(self)?;
+        let Input::Ordinary(envelope) = &self.input else {
+            unreachable!("part publication requires an ordinary command")
+        };
+        let MetadataCommandPayload::CommitStreamPart(commit) = envelope.payload() else {
+            unreachable!("part publication requires CommitStreamPart")
+        };
+        Ok(crate::FinalizeStreamPartOutcome {
+            value: (),
+            last_modified: commit.part.last_modified,
+        })
+    }
+
     pub(in crate::node_runtime::pg_store) fn stream_put_outcome(
         &self,
         terminal: &CompleteTerminalHandoff<'_>,

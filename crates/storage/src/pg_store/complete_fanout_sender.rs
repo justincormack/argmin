@@ -26,6 +26,7 @@ pub(in crate::node_runtime) use abandonment::{
 pub(in crate::node_runtime) use abandonment::{
     CompleteAbandonmentAttempt, CompleteAbandonmentSendError,
 };
+pub(crate) use terminal::StreamPartRequestCustody;
 pub(in crate::node_runtime) use terminal::{
     DirectIntroductionFilePreparation, DirectStagingFileFailure,
 };
@@ -39,9 +40,14 @@ pub(in crate::node_runtime) use terminal::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use terminal::{
-    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
-    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
-    StreamPutTerminalPreparation,
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation, StreamPutSnapshotPreparation, StreamPutStagingSnapshot,
+    StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
+    StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
+};
+pub(in crate::node_runtime) use terminal::{
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
 };
 
 #[path = "complete_unstarted_abandonment_owner.rs"]

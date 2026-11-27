@@ -12,6 +12,7 @@ pub(in crate::node_runtime) use applied::{CompleteAbandonmentQuery, CompleteAban
 pub(in crate::node_runtime) use applied::{
     CompleteReplicaAbandonmentQuery, CompleteReplicaAbandonmentRequest,
 };
+pub(crate) use publication_sender::StreamPartRequestCustody;
 pub(in crate::node_runtime) use publication_sender::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
@@ -39,9 +40,14 @@ pub(in crate::node_runtime) use publication_sender::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use publication_sender::{
-    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
-    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
-    StreamPutTerminalPreparation,
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation, StreamPutSnapshotPreparation, StreamPutStagingSnapshot,
+    StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
+    StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
+};
+pub(in crate::node_runtime) use publication_sender::{
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
 };
 use std::{sync::OnceLock, time::Instant};
 

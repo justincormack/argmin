@@ -16,7 +16,7 @@ pub(super) fn seed_upload(f: &Setup, waiting: &StagingOwnerRecord) -> StagingOwn
     let MetadataCommandPayload::CreateMultipartUpload(upload) = command.payload() else {
         unreachable!()
     };
-    let mut owner = fresh_capture::template(StagingTarget::StreamPut);
+    let mut owner = waiting.clone();
     let StagingTarget::UploadPart { part_number, .. } = multipart_target() else {
         unreachable!()
     };
@@ -54,7 +54,10 @@ fn stage(
     object_publication::stage(f, owner, count)
 }
 
-pub(super) fn command(f: &Setup, owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
+pub(in super::super::super) fn command(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+) -> MetadataCommandEnvelope {
     let id = next(f).id();
     let pg = f
         .map
@@ -89,7 +92,7 @@ fn predecessor(f: &Setup, template: &StagingOwnerRecord, count: usize) -> Stagin
     object_publication::load(f, &old)
 }
 
-fn assert_publication(
+pub(in super::super::super) fn assert_publication(
     f: &Setup,
     owner: &StagingOwnerRecord,
     command: &MetadataCommandEnvelope,

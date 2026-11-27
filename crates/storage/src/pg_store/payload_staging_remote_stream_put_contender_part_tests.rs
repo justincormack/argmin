@@ -47,7 +47,10 @@ fn stage(
     stage_attempt(f, owner, count)
 }
 
-pub(super) fn command(f: &Mixed, owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
+pub(in super::super::super) fn command(
+    f: &Mixed,
+    owner: &StagingOwnerRecord,
+) -> MetadataCommandEnvelope {
     let node = f.node(NodeId::new(4));
     let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
     let id = complete_node_startup::next(&pg, f.context.id().cluster_epoch()).id();
@@ -135,7 +138,7 @@ fn prepare(
     (owner, old, command, context)
 }
 
-fn assert_publication(
+pub(in super::super::super) fn assert_publication(
     f: &Mixed,
     owner: &StagingOwnerRecord,
     command: &MetadataCommandEnvelope,

@@ -50,7 +50,7 @@ impl<'route> StreamPutReinspection<'route> {
             let custody = &mut self.snapshot.custody;
             custody.require_valid()?;
             custody.terminal.owner.require_primary(client, session)?;
-            custody.read.reinspect_stream_put_prefix_remote(
+            custody.read.reinspect_stream_prefix_remote(
                 &custody.terminal.owner.route,
                 client,
                 session,

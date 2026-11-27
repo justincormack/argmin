@@ -119,6 +119,20 @@ impl EncodedContextualCommand<'_> {
             });
         }
         let proof = match proof {
+            super::DirectInstallationCheck::StreamPart(proof) => {
+                let invalid = |_| crate::StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "stream UploadPart terminal installation retained snapshot",
+                };
+                proof
+                    .require_identity(self.id(), self.command_sha256())
+                    .map_err(invalid)?;
+                proof
+                    .require_snapshot(transaction.store(), crate::NodeId::new(node), topology)
+                    .map_err(invalid)?;
+                return self
+                    .context
+                    .require_stream_part_terminal_installation(transaction.store());
+            }
             super::DirectInstallationCheck::StreamPut(proof) => {
                 let invalid = |_| crate::StoreError::RouteCapabilitySubjectMismatch {
                     operation: "stream PUT terminal installation retained snapshot",
@@ -137,6 +151,9 @@ impl EncodedContextualCommand<'_> {
                 return remote.require_context(transaction, node, topology, self.context);
             }
             super::DirectInstallationCheck::RemoteStreamPut(remote) => {
+                return remote.require_context(transaction, node, topology, self.context);
+            }
+            super::DirectInstallationCheck::RemoteStreamPart(remote) => {
                 return remote.require_context(transaction, node, topology, self.context);
             }
             super::DirectInstallationCheck::Embedded(proof) => proof,

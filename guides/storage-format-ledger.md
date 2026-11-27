@@ -37,8 +37,75 @@ historical-recovery correction below advances the PG schema to 13.
 Production pending-slot indexes and discovery are live, but complete-context
 command encoding, owner-creating application and accepted/uncertain frontend
 custody are not activated. The context preparation APIs grant neither acceptance
-nor physical cleanup authority. Checkpoint size/transfer limits remain the
-separate unresolved dependency recorded in the cleanup plan.
+nor physical cleanup authority. Checkpoint size/transfer limits remain a
+separate follow-up, not a cleanup-ownership activation prerequisite.
+
+### Candidate stream introduction preparation carrier — 2026-11-27
+
+`storage_rpc/complete_stream_introduction.rs` introduces the independently
+versioned `SINQ`/`SINR` V1 candidate payload grammar. Candidate frame kind **197**
+(`StagingStreamIntroductionPrepare`) now selects it only through the test-gated
+admitted receiver; production returns UnsupportedOperation. Storage RPC remains
+**37**, with no durable/schema change. The receiver parks exactly one preparation
+under its original primary-session guard; the owning sender retains the validated
+command, request/response identity, exact session and shortened deadlines.
+The candidate installation continuation below now consumes those owners.
+Framing alone returns untrusted borrowed complete-command bytes, not authority.
+
+The request includes the settled-route V1 subject/cutoff, length-bounded logical
+creation inputs, optional cleanup deadline, length-bounded exact precondition,
+and canonical creation reservation proof. Logical inputs and precondition each
+have a 2 MiB cap; the aggregate adds their length fields, route, deadline and proof
+overhead. The response binds SHA-256 of the entire request and complete command,
+plus a non-extending absolute cutoff. The receiver must independently enforce
+its own admitted deadline and validate command/context correspondence.
+
+The immutable 7,510-byte composite in
+`storage_rpc/testdata/stream_introduction_v1_state_v10_sse_s3_v5_sse_c_v7.hex`
+contains ten length-prefixed request/reply pairs: SSE-S3 V5 and SSE-C V7 crossed
+with unchecked/absent/live/delete-marker PUT and exact UploadPart preconditions.
+The raw metadata layouts use the current canonical-state V10 field contract;
+the preparation payload has its own V1 marker rather than a state wrapper.
+Response command bodies are deliberately opaque framing specimens, not valid
+installation evidence. Decoded-corpus SHA-256:
+`f9cafe132666351866e77035b91aacd40baefe954170b0c666b213c1eee6542c`.
+Existing Direct PUT introduction and stream-creation specimens are unchanged.
+
+The appended
+`storage_rpc/testdata/stream_introduction_rpc_v37_payload_v1_command_v14_context_v1.hex`
+pins four exact outer frames: PUT/UploadPart request and successful reply with
+complete applied-command V14/context V1 bodies. The test decodes the preserved
+command specimens, checks exact request correspondence, then independently
+compares complete frame bytes. The concatenated decoded frames total **3,963**
+bytes, SHA-256
+`dce15447409ad254b5325c61ae1e9e9074f620b4ace31f6d18349f1aa09c6777`.
+These are metadata-only format specimens, not evidence of remote installation.
+Frontend-only authorization, same-session continuation and the per-kind aggregate
+request cap include kind 197; frame-admission tests pin exact-cap acceptance and
+cap-plus-one rejection. The preceding ten-pair opaque-body corpus is unchanged.
+
+### Candidate stream introduction installation continuation — 2026-11-27
+
+Candidate kind **198**, `StagingStreamIntroductionInstall`, uses the independently
+versioned **SIIQ V1** grammar: node/PG/epoch, followed by the SHA-256 digests of
+the exact parked preparation request and response. Its fixed **86-byte** request
+contains no independently supplied command or renewed deadline. A **38-byte**
+**SIIC V1** confirmation binds SHA-256 of the complete installation request.
+The digests are descriptive lookup evidence, not authority outside the original
+admitted primary session. Receiver installation mutates the same retained holder.
+Production dispatch rejects this test-selected operation.
+
+Storage RPC remains **37**; command/context and durable formats are unchanged.
+The literal grammar/confirmation tests independently pin purpose tags, version,
+field order and digests. Exact RPC-v37/SIIQ-v1/SIIC-v1 outer-frame evidence is
+appended separately from every preparation and predecessor corpus in
+`crates/storage/src/storage_rpc/testdata/stream_introduction_install_rpc_v37_payload_v1.hex`:
+234 decoded bytes, SHA-256
+`17cdfa202ab28498d73b13d7efecb17d3b01ba4afd4c3177126178612d10d658`
+(concatenated request then response frames, excluding labels). Tests reject
+truncation, trailing bytes, zero epoch, unknown grammar versions, crossed
+confirmations and frame-cap overflow. This is installation evidence only, not
+remote publication/apply or live frontend selection.
 
 ### Cryptographically bound recovery observations — 2026-11-10
 
@@ -685,6 +752,122 @@ displaced multipart manifests rather than limiting them to a segment size.
 The request cap is **17,017 bytes**, accounting only for the Direct variant's
 16 KiB descriptor and 32 fixed-size receipts, not the stream carrier's larger cap.
 
+### Candidate UploadPart terminal-installation framing V1 — 2026-11-24
+
+`storage_rpc/complete_stream_part_install.rs` adds SUIQ/SUIC V1, now carried on
+frontend-only Progress kind **195** by the test-selected admitted receiver.
+Live dispatch remains unsupported. SUIQ is
+magic4, u16 version, u32 preparation length, original SUTQ preparation bytes and
+the borrowed complete-command request grammar. Node/PG/epoch must match the
+preparation's snapshot route. Its bound includes both preparation overhead and
+the maximum complete command. SUIC is magic4, u16 version and SHA-256 of the
+entire SUIQ request (38 bytes). It is a positive confirmation format, never
+proof of nonacceptance or standalone installation authority.
+
+`complete_stream_part_install_tests.rs` appends independent literal framing
+around unchanged SUTQ1/SUSQ1/descriptor1/state10/SSE-S3-5 specimens and an opaque
+command carrier. Checksum-absent/present requests are 1,767/1,779 bytes, with
+SHA-256 respectively:
+
+- `1d1e1eb7e37a4259516dd2f05b7d0e61cfabac89113b441c910e858532a2d22a`
+- `282a8e7fb93a486819d7512c89ca3bcb63e358cc1b7a444e3e0e6b1944583833`
+
+The exact confirmation specimens independently pin these literal digests. No
+existing evidence is rewritten; future nested version advances append new
+complete composites. These bytes do not establish durable snapshot/proof custody.
+
+The receiver slice appends literal outer-v37/kind-195 frame headers, lengths and
+CRC64 around these unchanged bodies. The checksum-absent/present request frames
+are 1,819/1,831 bytes; both success frames are 96 bytes, including the literal
+six-byte success envelope. Exact-at-cap and one-byte-over framed admission are
+pinned separately. This extends the existing uncommitted RPC 36 → 37 transition,
+not an additional writer-version or durable-schema bump.
+
+### Candidate UploadPart terminal-preparation framing V1 — 2026-11-24
+
+`storage_rpc/complete_stream_part_prepare.rs` adds SUTQ/SUTR V1. The admitted
+receiver slice adds frontend-only Progress kind **194**, selected only by
+candidate tests. The codec itself is not command-minting authority. SUTQ is magic4, u16 version,
+u32 length plus SUSQ request, snapshot SHA-256, u64 size, u64 plaintext CRC64,
+optional checksum (u8 tag, optional u32 length/bytes) and the existing reservation
+proof grammar. SUTR is magic4, u16 version, complete-request SHA-256 and the
+borrowed complete-command request grammar. The original request supplies all
+upload/session/encryption identity; the receiver must revalidate durable facts
+and retain storage-generated preparation identity before installation.
+
+Untagged nested proof/checksum layout is frozen by V1; incompatible changes must
+advance the carrier. Tagged nested advances append complete version-vector
+fixtures. No outer RPC or durable schema changes here. The response bound includes
+the six-byte success envelope within the transport maximum.
+
+New immutable files under `storage_rpc/testdata`, prefix
+`stream_part_prepare_v1_snapshot_v1_descriptor_v1_state_v10_sse_s3_v5_`:
+
+| Suffix | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `request_no_checksum.hex` | 1,715 | `93722334e373267b42cda4912aa4a05a599a03669bd9e5a23a6c258371d9053e` |
+| `reply_no_checksum.hex` | 80 | `98ef58b97fb93793dac3098624e077544dded7ebcc2c28f88b555182e80b08aa` |
+| `request_checksum.hex` | 1,727 | `3ce2c400e0c726e32bb06b3976456fb740b8e57fc57b9d3157f47a7220292904` |
+| `reply_checksum.hex` | 80 | `7e42eb4b589ed052e0e3c8a06bec6549635b4fe21e5596b6fb7c8d1f25b5e277` |
+
+The nested SUSR snapshot-body digests are independently pinned:
+empty `415f0135fa576013957d46d7036956d38797733545492a6877018938bdb79721`;
+populated `b235bd269cfe73f2a05f37e572f3cb9cf112ed15a002fab65cce585c53048ad2`.
+These are metadata-only descriptions and opaque response bytes, not proof of
+payload encryption, durable admission or a prepared command. Existing fixtures
+remain unchanged.
+
+`complete_stream_part_prepare_framed_admission_and_composites` appends exact
+outer-v37/kind-194 frames from independent literal headers and these unchanged
+body files. It pins checksum-absent/present request frames of 1,767/1,779 bytes
+and both 138-byte success replies, including the literal success envelope and
+outer CRC64. It also exercises framed request admission exactly at the cap and
+one byte over it. The admitted receiver rederives the terminal command and
+retains its request/command SHA-256 in the original held section before replying;
+this adds no durable schema or writer-version change and does not select live
+publication.
+
+### Candidate UploadPart snapshot framing V1 — 2026-11-24
+
+`storage_rpc/complete_stream_part_snapshot.rs` adds SUSQ/SUSR V1, initially as an
+unselected candidate codec. The admitted-receiver slice adds frontend-only
+Progress kind **193**, selected only by candidate tests. The receiver validates
+durable owner/window/prefix state under Active admission and a held primary
+section. The consuming candidate sender retains the exact session and cutoff;
+decoding does not mint authority or renew the original cutoff. Live dispatch
+stays unsupported.
+
+SUSQ is magic4, u16 version, u32 length plus WPRI route/descriptor, 34-byte replica
+state, u64 part generation, u32 length plus session, and u32 length plus MPU.
+SUSR is magic4, u16 version, full request SHA-256 and u32 length plus the existing
+UploadPart finalization snapshot grammar. Session/MPU/part-generation and
+selected/displaced subject correspondence is checked in both directions. The
+MPU record is exact; stable session identity permits only existing renewable
+proof-lease differences. No authority cutoff is renewed.
+
+The untagged session/MPU/snapshot grammar is frozen by V1; an incompatible change
+requires a carrier version advance. Independently tagged nested changes append
+complete version-vector evidence. New immutable files under `storage_rpc/testdata`
+use prefix `stream_part_snapshot_v1_descriptor_v1_state_v10_sse_s3_v5_`:
+
+| Suffix | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `request.hex` | 1,519 | `6e4fdf1df2d52e84597de863258910aa48c14cbbf315e142403fe1f846a45957` |
+| `empty.hex` | 889 | `aad149abe0ebad55a3f452f2cf2b84048ee85557521ba4c4427df168653be9a8` |
+| `populated.hex` | 1,429 | `b81590af4f7661efbad237d595eaed12c64774c74c3cb19fb449e806e9492448` |
+
+These are metadata-only wire specimens, not payload-encryption or durable-grant
+evidence. Old specimens are unchanged. Tests separately cover provisional SSE-C,
+optional metadata and malformed correspondence. Nested request records retain
+the 2 MiB command bound individually; the aggregate request accounts for both
+records, the window and prefix. The response remains within the 64 MiB RPC cap,
+including its 42-byte header and six-byte success envelope. The receiver slice
+appends complete RPC V37/kind 193 composites for request ID 17 using independent
+literal frame headers/checksums and success-envelope bytes plus those unchanged
+body specimens. Their frame sizes are 1,571, 947 and 1,487 bytes respectively.
+Framed admission accepts exactly the derived request cap and rejects one byte
+beyond it. No prior specimen, outer frame grammar or durable schema changes.
+
 ### Candidate streamed-PUT snapshot framing V1 — 2026-11-22
 
 `storage_rpc/complete_stream_put_snapshot.rs` introduces SPSQ/SPSR V1 on distinct
@@ -814,6 +997,25 @@ commands and retained custody. Both request admission and maximum complete-comma
 reply framing are bounded, including the outer success envelope. An incompatible
 SPSQ or complete-pending grammar change must advance its owning version and append
 the affected composite evidence; no previous fixture is replaced here.
+
+### Candidate UploadPart contender capture V1 — 2026-11-25
+
+`storage_rpc/complete_stream_part_contender.rs` adds frontend-only Progress kind
+**196** within the pending RPC **36 → 37** transition. The request reuses the
+frozen SUSQ V1 UploadPart snapshot grammar. SPTC V1 is magic4, u16 version,
+SHA-256 of the complete request, then the existing complete-pending response.
+Live dispatch remains unsupported; only candidate tests select the receiver.
+
+The unchanged `stream_part_snapshot_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex`
+specimen has SHA-256
+`6e4fdf1df2d52e84597de863258910aa48c14cbbf315e142403fe1f846a45957`.
+Independent literal SPTC prefix and absent/present/started replies pin framing
+and request binding. The present A5 sentinel tests framing only; installed
+Unix/TLS tests exercise real contextual commands and retained finalizer custody.
+Exact-cap request/reply admission includes the six-byte success envelope;
+cap-plus-one, truncation, trailing bytes and crossed request bindings fail closed.
+Nested grammar changes must append version-vector evidence, not replace these
+specimens. No durable schema changes are introduced by this operation.
 
 ### Candidate Direct PUT terminal preparation V1 — 2026-11-16
 

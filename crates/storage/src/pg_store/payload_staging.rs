@@ -56,6 +56,8 @@ mod capture;
 
 #[path = "payload_staging_direct_introduction.rs"]
 mod direct_introduction;
+#[path = "payload_staging_stream_introduction.rs"]
+mod stream_introduction;
 pub(in crate::node_runtime) use direct_introduction::CapturedDirectIntroduction;
 pub(in crate::node_runtime) use direct_introduction::CapturedDirectIntroductionCore;
 pub(in crate::node_runtime::pg_store) use direct_introduction::DirectIntroductionFileScope;
@@ -70,6 +72,19 @@ pub(in crate::node_runtime::pg_store) use direct_introduction::{
 };
 pub(in crate::node_runtime) use direct_introduction::{
     RemoteIntroductionInstallation, RemoteIntroductionInstallationState,
+};
+pub(in crate::node_runtime) use stream_introduction::ParkedStreamIntroduction;
+pub(in crate::node_runtime) use stream_introduction::RemoteStreamIntroductionSubmission;
+pub(in crate::node_runtime::pg_store) use stream_introduction::RemoteStreamIntroductionTerminalTransfer;
+#[cfg(test)]
+pub(in crate::node_runtime) use stream_introduction::StreamIntroductionInstallation;
+pub(crate) use stream_introduction::StreamIntroductionRequestCustody;
+pub(in crate::node_runtime::pg_store) use stream_introduction::StreamIntroductionTerminalTransfer;
+pub(in crate::node_runtime) use stream_introduction::{
+    CapturedStreamIntroduction, StreamIntroductionError,
+};
+pub(in crate::node_runtime) use stream_introduction::{
+    RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
 };
 
 #[path = "payload_staging_acknowledged_append.rs"]
@@ -87,12 +102,15 @@ pub(super) use submission::{CompletePendingReplacement, SubmissionError};
 pub(in crate::node_runtime) use submission::RemoteDirectInstallationAttempt;
 pub(in crate::node_runtime) use submission::RemoteDirectIntroductionAttempt;
 pub(in crate::node_runtime) use submission::RemoteStreamAppendInstallationAttempt;
+pub(in crate::node_runtime) use submission::RemoteStreamIntroductionAttempt;
+pub(in crate::node_runtime) use submission::RemoteStreamPartInstallationAttempt;
 pub(in crate::node_runtime) use submission::RemoteStreamPutInstallationAttempt;
 
 #[path = "payload_staging_command_context.rs"]
 mod command_context;
 pub(super) use command_context::ApplicationError;
 pub(in crate::node_runtime) use command_context::CapturedDirectTerminal;
+pub(in crate::node_runtime) use command_context::CapturedStreamPartTerminal;
 pub(in crate::node_runtime) use command_context::CapturedStreamPutTerminal;
 pub(super) use command_context::CapturedWindowRead;
 pub(crate) use command_context::CommandContextCodecAuthority;
@@ -102,6 +120,7 @@ pub(super) use command_context::ContextualCommand;
 pub(in crate::node_runtime::pg_store) use command_context::DirectInstallationCheck;
 pub(super) use command_context::EncodedContextualCommand;
 pub(in crate::node_runtime) use command_context::RemoteDirectPreparationQuery;
+pub(in crate::node_runtime) use command_context::RemoteStreamPartPreparationQuery;
 pub(in crate::node_runtime) use command_context::RemoteStreamPutPreparationQuery;
 pub(in crate::node_runtime) use command_context::{
     AbandonedPartCustodyError, AbandonedPartCustodyObservation,
@@ -134,6 +153,9 @@ mod remote_direct_snapshot;
 #[path = "payload_staging_remote_stream_put_snapshot.rs"]
 mod remote_stream_put_snapshot;
 pub(in crate::node_runtime) use remote_stream_put_snapshot::RemoteStreamPutSnapshotQuery;
+#[path = "payload_staging_remote_stream_part_snapshot.rs"]
+mod remote_stream_part_snapshot;
+pub(in crate::node_runtime) use remote_stream_part_snapshot::RemoteStreamPartSnapshotQuery;
 #[path = "payload_staging_remote_preparation.rs"]
 mod remote_preparation;
 pub(in crate::node_runtime) use remote_direct_snapshot::RemoteDirectSnapshotQuery;

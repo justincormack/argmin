@@ -12,6 +12,7 @@ use crate::node_runtime::clients::UnixStorageNodeMetadataCommandSession;
 use crate::node_runtime::pg_store::payload_staging::{
     ContextSubmissionObservation, SubmittedPublicationEvidence,
 };
+pub(crate) use fanout::StreamPartRequestCustody;
 pub(in crate::node_runtime) use fanout::{
     AbandonedPartInstallation, AbandonedPartInstallationObservation, AbandonedPartPreparation,
     AbandonedPartPreparationError, AbandonedPartPreparationFailure, AbandonedPartPublication,
@@ -39,9 +40,14 @@ pub(in crate::node_runtime) use fanout::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
 pub(in crate::node_runtime) use fanout::{
-    StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
-    StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
-    StreamPutTerminalPreparation,
+    RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
+    StreamPartTerminalPreparation, StreamPutSnapshotPreparation, StreamPutStagingSnapshot,
+    StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
+    StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
+};
+pub(in crate::node_runtime) use fanout::{
+    StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
+    StreamPartTerminalInstallationProof,
 };
 use placement::NodeId;
 use std::collections::BTreeMap;
