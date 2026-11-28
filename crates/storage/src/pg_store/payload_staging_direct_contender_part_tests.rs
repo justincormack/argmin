@@ -17,6 +17,9 @@ mod abort_payload;
 #[path = "payload_staging_direct_contender_deletion_tests.rs"]
 mod deletion_payload;
 
+#[path = "payload_staging_stream_introduction_abort_tests.rs"]
+mod introduction_abort;
+
 struct Part {
     owner: StagingOwnerRecord,
     command: MetadataCommandEnvelope,
@@ -35,10 +38,21 @@ fn seed(f: &Setup) {
 }
 
 fn seed_upload(f: &Setup, upload: Option<&crate::UploadId>) {
+    seed_upload_at_key(f, upload, None);
+}
+
+fn seed_upload_at_key(f: &Setup, upload: Option<&crate::UploadId>, key: Option<&crate::ObjectKey>) {
     for member in 0..5 {
         let node = f.map.node(NodeId::new(member)).unwrap().test_node();
         let pg = node.get_pg(f.context.id().pg_id().get()).unwrap();
         let mut owner = template();
+        if let Some(key) = key {
+            owner.subject.key = key.clone();
+        }
+        assert_eq!(
+            topology().object_pg_for(&owner.subject.bucket, &owner.subject.key),
+            owner.subject.object_pg.get()
+        );
         if let Some(upload) = upload {
             let StagingTarget::UploadPart { upload_id, .. } = &mut owner.subject.target else {
                 unreachable!()

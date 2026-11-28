@@ -19452,6 +19452,403 @@ Deletion validation: the eight-case introduction regression passed in 5.506s
 Clippy, formatting, storage boundary and diff checks passed. The full workspace
 suite was not rerun for this test-only candidate slice.
 
+## Candidate stream-introduction ordinary-abort integration
+
+The next contender family begins with a test-only `AbortStreamUpload` gate,
+requiring the ordinary `StreamAbort` class and an independent waiting proof.
+Source-bound abandonment is not admitted by this branch. The first encrypted
+matrix covers a streamed-PUT abort with empty/two-segment payload, PUT/independent
+UploadPart waiters, and matching/unrelated keys asserted to share the object PG.
+It drains one abort through the existing owning driver, verifies exact Retiring
+unpublished ownership on every replica, removes the aborted session/manifest,
+and retains all ciphertext files and acknowledgement rows for cleanup. The
+waiting staged owner, reservation and independent upload remain intact; fresh
+decision observes no abort-created object and the original upload identity.
+Declining that decision leaves durable state unchanged and cannot drain another
+contender without reinspection. This is candidate coverage, not live activation.
+The matrices below supersede the initial whole-MPU and failure-coverage gaps.
+The gate review below distinguishes embedded candidate eligibility from later
+remote/mixed composition and live request activation.
+
+### Ordinary-abort gate review
+
+The embedded candidate gate remains closed outside tests. Source inspection
+confirms that only ordinary `AbortStreamUpload`/`AbortMultipartUpload` contexts
+are admitted, with the exact terminal class and exclusion of any release of the
+waiting proof's stable identity. The release predicate uses the command's
+reservation disposition, including streamed-PUT creation proof release; UploadPart
+abort has no such release. `Input::AbandonedPart` remains explicitly ineligible.
+Terminal retirement validates command-specific custody transactionally even
+when the slot is absent. Eligibility is not physical deletion authority.
+
+The completed embedded matrices cover PUT/UploadPart/whole-MPU aborts, empty and
+nonempty encrypted payloads, matching and unrelated same-PG subjects, independent
+uploads, exact-session rejection where applicable, all-member ownership and
+metadata effects, physical/acknowledgement preservation, partial publication,
+lost replies, release/retirement/reinspection retries and damaged custody.
+Lower-level stream/whole-MPU retirement tests additionally cover restart,
+generation fences, command-manifest/proof crossings, missing owners, participants
+and finalization resources. Whole-MPU retirement with no attempts has a separate
+generation-fence canary; this is distinct from the integration matrix's empty
+payload attempts. Shared contender tests cover retained deadlines and the
+one-contender reinspection barrier; they are not abort-specific timing matrices.
+
+The audit identified two focused coverage gaps before removing the embedded
+`cfg(test)` gates; both are addressed by the follow-up below:
+
+1. Add abort-specific eligibility negatives for a waiting proof equal to the
+   command-released proof and the same stable identity with a renewed lease,
+   plus an independent-proof positive. Existing direct gate negatives cover
+   metadata contenders, not these abort branches. Pin the source-bound exclusion
+   while reviewing these classification tests; do not admit abandonment as
+   ordinary abort.
+2. Tighten streamed-PUT damaged-custody retries to require the exact invariant
+   diagnostic and rejection before every retirement mutation hook. The older
+   PUT cases still accept an arbitrary retry error; UploadPart and whole-MPU
+   now have the stronger assertions.
+
+Coverage follow-up: the streamed-PUT and whole-MPU matrices now compare the same
+decoded ordinary command against the actual independent waiting proof, its own
+released proof, and that same stable proof with an advanced lease deadline.
+Eligibility must accept only the independent proof. Complete member state/write
+counts and reservation inventory remain unchanged across these observations.
+The decoded source-bound cleanup canary independently checks `AbandonedPart`
+classification and rejection with a proof it would not release, isolating the
+context-kind restriction from proof equality. Streamed-PUT damaged-custody
+retries now require the precise resource/window invariant diagnostic and panic
+if any retirement or other phase hook is reached before rejection. Existing
+unchanged-state, physical evidence and restored-custody convergence assertions
+remain in force.
+
+Coverage-gap validation: all 23 selected abort-matrix/source-context tests passed
+in 52.036s (Nextest `5a08c93b-2f4c-4918-a474-f7eb9cf46e95`). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+Neither abort gate changed in this coverage correction. The full validation
+below supersedes the pending-suite status of this focused run.
+
+Full validation: formatting and strict all-target/all-feature Clippy passed,
+then Nextest `142cd245-01bd-4816-bbd2-8fdd351a136e` passed all **11,763** tests in
+**1,456.517s** (18 slow, six skips). No other same-user Nextest run was active at
+admission and the host's one-minute load was 0.41. The workspace build took
+3m52s before test execution. Both whole-MPU damaged-custody matrices completed
+successfully after slow warnings (about 71s each). This validates the accumulated
+test-gated ordinary-abort slice, not an opened production gate.
+
+Next, review and open the embedded candidate gate as a distinct integration
+step, validating that changed configuration before committing. Remote/mixed
+stream-introduction **contender** composition remains
+a later integration step: remote introduction publication/finish tests do not
+establish it. Live owner-loop/publisher/recovery selection and autonomous cleanup
+remain separate activation work. Checkpoint transferability remains explicitly
+outside this workstream and is not a dependency. This audit changes no runtime
+gate and does not claim live activation.
+
+Audit validation: all 36 selected introduction-abort and lower retirement tests
+passed in 57.505s (Nextest `09353942-5ac1-40eb-8573-cbf6156f9084`), including
+embedded/Unix/TLS terminal-handoff regressions selected by the retirement filter.
+These transport tests are not evidence for remote waiting-introduction contender
+composition. Diff checks passed; this documentation-only audit did not rerun the
+full workspace suite.
+
+The UploadPart abort matrix adds eight cases: empty/two-segment attempts against
+PUT, same-upload/same-part, same-upload/different-part and independent-upload
+waiters on the same object key. A separate live part-7 attempt retains its exact
+session, segments and owner on every replica; both uploads remain exact. Aborting
+part 3 closes only that attempt's ownership and removes its session/manifest,
+preserving its physical files/acknowledgements, the sibling's physical evidence
+and the independent staged waiting owner. The fixture explicitly requires no
+creation proof on the abort (UploadPart creation already released it), and no
+reservation is removed during drain. Fresh decisions retain the selected upload
+and part identity, and a declined decision causes no durable mutation.
+
+Exact-session reuse adds six cases across empty/two-segment PUT and UploadPart
+aborts, including UploadPart with and without committed parts. The fresh request
+uses the just-aborted session ID and matching logical target. Its decision callback
+returns success so capture must reach the retained-owner check, requiring
+`fresh staging capture cannot adopt existing attempt responsibility`. Every
+member's durable state and the waiting reservation inventory remain unchanged;
+no new session/generation/command can replace the retiring cleanup owner. The
+normal physical-custody and sibling/committed-part preservation checks still run.
+
+Exact-session validation: all six introduction-abort matrix tests passed with
+the final reservation assertions in 9.449s (Nextest
+`d53cfd73-6365-4534-a110-61458025cc50`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. The full workspace suite
+was not rerun for this test-only extension.
+
+Unrelated-key coverage adds eight cases with PUT/UploadPart waiters on a distinct
+key explicitly asserted to share the aborted attempt's object PG, with and
+without committed parts and with empty/two-segment aborted payloads. The
+independent upload is created at that exact waiting key; fresh UploadPart
+inspection asserts both its complete record and key. Existing all-member upload,
+sibling-session, committed-part and retained-owner checks, file/acknowledgement
+comparisons and reservation preservation run unchanged. The upload fixture's
+optional key override itself asserts object-PG equivalence before seeding.
+
+Unrelated-key abort validation: all four introduction-abort matrix tests passed
+in 9.243s (Nextest `b8f3340c-3dca-44d6-9e11-289b5519bb77`), including eight new
+same-PG unrelated-key cases. Strict all-target/all-feature Clippy, formatting,
+storage boundary and diff checks passed. The full workspace suite was not rerun
+for this test-only extension.
+
+Committed-part preservation adds eight replacement-abort cases using the same
+waiter relationships and empty/two-segment aborted attempts. Before aborting a
+new part-3 attempt, the fixture publishes real encrypted two-segment parts 3 and
+11. Both parts pass provisional-DEK readback before and after the drain; exact
+part/segment records and retained owners are checked on every replica, and their
+files/acknowledgements remain byte-for-byte equal. Thus neither the previous
+version of the aborted part nor an unrelated committed part can disappear under
+the session-only abort. The live part-7 sibling checks remain in the matrix.
+
+Committed-part abort validation: both UploadPart-abort matrix tests passed in
+7.476s (Nextest `f31d70e5-97a2-4308-8a08-b500584464f4`), including the eight new
+committed-part cases. Strict all-target/all-feature Clippy, formatting, storage
+boundary and diff checks passed. The full workspace suite was not rerun for this
+test-only extension.
+
+UploadPart abort validation: both introduction-abort matrix tests passed in
+6.493s (Nextest `b5cef2b3-6954-4832-89af-5a321289b6de`), including eight new
+UploadPart cases. Strict all-target/all-feature Clippy, formatting, storage
+boundary and diff checks passed. The full workspace suite was not rerun for
+this test-only extension.
+
+The initial focused run caught a fixture mistake: ordinary abort has no primary
+command-owned reservation proof. Its release obligation is the separately
+carried `stream_create_bucket_write_reservation`. The assertion now identifies
+that exact creation proof rather than unwrapping the absent primary proof. The
+existing encrypted Direct PUT waiter/stream-abort test passed in that run.
+
+After correction, both focused tests passed in 5.612s (Nextest
+`65e273c3-1467-4708-b138-787cf75be8b8`), including the eight new introduction
+cases. Strict all-target/all-feature Clippy, formatting, storage boundary and
+diff checks passed. The full workspace suite was not rerun for this test-only
+candidate extension.
+
+Streamed-PUT abort terminal failures add twenty-four schedules across empty/two-
+segment payloads and PUT/independent UploadPart waiters: before/after creation-
+proof release, genuinely lost release reply, before/after slot retirement, and
+failed reinspection. Failure preserves physical files/acknowledgements and the
+waiting owner; exact proof and pending-slot observations distinguish confirmed
+release from an unconfirmed reply. Same-holder retry skips confirmed cohort
+work, reconfirms release before retirement when necessary, and invokes exactly
+one reinspection. Lost retirement/reinspection retries must not mutate durable
+member state. The whole-MPU extensions below cover the corresponding failures;
+non-test abort eligibility stays closed pending the ordinary-abort gate review.
+
+Whole-MPU abort now has test-only stream-introduction contender eligibility,
+requiring the exact multipart-abort terminal class and excluding any release of
+the waiting request's stable proof. Eight initial cases cover empty/two-segment
+uploads with PUT, same-upload existing/unused part, and independent same-key
+upload waiters. The fixture retains two committed parts, an unfinished
+replacement, an empty session and a previously closed attempt. All-member abort
+assertions check exact cleanup ownership and removed upload/manifest/session
+metadata; ciphertext, acknowledgements and provisional-DEK readback remain
+intact. Only the abort's exact bucket reservation is released. Fresh decisions
+reject both same-upload part requests with `NoSuchUpload` before invoking the
+callback; PUT and the independent upload receive their unchanged facts. The
+decision/capture boundary performs no mutation and cannot drain another contender.
+Whole-MPU candidate eligibility remains test-only pending review of the complete
+ordinary-abort matrix and its activation gate.
+
+Whole-MPU damaged custody adds sixty-four schedules across formerly published
+parts and unpublished replacement attempts, four waiter relationships and
+empty/two-segment payloads. Independently deleting a retained creation resource
+or final unused window must reject retirement before any hook, with the specific
+resource/window invariant diagnostic, both before slot removal and after a lost
+retirement reply. Rejection preserves complete member rows and write counts,
+reservations, waiting custody, ciphertext, acknowledgements and provisional-DEK
+readback. Exact restoration (including cascading participant rows) reproduces
+the retained rows before retrying the same holder to convergence. All existing
+all-member abort, retry-count and subject-bound fresh-decision assertions remain
+active. The corruption helper is shared only between owner-local test modules;
+no production mutation interface is exposed.
+
+Whole-MPU damaged-custody validation: all seven focused tests passed in 40.125s
+(Nextest `b0640c68-3d4e-49d1-bfa2-2aec35d936f4`), including the sixty-four new
+schedules. Strict all-target/all-feature Clippy, formatting, storage boundary
+and diff checks passed. The full workspace suite was not rerun for this
+test-only extension.
+
+Whole-MPU partial publication adds twenty-four schedules across the four
+same-key waiter relationships and empty/two-segment attempts. Lost marker,
+witness-apply and primary-apply replies pin the exact five-member application
+prefix. Unapplied replicas retain their original upload/part/session manifests,
+generation reservations/counters and complete staging rows; applied replicas
+must satisfy the exact all-owner abort transition and metadata-removal checks.
+The abort proof and pending slot remain retained before retry, and physical
+evidence/readback and waiting custody remain unchanged. Retry reconfirms the
+marker exactly once only after marker reply loss, executes exactly the
+unconfirmed application suffix (including the lost-reply member), then confirms
+one release, one retirement and one fresh reinspection. Existing subject-bound
+waiting decisions and terminal custody checks run after convergence.
+
+Whole-MPU partial-publication validation: all five focused tests passed in
+27.198s (Nextest `02d21397-65ab-43c8-b5d2-88c4a02e51e7`), including the
+twenty-four new schedules. Strict all-target/all-feature Clippy, formatting,
+storage boundary and diff checks passed. The full workspace suite was not rerun
+for this test-only extension.
+
+Whole-MPU terminal retry coverage adds forty-eight schedules across the four
+same-key waiter relationships and empty/two-segment attempts: before/after
+reservation release, genuinely lost release reply, before/after slot retirement,
+and failed reinspection. Before retry, all-member abort ownership/manifest checks
+and physical readback remain valid; exact reservation inventory and primary-slot
+presence distinguish confirmed release and retirement from uncertainty. Waiting
+custody and independent uploads remain unchanged. Same-holder retry skips
+confirmed marker/application work, performs exactly one release attempt only
+when unconfirmed, orders release confirmation before retirement, and counts one
+retirement completion when needed and exactly one reinspection. Already-removed
+slot retries must not mutate durable member state. Subject-bound `NoSuchUpload`
+and fresh waiting-request decisions remain checked after convergence.
+
+Whole-MPU terminal retry validation: all four focused tests passed in 24.369s
+(Nextest `87892095-e320-487b-8cda-4e9b494ea562`), including the forty-eight new
+schedules. Strict all-target/all-feature Clippy, formatting, storage boundary
+and diff checks passed. The full workspace suite was not rerun for this
+test-only extension.
+
+Whole-MPU subject isolation adds four unrelated-key cases: PUT and independent
+UploadPart waiters with empty/two-segment aborted attempts. The fixture explicitly
+requires distinct keys on the same object PG before installing the abort, and
+seeds the independent upload at the exact waiting key. Its complete upload record
+is preserved on every replica and returned unchanged at fresh decision, including
+the key and requested part number. All retained-owner, physical-evidence,
+reservation and non-mutation assertions from the original matrix remain active.
+
+Whole-MPU subject-isolation validation: both focused tests (twelve cases) passed
+in 7.265s (Nextest `b9758c38-2acd-4c03-8e5c-2cc5cd0d7a62`). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+The full workspace suite was not rerun for this test-only extension.
+
+Initial whole-MPU abort validation: the new eight-case matrix and both existing
+Direct PUT whole-MPU abort regressions passed (three tests, 7.283s; Nextest
+`1cdca351-429b-45dd-93c4-91dbbbf6c36c`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. The full workspace suite
+was not rerun for this test-gated extension.
+
+Review correction: same-upload `NoSuchUpload` assertions now bind the returned
+upload ID to the aborted upload's exact string identity. The eight-case matrix
+passed in 6.830s (Nextest `34804f59-47ba-4f7e-863e-028d9b93f6a5`); strict Clippy,
+formatting and diff checks passed. The full suite was not rerun for this
+assertion-only correction.
+
+UploadPart damaged-custody coverage adds thirty-two schedules across four waiter
+relationships and empty/two-segment attempts, with committed parts and a live
+sibling. Independently removing the retained creation resource or final unused
+window must prevent retirement confirmation both before slot removal and after
+a lost retirement reply. The same owning retry rejects the damage without
+reinspection, repeated confirmed work, or changes to durable member state,
+reservation inventory, files or acknowledgements. Committed parts remain
+decryptable. Exact restoration includes cascading window participant rows and
+must reproduce the complete pre-damage member snapshot before the same holder
+converges. Existing all-member closed-owner, sibling/committed-part preservation,
+exact retry-count and fresh-decision assertions then run unchanged.
+
+Review correction: damaged UploadPart retries must produce the specific missing
+resource or invalid-window custody diagnostic and invoke the retirement
+`before-delete` hook exactly zero times. An unrelated retirement failure or any
+arrival at that mutation boundary cannot satisfy the regression.
+Both corrected tests (thirty-two schedules) passed in 16.162s (Nextest
+`cdf22f74-25a3-463f-9f0d-93c81a605694`). Strict Clippy, formatting and diff checks
+passed; the full suite was not rerun for this assertion-only correction.
+
+UploadPart damaged-custody validation: all eight focused UploadPart-abort tests
+passed in 28.598s (Nextest `1024b985-1ee4-403c-aed0-07516c421605`), including the
+thirty-two new schedules. The initial run caught a fixture comparison including
+SQLite's cumulative write count across deliberate corruption/restoration; exact
+durable rows are now compared across restoration, while both rows and cumulative
+write count remain pinned across the rejected retry itself. Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+The full workspace suite was not rerun for this test-only extension.
+
+UploadPart abort partial publication adds twenty-four schedules across the same
+four waiter relationships and empty/two-segment attempts, with two committed
+parts and a live sibling. Lost marker, witness-apply and primary-apply replies
+pin the exact witness-first application prefix on all five replicas: applied
+members have the closed owner and no session/segments; unapplied members retain
+the original owner and exact session/segment records. The pending slot remains
+present. Uploads, sibling and committed owners, decryptable committed payloads,
+physical files/acknowledgements and waiting custody remain unchanged. Retry
+counts exactly one marker reconfirmation only for marker loss, five applications
+after marker loss or exactly the unconfirmed suffix including the lost-reply
+member after apply loss, one retirement and one reinspection. No creation-proof
+release is allowed for this abort; the exact reservation inventory stays fixed.
+
+UploadPart partial-publication validation: all six focused UploadPart-abort tests
+passed in 25.722s (Nextest `29fad223-3a35-40cf-86a3-1558d23f22c8`), including the
+twenty-four new schedules. Strict all-target/all-feature Clippy, formatting,
+storage boundary and diff checks passed. The full workspace suite was not rerun
+for this test-only extension.
+
+UploadPart abort terminal failures add twenty-four schedules: before slot
+retirement, lost retirement reply, and failed reinspection, across empty/two-
+segment attempts and PUT, same-upload/same-part distinct-session,
+same-upload/different-part, and independent-upload waiters. Every case includes
+two committed parts and a live sibling attempt. Before retry, every cohort
+member must retain the exact closed owner, remove the aborted session and its
+segments, and preserve both uploads, sibling session/segments, and committed
+owners. Committed parts remain decryptable; all physical bytes and acknowledgement
+rows and the waiting owner's custody remain unchanged. Reservation inventory is
+unchanged because UploadPart creation custody was already released. Retry skips
+confirmed marker/application/release work, counts exactly one retirement
+after-commit boundary when needed and exactly one reinspection, and cannot mutate
+member state when the slot was already removed. Existing fresh-decision and
+subject-isolation assertions run after convergence.
+
+UploadPart terminal-failure validation: all five focused UploadPart-abort tests
+passed in 23.682s (Nextest `196105d3-b120-4c0a-a5f3-a53b99874cc9`), including the
+twenty-four new schedules. The initial run caught a missing read-snapshot guard
+in the fixture's pre-retry owner inspection; that inspection now uses the same
+transaction boundary as the post-convergence checks. Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. The full workspace
+suite was not rerun for this test-only extension.
+
+Streamed-PUT damaged-custody coverage adds sixteen schedules: independently
+remove the retained creation resource or the final unused window, before slot
+removal or after a lost retirement reply, across empty/two-segment payloads and
+both waiter kinds. The same owning retry must reject custody damage even when
+the slot is already absent, without changing durable member state, proofs or
+physical evidence, and without reaching reinspection. Restoring the exact saved
+rows (including the window's cascading participant rows) permits convergence without reapplying confirmed members or releasing the
+creation proof again. Existing all-replica closed-owner and fresh-decision
+assertions run after recovery.
+
+Damaged-custody validation: all seven focused streamed-PUT-abort tests passed in
+11.868s (Nextest `cd8357b2-200f-4eca-83ba-07ec4f7282e0`). The initial run exposed
+a fixture restoration error: deleting a window cascades to its participants,
+which must also be restored before successful retry. Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. The full workspace
+suite was not rerun for this test-only extension.
+
+Streamed-PUT partial publication adds twelve schedules across empty/two-segment
+payloads and both waiter kinds: lost publication-marker reply, lost witness apply
+reply, and lost primary apply reply. Before retry, every replica's exact owner
+and session-presence state must match the witness-first application prefix; the
+creation proof, pending slot and physical evidence remain retained. Same-holder
+retry explicitly reconfirms a lost marker and applies exactly the unconfirmed
+members, then releases creation custody before retirement and reinspection.
+Already-confirmed members and marker work cannot be repeated.
+
+Review correction: marker reconfirmation is counted only at its `after-commit`
+boundary and must occur exactly once, rather than counting all internal hooks.
+Applied witness/primary replicas must also have an empty staged-segment manifest
+before retry, independently of session removal and exact owner validation.
+The twelve-schedule partial-publication test passed in 8.071s (Nextest
+`e41c0739-20b9-41ab-afce-718098d5823a`). Strict Clippy, formatting and diff checks
+passed; the full workspace suite was not rerun.
+
+Partial abort validation: five focused streamed-PUT-abort tests passed in
+11.191s (Nextest `6b1e7c43-fdb9-40ec-99e5-d0086198fb70`), including twelve new
+partial-publication schedules. Strict all-target/all-feature Clippy, formatting,
+storage boundary and diff checks passed. The full workspace suite was not rerun
+for this test-only extension.
+
+Streamed-PUT abort failure validation: four focused tests passed in 10.309s
+(Nextest `c24bba11-6d7b-4d7b-871b-95edc9b43ff6`), including the twenty-four new
+failure schedules. Strict all-target/all-feature Clippy, formatting, storage
+boundary and diff checks passed. The full workspace suite was not rerun for this
+test-only extension.
+
 ## Coordinated Integration Checklist — 2026-11-03
 
 This is the current execution checklist, consolidated from the contract and

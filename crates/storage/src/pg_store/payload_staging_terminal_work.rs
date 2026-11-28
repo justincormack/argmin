@@ -131,6 +131,16 @@ impl ContextualCommand {
                 _ => false,
             },
             Input::Ordinary(command) => match command.payload() {
+                P::AbortMultipartUpload(_) => {
+                    cfg!(test)
+                        && self.terminal_slot_work() == TerminalSlotWork::MultipartAbort
+                        && !self.terminal_releases_reservation(waiting)
+                }
+                P::AbortStreamUpload(_) => {
+                    cfg!(test)
+                        && self.terminal_slot_work() == TerminalSlotWork::StreamAbort
+                        && !self.terminal_releases_reservation(waiting)
+                }
                 P::DeleteObjectVersion(_) | P::InsertDeleteMarker(_) => {
                     // Deletion transfers exact payload custody to reclaim;
                     // marker-only commands introduce no physical cleanup.

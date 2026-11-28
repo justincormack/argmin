@@ -6,6 +6,9 @@
 //! never the retained owners, their files or their acknowledgements.
 use super::*;
 
+#[path = "payload_staging_stream_introduction_multipart_abort_tests.rs"]
+mod introduction;
+
 struct AbortedUpload {
     command: MetadataCommandEnvelope,
     attempts: Vec<StagedPart>,

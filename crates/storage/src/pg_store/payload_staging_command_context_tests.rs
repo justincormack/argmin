@@ -278,6 +278,22 @@ fn staging_command_context_preserves_source_and_requires_durable_abandonment() {
         assert_eq!(received.encode_field().unwrap(), bytes);
         let before = introduction::state(&pg);
         let writes = pg.conn.total_changes();
+        let MetadataCommandPayload::CommitStreamPart(part) = source.payload() else {
+            unreachable!()
+        };
+        let mut independent = part.bucket_write_reservation.clone();
+        independent.owner_token.push_str("-independent-waiter");
+        assert_eq!(
+            received.terminal_slot_work(),
+            TerminalSlotWork::AbandonedPart
+        );
+        assert!(!received.terminal_releases_reservation(&independent));
+        assert!(
+            !received.permits_stream_introduction_contender(&independent),
+            "source-bound cleanup must not enter ordinary-abort dispatch"
+        );
+        assert_eq!(pg.conn.total_changes(), writes);
+        assert_eq!(introduction::state(&pg), before);
         assert!(matches!(
             received
                 .application(&topology())
