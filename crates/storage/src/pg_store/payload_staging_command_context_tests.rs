@@ -288,10 +288,11 @@ fn staging_command_context_preserves_source_and_requires_durable_abandonment() {
             TerminalSlotWork::AbandonedPart
         );
         assert!(!received.terminal_releases_reservation(&independent));
-        assert!(
-            !received.permits_stream_introduction_contender(&independent),
-            "source-bound cleanup must not enter ordinary-abort dispatch"
-        );
+        assert!(received.permits_stream_introduction_contender(&independent));
+        assert!(!received.permits_stream_introduction_contender(&part.bucket_write_reservation));
+        let mut renewed = part.bucket_write_reservation.clone();
+        renewed.lease_deadline += 1;
+        assert!(!received.permits_stream_introduction_contender(&renewed));
         assert_eq!(pg.conn.total_changes(), writes);
         assert_eq!(introduction::state(&pg), before);
         assert!(matches!(

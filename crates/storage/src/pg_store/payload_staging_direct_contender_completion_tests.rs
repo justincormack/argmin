@@ -9,6 +9,9 @@ use super::*;
 #[path = "payload_staging_direct_contender_multipart_deletion_tests.rs"]
 mod deletion;
 
+#[path = "payload_staging_stream_introduction_finalizer_completion_tests.rs"]
+mod finalizer_completion;
+
 struct CompletedUpload {
     command: MetadataCommandEnvelope,
     selected: Vec<Part>,
@@ -202,12 +205,22 @@ fn prepare_completion_for_version(
 }
 
 fn assert_completed(f: &Setup, upload: &CompletedUpload) {
-    let command = completion::payload(&upload.command);
     for member in 0..5 {
         let node = f.map.node(NodeId::new(member)).unwrap().test_node();
         let pg = node.get_pg(upload.command.id().pg_id().get()).unwrap();
         let snapshot = pg.command_build_snapshot().unwrap();
         completion::assert_complete(&pg, &upload.command, &upload.owners);
+        snapshot.finish().unwrap();
+    }
+    assert_completed_payload(f, upload);
+}
+
+fn assert_completed_payload(f: &Setup, upload: &CompletedUpload) {
+    let command = completion::payload(&upload.command);
+    for member in 0..5 {
+        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+        let pg = node.get_pg(upload.command.id().pg_id().get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
         let StoredObject::Live(object) = pg
             .get_object_version(
                 &command.object.bucket,

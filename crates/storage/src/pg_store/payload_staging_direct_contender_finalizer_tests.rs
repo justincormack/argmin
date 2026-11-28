@@ -6,13 +6,25 @@
 use super::*;
 use crate::node_runtime::pg_store::TerminalReservationObservation as Released;
 
+#[path = "payload_staging_stream_introduction_finalizer_tests.rs"]
+mod introduction;
+
 fn install_cleanup(
     f: &Setup,
     admission: &crate::StorageClusterRouteAdmission,
     section: &crate::cluster::EmbeddedPublicationSection<'_>,
     part: &Part,
 ) -> MetadataCommandId {
-    let source = abandonment::source_context(&part.command);
+    install_cleanup_command(f, admission, section, &part.command)
+}
+
+pub(super) fn install_cleanup_command(
+    f: &Setup,
+    admission: &crate::StorageClusterRouteAdmission,
+    section: &crate::cluster::EmbeddedPublicationSection<'_>,
+    command: &MetadataCommandEnvelope,
+) -> MetadataCommandId {
+    let source = abandonment::source_context(command);
     let abandoned = abandonment_preparation::handoff(
         &f.map,
         admission,

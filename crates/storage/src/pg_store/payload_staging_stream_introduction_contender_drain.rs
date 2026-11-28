@@ -236,15 +236,25 @@ impl<'request, 'admission, 'section, 'route>
             unreachable!()
         };
         let result = (|| {
+            let retained_finalizer = owner.work().retained_finalization_proof;
+            let reservation = if retained_finalizer {
+                owner.retained_finalizer_reservation_observation()
+            } else {
+                owner.reservation_observation()
+            };
             if !matches!(
-                owner.reservation_observation(),
+                reservation,
                 TerminalReservationObservation::NotRequired
                     | TerminalReservationObservation::Released
             ) {
                 self.scope.begin_contender_attempt()?;
                 #[cfg(test)]
                 hook("release", "before")?;
-                owner.release_reservation()?;
+                if retained_finalizer {
+                    owner.release_retained_finalizer_reservation()?;
+                } else {
+                    owner.release_reservation()?;
+                }
                 #[cfg(test)]
                 hook("release", "after")?;
             }
@@ -300,6 +310,17 @@ impl<'request, 'admission, 'section, 'route>
 {
     pub(in crate::node_runtime) fn error(&self) -> &IntroductionContenderDrainError {
         &self.error
+    }
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_has_lost_release_reply(&self) -> bool {
+        matches!(
+            &self.error,
+            IntroductionContenderDrainError::Release(crate::BucketSnapshotLoadError::Store(
+                StoreError::OperationDeadlineExceeded {
+                    context: "terminal reservation release reply lost"
+                }
+            ))
+        )
     }
     pub(in crate::node_runtime) fn retry_embedded(
         self,

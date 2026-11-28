@@ -184,7 +184,13 @@ impl ContextualCommand {
                 }
                 _ => false,
             },
-            Input::AbandonedPart(_) => false,
+            Input::AbandonedPart(_) => {
+                // Candidate integration only: retain the authenticated source
+                // and its finalization proof, never dispatch as ordinary abort.
+                cfg!(test)
+                    && self.terminal_slot_work() == TerminalSlotWork::AbandonedPart
+                    && !self.terminal_releases_reservation(waiting)
+            }
         }
     }
 

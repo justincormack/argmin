@@ -356,6 +356,15 @@ fn staging_terminal_custody_binds_published_payload_to_authenticated_source_mani
 
 #[test]
 fn staging_terminal_custody_preserves_completed_object_and_reclaim_destinations() {
+    completed_destinations(false);
+}
+
+#[test]
+fn staging_terminal_custody_rejects_completed_object_and_reclaim_corruption() {
+    completed_destinations(true);
+}
+
+fn completed_destinations(damage: bool) {
     for count in [0, 2] {
         let Fixture {
             dir: _dir,
@@ -411,6 +420,47 @@ fn staging_terminal_custody_preserves_completed_object_and_reclaim_destinations(
             assert!(retirement_accepts(&context, &pg));
             assert_eq!(observe(&pg), before);
             assert!(pg.conn.is_autocommit());
+            if damage {
+                for corrupt_manifest in [false, true] {
+                    if corrupt_manifest && count == 0 {
+                        continue;
+                    }
+                    let token: String = pg.conn.query_row("SELECT owner_token FROM payload_staging_resources WHERE attempt = ?1 AND role = 2", [&owner.subject.id.attempt], |row| row.get(0)).unwrap();
+                    if corrupt_manifest {
+                        assert_eq!(pg.conn.execute("UPDATE payload_staging_references SET logical_size = logical_size + 1, stored_size = stored_size + 1 WHERE attempt = ?1 AND window_index = 0", [&owner.subject.id.attempt]).unwrap(), 1);
+                    } else {
+                        assert_eq!(pg.conn.execute("UPDATE payload_staging_resources SET owner_token = ?1 WHERE attempt = ?2 AND role = 2", rusqlite::params![format!("{token}-crossed"), owner.subject.id.attempt]).unwrap(), 1);
+                    }
+                    let snapshot = pg.command_build_snapshot().unwrap();
+                    let damaged_owner =
+                        sql::load(&pg.conn, owner.subject.object_pg, &owner.subject.id.attempt)
+                            .unwrap()
+                            .unwrap();
+                    damaged_owner.validate(&topology()).unwrap();
+                    snapshot.finish().unwrap();
+                    let damaged = observe(&pg);
+                    let changes = pg.conn.total_changes();
+                    let error = context.inspect_abandoned_part_custody(&pg, 0).unwrap_err();
+                    let diagnostic = if corrupt_manifest {
+                        "authenticated source manifest"
+                    } else {
+                        "conflicting terminal responsibility"
+                    };
+                    assert!(error.to_string().contains(diagnostic), "{error}");
+                    assert!(!retirement_accepts(&context, &pg));
+                    assert_eq!(observe(&pg), damaged);
+                    assert_eq!(pg.conn.total_changes(), changes);
+                    if corrupt_manifest {
+                        assert_eq!(pg.conn.execute("UPDATE payload_staging_references SET logical_size = logical_size - 1, stored_size = stored_size - 1 WHERE attempt = ?1 AND window_index = 0", [&owner.subject.id.attempt]).unwrap(), 1);
+                    } else {
+                        assert_eq!(pg.conn.execute("UPDATE payload_staging_resources SET owner_token = ?1 WHERE attempt = ?2 AND role = 2", rusqlite::params![token, owner.subject.id.attempt]).unwrap(), 1);
+                    }
+                    assert_eq!(introduction::state(&pg), before.0);
+                    let restored = observe(&pg);
+                    assert!(retirement_accepts(&context, &pg));
+                    assert_eq!(observe(&pg), restored);
+                }
+            }
         }
     }
 }

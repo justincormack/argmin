@@ -19569,6 +19569,285 @@ checks passed. This completes the embedded ordinary-abort eligibility step;
 source-bound abandonment, remote/mixed waiting-introduction contender composition
 and live request/recovery activation remain separate follow-ups.
 
+### Candidate source-bound abandonment introduction contenders
+
+The next family admits `Input::AbandonedPart` only under `cfg(test)`, requiring
+the distinct `AbandonedPart` terminal class and excluding release of the waiting
+proof's stable identity. This supersedes the blanket exclusion in the earlier
+test-build canary, not the non-test gate. The canary now proves that decoded
+source-bearing context retains its distinct class, accepts an independent proof
+in test builds, and rejects the source finalization proof including a renewed
+lease. No bare ordinary-abort reconstruction or new release authority is added.
+
+The initial matrix exposed a missing driver integration: the ordinary command's
+reservation observation is `NotRequired` for source-bearing cleanup, while the
+separate retained-finalizer observation still owes release. Retirement correctly
+rejected that unfinished terminal work. The driver now selects the existing
+retained-finalizer observation/release methods for this context, matching the
+Direct PUT contender handoff, before attempting retirement. Ordinary command
+release behavior is unchanged; the source-bearing family remains test-gated.
+
+Initial acceptance covers eight encrypted cases: empty/two-segment finalizers
+against PUT, same-upload/same-part distinct-session, same-upload/different-part,
+and independent same-key upload waiters. The existing authenticated abandonment
+handoff records the source and installs its source-bearing cleanup before the
+waiting introduction captures it. The same owning contender driver applies the
+cleanup across the cohort, releases only the exact source finalization proof,
+retires the slot and requires fresh decision. Every replica must retain the
+complete expected closed owner including original windows and source-proof
+custody, remove the failed session/segments, preserve both uploads, and reach
+the cleanup's applied position. Ciphertext, acknowledgements, provisional-DEK
+readback, the independent waiting staged owner and waiting proof remain intact.
+The fresh decision receives the exact requested upload/part or absent current
+object; declining it performs no mutation or successor drain.
+
+The subject-isolation extension adds six cases: empty/two-segment finalizers
+against unrelated-key PUT and UploadPart waiters, and exact source-session reuse.
+Distinct keys are selected on the same object PG with explicit placement
+assertions. UploadPart decisions must retain the exact independent upload, key
+and part. Exact-session decisions return success and reach storage capture,
+which must reject with `fresh staging capture cannot adopt existing attempt
+responsibility`. All cases preserve the all-member closed-owner, physical
+file/acknowledgement and proof checks above; rejected capture must leave every
+member's durable state and mutation count unchanged. This is fourteen schedules
+across three source-bound matrix tests, not production activation.
+
+The replacement-preservation extension adds four schedules: empty/two-segment
+abandoned replacements against PUT and same-upload/part waiters. Before preparing
+the failed finalizer it publishes real encrypted parts 3 and 11 and stages an
+independent live part-7 session. The finalizer must carry the exact old part-3
+record and displaced segments, proving this is a replacement, not first-part
+creation. After source-bound cleanup, every replica retains both complete
+published owners and the sibling's complete owner/session/manifest. Readback
+requires the exact original committed part records and segment rows, provisional
+DEK decryption, and unchanged files and acknowledgement rows. The abandoned new
+payload remains retained for cleanup; it cannot replace the committed part.
+The same waiting-proof and fresh-decision non-mutation checks still apply.
+
+Already-published part ownership adds four schedules: empty/two-segment parts
+against PUT and UploadPart waiters. A real encrypted part is published first;
+a later command for the same payload carries a distinct acquired finalization
+proof and is abandoned through the authenticated all-member handoff. The test
+explicitly distinguishes the winning and abandoned command IDs and proof
+identities. Source-bound cleanup must preserve the exact published owner on
+every replica, changing only its additional abandoned-finalization obligation.
+The original finalization obligation, windows, references, upload, committed
+part and segment manifest remain exact, with unchanged files/acknowledgements
+and successful provisional-DEK readback. Only the duplicate proof is released;
+the waiting proof survives until its scope ends. Fresh request decisions remain
+subject-bound and non-mutating, with the one-contender barrier still enforced.
+This covers a still-selected Part destination, not a completed Object/Reclaim
+destination or a subsequently replaced source owner.
+
+Replaced-source coverage adds four schedules with empty/two-segment old parts,
+a real two-segment replacement, and PUT/UploadPart waiters. Before installing the
+duplicate finalization source, the test publishes the replacement and explicitly
+requires a different payload generation and exact displaced-part/segment inputs.
+The old owner must already be `Retiring(PublishedUnreferenced)` with its references
+removed. Source-bound cleanup adds only the abandoned-proof obligation to that
+exact retained owner on every replica; the old windows and physical files/acks
+remain intact and decryptable. The replacement's exact published owner, part row,
+segment manifest, encrypted readback and acknowledgement evidence remain intact.
+Fresh decision, proof-release isolation and the one-contender barrier are checked
+for both waiting operations. This closes the replaced-source composition case,
+not the completed Object/Reclaim destination cases.
+
+Completed-object/reclaim coverage adds eight schedules: empty/two-segment source
+parts, a completed object either still current or displaced by another encrypted
+multipart completion, and PUT/UploadPart waiters. The fixture retains selected,
+omitted and unfinished attempts. Before cleanup, all members must have the exact
+Object references or the independently derived Reclaim references and retirement
+state. Authenticated duplicate-finalizer abandonment adds only its proof to the
+selected source owner's obligations. Every other owner remains exact, including
+the omitted and unfinished attempts; old files and acknowledgement rows survive.
+The current object's generation, encryption, ETag, size, layout and exact
+part/segment manifest are checked on every member. Committed-DEK readback verifies
+the current object, and displacement retains the exact multipart reclaim root.
+The fresh PUT decision sees the current winner; the completed upload's UploadPart
+fails with its exact `NoSuchUpload` identity before invoking the callback. Both
+paths preserve request proof isolation and the one-contender barrier. The shared
+completion fixture separates payload verification from owner verification so
+the additional authenticated proof obligation is checked explicitly rather than
+mistaken for the original completion-only owner state.
+
+Partial-publication coverage adds twelve source-bound schedules: lost replies
+after marker commit, witness apply and primary apply, crossed with empty/two-
+segment abandoned replacements and PUT/UploadPart waiters. Before retry, every
+member must have the exact active or closed source owner appropriate to its
+application position, with source session/segments preserved on unapplied members
+and absent on applied members. The primary slot and finalization reservation
+remain held. Committed parts, the live sibling attempt, independent waiting
+payload and their files/acknowledgements are checked before and after retry.
+Retries count exactly one marker attempt only after a lost marker reply, five
+application attempts in that case, and five/four after a lost witness/primary
+reply respectively. Confirmed marker work is forbidden on application retries;
+release, retirement and fresh reinspection each occur exactly once. Existing
+fresh-decision and one-contender assertions then run on the converged result.
+
+Terminal interruption coverage adds twenty-four schedules: before release, a
+genuinely lost release reply, after confirmed release, before slot deletion,
+after retirement commit and before reinspection, crossed with empty/two-segment
+abandoned replacements and PUT/UploadPart waiters. The existing terminal-layer
+lost-reply seam performs durable release without recording confirmation; this
+is distinct from the driver hook after a successful confirmed release. Tests
+require the exact remaining proof inventory and primary slot state, all-member
+closed owners and removed source manifests, and unchanged committed/sibling
+payload evidence before retry. Retry counts require one release only when it
+was never attempted or remains unconfirmed, no repeated publication, one
+retirement attempt unless already confirmed, and exactly one reinspection.
+Retries after lost retirement replies or failed reinspection must leave every
+member's durable rows and mutation count unchanged.
+
+The lost-release regression uses a test-only owner-local predicate for the exact
+typed release error. Initial diagnostic assertions failed because the production
+bucket-snapshot error deliberately exposes neither its inner display string nor
+an `Error::source()` chain. No production diagnostic exposure was broadened;
+the regression still distinguishes the injected lost reply from an unrelated
+release error before asserting retained custody and exact retry counts.
+
+Unpublished custody-damage coverage adds sixteen schedules: crossed finalization
+proof owner tokens and missing unused windows, before deletion and after a lost
+retirement reply, with empty/two-segment abandoned replacements and PUT/UploadPart
+waiters. Each corrupts only the primary's retained custody after publication and
+release are confirmed. Retrying the same owner must report the specific custody
+diagnostic and invoke zero before-delete boundaries, preserving every member's
+durable rows/mutation counts, waiting proof and all physical evidence. Exact
+restoration must reproduce the original durable rows, after which the same owner
+converges with the existing exact retry counts and no repeated publication or
+release. This tests both pending-slot presence and already-removed-slot replay;
+it does not substitute for authenticated-source or published-manifest corruption.
+
+Missing-source coverage adds eight schedules that remove only the primary's
+exact abandoned-source tombstone after publication/release, before deletion or
+after a lost retirement reply. Empty/two-segment abandoned replacements and both
+waiting operations retain their otherwise intact owner/proof state. Retirement
+must fail with the source-log diagnostic before any deletion boundary, preserving
+all durable state and physical evidence. Restoring the exact saved source row
+must restore the complete durable snapshot and permit the same owner to converge
+without repeating confirmed work. This tests absence of authenticated source
+evidence, not a forged equal-CRC source or damaged compacted receipt.
+
+Published custody-damage coverage adds twenty schedules. Sixteen cross the
+additional abandoned-finalization proof's owner token on selected/replaced parts,
+with empty/two-segment payloads, both waiters and interruption before deletion or
+after retirement commit. Four change the selected part's logical/stored reference
+lengths together. Both damaged forms explicitly pass owner structural validation;
+retirement must instead reject their disagreement with authenticated source proof
+or manifest. Tests require the specific diagnostic, zero deletion-boundary
+attempts and unchanged durable rows/mutation counts, waiting proof, original
+payload and replacement evidence. Exact restoration permits the same owner to
+retry retirement and reinspection once, without repeating publication/release.
+Already-removed-slot replay must make no durable mutation. These composition
+tests cover selected and replaced Part owners; completed Object/Reclaim damage
+coverage must be assessed separately in the final audit.
+
+#### Source-bound contender evidence audit
+
+| Boundary | Evidence and scope |
+| --- | --- |
+| Equal-CRC source substitution | `staging_abandonment_source_rejects_crc_collision_before_and_after_compaction` changes reservation/owner fields with compensated CRC64, decodes the carrier, and requires non-mutating rejection with retained, reopened and compacted stores; the exact source then succeeds. This is source authentication coverage, not a waiting-request retry simulation. |
+| Bounded receipt retention | `staging_abandonment_pruned_prefix_authenticates_source_against_later_checkpoint` removes the earlier prefix and authenticates source N-1 against checkpoint N, including epoch reset. `staging_abandonment_compacted_source_requires_contiguous_authenticated_receipts` rejects missing source/suffix, altered checksum/hash/SHA and coherently relinked but unanchored suffixes without mutation. |
+| Restart/terminal retirement | `staging_terminal_custody_preserves_closed_and_published_owners_through_restart_and_compaction` checks exact cleanup custody and `require_slot_retirement_custody` before/after reopening with full log rows removed. The new waiting-request tests separately retain source-bearing context through partial publication and uncertain terminal retries. |
+| Object/Reclaim destinations | Existing positive custody tests and the eight encrypted waiting-request schedules establish destination preservation and request decisions. The audit found the negative destination matrix missing; `staging_terminal_custody_rejects_completed_object_and_reclaim_corruption` now adds six cases crossing the additional proof or a nonempty reference's lengths. Each remains structurally valid but fails source-specific inspection and the actual retirement custody gate without mutation, then succeeds after exact restoration. |
+
+The factoring is intentional: `complete_pending_retirement.rs` invokes
+`require_slot_retirement_custody` inside the retirement transaction for both
+present and absent slots; its source-bearing branch uses the same source/manifest
+validator exercised above. The stream-introduction driver retains that complete
+context and invokes this retirement path without replacing its custody checks.
+The waiting-request corruption schedules independently prove zero effects and
+retained retry ownership before/after slot removal. We do not claim that every
+restart, receipt mutation and destination is crossed with every waiting request.
+The audit found no additional distinct embedded-candidate branch requiring that
+full Cartesian product after adding the destination negatives.
+
+Next: review this factored evidence and the passing full validation before removing
+the source-bound test-only eligibility gate. Remote/mixed composition and live
+activation remain later steps; checkpoint transfer is not a dependency.
+
+Audit validation: all 34 selected finalizer, terminal-custody, equal-CRC source,
+receipt-retention and historical-source tests passed in 22.862s (Nextest
+`8ce7382f-89b5-4aee-a7ea-62ae60c58483`). The first new destination run exposed a
+test-accounting error: row restoration cannot restore SQLite's cumulative mutation
+counter. The corrected regression compares exact restored rows and separately
+requires unchanged rows/counters during every rejected and restored inspection.
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. The subsequent full workspace validation below supersedes the outstanding
+full-suite notes in the preceding incremental validation history.
+
+Full source-bound slice validation (2026-11-28): `cargo fmt --all -- --check`,
+`cargo clippy --all-targets --all-features -- -D warnings`, and
+`./scripts/check-storage-cluster-boundaries` passed before `cargo nextest run`.
+The full suite passed all 11,783 tests in 1473.726s (18 slow, 6 skipped).
+Source-bound contender eligibility remains test-only; this validation does not
+activate remote/mixed composition or live frontend/recovery selection.
+
+Initial source-bound contender validation: all 27 selected finalizer,
+source-context and ordinary-abort tests passed in 53.610s (Nextest
+`50749419-43c3-4e3a-b961-1ab939307372`), including the new eight-case matrix.
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff
+checks passed. The full workspace suite was not rerun for this test-gated slice.
+
+Subject-isolation extension validation: all 29 selected finalizer, source-context
+and ordinary-abort tests passed in 55.548s (Nextest
+`2916b2f5-962e-4332-a967-8f7f67993e14`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. No full workspace rerun
+for this test-only extension; the non-test source-bound gate remains closed.
+
+Replacement-preservation validation: all seven selected stream-introduction and
+Direct PUT finalizer tests passed in 7.347s (Nextest
+`58321741-3ad1-429e-a39a-6bb3a253f402`), including four new replacement schedules.
+Initial setup runs rejected overlong fixture session labels; the labels were
+shortened to fit the existing fixed-length ID helper without changing production
+behavior. Full workspace validation is still outstanding for this uncommitted
+slice; already-published source-owner and failure/retry cases remain open.
+
+Published-part extension validation: all eight selected stream-introduction and
+Direct PUT finalizer tests passed in 7.212s (Nextest
+`cac927d9-b39c-4b58-b865-49b1541d7015`). This supersedes the preceding outstanding
+already-published item only for the selected Part destination described above.
+The full workspace suite has not been rerun and production remains test-gated.
+
+Replaced-source extension validation: all nine selected stream-introduction and
+Direct PUT finalizer tests passed in 7.595s (Nextest
+`ed74578d-6df8-4279-b649-60d7cde9ece2`), including four new replaced-source
+schedules. No production gate or wire/storage format changed. Full workspace
+validation remains outstanding for the uncommitted slice.
+
+Completed-object/reclaim extension validation: all 20 selected finalizer and
+completion tests passed in 21.259s (Nextest
+`215c3730-b8d4-4956-adc7-9cdfdf660289`), including the eight new schedules and
+explicit all-member current-object/manifest checks. Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. Full workspace
+validation has not been rerun; source-bound eligibility remains test-only.
+
+Partial-publication extension validation: all 14 selected finalizer tests passed
+in 8.929s (Nextest `751ea588-9a7d-43d4-8cc7-f6dac62991c6`), including twelve new
+reply-loss schedules and exact retry counts. Full workspace validation remains
+outstanding; the source-bound production gate is unchanged.
+
+Terminal-interruption extension validation: all 17 selected finalizer tests
+passed in 15.605s (Nextest `0ad788e7-648f-4863-afd0-70452b22b19e`), including
+the twenty-four new terminal schedules. Full workspace validation remains
+outstanding, and the source-bound family remains test-only.
+
+Unpublished custody-damage validation: all 19 selected finalizer tests passed
+in 18.485s (Nextest `5caaf6b6-0c61-4230-9027-43685c72841f`), including sixteen
+new damage/restore schedules with specific diagnostics and zero pre-delete
+attempts. Full workspace validation remains outstanding; the production gate
+is unchanged.
+
+Missing-source extension validation: all 20 selected finalizer tests passed in
+18.056s (Nextest `d0b0d577-9680-43d5-940e-b417d781849e`), including eight new
+missing-source/restore schedules with zero deletion-boundary attempts. Full
+workspace validation remains outstanding; source-bound eligibility stays test-only.
+
+Published custody-damage validation: all 22 selected finalizer tests passed in
+22.762s (Nextest `cfcb69a9-9306-41be-b87d-6cd5c847490c`), including twenty new
+proof/manifest damage schedules. Both corruptions remain structurally valid and
+require source-specific diagnostics before any deletion-boundary attempt.
+Full workspace validation remains outstanding; the production gate is unchanged.
+
 The UploadPart abort matrix adds eight cases: empty/two-segment attempts against
 PUT, same-upload/same-part, same-upload/different-part and independent-upload
 waiters on the same object key. A separate live part-7 attempt retains its exact
