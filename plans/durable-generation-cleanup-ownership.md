@@ -19534,9 +19534,8 @@ admission and the host's one-minute load was 0.41. The workspace build took
 successfully after slow warnings (about 71s each). This validates the accumulated
 test-gated ordinary-abort slice, not an opened production gate.
 
-Next, review and open the embedded candidate gate as a distinct integration
-step, validating that changed configuration before committing. Remote/mixed
-stream-introduction **contender** composition remains
+The follow-up below opens the embedded candidate gate as a distinct integration
+step. Remote/mixed stream-introduction **contender** composition remains
 a later integration step: remote introduction publication/finish tests do not
 establish it. Live owner-loop/publisher/recovery selection and autonomous cleanup
 remain separate activation work. Checkpoint transferability remains explicitly
@@ -19549,6 +19548,26 @@ embedded/Unix/TLS terminal-handoff regressions selected by the retirement filter
 These transport tests are not evidence for remote waiting-introduction contender
 composition. Diff checks passed; this documentation-only audit did not rerun the
 full workspace suite.
+
+### Ordinary-abort embedded candidate gate opening
+
+The reviewed ordinary `AbortStreamUpload` and `AbortMultipartUpload` branches now
+remove their `cfg(test)` restriction. This supersedes the earlier test-only gate
+statements in this integration ledger. Both still require their exact terminal
+class and reject release of the waiting request's stable proof identity, including
+renewed leases. Source-bound `Input::AbandonedPart` remains ineligible. The
+existing owning drain retains one-contender reinspection, original authority/work
+bounds, confirmed-progress skipping and transactionally validated retirement
+custody. Abort leaves physical files and acknowledgements with retained owners;
+this change neither authorizes physical cleanup nor selects the live frontend,
+publisher or recovery paths. No format, schema or transaction changes are made.
+Opened-gate validation: formatting and strict all-target/all-feature Clippy
+passed, then Nextest `94d4e870-4c7f-4877-baa5-ec0e6839f025` passed all **11,763**
+tests in **1,454.263s** (18 slow, six skips). No other same-user Nextest run was
+active at admission and the one-minute load was 0.94. Storage boundary and diff
+checks passed. This completes the embedded ordinary-abort eligibility step;
+source-bound abandonment, remote/mixed waiting-introduction contender composition
+and live request/recovery activation remain separate follow-ups.
 
 The UploadPart abort matrix adds eight cases: empty/two-segment attempts against
 PUT, same-upload/same-part, same-upload/different-part and independent-upload

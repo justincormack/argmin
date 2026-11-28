@@ -132,13 +132,15 @@ impl ContextualCommand {
             },
             Input::Ordinary(command) => match command.payload() {
                 P::AbortMultipartUpload(_) => {
-                    cfg!(test)
-                        && self.terminal_slot_work() == TerminalSlotWork::MultipartAbort
+                    // Abort transfers cleanup custody, not physical deletion
+                    // authority. Retirement verifies every retained attempt.
+                    self.terminal_slot_work() == TerminalSlotWork::MultipartAbort
                         && !self.terminal_releases_reservation(waiting)
                 }
                 P::AbortStreamUpload(_) => {
-                    cfg!(test)
-                        && self.terminal_slot_work() == TerminalSlotWork::StreamAbort
+                    // Only ordinary abort reaches this arm; source-bound
+                    // abandonment remains separately gated below.
+                    self.terminal_slot_work() == TerminalSlotWork::StreamAbort
                         && !self.terminal_releases_reservation(waiting)
                 }
                 P::DeleteObjectVersion(_) | P::InsertDeleteMarker(_) => {
