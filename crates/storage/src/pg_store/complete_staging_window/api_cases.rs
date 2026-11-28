@@ -627,6 +627,8 @@ pub(super) const CASES: &[(&str, &str, Option<&str>)] = &[
         ("ack-handoff-stream-remote-write", "let writer = allocated.into_stream_file_writer_remote(client, session).ok().unwrap(); let ready = writer.into_acknowledged().ok().unwrap(); let _ = ready.write_embedded(0, b\"data\");", Some("E0599")),
         ("ack-handoff-stream-remote-renew", "let writer = allocated.into_stream_file_writer_remote(client, session).ok().unwrap(); let _ = writer.into_acknowledged(Instant::now());", Some("E0061")),
         ("embedded", "let _ = terminal.into_confirmed_window_embedded(section, Instant::now());", None),
+        ("embedded-reinspected", "let _ = terminal.into_reinspected_window_embedded(section, Instant::now());", None),
+        ("embedded-reinspected-consuming", "let _ = terminal.into_reinspected_window_embedded(section, Instant::now()); let _ = terminal.into_reinspected_window_embedded(section, Instant::now());", Some("E0382")),
         ("remote", "let _ = terminal.into_confirmed_window_remote(client, session, Instant::now());", None),
         ("observe", "let _ = (confirmed.id(), confirmed.observation(), confirmed.require_valid());", None),
         ("recover", "let _ = failure.error(); let _ = failure.into_terminal();", None),

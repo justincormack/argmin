@@ -186,6 +186,13 @@ impl CompleteTerminalHandoff<'_> {
         &mut self,
         kind: ReservationKind,
     ) -> Result<(), BucketSnapshotLoadError> {
+        Self::test_with_lost_reservation_release_reply(|| self.release_reservation_kind(kind))
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_with_lost_reservation_release_reply<T>(
+        action: impl FnOnce() -> T,
+    ) -> T {
         struct Reset(bool);
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -193,7 +200,7 @@ impl CompleteTerminalHandoff<'_> {
             }
         }
         let _reset = Reset(LOSE_RELEASE_REPLY.with(|flag| flag.replace(true)));
-        self.release_reservation_kind(kind)
+        action()
     }
 
     #[cfg(test)]

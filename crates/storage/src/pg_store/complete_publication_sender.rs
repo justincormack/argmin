@@ -60,22 +60,21 @@ pub(in crate::node_runtime) use application::{
     ApplicationObservation, CompleteApplicationAttempt, CompleteApplicationSendError,
 };
 pub(in crate::node_runtime) use fanout::RemoteDirectStagingFileWriter;
-#[cfg(test)]
-pub(in crate::node_runtime) use fanout::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use fanout::{
     AllocatedStreamWindow, CompleteFanoutCompletion, CompleteFanoutSender,
     CompleteRetirementAttempt, CompleteRetirementSendError, CompleteTerminalHandoff,
-    CompleteUnstartedAbandonment, ConfirmedStagingWindow, RemoteStreamAllocationAttempt,
-    ReplicaAbandonmentObservation, ReplicaAbandonmentPermit, StagingWindowHandoffFailure,
-    StreamWindowAllocationFailure, StreamWindowAllocationPermit, TerminalHandoffFailure,
-    TerminalReservationAuthority, TerminalReservationObservation, TerminalSlotRetirementAuthority,
-    TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
-    UnstartedAbandonmentObservation,
+    CompleteUnstartedAbandonment, ConfirmedStagingWindow, FanoutError,
+    RemoteStreamAllocationAttempt, ReplicaAbandonmentObservation, ReplicaAbandonmentPermit,
+    StagingWindowHandoffFailure, StreamWindowAllocationFailure, StreamWindowAllocationPermit,
+    TerminalHandoffFailure, TerminalReservationAuthority, TerminalReservationObservation,
+    TerminalSlotRetirementAuthority, TerminalSlotRetirementObservation,
+    UnstartedAbandonmentAuthority, UnstartedAbandonmentObservation,
 };
 pub(in crate::node_runtime) use fanout::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
 };
+pub(in crate::node_runtime) use fanout::{RemoteStreamStagingFileWriter, StreamStagingFileFailure};
 
 /// Historical diagnostics only, never current apply or cleanup authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

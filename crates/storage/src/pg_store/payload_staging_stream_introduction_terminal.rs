@@ -10,6 +10,7 @@ use crate::node_runtime::pg_store::{
 
 #[path = "payload_staging_stream_introduction_window.rs"]
 mod window;
+pub(in crate::node_runtime::pg_store) use window::StreamIntroductionWindow;
 
 #[must_use]
 pub(in crate::node_runtime) struct StreamIntroductionTerminal<'section, 'route> {
@@ -50,6 +51,11 @@ pub(in crate::node_runtime) struct StreamIntroductionTerminalFailure<'section, '
     error: Error,
 }
 impl<'section, 'route> StreamIntroductionTerminalFailure<'section, 'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (StreamIntroductionPublication<'section, 'route>, Error) {
+        (*self.owner, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error
     }
@@ -142,6 +148,10 @@ impl StreamIntroductionTerminal<'_, '_> {
             self.terminal
                 .test_retire_embedded_with_hook(self.section, self.deadline, hook);
         result.map_err(|e| Error::Window(e.to_string()))
+    }
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_bounds(&self) -> (Instant, u64) {
+        (self.deadline, self.cutoff.portable_wall_valid_until_ms)
     }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_retire(

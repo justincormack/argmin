@@ -14,6 +14,7 @@ use crate::node_runtime::pg_store::{
 #[path = "payload_staging_stream_introduction_terminal.rs"]
 mod terminal;
 pub(in crate::node_runtime::pg_store) use terminal::StreamIntroductionTerminalTransfer;
+pub(super) use terminal::{StreamIntroductionTerminal, StreamIntroductionWindow};
 
 #[must_use]
 pub(in crate::node_runtime) struct StreamIntroductionPublication<'section, 'route> {
@@ -77,6 +78,53 @@ impl<'section, 'route> CapturedStreamIntroduction<'section, 'route> {
 }
 
 impl StreamIntroductionPublication<'_, '_> {
+    /// Finite original cohort, witness first. Confirmed work is skipped on
+    /// explicit retry; no contender or fresh authority can enter this pass.
+    pub(super) fn finish_application(
+        &mut self,
+        replicas: &[&crate::node_client::UnixStorageNodeClient],
+        #[cfg(test)] mut hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
+    ) -> Result<(), Error> {
+        self.require_valid()?;
+        self.cohort.require_complete_replica_clients(replicas)?;
+        let primary = self.cohort.primary();
+        let mut nodes: Vec<_> = self.cohort.nodes().collect();
+        nodes.sort_unstable();
+        if let Some(witness) = nodes.iter().copied().find(|node| *node != primary) {
+            nodes.retain(|node| *node != witness && *node != primary);
+            nodes.insert(0, primary);
+            nodes.insert(0, witness);
+        }
+        if self.publication() != PublicationObservation::MarkerConfirmed {
+            self.publish_inner(
+                #[cfg(test)]
+                |point| hook("marker", point),
+            )?;
+        }
+        for node in nodes {
+            if self.application(node) != ApplicationObservation::Applied {
+                if let Some(client) = replicas.iter().find(|client| client.node_id() == node) {
+                    // The section stays borrowed through the remote attempt.
+                    self.require_valid()?;
+                    #[cfg(test)]
+                    hook("remote application", "before")?;
+                    self.sender
+                        .apply_remote_replica_in_cohort(&self.cohort, client, self.deadline)
+                        .map_err(|error| Error::Window(error.to_string()))?;
+                    #[cfg(test)]
+                    hook("remote application", "after")?;
+                } else {
+                    self.apply_inner(
+                        node,
+                        #[cfg(test)]
+                        |point| hook("application", point),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn require_valid(&self) -> Result<(), Error> {
         self.section.require_effect()?;
         self.cohort.require_embedded_section(self.section)?;

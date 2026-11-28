@@ -6,7 +6,10 @@
 use super::*;
 use crate::node_runtime::pg_store::payload_staging::submission::InstallationObservation;
 
-fn allocation_inputs(
+#[path = "payload_staging_stream_introduction_file_tests.rs"]
+mod files;
+
+pub(super) fn allocation_inputs(
     i: &RemoteInputs,
 ) -> (
     crate::PrepareStreamUploadSegmentAppendReq,

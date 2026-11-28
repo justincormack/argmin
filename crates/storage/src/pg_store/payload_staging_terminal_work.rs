@@ -112,6 +112,70 @@ impl TerminalWorkObservation {
 }
 
 impl ContextualCommand {
+    /// Eligibility for the fresh waiting request, not release authority. Keep
+    /// the exact command-family gate: quiescence alone also includes payload
+    /// staging operations whose waiting-request interactions are not covered.
+    pub(in crate::node_runtime::pg_store) fn permits_stream_introduction_contender(
+        &self,
+        waiting: &crate::metadata_command::BucketWriteReservationProof,
+    ) -> bool {
+        match &self.input {
+            Input::Described(candidate) => match candidate.command().payload() {
+                P::CreateStreamUpload(create) => !create
+                    .bucket_write_reservation
+                    .has_same_stable_identity(waiting),
+                // Only described append carries the exact retained windows.
+                // Retirement validates those windows and reference custody;
+                // no creation proof is released by this contender.
+                P::AppendStreamSegment(_) => true,
+                _ => false,
+            },
+            Input::Ordinary(command) => match command.payload() {
+                P::DeleteObjectVersion(_) | P::InsertDeleteMarker(_) => {
+                    // Deletion transfers exact payload custody to reclaim;
+                    // marker-only commands introduce no physical cleanup.
+                    // Retirement verifies the command-specific handoff, and
+                    // a waiting request must never release its own proof.
+                    self.terminal_slot_work() == TerminalSlotWork::ObjectDeletion
+                        && !self.terminal_releases_reservation(waiting)
+                }
+                P::CommitMultipartObject(_) => {
+                    // Completion retains selected, omitted and unfinished
+                    // payload custody, plus any displaced-object reclaim.
+                    self.terminal_slot_work() == TerminalSlotWork::MultipartCompletion
+                        && !self.terminal_releases_reservation(waiting)
+                }
+                P::CommitStreamPart(_) => {
+                    // Both classes retain creation custody and release only
+                    // their independent finalization proof. Replacement also
+                    // requires exact displaced-owner custody before retirement.
+                    matches!(
+                        self.terminal_slot_work(),
+                        TerminalSlotWork::FirstPartPublication
+                            | TerminalSlotWork::PartReplacementPublication
+                    ) && !self.terminal_releases_reservation(waiting)
+                }
+                // Both standard-object publication lineages transfer exact
+                // durable custody and release only their own proof. Retirement
+                // validates their distinct retained target/window geometry.
+                P::CommitDirectPutObject(_) => {
+                    matches!(
+                        self.terminal_slot_work(),
+                        TerminalSlotWork::DirectPutPublication
+                            | TerminalSlotWork::StreamPutPublication
+                    ) && !self.terminal_releases_reservation(waiting)
+                }
+                P::ReserveObjectVersion(_) => true,
+                P::CreateMultipartUpload(_) | P::PutObjectMetadata(_) => {
+                    self.terminal_slot_work() == TerminalSlotWork::ReservationOnly
+                        && !self.terminal_releases_reservation(waiting)
+                }
+                _ => false,
+            },
+            Input::AbandonedPart(_) => false,
+        }
+    }
+
     pub(in crate::node_runtime::pg_store) fn terminal_slot_work(&self) -> TerminalSlotWork {
         if self.terminal_work().is_quiescent() {
             TerminalSlotWork::Quiescent

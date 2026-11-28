@@ -995,7 +995,75 @@ handoff now requires confirmed retirement and exact primary/witness evidence,
 retaining the original terminal on failure. First allocation uses the same
 session and immutable cutoff; a reconnected session cannot substitute. Ambiguous
 allocation replies retain non-retryable custody rather than a fresh allocator.
-Physical-file handoff and live introduction selection remain gated. The UploadPart finalizer
+The allocated introduction owner retains that original remote binding through
+the shared physical handoff, which requires acknowledged primary-section release
+before returning a writer. Fresh-introduction canaries now reach encrypted file
+and acknowledgement persistence, replicated append and successor confirmation
+for both targets over embedded and Unix/TLS paths. The request-bound embedded,
+mixed and remote finish drivers perform one finite introduction pass to confirmation and
+retain the failing phase for explicit retry, skipping confirmed work without
+refreshing authority. Remote composition validates the complete replica connection
+set before installation and retains it beside the original held primary session;
+retry cannot supply replacement clients or reconnect its held primary session.
+The embedded-primary driver also admits an exact mixed replica set, preserving
+primary serialization across remote attempts and rejecting missing/foreign peers
+before installation; failed replica calls retain their original client identities
+for exact retry. Neither transport may use a remote member's local shadow.
+The candidate embedded request-decision entry loads the current object (including
+delete markers) or exact in-progress upload under the admitted primary's settled
+read snapshot. It releases the SQLite snapshot and PG mutex before logical
+validation, while retaining command serialization. The callback cannot replace
+the private expected record: preparation reloads and compares it before command
+construction or claiming request custody. Request rejection stays distinct from
+storage failure and leaves the unaccepted creation proof releasable. This step
+does not drain contenders, retry, or perform installation.
+The remote candidate combines fact loading and preparation in one request on the
+original held primary session. The receiver loads and revalidates the facts under
+the PG mutex and original command serialization, materializes its combined reply,
+then rechecks authority before parking. The client validates canonical command and
+context correspondence before invoking logical validation; no receiver PG mutex
+or SQL snapshot survives into that callback. Its invalidation guard stays armed
+through validation, response materialization and final deadline checks, so a
+malformed reply, request rejection or unwind closes the session instead of leaving
+a reusable connection with an inaccessible preparation. Only success claims the
+request's proof custody and enters the existing consuming finish chain. Kind 199
+is frontend-only and test-selected; outer orchestration and bounded contender/
+winner reinspection remain separate integration work.
+The embedded contender probe now retains exact pending evidence privately beside
+the original section and an exclusive borrow of the unaccepted request scope.
+Inspection is read-only: a nonempty slot cannot transition directly to preparation. An empty slot
+can consume into fresh decision preparation, which reloads facts and rejects an
+intervening pending command; it is not a reusable settled-prefix permit. A distinct
+creation contender can now consume into the embedded marker/apply/terminal chain,
+sharing the waiting scope's original work accounting and cutoffs. Success permits
+fresh decision preparation only; dropping either a failed drain or its ready
+result cannot unlock another contender capture. Exact version reservation,
+MPU creation and object-metadata commands also use this path; reservation-only
+commands must preserve the waiting request's independent proof. This is not a
+blanket quiescence exemption. Described stream appends also use this path, with
+exact retained window/reference/resource validation before slot retirement and
+no creation-proof release. Ordinary undescribed appends remain excluded.
+Standalone and streamed PUT publication also drain through exact applied
+owner/reclaim custody checks and independent proof release before winner
+reinspection. Retirement distinguishes their target, retained window geometry
+and creation-proof identity; sharing the outer command kind does not erase those
+checks. First-part publication also drains through exact retained part custody:
+only the finalization proof is released, while creation responsibility remains
+with the published owner. Both resource roles must survive until exact slot
+retirement, even after finalization release is confirmed. Fresh UploadPart
+decision facts retain the waiting upload and part; a PUT waiter cannot treat
+part publication as an object winner. Replacement additionally requires the
+exact displaced owner, generation fence, retained manifest and resource custody
+in Retiring(PublishedUnreferenced), including empty displaced parts. Retirement
+does not delete either payload's files or acknowledgements. MPU completion also
+drains through exact selected, omitted and unfinished payload custody, including
+any displaced standard/multipart object's reclaim handoff. Only its independent
+completion proof is released. Fresh decision exposes the completed object to a
+matching PUT, rejects the completed upload before an UploadPart callback, and
+preserves unrelated waiting subjects. Deletion, abort/abandonment contenders and
+mixed/remote drain composition remain gated.
+Live introduction selection
+remains gated. The UploadPart finalizer
 scope does not own its distinct session-creation proof.
 
 Candidate Direct PUT post-write snapshot preparation consumes acknowledged

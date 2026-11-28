@@ -4,7 +4,7 @@
 //! Candidate framing only. Synthetic encryption metadata is never used for IO.
 use super::*;
 
-fn request(case: usize, customer: bool) -> Request {
+pub(in crate::storage_rpc) fn request(case: usize, customer: bool) -> Request {
     let bucket = crate::tests::bucket_name("stream-format");
     let key = crate::tests::object_key("object");
     let encryption = if customer {

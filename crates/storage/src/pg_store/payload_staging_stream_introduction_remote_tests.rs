@@ -23,6 +23,7 @@ mod request_custody;
 fn staging_stream_introduction_remote_frozen_complete_composites() {
     let _clock = crate::clock::test_time_override_guard(1_000);
     let mut corpus = String::new();
+    let mut decision_corpus = String::new();
     for (label, target) in [
         ("stream", StagingTarget::StreamPut),
         ("part", multipart_target()),
@@ -97,6 +98,48 @@ fn staging_stream_introduction_remote_frozen_complete_composites() {
             },
         )
         .unwrap();
+        {
+            use rpc::complete_stream_introduction_decision as decision;
+            let snapshot = match &logical.precondition {
+                rpc::StorageRpcCreateStreamUploadPrecondition::PutObject { expected_current } => {
+                    decision::Snapshot::PutObject(expected_current.clone())
+                }
+                rpc::StorageRpcCreateStreamUploadPrecondition::UploadPart { expected_upload } => {
+                    decision::Snapshot::UploadPart(expected_upload.clone())
+                }
+                _ => panic!("unchecked frozen decision"),
+            };
+            let request = decision::encode_request(&decision::Request {
+                route: logical.route,
+                logical: logical.logical.clone(),
+                cleanup_after: logical.cleanup_after,
+                proof: logical.proof.clone(),
+            })
+            .unwrap();
+            let response = decision::encode_response(&request, &snapshot, &reply).unwrap();
+            for (direction, payload) in [
+                ("request", request.bytes().to_vec()),
+                ("reply", rpc::encode_storage_rpc_success_response(&response)),
+            ] {
+                let frame = rpc::encode_storage_rpc_frame(
+                    17,
+                    Kind::StagingStreamIntroductionDecision,
+                    &payload,
+                )
+                .unwrap();
+                let decoded =
+                    rpc::read_storage_rpc_frame_from(&mut std::io::Cursor::new(&frame)).unwrap();
+                assert_eq!(decoded.kind, Kind::StagingStreamIntroductionDecision);
+                assert_eq!(decoded.payload, payload);
+                use std::fmt::Write;
+                writeln!(
+                    decision_corpus,
+                    "{label}-{direction} {}",
+                    frame.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                )
+                .unwrap();
+            }
+        }
         for (direction, payload) in [
             ("request", input.bytes().to_vec()),
             ("reply", rpc::encode_storage_rpc_success_response(&reply)),
@@ -124,6 +167,7 @@ fn staging_stream_introduction_remote_frozen_complete_composites() {
     .collect::<Vec<_>>()
     .join("\n");
     assert_eq!(corpus.trim_end(), frozen);
+    assert_eq!(decision_corpus, include_str!("../storage_rpc/testdata/stream_introduction_decision_rpc_v37_payload_v1_command_v14_context_v1.hex"));
 }
 
 struct RemoteInputs {
@@ -196,14 +240,16 @@ fn staging_stream_introduction_remote_parking_requires_exact_admission_and_survi
         let i = fixture(target, false);
         let primary = i.f.remote(NodeId::new(4)).unwrap();
         let before = i.f.observe();
-        primary
-            .server
-            .test_stream_introduction_parking(&i.wire_request());
-        assert_eq!(i.f.observe(), before);
-        primary
-            .server
-            .test_stream_introduction_parking_expiry(&i.wire_request());
-        assert_eq!(i.f.observe(), before);
+        for decision in [false, true] {
+            primary
+                .server
+                .test_stream_introduction_parking(&i.wire_request(), decision);
+            assert_eq!(i.f.observe(), before);
+            primary
+                .server
+                .test_stream_introduction_parking_expiry(&i.wire_request(), decision);
+            assert_eq!(i.f.observe(), before);
+        }
     }
 }
 

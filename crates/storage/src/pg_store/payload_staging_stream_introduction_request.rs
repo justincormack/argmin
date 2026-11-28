@@ -7,8 +7,17 @@ use super::*;
 use publication::StreamIntroductionPublication;
 use std::cell::Cell;
 
+#[path = "payload_staging_stream_introduction_contender.rs"]
+mod contender;
+#[path = "payload_staging_stream_introduction_decision.rs"]
+mod decision;
+pub(in crate::node_runtime) use contender::StreamIntroductionPendingCapture;
+#[path = "payload_staging_stream_introduction_finish.rs"]
+mod finish;
 #[path = "payload_staging_stream_introduction_request_remote.rs"]
 mod remote_request;
+pub(in crate::node_runtime) use decision::StreamIntroductionRequestFacts;
+pub(in crate::node_runtime) use decision::StreamIntroductionRequestSnapshot;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum State {
@@ -183,5 +192,6 @@ mod tests {
         impl<T: Clone> NotClone<u8> for T {}
         let _ = <StreamIntroductionRequestCustody as NotClone<_>>::check;
         let _ = <RequestStreamIntroduction<'_, '_, '_> as NotClone<_>>::check;
+        let _ = <finish::StreamIntroductionFinishFailure<'_, '_, '_> as NotClone<_>>::check;
     }
 }

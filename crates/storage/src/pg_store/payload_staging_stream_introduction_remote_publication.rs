@@ -15,6 +15,9 @@ use crate::node_runtime::pg_store::{
 #[path = "payload_staging_stream_introduction_remote_terminal.rs"]
 mod terminal;
 pub(in crate::node_runtime::pg_store) use terminal::RemoteStreamIntroductionTerminalTransfer;
+pub(in crate::node_runtime::pg_store) use terminal::{
+    RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
+};
 
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamIntroductionPublication<'a> {
@@ -64,6 +67,49 @@ impl<'a> RemoteStreamIntroductionSubmission<'a> {
     }
 }
 impl RemoteStreamIntroductionPublication<'_> {
+    pub(in crate::node_runtime::pg_store) fn finish_application(
+        &mut self,
+        replicas: &[&UnixStorageNodeClient],
+        #[cfg(test)] mut hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
+    ) -> Result<(), Error> {
+        self.binding.require_valid()?;
+        self.binding
+            .route
+            .require_complete_replica_clients(replicas)?;
+        let primary = self.binding.route.primary();
+        let mut nodes: Vec<_> = self.binding.route.nodes().collect();
+        nodes.sort_unstable();
+        if let Some(witness) = nodes.iter().copied().find(|n| *n != primary) {
+            nodes.retain(|n| *n != witness && *n != primary);
+            nodes.insert(0, primary);
+            nodes.insert(0, witness);
+        }
+        if self.publication() != PublicationObservation::MarkerConfirmed {
+            #[cfg(test)]
+            hook("marker", "before")?;
+            self.publish()?;
+            #[cfg(test)]
+            hook("marker", "after")?;
+        }
+        for node in nodes {
+            if self.application(node) == ApplicationObservation::Applied {
+                continue;
+            }
+            #[cfg(test)]
+            hook("application", "before")?;
+            if node == primary {
+                self.apply_remote(self.binding.client)?;
+            } else if let Some(client) = replicas.iter().find(|p| p.node_id() == node) {
+                self.apply_remote(client)?;
+            } else {
+                self.apply_embedded_replica(node)?;
+            }
+            #[cfg(test)]
+            hook("application", "after")?;
+        }
+        Ok(())
+    }
+
     fn borrow_primary(&self) -> Result<CompletePrimarySessionBorrow<'_>, Error> {
         let b = &self.binding;
         let held = b.session.borrow_complete_primary(

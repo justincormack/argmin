@@ -59,11 +59,12 @@ pub(in crate::node_runtime) use files::{
 
 #[path = "complete_stream_window_allocation.rs"]
 mod allocation;
-#[cfg(test)]
-pub(in crate::node_runtime) use allocation::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use allocation::{
     AllocatedStreamWindow, RemoteStreamAllocationAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter, StreamWindowAllocationFailure, StreamWindowAllocationPermit,
+};
+pub(in crate::node_runtime) use allocation::{
+    RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
 
 #[cfg(test)]
@@ -138,6 +139,38 @@ impl<'route> CompleteTerminalHandoff<'route> {
         deadline: Instant,
         #[cfg(test)] hook: impl FnMut(&'static str),
     ) -> Result<ConfirmedStagingWindow<'route>, StagingWindowHandoffFailure<'route>> {
+        self.confirm_window_embedded(
+            section,
+            deadline,
+            false,
+            #[cfg(test)]
+            hook,
+        )
+    }
+
+    /// Explicit bounded reinspection after uncertain effects may have discarded
+    /// local prefix validation. This does not renew authority or repair state.
+    pub(in crate::node_runtime::pg_store) fn into_reinspected_window_embedded(
+        self,
+        section: &EmbeddedPublicationSection<'_>,
+        deadline: Instant,
+    ) -> Result<ConfirmedStagingWindow<'route>, StagingWindowHandoffFailure<'route>> {
+        self.confirm_window_embedded(
+            section,
+            deadline,
+            true,
+            #[cfg(test)]
+            |_| {},
+        )
+    }
+
+    fn confirm_window_embedded(
+        self,
+        section: &EmbeddedPublicationSection<'_>,
+        deadline: Instant,
+        reinspect: bool,
+        #[cfg(test)] hook: impl FnMut(&'static str),
+    ) -> Result<ConfirmedStagingWindow<'route>, StagingWindowHandoffFailure<'route>> {
         let result = (|| {
             self.require_window_handoff()?;
             self.owner.route.require_embedded_section(section)?;
@@ -145,24 +178,31 @@ impl<'route> CompleteTerminalHandoff<'route> {
                 .min(self.owner.work_deadline())
                 .min(section.deadline());
             match &self.owner.sender.source {
-                PublicationSource::Inspected(evidence) => evidence
-                    .pending
-                    .as_ref()
-                    .expect("terminal owns command")
-                    .0
-                    .capture_window_read_embedded(
-                        section,
-                        deadline,
-                        #[cfg(test)]
-                        hook,
-                    ),
-                PublicationSource::Submitted { evidence, .. } => evidence
-                    .capture_window_read_embedded(
-                        section,
-                        deadline,
-                        #[cfg(test)]
-                        hook,
-                    ),
+                PublicationSource::Inspected(evidence) => {
+                    let context = &evidence.pending.as_ref().expect("terminal owns command").0;
+                    if reinspect {
+                        context.capture_reinspected_window_read_embedded(section, deadline)
+                    } else {
+                        context.capture_window_read_embedded(
+                            section,
+                            deadline,
+                            #[cfg(test)]
+                            hook,
+                        )
+                    }
+                }
+                PublicationSource::Submitted { evidence, .. } => {
+                    if reinspect {
+                        evidence.capture_reinspected_window_read_embedded(section, deadline)
+                    } else {
+                        evidence.capture_window_read_embedded(
+                            section,
+                            deadline,
+                            #[cfg(test)]
+                            hook,
+                        )
+                    }
+                }
             }
         })();
         self.finish_window_handoff(result)

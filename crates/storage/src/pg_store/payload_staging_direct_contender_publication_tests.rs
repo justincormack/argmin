@@ -8,9 +8,9 @@ use crate::metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload};
 use crate::node_runtime::pg_store::TerminalReservationObservation as Reservation;
 use crate::node_runtime::traits::PgMetadataStore;
 
-struct Put {
-    owner: StagingOwnerRecord,
-    command: MetadataCommandEnvelope,
+pub(super) struct Put {
+    pub(super) owner: StagingOwnerRecord,
+    pub(super) command: MetadataCommandEnvelope,
     crypto: crate::tests::SseS3SegmentTestFixture,
     wrap_context: Vec<u8>,
     plaintext: Vec<u8>,
@@ -32,7 +32,18 @@ fn load_owner(f: &Setup, attempt: &crate::SessionId) -> StagingOwnerRecord {
     owner
 }
 
-fn put(f: &Setup, key: &crate::ObjectKey, attempt: &str, byte: u8, finish: bool) -> Put {
+pub(super) fn put(f: &Setup, key: &crate::ObjectKey, attempt: &str, byte: u8, finish: bool) -> Put {
+    put_version(f, key, attempt, byte, finish, crate::VersionId::Null)
+}
+
+pub(super) fn put_version(
+    f: &Setup,
+    key: &crate::ObjectKey,
+    attempt: &str,
+    byte: u8,
+    finish: bool,
+    version: crate::VersionId,
+) -> Put {
     let subject = files::load_owner(f).subject;
     assert_eq!(
         topology().object_pg_for(&subject.bucket, key),
@@ -91,7 +102,11 @@ fn put(f: &Setup, key: &crate::ObjectKey, attempt: &str, byte: u8, finish: bool)
             let evidence =
                 crypto.committed_encryption_evidence(prepared.object_encryption_subject());
             crypto.encryption = evidence.encryption().clone();
-            let input = terminal_input(crypto.encryption.clone(), crypto.payload_crc64);
+            let mut input = terminal_input(crypto.encryption.clone(), crypto.payload_crc64);
+            if !version.is_null() {
+                input.versioning = crate::BucketVersioningState::Enabled;
+                input.version_id = version;
+            }
             let mut payload = prepared
                 .bind_ciphertext(crypto.storage_bytes.clone(), evidence)
                 .unwrap_or_else(|e| panic!("{}", e.error()));
@@ -176,6 +191,305 @@ fn require_readable(f: &Setup, put: &Put) {
                 .open_committed_payload(&row.encryption, &put.wrap_context, &stored),
             put.plaintext
         );
+    }
+}
+
+#[test]
+fn staging_stream_introduction_direct_publication_contender_reinspects_exact_winner() {
+    for wait_part in [false, true] {
+        for case in [
+            "same-key",
+            "other-key",
+            "overwrite",
+            "release-before",
+            "release-after",
+            "retirement-before",
+            "retirement-after",
+            "damaged-owner",
+            "damaged-reclaim",
+        ] {
+            with_ready!(|f, ready, fixture, admission| {
+                let original = files::load_owner(&f);
+                let original_files = physical(&f);
+                let baseline = reservations(&f, &original.subject.bucket);
+                let waiting_encryption =
+                    crate::tests::sse_s3_segment_test_fixture(b"wait", 0).encryption;
+                let waiting_upload = if wait_part {
+                    let request = crate::CreateMultipartUploadReq {
+                        upload_id: crate::tests::multipart_upload_id("intro-waiting-upload"),
+                        bucket: original.subject.bucket.clone(),
+                        key: original.subject.key.clone(),
+                        tags: None,
+                        metadata_blob: Default::default(),
+                        system_metadata_blob: Default::default(),
+                        initiator: crate::OwnerIdentity::from_principal("waiting-owner"),
+                        owner: crate::OwnerIdentity::from_principal("waiting-owner"),
+                        acl_grants: Default::default(),
+                        public_read: false,
+                        object_lock: Default::default(),
+                        checksum: None,
+                        encryption: waiting_encryption.clone(),
+                    };
+                    let mut expected = None;
+                    for member in 0..5 {
+                        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        pg.create_multipart_upload(&request).unwrap();
+                        let upload = pg.get_multipart_upload(&request.upload_id).unwrap();
+                        if let Some(expected) = &expected {
+                            assert_eq!(&upload, expected);
+                        }
+                        expected = Some(upload);
+                        pg.refresh_metadata_command_state_digest().unwrap();
+                        pg.recover_complete_command_state(
+                            PgStoreRecoveryContext::for_node(NodeId::new(member)),
+                            &topology(),
+                        )
+                        .unwrap();
+                    }
+                    expected
+                } else {
+                    None
+                };
+                let other = (0..1000)
+                    .map(|n| crate::tests::object_key(format!("introduction-winner-{n}")))
+                    .find(|key| {
+                        key != &original.subject.key
+                            && topology().object_pg_for(&original.subject.bucket, key)
+                                == original.subject.object_pg.get()
+                    })
+                    .unwrap();
+                let key = if case == "other-key" {
+                    &other
+                } else {
+                    &original.subject.key
+                };
+                assert_eq!(
+                    topology().object_pg_for(&original.subject.bucket, key),
+                    original.subject.object_pg.get()
+                );
+                let displaced = matches!(case, "overwrite" | "damaged-reclaim")
+                    .then(|| put(&f, key, "intro-displaced", 0x51, true));
+                let displaced_files = displaced.as_ref().map(|p| physical_owner(&f, &p.owner));
+                let winner = put(&f, key, "intro-winner", 0x52, false);
+                let MetadataCommandPayload::CommitDirectPutObject(commit) =
+                    winner.command.payload()
+                else {
+                    panic!("direct publication")
+                };
+                let waiting = crate::CreateStreamUploadReq {
+                    session_id: crate::tests::stream_session_id("intro-waiter"),
+                    bucket: original.subject.bucket.clone(),
+                    key: original.subject.key.clone(),
+                    target: waiting_upload.as_ref().map_or(
+                        crate::StreamUploadTarget::PutObject,
+                        |upload| crate::StreamUploadTarget::UploadPart {
+                            upload_id: upload.upload_id.clone(),
+                            part_number: 7,
+                        },
+                    ),
+                    encryption: waiting_encryption,
+                };
+                let action = |scope: &mut crate::cluster::StreamIntroductionScope<'_>| {
+                    let route = admission
+                        .embedded_publication_route(
+                            NodeId::new(4),
+                            original.subject.object_pg,
+                            original.subject.originating_epoch,
+                        )
+                        .unwrap();
+                    let section = route.lock_until(deadline()).unwrap();
+                    let held = reservations(&f, &waiting.bucket);
+                    let before_identity_check = members(&f);
+                    {
+                        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        let pending = crate::node_runtime::pg_store::CompletePendingRequest::new(
+                            original.subject.object_pg,
+                            original.subject.originating_epoch,
+                            &topology(),
+                        )
+                        .unwrap()
+                        .read_current_slot(&pg, NodeId::new(4))
+                        .unwrap();
+                        pending
+                            .require_stream_introduction_contender(
+                                scope.introduction_subject(&section).unwrap().1,
+                            )
+                            .unwrap();
+                        assert!(pending
+                            .require_stream_introduction_contender(&commit.bucket_write_reservation)
+                            .is_err());
+                        let mut renewed = commit.bucket_write_reservation.clone();
+                        renewed.lease_deadline += 1;
+                        assert!(pending
+                            .require_stream_introduction_contender(&renewed)
+                            .is_err());
+                    }
+                    assert_eq!(members(&f), before_identity_check);
+                    assert_eq!(reservations(&f, &waiting.bucket), held);
+                    let drain = section
+                        .inspect_request_stream_introduction_contender(scope)
+                        .unwrap()
+                        .into_drain()
+                        .unwrap_or_else(|e| panic!("{}", e.error()));
+                    let point = match case {
+                        "release-before" => Some(("release", "before")),
+                        "release-after" => Some(("release", "after")),
+                        "retirement-before" | "damaged-owner" | "damaged-reclaim" => {
+                            Some(("retirement", "before-delete"))
+                        }
+                        "retirement-after" => Some(("retirement", "after-commit")),
+                        _ => None,
+                    };
+                    let ready = if let Some(point) = point {
+                        let failure = drain
+                            .test_finish(|phase, at| {
+                                if (phase, at) == point {
+                                    Err(crate::StoreError::RouteCapabilitySubjectMismatch {
+                                        operation: "injected publication contender interruption",
+                                    })
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .err()
+                            .expect("interrupted terminal work");
+                        assert!(
+                            failure
+                                .error()
+                                .to_string()
+                                .contains("injected publication contender interruption"),
+                            "{}",
+                            failure.error()
+                        );
+                        let failure = if matches!(case, "damaged-owner" | "damaged-reclaim") {
+                            let attempt = if case == "damaged-owner" {
+                                &winner.owner.subject.id.attempt
+                            } else {
+                                &displaced.as_ref().unwrap().owner.subject.id.attempt
+                            };
+                            {
+                                let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                                let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                                pg.conn.execute("CREATE TEMP TABLE saved_intro_resource AS SELECT * FROM payload_staging_resources WHERE attempt = ?1", [attempt.as_str()]).unwrap();
+                                assert!(pg.conn.execute("DELETE FROM payload_staging_resources WHERE attempt = ?1", [attempt.as_str()]).unwrap() > 0);
+                            }
+                            let damaged = members(&f);
+                            let proofs = reservations(&f, &waiting.bucket);
+                            let failure = failure
+                                .test_retry(|phase, _| {
+                                    assert!(!matches!(phase, "marker" | "application" | "release"));
+                                    Ok(())
+                                })
+                                .err()
+                                .expect("missing retained resource must block retirement");
+                            assert_eq!(members(&f), damaged);
+                            assert_eq!(reservations(&f, &waiting.bucket), proofs);
+                            {
+                                let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                                let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                                pg.conn.execute_batch("INSERT INTO payload_staging_resources SELECT * FROM saved_intro_resource; DROP TABLE saved_intro_resource;").unwrap();
+                            }
+                            failure
+                        } else {
+                            failure
+                        };
+                        let before_retry = members(&f);
+                        let ready = failure
+                            .test_retry(|phase, _| {
+                                assert!(
+                                    !matches!(phase, "marker" | "application"),
+                                    "confirmed cohort repeated"
+                                );
+                                if case != "release-before" {
+                                    assert_ne!(phase, "release", "confirmed release repeated");
+                                }
+                                Ok(())
+                            })
+                            .unwrap_or_else(|e| panic!("{}", e.error()));
+                        if case == "retirement-after" {
+                            // Commit succeeded but confirmation was interrupted.
+                            // Exact absence retry must not perform another write.
+                            assert_eq!(members(&f), before_retry);
+                        }
+                        ready
+                    } else {
+                        drain
+                            .finish_embedded()
+                            .unwrap_or_else(|e| panic!("{}", e.error()))
+                    };
+                    let expected: Vec<_> = held
+                        .into_iter()
+                        .filter(|r| {
+                            !crate::metadata_command::BucketWriteReservationProof::from(r)
+                                .has_same_stable_identity(&commit.bucket_write_reservation)
+                        })
+                        .collect();
+                    assert_eq!(reservations(&f, &waiting.bucket), expected);
+                    require_readable(&f, &winner);
+                    for member in 0..5 {
+                        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        if let Some(upload) = &waiting_upload {
+                            assert_eq!(
+                                &pg.get_multipart_upload(&upload.upload_id).unwrap(),
+                                upload
+                            );
+                        }
+                        assert!(pg.get_stream_upload(&waiting.session_id).is_err());
+                    }
+                    assert_eq!(physical(&f), original_files);
+                    if let Some(displaced) = &displaced {
+                        assert_eq!(Some(physical_owner(&f, &displaced.owner)), displaced_files);
+                    }
+                    let before = members(&f);
+                    let result = ready.prepare_if(None, |snapshot| {
+                        match snapshot {
+                            crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot::PutObject { current } => {
+                                assert!(!wait_part);
+                                if case == "other-key" { assert!(current.is_none()); }
+                                else {
+                                    let Some(StoredObject::Live(row)) = current else { panic!("winner visible") };
+                                    assert_eq!(row.etag, commit.object.etag);
+                                    assert_eq!(row.generation_id, commit.object.generation_id);
+                                }
+                            }
+                            crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot::UploadPart { upload, part_number } => {
+                                assert_eq!(Some(upload), waiting_upload.as_ref());
+                                assert_eq!(part_number, 7);
+                            }
+                        }
+                        Err::<(), _>("winner decision")
+                    }).unwrap();
+                    assert!(matches!(result, Err("winner decision")));
+                    assert_eq!(members(&f), before);
+                    assert!(section
+                        .inspect_request_stream_introduction_contender(scope)
+                        .is_err());
+                    Ok::<(), String>(())
+                };
+                if wait_part {
+                    admission
+                        .active_multipart_object_route(&waiting.bucket, &waiting.key)
+                        .unwrap()
+                        .with_stream_introduction_scope(&waiting, action)
+                        .unwrap()
+                        .unwrap();
+                } else {
+                    admission
+                        .active_put_object_route(&waiting.bucket, &waiting.key)
+                        .unwrap()
+                        .with_stream_introduction_scope(&waiting, action)
+                        .unwrap()
+                        .unwrap();
+                }
+                assert_eq!(reservations(&f, &waiting.bucket), baseline);
+                assert_eq!(physical(&f), original_files);
+                drop(ready);
+                drop(fixture);
+            });
+        }
     }
 }
 

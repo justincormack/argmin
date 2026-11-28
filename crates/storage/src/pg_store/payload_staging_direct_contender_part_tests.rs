@@ -14,6 +14,9 @@ mod completion_payload;
 #[path = "payload_staging_direct_contender_multipart_abort_tests.rs"]
 mod abort_payload;
 
+#[path = "payload_staging_direct_contender_deletion_tests.rs"]
+mod deletion_payload;
+
 struct Part {
     owner: StagingOwnerRecord,
     command: MetadataCommandEnvelope,
@@ -28,10 +31,20 @@ fn template() -> StagingOwnerRecord {
 }
 
 fn seed(f: &Setup) {
+    seed_upload(f, None);
+}
+
+fn seed_upload(f: &Setup, upload: Option<&crate::UploadId>) {
     for member in 0..5 {
         let node = f.map.node(NodeId::new(member)).unwrap().test_node();
         let pg = node.get_pg(f.context.id().pg_id().get()).unwrap();
         let mut owner = template();
+        if let Some(upload) = upload {
+            let StagingTarget::UploadPart { upload_id, .. } = &mut owner.subject.target else {
+                unreachable!()
+            };
+            *upload_id = upload.clone();
+        }
         assert_eq!(owner.subject.object_pg, f.context.id().pg_id());
         let generation = pg
             .next_generation_id(&owner.subject.bucket, &owner.subject.key)
@@ -98,13 +111,31 @@ struct StagedPart {
 }
 
 fn stage_attempt(f: &Setup, count: usize, attempt: &str, number: u32) -> StagedPart {
+    stage_attempt_for_upload(f, count, attempt, number, None)
+}
+
+fn stage_attempt_for_upload(
+    f: &Setup,
+    count: usize,
+    attempt: &str,
+    number: u32,
+    upload: Option<&crate::UploadId>,
+) -> StagedPart {
     let node = f.map.node(NodeId::new(4)).unwrap().test_node();
     let mut owner = template();
     owner.subject.id.attempt = crate::tests::stream_session_id(attempt);
-    let StagingTarget::UploadPart { part_number, .. } = &mut owner.subject.target else {
+    let StagingTarget::UploadPart {
+        part_number,
+        upload_id,
+        ..
+    } = &mut owner.subject.target
+    else {
         unreachable!()
     };
     *part_number = number;
+    if let Some(upload) = upload {
+        *upload_id = upload.clone();
+    }
     let (context, upload) = {
         let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
         let StagingTarget::UploadPart {
@@ -307,6 +338,10 @@ fn read_part(f: &Setup, part: &Part) {
             Err(crate::MetadataError::StreamSessionNotFound { .. })
         ));
         let retained = append::load(&pg, &part.owner);
+        assert_eq!(
+            retained,
+            part::expected_publication(&part.owner, &part.command)
+        );
         assert_eq!(retained.lifecycle, StagingLifecycle::Published);
         assert_eq!(retained.subject, part.owner.subject);
         assert_eq!(retained.windows, part.owner.windows);
@@ -350,6 +385,273 @@ fn read_part(f: &Setup, part: &Part) {
             );
         }
         snapshot.finish().unwrap();
+    }
+}
+
+#[test]
+fn staging_stream_introduction_first_part_contender_preserves_upload_and_exact_custody() {
+    introduction_part(None, None);
+}
+
+#[test]
+fn staging_stream_introduction_first_part_contender_retries_terminal_interruptions() {
+    for fault in [
+        "release-before",
+        "release-after",
+        "retirement-before",
+        "retirement-after",
+    ] {
+        introduction_part(Some(fault), None);
+    }
+}
+
+#[test]
+fn staging_stream_introduction_first_part_contender_requires_both_resource_roles() {
+    for fault in ["creation-resource", "finalization-resource"] {
+        introduction_part(Some(fault), None);
+    }
+}
+
+#[test]
+fn staging_stream_introduction_part_replacement_preserves_displaced_custody() {
+    for old_count in [0, 2] {
+        introduction_part(None, Some(old_count));
+    }
+}
+
+#[test]
+fn staging_stream_introduction_part_replacement_retries_terminal_interruptions() {
+    for fault in [
+        "release-before",
+        "release-after",
+        "retirement-before",
+        "retirement-after",
+    ] {
+        introduction_part(Some(fault), Some(2));
+    }
+}
+
+#[test]
+fn staging_stream_introduction_part_replacement_requires_selected_and_displaced_resources() {
+    for old_count in [0, 2] {
+        for fault in [
+            "creation-resource",
+            "finalization-resource",
+            "displaced-creation-resource",
+            "displaced-finalization-resource",
+        ] {
+            introduction_part(Some(fault), Some(old_count));
+        }
+    }
+}
+
+fn introduction_part(fault: Option<&str>, old_count: Option<usize>) {
+    for count in [0, 2] {
+        for (waiting_part, independent, unrelated) in [
+            (None, false, false),
+            (Some(3), false, false),
+            (Some(7), false, false),
+            (Some(3), true, false),
+            (None, false, true),
+            (Some(3), true, true),
+        ] {
+            if fault.is_some()
+                && (count != 2 || independent || unrelated || waiting_part == Some(7))
+            {
+                continue;
+            }
+            with_ready!(@setup seed, |f, ready, fixture, admission| {
+                let original = files::load_owner(&f);
+                let original_files = physical(&f);
+                let baseline = reservations(&f, &original.subject.bucket);
+                let waiting_key = if unrelated {
+                    (0..1000).map(|n| crate::tests::object_key(format!("part-waiter-{n}")))
+                        .find(|key| key != &original.subject.key && topology().object_pg_for(&original.subject.bucket, key) == original.subject.object_pg.get()).unwrap()
+                } else { original.subject.key.clone() };
+                assert_eq!(topology().object_pg_for(&original.subject.bucket, &waiting_key), original.subject.object_pg.get());
+                assert_eq!(waiting_key != original.subject.key, unrelated);
+                let waiting_upload = if independent {
+                    let request = crate::CreateMultipartUploadReq {
+                        upload_id: crate::tests::multipart_upload_id("independent-part-waiter"),
+                        bucket: original.subject.bucket.clone(), key: waiting_key.clone(),
+                        tags: None, metadata_blob: Default::default(), system_metadata_blob: Default::default(),
+                        initiator: crate::OwnerIdentity::from_principal("waiting-owner"),
+                        owner: crate::OwnerIdentity::from_principal("waiting-owner"),
+                        acl_grants: Default::default(), public_read: false, object_lock: Default::default(),
+                        checksum: None, encryption: crate::tests::sse_s3_segment_test_fixture(b"waiting", 0).encryption,
+                    };
+                    let mut expected = None;
+                    for member in 0..5 {
+                        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        pg.create_multipart_upload(&request).unwrap();
+                        let upload = pg.get_multipart_upload(&request.upload_id).unwrap();
+                        if let Some(expected) = &expected { assert_eq!(&upload, expected); }
+                        expected = Some(upload);
+                        pg.refresh_metadata_command_state_digest().unwrap();
+                        pg.recover_complete_command_state(PgStoreRecoveryContext::for_node(NodeId::new(member)), &topology()).unwrap();
+                    }
+                    expected
+                } else { None };
+                let displaced = old_count.map(|old_count| {
+                    let old = prepare(&f, old_count);
+                    let context = ContextualCommand::decode_field(old.command.clone(), &[1, 0, 0], &topology()).unwrap();
+                    publish(&f, &context);
+                    read_part(&f, &old);
+                    let mut expected = load_owner(&f, &old.owner);
+                    expected.lifecycle = StagingLifecycle::Retiring(StagingRetirement::PublishedUnreferenced);
+                    expected.references.clear();
+                    let evidence = physical_evidence(&f, &old.owner, old_count);
+                    (old, expected, evidence)
+                });
+                let part = if displaced.is_some() {
+                    prepare_attempt(&f, count, "replaced-part")
+                } else { prepare(&f, count) };
+                let evidence = physical_evidence(&f, &part.owner, count);
+                let MetadataCommandPayload::CommitStreamPart(commit) = part.command.payload() else { panic!("part publication") };
+                if let Some((old, _, _)) = &displaced {
+                    let MetadataCommandPayload::CommitStreamPart(old_commit) = old.command.payload() else { unreachable!() };
+                    assert_eq!(commit.existing_part.as_ref(), Some(&old_commit.part));
+                    assert_eq!(commit.displaced_segments, old_commit.segments);
+                    assert_eq!(commit.part.generation, old_commit.part.generation + 1);
+                    assert_ne!(part.owner.subject.payload_generation, old.owner.subject.payload_generation);
+                } else {
+                    assert!(commit.existing_part.is_none());
+                    assert!(commit.displaced_segments.is_empty());
+                }
+                assert_eq!(commit.part.part_number, 3);
+                let expected_upload = waiting_upload.as_ref().unwrap_or(&commit.upload);
+                assert_eq!(expected_upload.upload_id != commit.upload.upload_id, independent);
+                let waiting = crate::CreateStreamUploadReq {
+                    session_id: crate::tests::stream_session_id("intro-part-wait"),
+                    bucket: original.subject.bucket.clone(), key: waiting_key.clone(),
+                    target: waiting_part.map_or(crate::StreamUploadTarget::PutObject, |part_number| crate::StreamUploadTarget::UploadPart { upload_id: expected_upload.upload_id.clone(), part_number }),
+                    encryption: expected_upload.encryption.clone(),
+                };
+                let action = |scope: &mut crate::cluster::StreamIntroductionScope<'_>| {
+                    let route = admission.embedded_publication_route(NodeId::new(4), original.subject.object_pg, original.subject.originating_epoch).unwrap();
+                    let section = route.lock_until(deadline()).unwrap();
+                    let held = reservations(&f, &waiting.bucket);
+                    let before_identity = members(&f);
+                    {
+                        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        let pending = crate::node_runtime::pg_store::CompletePendingRequest::new(original.subject.object_pg, original.subject.originating_epoch, &topology()).unwrap().read_current_slot(&pg, NodeId::new(4)).unwrap();
+                        pending.require_stream_introduction_contender(scope.introduction_subject(&section).unwrap().1).unwrap();
+                        assert!(pending.require_stream_introduction_contender(&commit.bucket_write_reservation).is_err());
+                        let mut renewed = commit.bucket_write_reservation.clone();
+                        renewed.lease_deadline += 1;
+                        assert!(pending.require_stream_introduction_contender(&renewed).is_err());
+                    }
+                    assert_eq!(members(&f), before_identity);
+                    assert_eq!(reservations(&f, &waiting.bucket), held);
+                    let drain = section.inspect_request_stream_introduction_contender(scope).unwrap()
+                        .into_drain().unwrap_or_else(|e| panic!("{}", e.error()));
+                    let next = if let Some(fault) = fault {
+                        let point = match fault {
+                            "release-before" => ("release", "before"),
+                            "release-after" => ("release", "after"),
+                            "retirement-after" => ("retirement", "after-commit"),
+                            _ => ("retirement", "before-delete"),
+                        };
+                        let failure = drain.test_finish(|phase, at| {
+                            if (phase, at) == point {
+                                Err(StoreError::RouteCapabilitySubjectMismatch { operation: "injected part publication interruption" })
+                            } else { Ok(()) }
+                        }).err().expect("interrupted terminal work");
+                        assert!(failure.error().to_string().contains("injected part publication interruption"), "{}", failure.error());
+                        let proofs_after_failure = reservations(&f, &waiting.bucket);
+                        let expected_after_failure: Vec<_> = held.iter().filter(|r| fault == "release-before" || !BucketWriteReservationProof::from(*r).has_same_stable_identity(&commit.bucket_write_reservation)).cloned().collect();
+                        assert_eq!(proofs_after_failure, expected_after_failure);
+                        let failure = if matches!(fault, "creation-resource" | "finalization-resource" | "displaced-creation-resource" | "displaced-finalization-resource") {
+                            let role = i64::from(matches!(fault, "finalization-resource" | "displaced-finalization-resource"));
+                            let damaged_owner = if fault.starts_with("displaced-") {
+                                &displaced.as_ref().expect("replacement fixture").0.owner
+                            } else { &part.owner };
+                            {
+                                let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                                let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                                let params = rusqlite::params![damaged_owner.subject.id.attempt.as_str(), role];
+                                pg.conn.execute("CREATE TEMP TABLE saved_part_resource AS SELECT * FROM payload_staging_resources WHERE attempt = ?1 AND role = ?2", params).unwrap();
+                                assert_eq!(pg.conn.execute("DELETE FROM payload_staging_resources WHERE attempt = ?1 AND role = ?2", params).unwrap(), 1);
+                            }
+                            let damaged = members(&f);
+                            let failure = failure.test_retry(|phase, _| {
+                                assert!(!matches!(phase, "marker" | "application" | "release"));
+                                Ok(())
+                            }).err().expect("missing selected or displaced resource custody must block retirement");
+                            assert_eq!(members(&f), damaged);
+                            assert_eq!(reservations(&f, &waiting.bucket), proofs_after_failure);
+                            {
+                                let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                                let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                                pg.conn.execute_batch("INSERT INTO payload_staging_resources SELECT * FROM saved_part_resource; DROP TABLE saved_part_resource;").unwrap();
+                            }
+                            failure
+                        } else { failure };
+                        let before_retry = members(&f);
+                        let next = failure.test_retry(|phase, _| {
+                            assert!(!matches!(phase, "marker" | "application"), "confirmed cohort repeated");
+                            if fault != "release-before" { assert_ne!(phase, "release", "confirmed finalization release repeated"); }
+                            Ok(())
+                        }).unwrap_or_else(|e| panic!("{}", e.error()));
+                        if fault == "retirement-after" { assert_eq!(members(&f), before_retry); }
+                        next
+                    } else {
+                        drain.finish_embedded().unwrap_or_else(|e| panic!("{}", e.error()))
+                    };
+                    let expected: Vec<_> = held.into_iter().filter(|r| !BucketWriteReservationProof::from(r).has_same_stable_identity(&commit.bucket_write_reservation)).collect();
+                    assert_eq!(reservations(&f, &waiting.bucket), expected);
+                    read_part(&f, &part);
+                    if let Some((old, expected, old_evidence)) = &displaced {
+                        for member in 0..5 {
+                            let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                            let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                            let snapshot = pg.command_build_snapshot().unwrap();
+                            assert_eq!(&append::load(&pg, &old.owner), expected);
+                            snapshot.finish().unwrap();
+                        }
+                        assert_eq!(&physical_evidence(&f, &old.owner, old.segments.len()), old_evidence, "replacement transfers custody without deleting displaced shards or acknowledgements");
+                    }
+                    assert_eq!(physical_evidence(&f, &part.owner, count), evidence);
+                    assert_eq!(physical(&f), original_files);
+                    assert_eq!(files::load_owner(&f), original);
+                    for member in 0..5 {
+                        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        assert!(pg.get_stream_upload(&waiting.session_id).is_err());
+                        if let Some(upload) = &waiting_upload {
+                            assert_eq!(&pg.get_multipart_upload(&upload.upload_id).unwrap(), upload);
+                            assert!(pg.get_multipart_part(&upload.upload_id, 3).is_err());
+                        }
+                    }
+                    let before = members(&f);
+                    let result = next.prepare_if(None, |snapshot| {
+                        match snapshot {
+                            crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot::PutObject { current } => {
+                                assert!(waiting_part.is_none()); assert!(current.is_none());
+                            }
+                            crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot::UploadPart { upload, part_number } => {
+                                assert_eq!(upload, expected_upload);
+                                assert_eq!(Some(part_number), waiting_part);
+                            }
+                        }
+                        Err::<(), _>("waiting decision")
+                    }).unwrap();
+                    assert!(matches!(result, Err("waiting decision")));
+                    assert_eq!(members(&f), before);
+                    assert!(section.inspect_request_stream_introduction_contender(scope).is_err());
+                    Ok::<(), String>(())
+                };
+                if waiting_part.is_some() {
+                    admission.active_multipart_object_route(&waiting.bucket, &waiting.key).unwrap().with_stream_introduction_scope(&waiting, action).unwrap().unwrap();
+                } else {
+                    admission.active_put_object_route(&waiting.bucket, &waiting.key).unwrap().with_stream_introduction_scope(&waiting, action).unwrap().unwrap();
+                }
+                assert_eq!(reservations(&f, &waiting.bucket), baseline);
+                drop(ready); drop(fixture);
+            });
+        }
     }
 }
 

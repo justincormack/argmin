@@ -9,6 +9,9 @@ mod publication;
 pub(in crate::node_runtime) use publication::{
     RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
 };
+pub(in crate::node_runtime::pg_store) use publication::{
+    RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
+};
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamIntroductionSubmission<'a> {
     prepared: RemoteStreamIntroductionPreparation<'a>,
@@ -21,6 +24,17 @@ impl<'a> RemoteStreamIntroductionPreparation<'a> {
     }
 }
 impl RemoteStreamIntroductionSubmission<'_> {
+    pub(in crate::node_runtime::pg_store) fn require_finish_clients(
+        &self,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<(), StagingWindowConfirmationError> {
+        self.prepared.binding.require_valid()?;
+        self.prepared
+            .binding
+            .route
+            .require_complete_replica_clients(replicas)?;
+        Ok(())
+    }
     pub(in crate::node_runtime) fn id(&self) -> MetadataCommandId {
         self.prepared.id()
     }

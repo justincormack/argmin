@@ -299,6 +299,36 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
             validated: false,
         })
     }
+    pub(in crate::node_runtime) fn prepare_stream_introduction_decision(
+        mut self,
+        request: &crate::storage_rpc::complete_stream_introduction_decision::EncodedRequest,
+    ) -> Result<UnvalidatedParkedPreparationReply<'a>, StoreError> {
+        let route = request.route();
+        if route.node != self.session.node_id
+            || route.pg != self.session.pg_id
+            || route.epoch != self.session.cluster_epoch
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "stream introduction decision original primary section",
+            });
+        }
+        let kind = StorageRpcMessageKind::StagingStreamIntroductionDecision;
+        let bytes = self
+            .session
+            .rpc_request_result_locked(
+                &mut self.inner,
+                kind,
+                request.bytes().to_vec(),
+                self.deadline,
+            )
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|e| self.session.rpc_response_error(kind, e))?;
+        Ok(UnvalidatedParkedPreparationReply {
+            held: self,
+            bytes,
+            validated: false,
+        })
+    }
     pub(in crate::node_runtime) fn install_stream_introduction(
         &mut self,
         attempt: crate::node_runtime::pg_store::RemoteStreamIntroductionAttempt<'_, '_>,

@@ -6,6 +6,9 @@
 //! multipart frontend. Retirement transfers responsibility; it deletes no data.
 use super::*;
 
+#[path = "payload_staging_direct_contender_multipart_deletion_tests.rs"]
+mod deletion;
+
 struct CompletedUpload {
     command: MetadataCommandEnvelope,
     selected: Vec<Part>,
@@ -15,11 +18,45 @@ struct CompletedUpload {
 }
 
 fn prepare_completion(f: &Setup, count: usize) -> CompletedUpload {
+    prepare_completion_with_reclaim(f, count, None)
+}
+
+fn prepare_completion_with_reclaim(
+    f: &Setup,
+    count: usize,
+    displaced: Option<&MetadataCommandEnvelope>,
+) -> CompletedUpload {
+    prepare_completion_for_upload(f, count, displaced, None)
+}
+
+fn prepare_completion_for_upload(
+    f: &Setup,
+    count: usize,
+    displaced: Option<&MetadataCommandEnvelope>,
+    upload: Option<&crate::UploadId>,
+) -> CompletedUpload {
+    prepare_completion_for_version(f, count, displaced, upload, crate::VersionId::Null)
+}
+
+fn prepare_completion_for_version(
+    f: &Setup,
+    count: usize,
+    displaced: Option<&MetadataCommandEnvelope>,
+    upload: Option<&crate::UploadId>,
+    version: crate::VersionId,
+) -> CompletedUpload {
     let mut selected = Vec::new();
     let mut owners = Vec::new();
     let mut physical = Vec::new();
     for number in [3, 7, 11] {
-        let staged = stage_attempt(f, count, &format!("complete-{number}"), number);
+        let prefix = if upload.is_some() { "n-" } else { "" };
+        let staged = stage_attempt_for_upload(
+            f,
+            count,
+            &format!("{prefix}complete-{number}"),
+            number,
+            upload,
+        );
         let part = finish_attempt(f, staged);
         let context =
             ContextualCommand::decode_field(part.command.clone(), &[1, 0, 0], &topology()).unwrap();
@@ -33,14 +70,21 @@ fn prepare_completion(f: &Setup, count: usize) -> CompletedUpload {
     }
     // One unfinalized replacement of a selected part and an empty attempt.
     for (number, segments) in [(3, count), (15, 0)] {
-        let staged = stage_attempt(f, segments, &format!("unfinished-{number}"), number);
+        let prefix = if upload.is_some() { "n-" } else { "" };
+        let staged = stage_attempt_for_upload(
+            f,
+            segments,
+            &format!("{prefix}unfinished-{number}"),
+            number,
+            upload,
+        );
         physical.push(physical_evidence(f, &staged.owner, segments));
         owners.push(staged.owner);
     }
     let node = f.map.node(NodeId::new(4)).unwrap().test_node();
     let (command, wrap_context) = {
         let pg = node.get_pg(owners[0].subject.object_pg.get()).unwrap();
-        let raw = completion::command(&pg, &owners[0], crate::VersionId::Null);
+        let raw = completion::command(&pg, &owners[0], version);
         let id = next_id(&pg);
         let mut payload = raw.payload().clone();
         let MetadataCommandPayload::CommitMultipartObject(commit) = &mut payload else {
@@ -73,6 +117,58 @@ fn prepare_completion(f: &Setup, count: usize) -> CompletedUpload {
             commit.parts.len() as u32,
         );
         commit.bucket_write_reservation.cluster_epoch = id.cluster_epoch();
+        if let Some(displaced) = displaced.filter(|command| {
+            matches!(
+                command.payload(),
+                MetadataCommandPayload::CommitDirectPutObject(_)
+            )
+        }) {
+            let old = object::payload(displaced);
+            commit.stale_payload = Some(
+                crate::metadata_command::ObjectPayloadReclaimCommand::Segments(
+                    crate::ObjectSegmentsReclaimRecord {
+                        bucket: old.object.bucket.clone(),
+                        key: old.object.key.clone(),
+                        generation_id: old.object.generation_id,
+                        created_at: commit.last_modified_millis,
+                        segments: old
+                            .segments
+                            .iter()
+                            .map(|s| crate::types::ObjectSegmentsReclaimSegmentRecord {
+                                segment_index: s.segment_index,
+                                segment_okh: s.segment_okh,
+                                segment_vid: s.segment_vid,
+                                data_pg_id: s.data_pg_id,
+                                ec: crate::EcShape {
+                                    k: s.ec_k,
+                                    m: s.ec_m,
+                                },
+                            })
+                            .collect(),
+                    },
+                ),
+            );
+        }
+        if let Some(displaced) = displaced.filter(|command| {
+            matches!(
+                command.payload(),
+                MetadataCommandPayload::CommitMultipartObject(_)
+            )
+        }) {
+            let old = completion::payload(displaced);
+            commit.stale_payload = Some(
+                crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(
+                    crate::types::MultipartReclaimRecord::from_object_parts(
+                        &old.object.bucket,
+                        &old.object.key,
+                        old.object.generation_id,
+                        commit.last_modified_millis,
+                        &old.parts,
+                        &old.selected_streaming_segments,
+                    ),
+                ),
+            );
+        }
         assert_eq!(
             commit
                 .parts
@@ -202,6 +298,512 @@ fn assert_completed(f: &Setup, upload: &CompletedUpload) {
             *before,
             "selected, omitted and unfinished files/acks all survive slot retirement"
         );
+    }
+}
+
+#[test]
+fn staging_stream_introduction_completion_reinspects_exact_waiting_subject() {
+    introduction_completion(None, false);
+}
+
+#[test]
+fn staging_stream_introduction_completion_overwrite_retains_exact_standard_reclaim() {
+    introduction_completion(None, true);
+}
+
+#[derive(Clone, Copy)]
+enum IntroductionFailure {
+    Interrupt(&'static str, &'static str),
+    Displaced(DisplacementDamage),
+    Resource {
+        part_number: u32,
+        unfinished: bool,
+        role: i64,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DisplacementDamage {
+    CreationResource,
+    ReclaimTimestamp,
+}
+
+pub(super) fn change_displaced_custody(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+    root: &crate::metadata_command::ObjectPayloadReclaimCommand,
+    damage: DisplacementDamage,
+    restore: bool,
+) {
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
+    match damage {
+        DisplacementDamage::CreationResource => {
+            if restore {
+                pg.conn.execute_batch("INSERT INTO payload_staging_resources SELECT * FROM saved_displaced_resource; DROP TABLE saved_displaced_resource;").unwrap();
+            } else {
+                let attempt = owner.subject.id.attempt.as_str();
+                pg.conn.execute("CREATE TEMP TABLE saved_displaced_resource AS SELECT * FROM payload_staging_resources WHERE attempt = ?1 AND role = 0", [attempt]).unwrap();
+                assert_eq!(
+                    pg.conn
+                        .execute(
+                            "DELETE FROM payload_staging_resources WHERE attempt = ?1 AND role = 0",
+                            [attempt]
+                        )
+                        .unwrap(),
+                    1
+                );
+            }
+        }
+        DisplacementDamage::ReclaimTimestamp => {
+            let (table, bucket, key, generation, created_at) = match root {
+                crate::metadata_command::ObjectPayloadReclaimCommand::Segments(r) => (
+                    "object_segments_reclaims",
+                    &r.bucket,
+                    &r.key,
+                    r.generation_id,
+                    r.created_at,
+                ),
+                crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(r) => (
+                    "multipart_reclaims",
+                    &r.bucket,
+                    &r.key,
+                    r.generation_id,
+                    r.created_at,
+                ),
+            };
+            let (before, after) = if restore {
+                (created_at + 1, created_at)
+            } else {
+                (created_at, created_at + 1)
+            };
+            assert_eq!(pg.conn.execute(
+                &format!("UPDATE {table} SET created_at = ?1 WHERE bucket = ?2 AND key = ?3 AND generation_id = ?4 AND created_at = ?5"),
+                rusqlite::params![after, bucket, key, generation.get(), before],
+            ).unwrap(), 1);
+        }
+    }
+}
+
+#[test]
+fn staging_stream_introduction_completion_standard_reclaim_damage_retains_retry_custody() {
+    for damage in [
+        DisplacementDamage::CreationResource,
+        DisplacementDamage::ReclaimTimestamp,
+    ] {
+        introduction_completion(Some(IntroductionFailure::Displaced(damage)), true);
+    }
+}
+
+#[test]
+fn staging_stream_introduction_completion_overwrite_retains_exact_multipart_reclaim() {
+    introduction_multipart_overwrite(None);
+}
+
+#[test]
+fn staging_stream_introduction_completion_multipart_reclaim_damage_retains_retry_custody() {
+    for damage in [
+        DisplacementDamage::CreationResource,
+        DisplacementDamage::ReclaimTimestamp,
+    ] {
+        introduction_multipart_overwrite(Some(damage));
+    }
+}
+
+fn introduction_multipart_overwrite(damage: Option<DisplacementDamage>) {
+    for old_count in [0, 2] {
+        for new_count in [0, 2] {
+            if damage.is_some() && new_count != 2 {
+                continue;
+            }
+            for wait_part in [false, true] {
+                with_ready!(@setup seed, |f, ready, fixture, admission| {
+                    let original = files::load_owner(&f);
+                    let original_evidence = physical_evidence(&f, &original, 1);
+                    let baseline = reservations(&f, &original.subject.bucket);
+                    let old = prepare_completion(&f, old_count);
+                    let context = ContextualCommand::decode_field(old.command.clone(), &[1, 0, 0], &topology()).unwrap();
+                    publish(&f, &context);
+                    assert_completed(&f, &old);
+                    let old_commit = completion::payload(&old.command);
+                    let mut expected_owners = old.owners.iter().map(|owner| load_owner(&f, owner)).collect::<Vec<_>>();
+                    for owner in &mut expected_owners {
+                        if matches!(owner.lifecycle, StagingLifecycle::Published) {
+                            owner.lifecycle = StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                            for reference in &mut owner.references {
+                                let StagingDestination::Object { generation, part_number } = reference.destination else { panic!("selected object reference") };
+                                assert_eq!(generation, old_commit.object.generation_id);
+                                reference.destination = StagingDestination::Reclaim { generation, part_number };
+                            }
+                        }
+                    }
+                    let new_id = crate::tests::multipart_upload_id("completion-successor");
+                    assert_ne!(new_id, old_commit.upload_id);
+                    seed_upload(&f, Some(&new_id));
+                    let new = prepare_completion_for_upload(&f, new_count, Some(&old.command), Some(&new_id));
+                    let commit = completion::payload(&new.command);
+                    assert_eq!(commit.upload_id, new_id);
+                    assert_ne!(commit.object.generation_id, old_commit.object.generation_id);
+                    let waiting = crate::CreateStreamUploadReq {
+                        session_id: crate::tests::stream_session_id("mpu-overwrite"),
+                        bucket: original.subject.bucket.clone(), key: original.subject.key.clone(),
+                        target: if wait_part { crate::StreamUploadTarget::UploadPart { upload_id: new_id.clone(), part_number: 3 } } else { crate::StreamUploadTarget::PutObject },
+                        encryption: crate::tests::sse_s3_segment_test_fixture(b"data", 0).encryption,
+                    };
+                    let action = |scope: &mut crate::cluster::StreamIntroductionScope<'_>| {
+                        let route = admission.embedded_publication_route(NodeId::new(4), original.subject.object_pg, original.subject.originating_epoch).unwrap();
+                        let section = route.lock_until(deadline()).unwrap();
+                        let held = reservations(&f, &waiting.bucket);
+                        let drain = section.inspect_request_stream_introduction_contender(scope).unwrap()
+                            .into_drain().unwrap_or_else(|e| panic!("{}", e.error()));
+                        let next = if let Some(damage) = damage {
+                            let failure = drain.test_finish(|phase, at| {
+                                if (phase, at) == ("retirement", "before-delete") {
+                                    Err(StoreError::RouteCapabilitySubjectMismatch { operation: "injected displaced retirement interruption" })
+                                } else { Ok(()) }
+                            }).err().expect("stop before retirement");
+                            assert!(failure.error().to_string().contains("injected displaced retirement interruption"), "{}", failure.error());
+                            let owner = &old.selected[0].owner;
+                            let root = commit.stale_payload.as_ref().unwrap();
+                            let proofs = reservations(&f, &waiting.bucket);
+                            assert!(!proofs.iter().any(|r| BucketWriteReservationProof::from(r).has_same_stable_identity(&commit.bucket_write_reservation)));
+                            change_displaced_custody(&f, owner, root, damage, false);
+                            let damaged = members(&f);
+                            let failure = failure.test_retry(|phase, _| {
+                                assert!(!matches!(phase, "marker" | "application" | "release"));
+                                Ok(())
+                            }).err().expect("damaged displaced custody must block retirement");
+                            assert_eq!(members(&f), damaged);
+                            assert_eq!(reservations(&f, &waiting.bucket), proofs);
+                            change_displaced_custody(&f, owner, root, damage, true);
+                            failure.test_retry(|phase, _| {
+                                assert!(!matches!(phase, "marker" | "application" | "release"));
+                                Ok(())
+                            }).unwrap_or_else(|e| panic!("{}", e.error()))
+                        } else { drain.finish_embedded().unwrap_or_else(|e| panic!("{}", e.error())) };
+                        let expected: Vec<_> = held.into_iter().filter(|r| !BucketWriteReservationProof::from(r).has_same_stable_identity(&commit.bucket_write_reservation)).collect();
+                        assert_eq!(reservations(&f, &waiting.bucket), expected);
+                        assert_completed(&f, &new);
+                        let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(root)) = &commit.stale_payload else { panic!("multipart reclaim") };
+                        assert_eq!(root.generation_id, old_commit.object.generation_id);
+                        assert_eq!(root.created_at, commit.last_modified_millis);
+                        assert_eq!(root.parts.iter().map(|p| p.part_number).collect::<Vec<_>>(), [3, 11]);
+                        for member in 0..5 {
+                            let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                            let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                            assert_eq!(pg.get_multipart_reclaim(&root.bucket, &root.key, root.generation_id).unwrap().as_ref(), Some(root));
+                            let snapshot = pg.command_build_snapshot().unwrap();
+                            for (owner, expected) in old.owners.iter().zip(&expected_owners) {
+                                assert_eq!(&append::load(&pg, owner), expected);
+                            }
+                            snapshot.finish().unwrap();
+                        }
+                        for (owner, evidence) in old.owners.iter().zip(&old.physical) {
+                            assert_eq!(&physical_evidence(&f, owner, owner.windows.len() - 1), evidence);
+                        }
+                        assert_eq!(files::load_owner(&f), original);
+                        assert_eq!(physical_evidence(&f, &original, 1), original_evidence);
+                        let before = members(&f);
+                        let calls = std::cell::Cell::new(0);
+                        let result = next.prepare_if(None, |snapshot| {
+                            calls.set(calls.get() + 1);
+                            let crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot::PutObject { current: Some(StoredObject::Live(object)) } = snapshot else { panic!("exact completion winner") };
+                            assert!(!wait_part);
+                            assert_eq!(object.generation_id, commit.object.generation_id);
+                            assert_eq!(object.etag, commit.object.etag);
+                            Err::<(), _>("waiting decision")
+                        });
+                        if wait_part {
+                            assert_eq!(calls.get(), 0);
+                            assert!(matches!(result, Err(crate::node_runtime::pg_store::StreamIntroductionError::Metadata(crate::MetadataError::NoSuchUpload { ref upload_id })) if upload_id == &new_id.to_string()));
+                        } else {
+                            assert_eq!(calls.get(), 1);
+                            assert!(matches!(result, Ok(Err("waiting decision"))));
+                        }
+                        assert_eq!(members(&f), before);
+                        assert_eq!(reservations(&f, &waiting.bucket), expected);
+                        assert!(section.inspect_request_stream_introduction_contender(scope).is_err());
+                        Ok::<(), String>(())
+                    };
+                    if wait_part {
+                        admission.active_multipart_object_route(&waiting.bucket, &waiting.key).unwrap().with_stream_introduction_scope(&waiting, action).unwrap().unwrap();
+                    } else {
+                        admission.active_put_object_route(&waiting.bucket, &waiting.key).unwrap().with_stream_introduction_scope(&waiting, action).unwrap().unwrap();
+                    }
+                    assert_eq!(reservations(&f, &waiting.bucket), baseline);
+                    drop(ready); drop(fixture);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn staging_stream_introduction_completion_retries_terminal_interruptions() {
+    for (phase, at) in [
+        ("release", "before"),
+        ("release", "after"),
+        ("retirement", "before-delete"),
+        ("retirement", "after-commit"),
+    ] {
+        introduction_completion(Some(IntroductionFailure::Interrupt(phase, at)), false);
+    }
+}
+
+#[test]
+fn staging_stream_introduction_completion_requires_each_payload_class_resource() {
+    for (part_number, unfinished, role) in [
+        (3, false, 0),
+        (3, false, 1),
+        (7, false, 0),
+        (7, false, 1),
+        (3, true, 0),
+        (15, true, 0),
+    ] {
+        introduction_completion(
+            Some(IntroductionFailure::Resource {
+                part_number,
+                unfinished,
+                role,
+            }),
+            false,
+        );
+    }
+}
+
+fn introduction_completion(fault: Option<IntroductionFailure>, overwrite: bool) {
+    for count in [0, 2] {
+        for (waiting_part, independent, unrelated) in [
+            (None, false, false),
+            (Some(3), false, false),
+            (Some(15), false, false),
+            (Some(3), true, false),
+            (None, false, true),
+            (Some(3), true, true),
+        ] {
+            if fault.is_some()
+                && (count != 2 || independent || unrelated || waiting_part == Some(15))
+            {
+                continue;
+            }
+            with_ready!(@setup seed, |f, ready, fixture, admission| {
+                let original = files::load_owner(&f);
+                let original_files = physical(&f);
+                let baseline = reservations(&f, &original.subject.bucket);
+                let waiting_key = if unrelated {
+                    (0..1000).map(|n| crate::tests::object_key(format!("completion-waiter-{n}")))
+                        .find(|key| key != &original.subject.key && topology().object_pg_for(&original.subject.bucket, key) == original.subject.object_pg.get()).unwrap()
+                } else { original.subject.key.clone() };
+                assert_eq!(topology().object_pg_for(&original.subject.bucket, &waiting_key), original.subject.object_pg.get());
+                assert_eq!(waiting_key != original.subject.key, unrelated);
+                let waiting_upload = if independent {
+                    let request = crate::CreateMultipartUploadReq {
+                        upload_id: crate::tests::multipart_upload_id("completion-independent"),
+                        bucket: original.subject.bucket.clone(), key: waiting_key.clone(),
+                        tags: None, metadata_blob: Default::default(), system_metadata_blob: Default::default(),
+                        initiator: crate::OwnerIdentity::from_principal("waiting-owner"),
+                        owner: crate::OwnerIdentity::from_principal("waiting-owner"),
+                        acl_grants: Default::default(), public_read: false, object_lock: Default::default(),
+                        checksum: None, encryption: crate::tests::sse_s3_segment_test_fixture(b"waiting", 0).encryption,
+                    };
+                    let mut expected = None;
+                    for member in 0..5 {
+                        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        pg.create_multipart_upload(&request).unwrap();
+                        let upload = pg.get_multipart_upload(&request.upload_id).unwrap();
+                        if let Some(expected) = &expected { assert_eq!(&upload, expected); }
+                        expected = Some(upload);
+                        pg.refresh_metadata_command_state_digest().unwrap();
+                        pg.recover_complete_command_state(PgStoreRecoveryContext::for_node(NodeId::new(member)), &topology()).unwrap();
+                    }
+                    expected
+                } else { None };
+                let displaced = overwrite.then(|| super::super::super::publication::put(&f, &original.subject.key, "old-complete", 0x59, true));
+                let displaced_evidence = displaced.as_ref().map(|p| physical_evidence(&f, &p.owner, 1));
+                let completed = prepare_completion_with_reclaim(&f, count, displaced.as_ref().map(|p| &p.command));
+                let commit = completion::payload(&completed.command);
+                let original_upload = {
+                    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                    let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                    pg.get_multipart_upload(&commit.upload_id).unwrap()
+                };
+                let expected_upload = waiting_upload.as_ref().unwrap_or(&original_upload);
+                assert_eq!(expected_upload.upload_id != commit.upload_id, independent);
+                let waiting = crate::CreateStreamUploadReq {
+                    session_id: crate::tests::stream_session_id("complete-wait"),
+                    bucket: original.subject.bucket.clone(), key: waiting_key.clone(),
+                    target: waiting_part.map_or(crate::StreamUploadTarget::PutObject, |part_number| crate::StreamUploadTarget::UploadPart { upload_id: expected_upload.upload_id.clone(), part_number }),
+                    encryption: expected_upload.encryption.clone(),
+                };
+                let action = |scope: &mut crate::cluster::StreamIntroductionScope<'_>| {
+                    let route = admission.embedded_publication_route(NodeId::new(4), original.subject.object_pg, original.subject.originating_epoch).unwrap();
+                    let section = route.lock_until(deadline()).unwrap();
+                    let held = reservations(&f, &waiting.bucket);
+                    let before = members(&f);
+                    {
+                        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        let pending = crate::node_runtime::pg_store::CompletePendingRequest::new(original.subject.object_pg, original.subject.originating_epoch, &topology()).unwrap().read_current_slot(&pg, NodeId::new(4)).unwrap();
+                        pending.require_stream_introduction_contender(scope.introduction_subject(&section).unwrap().1).unwrap();
+                        assert!(pending.require_stream_introduction_contender(&commit.bucket_write_reservation).is_err());
+                        let mut renewed = commit.bucket_write_reservation.clone();
+                        renewed.lease_deadline += 1;
+                        assert!(pending.require_stream_introduction_contender(&renewed).is_err());
+                    }
+                    assert_eq!(members(&f), before);
+                    assert_eq!(reservations(&f, &waiting.bucket), held);
+                    let drain = section.inspect_request_stream_introduction_contender(scope).unwrap()
+                        .into_drain().unwrap_or_else(|e| panic!("{}", e.error()));
+                    let next = if let Some(fault) = fault {
+                        let point = match fault {
+                            IntroductionFailure::Interrupt(phase, at) => (phase, at),
+                            IntroductionFailure::Resource { .. } | IntroductionFailure::Displaced(_) => ("retirement", "before-delete"),
+                        };
+                        let failure = drain.test_finish(|phase, at| {
+                            if (phase, at) == point {
+                                Err(StoreError::RouteCapabilitySubjectMismatch { operation: "injected completion interruption" })
+                            } else { Ok(()) }
+                        }).err().expect("interrupted completion terminal work");
+                        assert!(failure.error().to_string().contains("injected completion interruption"), "{}", failure.error());
+                        let before_release = point == ("release", "before");
+                        let proofs_after_failure = reservations(&f, &waiting.bucket);
+                        let expected_after_failure: Vec<_> = held.iter().filter(|r| before_release || !BucketWriteReservationProof::from(*r).has_same_stable_identity(&commit.bucket_write_reservation)).cloned().collect();
+                        assert_eq!(proofs_after_failure, expected_after_failure);
+                        let failure = if let IntroductionFailure::Resource { part_number, unfinished, role } = fault {
+                            let matching = completed.owners.iter().filter(|owner| {
+                                matches!(owner.subject.target, StagingTarget::UploadPart { part_number: number, .. } if number == part_number)
+                                    && (owner.lifecycle == StagingLifecycle::Active) == unfinished
+                            }).collect::<Vec<_>>();
+                            assert_eq!(matching.len(), 1, "exact selected/omitted/unfinished owner");
+                            let owner = matching[0];
+                            assert_eq!(commit.parts.iter().any(|part| part.part_number == part_number), part_number == 3);
+                            {
+                                let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                                let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                                let params = rusqlite::params![owner.subject.id.attempt.as_str(), role];
+                                pg.conn.execute("CREATE TEMP TABLE saved_completion_resource AS SELECT * FROM payload_staging_resources WHERE attempt = ?1 AND role = ?2", params).unwrap();
+                                assert_eq!(pg.conn.execute("DELETE FROM payload_staging_resources WHERE attempt = ?1 AND role = ?2", params).unwrap(), 1);
+                            }
+                            let damaged = members(&f);
+                            let failure = failure.test_retry(|phase, _| {
+                                assert!(!matches!(phase, "marker" | "application" | "release"));
+                                Ok(())
+                            }).err().expect("missing payload responsibility must block completion retirement");
+                            assert_eq!(members(&f), damaged);
+                            assert_eq!(reservations(&f, &waiting.bucket), proofs_after_failure);
+                            {
+                                let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                                let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                                pg.conn.execute_batch("INSERT INTO payload_staging_resources SELECT * FROM saved_completion_resource; DROP TABLE saved_completion_resource;").unwrap();
+                            }
+                            failure
+                        } else if let IntroductionFailure::Displaced(damage) = fault {
+                            let owner = &displaced.as_ref().expect("overwrite fixture").owner;
+                            let root = commit.stale_payload.as_ref().unwrap();
+                            change_displaced_custody(&f, owner, root, damage, false);
+                            let damaged = members(&f);
+                            let failure = failure.test_retry(|phase, _| {
+                                assert!(!matches!(phase, "marker" | "application" | "release"));
+                                Ok(())
+                            }).err().expect("damaged displaced custody must block retirement");
+                            assert_eq!(members(&f), damaged);
+                            assert_eq!(reservations(&f, &waiting.bucket), proofs_after_failure);
+                            change_displaced_custody(&f, owner, root, damage, true);
+                            failure
+                        } else { failure };
+                        let before_retry = members(&f);
+                        let next = failure.test_retry(|phase, _| {
+                            assert!(!matches!(phase, "marker" | "application"), "confirmed cohort repeated");
+                            if !before_release { assert_ne!(phase, "release", "confirmed completion-proof release repeated"); }
+                            Ok(())
+                        }).unwrap_or_else(|e| panic!("{}", e.error()));
+                        if point == ("retirement", "after-commit") { assert_eq!(members(&f), before_retry); }
+                        next
+                    } else {
+                        drain.finish_embedded().unwrap_or_else(|e| panic!("{}", e.error()))
+                    };
+                    let expected: Vec<_> = held.into_iter().filter(|r| !BucketWriteReservationProof::from(r).has_same_stable_identity(&commit.bucket_write_reservation)).collect();
+                    assert_eq!(reservations(&f, &waiting.bucket), expected);
+                    assert_completed(&f, &completed);
+                    if let Some(displaced) = &displaced {
+                        let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Segments(root)) = &commit.stale_payload else { panic!("standard displaced reclaim") };
+                        let old = object::payload(&displaced.command);
+                        assert_eq!(root.bucket, old.object.bucket);
+                        assert_eq!(root.key, old.object.key);
+                        assert_eq!(root.generation_id, old.object.generation_id);
+                        assert_eq!(root.created_at, commit.last_modified_millis);
+                        assert_ne!(root.generation_id, commit.object.generation_id);
+                        let mut expected_owner = object::expected(&displaced.owner, &displaced.command);
+                        expected_owner.lifecycle = StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                        for reference in &mut expected_owner.references {
+                            reference.destination = StagingDestination::Reclaim { generation: displaced.owner.subject.payload_generation, part_number: None };
+                        }
+                        for member in 0..5 {
+                            let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                            let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                            assert_eq!(pg.get_object_segments_reclaim(&root.bucket, &root.key, root.generation_id).unwrap().as_ref(), Some(root));
+                            let snapshot = pg.command_build_snapshot().unwrap();
+                            assert_eq!(append::load(&pg, &displaced.owner), expected_owner);
+                            snapshot.finish().unwrap();
+                        }
+                        assert_eq!(Some(physical_evidence(&f, &displaced.owner, 1)), displaced_evidence);
+                    } else { assert!(commit.stale_payload.is_none()); }
+                    let before = members(&f);
+                    let calls = std::cell::Cell::new(0);
+                    let result = next.prepare_if(None, |snapshot| {
+                        calls.set(calls.get() + 1);
+                        match snapshot {
+                            crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot::PutObject { current } => {
+                                assert!(waiting_part.is_none());
+                                if unrelated { assert!(current.is_none()); }
+                                else {
+                                    let Some(StoredObject::Live(object)) = current else { panic!("completed object winner") };
+                                    assert_eq!(object.etag, commit.object.etag);
+                                    assert_eq!(object.generation_id, commit.object.generation_id);
+                                    assert_eq!(object.size, commit.object.size);
+                                }
+                            }
+                            crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot::UploadPart { upload, part_number } => {
+                                assert!(independent, "completed upload cannot reach request decision");
+                                assert_eq!(upload, expected_upload);
+                                assert_eq!(Some(part_number), waiting_part);
+                            }
+                        }
+                        Err::<(), _>("waiting decision")
+                    });
+                    if waiting_part.is_some() && !independent {
+                        assert_eq!(calls.get(), 0);
+                        assert!(matches!(result, Err(crate::node_runtime::pg_store::StreamIntroductionError::Metadata(crate::MetadataError::NoSuchUpload { ref upload_id })) if upload_id == &commit.upload_id.to_string()));
+                    } else {
+                        assert_eq!(calls.get(), 1);
+                        assert!(matches!(result, Ok(Err("waiting decision"))));
+                    }
+                    assert_eq!(members(&f), before);
+                    assert!(section.inspect_request_stream_introduction_contender(scope).is_err());
+                    assert_eq!(physical(&f), original_files);
+                    assert_eq!(files::load_owner(&f), original);
+                    for member in 0..5 {
+                        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+                        let pg = node.get_pg(original.subject.object_pg.get()).unwrap();
+                        assert!(pg.get_stream_upload(&waiting.session_id).is_err());
+                        if let Some(upload) = &waiting_upload {
+                            assert_eq!(&pg.get_multipart_upload(&upload.upload_id).unwrap(), upload);
+                            assert!(pg.get_multipart_part(&upload.upload_id, 3).is_err());
+                        }
+                    }
+                    assert_eq!(reservations(&f, &waiting.bucket), expected);
+                    Ok::<(), String>(())
+                };
+                if waiting_part.is_some() {
+                    admission.active_multipart_object_route(&waiting.bucket, &waiting.key).unwrap().with_stream_introduction_scope(&waiting, action).unwrap().unwrap();
+                } else {
+                    admission.active_put_object_route(&waiting.bucket, &waiting.key).unwrap().with_stream_introduction_scope(&waiting, action).unwrap().unwrap();
+                }
+                assert_eq!(reservations(&f, &waiting.bucket), baseline);
+                drop(ready); drop(fixture);
+            });
+        }
     }
 }
 

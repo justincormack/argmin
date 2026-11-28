@@ -3,20 +3,40 @@
 
 //! Actual receiver owner admission and one-shot parking, without sockets.
 use super::*;
+use crate::storage_rpc::decode_storage_rpc_response_payload;
 
 impl StorageNodeServer {
     pub(in crate::node_runtime) fn test_stream_introduction_parking(
         &self,
         request: &wire::Request,
+        decision: bool,
     ) {
-        let handler = self.connection_handler();
+        let mut handler = self.connection_handler();
         let mut session =
             StorageNodeSession::new(Arc::clone(&handler.read_handles), Arc::clone(&handler.node));
         let active = self
             .route_admission
             .acquire(StorageNodeRouteAdmissionClass::Active);
+        if decision {
+            let selected = handler.complete_log_operations;
+            handler.complete_log_operations = false;
+            let input = decision_wire::encode_request(&decision_input(request)).unwrap();
+            let response = handler
+                .staging_stream_introduction_decision_dispatch(&session, &active, input.bytes())
+                .unwrap();
+            assert_eq!(
+                decode_storage_rpc_response_payload(&response)
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                StorageRpcErrorCode::UnsupportedOperation
+            );
+            handler.complete_log_operations = selected;
+        }
         assert!(handler
-            .park_stream_introduction(&session, &active, request, |_| panic!("unheld capture"))
+            .test_park_stream_introduction(decision, &session, &active, request, |_| panic!(
+                "unheld capture"
+            ))
             .is_err());
         session
             .acquire_metadata_command_pg_lock(
@@ -37,7 +57,7 @@ impl StorageNodeServer {
                 .acquire(StorageNodeRouteAdmissionClass::Active),
         ] {
             assert!(handler
-                .park_stream_introduction(&session, &permit, request, |_| panic!(
+                .test_park_stream_introduction(decision, &session, &permit, request, |_| panic!(
                     "crossed permit capture"
                 ))
                 .is_err());
@@ -55,17 +75,31 @@ impl StorageNodeServer {
             }
             assert!(
                 handler
-                    .park_stream_introduction(&session, &active, &crossed, |_| panic!(
-                        "invalid capture"
-                    ))
+                    .test_park_stream_introduction(
+                        decision,
+                        &session,
+                        &active,
+                        &crossed,
+                        |_| panic!("invalid capture")
+                    )
                     .is_err(),
                 "{field}"
             );
         }
         let encoded = wire::encode_request(request).unwrap();
         let response = handler
-            .park_stream_introduction(&session, &active, request, |_| {})
+            .test_park_stream_introduction(decision, &session, &active, request, |_| {})
             .unwrap();
+        let response = if decision {
+            let input = decision_wire::encode_request(&decision_input(request)).unwrap();
+            input
+                .decode_response(&response)
+                .unwrap()
+                .preparation_response
+                .to_vec()
+        } else {
+            response
+        };
         let decoded = encoded.decode_response(&response).unwrap();
         let slot = session.metadata_command_guards[&request.route.pg]
             .stream_introduction
@@ -78,7 +112,9 @@ impl StorageNodeServer {
                 < request.route.deadline.portable_wall_valid_until_ms
         );
         assert!(handler
-            .park_stream_introduction(&session, &active, request, |_| panic!("second preparation"))
+            .test_park_stream_introduction(decision, &session, &active, request, |_| panic!(
+                "second preparation"
+            ))
             .is_err());
         drop(slot);
         session.release_metadata_command_pg_lock(request.route.pg);
@@ -88,6 +124,7 @@ impl StorageNodeServer {
     pub(in crate::node_runtime) fn test_stream_introduction_parking_expiry(
         &self,
         request: &wire::Request,
+        decision: bool,
     ) {
         for (point, server_first) in [
             "before store",
@@ -131,7 +168,7 @@ impl StorageNodeServer {
                 .acquire(StorageNodeRouteAdmissionClass::Active);
             let mut reached = false;
             assert!(handler
-                .park_stream_introduction(&session, &active, request, |at| {
+                .test_park_stream_introduction(decision, &session, &active, request, |at| {
                     if at == point {
                         reached = true;
                         clock = Some(if server_first {
@@ -162,6 +199,37 @@ impl StorageNodeServer {
                     .is_none(),
                 "{point}: parked after expiry"
             );
+        }
+    }
+}
+
+fn decision_input(request: &wire::Request) -> decision_wire::Request {
+    decision_wire::Request {
+        route: request.route,
+        logical: request.logical.clone(),
+        cleanup_after: request.cleanup_after,
+        proof: request.proof.clone(),
+    }
+}
+
+impl StorageNodeConnectionHandler {
+    fn test_park_stream_introduction(
+        &self,
+        decision: bool,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        request: &wire::Request,
+        hook: impl FnMut(&'static str),
+    ) -> Result<Vec<u8>, StorageRpcErrorResponse> {
+        if decision {
+            self.park_stream_introduction_request(
+                session,
+                admission,
+                StreamIntroductionCaptureRequest::Decision(&decision_input(request)),
+                hook,
+            )
+        } else {
+            self.park_stream_introduction(session, admission, request, hook)
         }
     }
 }

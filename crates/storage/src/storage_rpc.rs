@@ -140,6 +140,8 @@ pub(crate) mod complete_stream_file_primary;
 #[allow(dead_code)] // Candidate carrier; remote owner/dispatch integration remains gated.
 #[path = "storage_rpc/complete_stream_introduction.rs"]
 pub(crate) mod complete_stream_introduction;
+#[path = "storage_rpc/complete_stream_introduction_decision.rs"]
+pub(crate) mod complete_stream_introduction_decision;
 #[path = "storage_rpc/complete_stream_introduction_install.rs"]
 pub(crate) mod complete_stream_introduction_install;
 pub(crate) mod complete_stream_part_contender;

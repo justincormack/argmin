@@ -5,14 +5,23 @@
 //! independent window or refreshed deadline can be supplied by the caller.
 use super::*;
 use crate::node_runtime::pg_store::{
-    AllocatedStreamWindow, ConfirmedStagingWindow, StagingWindowConfirmationObservation,
-    StreamWindowAllocationFailure,
+    AllocatedStreamWindow, ConfirmedStagingWindow, RemoteStreamStagingFileWriter,
+    StagingWindowConfirmationObservation, StreamStagingFileFailure, StreamWindowAllocationFailure,
 };
 
 #[must_use = "retains introduction custody, not physical-write permission"]
 pub(in crate::node_runtime) struct RemoteStreamIntroductionWindow<'route> {
     binding: RemoteStreamIntroductionBinding<'route>,
     window: ConfirmedStagingWindow<'route>,
+}
+
+/// Allocation and its original held section cannot be supplied independently
+/// to the physical handoff. A failed handoff keeps allocation custody, never a
+/// fresh allocator, and cannot dispatch shards.
+#[must_use]
+pub(in crate::node_runtime) struct RemoteStreamIntroductionAllocation<'route> {
+    binding: RemoteStreamIntroductionBinding<'route>,
+    allocated: AllocatedStreamWindow<'route>,
 }
 
 #[must_use = "failed confirmation retains the original terminal owner"]
@@ -90,20 +99,56 @@ impl<'route> RemoteStreamIntroductionWindow<'route> {
         self,
         request: &crate::PrepareStreamUploadSegmentAppendReq,
         expected: &crate::types::ExpectedStreamAppendState,
-    ) -> Result<AllocatedStreamWindow<'route>, StreamWindowAllocationFailure<'route>> {
+    ) -> Result<RemoteStreamIntroductionAllocation<'route>, StreamWindowAllocationFailure<'route>>
+    {
         // The shared consuming allocator retains the exact session identity and
         // cutoff in its captured read, including on ambiguous transport failure.
         // Its failure owner cannot retry allocation or extract a fresh window.
-        self.window.allocate_stream_remote(
+        let allocated = self.window.allocate_stream_remote(
             self.binding.client,
             self.binding.session,
             request,
             expected,
-        )
+        )?;
+        Ok(RemoteStreamIntroductionAllocation {
+            binding: self.binding,
+            allocated,
+        })
+    }
+}
+
+impl<'route> RemoteStreamIntroductionAllocation<'route> {
+    pub(in crate::node_runtime) fn id(&self) -> MetadataCommandId {
+        self.allocated.id()
+    }
+
+    /// The shared owner revalidates under the original session and waits for
+    /// explicit peer release acknowledgement before returning physical authority.
+    pub(in crate::node_runtime) fn into_file_dispatch(
+        self,
+    ) -> Result<RemoteStreamStagingFileWriter<'route>, StreamStagingFileFailure<'route>> {
+        self.allocated
+            .into_stream_file_writer_remote(self.binding.client, self.binding.session)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn segment(&self) -> &crate::StreamUploadSegmentRecord {
+        self.allocated.segment()
+    }
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_binding_state(
+        &self,
+    ) -> (Instant, Option<submission::ContextSubmissionObservation>) {
+        self.allocated.test_binding_state()
     }
 }
 
 impl<'route> RemoteStreamIntroductionWindowFailure<'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (RemoteStreamIntroductionTerminal<'route>, Error) {
+        (*self.terminal, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error
     }
@@ -124,5 +169,6 @@ mod api {
         impl<T: Clone> NotClone<u8> for T {}
         let _ = <RemoteStreamIntroductionWindow<'_> as NotClone<_>>::check;
         let _ = <RemoteStreamIntroductionWindowFailure<'_> as NotClone<_>>::check;
+        let _ = <RemoteStreamIntroductionAllocation<'_> as NotClone<_>>::check;
     }
 }

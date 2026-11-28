@@ -106,17 +106,15 @@ pub(in crate::node_runtime) use complete_pending_inspection::CompletePublication
 pub(in crate::node_runtime) use complete_pending_inspection::CompletePublicationQuery;
 pub(in crate::node_runtime) use complete_pending_inspection::PublicationObservation;
 pub(in crate::node_runtime) use complete_pending_inspection::RemoteDirectStagingFileWriter;
-#[cfg(test)]
-pub(in crate::node_runtime) use complete_pending_inspection::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use complete_pending_inspection::{
     AllocatedStreamWindow, CompleteApplicationAttempt, CompleteApplicationSendError,
     CompleteFanoutCompletion, CompleteFanoutSender, CompletePublicationAttempt,
     CompletePublicationSendError, CompletePublicationSender, CompleteRetirementAttempt,
     CompleteRetirementSendError, CompleteTerminalHandoff, CompleteUnstartedAbandonment,
-    ConfirmedStagingWindow, RemoteStreamAllocationAttempt, ReplicaAbandonmentObservation,
-    ReplicaAbandonmentPermit, StagingWindowHandoffFailure, StreamWindowAllocationFailure,
-    StreamWindowAllocationPermit, TerminalHandoffFailure, TerminalReservationAuthority,
-    TerminalReservationObservation, TerminalSlotRetirementAuthority,
+    ConfirmedStagingWindow, FanoutError, RemoteStreamAllocationAttempt,
+    ReplicaAbandonmentObservation, ReplicaAbandonmentPermit, StagingWindowHandoffFailure,
+    StreamWindowAllocationFailure, StreamWindowAllocationPermit, TerminalHandoffFailure,
+    TerminalReservationAuthority, TerminalReservationObservation, TerminalSlotRetirementAuthority,
     TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
     UnstartedAbandonmentObservation,
 };
@@ -132,6 +130,9 @@ pub(in crate::node_runtime) use complete_pending_inspection::{
 pub(in crate::node_runtime) use complete_pending_inspection::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
+};
+pub(in crate::node_runtime) use complete_pending_inspection::{
+    RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
 
 #[path = "complete_settled_prefix.rs"]

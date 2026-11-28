@@ -9,9 +9,41 @@ use crate::node_runtime::pg_store::{
 };
 const RETIRE: Kind = Kind::MetadataCommandPendingSlotRemove;
 
+macro_rules! introduction_prepared {
+    ($fixture:expr, |$i:ident, $primary:ident, $route:ident, $session:ident, $owner:ident, $replicas:ident, $before:ident, $held:ident, $proof:ident| $body:block) => {{
+        let $i = $fixture;
+        seed(&$i);
+        let $before = reservations(&$i);
+        let $primary = $i.f.remote(NodeId::new(4)).unwrap();
+        let _running: Vec<_> = $i.f.remote.iter().map(serve).collect();
+        let admission = $i.f.handle.admit_current_route().unwrap();
+        let expected = with_scope(&$i, &admission, |scope| {
+            let $held = reservations(&$i);
+            assert_eq!($held.len(), $before.len() + 1);
+            let $proof = BucketWriteReservationProof::from($held.iter().find(|r| !$before.contains(r)).unwrap());
+            let $route = admission.complete_fanout_route($i.f.context.id().pg_id(), $i.f.context.id().cluster_epoch()).unwrap();
+            let $session = $primary.client.open_complete_fanout_primary(&$route, deadline()).unwrap();
+            let $replicas: Vec<_> = $i.f.remote.iter().filter(|p| p.node != NodeId::new(4)).map(|p| p.client.as_ref()).collect();
+            let $owner = $route.prepare_request_stream_introduction_remote(scope, &$primary.client, &$session, $i.precondition(), Some(50_000), deadline()).unwrap();
+            $body
+            Ok(reservations(&$i))
+        }).unwrap().unwrap();
+        let after = reservations(&$i);
+        (after, $before, expected)
+    }};
+}
+
+#[path = "payload_staging_stream_introduction_remote_finish_tests.rs"]
+mod finish;
+#[path = "payload_staging_stream_introduction_mixed_finish_tests.rs"]
+mod mixed_finish;
+
 macro_rules! published {
     ($target:expr, $tls:expr, |$i:ident, $primary:ident, $route:ident, $session:ident, $p:ident, $before:ident, $held:ident, $proof:ident| $body:block) => {{
-        let $i = fixture_with_remotes($target, [(4, $tls), (0, !$tls)]);
+        published!(@fixture fixture_with_remotes($target, [(4, $tls), (0, !$tls)]), |$i, $primary, $route, $session, $p, $before, $held, $proof| $body);
+    }};
+    (@fixture $fixture:expr, |$i:ident, $primary:ident, $route:ident, $session:ident, $p:ident, $before:ident, $held:ident, $proof:ident| $body:block) => {{
+        let $i = $fixture;
         seed(&$i);
         let $before = reservations(&$i);
         let $primary = $i.f.remote(NodeId::new(4)).unwrap();

@@ -5,6 +5,8 @@
 use super::*;
 use crate::node_runtime::pg_store::StreamIntroductionInstallation as Installed;
 const INSTALL: Kind = Kind::StagingStreamIntroductionInstall;
+#[path = "payload_staging_stream_introduction_remote_decision_tests.rs"]
+mod decision;
 #[path = "payload_staging_stream_introduction_remote_terminal_tests.rs"]
 mod terminal;
 

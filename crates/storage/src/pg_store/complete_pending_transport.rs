@@ -57,23 +57,24 @@ mod publication_sender;
 pub(in crate::node_runtime) use publication_sender::ApplicationObservation;
 pub(in crate::node_runtime) use publication_sender::PublicationObservation;
 pub(in crate::node_runtime) use publication_sender::RemoteDirectStagingFileWriter;
-#[cfg(test)]
-pub(in crate::node_runtime) use publication_sender::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use publication_sender::{
     AllocatedStreamWindow, CompleteApplicationAttempt, CompleteApplicationSendError,
     CompleteFanoutCompletion, CompleteFanoutSender, CompletePublicationAttempt,
     CompletePublicationSendError, CompletePublicationSender, CompleteRetirementAttempt,
     CompleteRetirementSendError, CompleteTerminalHandoff, CompleteUnstartedAbandonment,
-    ConfirmedStagingWindow, RemoteStreamAllocationAttempt, ReplicaAbandonmentObservation,
-    ReplicaAbandonmentPermit, StagingWindowHandoffFailure, StreamWindowAllocationFailure,
-    StreamWindowAllocationPermit, TerminalHandoffFailure, TerminalReservationAuthority,
-    TerminalReservationObservation, TerminalSlotRetirementAuthority,
+    ConfirmedStagingWindow, FanoutError, RemoteStreamAllocationAttempt,
+    ReplicaAbandonmentObservation, ReplicaAbandonmentPermit, StagingWindowHandoffFailure,
+    StreamWindowAllocationFailure, StreamWindowAllocationPermit, TerminalHandoffFailure,
+    TerminalReservationAuthority, TerminalReservationObservation, TerminalSlotRetirementAuthority,
     TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
     UnstartedAbandonmentObservation,
 };
 pub(in crate::node_runtime) use publication_sender::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
+};
+pub(in crate::node_runtime) use publication_sender::{
+    RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
 
 #[path = "complete_applied_probe.rs"]
@@ -115,6 +116,53 @@ struct PublicationDeadline(OnceLock<CapturedPublicationDeadline>);
 struct CapturedPublicationDeadline {
     local: Instant,
     portable: StorageRpcOperationDeadline,
+}
+
+impl CompletePendingEvidence {
+    pub(in crate::node_runtime::pg_store) fn require_stream_introduction_contender(
+        &self,
+        proof: &crate::metadata_command::BucketWriteReservationProof,
+    ) -> Result<(), StoreError> {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|(context, _)| context.permits_stream_introduction_contender(proof))
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation:
+                    "stream introduction contender requires integrated work and independent custody",
+            });
+        }
+        Ok(())
+    }
+
+    pub(in crate::node_runtime::pg_store) fn into_publication_sender_with_cutoff(
+        mut self,
+        node: NodeId,
+        deadline: Instant,
+        cutoff: StorageRpcOperationDeadline,
+    ) -> CompletePublicationSender {
+        let (deadline, cutoff) =
+            self.publication_deadline
+                .0
+                .get()
+                .map_or((deadline, cutoff), |original| {
+                    (
+                        deadline.min(original.local),
+                        StorageRpcOperationDeadline {
+                            portable_wall_valid_until_ms: cutoff
+                                .portable_wall_valid_until_ms
+                                .min(original.portable.portable_wall_valid_until_ms),
+                        },
+                    )
+                });
+        self.publication_deadline =
+            PublicationDeadline(OnceLock::from(CapturedPublicationDeadline {
+                local: deadline,
+                portable: cutoff,
+            }));
+        self.into_publication_sender(node, deadline)
+    }
 }
 
 impl PublicationDeadline {

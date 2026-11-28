@@ -325,6 +325,7 @@ mod node_runtime {
             pub fn encode_stream_allocation(&self, _: u32, _: &payload_staging::CapturedWindowRead, _: &crate::PrepareStreamUploadSegmentAppendReq, _: &crate::types::ExpectedStreamAppendState) -> Result<Vec<u8>, StagingWindowConfirmationError> { unimplemented!() }
             pub fn require_stream_allocation_window(&self, _: &PgStore, _: &crate::PrepareStreamUploadSegmentAppendReq) -> Result<(), StagingWindowConfirmationError> { Ok(()) }
             pub fn capture_window_read_embedded(&self, _: &EmbeddedPublicationSection<'_>, _: Instant) -> Result<payload_staging::CapturedWindowRead, StagingWindowConfirmationError> { unimplemented!() }
+            pub fn capture_reinspected_window_read_embedded(&self, _: &EmbeddedPublicationSection<'_>, _: Instant) -> Result<payload_staging::CapturedWindowRead, StagingWindowConfirmationError> { unimplemented!() }
             pub fn capture_window_read_remote(&self, _: &Route, _: &UnixStorageNodeClient, _: &UnixStorageNodeMetadataCommandSession, _: Instant) -> Result<payload_staging::CapturedWindowRead, StagingWindowConfirmationError> { unimplemented!() }
         }
         type Inspected = CompletePendingEvidence;

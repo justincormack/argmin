@@ -114,6 +114,19 @@ impl SubmittedPublicationEvidence {
         )
     }
 
+    pub(in crate::node_runtime::pg_store) fn capture_reinspected_window_read_embedded(
+        &self,
+        section: &crate::cluster::EmbeddedPublicationSection<'_>,
+        deadline: Instant,
+    ) -> Result<
+        super::super::super::CapturedWindowRead,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.submission
+            .context
+            .capture_reinspected_window_read_embedded(section, deadline)
+    }
+
     pub(in crate::node_runtime::pg_store) fn capture_window_read_remote(
         &self,
         route: &crate::cluster::CompleteFanoutRoute<'_>,

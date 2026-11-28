@@ -22,9 +22,8 @@ pub(in crate::node_runtime) use remote::RemoteStreamAllocationAttempt;
 
 #[path = "complete_stream_window_allocation/files.rs"]
 mod files;
-#[cfg(test)]
-pub(in crate::node_runtime) use files::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use files::{RemoteStreamFileAttempt, StreamStagingFileWriter};
+pub(in crate::node_runtime) use files::{RemoteStreamStagingFileWriter, StreamStagingFileFailure};
 
 #[must_use]
 pub(in crate::node_runtime) struct AllocatedStreamWindow<'route> {

@@ -107,6 +107,52 @@ truncation, trailing bytes, zero epoch, unknown grammar versions, crossed
 confirmations and frame-cap overflow. This is installation evidence only, not
 remote publication/apply or live frontend selection.
 
+### Candidate stream introduction request-decision carrier — 2026-11-27
+
+`storage_rpc/complete_stream_introduction_decision.rs` adds an independently
+versioned **SICQ/SICR V1** candidate grammar. Kind **199**
+(`StagingStreamIntroductionDecision`) now selects it through the test-gated
+admitted receiver; production returns UnsupportedOperation. RPC **37**, existing
+SINQ/SINR V1 bytes, and all durable formats are unchanged. Deserialization is
+framing evidence, not installation authority or live frontend integration.
+
+The request carries the original route/cutoff, logical creation inputs, optional
+cleanup deadline and creation reservation proof, without a caller-selected
+current-object/upload precondition. The combined response carries the exact
+logical snapshot and the existing SINR preparation response. Its SHA-256 binds
+the SICQ request; the inner response binds the reconstructed SINQ including that
+snapshot. The snapshot admits absent/live/delete-marker PUT or an exact
+in-progress UploadPart record, never an unchecked-current-object variant.
+Logical inputs and snapshot each have a 2 MiB cap; aggregate limits additionally
+account for framing, proof and the existing bounded preparation response. The
+response borrows command bytes rather than decoding installation authority.
+
+The append-only composite
+`storage_rpc/testdata/stream_introduction_decision_v1_preparation_v1_state_v10_sse_s3_v5_sse_c_v7.hex`
+contains sixteen length-prefixed request/response pairs: four snapshot cases,
+both SSE modes and both cleanup-deadline presence branches. It pins SICQ/SICR V1,
+nested preparation V1, canonical-state V10 record layouts and SSE-S3 V5/SSE-C V7.
+Opaque command bodies are format-only specimens. The decoded corpus is **13,664**
+bytes, SHA-256
+`a2872efcd22fee35357d0961a7b13f79a31b9e28df1e0399a80b2521fda7320b`.
+Tests independently decode the literal corpus and compare current encoding;
+all earlier introduction/frame fixtures remain untouched. The receiver now parks
+the exact underlying SINQ/SINR preparation, and the owning sender retains its
+original session through logical validation and handoff to existing installation.
+Frontend-only authorization, same-session progress admission and exact-cap framing
+tests include kind 199. Its separate complete-command outer-frame corpus is
+recorded below; the original sixteen-pair payload corpus is unchanged.
+
+`storage_rpc/testdata/stream_introduction_decision_rpc_v37_payload_v1_command_v14_context_v1.hex`
+appends four exact RPC V37/kind-199 frames: PUT/UploadPart requests and successful
+combined replies with complete applied-command V14/context V1 bodies. The test
+first validates the preserved command specimens against their logical preparation
+inputs, then independently compares the entire outer frames. Concatenated decoded
+frame size is **4,047** bytes, SHA-256
+`2c533ec364a01b237c252dad6315f716461b9b3a883e55601fe30385506c1533`.
+These are metadata-only specimens, separate from the authenticated Unix/TLS
+installation and finish-path regressions.
+
 ### Cryptographically bound recovery observations — 2026-11-10
 
 Recovery authorization now carries mandatory SHA-256 of the complete encoded

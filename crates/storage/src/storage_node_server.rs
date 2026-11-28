@@ -655,6 +655,7 @@ pub(in crate::node_runtime) use complete_direct_introduction::{
 };
 pub(in crate::node_runtime) use complete_stream_introduction::RemoteStreamIntroductionAuthority;
 pub(in crate::node_runtime) use complete_stream_introduction::RemoteStreamIntroductionInstallationAuthority;
+pub(in crate::node_runtime) use complete_stream_introduction::StreamIntroductionCaptureRequest;
 #[allow(dead_code)] // Receiver lookup prerequisite; physical dispatch remains gated.
 #[path = "storage_node_server/complete_window_peers.rs"]
 mod complete_window_peers;
@@ -2032,6 +2033,12 @@ impl StorageNodeConnectionHandler {
             StorageRpcMessageKind::StagingStreamIntroductionPrepare => {
                 self.staging_stream_introduction_dispatch(session, route_permit, &frame.payload)
             }
+            StorageRpcMessageKind::StagingStreamIntroductionDecision => self
+                .staging_stream_introduction_decision_dispatch(
+                    session,
+                    route_permit,
+                    &frame.payload,
+                ),
             StorageRpcMessageKind::StagingStreamIntroductionInstall => self
                 .staging_stream_introduction_install_dispatch(
                     session,

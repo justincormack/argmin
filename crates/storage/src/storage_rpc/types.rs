@@ -201,6 +201,7 @@ pub(crate) enum StorageRpcMessageKind {
     StagingStreamPartContender = 196,
     StagingStreamIntroductionPrepare = 197,
     StagingStreamIntroductionInstall = 198,
+    StagingStreamIntroductionDecision = 199,
 }
 
 /// Opaque diagnostic identifying a failure reported by a storage node.
@@ -374,6 +375,7 @@ impl StorageRpcMessageKind {
             Self::StagingStreamPartContender => "staging stream UploadPart contender capture",
             Self::StagingStreamIntroductionPrepare => "staging stream introduction preparation",
             Self::StagingStreamIntroductionInstall => "staging stream introduction installation",
+            Self::StagingStreamIntroductionDecision => "staging stream introduction decision",
             Self::StagingStreamPartSnapshot => "staging stream UploadPart snapshot",
             Self::StagingStreamPartPrepare => "staging stream UploadPart terminal preparation",
             Self::StagingStreamPartInstall => "staging stream UploadPart terminal installation",
@@ -805,6 +807,7 @@ impl StorageRpcMessageKind {
             196 => Ok(Self::StagingStreamPartContender),
             197 => Ok(Self::StagingStreamIntroductionPrepare),
             198 => Ok(Self::StagingStreamIntroductionInstall),
+            199 => Ok(Self::StagingStreamIntroductionDecision),
             193 => Ok(Self::StagingStreamPartSnapshot),
             194 => Ok(Self::StagingStreamPartPrepare),
             195 => Ok(Self::StagingStreamPartInstall),

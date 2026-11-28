@@ -29,6 +29,7 @@ impl<'section, 'route> StreamIntroductionTerminal<'section, 'route> {
         StreamIntroductionWindowFailure<'section, 'route>,
     > {
         self.confirm_inner(
+            false,
             #[cfg(test)]
             |_| {},
         )
@@ -36,6 +37,7 @@ impl<'section, 'route> StreamIntroductionTerminal<'section, 'route> {
 
     fn confirm_inner(
         self,
+        reinspect: bool,
         #[cfg(test)] hook: impl FnMut(&'static str),
     ) -> Result<
         StreamIntroductionWindow<'section, 'route>,
@@ -57,12 +59,17 @@ impl<'section, 'route> StreamIntroductionTerminal<'section, 'route> {
         // The shared handoff requires confirmed retirement, compares the exact
         // retained window and settled primary/witness prefixes, then checks the
         // immutable authority again after inspection. No mutation occurs here.
-        match terminal.into_confirmed_window_embedded(
-            section,
-            deadline,
-            #[cfg(test)]
-            hook,
-        ) {
+        let result = if reinspect {
+            terminal.into_reinspected_window_embedded(section, deadline)
+        } else {
+            terminal.into_confirmed_window_embedded(
+                section,
+                deadline,
+                #[cfg(test)]
+                hook,
+            )
+        };
+        match result {
             Ok(window) => Ok(StreamIntroductionWindow { section, window }),
             Err(failure) => {
                 // Preserve the typed diagnostic before consuming its owner.
@@ -81,6 +88,19 @@ impl<'section, 'route> StreamIntroductionTerminal<'section, 'route> {
         }
     }
 
+    pub(in crate::node_runtime::pg_store) fn into_reinspected_window(
+        self,
+    ) -> Result<
+        StreamIntroductionWindow<'section, 'route>,
+        StreamIntroductionWindowFailure<'section, 'route>,
+    > {
+        self.confirm_inner(
+            true,
+            #[cfg(test)]
+            |_| {},
+        )
+    }
+
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_confirm_window(
         self,
@@ -89,7 +109,7 @@ impl<'section, 'route> StreamIntroductionTerminal<'section, 'route> {
         StreamIntroductionWindow<'section, 'route>,
         StreamIntroductionWindowFailure<'section, 'route>,
     > {
-        self.confirm_inner(hook)
+        self.confirm_inner(false, hook)
     }
 }
 
@@ -123,6 +143,11 @@ impl<'route> StreamIntroductionWindow<'_, 'route> {
 }
 
 impl<'section, 'route> StreamIntroductionWindowFailure<'section, 'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (StreamIntroductionTerminal<'section, 'route>, Error) {
+        (*self.terminal, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error
     }

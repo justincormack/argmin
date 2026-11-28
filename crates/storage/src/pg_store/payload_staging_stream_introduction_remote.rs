@@ -15,11 +15,16 @@ use crate::storage_rpc::{complete_settled_prefix, complete_stream_introduction a
 pub(in crate::node_runtime::pg_store) use installation::RemoteStreamIntroductionTerminalTransfer;
 use std::sync::Arc;
 
+#[path = "payload_staging_stream_introduction_remote_decision.rs"]
+mod decision;
 #[path = "payload_staging_stream_introduction_remote_installation.rs"]
 mod installation;
 pub(in crate::node_runtime) use installation::RemoteStreamIntroductionSubmission;
 pub(in crate::node_runtime) use installation::{
     RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
+};
+pub(in crate::node_runtime::pg_store) use installation::{
+    RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
 };
 
 #[must_use]
@@ -37,8 +42,8 @@ impl ParkedStreamIntroduction {
         authority: &RemoteStreamIntroductionAuthority<'_>,
         pg: &PgStore,
         #[cfg(test)] hook: impl FnMut(&'static str),
-    ) -> Result<Self, StreamIntroductionError> {
-        let core = capture_core::Core::remote(
+    ) -> Result<(Self, Vec<u8>), StreamIntroductionError> {
+        let (core, logical, facts) = capture_core::Core::remote(
             authority,
             pg,
             #[cfg(test)]
@@ -47,8 +52,7 @@ impl ParkedStreamIntroduction {
         let invalid = |e: String| {
             StreamIntroductionError::Confirmation(StagingWindowConfirmationError::Window(e))
         };
-        let request =
-            wire::encode_request(authority.request()).map_err(|e| invalid(e.to_string()))?;
+        let request = wire::encode_request(&logical).map_err(|e| invalid(e.to_string()))?;
         let cutoff = StorageRpcOperationDeadline {
             portable_wall_valid_until_ms: core
                 .cutoff
@@ -72,6 +76,22 @@ impl ParkedStreamIntroduction {
         )
         .map_err(|e| invalid(e.to_string()))?;
         drop(encoded);
+        let returned = match (authority.request(), facts) {
+            (crate::node_runtime::server::StreamIntroductionCaptureRequest::Exact(_), None) => {
+                response.clone()
+            }
+            (
+                crate::node_runtime::server::StreamIntroductionCaptureRequest::Decision(input),
+                Some(facts),
+            ) => {
+                use crate::storage_rpc::complete_stream_introduction_decision as decision;
+                let request =
+                    decision::encode_request(input).map_err(|e| invalid(e.to_string()))?;
+                decision::encode_response(&request, &facts, &response)
+                    .map_err(|e| invalid(e.to_string()))?
+            }
+            _ => return Err(invalid("stream introduction decision variant".into())),
+        };
         authority.require_capture(pg)?;
         core.require_valid(request.route().epoch)?;
         let parked = Self {
@@ -84,7 +104,7 @@ impl ParkedStreamIntroduction {
             section: authority.section_identity(),
         };
         parked.require_valid()?;
-        Ok(parked)
+        Ok((parked, returned))
     }
     pub(in crate::node_runtime) fn require_valid(&self) -> Result<(), StoreError> {
         self.fence.require_valid_for(self.request.route().epoch)?;

@@ -48,7 +48,7 @@ impl Authority for RemoteStreamIntroductionAuthority<'_> {
         self.require_capture(pg)
     }
     fn environment(&self) -> Result<Environment<'_>, StoreError> {
-        let r = self.request().route;
+        let r = self.route();
         Ok(Environment {
             topology: self.topology(),
             placement: self.placement(),
@@ -100,8 +100,79 @@ impl Core {
         authority: &RemoteStreamIntroductionAuthority<'_>,
         pg: &PgStore,
         #[cfg(test)] hook: impl FnMut(&'static str),
-    ) -> Result<Self, StreamIntroductionError> {
-        let r = authority.request();
+    ) -> Result<
+        (
+            Self,
+            crate::storage_rpc::complete_stream_introduction::Request,
+            Option<crate::storage_rpc::complete_stream_introduction_decision::Snapshot>,
+        ),
+        StreamIntroductionError,
+    > {
+        use crate::node_runtime::server::StreamIntroductionCaptureRequest;
+        use crate::storage_rpc::{
+            complete_stream_introduction as wire, complete_stream_introduction_decision as decision,
+        };
+        let (r, facts) = match authority.request() {
+            StreamIntroductionCaptureRequest::Exact(request) => (request.clone(), None),
+            StreamIntroductionCaptureRequest::Decision(request) => {
+                authority.require_capture(pg)?;
+                if authority
+                    .topology()
+                    .object_pg_for(&request.logical.bucket, &request.logical.key)
+                    != request.route.pg.get()
+                {
+                    return Err(StoreError::RouteCapabilitySubjectMismatch {
+                        operation: "stream introduction decision object PG",
+                    }
+                    .into());
+                }
+                let read = pg
+                    .inspect_complete_settled_prefix(
+                        request.route.node.as_u32(),
+                        request.route.epoch,
+                        authority.topology(),
+                    )
+                    .map_err(StagingWindowConfirmationError::from)?;
+                let facts = (|| -> Result<decision::Snapshot, StreamIntroductionError> {
+                    match &request.logical.target {
+                        StreamUploadTarget::PutObject => match pg
+                            .get_object_meta(&request.logical.bucket, &request.logical.key)
+                        {
+                            Ok(object) => Ok(decision::Snapshot::PutObject(Some(object))),
+                            Err(MetadataError::ObjectNotFound) => {
+                                Ok(decision::Snapshot::PutObject(None))
+                            }
+                            Err(error) => Err(error.into()),
+                        },
+                        StreamUploadTarget::UploadPart { upload_id, .. } => {
+                            let upload = pg.get_multipart_upload(upload_id)?;
+                            if upload.bucket != request.logical.bucket
+                                || upload.key != request.logical.key
+                                || upload.state != UploadState::InProgress
+                            {
+                                return Err(MetadataError::NoSuchUpload {
+                                    upload_id: upload_id.to_string(),
+                                }
+                                .into());
+                            }
+                            Ok(decision::Snapshot::UploadPart(upload))
+                        }
+                    }
+                })();
+                read.finish()
+                    .map_err(StagingWindowConfirmationError::from)?;
+                authority.require_capture(pg)?;
+                let facts = facts?;
+                let logical = wire::Request {
+                    route: request.route,
+                    logical: request.logical.clone(),
+                    cleanup_after: request.cleanup_after,
+                    proof: request.proof.clone(),
+                    precondition: facts.precondition(),
+                };
+                (logical, Some(facts))
+            }
+        };
         let precondition = match &r.precondition {
             crate::storage_rpc::StorageRpcCreateStreamUploadPrecondition::PutObjectNoCurrentCheck {} =>
                 CreateStreamUploadPrecondition::PutObjectNoCurrentCheck {},
@@ -110,7 +181,7 @@ impl Core {
             crate::storage_rpc::StorageRpcCreateStreamUploadPrecondition::UploadPart { expected_upload } =>
                 CreateStreamUploadPrecondition::UploadPart { expected_upload },
         };
-        Self::capture(
+        let core = Self::capture(
             authority,
             pg,
             &r.logical,
@@ -119,7 +190,8 @@ impl Core {
             &r.proof,
             #[cfg(test)]
             hook,
-        )
+        )?;
+        Ok((core, r, facts))
     }
     fn capture(
         authority: &impl Authority,

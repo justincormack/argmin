@@ -60,8 +60,6 @@ pub(in crate::node_runtime) use abandonment::{
 #[path = "complete_terminal_handoff.rs"]
 mod terminal;
 pub(in crate::node_runtime) use terminal::RemoteDirectStagingFileWriter;
-#[cfg(test)]
-pub(in crate::node_runtime) use terminal::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use terminal::{
     AllocatedStreamWindow, CompleteRetirementAttempt, CompleteRetirementSendError,
     CompleteTerminalHandoff, ConfirmedStagingWindow, RemoteStreamAllocationAttempt,
@@ -72,6 +70,9 @@ pub(in crate::node_runtime) use terminal::{
 pub(in crate::node_runtime) use terminal::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
+};
+pub(in crate::node_runtime) use terminal::{
+    RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
 
 pub(in crate::node_runtime) struct CompleteFanoutSender<'a> {
@@ -245,6 +246,11 @@ impl CompletePublicationSender {
 }
 
 impl CompleteFanoutSender<'_> {
+    pub(in crate::node_runtime::pg_store) fn publication_observation(
+        &self,
+    ) -> PublicationObservation {
+        self.sender.observation()
+    }
     pub(in crate::node_runtime) fn open_primary_session(
         &self,
         client: &UnixStorageNodeClient,

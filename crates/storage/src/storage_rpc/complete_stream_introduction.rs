@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Logical stream introduction preparation, not command minting authority.
-//! The future receiver must retain its exact response in the original primary
-//! session before replying. No frame kind or live dispatch selects this codec.
+//! The candidate receiver retains its exact response in the original primary
+//! session before replying. Kind 197 selects it only behind the test gate.
 use super::*;
 use super::{complete_applied as command, complete_settled_prefix as route};
 
@@ -63,11 +63,11 @@ fn bounded(len: usize, limit: usize) -> Result<(), StorageRpcPayloadError> {
 
 fn validate(request: &Request) -> Result<(), StorageRpcPayloadError> {
     let logical = &request.logical;
-    let operation = match (&logical.target, &request.precondition) {
+    match (&logical.target, &request.precondition) {
         (
             StreamUploadTarget::PutObject,
             StorageRpcCreateStreamUploadPrecondition::PutObjectNoCurrentCheck {},
-        ) => crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND,
+        ) => {}
         (
             StreamUploadTarget::PutObject,
             StorageRpcCreateStreamUploadPrecondition::PutObject { expected_current },
@@ -77,7 +77,6 @@ fn validate(request: &Request) -> Result<(), StorageRpcPayloadError> {
             }) {
                 return Err(invalid());
             }
-            crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND
         }
         (
             StreamUploadTarget::UploadPart {
@@ -95,13 +94,39 @@ fn validate(request: &Request) -> Result<(), StorageRpcPayloadError> {
             {
                 return Err(invalid());
             }
-            crate::metadata_command::UPLOAD_PART_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND
         }
         _ => return Err(invalid()),
     };
-    let proof = &request.proof;
+    validate_subject(
+        request.route,
+        logical,
+        request.cleanup_after,
+        &request.proof,
+    )
+}
+
+// Shared logical/proof contract for preparation with caller-supplied facts and
+// the candidate preparation which returns storage-loaded facts. No authority
+// or decoded command is produced by either framing validator.
+pub(super) fn validate_subject(
+    route: route::Request,
+    logical: &CreateStreamUploadReq,
+    cleanup_after: Option<u64>,
+    proof: &BucketWriteReservationProof,
+) -> Result<(), StorageRpcPayloadError> {
+    let operation = match logical.target {
+        StreamUploadTarget::PutObject => {
+            crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND
+        }
+        StreamUploadTarget::UploadPart { part_number, .. } => {
+            if !(1..=10_000).contains(&part_number) {
+                return Err(invalid());
+            }
+            crate::metadata_command::UPLOAD_PART_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND
+        }
+    };
     if !proof.matches_exact_mutation_subject(
-        request.route.epoch,
+        route.epoch,
         &logical.bucket,
         operation,
         Some(logical.key.as_str()),
@@ -115,8 +140,8 @@ fn validate(request: &Request) -> Result<(), StorageRpcPayloadError> {
         || proof.cluster_epoch.get() > i64::MAX as u64
         || proof.lease_deadline <= proof.created_at
         || proof.lease_deadline > i64::MAX as u64
-        || request.route.deadline.portable_wall_valid_until_ms == 0
-        || request.cleanup_after.is_some_and(|v| v > i64::MAX as u64)
+        || route.deadline.portable_wall_valid_until_ms == 0
+        || cleanup_after.is_some_and(|v| v > i64::MAX as u64)
     {
         return Err(invalid());
     }
@@ -253,4 +278,4 @@ impl EncodedRequest {
 
 #[cfg(test)]
 #[path = "complete_stream_introduction_tests.rs"]
-mod tests;
+pub(super) mod tests;

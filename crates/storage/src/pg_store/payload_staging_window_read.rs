@@ -1108,6 +1108,19 @@ impl ContextualCommand {
         })
     }
 
+    pub(in crate::node_runtime::pg_store) fn capture_reinspected_window_read_embedded(
+        &self,
+        section: &EmbeddedPublicationSection<'_>,
+        deadline: Instant,
+    ) -> Result<CapturedWindowRead, Error> {
+        self.capture_window_read(deadline, None, |request, deadline| {
+            let deadline = deadline.min(section.deadline());
+            let portable = crate::storage_rpc::StorageRpcOperationDeadline::from_instant(deadline);
+            let observation = section.reinspect_staging_window(request, deadline)?;
+            Ok((observation, deadline, portable))
+        })
+    }
+
     pub(in crate::node_runtime::pg_store) fn capture_window_read_remote(
         &self,
         route: &CompleteFanoutRoute<'_>,

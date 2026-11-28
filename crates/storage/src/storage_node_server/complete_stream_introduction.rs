@@ -9,6 +9,7 @@ use crate::node_runtime::pg_store::{ParkedStreamIntroduction, PgStore, StreamInt
 use crate::storage_rpc::StorageRpcPayloadError;
 use crate::storage_rpc::{
     complete_settled_prefix::topology_digest, complete_stream_introduction as wire,
+    complete_stream_introduction_decision as decision_wire,
 };
 use crate::types::AdmittedRouteEffectFence;
 #[path = "complete_stream_introduction_install.rs"]
@@ -26,6 +27,7 @@ pub(super) fn test_lose_reply(response: &StorageRpcFrame) -> bool {
     matches!(
         response.kind,
         StorageRpcMessageKind::StagingStreamIntroductionPrepare
+            | StorageRpcMessageKind::StagingStreamIntroductionDecision
             | StorageRpcMessageKind::StagingStreamIntroductionInstall
     ) && LOSE_REPLY.with(|s| s.replace(false))
 }
@@ -36,12 +38,26 @@ impl StorageNodeServer {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::node_runtime) enum StreamIntroductionCaptureRequest<'a> {
+    Exact(&'a wire::Request),
+    Decision(&'a decision_wire::Request),
+}
+impl StreamIntroductionCaptureRequest<'_> {
+    fn route(self) -> crate::storage_rpc::complete_settled_prefix::Request {
+        match self {
+            Self::Exact(request) => request.route,
+            Self::Decision(request) => request.route,
+        }
+    }
+}
+
 pub(in crate::node_runtime) struct RemoteStreamIntroductionAuthority<'a> {
     handler: &'a StorageNodeConnectionHandler,
     session: &'a StorageNodeSession,
     _admission: &'a StorageNodeRouteAdmissionPermit,
     store: &'a PgStore,
-    request: &'a wire::Request,
+    request: StreamIntroductionCaptureRequest<'a>,
     binding: StorageNodeMetadataCommandLockBinding,
     fence: AdmittedRouteEffectFence,
     deadline: Instant,
@@ -49,14 +65,14 @@ pub(in crate::node_runtime) struct RemoteStreamIntroductionAuthority<'a> {
 impl RemoteStreamIntroductionAuthority<'_> {
     pub(in crate::node_runtime) fn require_capture(&self, pg: &PgStore) -> Result<(), StoreError> {
         if !std::ptr::eq(pg, self.store)
-            || pg.pg_id() != self.request.route.pg.get()
+            || pg.pg_id() != self.request.route().pg.get()
             || !holds_original_primary(self.handler, self.session, self.binding)
         {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "remote stream introduction original store/section",
             });
         }
-        self.fence.require_valid_for(self.request.route.epoch)?;
+        self.fence.require_valid_for(self.request.route().epoch)?;
         if Instant::now() >= self.deadline {
             return Err(StoreError::OperationDeadlineExceeded {
                 context: "remote stream introduction captured cutoff",
@@ -64,8 +80,13 @@ impl RemoteStreamIntroductionAuthority<'_> {
         }
         Ok(())
     }
-    pub(in crate::node_runtime) fn request(&self) -> &wire::Request {
+    pub(in crate::node_runtime) fn request(&self) -> StreamIntroductionCaptureRequest<'_> {
         self.request
+    }
+    pub(in crate::node_runtime) fn route(
+        &self,
+    ) -> crate::storage_rpc::complete_settled_prefix::Request {
+        self.request.route()
     }
     pub(in crate::node_runtime) fn topology(&self) -> &crate::PgTopology {
         self.handler.node.pg_topology()
@@ -118,13 +139,28 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         admission: &StorageNodeRouteAdmissionPermit,
         request: &wire::Request,
+        #[cfg(test)] hook: impl FnMut(&'static str),
+    ) -> Result<Vec<u8>, StorageRpcErrorResponse> {
+        self.park_stream_introduction_request(
+            session,
+            admission,
+            StreamIntroductionCaptureRequest::Exact(request),
+            #[cfg(test)]
+            hook,
+        )
+    }
+    fn park_stream_introduction_request(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        request: StreamIntroductionCaptureRequest<'_>,
         #[cfg(test)] mut hook: impl FnMut(&'static str),
     ) -> Result<Vec<u8>, StorageRpcErrorResponse> {
         let started = Instant::now();
         let route_fence =
             StorageNodeRouteFence::current(&self.config, self.current_route_map_lease());
         self.validate_active_admission(admission, "stream introduction capture")?;
-        let route = request.route;
+        let route = request.route();
         self.validate_pg_route(route.node, route.epoch, route.pg)?;
         self.validate_primary_pg(route.pg, "stream introduction capture")?;
         if route.topology != topology_digest(self.node.pg_topology()) {
@@ -181,7 +217,7 @@ impl StorageNodeConnectionHandler {
         }
         #[cfg(test)]
         hook("before store");
-        let captured = {
+        let (captured, response) = {
             let pg = self
                 .node
                 .get_pg_until(route.pg.get(), deadline)
@@ -207,7 +243,6 @@ impl StorageNodeConnectionHandler {
         #[cfg(test)]
         hook("before parking");
         let captured = Box::new(captured);
-        let response = captured.response().to_vec();
         #[cfg(test)]
         hook("after response materialization");
         // Materialization can outlive receiver-local authority even when the
@@ -243,6 +278,38 @@ impl StorageNodeConnectionHandler {
         encode_storage_rpc_error_response(&StorageRpcErrorResponse {
             code: StorageRpcErrorCode::UnsupportedOperation,
             message: "staging stream introduction is not activated".into(),
+        })
+    }
+    pub(super) fn staging_stream_introduction_decision_dispatch(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, StorageRpcPayloadError> {
+        #[cfg(test)]
+        if self.complete_log_operations {
+            let action = || -> Result<Vec<u8>, StorageRpcErrorResponse> {
+                let request =
+                    decision_wire::decode_request(bytes).map_err(|e| StorageRpcErrorResponse {
+                        code: StorageRpcErrorCode::PayloadDecode,
+                        message: e.to_string(),
+                    })?;
+                self.park_stream_introduction_request(
+                    session,
+                    admission,
+                    StreamIntroductionCaptureRequest::Decision(&request),
+                    |_| {},
+                )
+            };
+            return match action() {
+                Ok(bytes) => Ok(encode_storage_rpc_success_response(&bytes)),
+                Err(error) => encode_storage_rpc_error_response(&error),
+            };
+        }
+        let _ = (session, admission, bytes);
+        encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::UnsupportedOperation,
+            message: "staging stream introduction decision is not activated".into(),
         })
     }
 }

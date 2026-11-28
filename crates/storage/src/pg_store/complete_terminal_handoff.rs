@@ -48,8 +48,6 @@ pub(in crate::node_runtime) use retirement::{
     TerminalSlotRetirementObservation,
 };
 pub(in crate::node_runtime) use window::RemoteDirectStagingFileWriter;
-#[cfg(test)]
-pub(in crate::node_runtime) use window::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use window::{
     AllocatedStreamWindow, ConfirmedStagingWindow, RemoteStreamAllocationAttempt,
     StagingWindowHandoffFailure, StreamWindowAllocationFailure, StreamWindowAllocationPermit,
@@ -58,6 +56,7 @@ pub(in crate::node_runtime) use window::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
 };
+pub(in crate::node_runtime) use window::{RemoteStreamStagingFileWriter, StreamStagingFileFailure};
 
 #[must_use = "retain terminal custody until the admitted terminal protocol completes"]
 pub(in crate::node_runtime) struct CompleteTerminalHandoff<'route> {

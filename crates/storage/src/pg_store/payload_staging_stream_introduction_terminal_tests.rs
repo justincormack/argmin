@@ -10,6 +10,12 @@ use crate::node_runtime::pg_store::{
 };
 use crate::MetadataError;
 
+#[path = "payload_staging_stream_introduction_contender_tests.rs"]
+mod contender;
+#[path = "payload_staging_stream_introduction_decision_tests.rs"]
+mod decision;
+#[path = "payload_staging_stream_introduction_finish_tests.rs"]
+mod finish;
 #[path = "payload_staging_stream_introduction_window_tests.rs"]
 mod window;
 
@@ -172,6 +178,17 @@ fn staging_stream_introduction_request_rejects_foreign_admission_before_claiming
                 .unwrap();
             let section = route.lock_until(deadline()).unwrap();
             let state = i.observe();
+            let error = section
+                .inspect_request_stream_introduction_contender(scope)
+                .err()
+                .expect("foreign contender admission");
+            assert!(
+                error
+                    .to_string()
+                    .contains("original admitted primary section"),
+                "{error}"
+            );
+            assert_eq!(i.observe(), state);
             let error = section
                 .prepare_request_stream_introduction(scope, &i.precondition(), None)
                 .err()

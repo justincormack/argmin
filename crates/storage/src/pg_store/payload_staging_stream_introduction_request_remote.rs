@@ -12,6 +12,9 @@ use crate::node_runtime::pg_store::{
 };
 use crate::storage_rpc::StorageRpcCreateStreamUploadPrecondition;
 
+#[path = "payload_staging_stream_introduction_remote_finish.rs"]
+mod finish;
+
 #[must_use]
 pub(in crate::node_runtime) struct RemoteRequestStreamIntroduction<'request, 'route> {
     submission: RemoteStreamIntroductionSubmission<'route>,
@@ -25,6 +28,37 @@ pub(in crate::node_runtime) struct RemoteRequestStreamIntroductionFailure<'reque
 }
 
 impl<'route> CompleteFanoutRoute<'route> {
+    pub(in crate::node_runtime) fn prepare_request_stream_introduction_remote_if<'request, T, E>(
+        &'route self,
+        scope: &'request mut crate::cluster::StreamIntroductionScope<'_>,
+        client: &'route UnixStorageNodeClient,
+        session: &'route UnixStorageNodeMetadataCommandSession,
+        cleanup_after: Option<u64>,
+        deadline: Instant,
+        decide: impl FnOnce(super::decision::StreamIntroductionRequestSnapshot<'_>) -> Result<T, E>,
+    ) -> Result<Result<(RemoteRequestStreamIntroduction<'request, 'route>, T), E>, Error> {
+        let (request, proof, custody) = scope.introduction_subject_remote(self)?;
+        let prepared = self.prepare_stream_introduction_decision_if(
+            client,
+            session,
+            (request, cleanup_after),
+            proof,
+            deadline,
+            decide,
+        )?;
+        let (prepared, value) = match prepared {
+            Ok(value) => value,
+            Err(error) => return Ok(Err(error)),
+        };
+        let binding = custody.claim()?;
+        Ok(Ok((
+            RemoteRequestStreamIntroduction {
+                submission: prepared.into_submission(),
+                binding,
+            },
+            value,
+        )))
+    }
     pub(in crate::node_runtime) fn prepare_request_stream_introduction_remote<'request>(
         &'route self,
         scope: &'request mut crate::cluster::StreamIntroductionScope<'_>,

@@ -1572,6 +1572,7 @@ fn authorized_roles(kind: StorageRpcMessageKind) -> StorageRpcAuthorizedRoles {
         | StorageRpcMessageKind::StagingDirectIntroductionPrepare
         | StorageRpcMessageKind::StagingStreamIntroductionPrepare
         | StorageRpcMessageKind::StagingStreamIntroductionInstall
+        | StorageRpcMessageKind::StagingStreamIntroductionDecision
         | StorageRpcMessageKind::StagingDirectIntroductionInstall
         | StorageRpcMessageKind::StagingAbandonedPartPrepare
         | StorageRpcMessageKind::StagingAbandonedPartInstall
@@ -2854,7 +2855,7 @@ mod tests {
         };
         let kinds = recognized_storage_rpc_message_kinds();
 
-        assert_eq!(kinds.len(), 195, "every wire kind must be classified");
+        assert_eq!(kinds.len(), 196, "every wire kind must be classified");
         for kind in [
             StorageRpcMessageKind::StagingShardWrite,
             StorageRpcMessageKind::StagingShardAckRecord,
@@ -2866,6 +2867,7 @@ mod tests {
             StorageRpcMessageKind::StagingDirectIntroductionPrepare,
             StorageRpcMessageKind::StagingStreamIntroductionPrepare,
             StorageRpcMessageKind::StagingStreamIntroductionInstall,
+            StorageRpcMessageKind::StagingStreamIntroductionDecision,
             StorageRpcMessageKind::StagingDirectIntroductionInstall,
             StorageRpcMessageKind::StagingAbandonedPartPrepare,
             StorageRpcMessageKind::StagingAbandonedPartInstall,

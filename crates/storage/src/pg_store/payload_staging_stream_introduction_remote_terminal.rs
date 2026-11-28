@@ -10,6 +10,7 @@ use crate::node_runtime::pg_store::{
 
 #[path = "payload_staging_stream_introduction_remote_window.rs"]
 mod window;
+pub(in crate::node_runtime::pg_store) use window::RemoteStreamIntroductionWindow;
 
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamIntroductionTerminal<'route> {
@@ -22,6 +23,11 @@ pub(in crate::node_runtime) struct RemoteStreamIntroductionTerminalFailure<'rout
     error: Error,
 }
 impl<'route> RemoteStreamIntroductionTerminalFailure<'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (RemoteStreamIntroductionPublication<'route>, Error) {
+        (*self.owner, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error
     }

@@ -78,7 +78,10 @@ pub(in crate::node_runtime) use stream_introduction::RemoteStreamIntroductionSub
 pub(in crate::node_runtime::pg_store) use stream_introduction::RemoteStreamIntroductionTerminalTransfer;
 #[cfg(test)]
 pub(in crate::node_runtime) use stream_introduction::StreamIntroductionInstallation;
+pub(in crate::node_runtime) use stream_introduction::StreamIntroductionPendingCapture;
 pub(crate) use stream_introduction::StreamIntroductionRequestCustody;
+pub(in crate::node_runtime) use stream_introduction::StreamIntroductionRequestFacts;
+pub(in crate::node_runtime) use stream_introduction::StreamIntroductionRequestSnapshot;
 pub(in crate::node_runtime::pg_store) use stream_introduction::StreamIntroductionTerminalTransfer;
 pub(in crate::node_runtime) use stream_introduction::{
     CapturedStreamIntroduction, StreamIntroductionError,

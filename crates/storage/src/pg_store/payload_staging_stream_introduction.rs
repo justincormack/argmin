@@ -39,10 +39,15 @@ pub(in crate::node_runtime) use remote::RemoteStreamIntroductionSubmission;
 pub(in crate::node_runtime) use remote::{
     RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
 };
+pub(in crate::node_runtime) use request::StreamIntroductionPendingCapture;
 pub(crate) use request::StreamIntroductionRequestCustody;
+pub(in crate::node_runtime) use request::StreamIntroductionRequestFacts;
+pub(in crate::node_runtime) use request::StreamIntroductionRequestSnapshot;
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::node_runtime) enum StreamIntroductionError {
+    #[error(transparent)]
+    Pending(#[from] crate::node_runtime::pg_store::CompletePendingInspectionError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]

@@ -12,6 +12,9 @@ pub(crate) struct StreamIntroductionScope<'admission> {
     proof: BucketWriteReservationProof,
     custody: crate::node_runtime::StreamIntroductionRequestCustody,
     release_attempted: bool,
+    contender_work: RequestWorkBudget,
+    contender_cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
+    requires_winner_reinspection: bool,
 }
 
 type Subject<'a> = (
@@ -64,6 +67,10 @@ fn with_scope<T, E>(
     action: impl FnOnce(&mut StreamIntroductionScope<'_>) -> Result<T, E>,
 ) -> Result<Result<T, E>, BucketSnapshotLoadError> {
     admission.require_valid_now_raw()?;
+    let contender_work = RequestWorkBudget::new(PUT_OBJECT_STREAM_CREATE_RETRY_BUDGET, None)
+        .for_operation("stream_introduction_contender");
+    let contender_cutoff =
+        crate::storage_rpc::StorageRpcOperationDeadline::from_instant(contender_work.deadline());
     let operation = match request.target {
         StreamUploadTarget::PutObject => PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND,
         StreamUploadTarget::UploadPart { .. } => {
@@ -84,6 +91,9 @@ fn with_scope<T, E>(
         proof: BucketWriteReservationProof::from(&reservation.record),
         custody: Default::default(),
         release_attempted: false,
+        contender_work,
+        contender_cutoff,
+        requires_winner_reinspection: false,
     };
     let result = (|| {
         admission.require_valid_now_raw()?;
@@ -96,6 +106,46 @@ fn with_scope<T, E>(
 }
 
 impl StreamIntroductionScope<'_> {
+    pub(crate) fn require_contender_capture(&self) -> Result<(), StoreError> {
+        if self.requires_winner_reinspection {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "stream introduction must reinspect winner before another contender",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_contender_attempt(&mut self) -> Result<(), StoreError> {
+        self.admission.require_valid_now_raw()?;
+        if crate::clock::current_time_millis() >= self.contender_cutoff.portable_wall_valid_until_ms
+        {
+            return Err(StoreError::OperationDeadlineExceeded {
+                context: "stream introduction original work cutoff",
+            });
+        }
+        self.contender_work
+            .check("stream introduction contender attempt")
+    }
+
+    pub(crate) fn contender_bounds(
+        &self,
+    ) -> (Instant, crate::storage_rpc::StorageRpcOperationDeadline) {
+        (self.contender_work.deadline(), self.contender_cutoff)
+    }
+
+    pub(crate) fn require_winner_reinspection(&mut self) {
+        self.requires_winner_reinspection = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_contender_attempts(&self) -> usize {
+        self.contender_work.attempts
+    }
+    #[cfg(test)]
+    pub(crate) fn test_limit_contender_attempts(&mut self, limit: usize) {
+        self.contender_work.max_attempts = Some(limit);
+    }
+
     pub(crate) fn introduction_subject_remote(
         &mut self,
         route: &CompleteFanoutRoute<'_>,

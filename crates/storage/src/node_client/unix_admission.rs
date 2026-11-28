@@ -583,6 +583,7 @@ pub(crate) fn storage_rpc_admission_class(
         | StorageRpcMessageKind::StagingDirectIntroductionPrepare
         | StorageRpcMessageKind::StagingStreamIntroductionPrepare
         | StorageRpcMessageKind::StagingStreamIntroductionInstall
+        | StorageRpcMessageKind::StagingStreamIntroductionDecision
         | StorageRpcMessageKind::StagingDirectIntroductionInstall
         | StorageRpcMessageKind::StagingAbandonedPartPrepare
         | StorageRpcMessageKind::StagingAbandonedPartInstall
@@ -1278,6 +1279,7 @@ mod tests {
         for kind in [
             StorageRpcMessageKind::StagingStreamIntroductionPrepare,
             StorageRpcMessageKind::StagingStreamIntroductionInstall,
+            StorageRpcMessageKind::StagingStreamIntroductionDecision,
             StorageRpcMessageKind::StagingAbandonedPartPrepare,
             StorageRpcMessageKind::StagingAbandonedPartInstall,
             StorageRpcMessageKind::StagingStreamPutSnapshot,

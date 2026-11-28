@@ -62,17 +62,15 @@ pub(in crate::node_runtime) use transport::CompletePublicationQuery;
 pub(super) use transport::CompletePublicationTransport;
 pub(in crate::node_runtime) use transport::PublicationObservation;
 pub(in crate::node_runtime) use transport::RemoteDirectStagingFileWriter;
-#[cfg(test)]
-pub(in crate::node_runtime) use transport::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use transport::{
     AllocatedStreamWindow, CompleteApplicationAttempt, CompleteApplicationSendError,
     CompleteFanoutCompletion, CompleteFanoutSender, CompletePublicationAttempt,
     CompletePublicationSendError, CompletePublicationSender, CompleteRetirementAttempt,
     CompleteRetirementSendError, CompleteTerminalHandoff, CompleteUnstartedAbandonment,
-    ConfirmedStagingWindow, RemoteStreamAllocationAttempt, ReplicaAbandonmentObservation,
-    ReplicaAbandonmentPermit, StagingWindowHandoffFailure, StreamWindowAllocationFailure,
-    StreamWindowAllocationPermit, TerminalHandoffFailure, TerminalReservationAuthority,
-    TerminalReservationObservation, TerminalSlotRetirementAuthority,
+    ConfirmedStagingWindow, FanoutError, RemoteStreamAllocationAttempt,
+    ReplicaAbandonmentObservation, ReplicaAbandonmentPermit, StagingWindowHandoffFailure,
+    StreamWindowAllocationFailure, StreamWindowAllocationPermit, TerminalHandoffFailure,
+    TerminalReservationAuthority, TerminalReservationObservation, TerminalSlotRetirementAuthority,
     TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
     UnstartedAbandonmentObservation,
 };
@@ -85,6 +83,9 @@ pub(in crate::node_runtime) use transport::{CompleteRetirementQuery, CompleteRet
 pub(in crate::node_runtime) use transport::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
+};
+pub(in crate::node_runtime) use transport::{
+    RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
 
 #[derive(Debug, thiserror::Error)]

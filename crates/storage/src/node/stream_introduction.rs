@@ -30,6 +30,73 @@ impl<'section, 'route> StreamIntroductionAuthority<'_, 'section, 'route> {
 }
 
 impl<'route> EmbeddedPublicationSection<'route> {
+    pub(in crate::node_runtime) fn reinspect_stream_introduction_prefix(
+        &self,
+        deadline: Instant,
+        cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
+    ) -> Result<(), StreamIntroductionError> {
+        self.require_effect()?;
+        self.staging_placement()?;
+        let runtime = self.runtime()?;
+        let pg = runtime
+            .node
+            .get_pg_until(self.pg_id().get(), deadline.min(self.deadline()))?;
+        crate::node_runtime::pg_store::StreamIntroductionPendingCapture::validate_reinspection(
+            &StreamIntroductionAuthority {
+                section: self,
+                store: &pg,
+            },
+            &pg,
+            deadline,
+            cutoff,
+        )
+    }
+
+    pub(in crate::node_runtime) fn inspect_stream_introduction_pending<'section>(
+        &'section self,
+        request: &crate::CreateStreamUploadReq,
+    ) -> Result<
+        crate::node_runtime::pg_store::StreamIntroductionPendingCapture<'section, 'route>,
+        StreamIntroductionError,
+    > {
+        self.require_effect()?;
+        self.staging_placement()?;
+        let runtime = self.runtime()?;
+        let pg = runtime
+            .node
+            .get_pg_until(self.pg_id().get(), self.deadline())?;
+        crate::node_runtime::pg_store::StreamIntroductionPendingCapture::load(
+            &StreamIntroductionAuthority {
+                section: self,
+                store: &pg,
+            },
+            &pg,
+            request,
+        )
+    }
+    pub(in crate::node_runtime) fn inspect_stream_introduction_request(
+        &self,
+        request: &crate::CreateStreamUploadReq,
+    ) -> Result<
+        crate::node_runtime::pg_store::StreamIntroductionRequestFacts,
+        StreamIntroductionError,
+    > {
+        self.require_effect()?;
+        self.staging_placement()?;
+        let runtime = self.runtime()?;
+        let pg = runtime
+            .node
+            .get_pg_until(self.pg_id().get(), self.deadline())?;
+        crate::node_runtime::pg_store::StreamIntroductionRequestFacts::load(
+            &StreamIntroductionAuthority {
+                section: self,
+                store: &pg,
+            },
+            &pg,
+            request,
+        )
+    }
+
     pub(in crate::node_runtime) fn install_stream_introduction(
         &self,
         captured: &mut CapturedStreamIntroduction<'_, '_>,

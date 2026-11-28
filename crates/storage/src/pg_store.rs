@@ -176,11 +176,12 @@ pub(in crate::node_runtime) mod command_build_snapshot_tests;
 #[path = "pg_store/command_log.rs"]
 mod command_log;
 pub(in crate::node_runtime) use command_log::RemoteDirectStagingFileWriter;
-#[cfg(test)]
-pub(in crate::node_runtime) use command_log::RemoteStreamStagingFileWriter;
 pub(in crate::node_runtime) use command_log::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
+};
+pub(in crate::node_runtime) use command_log::{
+    RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
 #[path = "pg_store/metadata_transaction.rs"]
 mod metadata_transaction;
@@ -209,7 +210,10 @@ pub(in crate::node_runtime) use payload_staging::RemoteStreamPutPreparationQuery
 pub(in crate::node_runtime) use payload_staging::RemoteStreamPutSnapshotQuery;
 #[cfg(test)]
 pub(in crate::node_runtime) use payload_staging::StreamIntroductionInstallation;
+pub(in crate::node_runtime) use payload_staging::StreamIntroductionPendingCapture;
 pub(crate) use payload_staging::StreamIntroductionRequestCustody;
+pub(in crate::node_runtime) use payload_staging::StreamIntroductionRequestFacts;
+pub(in crate::node_runtime) use payload_staging::StreamIntroductionRequestSnapshot;
 pub(in crate::node_runtime) use payload_staging::{
     CapturedStreamIntroduction, StreamIntroductionError,
 };
@@ -285,10 +289,10 @@ pub(super) use command_log::{
     CompleteFanoutCompletion, CompleteFanoutSender, CompletePublicationAttempt,
     CompletePublicationSendError, CompletePublicationSender, CompleteRetirementAttempt,
     CompleteRetirementSendError, CompleteTerminalHandoff, CompleteUnstartedAbandonment,
-    ConfirmedStagingWindow, RemoteStreamAllocationAttempt, ReplicaAbandonmentObservation,
-    ReplicaAbandonmentPermit, StagingWindowHandoffFailure, StreamWindowAllocationFailure,
-    StreamWindowAllocationPermit, TerminalHandoffFailure, TerminalReservationAuthority,
-    TerminalReservationObservation, TerminalSlotRetirementAuthority,
+    ConfirmedStagingWindow, FanoutError, RemoteStreamAllocationAttempt,
+    ReplicaAbandonmentObservation, ReplicaAbandonmentPermit, StagingWindowHandoffFailure,
+    StreamWindowAllocationFailure, StreamWindowAllocationPermit, TerminalHandoffFailure,
+    TerminalReservationAuthority, TerminalReservationObservation, TerminalSlotRetirementAuthority,
     TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
     UnstartedAbandonmentObservation,
 };
