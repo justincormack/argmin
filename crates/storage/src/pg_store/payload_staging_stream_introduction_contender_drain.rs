@@ -4,6 +4,7 @@
 //! One integrated contender, original authority, monotonic progress. Success can
 //! only enter fresh request decision; it never captures the next pending slot.
 use super::*;
+use crate::node_client::UnixStorageNodeClient;
 use crate::node_runtime::pg_store::{
     ApplicationObservation, CompleteFanoutSender, CompletePublicationSender,
     CompleteTerminalHandoff, FanoutError, PublicationObservation, TerminalReservationObservation,
@@ -66,6 +67,16 @@ impl<'request, 'admission, 'section, 'route>
         IntroductionContenderDrain<'request, 'admission, 'section, 'route>,
         StreamIntroductionContenderFailure<'request, 'admission, 'section, 'route>,
     > {
+        self.into_mixed_drain(&[])
+    }
+
+    pub(in crate::node_runtime) fn into_mixed_drain(
+        self,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<
+        IntroductionContenderDrain<'request, 'admission, 'section, 'route>,
+        StreamIntroductionContenderFailure<'request, 'admission, 'section, 'route>,
+    > {
         let checked = (|| {
             self.scope.require_contender_capture()?;
             let (_, proof, _) = self.scope.introduction_subject(self.captured.section)?;
@@ -73,10 +84,20 @@ impl<'request, 'admission, 'section, 'route>
                 .pending
                 .require_stream_introduction_contender(proof)?;
             self.captured.section.require_effect()?;
-            // Validate the whole embedded cohort before any marker/apply effect.
+            // Validate the entire transport set before any marker/apply effect.
             let cohort = self.captured.section.introduction_cohort()?;
+            cohort.require_complete_replica_clients(replicas)?;
+            // Exact-set validation above prevents omitting remote peers to
+            // bypass this gate. All-embedded cohorts retain broader coverage.
+            if !replicas.is_empty() {
+                self.captured
+                    .pending
+                    .require_mixed_stream_introduction_contender(proof)?;
+            }
             for node in cohort.nodes() {
-                self.captured.section.application_target(node)?;
+                if !replicas.iter().any(|client| client.node_id() == node) {
+                    self.captured.section.application_target(node)?;
+                }
             }
             let (deadline, cutoff) = self.scope.contender_bounds();
             let deadline = deadline.min(self.captured.section.deadline());
@@ -146,19 +167,39 @@ impl<'request, 'admission, 'section, 'route>
         StreamIntroductionReady<'request, 'admission, 'section, 'route>,
         IntroductionContenderDrainFailure<'request, 'admission, 'section, 'route>,
     > {
+        self.finish_mixed(&[])
+    }
+    pub(in crate::node_runtime) fn finish_mixed(
+        self,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<
+        StreamIntroductionReady<'request, 'admission, 'section, 'route>,
+        IntroductionContenderDrainFailure<'request, 'admission, 'section, 'route>,
+    > {
         self.finish(
+            replicas,
             #[cfg(test)]
             |_, _| Ok(()),
         )
     }
     fn finish(
         mut self,
+        replicas: &[&UnixStorageNodeClient],
         #[cfg(test)] mut hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
     ) -> Result<
         StreamIntroductionReady<'request, 'admission, 'section, 'route>,
         IntroductionContenderDrainFailure<'request, 'admission, 'section, 'route>,
     > {
         if let Err(error) = self.require_valid() {
+            return Err(self.fail(error));
+        }
+        // Recheck on every retry, including terminal-only retries. Connectivity
+        // cannot select execution or replace a remote peer with a local shadow.
+        if let Err(error) = self
+            .section
+            .introduction_cohort()
+            .and_then(|cohort| cohort.require_complete_replica_clients(replicas))
+        {
             return Err(self.fail(error));
         }
         if matches!(self.phase, Phase::Binding(_)) {
@@ -200,6 +241,16 @@ impl<'request, 'admission, 'section, 'route>
                 for node in nodes {
                     if owner.application_observation(node) != ApplicationObservation::Applied {
                         self.scope.begin_contender_attempt()?;
+                        if let Some(client) =
+                            replicas.iter().find(|client| client.node_id() == node)
+                        {
+                            #[cfg(test)]
+                            hook("remote application", "before")?;
+                            owner.apply_replica(client, self.deadline)?;
+                            #[cfg(test)]
+                            hook("remote application", "after")?;
+                            continue;
+                        }
                         #[cfg(not(test))]
                         owner.apply_embedded(self.section, node, self.deadline)?;
                         #[cfg(test)]
@@ -301,7 +352,18 @@ impl<'request, 'admission, 'section, 'route>
         StreamIntroductionReady<'request, 'admission, 'section, 'route>,
         IntroductionContenderDrainFailure<'request, 'admission, 'section, 'route>,
     > {
-        self.finish(hook)
+        self.finish(&[], hook)
+    }
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_finish_mixed(
+        self,
+        replicas: &[&UnixStorageNodeClient],
+        hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
+    ) -> Result<
+        StreamIntroductionReady<'request, 'admission, 'section, 'route>,
+        IntroductionContenderDrainFailure<'request, 'admission, 'section, 'route>,
+    > {
+        self.finish(replicas, hook)
     }
 }
 
@@ -327,12 +389,26 @@ impl<'request, 'admission, 'section, 'route>
     ) -> Result<StreamIntroductionReady<'request, 'admission, 'section, 'route>, Self> {
         self.owner.finish_embedded()
     }
+    pub(in crate::node_runtime) fn retry_mixed(
+        self,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<StreamIntroductionReady<'request, 'admission, 'section, 'route>, Self> {
+        self.owner.finish_mixed(replicas)
+    }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_retry(
         self,
         hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
     ) -> Result<StreamIntroductionReady<'request, 'admission, 'section, 'route>, Self> {
         self.owner.test_finish(hook)
+    }
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_retry_mixed(
+        self,
+        replicas: &[&UnixStorageNodeClient],
+        hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
+    ) -> Result<StreamIntroductionReady<'request, 'admission, 'section, 'route>, Self> {
+        self.owner.test_finish_mixed(replicas, hook)
     }
 }
 

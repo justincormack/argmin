@@ -112,6 +112,28 @@ impl TerminalWorkObservation {
 }
 
 impl ContextualCommand {
+    /// Exact mixed families; never infer transport coverage from quiescence or
+    /// the broader embedded eligibility gate.
+    pub(in crate::node_runtime::pg_store) fn permits_mixed_stream_introduction_contender(
+        &self,
+        waiting: &crate::metadata_command::BucketWriteReservationProof,
+    ) -> bool {
+        let covered = match &self.input {
+            Input::Described(candidate) => {
+                matches!(candidate.command().payload(), P::CreateStreamUpload(_))
+            }
+            Input::Ordinary(command) => match command.payload() {
+                P::ReserveObjectVersion(_)
+                | P::CreateMultipartUpload(_)
+                | P::PutObjectMetadata(_) => true,
+                P::InsertDeleteMarker(marker) => marker.stale_payload.is_none(),
+                _ => false,
+            },
+            Input::AbandonedPart(_) => false,
+        };
+        covered && self.permits_stream_introduction_contender(waiting)
+    }
+
     /// Eligibility for the fresh waiting request, not release authority. Keep
     /// the exact command-family gate: quiescence alone also includes payload
     /// staging operations whose waiting-request interactions are not covered.
@@ -119,6 +141,9 @@ impl ContextualCommand {
         &self,
         waiting: &crate::metadata_command::BucketWriteReservationProof,
     ) -> bool {
+        if !self.unchanged_subject_matches_placement() {
+            return false;
+        }
         match &self.input {
             Input::Described(candidate) => match candidate.command().payload() {
                 P::CreateStreamUpload(create) => !create
@@ -185,10 +210,10 @@ impl ContextualCommand {
                 _ => false,
             },
             Input::AbandonedPart(_) => {
-                // Candidate integration only: retain the authenticated source
-                // and its finalization proof, never dispatch as ordinary abort.
-                cfg!(test)
-                    && self.terminal_slot_work() == TerminalSlotWork::AbandonedPart
+                // Retain the authenticated source and its finalization proof;
+                // never dispatch as ordinary abort. Retirement validates exact
+                // source/owner custody after confirmed finalization-proof release.
+                self.terminal_slot_work() == TerminalSlotWork::AbandonedPart
                     && !self.terminal_releases_reservation(waiting)
             }
         }

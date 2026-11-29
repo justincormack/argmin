@@ -14,6 +14,7 @@ use crate::metadata_command::{
 use crate::node_runtime::pg_store::{
     command_log::CompleteApplicationError, MetadataCommandStartupDisposition, PgStore,
 };
+use crate::node_runtime::traits::PgMetadataStore;
 use crate::{StoreError, VersionId};
 
 fn apply(
@@ -25,6 +26,93 @@ fn apply(
         &context.encode_command().unwrap(),
         &topology(),
     )
+}
+
+#[test]
+fn staging_complete_application_rejects_crossed_version_reservation_placement() {
+    let owner = fixture(StagingTarget::StreamPut);
+    let topology = topology();
+    let bucket = owner.subject.bucket.clone();
+    let key = owner.subject.key.clone();
+    let pg_id = PgId::new(topology.object_pg_for(&bucket, &key));
+    let dir = test_util::tempdir();
+    let pg = PgStore::open(dir.path(), pg_id.get()).unwrap();
+    let id = MetadataCommandId::new(
+        ClusterEpoch::INITIAL,
+        pg_id,
+        MetadataCommandLogIndex::new(1).unwrap(),
+    );
+    let crossed_key = (0..1000)
+        .map(|n| ObjectKey::new(format!("crossed-version-{n}")).unwrap())
+        .find(|candidate| topology.object_pg_for(&bucket, candidate) != pg_id.get())
+        .unwrap();
+    let crossed_bucket = (0..1000)
+        .map(|n| BucketName::new(format!("crossed-version-{n}")).unwrap())
+        .find(|candidate| topology.object_pg_for(candidate, &key) != pg_id.get())
+        .unwrap();
+    for (bucket, key) in [(bucket.clone(), crossed_key), (crossed_bucket, key.clone())] {
+        assert_ne!(topology.object_pg_for(&bucket, &key), pg_id.get());
+        let command = MetadataCommandEnvelope::new(
+            id,
+            MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
+                bucket,
+                key,
+                VersionId::from_u64(17),
+            )),
+        );
+        assert!(command.verify_checksum());
+        let context = application::ordinary_context(&command, &topology).unwrap();
+        let encoded = context.encode_command().unwrap();
+        let decoded =
+            ContextualCommand::decode_command(encoded.bytes(), encoded.checksum_crc64(), &topology)
+                .unwrap();
+        let waiting = proof(&owner.subject, owner.subject.creation_operation());
+        assert!(!decoded.permits_stream_introduction_contender(&waiting));
+        assert!(!decoded.permits_mixed_stream_introduction_contender(&waiting));
+        let before = (
+            introduction::state(&pg),
+            complete_pending::observe(&pg),
+            pg.conn.total_changes(),
+        );
+        let error = apply(&pg, &decoded).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("version reservation key does not map to the command PG"),
+            "{error}"
+        );
+        assert_eq!(
+            (
+                introduction::state(&pg),
+                complete_pending::observe(&pg),
+                pg.conn.total_changes()
+            ),
+            before
+        );
+        assert!(pg.conn.is_autocommit());
+    }
+    // The matching subject at the same command position remains usable after
+    // rejection; this must not be an always-reject test or poison the store.
+    let command = MetadataCommandEnvelope::new(
+        id,
+        MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
+            bucket.clone(),
+            key.clone(),
+            VersionId::from_u64(17),
+        )),
+    );
+    let context = application::ordinary_context(&command, &topology).unwrap();
+    apply(&pg, &context).unwrap();
+    assert_eq!(
+        pg.next_version_id(&bucket, &key).unwrap(),
+        VersionId::from_u64(18)
+    );
+    assert_eq!(
+        pg.metadata_command_replica_state()
+            .unwrap()
+            .applied_log_index,
+        1
+    );
 }
 
 pub(super) fn anchor(pg: &PgStore, id: MetadataCommandId) {

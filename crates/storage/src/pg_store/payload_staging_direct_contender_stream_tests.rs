@@ -10,13 +10,147 @@ use crate::node_runtime::traits::{DurableBucketWriteReservationAcquire, PgMetada
 use crate::types::{ObjectEncryptionSubject, SegmentShardIntegrityWitness};
 
 #[path = "payload_staging_direct_contender_part_tests.rs"]
-mod part_payload;
+pub(in super::super::super::super::super) mod part_payload;
 
 struct Stream {
     owner: StagingOwnerRecord,
     command: MetadataCommandEnvelope,
     segments: Vec<crate::tests::SseS3SegmentTestFixture>,
     wrap_context: Vec<u8>,
+}
+
+/// Test-only bridge: publish coherent encrypted data before replacing fixture
+/// endpoints, then verify the actual mixed stores rather than their shadows.
+pub(in super::super::super::super::super) struct PublishedCiphertext {
+    stream: Stream,
+    owner: StagingOwnerRecord,
+    shards: Vec<(Vec<u8>, u64, u64)>,
+}
+
+pub(in super::super::super::super::super) fn published_ciphertext(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PublishedCiphertext {
+    let _clock = crate::clock::test_time_override_guard(2_000);
+    let stream = prepare_stream(f, key, 1);
+    let context =
+        ContextualCommand::decode_field(stream.command.clone(), &[1, 0, 0], &topology()).unwrap();
+    publish(f, &context);
+    readback(f, &stream);
+    let owner = load_owner(f, &stream.owner);
+    let shards = physical_evidence(f, &owner, 1);
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
+    f.context = ContextualCommand::decode_field(
+        MetadataCommandEnvelope::new(
+            next_id(&pg),
+            MetadataCommandPayload::ReserveObjectVersion(
+                crate::metadata_command::ReserveObjectVersionCommand::new(
+                    owner.subject.bucket.clone(),
+                    key.clone(),
+                    crate::VersionId::from_u64(42),
+                ),
+            ),
+        ),
+        &[1, 0, 0],
+        &topology(),
+    )
+    .unwrap();
+    PublishedCiphertext {
+        stream,
+        owner,
+        shards,
+    }
+}
+
+impl PublishedCiphertext {
+    pub(in super::super::super::super::super) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        let window = &self.owner.windows[0];
+        for (index, (bytes, size, crc)) in self.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8);
+            let member = window.participants.files[index];
+            if f.remote(member).is_some() {
+                let ack = f
+                    .node(member)
+                    .write_shard_file(window.participants.data_pg.get(), &key, bytes)
+                    .unwrap();
+                assert_eq!((ack.stored_size, ack.crc64), (*size, *crc));
+            }
+            let member = window.participants.acknowledgement_primary;
+            if f.remote(member).is_some() {
+                let node = f.node(member);
+                let pg = node.get_pg(window.participants.data_pg.get()).unwrap();
+                pg.register_written_shard(
+                    &key,
+                    crate::WriteAck {
+                        stored_size: *size,
+                        crc64: *crc,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        self.require(f);
+    }
+
+    pub(in super::super::super::super::super) fn require(&self, f: &fanout_mixed::Mixed) {
+        let window = &self.owner.windows[0];
+        let mut stored = Vec::new();
+        for (index, expected) in self.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8);
+            let bytes = f
+                .node(window.participants.files[index])
+                .read_shard_file(window.participants.data_pg.get(), &key)
+                .unwrap();
+            let node = f.node(window.participants.acknowledgement_primary);
+            let ack = node
+                .get_pg(window.participants.data_pg.get())
+                .unwrap()
+                .stat_shard(&key)
+                .unwrap();
+            assert_eq!(
+                (&bytes, ack.size, ack.crc64),
+                (&expected.0, expected.1, expected.2)
+            );
+            if index < usize::from(window.geometry.ec.k) {
+                stored.extend_from_slice(&bytes);
+            }
+        }
+        let crypto = &self.stream.segments[0];
+        stored.truncate(crypto.storage_bytes.len());
+        assert_eq!(stored, crypto.storage_bytes);
+        let commit = object::payload(&self.stream.command);
+        for member in 0..5 {
+            let node = f.node(NodeId::new(member));
+            let pg = node.get_pg(self.owner.subject.object_pg.get()).unwrap();
+            let snapshot = pg.command_build_snapshot().unwrap();
+            assert_eq!(append::load(&pg, &self.owner), self.owner);
+            assert_eq!(
+                pg.get_object_segments(
+                    &commit.object.bucket,
+                    &commit.object.key,
+                    commit.object.version_id
+                )
+                .unwrap(),
+                commit.segments
+            );
+            let StoredObject::Live(row) = pg
+                .get_object_version(
+                    &commit.object.bucket,
+                    &commit.object.key,
+                    commit.object.version_id,
+                )
+                .unwrap()
+            else {
+                panic!("retained live payload")
+            };
+            assert_eq!(
+                crypto.open_committed_payload(&row.encryption, &self.stream.wrap_context, &stored),
+                b"data"
+            );
+            snapshot.finish().unwrap();
+        }
+    }
 }
 
 fn load_owner(f: &Setup, owner: &StagingOwnerRecord) -> StagingOwnerRecord {
@@ -84,6 +218,7 @@ fn prepare_stream_terminal_with_reclaim(
     let node = f.map.node(NodeId::new(4)).unwrap().test_node();
     let mut owner = fresh_capture::template(StagingTarget::StreamPut);
     owner.subject.key = key.clone();
+    owner.subject.object_pg = PgId::new(topology().object_pg_for(&owner.subject.bucket, key));
     owner.subject.id.attempt = crate::tests::stream_session_id("stream-contender");
     assert_eq!(
         topology().object_pg_for(&owner.subject.bucket, key),

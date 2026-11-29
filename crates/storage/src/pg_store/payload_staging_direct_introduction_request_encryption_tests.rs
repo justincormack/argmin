@@ -66,7 +66,7 @@ macro_rules! with_request_writer {
 }
 
 #[path = "payload_staging_direct_contender_drain_tests.rs"]
-mod contender_drain;
+pub(in super::super::super) mod contender_drain;
 
 #[path = "payload_staging_direct_request_finish_tests.rs"]
 mod request_finish;

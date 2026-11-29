@@ -20,6 +20,179 @@ struct CompletedUpload {
     wrap_context: Vec<u8>,
 }
 
+/// Completed multipart payload and its exact post-completion custody, retained
+/// across conversion of the fixture to actual Unix/TLS endpoints.
+pub(in super::super::super::super::super::super::super) struct PublishedMultipart {
+    upload: CompletedUpload,
+    retained: Vec<StagingOwnerRecord>,
+}
+
+pub(in super::super::super::super::super::super::super) fn published_multipart(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PublishedMultipart {
+    let _clock = crate::clock::test_time_override_guard(2_000);
+    let upload_id = crate::tests::multipart_upload_id("mixed-completed-source");
+    seed_upload_at_key(f, Some(&upload_id), Some(key));
+    let upload = prepare_completion_for_upload(f, 1, None, Some(&upload_id));
+    let context =
+        ContextualCommand::decode_field(upload.command.clone(), &[1, 0, 0], &topology()).unwrap();
+    publish(f, &context);
+    assert_completed(f, &upload);
+    let retained = upload
+        .owners
+        .iter()
+        .map(|owner| load_owner(f, owner))
+        .collect();
+    let command = completion::payload(&upload.command);
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(upload.command.id().pg_id().get()).unwrap();
+    f.context = ContextualCommand::decode_field(
+        MetadataCommandEnvelope::new(
+            next_id(&pg),
+            MetadataCommandPayload::ReserveObjectVersion(
+                crate::metadata_command::ReserveObjectVersionCommand::new(
+                    command.object.bucket.clone(),
+                    key.clone(),
+                    crate::VersionId::from_u64(42),
+                ),
+            ),
+        ),
+        &[1, 0, 0],
+        &topology(),
+    )
+    .unwrap();
+    PublishedMultipart { upload, retained }
+}
+
+impl PublishedMultipart {
+    pub(in super::super::super::super::super::super::super) fn seed_remote_files(
+        &self,
+        f: &fanout_mixed::Mixed,
+    ) {
+        for (owner, evidence) in self.upload.owners.iter().zip(&self.upload.physical) {
+            let mut evidence = evidence.iter();
+            for window in &owner.windows[..owner.windows.len() - 1] {
+                for (index, member) in window.participants.files.iter().enumerate() {
+                    let (bytes, size, crc) = evidence.next().unwrap();
+                    let key =
+                        crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8);
+                    if f.remote(*member).is_some() {
+                        let ack = f
+                            .node(*member)
+                            .write_shard_file(window.participants.data_pg.get(), &key, bytes)
+                            .unwrap();
+                        assert_eq!((ack.stored_size, ack.crc64), (*size, *crc));
+                    }
+                    let primary = window.participants.acknowledgement_primary;
+                    if f.remote(primary).is_some() {
+                        f.node(primary)
+                            .get_pg(window.participants.data_pg.get())
+                            .unwrap()
+                            .register_written_shard(
+                                &key,
+                                crate::WriteAck {
+                                    stored_size: *size,
+                                    crc64: *crc,
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            assert!(evidence.next().is_none());
+        }
+        self.require(f);
+    }
+
+    pub(in super::super::super::super::super::super::super) fn require(
+        &self,
+        f: &fanout_mixed::Mixed,
+    ) {
+        for (owner, evidence) in self.upload.owners.iter().zip(&self.upload.physical) {
+            let mut evidence = evidence.iter();
+            for window in &owner.windows[..owner.windows.len() - 1] {
+                for (index, member) in window.participants.files.iter().enumerate() {
+                    let expected = evidence.next().unwrap();
+                    let key =
+                        crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8);
+                    let bytes = f
+                        .node(*member)
+                        .read_shard_file(window.participants.data_pg.get(), &key)
+                        .unwrap();
+                    let ack = f
+                        .node(window.participants.acknowledgement_primary)
+                        .get_pg(window.participants.data_pg.get())
+                        .unwrap()
+                        .stat_shard(&key)
+                        .unwrap();
+                    assert_eq!((bytes, ack.size, ack.crc64), *expected);
+                }
+            }
+            assert!(evidence.next().is_none());
+        }
+        let command = completion::payload(&self.upload.command);
+        for member in 0..5 {
+            let node = f.node(NodeId::new(member));
+            let pg = node.get_pg(self.upload.command.id().pg_id().get()).unwrap();
+            let snapshot = pg.command_build_snapshot().unwrap();
+            completion::assert_complete(&pg, &self.upload.command, &self.upload.owners);
+            for owner in &self.retained {
+                assert_eq!(append::load(&pg, owner), *owner);
+            }
+            let StoredObject::Live(object) = pg
+                .get_object_version(
+                    &command.object.bucket,
+                    &command.object.key,
+                    command.object.version_id,
+                )
+                .unwrap()
+            else {
+                panic!("retained multipart object")
+            };
+            let mut plaintext = Vec::new();
+            for part in &self.upload.selected {
+                for (index, crypto) in part.segments.iter().enumerate() {
+                    let window = &part.owner.windows[index];
+                    let mut bytes = Vec::new();
+                    for (shard, member) in window
+                        .participants
+                        .files
+                        .iter()
+                        .enumerate()
+                        .take(usize::from(window.geometry.ec.k))
+                    {
+                        bytes.extend(
+                            f.node(*member)
+                                .read_shard_file(
+                                    window.participants.data_pg.get(),
+                                    &crate::ShardKey::new(
+                                        &window.segment_hash,
+                                        window.start.get(),
+                                        shard as u8,
+                                    ),
+                                )
+                                .unwrap(),
+                        );
+                    }
+                    bytes.truncate(crypto.storage_bytes.len());
+                    assert_eq!(bytes, crypto.storage_bytes);
+                    let opened = crypto.open_committed_payload(
+                        &object.encryption,
+                        &self.upload.wrap_context,
+                        &bytes,
+                    );
+                    assert_eq!(opened, b"data");
+                    plaintext.extend(opened);
+                }
+            }
+            assert_eq!(plaintext, b"datadata");
+            assert_eq!(plaintext.len() as u64, object.size);
+            snapshot.finish().unwrap();
+        }
+    }
+}
+
 fn prepare_completion(f: &Setup, count: usize) -> CompletedUpload {
     prepare_completion_with_reclaim(f, count, None)
 }

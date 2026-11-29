@@ -26,6 +26,29 @@ fn ordinary(owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
     )
 }
 
+#[test]
+fn staging_command_context_mixed_introduction_admits_only_covered_families() {
+    let _clock = test_time_override_guard(2_000);
+    for case in 0..7 {
+        let (_dir, pg, context) = complete_pending::setup(case);
+        let owner = fixture(StagingTarget::StreamPut);
+        let mut waiting = proof(&owner.subject, owner.subject.creation_operation());
+        waiting.owner_token.push_str("-independent");
+        let before = (introduction::state(&pg), pg.conn.total_changes());
+        assert_eq!(
+            context.permits_mixed_stream_introduction_contender(&waiting),
+            matches!(case, 1 | 2 | 5),
+            "case {case}: only described creation and version reservation are covered"
+        );
+        // Append, ordinary and source-bearing contexts remain valid embedded
+        // contenders; mixed rejection must not simply reject malformed input.
+        if case >= 3 {
+            assert!(context.permits_stream_introduction_contender(&waiting));
+        }
+        assert_eq!((introduction::state(&pg), pg.conn.total_changes()), before);
+    }
+}
+
 // Independent framing literals. These never use production version/tag/size
 // constants; the nested encodings have their own frozen complete specimens.
 fn field(tag: u8, body: &[u8]) -> Vec<u8> {

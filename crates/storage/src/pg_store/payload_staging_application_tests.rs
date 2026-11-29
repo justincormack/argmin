@@ -329,6 +329,12 @@ fn staging_application_abandoned_part_requires_live_durable_source_evidence() {
 }
 
 fn reserve_version(pg_id: PgId) -> MetadataCommandEnvelope {
+    let bucket = BucketName::new("bucket").unwrap();
+    let key = (0..1000)
+        .map(|n| ObjectKey::new(format!("version-key-{n}")).unwrap())
+        .find(|key| topology().object_pg_for(&bucket, key) == pg_id.get())
+        .unwrap();
+    assert_eq!(topology().object_pg_for(&bucket, &key), pg_id.get());
     MetadataCommandEnvelope::new(
         MetadataCommandId::new(
             ClusterEpoch::INITIAL,
@@ -336,8 +342,8 @@ fn reserve_version(pg_id: PgId) -> MetadataCommandEnvelope {
             MetadataCommandLogIndex::new(1).unwrap(),
         ),
         MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
-            BucketName::new("bucket").unwrap(),
-            ObjectKey::new("key").unwrap(),
+            bucket,
+            key,
             VersionId::from_u64(7),
         )),
     )

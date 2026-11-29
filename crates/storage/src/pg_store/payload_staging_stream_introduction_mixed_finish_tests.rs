@@ -6,6 +6,9 @@
 use super::*;
 use crate::node_client::CreateStreamUploadPrecondition;
 
+#[path = "payload_staging_stream_introduction_mixed_contender_tests.rs"]
+mod contender;
+
 macro_rules! prepared {
     ($target:expr, $tls:expr, $first:expr, |$i:ident, $section:ident, $owner:ident, $replicas:ident, $before:ident, $held:ident, $proof:ident| $body:block) => {{
         let $i = fixture_with_remotes($target, [($first, $tls), ($first + 1, !$tls)]);

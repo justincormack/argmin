@@ -6,7 +6,7 @@
 use super::*;
 
 #[path = "payload_staging_direct_introduction_request_encryption_tests.rs"]
-mod encryption;
+pub(in super::super) mod encryption;
 
 fn prepare_bucket(f: &Setup, proof: &BucketWriteReservationProof) {
     for member in 0..5 {

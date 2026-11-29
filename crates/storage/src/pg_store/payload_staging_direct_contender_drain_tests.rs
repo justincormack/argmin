@@ -47,7 +47,7 @@ mod creation;
 mod publication;
 
 #[path = "payload_staging_direct_contender_stream_tests.rs"]
-mod stream;
+pub(in super::super::super::super) mod stream;
 
 #[path = "payload_staging_direct_contender_mixed_tests.rs"]
 mod mixed;

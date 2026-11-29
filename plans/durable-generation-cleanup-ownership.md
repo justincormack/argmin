@@ -19761,9 +19761,9 @@ restart, receipt mutation and destination is crossed with every waiting request.
 The audit found no additional distinct embedded-candidate branch requiring that
 full Cartesian product after adding the destination negatives.
 
-Next: review this factored evidence and the passing full validation before removing
-the source-bound test-only eligibility gate. Remote/mixed composition and live
-activation remain later steps; checkpoint transfer is not a dependency.
+The gate-opening slice below follows review of this factored evidence and passing
+full validation. Remote/mixed composition and live activation remain later steps;
+checkpoint transfer is not a dependency.
 
 Audit validation: all 34 selected finalizer, terminal-custody, equal-CRC source,
 receipt-retention and historical-source tests passed in 22.862s (Nextest
@@ -19781,6 +19781,459 @@ Full source-bound slice validation (2026-11-28): `cargo fmt --all -- --check`,
 The full suite passed all 11,783 tests in 1473.726s (18 slow, 6 skipped).
 Source-bound contender eligibility remains test-only; this validation does not
 activate remote/mixed composition or live frontend/recovery selection.
+
+#### Embedded source-bound contender gate opening
+
+Following the reviewed evidence baseline committed in `7c5afc46`, the embedded
+candidate now admits source-bound abandonment contenders in non-test builds.
+Only the `cfg!(test)` eligibility restriction is removed. The exact
+`AbandonedPart` classification and exclusion of the waiting request's stable
+reservation identity remain mandatory, including renewed leases. The ordinary
+abort branch cannot substitute for the source-bearing context.
+
+The existing embedded driver preserves that context through witness-first apply,
+confirmed retained-finalizer proof release, transactional source/owner validation
+at retirement, and fresh winner reinspection. Its whole-cohort embedded admission
+check still runs before publication effects. The same held section, immutable
+deadline, shared work budget, confirmed-work skipping and one-contender boundary
+remain unchanged. Existing tests exercise independent/same-subject waiters,
+selected/replaced/completed/reclaim destinations, source/proof/manifest corruption
+and uncertain publication/release/retirement outcomes.
+
+This opens a candidate family, not live frontend or recovery selection. It adds
+no formats, transactions, fsyncs or physical deletion authority. Next is mixed
+cohort and remote-primary introduction-drain composition; request owner loops
+and coordinated live activation remain separate steps. Checkpoint transfer and
+cache/opening redesign are not dependencies.
+
+Gate-opening validation: all 231 selected stream-introduction, command-context,
+terminal-custody and historical-source tests passed in 209.989s (two slow;
+Nextest `186c8c1d-1612-4e83-8e9b-1c99bcbbd854`). Formatting, strict
+all-target/all-feature Clippy and storage boundary checks passed. The full
+workspace run above validates the committed evidence baseline, not this subsequent
+gate removal; a fresh full run remains required before committing this slice.
+
+#### Mixed-replica introduction contender drain
+
+The same owning introduction drain now accepts an embedded primary with admitted
+Unix/TLS replicas. `into_mixed_drain` validates the exact remote client set and
+all embedded targets before claiming the waiting scope or publishing a marker.
+Mixed eligibility is an explicit family allowlist: described `CreateStreamUpload`
+for PUT or UploadPart, plus the version-reservation and multipart-initiation
+extensions below, with the
+existing independent waiting-proof check. Append, other ordinary commands
+(including publication/deletion/abort) and source-bound abandonment remain
+rejected for mixed cohorts. Exact client-set validation runs
+first, so omitting remote clients cannot select the broader embedded gate.
+`finish_mixed` and `retry_mixed` revalidate the full client set before any work,
+including terminal-only retries. Missing, duplicate or foreign clients cannot
+select local shadow stores. Transport lists do not choose publication order:
+the captured cohort still selects the witness, primary and remaining members.
+
+Remote application uses the existing complete-command fanout authority and the
+original deadline/work accounting. Failed confirmation returns the same owning
+drain; confirmed members are skipped. Proof release, exact transactional custody
+validation, slot retirement and mandatory winner reinspection remain shared with
+the embedded implementation. No remote-primary introduction drain or live owner
+loop is activated by this change.
+
+Initial mixed composition coverage is deliberately limited to creation
+contenders: PUT and UploadPart, Unix and TLS, remote witness versus later remote
+members, reversed client-list order, missing/duplicate clients before claim and
+on retry, and lost application replies. It compares complete retained owners on
+every actual cohort member, exact session/encryption and creation-resource state,
+waiting proof preservation, unchanged shadow stores, one fresh request decision
+and the one-contender barrier. A partial-progress cutoff case verifies that an
+expired retry cannot renew authority or mutate state. Payload-changing and
+source-bound mixed compositions, further terminal-failure matrices, and the
+remote-primary drain remain follow-up coverage/integration gates. The earlier
+embedded source-bound matrix does not claim those transport compositions.
+
+Mixed-drain validation: all 234 selected introduction, context, terminal-custody
+and historical-source tests passed in 212.364s (two slow; Nextest
+`8f4ab536-c355-4bd0-afde-9dd7c06e70d6`). Formatting, strict all-target/all-feature
+Clippy, storage boundary and diff checks passed. The initial expiry canary froze
+the sender clock before network work and failed authenticated response freshness
+before reaching its intended interruption; it now advances time only after the
+confirmed remote application, independently exercising the original retry cutoff.
+The full workspace suite has not been rerun for the gate-opening/mixed-drain
+changes and remains required before commit.
+
+Review correction: the initial mixed driver reused embedded family eligibility
+without narrowing it. A dedicated context-derived mixed gate now closes that
+gap before scope claim/publication. The classifier matrix independently accepts
+both creation contexts and rejects described append, ordinary and source-bound
+contexts that are valid embedded contenders. A Unix/TLS no-server regression
+rejects an ordinary version-reservation contender twice, with unchanged durable
+state, pending slot, proofs and shadows. All five focused mixed/gate tests passed
+in 10.391s (`4001bfae-170d-424d-9099-143140ba2ccd`). Broader revalidation passed
+all 236 selected tests in 211.806s (two slow;
+`8685e507-5b93-485e-a1b9-983ce6a46f5e`), with formatting, strict
+all-target/all-feature Clippy, boundary and diff checks passing. Full workspace
+validation remains outstanding for the uncommitted slice.
+
+#### Mixed version-reservation contender
+
+The next narrow mixed family is exact ordinary `ReserveObjectVersion`, not all
+quiescent commands or all reservation-only terminal classes. It has no payload,
+session creation, bucket-proof release or physical deletion. The explicit mixed
+allowlist now admits this family alongside described stream creation; multipart
+initiation, metadata mutation, append, publication, deletion, abort and source-bound
+abandonment remain closed. The no-server rejection canary now uses a valid
+multipart-initiation command to preserve the uncovered-ordinary-family boundary.
+
+Four tests cross both waiting request kinds, Unix/TLS and remote witness/later
+members. They pin version 18 as the next allocator result on all five actual
+members after reserving 17, unchanged unrelated same-PG waiting-key counters,
+exact upload/proof preservation, no fabricated waiting session/owner, untouched
+local shadows and fresh subject-bound decision handling. Lost remote apply replies
+must retry exactly once, while pre-delete and lost-retirement replies retain
+custody and perform exactly one retirement retry without repeating confirmed
+publication/application or inventing a bucket-proof release. The one-contender
+barrier remains after the declined fresh decision. No live selection or
+remote-primary contender path is activated.
+
+Validation: the nine focused mixed/gate tests passed in 12.272s
+(`e5efe0a5-edd0-4e28-a013-27b6708967f3`). The broader 240-test introduction,
+context, terminal-custody and historical-source selection passed in 219.184s
+(two slow; `c3fc4bc5-da1d-4b92-94f5-52603c230cd6`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. The
+uncommitted slice still requires full workspace validation before commit.
+
+Version-reservation placement review correction: complete-command application
+now requires the payload's `(bucket, key)` to map to the envelope PG under the
+captured topology, before any counter or applied-log mutation. Embedded and mixed
+contender eligibility use the same check; an envelope/store PG match alone is
+not placement evidence. The decoded-command regression crosses key and bucket
+independently, asserts explicit placement rejection and unchanged durable rows,
+pending/log state and mutation count, then successfully reserves the correctly
+placed subject at the same log position. The first targeted run exposed an older
+transaction-only fixture whose fixed bucket/key did not map to its PG 0 store;
+that fixture now selects and asserts matching placement, preserving its separate
+crossed-store tests. All 297 selected application, context and introduction tests
+then passed in 244.338s (two slow;
+`86b2419d-3b66-430a-babd-33505c451dc2`). Formatting, strict all-target/all-feature
+Clippy, boundary and diff checks passed. Full workspace validation remains due
+before committing the combined uncommitted slice.
+
+#### Mixed multipart-initiation contender
+
+The next explicitly admitted mixed family is `CreateMultipartUpload`, using its
+existing `ReservationOnly` classification and exact proof-subject checks. This
+does not admit `PutObjectMetadata` or arbitrary reservation-only commands. The
+no-server uncovered-family canary now uses a valid object-metadata command. All
+payload-changing families and source-bound abandonment remain gated.
+
+The shared ordinary-application subject-placement check now also validates the
+new upload's bucket/key against the envelope PG. A checksummed, decoded initiation
+whose key is crossed to another PG, with an internally consistent reservation
+proof, must fail eligibility and replica application without counter, upload,
+pending-slot or log mutation.
+
+The mixed matrix crosses both waiting request kinds, Unix/TLS, a remote witness
+or later remote member, and exact-key/independent-upload versus unrelated same-PG
+keys. It compares the complete created upload record on every replica and proves
+the existing waiting upload, session absence and independent proofs are unchanged.
+Only the contender's initiation proof is released. Lost apply/release replies and
+pre-delete/lost-retirement interruptions retain ownership and retry only the
+unconfirmed phase; exact counters pin one release reconfirmation when needed and
+one retirement retry. The fresh decision remains bound to the waiting upload/part,
+not the newly created upload. Shadows remain unchanged and successor drains are
+blocked until the required winner decision. No payload bytes are written by these
+metadata-only fixtures, and no live selection or remote-primary drain is enabled.
+
+Validation: all eight focused mixed-initiation/gate tests passed in 11.327s
+(`46fb0366-e4ff-4b10-a624-77f5262ae44c`). All 303 selected application, context
+and stream-introduction tests passed in 242.412s (two slow;
+`c1942ecc-ab7f-45c7-8b0e-05ca9c65f5ea`). Formatting, strict all-target/all-feature
+Clippy, storage boundary and diff checks passed. Full workspace validation remains
+due before committing the combined uncommitted slice.
+
+#### Mixed metadata-contender reinspection interruption
+
+Version reservation and multipart initiation now each exercise an interruption
+after confirmed retirement but before winner-prefix reinspection, for both waiting
+request kinds and both remote witness/later-member placements over Unix/TLS. The
+same retained owner must retry reinspection exactly once, without repeating
+marker, application, proof release or retirement. Complete durable snapshots and
+mutation counts must remain unchanged during that read-only retry, and only then
+may the waiting request evaluate its own fresh decision facts. Every existing
+interruption case also pins exactly one final reinspection on successful retry.
+
+The multipart-initiation partial-apply assertions now inspect the exact created
+upload on each applied member and require subject-bound `NoSuchUpload` on members
+not yet applied. Every member must preserve the independent waiting upload and
+absence of a waiting session/owner. This complements the applied-index assertions
+rather than inferring record state from them. No additional command families or
+live selection are enabled by this coverage slice.
+
+Validation: all 12 selected mixed version-reservation and multipart-initiation
+tests passed in 14.238s (`731d44f8-3072-4416-b368-2df039464b4a`). Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+The full workspace suite was not rerun for this test-only extension and remains
+due before committing the combined uncommitted slice.
+
+#### Object-metadata mixed-contender prerequisite
+
+At this prerequisite slice, `PutObjectMetadata` remained outside the mixed allowlist pending its transport,
+proof-release and winner-reinspection matrix. Reviewing that next family found
+the same subject-placement gap as version reservation and multipart initiation:
+the legacy mutation checks its local preimage, not the bucket/key's topology PG.
+The shared contextual eligibility/application check now rejects object-metadata
+commands whose record maps outside the envelope PG before effects.
+
+The regression independently crosses bucket and key, keeps each command's
+reservation proof internally consistent, and deliberately seeds the crossed
+object into the wrong store. It decodes the complete carrier, requires the exact
+placement diagnostic, and compares all member snapshots/mutation counts. A
+correctly placed metadata update at the same rejected log position must then
+apply with exact object readback; its mixed eligibility remained false until the
+following integration slice. This is
+placement-boundary coverage, not mixed-family activation or proof-release
+coverage.
+
+Validation: all 99 selected application, context and mixed-contender tests passed
+in 48.543s (`a39a9ee2-c503-4deb-b25b-b6df912d68e8`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. Full
+workspace validation remains due before committing the combined slice.
+
+#### Mixed object-metadata contender
+
+The exact mixed allowlist now also admits `PutObjectMetadata` through the existing
+`ReservationOnly` proof classification and shared subject-placement check.
+Delete markers, payload publication/deletion, append, abort and source-bound
+abandonment remain closed for mixed introduction drains. The no-server negative
+canary now uses an embedded-eligible delete marker and requires mixed rejection
+before transport or durable effects.
+
+The reservation-only matrix is shared with multipart initiation, with separate
+expected record projections. The metadata cases perform a real ACL change to a
+metadata-only empty object, comparing the complete before/after object on each
+member. They cross PUT/UploadPart waiters, Unix/TLS, remote witness/later-member
+interruption, and same-key versus unrelated same-PG updates. A same-key PUT must
+observe the exact changed object; an unrelated PUT remains absent, and UploadPart
+must observe its unchanged upload and part number. Only the contender proof is
+released. Lost application/release replies, pre-delete/lost-retirement failures
+and failed reinspection retain the same owner and pin exact retry counts without
+repeating confirmed work. Waiting proofs, session/owner absence and remote shadow
+stores remain unchanged. These are metadata-command transport/custody tests, not
+payload-bearing preservation or all S3 metadata-operation semantic tests. Live
+publisher selection is unchanged.
+
+The first matrix run rejected metadata apply before the fault boundaries: the
+fixture independently stamped null-version object creation on each member,
+producing different `last_modified` preimages. It now captures one local fixture
+time and asserts identical complete preimages on every member before RPC startup.
+No apply precondition was relaxed. All 28 focused mixed-family/gate tests then
+passed in 37.784s (`c6286c4f-e229-4b25-8449-129c90ec5202`). All 105 selected
+application, context and mixed-contender tests passed in 55.686s
+(`5759bd8b-0e67-4fc3-8b9e-f5b76f2a0439`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. Full
+workspace validation remains due before committing the combined slice.
+
+#### Mixed numbered delete-marker contender
+
+The next mixed subset is `InsertDeleteMarker` with a numbered version and no
+displaced reclaim payload. Null markers remain explicitly gated, including the
+no-server fail-closed canary; this does not open null-version replacement or
+`DeleteObjectVersion`. The normal object-deletion custody classification and
+independent waiting-proof requirement still apply.
+
+The shared retry matrix adds numbered-marker cases for PUT/UploadPart waiters,
+Unix/TLS and remote witness/later-member interruptions. Exact-key absent-object
+cases require the fresh PUT decision to see the new marker. Unrelated same-PG
+cases seed current numbered version 41, then require marker 42 to become current
+while preserving version 41 with only its expected noncurrent timestamp change.
+Before retry, every member must show its exact pre/post-apply state; after
+convergence every member must return both the current marker and the explicitly
+requested marker version. Lost apply/release replies, pre-delete/lost-retirement
+interruptions and reinspection failures use the same exact retry-count and
+confirmed-work-skipping assertions. Waiting upload/session/proof isolation and
+one-contender reinspection barriers remain covered. These are metadata-only
+fixtures; physical payload/owner preservation remains a separate coverage item.
+No live selection is enabled.
+
+Validation: all 34 focused mixed-family/gate tests passed in 42.712s
+(`ecd129ee-c67a-4464-89a3-df13ccca2fe5`); all 119 selected marker, application,
+context and mixed-contender tests passed in 63.337s
+(`a52d5be4-dd26-474f-b48a-a9a7d7afab00`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. Full
+workspace validation remains due before committing the combined slice.
+
+Numbered-marker gate review adds an independent no-server negative carrying
+`Some(stale_payload)`: a canonical empty segment-reclaim record on numbered
+version 42. This isolates the displaced-payload condition from the separate null
+version rejection. Clearing only the reclaim option must restore mixed
+eligibility; the original remains embedded-eligible but mixed-ineligible. Both
+waiting kinds and Unix/TLS require the specific mixed-gate rejection before any
+transport, with all member/shadow snapshots, mutation counts, reservation records
+and the installed pending slot unchanged across repeated attempts. All eight
+selected marker/gate tests passed in 11.938s
+(`ef6baf7f-006f-440b-8a2b-78dd1c893a7b`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. The full
+workspace suite was not rerun for this test-only review extension.
+
+#### Mixed non-displacing null-marker contender
+
+The marker gate now admits either version kind only when `stale_payload` is
+absent. Both null and numbered commands carrying a reclaim record remain
+independently fail-closed before transport; clearing only that field must restore
+eligibility. This does not open payload-displacing markers or object deletion.
+
+Six additional null-marker retry cases reuse the exact record/proof matrix for
+both waiting operations, Unix/TLS and remote witness/later-member placement.
+Same-key absent-object insertion changes the fresh PUT snapshot to the null
+marker. Unrelated same-PG insertion over current numbered version 41 retains
+that version and its exact noncurrent timestamp, while the waiting request's
+facts remain independent. Per-member partial-apply checks, lost apply/release
+replies, retirement interruptions, read-only reinspection retry and proof
+isolation are unchanged. Existing null-marker replacement is separately covered
+by `staging_marker_payloadless_targets_and_null_marker_replacement_need_no_owner`;
+this is shared apply-component evidence, not a mixed replacement retry matrix.
+Physical owner preservation and live publisher activation remain outstanding.
+All 126 selected marker, application, context and mixed-contender tests passed
+in 68.761s (`ba0820ba-37c5-4fd9-9b62-004f0f91d48a`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. Full
+workspace validation remains due before committing the combined slice.
+
+#### Mixed null-marker replacement coverage
+
+The previously factored null-marker replacement now has its own mixed retry
+matrix. All members start with an identical current null marker, explicitly
+verified through both current and exact-version reads. The contender replaces it
+with a different owner and advances its write sequence. Six cases cross both
+waiting operations, Unix/TLS, remote witness/later-member failures and same-key
+versus unrelated same-PG subjects. Partial publication must leave each unapplied
+member on the exact old marker and each applied member on the exact successor.
+Lost replies and terminal/reinspection interruptions must retain the waiting
+proof, skip confirmed work and converge to the new marker without a second
+sequence advance. The shared marker assertions now pin next write sequence for
+all marker cases, not just visible record fields. This adds no family admission
+or live selection, and introduces no payload-displacing authority. All 132
+selected marker, application, context and mixed-contender tests passed in
+75.337s (`c5fc3c88-74f1-4bbc-b62b-b6e9f12221dc`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. Full
+workspace validation remains due before committing the combined slice.
+
+#### Mixed metadata/numbered-marker physical preservation
+
+The next coverage slice reuses the storage-owned encrypted stream publication
+fixture before constructing mixed endpoints. It publishes a real one-segment
+standard object with coherent committed encryption and durable retained ownership.
+Remote fixture conversion copies metadata; the bridge separately seeds the exact
+captured ciphertext files and acknowledgement rows into the actual remote stores,
+then verifies them before admitting the contender. Leftover embedded shadow files
+are never used as remote evidence.
+
+Metadata ACL updates and non-displacing numbered markers exercise success and
+lost-apply retry across both waiting kinds, Unix/TLS, remote witness/later-member
+positions, and same-key/unrelated same-PG subjects. Before retry, after convergence
+and after the waiting scope drops, the verifier checks every shard file and its
+acknowledgement, the complete retained owner and exact segment manifest on all
+metadata replicas, and successful decryption using each durable object's committed
+encryption. Numbered markers retain the old null-version payload; metadata updates
+retain it as current. This factors physical preservation from the already covered
+release/retirement/reinspection fault matrix, rather than claiming every fault is
+crossed with every payload layout. Multipart payload preservation, displacing
+commands and live selection remain separate.
+
+Fixture integration initially exposed duplicate bucket seeding, colliding source
+and waiting reservation IDs, and an old source-helper assumption that replacing
+the key never changed its template object PG. Setup now seeds only fresh remote
+bucket stores, uses independent waiting proof identities, and derives the source
+owner PG from the actual key. No runtime checks were relaxed. All four physical
+cases passed in 11.370s (`eba58706-2c9d-4344-9e74-b93e542284ad`). The broader
+stream-introduction and encrypted stream-contender selection passed all 259 tests
+in 258.099s (`68bd7aa2-7ac2-4f2d-8c42-a191b2461061`). Formatting, strict
+all-target/all-feature Clippy, the storage-boundary checker and `git diff --check`
+also passed. Full-workspace validation remains due before committing this slice.
+
+#### Mixed physical preservation through terminal retries
+
+The standard-object physical matrix now also exercises lost reservation-release
+replies, rejection before slot retirement, lost retirement replies, and failed
+winner reinspection for both metadata updates and non-displacing numbered markers.
+Each named case crosses both waiting operations, Unix/TLS, remote witness/later
+member placement, and matching/unrelated same-PG keys. It uses the same encrypted
+source and checks all files, acknowledgement rows, replica owners, manifests and
+decryptability before retry, after convergence and after dropping the waiting
+scope. Exact phase counters require one retry of the uncertain phase and prohibit
+repeating confirmed application or marker work; failed reinspection must remain
+read-only. This closes the previously factored terminal-fault coverage for this
+standard-object fixture, not multipart layouts or payload-displacing commands.
+No eligibility gate or live publisher selection changes. All 12 physical cases
+(96 schedules) passed in 16.829s
+(`415f8b91-f7e2-43bc-b40e-74e85ffb591f`). Formatting, strict all-target/all-feature
+Clippy, the storage-boundary checker and diff checks passed. Full-workspace
+validation remains due before committing the combined slice.
+
+#### Mixed multipart payload preservation
+
+The metadata-update and non-displacing numbered-marker matrix now has a completed
+multipart source: two selected encrypted parts, one omitted part, an unfinished
+replacement and an empty attempt. Source publication uses provisional MPU
+encryption followed by the completion-bound committed DEK. Mixed endpoint setup
+copies metadata and explicitly installs and verifies the captured physical files
+and acknowledgement rows on the actual remote stores.
+
+Success and lost-apply cases cross both waiting operations, Unix/TLS, remote
+witness/later-member placement and matching/unrelated same-PG keys. Before retry,
+after convergence and after waiting-scope drop, checks compare the exact completed
+part/segment manifest and every retained owner on all metadata replicas, all
+selected/omitted/unfinished files and acknowledgements, and committed-key plaintext
+readback. Shared fixture setup now takes the object PG from the fixture and the
+staged subject from the authoritative upload rather than assuming the template
+key. This is test coverage only: payload-displacing mixed families and live
+selection remain gated. The four new cases (32 schedules) passed in 13.146s
+(`aa74289c-081c-4d60-832e-dcc2ac89f555`). After boxing the fixture-evidence enum
+variants for strict Clippy, all 303 introduction/Direct PUT contender tests passed
+in 298.532s (`140c326f-462c-4f30-9d9e-f0685917d04c`). Formatting, strict
+all-target/all-feature Clippy, storage-boundary and diff checks passed. The
+full-workspace suite remains due before committing the combined slice.
+
+#### Mixed multipart preservation through terminal retries
+
+Eight additional named cases extend both multipart metadata updates and numbered
+markers through lost release replies, pre-retirement failure, lost retirement
+replies and failed winner reinspection. Each crosses both waiting operations,
+Unix/TLS, remote witness/later-member placement and matching/unrelated same-PG
+keys. The existing exact phase counters pin the retry and forbid repeating
+confirmed application/marker work; reinspection-only retry must not mutate state.
+Before retry, after convergence and after waiting-scope drop, the multipart
+verifier retains exact selected/omitted/unfinished owner custody, manifests,
+physical files and acknowledgements, plus committed-key readback. This completes
+the six-outcome success/failure matrix for these two non-displacing multipart
+contender kinds; it does not open payload-displacing mixed commands or live
+selection. All 24 standard/multipart physical cases (192 schedules) passed in
+36.499s (`fcdbbbf6-1c7f-454f-a9af-95a169f8b6f4`). Formatting, strict
+all-target/all-feature Clippy, storage-boundary and diff checks passed. Full
+workspace validation remains due before committing the combined slice.
+
+#### Mixed contender full-workspace validation
+
+The initial full run (`9f2809f5-5e23-4fd0-b367-5d955397536f`) stopped after
+9,136 passes and one failure in stream-window stale-prefix setup. The shared
+`complete_node_startup::next` fixture put its fixed key into the supplied store's
+PG even when that key mapped elsewhere, which the new reservation placement check
+correctly rejects. The fixture now preserves the original key when local and
+otherwise selects and asserts a key mapping to the actual PG. No production check
+or stale-confirmation/non-mutation assertion changed. All 13 focused allocation
+and startup tests passed in 9.548s (`3b798f83-7448-4884-931a-4c39e32b6f5e`).
+The next full run (`db478eac-f231-4527-84bc-c700692a2881`) passed that regression
+but stopped after 10,267 passes on the ordinary context-reissue fixture, which
+similarly put literal `bucket/key` into an unrelated fixture PG. It now uses the
+fixture's actual subject and explicitly asserts placement, retaining the exact
+effect/reissue/rollback checks. All 23 focused startup, allocation and context-
+reissue tests passed in 9.715s (`d00aa3fb-9283-462d-b3e1-89bf7d6cbf08`). The next
+full rerun uses `--no-fail-fast` to collect any remaining failures together.
+Full-workspace revalidation passed: `cargo nextest run --no-fail-fast` ran all
+11,851 tests successfully (18 slow reports, six existing skips) in 1542.344s,
+run `52da6db2-0794-4a70-b629-5cbc2e35f293`. Both corrected regressions passed in
+that run. Formatting and strict all-target/all-feature Clippy passed before it;
+the full run started only after load1 fell to 6.32 with no other same-user
+Nextest active. Output is retained at
+`/tmp/argmin-mixed-contender-workspace-final.log`. This validates the combined
+uncommitted slice; live activation remains gated.
 
 Initial source-bound contender validation: all 27 selected finalizer,
 source-context and ordinary-abort tests passed in 53.610s (Nextest

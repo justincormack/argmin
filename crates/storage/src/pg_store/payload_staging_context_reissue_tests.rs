@@ -299,7 +299,12 @@ fn staging_context_reissue_rejection_returns_complete_original_for_every_variant
 fn staging_context_reissue_keeps_ordinary_dispatch_and_exact_terminal_effects() {
     for ordinary_abort in [false, true] {
         let dir = test_util::tempdir();
-        let pg_id = fixture(multipart_target()).subject.object_pg;
+        let subject = fixture(multipart_target()).subject;
+        let pg_id = subject.object_pg;
+        assert_eq!(
+            topology().object_pg_for(&subject.bucket, &subject.key),
+            pg_id.get()
+        );
         let pg = PgStore::open(dir.path(), pg_id.get()).unwrap();
         let command = if ordinary_abort {
             let owner = part::initialize(&pg, 2);
@@ -313,8 +318,8 @@ fn staging_context_reissue_keeps_ordinary_dispatch_and_exact_terminal_effects() 
                     MetadataCommandLogIndex::new(20).unwrap(),
                 ),
                 MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
-                    BucketName::new("bucket").unwrap(),
-                    ObjectKey::new("key").unwrap(),
+                    subject.bucket,
+                    subject.key,
                     VersionId::from_u64(7),
                 )),
             )

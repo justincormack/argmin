@@ -119,6 +119,22 @@ struct CapturedPublicationDeadline {
 }
 
 impl CompletePendingEvidence {
+    pub(in crate::node_runtime::pg_store) fn require_mixed_stream_introduction_contender(
+        &self,
+        proof: &crate::metadata_command::BucketWriteReservationProof,
+    ) -> Result<(), StoreError> {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|(context, _)| context.permits_mixed_stream_introduction_contender(proof))
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "mixed stream introduction contender requires a covered command family",
+            });
+        }
+        Ok(())
+    }
+
     pub(in crate::node_runtime::pg_store) fn require_stream_introduction_contender(
         &self,
         proof: &crate::metadata_command::BucketWriteReservationProof,

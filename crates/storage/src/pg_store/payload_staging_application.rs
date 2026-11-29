@@ -22,6 +22,12 @@ pub(in super::super::super) enum ApplicationError {
     TransactionRequired,
     #[error("staging command application has a crossed PG or invalid checksum")]
     Command,
+    #[error("version reservation key does not map to the command PG")]
+    VersionReservationPlacement,
+    #[error("multipart initiation key does not map to the command PG")]
+    MultipartInitiationPlacement,
+    #[error("object metadata key does not map to the command PG")]
+    ObjectMetadataPlacement,
     #[error("staging command application requires its captured descriptor")]
     DescriptorRequired,
     #[error(transparent)]
@@ -114,6 +120,45 @@ pub(in super::super::super) struct CommandApplication<'a> {
     handler: Handler<'a>,
 }
 
+fn validate_unchanged_subject_placement(
+    command: &MetadataCommandEnvelope,
+    topology: &PgTopology,
+) -> Result<(), ApplicationError> {
+    let (bucket, key, error) = match command.payload() {
+        MetadataCommandPayload::ReserveObjectVersion(reservation) => (
+            &reservation.bucket,
+            &reservation.key,
+            ApplicationError::VersionReservationPlacement,
+        ),
+        MetadataCommandPayload::CreateMultipartUpload(create) => (
+            &create.upload().bucket,
+            &create.upload().key,
+            ApplicationError::MultipartInitiationPlacement,
+        ),
+        MetadataCommandPayload::PutObjectMetadata(update) => (
+            &update.object.bucket,
+            &update.object.key,
+            ApplicationError::ObjectMetadataPlacement,
+        ),
+        _ => return Ok(()),
+    };
+    if topology.object_pg_for(bucket, key) != command.id().pg_id().get() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+impl ContextualCommand {
+    pub(super) fn unchanged_subject_matches_placement(&self) -> bool {
+        match &self.input {
+            Input::Ordinary(command) => {
+                validate_unchanged_subject_placement(command, &self.topology).is_ok()
+            }
+            _ => true,
+        }
+    }
+}
+
 impl<'a> CommandApplication<'a> {
     /// Only the owning context module can construct application. All inputs,
     /// including the ordinary/abandoned distinction, come from its private
@@ -160,6 +205,10 @@ impl<'a> CommandApplication<'a> {
         {
             return Err(ApplicationError::Command);
         }
+        // Check the payload's subject, not only the envelope/store PG. This is
+        // shared with contender admission and also covers decoded/recovered apply
+        // that did not pass through a frontend command builder.
+        validate_unchanged_subject_placement(self.command, self.topology)?;
         match self.handler {
             Handler::Described(bound) => {
                 Ok(Applied::Described(bound.apply_in_open_transaction(pg)?))

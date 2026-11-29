@@ -9,7 +9,7 @@ use super::*;
 mod finalizer;
 
 #[path = "payload_staging_direct_contender_completion_tests.rs"]
-mod completion_payload;
+pub(in super::super::super::super::super::super) mod completion_payload;
 
 #[path = "payload_staging_direct_contender_multipart_abort_tests.rs"]
 mod abort_payload;
@@ -49,6 +49,7 @@ fn seed_upload_at_key(f: &Setup, upload: Option<&crate::UploadId>, key: Option<&
         if let Some(key) = key {
             owner.subject.key = key.clone();
         }
+        owner.subject.object_pg = f.context.id().pg_id();
         assert_eq!(
             topology().object_pg_for(&owner.subject.bucket, &owner.subject.key),
             owner.subject.object_pg.get()
@@ -137,6 +138,7 @@ fn stage_attempt_for_upload(
 ) -> StagedPart {
     let node = f.map.node(NodeId::new(4)).unwrap().test_node();
     let mut owner = template();
+    owner.subject.object_pg = f.context.id().pg_id();
     owner.subject.id.attempt = crate::tests::stream_session_id(attempt);
     let StagingTarget::UploadPart {
         part_number,
@@ -161,6 +163,8 @@ fn stage_attempt_for_upload(
             unreachable!()
         };
         let upload = pg.get_multipart_upload(upload_id).unwrap();
+        owner.subject.bucket = upload.bucket.clone();
+        owner.subject.key = upload.key.clone();
         assert_eq!(
             upload.encryption.key_binding(),
             crate::ObjectEncryptionKeyBinding::ProvisionalV1

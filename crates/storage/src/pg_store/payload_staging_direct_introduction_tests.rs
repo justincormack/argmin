@@ -12,7 +12,7 @@ use crate::node_runtime::pg_store::DirectIntroductionInstallation as Installed;
 use crate::node_runtime::traits::PgMetadataStore;
 
 #[path = "payload_staging_direct_introduction_request_tests.rs"]
-mod request;
+pub(super) mod request;
 
 #[path = "payload_staging_direct_introduction_parked_tests.rs"]
 mod parked;

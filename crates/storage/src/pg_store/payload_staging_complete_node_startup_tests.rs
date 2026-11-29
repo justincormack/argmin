@@ -50,6 +50,17 @@ pub(super) fn next(pg: &PgStore, epoch: ClusterEpoch) -> ContextualCommand {
         1
     };
     let owner = fixture(StagingTarget::DirectPut);
+    // Callers also use this prefix successor on stream/part fixture PGs.
+    // Preserve the original subject when it belongs here, otherwise select a
+    // local key: the command must be applicable before testing stale authority.
+    let key = std::iter::once(owner.subject.key)
+        .chain((0..1000).map(|n| crate::ObjectKey::new(format!("prefix-successor-{n}")).unwrap()))
+        .find(|key| topology().object_pg_for(&owner.subject.bucket, key) == pg.pg_id)
+        .expect("prefix successor key on the supplied PG");
+    assert_eq!(
+        topology().object_pg_for(&owner.subject.bucket, &key),
+        pg.pg_id
+    );
     ContextualCommand::decode_field(
         MetadataCommandEnvelope::new(
             MetadataCommandId::new(epoch, PgId::new(pg.pg_id), index(position)),
@@ -57,7 +68,7 @@ pub(super) fn next(pg: &PgStore, epoch: ClusterEpoch) -> ContextualCommand {
             // successor must be applicable too, not only abandonable.
             MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
                 owner.subject.bucket,
-                owner.subject.key,
+                key,
                 crate::VersionId::from_u64(18),
             )),
         ),
