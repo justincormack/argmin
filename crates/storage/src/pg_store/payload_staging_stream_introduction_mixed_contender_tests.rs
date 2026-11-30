@@ -139,6 +139,7 @@ fn staging_stream_introduction_metadata_rejects_crossed_placement_before_apply()
         let mut waiting = i.proof.clone();
         waiting.owner_token.push_str("-independent");
         assert!(!decoded.permits_stream_introduction_contender(&waiting));
+        assert!(!decoded.permits_remote_stream_introduction_contender(&waiting));
         let before = i.f.observe();
         with_pg(&i, |pg| {
             let error = pg
@@ -257,8 +258,10 @@ fn reject_marker_before_effects(standard_payload: bool) {
             let mut independent = i.proof.clone();
             independent.owner_token.push_str("-independent");
             assert!(admitted.has_mixed_stream_introduction_contender_shape(&independent));
+            assert!(admitted.permits_remote_stream_introduction_contender(&independent));
             assert!(context.permits_stream_introduction_contender(&independent));
             assert!(!context.has_mixed_stream_introduction_contender_shape(&independent));
+            assert!(!context.permits_remote_stream_introduction_contender(&independent));
             with_pg(&i, |pg| {
                 complete_pending::install(&mut context.into_submission(), pg).unwrap()
             });

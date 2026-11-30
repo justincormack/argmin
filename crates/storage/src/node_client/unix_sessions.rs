@@ -114,6 +114,15 @@ pub(crate) struct CompletePrimarySessionBorrow<'a> {
     deadline: Instant,
 }
 
+/// Only an authenticated, request-matched introduction inspection can mint this reply.
+pub(crate) struct StreamIntroductionPendingReply(Vec<u8>);
+
+impl StreamIntroductionPendingReply {
+    pub(in crate::node_runtime) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Successful preparation has already claimed receiver custody. Until the
 /// owning decoder accepts it, every error/unwind must invalidate this exact
 /// connection rather than strand an inaccessible preparation on a reusable one.
@@ -302,7 +311,10 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
     pub(in crate::node_runtime) fn prepare_stream_introduction_decision(
         mut self,
         request: &crate::storage_rpc::complete_stream_introduction_decision::EncodedRequest,
-    ) -> Result<UnvalidatedParkedPreparationReply<'a>, StoreError> {
+    ) -> Result<
+        UnvalidatedParkedPreparationReply<'a>,
+        crate::node_runtime::pg_store::StreamIntroductionError,
+    > {
         let route = request.route();
         if route.node != self.session.node_id
             || route.pg != self.session.pg_id
@@ -310,7 +322,8 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
         {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "stream introduction decision original primary section",
-            });
+            }
+            .into());
         }
         let kind = StorageRpcMessageKind::StagingStreamIntroductionDecision;
         let bytes = self
@@ -322,7 +335,19 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
                 self.deadline,
             )
             .map_err(StorageRpcRequestDispatchFailure::into_source)?
-            .map_err(|e| self.session.rpc_response_error(kind, e))?;
+            .map_err(
+                |e| -> crate::node_runtime::pg_store::StreamIntroductionError {
+                    if e.code == StorageRpcErrorCode::NotFound {
+                        if let Some(upload_id) = request.upload_id() {
+                            return crate::MetadataError::NoSuchUpload {
+                                upload_id: upload_id.to_string(),
+                            }
+                            .into();
+                        }
+                    }
+                    self.session.rpc_response_error(kind, e).into()
+                },
+            )?;
         Ok(UnvalidatedParkedPreparationReply {
             held: self,
             bytes,
@@ -748,6 +773,37 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
                 .rpc_payload_error("decode direct contender response", e.to_string())
         })?;
         permit.require_remote_contender(client, self, &pending)?;
+        Ok(pending)
+    }
+
+    pub(in crate::node_runtime) fn inspect_stream_introduction_pending(
+        &mut self,
+        client: &UnixStorageNodeClient,
+        scope: &crate::node_runtime::pg_store::CompletePendingRequest<'_>,
+        cutoff: StorageRpcOperationDeadline,
+    ) -> Result<crate::node_runtime::pg_store::CompletePendingEvidence, StoreError> {
+        self.session.require_origin(client)?;
+        let kind = StorageRpcMessageKind::StagingStreamIntroductionContender;
+        let bytes = scope.encode_stream_introduction_request(self.session.node_id, cutoff);
+        let reply = self
+            .session
+            .rpc_request_result_locked(&mut self.inner, kind, bytes, self.deadline)
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|error| self.session.rpc_response_error(kind, error))?;
+        let pending = scope
+            .decode_stream_introduction_response(StreamIntroductionPendingReply(reply))
+            .map_err(|error| {
+                self.session.rpc_payload_error(
+                    "decode stream introduction contender response",
+                    error.to_string(),
+                )
+            })?;
+        require_metadata_command_operation_deadline(self.deadline)?;
+        if self.inner.released {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "stream introduction contender lost held section",
+            });
+        }
         Ok(pending)
     }
     pub(in crate::node_runtime) fn send_complete_retirement(

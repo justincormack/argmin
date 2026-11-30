@@ -6,7 +6,7 @@
 //! callback and all deadline checks; rejection/unwind cannot leave a reusable
 //! session with an inaccessible receiver preparation.
 use super::*;
-use crate::node_runtime::pg_store::StreamIntroductionRequestSnapshot;
+use crate::node_runtime::pg_store::{StreamIntroductionError, StreamIntroductionRequestSnapshot};
 use crate::storage_rpc::complete_stream_introduction_decision as decision_wire;
 
 impl<'a> CompleteFanoutRoute<'a> {
@@ -18,10 +18,34 @@ impl<'a> CompleteFanoutRoute<'a> {
         proof: &BucketWriteReservationProof,
         deadline: Instant,
         decide: impl FnOnce(StreamIntroductionRequestSnapshot<'_>) -> Result<T, E>,
-    ) -> Result<
-        Result<(RemoteStreamIntroductionPreparation<'a>, T), E>,
-        StagingWindowConfirmationError,
-    > {
+    ) -> Result<Result<(RemoteStreamIntroductionPreparation<'a>, T), E>, StreamIntroductionError>
+    {
+        self.prepare_stream_introduction_decision_bounded(
+            client,
+            session,
+            inputs,
+            proof,
+            (
+                deadline,
+                StorageRpcOperationDeadline::from_instant(deadline),
+            ),
+            decide,
+        )
+    }
+
+    pub(in crate::node_runtime::pg_store::payload_staging::stream_introduction) fn prepare_stream_introduction_decision_bounded<
+        T,
+        E,
+    >(
+        &'a self,
+        client: &'a UnixStorageNodeClient,
+        session: &'a UnixStorageNodeMetadataCommandSession,
+        inputs: (&CreateStreamUploadReq, Option<u64>),
+        proof: &BucketWriteReservationProof,
+        (deadline, cutoff): (Instant, StorageRpcOperationDeadline),
+        decide: impl FnOnce(StreamIntroductionRequestSnapshot<'_>) -> Result<T, E>,
+    ) -> Result<Result<(RemoteStreamIntroductionPreparation<'a>, T), E>, StreamIntroductionError>
+    {
         let (logical, cleanup_after) = inputs;
         let deadline = self.window_confirmation_deadline(client, deadline)?;
         if self.topology().object_pg_for(&logical.bucket, &logical.key) != self.pg_id().get() {
@@ -32,8 +56,14 @@ impl<'a> CompleteFanoutRoute<'a> {
         }
         let (deadline, cutoff) = self.intersect_deadline(
             deadline,
-            StorageRpcOperationDeadline::from_instant(deadline),
+            StorageRpcOperationDeadline {
+                portable_wall_valid_until_ms: cutoff.portable_wall_valid_until_ms.min(
+                    StorageRpcOperationDeadline::from_instant(deadline)
+                        .portable_wall_valid_until_ms,
+                ),
+            },
         );
+        let deadline = deadline.min(cutoff.local_deadline());
         let input = decision_wire::Request {
             route: complete_settled_prefix::Request {
                 node: self.primary(),
@@ -80,9 +110,7 @@ impl<'a> CompleteFanoutRoute<'a> {
         if canonical.bytes() != decoded.prepared.command.command
             || canonical.command_sha256() != decoded.prepared.command_sha256
         {
-            return Err(invalid(
-                "noncanonical stream introduction decision reply".into(),
-            ));
+            return Err(invalid("noncanonical stream introduction decision reply".into()).into());
         }
         drop(canonical);
         let cutoff = decoded.prepared.cutoff;
@@ -96,7 +124,7 @@ impl<'a> CompleteFanoutRoute<'a> {
             }
             decision_wire::Snapshot::UploadPart(upload) => {
                 let StreamUploadTarget::UploadPart { part_number, .. } = logical.target else {
-                    return Err(invalid("stream introduction decision target".into()));
+                    return Err(invalid("stream introduction decision target".into()).into());
                 };
                 StreamIntroductionRequestSnapshot::UploadPart {
                     upload,

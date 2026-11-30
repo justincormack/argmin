@@ -395,7 +395,7 @@ mod unix_rpc;
 #[path = "node_client/unix_sessions.rs"]
 mod unix_sessions;
 pub(crate) use unix_sessions::{
-    CompletePrimarySessionBorrow, MetadataCommandSessionIdentity,
+    CompletePrimarySessionBorrow, MetadataCommandSessionIdentity, StreamIntroductionPendingReply,
     UnixStorageNodeMetadataCommandSession,
 };
 

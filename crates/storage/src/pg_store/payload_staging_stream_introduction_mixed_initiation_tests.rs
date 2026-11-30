@@ -9,6 +9,14 @@ use crate::node_runtime::pg_store::payload_staging::tests::complete_publication:
 
 #[path = "payload_staging_stream_introduction_mixed_finalizer_tests.rs"]
 mod finalizer;
+#[path = "payload_staging_stream_introduction_remote_append_tests.rs"]
+mod remote_append;
+#[path = "payload_staging_stream_introduction_remote_handoff_tests.rs"]
+mod remote_handoff;
+#[path = "payload_staging_stream_introduction_remote_reservation_tests.rs"]
+mod remote_reservation;
+#[path = "payload_staging_stream_introduction_remote_version_tests.rs"]
+mod remote_version;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fault {
@@ -43,6 +51,65 @@ fn command(i: &RemoteInputs, key: crate::ObjectKey) -> MetadataCommandEnvelope {
     )))
 }
 
+fn metadata_update(
+    i: &RemoteInputs,
+    key: crate::ObjectKey,
+    has_payload: bool,
+) -> (
+    MetadataCommandEnvelope,
+    ExpectedChange,
+    BucketWriteReservationProof,
+) {
+    let id = i.f.context.id();
+    let command = if has_payload {
+        let crate::StoredObject::Live(row) =
+            with_pg(i, |pg| pg.get_object_meta(&i.request.bucket, &key).unwrap())
+        else {
+            unreachable!()
+        };
+        let mut proof = i.proof.clone();
+        proof.operation_kind =
+            crate::metadata_command::PUT_OBJECT_METADATA_BUCKET_WRITE_OPERATION_KIND.into();
+        proof.target_context = Some(key.as_str().into());
+        MetadataCommandEnvelope::new(
+            id,
+            MetadataCommandPayload::PutObjectMetadata(Box::new(
+                crate::metadata_command::PutObjectMetadataCommand::from_live_object_and_mutation(
+                    row,
+                    crate::metadata_command::PutObjectMetadataMutation::PutAcl {
+                        acl_grants: Default::default(),
+                        public_read: true,
+                    },
+                    proof,
+                ),
+            )),
+        )
+    } else {
+        metadata_command(i, i.request.bucket.clone(), key.clone())
+    };
+    let MetadataCommandPayload::PutObjectMetadata(update) = command.payload() else {
+        unreachable!()
+    };
+    let mut update = update.as_ref().clone();
+    update.bucket_write_reservation.reservation_id = "mixed-metadata-contender".into();
+    update.bucket_write_reservation.owner_token = "mixed-metadata-owner".into();
+    let proof = update.bucket_write_reservation.clone();
+    let before = with_pg(i, |pg| pg.get_object_meta(&i.request.bucket, &key).unwrap());
+    let after = crate::StoredObject::Live(update.object.clone());
+    assert_ne!(before, after, "metadata contender must change the object");
+    (
+        MetadataCommandEnvelope::new(
+            id,
+            MetadataCommandPayload::PutObjectMetadata(Box::new(update)),
+        ),
+        ExpectedChange::Metadata {
+            before: Box::new(before),
+            after: Box::new(after),
+        },
+        proof,
+    )
+}
+
 enum ExpectedChange {
     NoObject {
         bucket: crate::BucketName,
@@ -59,6 +126,10 @@ enum ExpectedChange {
         retained_current: Option<Box<crate::StoredObject>>,
     },
     Upload(Box<crate::MultipartUploadRecord>),
+    Publication {
+        before: Option<Box<crate::StoredObject>>,
+        after: Box<crate::StoredObject>,
+    },
     Marker {
         after: Box<crate::StoredObject>,
         retained: Option<Box<crate::LiveObjectRecord>>,
@@ -74,6 +145,19 @@ enum ExpectedChange {
 impl ExpectedChange {
     fn require(&self, pg: &PgStore, applied: bool) {
         match self {
+            Self::Publication { before, after } => {
+                let crate::StoredObject::Live(object) = after.as_ref() else {
+                    unreachable!()
+                };
+                let current = pg.get_object_meta(&object.bucket, &object.key);
+                if applied {
+                    assert_eq!(&current.unwrap(), after.as_ref());
+                } else if let Some(before) = before {
+                    assert_eq!(&current.unwrap(), before.as_ref());
+                } else {
+                    assert!(matches!(current, Err(crate::MetadataError::ObjectNotFound)));
+                }
+            }
             Self::NoObject { bucket, key } => assert!(matches!(
                 pg.get_object_meta(bucket, key),
                 Err(crate::MetadataError::ObjectNotFound)
@@ -240,7 +324,7 @@ impl ExpectedChange {
                 };
                 (&marker.key == key).then_some(after)
             }
-            Self::Metadata { after, .. } => {
+            Self::Metadata { after, .. } | Self::Publication { after, .. } => {
                 let crate::StoredObject::Live(object) = after.as_ref() else {
                     unreachable!()
                 };
@@ -410,6 +494,7 @@ enum PhysicalSource {
     CompletionOverwrite,
     CompletionMultipartOverwrite,
     DirectPublication,
+    NumberedDirectPublication,
     DirectOverwrite,
     DirectMultipartOverwrite,
     Standard,
@@ -419,10 +504,13 @@ enum PhysicalSource {
     PutAppend,
     PartAppend,
     StreamPublication,
+    NumberedStreamPublication,
     StreamOverwrite,
     StreamMultipartOverwrite,
     PartPublication,
+    EmptyPartPublication,
     PartReplacement,
+    EmptyPartReplacement,
 }
 
 pub(super) fn replacement_inputs(
@@ -647,6 +735,15 @@ fn physical_inputs_with_key(
     source: PhysicalSource,
     same_key: bool,
 ) -> (RemoteInputs, Physical) {
+    physical_inputs_with_endpoints(target, [(first, tls), (first + 1, !tls)], source, same_key)
+}
+
+fn physical_inputs_with_endpoints(
+    target: StagingTarget,
+    endpoints: [(u32, bool); 2],
+    source: PhysicalSource,
+    same_key: bool,
+) -> (RemoteInputs, Physical) {
     let mut i = inputs(target);
     // The pre-published stream and the waiting request are independent attempts,
     // including when their keys differ within the same PG.
@@ -750,14 +847,26 @@ fn physical_inputs_with_key(
         PhysicalSource::DirectPublication => Physical::Direct(Box::new(
             direct_source::pending_direct_publication(&mut i.f, &key),
         )),
+        PhysicalSource::NumberedDirectPublication => Physical::Direct(Box::new(
+            direct_source::pending_numbered_direct_publication(&mut i.f, &key),
+        )),
         PhysicalSource::PartReplacement => Physical::PartPublication(Box::new(
             encrypted_source::part_payload::pending_part_publication(&mut i.f, &key, true),
+        )),
+        PhysicalSource::EmptyPartReplacement => Physical::PartPublication(Box::new(
+            encrypted_source::part_payload::pending_empty_part_replacement(&mut i.f, &key),
         )),
         PhysicalSource::PartPublication => Physical::PartPublication(Box::new(
             encrypted_source::part_payload::pending_first_publication(&mut i.f, &key),
         )),
+        PhysicalSource::EmptyPartPublication => Physical::PartPublication(Box::new(
+            encrypted_source::part_payload::pending_empty_first_publication(&mut i.f, &key),
+        )),
         PhysicalSource::StreamPublication => Physical::Publication(Box::new(
             encrypted_source::pending_publication(&mut i.f, &key),
+        )),
+        PhysicalSource::NumberedStreamPublication => Physical::Publication(Box::new(
+            encrypted_source::pending_numbered_stream_publication(&mut i.f, &key),
         )),
         PhysicalSource::PutAppend => {
             Physical::Append(Box::new(encrypted_source::pending_append(&mut i.f, &key)))
@@ -799,12 +908,7 @@ fn physical_inputs_with_key(
         proof,
     } = i;
     let i = RemoteInputs {
-        f: fanout_mixed::Mixed::from_settled_fixture(
-            map,
-            handle,
-            context,
-            [(first, tls), (first + 1, !tls)],
-        ),
+        f: fanout_mixed::Mixed::from_settled_fixture(map, handle, context, endpoints),
         request,
         upload,
         proof,
@@ -2067,46 +2171,7 @@ fn run_kind(fault: Fault, kind: Kind) {
                     kind,
                     Kind::Metadata | Kind::MetadataPayload | Kind::MetadataMultipart
                 ) {
-                    let command = if physical.is_some() {
-                        let crate::StoredObject::Live(row) = with_pg(&i, |pg| {
-                            pg.get_object_meta(&i.request.bucket, &key).unwrap()
-                        }) else {
-                            unreachable!()
-                        };
-                        let mut proof = i.proof.clone();
-                        proof.operation_kind = crate::metadata_command::PUT_OBJECT_METADATA_BUCKET_WRITE_OPERATION_KIND.into();
-                        proof.target_context = Some(key.as_str().into());
-                        MetadataCommandEnvelope::new(id, MetadataCommandPayload::PutObjectMetadata(Box::new(crate::metadata_command::PutObjectMetadataCommand::from_live_object_and_mutation(
-                            row, crate::metadata_command::PutObjectMetadataMutation::PutAcl { acl_grants: Default::default(), public_read: true }, proof,
-                        ))))
-                    } else {
-                        metadata_command(&i, i.request.bucket.clone(), key.clone())
-                    };
-                    let MetadataCommandPayload::PutObjectMetadata(update) = command.payload()
-                    else {
-                        unreachable!()
-                    };
-                    let mut update = update.as_ref().clone();
-                    update.bucket_write_reservation.reservation_id =
-                        "mixed-metadata-contender".into();
-                    update.bucket_write_reservation.owner_token = "mixed-metadata-owner".into();
-                    let proof = update.bucket_write_reservation.clone();
-                    let before = with_pg(&i, |pg| {
-                        pg.get_object_meta(&i.request.bucket, &key).unwrap()
-                    });
-                    let after = crate::StoredObject::Live(update.object.clone());
-                    assert_ne!(before, after, "metadata contender must change the object");
-                    (
-                        MetadataCommandEnvelope::new(
-                            id,
-                            MetadataCommandPayload::PutObjectMetadata(Box::new(update)),
-                        ),
-                        ExpectedChange::Metadata {
-                            before: Box::new(before),
-                            after: Box::new(after),
-                        },
-                        proof,
-                    )
+                    metadata_update(&i, key, physical.is_some())
                 } else {
                     let command = command(&i, key);
                     let MetadataCommandPayload::CreateMultipartUpload(create) = command.payload()
@@ -2615,6 +2680,7 @@ fn staging_stream_introduction_mixed_initiation_rejects_crossed_placement_before
     let context = ContextualCommand::decode_field(command, &[1, 0, 0], &topology()).unwrap();
     assert!(!context.permits_stream_introduction_contender(&i.proof));
     assert!(!context.has_mixed_stream_introduction_contender_shape(&i.proof));
+    assert!(!context.permits_remote_stream_introduction_contender(&i.proof));
     with_pg(&i, |pg| {
         let before = (
             introduction::state(pg),

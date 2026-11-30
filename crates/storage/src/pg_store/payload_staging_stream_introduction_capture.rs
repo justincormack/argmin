@@ -5,6 +5,7 @@
 //! The private trait cannot be implemented or replaced by a caller callback.
 use super::*;
 use crate::node_runtime::payload_placement::PayloadPlacementInput;
+use crate::node_runtime::pg_store::CompleteSettledPrefixError;
 use crate::node_runtime::server::RemoteStreamIntroductionAuthority;
 
 pub(super) struct Core {
@@ -126,13 +127,35 @@ impl Core {
                     }
                     .into());
                 }
-                let read = pg
-                    .inspect_complete_settled_prefix(
+                let inspect = || {
+                    pg.inspect_complete_settled_prefix(
                         request.route.node.as_u32(),
                         request.route.epoch,
                         authority.topology(),
                     )
-                    .map_err(StagingWindowConfirmationError::from)?;
+                };
+                let read = match inspect() {
+                    Err(CompleteSettledPrefixError::ValidationRequired) => {
+                        // A decision RPC is an explicit, admitted reinspection.
+                        // Noncanonical writes (including shard acknowledgements)
+                        // can leave the prefix cold even after exact retirement.
+                        // Keep validation read-only and within the original
+                        // receiver-local fence and portable request cutoff.
+                        authority.require_capture(pg)?;
+                        pg.validate_complete_direct_reinspection_prefix(
+                            request.route.node,
+                            request.route.epoch,
+                            authority.topology(),
+                            authority.deadline(),
+                            authority.fence(),
+                        )
+                        .map_err(StagingWindowConfirmationError::from)?;
+                        authority.require_capture(pg)?;
+                        inspect()
+                    }
+                    result => result,
+                }
+                .map_err(StagingWindowConfirmationError::from)?;
                 let facts = (|| -> Result<decision::Snapshot, StreamIntroductionError> {
                     match &request.logical.target {
                         StreamUploadTarget::PutObject => match pg

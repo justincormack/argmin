@@ -253,6 +253,7 @@ fn message_kind_request_max_payload_len(
         StorageRpcMessageKind::StagingStreamIntroductionPrepare => complete_stream_introduction::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamIntroductionInstall => complete_stream_introduction_install::REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamIntroductionDecision => complete_stream_introduction_decision::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingStreamIntroductionContender => complete_settled_prefix::REQUEST_BYTES,
         StorageRpcMessageKind::StagingDirectIntroductionInstall => complete_direct_introduction_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingAbandonedPartPrepare => complete_abandoned_part_prepare::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingAbandonedPartInstall => complete_abandoned_part_install::MAX_REQUEST_BYTES,

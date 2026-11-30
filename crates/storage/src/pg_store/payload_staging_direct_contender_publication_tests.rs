@@ -31,7 +31,7 @@ pub(in crate::node_runtime::pg_store) fn pending_direct_publication_over_multipa
     key: &crate::ObjectKey,
 ) -> PendingDirectPublication {
     let old = published_multipart(f, key);
-    let mut pending = direct_publication_fixture(f, key, false, false);
+    let mut pending = direct_publication_fixture(f, key, false, false, crate::VersionId::Null);
     pending.displaced_multipart = Some(old);
     pending
 }
@@ -48,7 +48,14 @@ pub(in crate::node_runtime::pg_store) fn pending_direct_publication_with_overwri
     key: &crate::ObjectKey,
     overwrite: bool,
 ) -> PendingDirectPublication {
-    direct_publication_fixture(f, key, overwrite, false)
+    direct_publication_fixture(f, key, overwrite, false, crate::VersionId::Null)
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_numbered_direct_publication(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingDirectPublication {
+    direct_publication_fixture(f, key, false, false, crate::VersionId::from_u64(42))
 }
 
 fn direct_publication_fixture(
@@ -56,9 +63,10 @@ fn direct_publication_fixture(
     key: &crate::ObjectKey,
     overwrite: bool,
     finish: bool,
+    version: crate::VersionId,
 ) -> PendingDirectPublication {
     let displaced = overwrite.then(|| {
-        let old = direct_publication_fixture(f, key, false, true);
+        let old = direct_publication_fixture(f, key, false, true, crate::VersionId::Null);
         require_readable(f, &old.put);
         Box::new(old)
     });
@@ -75,7 +83,7 @@ fn direct_publication_fixture(
         },
         if overwrite { 0x65 } else { 0x64 },
         finish,
-        crate::VersionId::Null,
+        version,
         (
             bucket,
             f.context.id().pg_id(),

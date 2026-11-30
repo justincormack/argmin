@@ -2039,6 +2039,12 @@ impl StorageNodeConnectionHandler {
                     route_permit,
                     &frame.payload,
                 ),
+            StorageRpcMessageKind::StagingStreamIntroductionContender => self
+                .staging_stream_introduction_contender_dispatch(
+                    session,
+                    route_permit,
+                    &frame.payload,
+                ),
             StorageRpcMessageKind::StagingStreamIntroductionInstall => self
                 .staging_stream_introduction_install_dispatch(
                     session,

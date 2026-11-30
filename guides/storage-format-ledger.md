@@ -107,6 +107,24 @@ truncation, trailing bytes, zero epoch, unknown grammar versions, crossed
 confirmations and frame-cap overflow. This is installation evidence only, not
 remote publication/apply or live frontend selection.
 
+### Candidate held stream-introduction contender inspection — 2026-11-30
+
+RPC V37 kind **200** (`StagingStreamIntroductionContender`) selects a
+frontend-only, test-gated scope. It reuses the fixed V1 route/deadline request
+used by settled-prefix inspection and the existing complete pending response
+grammar. The authenticated operation distinguishes a checked contender reply
+from a generic pending response; no durable encoding or predecessor grammar
+changes. The original current primary section is required. Before returning
+an ordinary stream abort, the receiver verifies its retained owner and
+creation-proof responsibility in the same SQLite snapshot.
+
+`storage_rpc/testdata/stream_introduction_contender_rpc_v37.hex` appends literal
+frame evidence for a request, empty result, occupied result with each
+publication flag, and rejection. The occupied bodies are framing specimens,
+not metadata commands. The concatenated decoded frames are 386 bytes,
+SHA-256 `f7c603b73905fe5719d2750dabe821cadeb3012e7a8d2d7f0cabe35ed02c58c7`.
+Generic pending frames and earlier corpora are unchanged.
+
 ### Candidate stream introduction request-decision carrier — 2026-11-27
 
 `storage_rpc/complete_stream_introduction_decision.rs` adds an independently

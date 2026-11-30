@@ -5,10 +5,167 @@
 use super::*;
 use crate::node_runtime::pg_store::StreamIntroductionInstallation as Installed;
 const INSTALL: Kind = Kind::StagingStreamIntroductionInstall;
+#[path = "payload_staging_stream_introduction_remote_creation_drain_tests.rs"]
+mod creation_drain;
 #[path = "payload_staging_stream_introduction_remote_decision_tests.rs"]
 mod decision;
 #[path = "payload_staging_stream_introduction_remote_terminal_tests.rs"]
 mod terminal;
+
+#[test]
+fn staging_stream_introduction_remote_contender_captures_exact_held_pending() {
+    for target in [StagingTarget::StreamPut, multipart_target()] {
+        for tls in [false, true] {
+            let i = fixture_with_remotes(target.clone(), [(4, tls), (0, !tls)]);
+            seed(&i);
+            let id = i.f.context.id();
+            let encoded = i.f.context.encode_command().unwrap();
+            with_pg(&i, |pg| {
+                let context = ContextualCommand::decode_command(
+                    encoded.bytes(),
+                    encoded.checksum_crc64(),
+                    &topology(),
+                )
+                .unwrap();
+                complete_pending::install(&mut context.into_submission(), pg).unwrap();
+            });
+            let primary = i.f.remote(NodeId::new(4)).unwrap();
+            let witness = i.f.remote(NodeId::new(0)).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hit = Arc::clone(&calls);
+            primary
+                .server
+                .set_response_frame_test_hook(Arc::new(move |kind, _| {
+                    if kind == Kind::StagingStreamIntroductionContender {
+                        hit.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+            let _running = serve(primary);
+            let admission = i.f.handle.admit_current_route().unwrap();
+            let foreign = i.f.handle.admit_current_route().unwrap();
+            let baseline = reservations(&i);
+            with_scope(&i, &admission, |scope| {
+                let route = admission
+                    .complete_fanout_route(id.pg_id(), id.cluster_epoch())
+                    .unwrap();
+                let foreign_route = foreign
+                    .complete_fanout_route(id.pg_id(), id.cluster_epoch())
+                    .unwrap();
+                let session = primary
+                    .client
+                    .open_complete_fanout_primary(&route, deadline())
+                    .unwrap();
+                let held = reservations(&i);
+                assert_eq!(held.len(), baseline.len() + 1);
+                let before = i.f.observe();
+                let shadows = i.f.shadows();
+                assert!(foreign_route
+                    .inspect_request_stream_introduction_contender_remote(
+                        scope,
+                        &primary.client,
+                        &session
+                    )
+                    .is_err());
+                assert!(route
+                    .inspect_request_stream_introduction_contender_remote(
+                        scope,
+                        &witness.client,
+                        &session
+                    )
+                    .is_err());
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                let mut captured = route
+                    .inspect_request_stream_introduction_contender_remote(
+                        scope,
+                        &primary.client,
+                        &session,
+                    )
+                    .unwrap();
+                assert_eq!(captured.id(), id);
+                assert_eq!(captured.test_bytes(), encoded.bytes());
+                assert!(!captured.publication_started());
+                captured.require_valid().unwrap();
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                session.test_close_primary_section();
+                assert!(captured.require_valid().is_err());
+                drop(captured);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(i.f.observe() == before);
+                assert!(i.f.shadows() == shadows);
+                assert_eq!(reservations(&i), held);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(reservations(&i), baseline);
+        }
+    }
+}
+
+#[test]
+fn staging_stream_introduction_remote_contender_rejects_absence_and_keeps_scope_budget() {
+    for tls in [false, true] {
+        let i = fixture(StagingTarget::StreamPut, tls);
+        seed(&i);
+        let primary = i.f.remote(NodeId::new(4)).unwrap();
+        let _running = serve(primary);
+        let admission = i.f.handle.admit_current_route().unwrap();
+        let baseline = reservations(&i);
+        with_scope(&i, &admission, |scope| {
+            let id = i.f.context.id();
+            let route = admission
+                .complete_fanout_route(id.pg_id(), id.cluster_epoch())
+                .unwrap();
+            let session = primary
+                .client
+                .open_complete_fanout_primary(&route, deadline())
+                .unwrap();
+            let held = reservations(&i);
+            let before = i.f.observe();
+            let error = route
+                .inspect_request_stream_introduction_contender_remote(
+                    scope,
+                    &primary.client,
+                    &session,
+                )
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires an occupied current slot"),
+                "{error}"
+            );
+            assert_eq!(scope.test_contender_attempts(), 1);
+            let cutoff = scope.contender_bounds().1.portable_wall_valid_until_ms;
+            let _clock = crate::clock::test_time_override_guard(cutoff);
+            let error = route
+                .inspect_request_stream_introduction_contender_remote(
+                    scope,
+                    &primary.client,
+                    &session,
+                )
+                .err()
+                .unwrap();
+            assert!(
+                matches!(
+                    error,
+                    crate::node_runtime::pg_store::StreamIntroductionError::Store(
+                        StoreError::OperationDeadlineExceeded { .. }
+                    )
+                ),
+                "{error}"
+            );
+            assert_eq!(scope.test_contender_attempts(), 1);
+            assert!(i.f.observe() == before);
+            assert_eq!(reservations(&i), held);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(reservations(&i), baseline);
+    }
+}
 
 fn seed(i: &RemoteInputs) {
     let finalizer = i.upload.as_ref().map(|_| {

@@ -488,6 +488,20 @@ impl PublishedMultipart {
             command.bucket_write_reservation.created_at,
             applied,
         );
+        if applied {
+            // Check the whole version, not only part numbers named in the root.
+            let node = f.node(NodeId::new(member));
+            let pg = node.get_pg(self.command().id().pg_id().get()).unwrap();
+            let remaining: u64 = pg.conn.query_row(
+                "SELECT COUNT(*) FROM multipart_part_segments WHERE bucket = ?1 AND key = ?2 AND version_id = ?3",
+                rusqlite::params![root.bucket, root.key, command.version_id.to_u64() as i64],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(
+                remaining, 0,
+                "removed version retains multipart segment rows"
+            );
+        }
     }
 
     pub(in crate::node_runtime::pg_store) fn require_displaced_by_object(
@@ -1577,33 +1591,41 @@ pub(super) fn change_displaced_custody(
             }
         }
         DisplacementDamage::ReclaimTimestamp => {
-            let (table, bucket, key, generation, created_at) = match root {
-                crate::metadata_command::ObjectPayloadReclaimCommand::Segments(r) => (
-                    "object_segments_reclaims",
-                    &r.bucket,
-                    &r.key,
-                    r.generation_id,
-                    r.created_at,
-                ),
-                crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(r) => (
-                    "multipart_reclaims",
-                    &r.bucket,
-                    &r.key,
-                    r.generation_id,
-                    r.created_at,
-                ),
-            };
-            let (before, after) = if restore {
-                (created_at + 1, created_at)
-            } else {
-                (created_at, created_at + 1)
-            };
-            assert_eq!(pg.conn.execute(
+            change_reclaim_timestamp(&pg, root, restore);
+        }
+    }
+}
+
+pub(in crate::node_runtime::pg_store) fn change_reclaim_timestamp(
+    pg: &PgStore,
+    root: &crate::metadata_command::ObjectPayloadReclaimCommand,
+    restore: bool,
+) {
+    let (table, bucket, key, generation, created_at) = match root {
+        crate::metadata_command::ObjectPayloadReclaimCommand::Segments(r) => (
+            "object_segments_reclaims",
+            &r.bucket,
+            &r.key,
+            r.generation_id,
+            r.created_at,
+        ),
+        crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(r) => (
+            "multipart_reclaims",
+            &r.bucket,
+            &r.key,
+            r.generation_id,
+            r.created_at,
+        ),
+    };
+    let (before, after) = if restore {
+        (created_at + 1, created_at)
+    } else {
+        (created_at, created_at + 1)
+    };
+    assert_eq!(pg.conn.execute(
                 &format!("UPDATE {table} SET created_at = ?1 WHERE bucket = ?2 AND key = ?3 AND generation_id = ?4 AND created_at = ?5"),
                 rusqlite::params![after, bucket, key, generation.get(), before],
             ).unwrap(), 1);
-        }
-    }
 }
 
 #[test]

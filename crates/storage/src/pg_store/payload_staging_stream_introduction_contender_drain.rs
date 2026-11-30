@@ -27,6 +27,20 @@ pub(in crate::node_runtime) enum IntroductionContenderDrainError {
     Reinspection(#[from] StreamIntroductionError),
 }
 
+#[cfg(test)]
+impl IntroductionContenderDrainError {
+    pub(in crate::node_runtime::pg_store) fn test_is_lost_release_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Release(crate::BucketSnapshotLoadError::Store(
+                StoreError::OperationDeadlineExceeded {
+                    context: "terminal reservation release reply lost"
+                }
+            ))
+        )
+    }
+}
+
 enum Phase<'route> {
     Binding(Box<CompletePublicationSender>),
     Publishing(Box<CompleteFanoutSender<'route>>),
@@ -375,14 +389,7 @@ impl<'request, 'admission, 'section, 'route>
     }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_has_lost_release_reply(&self) -> bool {
-        matches!(
-            &self.error,
-            IntroductionContenderDrainError::Release(crate::BucketSnapshotLoadError::Store(
-                StoreError::OperationDeadlineExceeded {
-                    context: "terminal reservation release reply lost"
-                }
-            ))
-        )
+        self.error.test_is_lost_release_reply()
     }
     pub(in crate::node_runtime) fn retry_embedded(
         self,

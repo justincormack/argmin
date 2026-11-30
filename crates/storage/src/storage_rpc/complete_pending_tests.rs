@@ -4,6 +4,77 @@
 use super::*;
 
 #[test]
+fn stream_introduction_contender_uses_frozen_route_and_pending_frames() {
+    use crate::storage_rpc::complete_settled_prefix as route;
+    let kind = StorageRpcMessageKind::StagingStreamIntroductionContender;
+    let request = route::Request {
+        node: crate::NodeId::new(4),
+        epoch: crate::ClusterEpoch::new(7).unwrap(),
+        pg: crate::PgId::new(3),
+        deadline: StorageRpcOperationDeadline {
+            portable_wall_valid_until_ms: 42,
+        },
+        topology: [0xab; 32],
+    };
+    let rejection = StorageRpcErrorResponse {
+        code: StorageRpcErrorCode::Internal,
+        message: "rejected".into(),
+    };
+    let expected = [
+        ("request", route::encode_request(request)),
+        (
+            "absent",
+            encode_storage_rpc_success_response(&encode(None, false).unwrap()),
+        ),
+        (
+            "occupied_unstarted",
+            encode_storage_rpc_success_response(
+                &encode(Some((0x1234, &[0xab, 0xcd])), false).unwrap(),
+            ),
+        ),
+        (
+            "occupied_started",
+            encode_storage_rpc_success_response(
+                &encode(Some((0x1234, &[0xab, 0xcd])), true).unwrap(),
+            ),
+        ),
+        (
+            "rejection",
+            encode_storage_rpc_error_response(&rejection).unwrap(),
+        ),
+    ];
+    let corpus: Vec<_> = include_str!("testdata/stream_introduction_contender_rpc_v37.hex")
+        .lines()
+        .collect();
+    assert_eq!(corpus.len(), expected.len());
+    for (row, (label, payload)) in corpus.into_iter().zip(expected) {
+        let (name, hex) = row.split_once(' ').unwrap();
+        assert_eq!(name, label);
+        let bytes: Vec<_> = (0..hex.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
+            .collect();
+        let frame = decode_storage_rpc_frame(&bytes).unwrap();
+        assert_eq!(frame.kind, kind);
+        assert_eq!(frame.request_id, 17);
+        assert_eq!(frame.payload, payload);
+        assert_eq!(encode_storage_rpc_frame(17, kind, &payload).unwrap(), bytes);
+        if label == "request" {
+            assert_eq!(route::decode_request(&payload).unwrap(), request);
+            let mut oversized = payload;
+            oversized.push(0);
+            let frame = encode_storage_rpc_frame(17, kind, &oversized).unwrap();
+            assert!(
+                crate::storage_rpc::validate_storage_rpc_request_frame_payload_limit(
+                    &decode_storage_rpc_frame(&frame).unwrap()
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn complete_pending_wire_maximum_is_bounded_borrowed_and_frame_admissible() {
     // Framing-only sentinel, deliberately not a command. Context validation
     // belongs to the PG owner, not to this borrowing wire parser.

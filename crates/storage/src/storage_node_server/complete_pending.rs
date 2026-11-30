@@ -194,7 +194,7 @@ impl StorageNodeConnectionHandler {
     }
 }
 
-fn complete_pending_response(
+pub(super) fn complete_pending_response(
     result: Result<Vec<u8>, CompletePendingInspectionError>,
 ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
     let error = match result {

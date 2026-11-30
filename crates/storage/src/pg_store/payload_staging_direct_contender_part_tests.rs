@@ -249,6 +249,20 @@ pub(in crate::node_runtime::pg_store) fn pending_first_publication(
     pending_part_publication(f, key, false)
 }
 
+pub(in crate::node_runtime::pg_store) fn pending_empty_first_publication(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingPartPublication {
+    pending_part_publication_with_count(f, key, false, 0)
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_empty_part_replacement(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingPartPublication {
+    pending_part_publication_with_count(f, key, true, 0)
+}
+
 pub(in crate::node_runtime::pg_store) fn pending_finalizer_cleanup(
     f: &mut Setup,
     key: &crate::ObjectKey,
@@ -629,6 +643,15 @@ pub(in crate::node_runtime::pg_store) fn require_mixed_replacement_admission(
 }
 
 impl PendingPartPublication {
+    pub(in crate::node_runtime::pg_store) fn bind_exact_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+    ) -> crate::MultipartUploadRecord {
+        let upload = self.bind_waiter(request, false);
+        request.session_id = self.part.owner.subject.id.attempt.clone();
+        upload
+    }
+
     pub(in crate::node_runtime::pg_store) fn bind_waiter(
         &self,
         request: &mut crate::CreateStreamUploadReq,

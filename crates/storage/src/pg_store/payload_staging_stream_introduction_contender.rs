@@ -10,6 +10,7 @@ use crate::node_runtime::pg_store::{CompletePendingEvidence, CompletePendingRequ
 
 #[path = "payload_staging_stream_introduction_contender_drain.rs"]
 mod drain;
+pub(super) use drain::IntroductionContenderDrainError;
 
 #[must_use]
 pub(in crate::node_runtime) struct StreamIntroductionPendingCapture<'section, 'route> {

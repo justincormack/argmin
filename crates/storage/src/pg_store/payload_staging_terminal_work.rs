@@ -7,7 +7,8 @@
 
 use super::{ContextualCommand, Input};
 use crate::metadata_command::{
-    MetadataCommandPayload as P, MetadataCommandReservationDisposition as R,
+    DeleteObjectVersionMode, DeleteObjectVersionTarget, MetadataCommandPayload as P,
+    MetadataCommandReservationDisposition as R, ObjectPayloadReclaimCommand,
 };
 
 /// Eligibility derived only from the retained complete command, never supplied
@@ -112,6 +113,201 @@ impl TerminalWorkObservation {
 }
 
 impl ContextualCommand {
+    pub(in crate::node_runtime::pg_store) fn requires_stream_introduction_retained_subject(
+        &self,
+    ) -> bool {
+        matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), P::AbortStreamUpload(_)))
+            || matches!(&self.input, Input::AbandonedPart(_))
+    }
+
+    fn has_stream_introduction_abort_shape(
+        command: &crate::metadata_command::MetadataCommandEnvelope,
+    ) -> bool {
+        let P::AbortStreamUpload(abort) = command.payload() else {
+            return false;
+        };
+        abort.has_consistent_segment_subjects()
+            && abort.stream_create_bucket_write_reservation.as_ref().is_none_or(|proof|
+                command.bucket_write_reservation_subject_matches(proof)
+                    && proof.matches_exact_mutation_subject(
+                        command.id().cluster_epoch(),
+                        &abort.bucket,
+                        crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND,
+                        Some(abort.key.as_str()),
+                    ))
+    }
+
+    pub(in crate::node_runtime::pg_store) fn permits_remote_stream_introduction_contender(
+        &self,
+        waiting: &crate::metadata_command::BucketWriteReservationProof,
+    ) -> bool {
+        let covered = match &self.input {
+            Input::Described(candidate) => matches!(
+                candidate.command().payload(),
+                P::CreateStreamUpload(_) | P::AppendStreamSegment(_)
+            ),
+            Input::Ordinary(command) => match command.payload() {
+                P::ReserveObjectVersion(_)
+                | P::CreateMultipartUpload(_)
+                | P::PutObjectMetadata(_) => true,
+                P::AbortStreamUpload(abort) => {
+                    self.terminal_slot_work() == TerminalSlotWork::StreamAbort
+                        && Self::has_stream_introduction_abort_shape(command)
+                        && self.topology.object_pg_for(&abort.bucket, &abort.key)
+                            == command.id().pg_id().get()
+                }
+                P::AbortMultipartUpload(abort) => {
+                    self.terminal_slot_work() == TerminalSlotWork::MultipartAbort
+                        && abort.bucket_write_reservation.bucket_incarnation_generation != 0
+                        && self.topology.object_pg_for(&abort.bucket, &abort.key)
+                            == command.id().pg_id().get()
+                }
+                P::CommitMultipartObject(completion) => {
+                    self.terminal_slot_work() == TerminalSlotWork::MultipartCompletion
+                        && completion.stale_payload.as_ref().is_none_or(|reclaim| {
+                            let (bucket, key, generation, created_at) = match reclaim {
+                                ObjectPayloadReclaimCommand::Segments(root) => {
+                                    (&root.bucket, &root.key, root.generation_id, root.created_at)
+                                }
+                                ObjectPayloadReclaimCommand::Multipart(root) => {
+                                    (&root.bucket, &root.key, root.generation_id, root.created_at)
+                                }
+                            };
+                            completion.object.version_id.is_null()
+                                && bucket == &completion.object.bucket
+                                && key == &completion.object.key
+                                && generation != completion.object.generation_id
+                                && created_at == completion.last_modified_millis
+                        })
+                        && matches!(completion.object.layout,
+                            crate::ObjectLayout::MultipartManifest { parts_count }
+                            if usize::try_from(parts_count.get()) == Ok(completion.parts.len()))
+                        && completion.bucket_write_reservation.bucket_incarnation_generation != 0
+                        && completion.bucket_write_reservation.matches_exact_mutation_subject(
+                            command.id().cluster_epoch(),
+                            &completion.object.bucket,
+                            crate::metadata_command::COMPLETE_MULTIPART_UPLOAD_BUCKET_WRITE_OPERATION_KIND,
+                            Some(completion.object.key.as_str()),
+                        )
+                        && self.topology.object_pg_for(&completion.object.bucket, &completion.object.key)
+                            == command.id().pg_id().get()
+                }
+                P::CommitStreamPart(part) => {
+                    matches!(
+                        self.terminal_slot_work(),
+                        TerminalSlotWork::FirstPartPublication
+                            | TerminalSlotWork::PartReplacementPublication
+                    ) && part
+                        .existing_part
+                        .as_ref()
+                        .is_none_or(|old| old.part_vid != part.part.part_vid)
+                        && part.bucket_write_reservation.bucket_incarnation_generation != 0
+                        && self.topology.object_pg_for(&part.bucket, &part.key)
+                            == command.id().pg_id().get()
+                }
+                P::CommitDirectPutObject(commit) => {
+                    matches!(
+                        self.terminal_slot_work(),
+                        TerminalSlotWork::DirectPutPublication
+                            | TerminalSlotWork::StreamPutPublication
+                    ) && commit.stale_payload.as_ref().is_none_or(|reclaim| {
+                        let (bucket, key, generation) = match reclaim {
+                            ObjectPayloadReclaimCommand::Segments(root) => {
+                                (&root.bucket, &root.key, root.generation_id)
+                            }
+                            ObjectPayloadReclaimCommand::Multipart(root) => {
+                                (&root.bucket, &root.key, root.generation_id)
+                            }
+                        };
+                        commit.object.version_id.is_null()
+                            && bucket == &commit.object.bucket
+                            && key == &commit.object.key
+                            && generation != commit.object.generation_id
+                    }) && commit.object.layout == crate::ObjectLayout::Standard
+                        && commit
+                            .bucket_write_reservation
+                            .bucket_incarnation_generation
+                            != 0
+                        && command.bucket_write_reservation_subject_matches(
+                            &commit.bucket_write_reservation,
+                        )
+                        && self
+                            .topology
+                            .object_pg_for(&commit.object.bucket, &commit.object.key)
+                            == command.id().pg_id().get()
+                }
+                P::InsertDeleteMarker(marker) => {
+                    marker
+                        .bucket_write_reservation
+                        .bucket_incarnation_generation
+                        != 0
+                        && self.topology.object_pg_for(&marker.bucket, &marker.key)
+                            == command.id().pg_id().get()
+                        && marker.stale_payload.as_ref().is_none_or(|reclaim| {
+                            let (bucket, key) = match reclaim {
+                                ObjectPayloadReclaimCommand::Segments(root) => {
+                                    (&root.bucket, &root.key)
+                                }
+                                ObjectPayloadReclaimCommand::Multipart(root) => {
+                                    (&root.bucket, &root.key)
+                                }
+                            };
+                            marker.version_id.is_null()
+                                && bucket == &marker.bucket
+                                && key == &marker.key
+                        })
+                }
+                P::DeleteObjectVersion(delete) => {
+                    let covered_target = match (delete.mode, &delete.target) {
+                        (
+                            DeleteObjectVersionMode::Specific,
+                            DeleteObjectVersionTarget::DeleteMarker { .. },
+                        ) => true,
+                        (
+                            DeleteObjectVersionMode::Specific | DeleteObjectVersionMode::Current,
+                            DeleteObjectVersionTarget::Live {
+                                generation_id,
+                                layout: crate::ObjectLayout::Standard,
+                                payload: ObjectPayloadReclaimCommand::Segments(root),
+                            },
+                        ) => {
+                            root.generation_id == *generation_id
+                                && root.bucket == delete.bucket
+                                && root.key == delete.key
+                        }
+                        (
+                            DeleteObjectVersionMode::Specific | DeleteObjectVersionMode::Current,
+                            DeleteObjectVersionTarget::Live {
+                                generation_id,
+                                layout: crate::ObjectLayout::MultipartManifest { parts_count },
+                                payload: ObjectPayloadReclaimCommand::Multipart(root),
+                            },
+                        ) => {
+                            root.generation_id == *generation_id
+                                && root.bucket == delete.bucket
+                                && root.key == delete.key
+                                && root.parts.len() == parts_count.get() as usize
+                        }
+                        _ => false,
+                    };
+                    covered_target
+                        && delete
+                            .bucket_write_reservation
+                            .bucket_incarnation_generation
+                            != 0
+                        && self.topology.object_pg_for(&delete.bucket, &delete.key)
+                            == command.id().pg_id().get()
+                }
+                _ => false,
+            },
+            // The exact source tombstone and retained owner must come from the
+            // primary's checked pending snapshot, never from syntax alone.
+            Input::AbandonedPart(_) => true,
+        };
+        covered && self.permits_stream_introduction_contender(waiting)
+    }
+
     /// Covered command shapes only, not admission: proof-free stream aborts
     /// additionally require the retained-owner subject captured by pending
     /// inspection. Never infer transport coverage from quiescence or the
@@ -128,19 +324,13 @@ impl ContextualCommand {
             Input::Ordinary(command) => match command.payload() {
                 P::AbortMultipartUpload(abort) => {
                     self.terminal_slot_work() == TerminalSlotWork::MultipartAbort
-                        && command.bucket_write_reservation_subject_matches(&abort.bucket_write_reservation)
+                        && command.bucket_write_reservation_subject_matches(
+                            &abort.bucket_write_reservation,
+                        )
                 }
-                P::AbortStreamUpload(abort) => {
+                P::AbortStreamUpload(_) => {
                     self.terminal_slot_work() == TerminalSlotWork::StreamAbort
-                        && abort.has_consistent_segment_subjects()
-                        && abort.stream_create_bucket_write_reservation.as_ref().is_none_or(|proof|
-                            command.bucket_write_reservation_subject_matches(proof)
-                                && proof.matches_exact_mutation_subject(
-                                    command.id().cluster_epoch(),
-                                    &abort.bucket,
-                                    crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND,
-                                    Some(abort.key.as_str()),
-                                ))
+                        && Self::has_stream_introduction_abort_shape(command)
                 }
                 P::CommitMultipartObject(_) => {
                     self.terminal_slot_work() == TerminalSlotWork::MultipartCompletion

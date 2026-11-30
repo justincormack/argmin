@@ -5,7 +5,9 @@
 //! No independently supplied context, install callback or live selector exists.
 use super::*;
 use crate::node_runtime::payload_placement::PayloadPlacementInput;
-use crate::node_runtime::pg_store::{ParkedStreamIntroduction, PgStore, StreamIntroductionError};
+use crate::node_runtime::pg_store::{
+    CompletePendingRequest, ParkedStreamIntroduction, PgStore, StreamIntroductionError,
+};
 use crate::storage_rpc::StorageRpcPayloadError;
 use crate::storage_rpc::{
     complete_settled_prefix::topology_digest, complete_stream_introduction as wire,
@@ -133,7 +135,126 @@ fn capture_error(error: StreamIntroductionError) -> StorageRpcErrorResponse {
         },
     }
 }
+
+enum PreparationRejection {
+    Rpc(StorageRpcErrorResponse),
+    MissingUpload,
+}
+
+impl From<StorageRpcErrorResponse> for PreparationRejection {
+    fn from(error: StorageRpcErrorResponse) -> Self {
+        Self::Rpc(error)
+    }
+}
+
 impl StorageNodeConnectionHandler {
+    pub(super) fn staging_stream_introduction_contender_dispatch(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, StorageRpcPayloadError> {
+        #[cfg(test)]
+        if self.complete_log_operations {
+            let result = self.read_introduction_contender(session, admission, bytes);
+            return match result {
+                Ok(reply) => Ok(reply),
+                Err(error) => encode_storage_rpc_error_response(&error),
+            };
+        }
+        let _ = (session, admission, bytes);
+        encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::UnsupportedOperation,
+            message: "staging stream introduction contender is not activated".into(),
+        })
+    }
+
+    fn read_introduction_contender(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, StorageRpcErrorResponse> {
+        use crate::storage_rpc::complete_settled_prefix as request_wire;
+        let invalid = |error: StorageRpcPayloadError| StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::PayloadDecode,
+            message: error.to_string(),
+        };
+        let started = Instant::now();
+        let route_fence =
+            StorageNodeRouteFence::current(&self.config, self.current_route_map_lease());
+        let request = request_wire::decode_request(bytes).map_err(invalid)?;
+        self.validate_active_admission(admission, "stream introduction contender")?;
+        self.validate_pg_route(request.node, request.epoch, request.pg)?;
+        self.validate_primary_pg(request.pg, "stream introduction contender")?;
+        if request.topology != topology_digest(self.node.pg_topology()) {
+            return Err(StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::PayloadDecode,
+                message: "stream introduction contender topology".into(),
+            });
+        }
+        if !holds_original_primary(
+            self,
+            session,
+            StorageNodeMetadataCommandLockBinding {
+                pg_id: request.pg,
+                cluster_epoch: request.epoch,
+                authority: StorageNodeMetadataCommandLockAuthority::CurrentPrimary,
+            },
+        ) {
+            return Err(StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::MetadataCommandContention,
+                message: "stream introduction contender requires original held primary section"
+                    .into(),
+            });
+        }
+        let cutoff = request.deadline.portable_wall_valid_until_ms;
+        let fence = route_fence
+            .intersect_effect_fence(AdmittedRouteEffectFence::bind_portable(
+                request.epoch,
+                cutoff,
+                cutoff,
+            ))
+            .map_err(store_error_response)?;
+        let mut deadline = request.deadline.local_deadline().min(
+            started
+                .checked_add(storage_node_rpc_io_timeout(self.rpc_auth.as_deref()))
+                .unwrap_or(started),
+        );
+        if let Some(cutoff) = route_fence.local_valid_until_monotonic_ms {
+            deadline = deadline.min(
+                Instant::now()
+                    .checked_add(Duration::from_millis(
+                        cutoff.saturating_sub(crate::clock::monotonic_time_millis()),
+                    ))
+                    .unwrap_or(started),
+            );
+        }
+        let require = || {
+            fence.require_valid_for(request.epoch)?;
+            if Instant::now() >= deadline {
+                return Err(StoreError::OperationDeadlineExceeded {
+                    context: "stream introduction contender read",
+                });
+            }
+            Ok(())
+        };
+        require().map_err(store_error_response)?;
+        let scope = CompletePendingRequest::new(request.pg, request.epoch, self.node.pg_topology())
+            .map_err(invalid)?;
+        let pg = self
+            .node
+            .get_pg_until(request.pg.get(), deadline)
+            .map_err(store_error_response)?;
+        require().map_err(store_error_response)?;
+        let reply = super::complete_pending::complete_pending_response(
+            scope.read_stream_introduction_response(&pg, request.node),
+        )
+        .map_err(invalid)?;
+        require().map_err(store_error_response)?;
+        Ok(reply)
+    }
+
     fn park_stream_introduction(
         &self,
         session: &StorageNodeSession,
@@ -154,8 +275,40 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         admission: &StorageNodeRouteAdmissionPermit,
         request: StreamIntroductionCaptureRequest<'_>,
-        #[cfg(test)] mut hook: impl FnMut(&'static str),
+        #[cfg(test)] hook: impl FnMut(&'static str),
     ) -> Result<Vec<u8>, StorageRpcErrorResponse> {
+        self.capture_and_park_stream_introduction(
+            session,
+            admission,
+            request,
+            #[cfg(test)]
+            hook,
+        )
+        .map_err(|rejection| match rejection {
+            PreparationRejection::MissingUpload => StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::NotFound,
+                message: "requested multipart upload not in progress".into(),
+            },
+            PreparationRejection::Rpc(mut error) => {
+                // Reserve NotFound on the decision RPC for the exact upload
+                // observation, not missing PGs or other storage resources.
+                if matches!(request, StreamIntroductionCaptureRequest::Decision(_))
+                    && error.code == StorageRpcErrorCode::NotFound
+                {
+                    error.code = StorageRpcErrorCode::Internal;
+                }
+                error
+            }
+        })
+    }
+
+    fn capture_and_park_stream_introduction(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        request: StreamIntroductionCaptureRequest<'_>,
+        #[cfg(test)] mut hook: impl FnMut(&'static str),
+    ) -> Result<Vec<u8>, PreparationRejection> {
         let started = Instant::now();
         let route_fence =
             StorageNodeRouteFence::current(&self.config, self.current_route_map_lease());
@@ -167,7 +320,8 @@ impl StorageNodeConnectionHandler {
             return Err(StorageRpcErrorResponse {
                 code: StorageRpcErrorCode::PayloadDecode,
                 message: "stream introduction topology".into(),
-            });
+            }
+            .into());
         }
         let binding = StorageNodeMetadataCommandLockBinding {
             pg_id: route.pg,
@@ -178,7 +332,8 @@ impl StorageNodeConnectionHandler {
             return Err(StorageRpcErrorResponse {
                 code: StorageRpcErrorCode::MetadataCommandContention,
                 message: "stream introduction requires original held primary section".into(),
-            });
+            }
+            .into());
         }
         let held = session
             .metadata_command_guards
@@ -188,7 +343,8 @@ impl StorageNodeConnectionHandler {
             return Err(StorageRpcErrorResponse {
                 code: StorageRpcErrorCode::MetadataCommandContention,
                 message: "stream introduction preparation already claimed".into(),
-            });
+            }
+            .into());
         }
         let cutoff = route.deadline.portable_wall_valid_until_ms;
         let fence = route_fence
@@ -238,7 +394,23 @@ impl StorageNodeConnectionHandler {
                 #[cfg(test)]
                 &mut hook,
             )
-            .map_err(capture_error)?
+            .map_err(|error| {
+                if let (
+                    StreamIntroductionCaptureRequest::Decision(request),
+                    StreamIntroductionError::Metadata(crate::MetadataError::NoSuchUpload {
+                        upload_id,
+                    }),
+                ) = (request, &error)
+                {
+                    if matches!(&request.logical.target, crate::StreamUploadTarget::UploadPart {
+                        upload_id: requested, ..
+                    } if requested.as_str() == upload_id)
+                    {
+                        return PreparationRejection::MissingUpload;
+                    }
+                }
+                capture_error(error).into()
+            })?
         };
         #[cfg(test)]
         hook("before parking");

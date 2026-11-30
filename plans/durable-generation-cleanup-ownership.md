@@ -21803,6 +21803,659 @@ checks passed. Full workspace Nextest with `--no-fail-fast` passed all
 the accumulated mixed slice, not live frontend or remote-primary introduction
 contender activation.
 
+#### Remote-primary stream-introduction contender capture
+
+A waiting streamed PUT or UploadPart can now capture one occupied,
+current-epoch pending command through its held Unix/TLS primary section. The
+non-cloneable holder keeps the original request scope, admitted route, exact
+client/session, command evidence and intersected work/route cutoff together.
+The operation charges the existing contender attempt budget, checks authority
+before transport and again after decoding, and does not claim the request's
+creation reservation. It uses the existing pending-envelope RPC without
+changing the wire format.
+
+The epoch-scoped read can hide a historical slot. This API therefore rejects
+an empty reply and does not offer a clear-slot or preparation handoff. Nor
+does it turn a decoded response into the retained-subject evidence needed to
+drain. Remote-primary drain admission, marker/apply/release/retirement and
+winner reinspection are the next slices; live selection remains gated.
+
+Five focused tests passed in 4.238s (Nextest
+`6166f3c0-2a5c-4ed3-86e9-726e89eb6e1a`), covering exact pending bytes,
+non-cloneability, crossed authority before RPC, closed-session rejection,
+empty replies, work-cutoff enforcement and unchanged member and reservation
+state. Formatting, strict Clippy, storage boundary and diff checks passed.
+The full workspace suite was not rerun for this capture slice.
+
+#### Remote-primary described creation contender drain
+
+The waiting introduction can consume its remote capture into one described
+stream-creation drain. Admission checks an independent waiting reservation and
+the exact non-primary Unix/TLS client set. Other command families remain gated
+even when their pending bytes can be captured. The fanout holder uses the same
+admitted cohort and cutoff, publishes on the held primary, and applies witness
+first, primary second and remaining members in deterministic order. Retry
+owns the failed phase and original connections, skipping confirmed work.
+
+Streamed PUT keeps its creation proof for the session; UploadPart releases
+only the contender's creation proof before custody-checked retirement. Success
+returns only bounded fresh decision preparation, under the same held session
+and original portable/monotonic cutoff. The existing receiver checks the settled
+prefix before invoking the callback; the waiting request may not bypass that
+handoff or capture a successor. No wire or format change, checkpoint-transfer
+dependency, or live selector is introduced.
+
+Nine focused tests passed in 18.499s (Nextest
+`0367d3f4-3f34-4cc0-81a4-7e8b4cf0f385`). Eight creation schedules cover both
+waiting operations, Unix/TLS and a remote witness or later replica, including a
+missing-client rejection and interruption after confirmed application/release.
+The valid unrelated-family rejection, earlier capture checks and existing
+decision regressions also pass. Formatting, strict Clippy, storage boundary
+and diff checks passed. The full workspace suite was not rerun. Broader
+remote-primary contender families and additional fault schedules remain gated.
+
+#### Remote-primary described append contender drain
+
+The same remote-primary drain now admits described streamed PUT and UploadPart
+append. It keeps the original session, deadline and replica cohort through
+publication, apply, and custody-checked retirement. Append performs no
+reservation release: its selected segment reference, successor window and
+creation-proof state must survive on every member. The waiting request still
+must reinspect on the original primary session and cannot capture a second
+contender. Other families remain gated; no wire-format change, additional
+transaction, or production selector is introduced.
+
+The Unix/TLS matrix exercises same-object and unrelated same-PG waiters, exact
+session collisions, and same-upload same-part and different-part waiters.
+It checks exact owner and segment state across a lost replica-apply reply
+and a malformed retirement confirmation, preservation of shard files and
+acknowledgements, authenticated payload readback, and no changes to waiting
+custody during reinspection.
+
+Nine focused tests passed in 41.519s (Nextest
+`90c96916-8a2d-412c-9c2b-9b354134593b`), including 96 remote append
+schedules and the prior capture, creation and mixed-primary append
+regressions. Formatting, strict Clippy, storage boundary and diff checks
+passed. The full workspace suite was not rerun for this slice.
+
+#### Remote-primary object-version reservation contender drain
+
+Admit ordinary `ReserveObjectVersion` on the existing remote-primary drain.
+The object key must map to the command PG under the admitted topology, using
+the same check as application. This command releases no bucket proof and
+transfers no payload custody. The retained command, primary session, deadline
+and one-contender reinspection requirement are unchanged. This does not admit
+other ordinary commands or activate live selection.
+
+The Unix/TLS matrix covers streamed PUT and UploadPart waiters, same-key and
+unrelated same-PG subjects independently of remote witness placement, and
+ambiguous marker and replica-apply replies. It checks the exact version counter
+and applied prefix on every member before and after retry, with no waiting
+reservation, upload, session or staging-owner mutation. A crossed-PG
+reservation and a valid multipart initiation are rejected before publication.
+
+All 14 focused tests passed in 46.728s (Nextest
+`d24ab7d6-2602-4b08-ba8d-cb73f0061002`), including 48 remote version
+schedules, both negative admissions, and the crossed-placement application,
+mixed version, remote creation and remote append regressions. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full workspace
+suite was not rerun.
+
+#### Remote-primary multipart initiation contender drain
+
+The remote-primary drain also admits ordinary `CreateMultipartUpload`. It
+shares the object-PG placement check and reservation-only classification with
+the mixed path: the proof must match the exact initiation subject, and even a
+renewed proof with the waiting request's identity is ineligible. After all
+members apply the exact upload, the terminal holder releases only the
+contender's proof, retires the slot, and permits one fresh waiting decision on
+the original session and cutoff. Other ordinary families and production
+selection remain gated.
+
+The Unix/TLS matrix independently crosses same-key and unrelated same-PG
+subjects, remote witness and later replica, and streamed PUT and UploadPart
+waiters. It verifies exact applied upload records and unchanged waiting
+uploads, reservations, sessions and staging owners, including lost replica
+application and lost release acknowledgement. A proof crossed to another
+key on the same PG is rejected before publication.
+
+All 12 focused tests passed in 22.712s (Nextest
+`5322fa08-3001-4f44-8d15-afcbdd220242`), including 48 remote initiation
+schedules, crossed-proof rejection on both transports, and the mixed
+initiation and remote version admission regressions. Formatting, strict
+Clippy, storage boundary and diff checks passed. The full workspace suite
+was not rerun.
+
+#### Remote-primary object metadata contender drain
+
+Ordinary `PutObjectMetadata` now uses the remote-primary reservation-only
+path. It must match the command PG and exact reservation subject; a proof
+shared with the waiter, including a renewed proof, is not eligible. The
+drain releases only the contender's reservation after cohort application,
+retires the slot and requires a fresh decision on the original session and
+deadline. Delete markers and other unvalidated families remain gated.
+
+The remote and mixed tests share the metadata update fixture. The remote
+matrix checks empty objects, encrypted standard objects after a lost apply
+reply, and encrypted multipart objects after an unconfirmed release. Both
+waiting operations, Unix/TLS, witness/later replica, and same-key/unrelated
+same-PG subjects are covered. Tests compare exact metadata on every member
+and verify preservation of the payload and waiting custody. A same-key PUT
+sees the updated record; an unrelated PUT or UploadPart does not adopt it.
+
+All 27 focused tests passed in 42.256s (Nextest
+`3fe01af4-f823-4721-aa78-add06bed18ac`), including 48 remote metadata
+schedules, crossed-proof and crossed-PG rejection, the uncovered numbered
+marker canary, and remote initiation and mixed metadata regressions.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full workspace suite was not rerun; live selection remains gated.
+
+#### Remote-primary non-displacing numbered delete markers
+
+Remote-primary stream introduction can drain a numbered `InsertDeleteMarker`
+only when it carries no reclaim payload, maps to the command PG, and has an
+incarnation-bound reservation for the exact marker subject that the waiting
+request does not own. This slice kept null markers and payload-displacing
+cases gated; the next slice below opens only non-displacing null markers.
+The original primary session and cutoff cover application to the cohort,
+release of the contender's reservation, retirement and winner reinspection.
+
+The Unix/TLS matrix covers empty keys, encrypted standard payload after a
+lost apply reply, and encrypted multipart payload after an unconfirmed
+release. It checks exact marker publication and write sequence, the old
+version's noncurrent timestamp, preservation of shard and owner evidence,
+and absence of reclaim for the retained generation. A same-key PUT sees
+the new marker; unrelated PUT and UploadPart decisions stay on their own
+subjects. Negative cases pin crossed placement, null-marker exclusion, and
+both standard and multipart reclaim exclusions. The dedicated null-marker
+test installs a valid pending command with its own durable reservation.
+With the real waiting reservation and exact replica clients, the null form
+is mixed-eligible and its otherwise identical numbered form is
+remote-eligible. The remote drain rejects the captured null form without
+another RPC or changes to the slot, cohort, or reservations.
+
+All 34 focused tests passed in 85.928s (Nextest
+`fa9060c2-271c-49a3-82f7-2a9ddb9e608c`), including 48 remote numbered
+marker schedules and the mixed marker, remote metadata and admission
+regressions. Six existing mixed numbered-marker deletion tests crossed the
+slow threshold and completed. Formatting, strict Clippy, storage boundary
+and diff checks passed. The full workspace suite was not rerun.
+
+The dedicated null-marker check and both positive controls passed in 16.429s
+(Nextest `f01f8bc8-7b94-4e5d-8dd0-098e3d41706d`): mixed null-marker
+publication, remote numbered-marker publication, and remote null-marker
+rejection for PUT and UploadPart over both Unix and TLS.
+
+#### Remote-primary non-displacing null delete markers
+
+The remote-primary marker gate now also admits null markers with no reclaim
+payload. Placement, incarnation and independent reservation checks still
+apply. Replica application validates the actual null-version target: it may
+be absent or a delete marker, but a live null version requires its exact
+reclaim payload. This slice kept reclaim-bearing markers and version deletion
+gated; the next slice opens only the former.
+
+The same held-session drain covers empty keys, null-marker replacement, and
+insertion over retained numbered standard or multipart payloads. The
+Unix/TLS tests check the exact marker and write sequence, the previous
+numbered version's noncurrent timestamp and readable payload, absence of
+reclaim, and unchanged waiting custody across a lost apply or release reply.
+That slice's exclusion canary checked exact reclaim-bearing null markers in
+both layouts: local pending evidence passed mixed admission, but remote
+admission rejected the captured command before another RPC or mutation.
+
+All 12 focused tests passed in 31.349s (Nextest
+`882058e8-a77d-4c59-8a76-ef470aad5edf`), including 64 remote null-marker
+publication schedules and eight reclaim-bearing rejection schedules. The
+mixed null-marker, remote numbered-marker, and version admission controls
+also passed. Formatting, strict Clippy, storage boundary and diff checks
+passed. The full workspace suite was not rerun; live selection remains gated.
+
+#### Remote-primary reclaim-bearing null delete markers
+
+Remote-primary stream introduction now admits a null marker with a reclaim
+record for the same bucket and key. Numbered markers carrying reclaim,
+crossed reclaim subjects, and version deletion remain gated. Replica apply
+checks the reclaim manifest against the durable old null version and
+atomically transfers its owner references. The primary's retirement check
+uses the exact applied command and retained reclaim custody; the drain
+does not delete shard files or acknowledgements.
+
+The Unix/TLS matrix checks both payload layouts, same and unrelated same-PG
+keys, both waiting operations, and a remote witness or later replica.
+Interrupted apply checks which replicas have transferred custody; interrupted
+release and retirement check exact reclaim and continued physical protection.
+Retry reconfirms only unfinished phases, and a malformed retirement reply
+does not cause another durable mutation. The former exclusion canary now
+crosses only the reclaim key to another same-PG subject in each layout:
+admission rejects before any further RPC or mutation.
+
+All 15 focused tests passed in 37.610s (Nextest
+`7e9296ed-c092-4cf5-99dc-cf25296f6a0a`), including 64 reclaim-transfer
+schedules, eight crossed-reclaim rejections, and the non-displacing marker
+controls. Formatting, strict Clippy, storage boundary and diff checks passed.
+The full workspace suite was not rerun; production selection remains gated.
+
+#### Remote-primary specific-version delete-marker removal
+
+The remote-primary drain now admits `DeleteObjectVersion` only in Specific
+mode with a delete-marker target, matching object PG, and an independent
+incarnation-bound reservation. Replica apply checks the exact version and
+write sequence. Removing the marker introduces no reclaim work. Current-mode
+marker commands and live-version deletion remain gated.
+
+The tests remove both null and numbered markers, covering a key with no
+remaining version, a current marker that reveals retained encrypted standard
+or multipart payload, and a noncurrent marker below a newer live object or
+marker. Both waiting operations run over Unix and TLS, with same-key and
+unrelated same-PG subjects. Lost apply, release, and retirement replies
+preserve the expected per-replica visibility and waiting custody. Valid
+live-version commands in both deletion modes are rejected at remote admission
+without mutation. A separate regression targets an existing null or numbered
+delete marker in Current mode with the corresponding durable reservation.
+The Specific-mode control is eligible, but remote admission rejects the
+Current-mode command without another RPC, a pending-slot or replica change,
+or release of either reservation.
+
+All eight focused tests passed in 28.678s (Nextest
+`6ce307f5-5198-4849-afe3-2a1e1366f529`), including 80 marker-removal
+schedules, both live-deletion exclusions, and prior admission and reclaim
+retirement controls. Formatting, strict Clippy, storage boundary and diff
+checks passed. The full workspace suite was not rerun; live selection stays
+gated.
+
+The dedicated Current-mode marker regression passed for null and numbered
+targets over Unix and TLS. All eight focused tests passed in 27.579s
+(Nextest `10557552-7423-4ccc-8242-470489645bbc`); formatting, strict Clippy,
+storage boundary and diff checks passed.
+
+#### Remote-primary specific numbered standard-object deletion
+
+The remote-primary drain also admits Specific deletion of a numbered
+standard live version with a segment reclaim record matching the target
+bucket, key and generation. This slice kept current-mode, null-version and
+multipart live deletions gated. Replica application checks the actual manifest and
+moves the retained payload owner to reclaim; slot retirement still checks
+the exact durable handoff. The drain does not remove shards or acknowledgements.
+
+The Unix/TLS matrix covers the selected version while current, below a
+newer live version, and below a newer marker, with same-key and unrelated
+same-PG subjects. It checks the preimage and exact owner on every member,
+then verifies partial application, lost release and retirement reconfirmation.
+Negative cases exercise the gated live-deletion shapes and independently
+cross the reclaim bucket, key and generation.
+
+All 12 focused tests passed in 30.980s (Nextest
+`a34edd88-a976-4a8e-9d3d-296ae7128dcd`), including 48 numbered deletion
+schedules, the live-deletion exclusions and reclaim-subject checks,
+and the prior marker-removal and version admission controls. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full workspace
+suite was not rerun; live selection remains gated.
+
+#### Remote-primary specific numbered multipart-object deletion
+
+Specific deletion of a numbered multipart live version uses the same remote
+drain and retirement path as standard deletion. Admission additionally
+requires a multipart reclaim manifest whose part count matches the command's
+layout, as well as exact bucket, key and generation. This slice kept
+current-mode and null-version live deletions gated.
+
+The Unix/TLS tests exercise deletion of the current numbered version and of
+an older version below a newer live object or marker. They verify the exact
+part and segment reclaim records and retained owners on every member,
+including after lost apply, release and retirement replies. Shard files and
+acknowledgements remain intact. A whole-version query ensures no committed
+multipart segment row survives deletion even under an unlisted part
+number. Crossed bucket, key, generation and part count are rejected.
+
+All eight remote-focused tests passed in 30.538s (Nextest
+`e7c02353-f15c-4dfb-884b-2696b066fa42`), including 48 multipart deletion
+schedules, standard deletion and the live-deletion exclusions. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full workspace
+suite was not rerun; live selection remains gated.
+The mixed numbered multipart custody control passed in 28.907s
+(Nextest `58d147c2-bc26-45d8-91f3-262aac59f6eb`) with the same
+whole-version segment assertion.
+
+#### Remote-primary specific null-version live deletion
+
+Specific live-version deletion now also accepts a null version with the same
+layout-specific reclaim subject checks as numbered versions. This slice kept
+Current-mode live deletion gated, regardless of version or layout. Replica apply
+binds the exact version and transfers its payload owners to reclaim; the
+drain retains physical files and acknowledgements.
+
+The Unix/TLS matrix covers both layouts, with the null version current or
+below a newer live version or marker. It checks each replica before and
+after transfer, including lost apply, release and retirement replies.
+Reinspection sees the newer version unchanged for noncurrent deletion.
+Current-mode exclusions use real live targets for both version forms and
+both layouts.
+
+All 14 focused tests passed in 40.288s (Nextest
+`dc6fd667-2588-4d00-974c-b910e0070fc8`), including 96 null-version deletion
+schedules, numbered controls, and the Current-mode exclusions. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full workspace
+suite was not rerun; live selection remains gated.
+
+#### Remote-primary Current-mode live deletion
+
+Current-mode live deletion now uses the same remote reclaim handoff for
+standard and multipart targets, with either version form. Admission checks
+the exact reclaim subject and layout. Replica application must additionally
+prove that the named live version is still current before applying any
+mutation. Current-mode delete-marker targets remain ineligible.
+
+The Unix/TLS cases exercise null and numbered versions of both layouts on
+the actual remote primary and cohort, including interrupted apply, release
+and retirement. The tests pin each member's current preimage and exact
+reclaim transfer, unchanged files and acknowledgements, and waiting
+reinspection. Matching commands with only the reclaim layout crossed are
+rejected before publication. The storage apply control checks rejection
+without mutation when Current mode names a noncurrent target.
+
+All eight focused tests passed in 27.431s (Nextest
+`be0c1f3f-7ded-4fca-bdbf-1face57edf7e`), including 64 Current-mode
+deletion schedules and the marker, layout, reclaim subject and noncurrent
+controls. Formatting, strict Clippy, storage boundary and diff checks
+passed. The full workspace suite was not rerun; live selection remains gated.
+
+#### Remote-primary non-displacing Direct PUT publication
+
+The remote-primary drain admits ordinary `CommitDirectPutObject` only for
+the standalone Direct PUT lineage, standard layout, an exact PG and
+incarnation-bound proof, and no displaced payload. This slice kept streamed
+PUT publication and Direct PUT overwrites gated. It uses the existing terminal
+application, proof release, and custody-checked retirement on the original
+primary section and cutoff.
+
+The Unix/TLS matrix covers null and numbered publication, both waiting
+operations, same-key and unrelated same-PG requests, and a remote witness
+or later replica. After interrupted apply, release, or retirement, it checks
+the exact object, segment manifest, owner, shard files and acknowledgements.
+Only the contender's reservation is released; the waiting PUT sees the
+committed value only for its own key. Valid Direct PUT overwrites over
+standard and multipart payloads, and (at that stage) a valid streamed publication, were
+rejected before another RPC or mutation.
+
+All six focused tests passed in 21.402s (Nextest
+`4f25e07a-0b9b-4ead-8d90-c4559c8c0612`), including 48 remote publication
+schedules, independent proof and PG mismatch controls, and the mixed
+Direct PUT control. Formatting, strict Clippy, storage boundary and diff
+checks passed. The full workspace suite was not rerun; live selection
+remains gated.
+
+#### Remote-primary non-displacing streamed PUT publication
+
+Remote drain admission now also recognizes the streamed PUT lineage of
+`CommitDirectPutObject`, with the same exact proof and placement checks and
+no displaced payload. This slice kept Direct and streamed overwrites over
+standard or multipart payloads gated. Replica apply consumes the exact stream
+session and staged segment rows while transferring the retained owner's
+references to the committed object. The drain releases only the creation
+proof once the cohort has applied and retires under the original session
+and cutoff.
+
+The null and numbered Unix/TLS cases check the exact published object,
+segment rows, owner, shard files and acknowledgements, including after lost
+apply, release or retirement feedback. PUT reinspection sees the result
+only for the matching key; independent UploadPart waiters are unchanged.
+An exact-session waiter cannot adopt the completed attempt and must be
+rejected before its decision callback or any durable change.
+
+All nine focused tests passed in 24.456s (Nextest
+`65e22924-809f-444b-9129-a35017bc2f83`), including 48 streamed publication
+schedules, four exact-session cases, the four overwrite exclusions, and
+the Direct PUT controls. Formatting, strict Clippy, storage boundary and
+diff checks passed. The full workspace suite was not rerun; production
+selection stays gated.
+
+#### Remote-primary Direct and streamed PUT overwrite publication
+
+Remote admission now accepts a reclaim-bearing standard publication in
+either PUT lineage only for a null version. Its reclaim record must name the
+same bucket and key and a different generation. Exact validation against the
+old object's manifest and retained owner remains transactional at replica
+apply. Retirement verifies both the published successor and the independent
+reclaim handoff. No physical deletion is performed by the drain.
+
+The Unix/TLS matrix covers Direct and streamed PUT replacing both standard
+and multipart payloads, with same-key and unrelated same-PG PUT and
+UploadPart waiters. The tests check each replica's exact preimage and
+successor, retained reclaim owners, shard files and acknowledgements across
+lost apply, release and retirement replies. A waiter reusing the completed
+stream session also remains ineligible. Crossed reclaim bucket, key,
+generation and numbered-version claims fail admission; the new generation
+cannot be substituted for the reclaimed one even with exact replica clients.
+
+The multipart overwrite cases exposed a cold prefix at remote decision
+preparation after successful retirement. The remote decision RPC now uses
+the existing bounded, read-only prefix validator on
+`ValidationRequired`, then retries the settled-prefix inspection under
+the original receiver-local fence and portable cutoff. The low-level
+inspection and exact preparation still do not validate implicitly, and
+no wire format changes. A cold valid prefix can serve fresh facts; a
+changed materialized digest rejects before callback without repairing
+durable state.
+
+All 29 focused tests passed in 41.595s (Nextest
+`2ac89528-d584-4e63-b162-66a097abd2ab`), including 64 overwrite schedules,
+four exact-session cases, malformed reclaim controls, the remote cold-prefix
+regression, and the existing decision and prefix-work-budget tests.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full workspace suite was not rerun; live selection remains gated.
+
+#### Remote-primary first UploadPart publication
+
+The remote drain now admits ordinary `CommitStreamPart` only for first
+publication: generation zero, no prior part or displaced segments, exact
+upload/part/proof subject, matching object PG, and an incarnation-bound
+reservation.
+This slice kept part replacement and multipart completion gated. Replica apply
+consumes the staged session and transfers the exact references to the
+published part; the drain releases only the finalization reservation and
+checks retained custody before retiring the slot.
+
+Unix/TLS cases cover an encrypted part and an empty part, independent PUT
+and UploadPart waiters, and same-upload waiters for the same or a different
+part. The other part remains absent, the original independent upload is
+unchanged, and the exact completed session cannot be adopted. Lost apply,
+release, and retirement feedback preserve per-replica custody and the
+waiting reservation. Valid replacement and completion commands are
+rejected before another RPC or mutation.
+
+All nine focused tests passed in 20.132s (Nextest
+`7c69e457-c39c-4052-87d4-fb8517587ceb`), including 44 first-publication
+schedules, two coherent gated-family controls, and the mixed and streamed
+session regressions. Formatting, strict Clippy, storage boundary and diff
+checks passed. The full workspace suite was not rerun; live selection
+remains gated.
+
+#### Remote-primary UploadPart replacement
+
+The remote drain now also admits `CommitStreamPart` replacements with an
+exact next logical generation and a distinct physical part VID. The same
+placement and proof checks apply. Replica apply validates the old part and
+its complete displaced manifest, publishes the new part, and leaves the old
+owner in published-unreferenced retirement. The drain releases only the
+contender's finalization proof and verifies both owners before retiring the
+pending slot. This slice initially kept multipart completion gated.
+
+The Unix/TLS cases cover encrypted and empty successors and independent,
+same-part, different-part, and exact-session waiters. Across interrupted
+apply, release, and retirement they check the exact selected part and
+retained custody, and preserve both old and new shard/acknowledgement state.
+Reusing the old physical VID is rejected before further RPC or mutation.
+The initial completion exclusion is narrowed by the next slice.
+
+All 12 focused tests passed in 25.491s (Nextest
+`577f7117-d6f8-4448-8f45-92821ba2e044`), including 44 replacement
+schedules, two admission controls, first-publication regressions, and the
+mixed replacement control. Formatting, strict Clippy, storage boundary
+and diff checks passed. The full workspace suite was not rerun; live
+selection remains gated.
+
+#### Remote-primary non-displacing multipart completion
+
+The remote drain admits an ordinary `CommitMultipartObject` with no displaced
+object, an exact placement and completion reservation subject, and matching
+multipart manifest cardinality. It uses the existing replica apply and
+retirement custody checks for the selected, omitted, and unfinished payloads.
+It releases the contender's completion reservation, not the waiting request's
+creation reservation. This slice initially kept displacing completions gated.
+
+After retirement, an independent waiter sees the new current object or its
+own unchanged upload. A waiter on the completed upload receives typed
+`NoSuchUpload` for that request's upload ID without executing its decision
+callback or acquiring introduction custody. The authenticated decision RPC
+reserves its existing `NotFound` status for that exact metadata observation;
+other storage-level not-found errors cannot become a missing-upload outcome.
+No RPC grammar or production selector changes in this slice.
+
+All nine focused tests passed in 29.525s (Nextest
+`8970c0f0-89f4-4eb0-98da-370b2ab126d9`). The completion matrix covers 32
+Unix/TLS schedules, varying the remote replica role, same-key versus other
+same-PG independent requests, and same-upload requests for selected, omitted,
+unfinished and never-created parts. It checks all five replicas' payload
+and reservation custody across lost apply, release and retirement replies.
+Formatting, strict Clippy, storage boundary and diff checks passed. The full
+workspace suite was not rerun.
+
+#### Remote-primary multipart completion overwrites
+
+The remote-primary drain also admits a null-version completion that displaces
+a standard or multipart payload. The command must bind the reclaim root to
+the same bucket and key, a distinct generation, and the completion's
+publication timestamp. Replica apply still validates the exact old manifest
+and transfers its retained owners to reclaim. The primary verifies that
+handoff before retiring the pending slot; neither application nor retirement
+deletes displaced shard files or acknowledgements.
+
+The Unix/TLS matrix checks both layouts on all five replicas, including lost
+apply, release, and retirement replies, independent waiters, and typed
+`NoSuchUpload` for same-upload waiters. It also changes the durable reclaim
+timestamp after apply and release: retirement must fail without clearing the
+slot, and after restoration the retry must perform only retirement. A crossed
+timestamp in the pending command is rejected before further transport or
+mutation. Production selection is unchanged.
+
+All seven focused tests passed in 52.543s (Nextest
+`4703f01b-a93b-416b-bbbd-fcb63c81aa7e`), including 48 overwrite schedules
+plus the non-displacing and pre-transport rejection regressions. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full workspace
+suite was not rerun.
+
+#### Remote-primary whole-upload multipart abort
+
+The remote-primary stream-introduction drain admits an ordinary
+`AbortMultipartUpload` only with the exact abort reservation subject, matching
+upload/cleanup subject, nonzero bucket incarnation, and correct object PG.
+Replica apply removes the aborted upload's active manifest and sessions but
+retains exact cleanup owners, ciphertext, and acknowledgements. Terminal
+release and slot retirement affect the abort command's custody, not the
+waiting request's creation reservation. This slice initially kept ordinary
+stream abort and source-bound abandonment gated.
+
+The Unix/TLS matrix covers zero-byte and populated parts with both remote
+replica roles. It checks all five replicas across lost apply, reservation
+release, and slot-retirement replies. Independent waiters see unchanged
+request facts; same-upload waiters for either part receive typed
+`NoSuchUpload` for the requested upload without running the decision callback.
+Crossed authority is rejected, including an installed wrong-operation
+specimen that cannot proceed to further transport or mutation. Production
+selection is unchanged.
+
+All nine focused tests passed in 58.558s (Nextest
+`9c237792-0a30-47e8-8412-a855e4806770`), including 40 whole-upload abort
+schedules, crossed-authority checks, and remote completion regressions.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full workspace suite was not rerun.
+
+#### Remote-primary ordinary stream abort
+
+Stream introduction now inspects the current pending slot over a dedicated
+authenticated operation on the original held primary connection. It replaces
+the generic pending read for this use; it adds no second query. Only this reply
+can satisfy remote abort admission. The receiver binds the exact retained
+owner, target and creation-proof responsibility in one pending snapshot, even
+when the abort has no staged segments. A proof-free streamed-PUT abort cannot
+masquerade as an UploadPart abort. The sender also checks command shape,
+placement and independence from its own request proof before publication.
+
+An ordinary streamed-PUT abort releases its exact creation proof; an
+UploadPart stream abort releases no bucket proof and leaves the multipart
+upload, non-targeted attempts and committed parts intact. Both retain closed
+owners, shard bytes and acknowledgements for autonomous cleanup rather than
+deleting them during terminal retirement. Reinspection cannot revive the
+aborted attempt. This slice initially kept source-bound abandonment gated.
+Live production selection remains gated. RPC V37 kind 200 has append-only
+framing evidence; no existing grammar or durable format changed.
+
+All 16 focused tests passed in 53.491s (Nextest
+`1906ea25-f30b-4ecf-a3ab-cbe0403ea895`). They cover 16 Unix/TLS ordinary
+abort schedules across both replica roles, empty and populated manifests,
+lost apply/release/retirement replies, and exact-session reinspection.
+The two missing-proof regressions reject before publication with unchanged
+durable state. Capture, append, whole-upload abort, authorization, framing,
+formatting, strict Clippy, storage boundary and diff checks passed. The full
+workspace suite was not rerun.
+
+#### Remote-primary source-bound UploadPart abandonment
+
+The same authenticated stream-introduction inspection now admits the
+source-bearing context only after validating the exact abandoned source and
+the retained owner in the primary's pending snapshot. Plain pending bytes
+still cannot authorize this path. Admission requires independent waiting
+custody, including when the finalizer proof has a renewed lease deadline.
+
+The driver retains the original held session and cutoff through marker,
+witness-first replica apply, exact finalization-proof release and retirement.
+It releases the retained abandoned source's proof, never a generic
+stream-abort creation proof or the waiting request's reservation. Confirmed
+steps are skipped after interruption. The retained owner and its physical
+payload remain protected, including selected, displaced, completed and reclaim
+destinations. Fresh decision preparation cannot adopt the closed attempt; a
+waiter on a completed MPU receives the exact `NoSuchUpload`. No wire or durable
+format changed, and production selection remains disabled.
+
+Nine focused tests passed in 30.757s (Nextest
+`9e1c9744-e873-4eb5-a476-d924f4a2109f`). The 36 Unix/TLS finalizer schedules
+cover both remote replica roles and interruptions at marker, application,
+release and retirement. Missing tombstone and crossed-owner cases reject
+before publication. Crossed retained finalization custody rejects at retirement
+without durable effects; restoring the exact proof permits a retirement-only
+retry. The full workspace suite was not rerun.
+
+#### Remote-primary contender-to-waiter handoff
+
+The remote-primary family inventory now covers the same stream-introduction
+contenders as the mixed path. This slice exercises accepting, rather than
+declining, the fresh decision after contender retirement. A waiting streamed
+PUT observes the newly published multipart overwrite. A waiting UploadPart on
+the same upload but a different part can proceed after part replacement.
+
+Both continue on the original held primary session through their own
+installation, witness-first apply, creation-proof handling, slot retirement,
+window confirmation and first allocation. The cutoff can shorten but cannot
+renew. The tests lose the contender's retirement reply and then the waiting
+command's witness apply reply. Retry must not re-run the decision callback or
+repeat confirmed contender work. All five replicas must preserve the
+contender's payload/reclaim evidence and retain the exact new waiting owner
+with the operation-specific creation-proof responsibility.
+
+This is candidate handoff coverage, not the outer production request loop.
+No production selector, RPC grammar, or durable format changed.
+
+All 11 focused tests passed in 19.151s (Nextest
+`186faca9-a118-4209-9aa0-787f17397fdf`), including four Unix/TLS positive
+handoff schedules and the capture, creation drain and decision regressions.
+Formatting, strict Clippy, storage boundary and diff checks passed.
+
+Full workspace Nextest with `--no-fail-fast` passed all **12,273 tests** in
+**2,970.446s** (180 slow, six skipped; run
+`71afb860-afa5-496d-9cbe-13abee78078b`). This closes validation for the
+remote-primary contender slice, not production request-loop activation.
+
 Initial source-bound contender validation: all 27 selected finalizer,
 source-context and ordinary-abort tests passed in 53.610s (Nextest
 `50749419-43c3-4e3a-b961-1ab939307372`), including the new eight-case matrix.

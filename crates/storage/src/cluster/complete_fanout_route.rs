@@ -123,6 +123,26 @@ impl StagingPayloadEncoder<'_> {
 }
 
 impl<'a> CompleteFanoutRoute<'a> {
+    /// An owning fanout view of the same current route, without refreshing
+    /// admission or recomputing its captured cutoff.
+    pub(crate) fn current_contender_cohort(&self) -> Result<Self, StoreError> {
+        self.require_valid()?;
+        if !matches!(self.subject, FanoutSubject::Current) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "contender cohort requires current primary admission",
+            });
+        }
+        Ok(Self {
+            admission: self.admission,
+            pg_id: self.pg_id,
+            primary: self.primary,
+            peers: self.peers.clone(),
+            fence: self.fence,
+            cutoff: self.cutoff,
+            subject: FanoutSubject::Current,
+        })
+    }
+
     /// Retain the existing budget, not only its cutoff. Consuming encrypted
     /// custody carries it through every preparation/installation retry.
     pub(crate) fn begin_direct_put_terminal_work(

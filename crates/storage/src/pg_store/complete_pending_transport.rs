@@ -105,6 +105,7 @@ pub(in crate::node_runtime) struct CompletePendingEvidence {
     topology: PgTopology,
     pending: Option<(ContextualCommand, bool)>,
     mixed_subject: Option<payload_staging::RetainedMixedContenderSubject>,
+    remote_introduction_inspected: bool,
     publication_deadline: PublicationDeadline,
 }
 
@@ -120,6 +121,22 @@ struct CapturedPublicationDeadline {
 }
 
 impl CompletePendingEvidence {
+    pub(in crate::node_runtime::pg_store) fn require_remote_stream_introduction_contender(
+        &self,
+        proof: &crate::metadata_command::BucketWriteReservationProof,
+    ) -> Result<(), StoreError> {
+        if !self.pending.as_ref().is_some_and(|(context, _)| {
+            (!context.requires_stream_introduction_retained_subject()
+                || self.remote_introduction_inspected)
+                && context.permits_remote_stream_introduction_contender(proof)
+        }) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "remote stream introduction contender requires a covered family with matching placement and independent custody",
+            });
+        }
+        Ok(())
+    }
+
     pub(in crate::node_runtime::pg_store) fn require_mixed_stream_introduction_contender(
         &self,
         proof: &crate::metadata_command::BucketWriteReservationProof,
@@ -237,6 +254,21 @@ fn invalid(reason: &'static str) -> StorageRpcPayloadError {
 }
 
 impl<'a> CompletePendingRequest<'a> {
+    pub(in crate::node_runtime) fn encode_stream_introduction_request(
+        &self,
+        node: NodeId,
+        deadline: StorageRpcOperationDeadline,
+    ) -> Vec<u8> {
+        use crate::storage_rpc::complete_settled_prefix as route;
+        route::encode_request(route::Request {
+            node,
+            epoch: self.epoch,
+            pg: self.pg_id,
+            deadline,
+            topology: route::topology_digest(self.topology),
+        })
+    }
+
     pub(in crate::node_runtime) fn new(
         pg_id: PgId,
         epoch: ClusterEpoch,
@@ -316,6 +348,32 @@ impl<'a> CompletePendingRequest<'a> {
         node_id: u32,
     ) -> Result<Vec<u8>, CompletePendingInspectionError> {
         let evidence = self.read(pg, node_id)?;
+        Self::encode_evidence(&evidence)
+    }
+
+    pub(in crate::node_runtime) fn read_stream_introduction_response(
+        &self,
+        pg: &PgStore,
+        node_id: NodeId,
+    ) -> Result<Vec<u8>, CompletePendingInspectionError> {
+        let evidence = self.read_current_slot(pg, node_id)?;
+        if evidence
+            .pending
+            .as_ref()
+            .is_some_and(|(context, _)| context.requires_stream_introduction_retained_subject())
+            && evidence.mixed_subject.is_none()
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "stream introduction contender requires validated retained subject",
+            }
+            .into());
+        }
+        Self::encode_evidence(&evidence)
+    }
+
+    fn encode_evidence(
+        evidence: &CompletePendingEvidence,
+    ) -> Result<Vec<u8>, CompletePendingInspectionError> {
         match evidence.pending.as_ref() {
             None => Ok(wire::encode(None, false)?),
             Some((context, started)) => {
@@ -328,6 +386,15 @@ impl<'a> CompletePendingRequest<'a> {
                 )?)
             }
         }
+    }
+
+    pub(in crate::node_runtime) fn decode_stream_introduction_response(
+        &self,
+        reply: crate::node_client::StreamIntroductionPendingReply,
+    ) -> Result<CompletePendingEvidence, StorageRpcPayloadError> {
+        let mut evidence = self.decode_response(reply.bytes())?;
+        evidence.remote_introduction_inspected = true;
+        Ok(evidence)
     }
 
     pub(in crate::node_runtime) fn decode_response(
@@ -360,6 +427,7 @@ impl<'a> CompletePendingRequest<'a> {
             pending,
             // Wire command bytes alone do not authenticate a retained owner.
             mixed_subject: None,
+            remote_introduction_inspected: false,
             publication_deadline: PublicationDeadline::default(),
         }
     }

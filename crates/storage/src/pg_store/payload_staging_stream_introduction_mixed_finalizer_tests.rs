@@ -4,6 +4,9 @@
 //! Source-bearing cleanup across mixed cohorts and retained-lineage gates.
 use super::*;
 
+#[path = "payload_staging_stream_introduction_remote_finalizer_tests.rs"]
+mod remote;
+
 #[test]
 fn staging_stream_introduction_mixed_finalizer_requires_completed_proof_at_retirement() {
     for count in [0, 1] {

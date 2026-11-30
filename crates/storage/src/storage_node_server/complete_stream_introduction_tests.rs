@@ -19,7 +19,19 @@ impl StorageNodeServer {
             .acquire(StorageNodeRouteAdmissionClass::Active);
         if decision {
             let selected = handler.complete_log_operations;
+            let contender =
+                crate::storage_rpc::complete_settled_prefix::encode_request(request.route);
             handler.complete_log_operations = false;
+            let response = handler
+                .staging_stream_introduction_contender_dispatch(&session, &active, &contender)
+                .unwrap();
+            assert_eq!(
+                decode_storage_rpc_response_payload(&response)
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                StorageRpcErrorCode::UnsupportedOperation
+            );
             let input = decision_wire::encode_request(&decision_input(request)).unwrap();
             let response = handler
                 .staging_stream_introduction_decision_dispatch(&session, &active, input.bytes())
@@ -32,6 +44,13 @@ impl StorageNodeServer {
                 StorageRpcErrorCode::UnsupportedOperation
             );
             handler.complete_log_operations = selected;
+            let error = handler
+                .read_introduction_contender(&session, &active, &contender)
+                .unwrap_err();
+            assert_eq!(error.code, StorageRpcErrorCode::MetadataCommandContention);
+            assert!(error
+                .message
+                .contains("requires original held primary section"));
         }
         assert!(handler
             .test_park_stream_introduction(decision, &session, &active, request, |_| panic!(
@@ -56,6 +75,13 @@ impl StorageNodeServer {
             StorageNodeRouteAdmissionGate::default()
                 .acquire(StorageNodeRouteAdmissionClass::Active),
         ] {
+            if decision {
+                let contender =
+                    crate::storage_rpc::complete_settled_prefix::encode_request(request.route);
+                assert!(handler
+                    .read_introduction_contender(&session, &permit, &contender)
+                    .is_err());
+            }
             assert!(handler
                 .test_park_stream_introduction(decision, &session, &permit, request, |_| panic!(
                     "crossed permit capture"
@@ -72,6 +98,16 @@ impl StorageNodeServer {
                 "topology" => crossed.route.topology[0] ^= 1,
                 "expired" => crossed.route.deadline.portable_wall_valid_until_ms = 1,
                 _ => unreachable!(),
+            }
+            if decision {
+                let contender =
+                    crate::storage_rpc::complete_settled_prefix::encode_request(crossed.route);
+                assert!(
+                    handler
+                        .read_introduction_contender(&session, &active, &contender)
+                        .is_err(),
+                    "{field}"
+                );
             }
             assert!(
                 handler

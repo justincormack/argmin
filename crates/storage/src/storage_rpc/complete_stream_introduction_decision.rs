@@ -142,6 +142,13 @@ pub(crate) fn decode_request(bytes: &[u8]) -> Result<Request, StorageRpcPayloadE
 }
 
 impl EncodedRequest {
+    pub(crate) fn upload_id(&self) -> Option<&crate::UploadId> {
+        match &self.logical.logical.target {
+            crate::StreamUploadTarget::PutObject => None,
+            crate::StreamUploadTarget::UploadPart { upload_id, .. } => Some(upload_id),
+        }
+    }
+
     pub(crate) fn route(&self) -> route::Request {
         self.logical.route
     }

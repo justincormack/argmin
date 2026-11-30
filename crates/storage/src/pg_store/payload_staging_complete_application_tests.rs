@@ -68,6 +68,7 @@ fn staging_complete_application_rejects_crossed_version_reservation_placement() 
                 .unwrap();
         let waiting = proof(&owner.subject, owner.subject.creation_operation());
         assert!(!decoded.permits_stream_introduction_contender(&waiting));
+        assert!(!decoded.permits_remote_stream_introduction_contender(&waiting));
         assert!(!decoded.has_mixed_stream_introduction_contender_shape(&waiting));
         let before = (
             introduction::state(&pg),

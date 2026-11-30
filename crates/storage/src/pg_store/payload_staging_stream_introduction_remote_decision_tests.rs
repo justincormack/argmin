@@ -58,6 +58,70 @@ fn put_current(i: &RemoteInputs, marker: bool) -> crate::StoredObject {
 }
 
 #[test]
+fn staging_stream_introduction_remote_decision_validates_cold_prefix_without_repair() {
+    for tls in [false, true] {
+        for corrupt in [false, true] {
+            let i = fixture(StagingTarget::StreamPut, tls);
+            let current = put_current(&i, false);
+            seed(&i);
+            let id = i.f.context.id();
+            with_pg(&i, |pg| {
+                if corrupt {
+                    assert_eq!(pg.conn.execute(
+                        "UPDATE objects SET last_modified = last_modified + 1 WHERE bucket = ?1 AND key = ?2",
+                        rusqlite::params![i.request.bucket, i.request.key],
+                    ).unwrap(), 1);
+                }
+                pg.complete_prefix_validation.invalidate();
+                assert!(matches!(
+                    pg.inspect_complete_settled_prefix(4, id.cluster_epoch(), &topology()),
+                    Err(crate::node_runtime::pg_store::CompleteSettledPrefixError::ValidationRequired)
+                ));
+            });
+            let primary = i.f.remote(NodeId::new(4)).unwrap();
+            let receiver_error = Arc::new(std::sync::Mutex::new(None));
+            let recorded = Arc::clone(&receiver_error);
+            primary
+                .server
+                .set_response_frame_test_hook(Arc::new(move |kind, frame| {
+                    if kind == DECISION {
+                        *recorded.lock().unwrap() =
+                            rpc::decode_storage_rpc_response_payload(&frame.payload)
+                                .unwrap()
+                                .err();
+                    }
+                }));
+            let _running = serve(primary);
+            let admission = i.f.handle.admit_current_route().unwrap();
+            with_scope(&i, &admission, |scope| {
+                let route = admission.complete_fanout_route(id.pg_id(), id.cluster_epoch()).unwrap();
+                let session = primary.client.open_complete_fanout_primary(&route, deadline()).unwrap();
+                let before = i.f.observe();
+                let held = reservations(&i);
+                let mut decisions = 0;
+                let result = route.prepare_request_stream_introduction_remote_if(scope, &primary.client, &session, None, deadline(), |snapshot| {
+                    decisions += 1;
+                    assert!(matches!(snapshot, Snapshot::PutObject { current: Some(actual) } if actual == &current));
+                    Err::<(), _>("decline cold-prefix decision")
+                });
+                if corrupt {
+                    assert!(result.is_err());
+                    let error = receiver_error.lock().unwrap().take().expect("receiver must reject the corrupt prefix");
+                    assert!(error.message.contains("metadata state digest mismatch"), "{error:?}");
+                    assert_eq!(decisions, 0);
+                } else {
+                    assert!(matches!(result.unwrap(), Err("decline cold-prefix decision")));
+                    assert_eq!(decisions, 1);
+                }
+                assert!(i.f.observe() == before);
+                assert_eq!(reservations(&i), held);
+                Ok(())
+            }).unwrap().unwrap();
+        }
+    }
+}
+
+#[test]
 fn staging_stream_introduction_remote_decision_returns_exact_facts_and_closes_rejected_session() {
     for tls in [false, true] {
         for case in ["absent", "live", "marker", "part"] {

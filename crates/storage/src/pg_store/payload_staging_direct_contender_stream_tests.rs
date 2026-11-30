@@ -483,7 +483,14 @@ pub(in super::super::super::super::super) fn pending_stream_publication(
     key: &crate::ObjectKey,
     overwrite: bool,
 ) -> PendingPublication {
-    pending_stream_publication_fixture(f, key, overwrite, None)
+    pending_stream_publication_fixture(f, key, overwrite, None, crate::VersionId::Null)
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_numbered_stream_publication(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingPublication {
+    pending_stream_publication_fixture(f, key, false, None, crate::VersionId::from_u64(42))
 }
 
 pub(in crate::node_runtime::pg_store) fn pending_stream_publication_over_multipart(
@@ -491,7 +498,7 @@ pub(in crate::node_runtime::pg_store) fn pending_stream_publication_over_multipa
     key: &crate::ObjectKey,
 ) -> PendingPublication {
     let old = published_multipart(f, key);
-    pending_stream_publication_fixture(f, key, false, Some(old))
+    pending_stream_publication_fixture(f, key, false, Some(old), crate::VersionId::Null)
 }
 
 fn pending_stream_publication_fixture(
@@ -499,6 +506,7 @@ fn pending_stream_publication_fixture(
     key: &crate::ObjectKey,
     overwrite: bool,
     displaced_multipart: Option<PublishedMultipart>,
+    version: crate::VersionId,
 ) -> PendingPublication {
     let _clock = crate::clock::test_time_override_guard(2_000);
     let displaced = overwrite.then(|| {
@@ -508,7 +516,7 @@ fn pending_stream_publication_fixture(
         let object = pg.get_object_meta(&old.owner.subject.bucket, key).unwrap();
         (old, object)
     });
-    let stream = prepare_stream_terminal_with_reclaim(
+    let stream = prepare_stream_terminal_at_version(
         f,
         key,
         1,
@@ -521,6 +529,7 @@ fn pending_stream_publication_fixture(
                     .as_ref()
                     .map(PublishedMultipart::command)
             }),
+        version,
     );
     f.context =
         ContextualCommand::decode_field(stream.command.clone(), &[1, 0, 0], &topology()).unwrap();
@@ -559,6 +568,22 @@ fn pending_stream_publication_fixture(
 }
 
 impl PendingPublication {
+    pub(in crate::node_runtime::pg_store) fn bind_exact_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+    ) {
+        assert_eq!(
+            (&request.bucket, &request.key),
+            (&self.before.subject.bucket, &self.before.subject.key)
+        );
+        assert!(matches!(
+            request.target,
+            crate::StreamUploadTarget::PutObject
+        ));
+        request.session_id = self.before.subject.id.attempt.clone();
+        request.encryption = self.session.encryption.clone();
+    }
+
     pub(in super::super::super::super::super) fn command(&self) -> &MetadataCommandEnvelope {
         &self.published.stream.command
     }
