@@ -44,7 +44,7 @@ macro_rules! with_ready {
 mod creation;
 
 #[path = "payload_staging_direct_contender_publication_tests.rs"]
-mod publication;
+pub(in super::super::super::super) mod publication;
 
 #[path = "payload_staging_direct_contender_stream_tests.rs"]
 pub(in super::super::super::super) mod stream;

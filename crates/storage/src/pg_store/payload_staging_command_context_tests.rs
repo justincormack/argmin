@@ -13,7 +13,7 @@ use crate::metadata_command::{
     MetadataCommandEnvelope, MetadataCommandPayload, ReserveObjectVersionCommand,
 };
 use crate::pg_store::PgStore;
-use crate::VersionId;
+use crate::{StoreError, VersionId};
 
 fn ordinary(owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
     MetadataCommandEnvelope::new(
@@ -27,7 +27,7 @@ fn ordinary(owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
 }
 
 #[test]
-fn staging_command_context_mixed_introduction_admits_only_covered_families() {
+fn staging_command_context_mixed_introduction_requires_shape_and_retained_subject() {
     let _clock = test_time_override_guard(2_000);
     for case in 0..7 {
         let (_dir, pg, context) = complete_pending::setup(case);
@@ -36,16 +36,46 @@ fn staging_command_context_mixed_introduction_admits_only_covered_families() {
         waiting.owner_token.push_str("-independent");
         let before = (introduction::state(&pg), pg.conn.total_changes());
         assert_eq!(
-            context.permits_mixed_stream_introduction_contender(&waiting),
-            matches!(case, 1 | 2 | 5),
-            "case {case}: only described creation and version reservation are covered"
+            context.has_mixed_stream_introduction_contender_shape(&waiting),
+            matches!(case, 1..=6),
+            "case {case}: stream creation/append, version reservation and source-bound cleanup are covered shapes"
         );
-        // Append, ordinary and source-bearing contexts remain valid embedded
-        // contenders; mixed rejection must not simply reject malformed input.
         if case >= 3 {
             assert!(context.permits_stream_introduction_contender(&waiting));
         }
         assert_eq!((introduction::state(&pg), pg.conn.total_changes()), before);
+
+        if case == 6 {
+            // Source-bearing syntax is eligible, but only the local pending
+            // snapshot can bind it to the exact retained owner.
+            let id = context.id();
+            complete_pending::install(&mut context.into_submission(), &pg).unwrap();
+            let before = (introduction::state(&pg), pg.conn.total_changes());
+            let topology = topology();
+            let request = crate::node_runtime::pg_store::CompletePendingRequest::new(
+                id.pg_id(),
+                id.cluster_epoch(),
+                &topology,
+            )
+            .unwrap();
+            let local = request.read(&pg, 0).unwrap();
+            local
+                .require_mixed_stream_introduction_contender(&waiting)
+                .unwrap();
+            let bytes = request.read_response(&pg, 0).unwrap();
+            let decoded = request.decode_response(&bytes).unwrap();
+            decoded
+                .require_stream_introduction_contender(&waiting)
+                .unwrap();
+            assert!(matches!(
+                decoded.require_mixed_stream_introduction_contender(&waiting),
+                Err(StoreError::RouteCapabilitySubjectMismatch {
+                    operation:
+                        "mixed stream introduction contender requires validated retained subject",
+                })
+            ));
+            assert_eq!((introduction::state(&pg), pg.conn.total_changes()), before);
+        }
     }
 }
 
@@ -312,6 +342,7 @@ fn staging_command_context_preserves_source_and_requires_durable_abandonment() {
         );
         assert!(!received.terminal_releases_reservation(&independent));
         assert!(received.permits_stream_introduction_contender(&independent));
+        assert!(received.has_mixed_stream_introduction_contender_shape(&independent));
         assert!(!received.permits_stream_introduction_contender(&part.bucket_write_reservation));
         let mut renewed = part.bucket_write_reservation.clone();
         renewed.lease_deadline += 1;

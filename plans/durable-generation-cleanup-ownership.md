@@ -20235,6 +20235,1574 @@ Nextest active. Output is retained at
 `/tmp/argmin-mixed-contender-workspace-final.log`. This validates the combined
 uncommitted slice; live activation remains gated.
 
+#### Mixed streamed-PUT append contender
+
+The mixed gate now admits described `AppendStreamSegment` only for the PutObject
+target. UploadPart append, payload publication/displacement, abort and source-
+bound abandonment remain separately gated; the context family matrix explicitly
+pins the distinction. Live frontend selection remains unchanged.
+
+The fixture publishes a real stream introduction, allocates and writes coherent
+encrypted EC shards/acknowledgements, and captures the append descriptor before
+publication. Mixed conversion copies metadata and seeds/verifies the exact physical
+evidence on actual remote stores, not embedded shadows. Expected owner transition
+is previewed through the exact descriptor under a rolled-back transaction, with
+independent checks for unchanged creation resources, two windows and the exact
+selected segment reference.
+
+Five cases cross PUT/UploadPart waiters, Unix/TLS, remote witness/later-member
+positions and matching/unrelated same-PG keys: success, lost remote apply reply,
+pre-retirement failure, lost retirement reply and failed reinspection. Checks pin
+each replica's partial applied prefix, complete owner and exact segment rows;
+files, acknowledgement rows and provisional-key plaintext remain intact. Append
+must never release creation authority. Exact retry counters forbid repeated
+confirmed marker/application work and require one final reinspection. Fresh
+waiting decision facts, waiting upload identity, scope proof custody and the
+one-contender barrier are preserved. Exact-session reuse and UploadPart append's
+same-upload/different-part relationships remain follow-up coverage, not claims of
+this first mixed append slice.
+
+All five cases (40 schedules) passed in 11.548s
+(`c8628169-e581-4af3-b3ab-47d15a2aa4bd`). The broader introduction, encrypted
+contender and family-gate selection passed all 317 tests in 318.949s
+(`cef3dfa8-2a7b-4026-bf4b-81f5b03cc109`). Formatting, strict all-target/all-feature
+Clippy, storage-boundary and diff checks passed. Full-workspace validation remains
+due before committing this new slice; the preceding intermediate commit's full
+run is not evidence for these changes.
+
+#### Mixed PUT-append exact-session isolation
+
+Five additional cases bind the waiting PUT to the append's exact bucket, key,
+session ID and provisional encryption. Success, lost remote apply, pre-retirement
+failure, lost retirement reply and failed reinspection each cross Unix/TLS and
+remote witness/later-member placement (20 new schedules). The fresh decision
+callback returns success, forcing storage capture to reject with the occupied-
+attempt diagnostic rather than allowing a caller-declined decision to mask that
+check. All replicas must retain the original session, selected segment and owner;
+capture rejection preserves the complete durable snapshots and mutation counts,
+proof inventory, ciphertext and acknowledgements. The same retry counts and
+one-contender barrier apply. No additional family is admitted: UploadPart append
+and its same-upload/different-part and independent-upload cases remain next.
+
+All ten mixed PUT-append tests (60 schedules) passed in 12.847s
+(`795a7d3c-a0a2-45df-b1ae-63e7a59f0f68`). Formatting, strict
+all-target/all-feature Clippy, storage-boundary and diff checks passed.
+Full-workspace validation remains due before committing this combined slice.
+
+#### Mixed UploadPart append isolation
+
+The append fixture now also publishes an UploadPart session from a real
+provisional MPU encryption lineage and stages part-scoped ciphertext before
+capturing its pending append. It reuses the exact descriptor/owner preview and
+actual-remote file/acknowledgement verifier. Every member retains the source upload
+record as well as the complete owner and selected manifest; append never releases
+creation authority or publishes a completed part.
+
+Twenty named cases cross four relationships with success, lost apply reply,
+pre-retirement failure, lost retirement reply and failed reinspection. Independent
+requests include PUT waiters and different-upload UploadPart waiters, on matching
+or unrelated same-PG keys. Additional cases bind a new waiting session to the same
+upload/part, another part of that upload, or the exact existing session. The latter
+must reach storage capture and reject with the occupied-attempt diagnostic after
+a successful decision callback. Both original waiting and source upload records
+are preserved. All cases retain exact retry counts, proof custody, physical
+evidence and mandatory fresh decision/one-contender behavior across Unix/TLS and
+remote witness/later-member positions.
+
+The candidate mixed gate admits described appends for both targets; publication,
+payload displacement, abort, source-bound abandonment and live frontend selection
+remain gated. The 31 focused gate/PUT-append/UploadPart-append tests passed in
+29.551s (Nextest `c5863287-08f5-4522-946d-144a549c6d24`), including 100 UploadPart
+schedules and the preceding 60 PUT schedules. Strict all-target/all-feature Clippy
+and the storage boundary checker passed. The broader introduction/direct-contender
+selection passed all 342 tests in 334.066s (Nextest
+`3679345d-d601-42b3-85ca-f2a629262169`). Formatting and diff checks passed. The full
+workspace suite has not been rerun for this uncommitted append slice.
+
+#### Mixed non-displacing streamed PUT publication
+
+The mixed gate now admits ordinary `CommitDirectPutObject` only when terminal work
+classifies it as streamed PUT publication and it has no displaced payload. The
+standalone Direct PUT lineage and overwrite variants remain rejected independently;
+multipart publication/completion, payload-displacing deletion, ordinary abort and
+source-bound abandonment remain follow-up mixed families, not live frontend gates.
+
+The real-ciphertext fixture retains the active session, staged manifest and owner,
+and previews the exact published successor transactionally before restoring all
+rows. Six cases cover success, lost remote apply reply, lost reservation-release
+reply, pre-retirement failure, lost retirement reply and reinspection failure.
+Each crosses both waiting-request kinds, same-key/unrelated same-PG keys, Unix/TLS,
+and remote witness/later-member positions (48 schedules). Every actual cohort
+member is checked before retry and after convergence for the complete owner,
+session/manifest removal, current object and committed segment rows. Physical
+files and acknowledgement rows are preserved and ciphertext is decrypted using
+the provisional or committed wrapping subject as appropriate.
+
+The waiting request retains its proof and upload, observes the newly published
+object only for its own key, and must make a fresh decision before further work.
+Retry assertions pin release, retirement and reinspection counts and prohibit
+repeating already confirmed apply. Independent negative cases pin the narrow
+mixed-family gate. The six publication cases passed in 12.041s (Nextest
+`123c86e9-a39f-468d-aea2-879b35191627`); the combined mixed-family selection,
+including the independent lineage exclusions, passed all 107 tests in 122.416s
+(`32034a21-65f8-48c9-b7a1-1afc1189057b`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full-workspace validation
+has not been rerun for this uncommitted slice; production selection remains gated.
+
+#### Mixed first-part publication
+
+The mixed gate additionally admits ordinary `CommitStreamPart` only for first-part
+publication, with neither an existing part nor displaced segment rows. Malformed
+displacement cases retain both restrictions. A separate coherent replacement
+publishes an encrypted predecessor, stages a distinct successor, and asserts the
+exact old part/segments, advanced part generation and distinct payload generation.
+It must classify as `PartReplacementPublication`, be embedded-eligible and remain
+mixed-ineligible for both waiting request kinds. Transactional apply succeeds in
+a rolled-back preview, while the gate itself changes no rows and preserves both
+payloads' file/acknowledgement evidence. Part replacement is not admitted by this
+slice. The fixture uses a real provisional MPU encryption lineage and part-scoped
+ciphertext, publishes creation and append normally, and retains the exact pending
+finalizer for mixed application.
+
+Eighteen cases cover success, lost apply reply, lost release reply, pre-retirement
+failure, lost retirement reply and reinspection failure across independent waiting
+requests, the same upload/part with another session, and another part of the same
+upload. Independent requests include both PUT and UploadPart, with same-key and
+unrelated same-PG placement; all cases cross Unix/TLS and remote witness/later-member
+positions (96 schedules). Exact source-upload records and provisional encryption,
+part/segment rows, source session removal, complete retained owner, ciphertext and
+acknowledgements are checked on every actual member at interruption and convergence.
+No completed object is introduced. Only the finalization proof is released; creation
+custody remains in the owner. Fresh waiting decisions and original waiting-upload
+records remain isolated.
+
+The shared publication matrix retains exact retry counts and the one-contender
+barrier. Exact-session-ID reuse after publication, damaged terminal custody and
+deadline schedules remain coverage follow-ups rather than claims made by this
+matrix. Part replacement, multipart completion, standalone Direct PUT, object
+overwrite/displacing deletion, abort and source-bound mixed families remain gated.
+All 126 mixed-family tests passed in 137.485s (Nextest
+`6289c82d-eb77-4e5d-b1a8-fe25681a313f`), including the 96 first-part schedules and
+independent displacement exclusions. Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full-workspace validation
+has not been rerun for this uncommitted slice; live frontend selection remains gated.
+
+Replacement-exclusion review follow-up: the coherent replacement and malformed
+displacement cases passed along with all 20 first-part tests in 16.229s (Nextest
+`584027ae-508a-4638-a74e-68baf736c2bd`). Strict Clippy, formatting, boundary and diff
+checks passed. This adds valid-replacement evidence without opening its mixed gate.
+
+#### Mixed part replacement
+
+The coherent replacement canary is now the positive classification boundary:
+`PartReplacementPublication` is mixed-eligible alongside first-part publication.
+Malformed first-part commands with spurious old-part or displaced-segment fields
+remain rejected. The replacement fixture first publishes a real encrypted part,
+captures its complete published owner and file/acknowledgement evidence, then
+stages a distinct generation and captures the authoritative replacement command.
+It checks the exact predecessor part and segments, advanced part generation and
+distinct payload generation before mixed transport.
+
+Eighteen cases (96 schedules) cover independent PUT/UploadPart waiters, another
+session for the same part and another part of the same upload across success,
+lost apply/release replies, retirement interruptions and reinspection failure.
+Unix/TLS and witness/later-member placements are crossed. At each partial apply
+and after convergence, the old owner must be exactly Published or
+Retiring(PublishedUnreferenced), with only its selected references removed in the
+latter case. Its windows and resource obligations remain intact. Old and new
+physical files and acknowledgement rows are independently checked and both
+ciphertexts decrypt under their provisional MPU lineage. The selected part and
+segment rows must switch exactly from predecessor to successor on each applied
+member; no completed object is created.
+
+The existing waiting-subject isolation, proof release, exact retry counts and
+fresh-decision barrier apply unchanged. The earlier exclusion canary now asserts
+admission without weakening its embedded classification and transactional apply
+checks. Multipart completion, standalone Direct PUT, standard-object overwrite,
+payload-displacing deletion, abort and source-bound mixed families remain gated.
+Exact-session reuse, damaged-custody and deadline cases remain separate coverage
+follow-ups. All 145 mixed-family tests passed in 151.256s (Nextest
+`9ba9dee0-f2a8-44f2-9f16-5695d36beee5`), including the 96 replacement schedules.
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. Full-workspace validation has not been rerun for this uncommitted slice;
+live frontend selection remains gated.
+
+#### Mixed non-displacing standalone Direct PUT publication
+
+The mixed gate admits standalone `DirectPutPublication` with no displaced payload,
+alongside streamed PUT publication. The source fixture goes through the real
+request scope, durable introduction, confirmed window, subject-bound encryption,
+physical file writes, acknowledgement persistence and terminal installation. Only
+then does its accepted frontend stop, leaving exact durable custody for the mixed
+contender driver. It does not relabel a streamed command as Direct PUT.
+
+Six cases (48 schedules) cross independent PUT/UploadPart waiters, matching and
+unrelated same-PG keys, Unix/TLS, and remote witness/later-member placement with
+success, lost apply/release replies, retirement interruptions and reinspection
+failure. Actual replica owners, current objects and committed segment rows are
+checked against the active/published transition, and there must never be a stream
+session or staged-stream manifest for this Direct PUT. All files and durable
+acknowledgements are preserved, with committed-subject payload decryption. The
+original request proof is released without affecting the waiting request's proof
+or upload. Exact retry counts and fresh decision/one-contender semantics remain.
+
+Independent guards still reject standard-object overwrites and unknown publication
+operation kinds. Multipart completion, object overwrite/displacing deletion,
+ordinary abort and source-bound mixed families remain gated. The added Direct PUT
+cases do not close the separately listed damaged-custody/deadline coverage work.
+All 155 selected mixed-family and existing Direct PUT fixture tests passed in
+162.763s (Nextest `aceb5aff-1f9e-470c-be84-172e21653750`). Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. Full-workspace
+validation has not been rerun for this uncommitted slice; live frontend selection
+remains gated.
+
+#### Mixed streamed PUT overwrite of a standard object
+
+The mixed gate now admits streamed PUT publication carrying a standard-segment
+reclaim handoff. Standalone Direct PUT overwrite and multipart-payload displacement
+remain excluded. The fixture publishes an encrypted predecessor, uses a distinct
+stream attempt and generation for its successor, and retains both complete owners
+and independent physical file/acknowledgement evidence across endpoint conversion.
+
+Six cases (48 schedules) cross both waiting-request kinds, same/unrelated same-PG
+keys, Unix/TLS and witness/later-member placement with success and terminal retry
+interruptions. Every replica must show either the exact predecessor object/segments
+and Published owner, or the exact successor object/segments plus the predecessor's
+Retiring(PublishedRetained) owner with Reclaim references. The exact reclaim row
+must be absent before apply and present afterward, with the terminal command's
+timestamp. Both ciphertexts remain decryptable; no physical deletion or
+acknowledgement removal is allowed. The existing proof-release, upload-isolation,
+fresh-decision and exact retry assertions remain in force.
+
+A crossed reclaim-family canary keeps multipart displacement out of this narrow
+gate; it is a classification test, not evidence that the crossed command can apply.
+Unknown operation kinds and Direct PUT overwrites remain rejected. Multipart
+completion, remaining overwrite shapes, displacing deletion, ordinary abort and
+source-bound mixed families remain follow-ups. All 162 selected mixed-family and
+embedded stream-publication tests passed in 170.750s (Nextest
+`e96a1856-b93c-492f-8a7e-c053df36fb01`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full-workspace validation has
+not been rerun for this uncommitted slice; live frontend selection and the
+outstanding failure-coverage gates remain unchanged.
+
+#### Mixed standalone Direct PUT overwrite of a standard object
+
+Both standard-object publication lineages may now carry a standard-segment reclaim
+handoff through the mixed driver. Direct PUT's fixture creates the predecessor and
+successor through the existing request-owned introduction, confirmation, encryption,
+file-write, acknowledgement and terminal-installation APIs. The first command is
+fully published before the second is prepared. Their plaintexts and generations
+differ; the accepted successor is then drained by the waiting stream introduction.
+
+Six cases (48 schedules) cross both waiting kinds, same/unrelated same-PG keys,
+Unix/TLS and witness/later-member positions with success, lost apply/release replies,
+retirement interruptions and reinspection failure. At each interrupted and final
+state, every replica must have the exact old or new object/segments, and the old
+owner must retain all windows and resources while switching its references to the
+exact reclaim generation only after apply. The reclaim record must match the
+command, including generation and timestamp. Independent file and acknowledgement
+evidence for both payloads remains unchanged and both ciphertexts decrypt. Waiting
+proof/upload isolation, exact retry counts and fresh-decision gating are shared
+with the other publication cases.
+
+Multipart reclaim carriers remain mixed-ineligible for both standard-object
+lineages. Multipart completion, multipart-payload overwrite, displacing deletion,
+ordinary abort and source-bound abandonment remain the next family work. All 168
+selected mixed-family and existing Direct PUT tests passed in 178.855s (Nextest
+`52802c54-5efe-43a1-a84f-6f1be5d839a5`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full-workspace validation has
+not been rerun for this uncommitted slice; live frontend selection and outstanding
+failure-coverage gates remain unchanged.
+
+#### Mixed non-displacing multipart completion
+
+The mixed gate admits non-displacing `CommitMultipartObject` only alongside the
+independent- and same-upload waiter matrix below. The waiting reservation identifies
+a key and operation, not an upload, so admission cannot distinguish these cases;
+both relationships must be covered before opening the family.
+The source fixture publishes real encrypted parts 3, 7 and 11, selects 3
+and 11, and leaves an unfinished replacement of part 3 plus an empty part-15 session.
+The upload keeps provisional encryption until completion; the completed object
+uses its committed successor. Preparation captures the complete before/after
+owners, upload, part rows, session manifests, object and physical evidence without
+publishing the terminal command during setup.
+
+The initial six cases (48 schedules) crossed independent PUT/UploadPart waiters, same/unrelated
+same-PG keys, Unix/TLS and witness/later-member positions with success, lost apply
+and release replies, retirement interruption/lost reply and reinspection failure.
+Each interrupted replica must retain the exact upload, all three parts, unfinished
+sessions and owners until applied. Applied replicas must satisfy the full completion
+manifest and retained-owner assertions, including selected, omitted, unfinished and
+empty-attempt responsibilities. Every captured file and acknowledgement remains
+unchanged, and selected ciphertext decrypts through the committed object subject.
+Waiting-upload/proof isolation and exact phase retry counts were checked in that
+initial run, but did not establish same-upload coverage. Review therefore closed
+the family gate again until the same-upload extension below.
+
+The extension crosses all six outcomes with waiting parts 3 (selected, with an
+unfinished replacement), 7 (omitted), 15 (empty unfinished attempt), and 19
+(never created) in the completing upload. Together with the independent waiters,
+this is 144 schedules over Unix/TLS and witness/later-member interruption positions.
+The storage-owned fixture binds each request to the source upload's exact key,
+identity and provisional encryption. Every applied member must report that exact
+upload missing; the waiting decision callback must not run, and preparation must
+return `NoSuchUpload` naming that upload. The independently seeded upload remains
+unchanged, as do waiting reservation custody and the post-completion metadata across
+the rejected preparation. Existing exact owner, physical acknowledgement/file,
+partial-cohort and retry-count assertions run for these cases too.
+
+Completion displacement is covered by the standard- and multipart-object
+extensions below. Multipart-payload displacement by standard-object publication, displacing
+deletion, ordinary abort and source-bound mixed integration remain follow-ups.
+Pre-review validation: all seven focused completion cases passed in 14.596s (Nextest
+`160b4a61-713f-4107-9d04-71b92e1d0843`). All 181 selected mixed, introduction and
+completion regressions passed in 195.775s (Nextest
+`e110ee2e-dfaf-4ca9-bb6d-3d6156fd1c4a`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+remains outstanding for the accumulated uncommitted slice; live frontend selection
+remains gated.
+
+Post-review gate validation: both focused rejection tests passed in 8.976s
+(Nextest `6d8770aa-95f4-42b5-a0fb-c7564b2e812d`). Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. The full workspace
+suite was not rerun for this gate correction.
+
+Same-upload extension validation: all seven focused tests passed in 43.859s
+(Nextest `7344fd95-a623-4589-96dc-b64f6c27f4ad`); all 181 selected mixed,
+introduction and completion regressions passed in 218.188s
+(`69773ec5-685f-4b1f-97d9-a7eaf45a74e5`). The six 24-schedule completion tests
+took 42–44s in isolation and 74–78s in the broader concurrent run (six slow
+annotations), all completing successfully. Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+remains outstanding; live frontend selection remains gated.
+
+#### Mixed multipart completion displacing a standard object
+
+The mixed completion gate additionally accepts `Segments` reclaim payloads. Before
+preparing the MPU completion, the fixture publishes and reads back a real encrypted
+standard object at the same key. The completion's exact source generation, segment
+identities, EC placement and timestamp are checked against the displaced object.
+Each not-yet-applied member retains the old current object and published owner,
+without a reclaim root. Each applied member retains the exact reclaim root and
+`Retiring(PublishedRetained)` owner with reclaim-bound references. The old files and
+acknowledgement rows must remain byte-for-byte unchanged and still decrypt through
+their original committed subject; the new multipart payload also decrypts exactly.
+
+Six cases cover 144 schedules: independent PUT/UploadPart and same-upload selected,
+omitted, empty-unfinished and never-created part waiters, Unix/TLS, witness/later
+member positions, and success/apply/release/retirement/reinspection outcomes.
+Same-upload waiters require the exact `NoSuchUpload` without a decision callback;
+all other waiter isolation and exact retry assertions remain in the shared driver.
+At this stage multipart-object displacement remained excluded (extended below).
+All 13 focused completion tests
+passed in 64.512s (Nextest `9cb2c979-16a0-4c4e-99a6-aeb737cb84e5`); all 187
+selected mixed/introduction/completion regressions passed in 242.995s
+(`18067410-1962-4c4a-ada2-7b02a5dabfc6`). The expanded 24-schedule tests received
+slow annotations but completed (new overwrite cases: 76–83s in the broader run).
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. Full workspace validation remains outstanding; live frontend selection
+remains gated.
+
+#### Mixed multipart completion displacing a multipart object
+
+The mixed completion family now includes multipart reclaim payloads. A real
+completed predecessor upload is published/read back at the same key before a
+distinct successor upload is staged. Separate session labels prevent fixture
+attempt identity reuse. The predecessor's exact current object, selected parts,
+segments, all retained owners, files and acknowledgements are captured.
+
+Before each member applies, its current predecessor object and complete multipart
+manifest must remain intact and no reclaim root may exist. After apply, every
+selected predecessor owner must be `Retiring(PublishedRetained)` with exact
+generation/part-bound reclaim references; omitted and unfinished predecessor owners
+must remain unchanged. The multipart reclaim root must match the source generation,
+part ordering, every segment identity/placement/EC field and completion timestamp.
+All predecessor and successor physical evidence remains unchanged across partial
+apply and terminal retries; the successor's exact committed manifest and decrypted
+payload are checked by the shared completion verifier.
+
+Six cases cross 144 schedules using the same independent/same-upload waiter and
+Unix/TLS/cohort-position matrix as standard-object displacement. These include
+lost apply/release replies, pre/post-retirement interruption and reinspection
+failure, exact retry counts and exact same-upload `NoSuchUpload` before callbacks.
+Displacing deletion, ordinary abort and
+source-bound mixed integration remain follow-ups. All six focused tests passed in
+59.620s (Nextest `7f6ed80e-5082-4eaf-a0ff-29c4ec8e03a1`), and all 192 selected
+mixed/introduction/completion regressions passed in 278.497s
+(`7c453669-8e4e-412f-8dea-ffdb5fc1e134`). The 24-schedule multipart-overwrite
+tests took 58–60s in isolation and 95–99s in the broader run, all completing.
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. Full workspace validation remains outstanding; live frontend selection
+remains gated.
+
+#### Mixed Direct PUT displacing a multipart object
+
+Standalone Direct PUT additionally admits multipart displacement. At this stage
+streamed PUT still rejected that variant (extended below). The fixture publishes a real
+multipart predecessor, then uses the request-owned encrypted Direct PUT path to
+prepare the actual replacement rather than constructing a terminal command by hand.
+
+Six cases cover 48 schedules over PUT/independent UploadPart waiters, same/unrelated
+same-PG keys, Unix/TLS, witness/later-member positions and the existing success,
+lost apply/release, retirement and reinspection failure matrix. Each predecessor
+selected owner transitions to exact multipart reclaim references only on applied
+members; omitted/unfinished owners stay unchanged. The source manifest must match
+every reclaim field. Applied members must have removed the old object-parts and
+part-segment rows, while unapplied members retain the complete readable predecessor.
+Captured predecessor shard files and acknowledgement rows remain unchanged.
+
+An initial focused run exposed a test-verifier self-deadlock: it held a PG guard
+while invoking a second verifier for that PG. The owning run was stopped and the
+guard is now released before the nested read. All six focused tests then passed
+in 15.537s (Nextest `d664f015-2716-47ba-87fc-a58d24720835`). The first broader
+run exposed the obsolete Direct PUT multipart-reclaim exclusion assertion; it now
+pins the still-gated streamed PUT classification instead. The corrected broader run
+passed all 198 selected tests in 287.404s
+(`43258bfe-d759-4b5d-a087-2ca98a915ef8`, 18 slow annotations from the expanded
+completion matrices). Strict all-target/all-feature Clippy, formatting, storage
+boundary and diff checks passed. Full workspace validation remains outstanding;
+live frontend selection remains gated.
+
+#### Mixed streamed PUT displacing a multipart object
+
+The mixed streamed-publication gate now admits multipart displacement. Its fixture
+publishes/read-verifies a multipart predecessor, then creates a distinct durable
+PUT session, appends real ciphertext, prepares its terminal command and captures
+the exact pre/post-apply state. Terminal fixture assembly selects the reclaim
+variant from the actual predecessor command; a successful transactional application
+preview validates the complete command before it enters mixed publication.
+
+Six cases cross 48 PUT/independent UploadPart, same/unrelated same-PG key, Unix/TLS
+and witness/later-member schedules with success, lost apply/release replies,
+retirement interruption/lost reply and failed reinspection. The shared multipart
+predecessor verifier pins exact reclaim fields and owner transitions, preserved
+files/acknowledgements, and removal of old object-parts/segment rows. The stream
+verifier separately requires exact session and staged rows before apply, their
+removal after apply, exact terminal ownership, and committed payload decryption.
+The old synthetic rejection assertion is replaced by admission classification of
+this coherent applied-preview fixture. Displacing deletion, ordinary abort and
+source-bound mixed integration remain follow-ups. All seven focused tests passed
+in 17.562s (Nextest `7fb4b5a8-a422-4fc9-8679-fc5540cdc730`). The initial broader
+run found a second obsolete synthetic overwrite-exclusion assertion; it was
+removed in favor of the real overwrite matrix. The corrected broader run passed
+all 203 selected tests in 295.619s
+(`11f259da-3324-4f35-aa55-9dc56ba51d82`, 18 slow completion-matrix annotations).
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. Full workspace validation remains outstanding; live frontend selection
+remains gated.
+
+#### Mixed null marker displacing a standard object
+
+The marker gate now permits `VersionId::Null` with a standard-segment reclaim root.
+Numbered markers carrying displaced payloads remain rejected before transport/effects;
+multipart null-marker displacement is added below. Explicit version deletion
+is not opened by this slice.
+
+Six cases cross 48 schedules over PUT/UploadPart waiters, same/unrelated same-PG
+keys, Unix/TLS and witness/later-member positions, including lost apply/release,
+retirement and reinspection failures. The real encrypted predecessor's current
+null-version object is captured before installation. Applied members must expose
+the exact null marker and reclaim root, remove the old segment rows and retain
+the exact owner with reclaim-bound references. Unapplied members must retain the
+original current object, segment rows and published owner without a reclaim root.
+Physical shard files/acknowledgements and decryptability remain unchanged. The
+driver checks exact retry counts, waiting-upload/reservation isolation and fresh
+decision facts only after the one-contender handoff.
+
+All six focused cases passed in 13.664s (Nextest
+`5c133e83-a657-48c1-893b-d8e878f26f5a`); all 209 selected regressions passed in
+306.678s (`50794ed8-0468-45fc-8795-343661ff4750`, 18 slow completion-matrix
+annotations). Strict all-target/all-feature Clippy, formatting, storage boundary
+and diff checks passed. Full workspace validation remains outstanding.
+Remaining deletion work includes explicit version deletion; ordinary abort and source-bound mixed
+integration also remain gated. Live frontend selection remains gated.
+
+#### Mixed null marker displacing a multipart object
+
+Null markers now admit both standard and multipart reclaim payloads. A real
+completed multipart predecessor is published/read-verified before marker capture.
+The shared displacement verifier independently compares every reclaim part/segment
+and timestamp against that predecessor. It requires exact selected-owner transitions,
+unchanged omitted/unfinished owners, intact old object/manifest on unapplied members,
+and absent old manifest rows on applied members. All captured shard files and
+acknowledgements remain unchanged. The marker driver pins the exact current/null
+version marker, write sequence, waiting upload/proof isolation and post-drain facts.
+
+Six tests cover 48 Unix/TLS, witness/later-member, PUT/UploadPart and same/unrelated
+same-PG schedules through success, apply/release reply loss, retirement interruption
+and reinspection retry. The predecessor verifier is shared with standard-object
+overwrite fixtures, so their broader regressions remain part of validation.
+Before-effects negative cases independently reject numbered markers with standard
+and multipart reclaim payloads. Explicit deletion, ordinary abort and source-bound
+mixed integration remain gated. All eight focused tests passed in 17.108s (Nextest
+`a7600c55-b751-4ec7-bbf1-d94bbd32b952`); all 215 selected regressions passed in
+313.868s (`13facc6d-a979-43a4-92be-e0eb0a118b76`, 18 slow completion-matrix
+annotations). Strict all-target/all-feature Clippy, formatting, storage boundary
+and diff checks passed. Full workspace validation remains outstanding; live
+frontend selection stays gated.
+
+#### Mixed current deletion of a standard null-version object
+
+This slice initially admitted `DeleteObjectVersion` only for Current mode, a null
+version, and a live Standard target with a Segments reclaim payload. The following
+slice extends that gate to Specific mode for the same target shape. Multipart,
+numbered-version and marker-only deletion targets remain excluded.
+
+The fixture publishes a real encrypted current standard object and captures its
+exact row, owner and physical evidence. Six cases cover 48 PUT/UploadPart,
+same/unrelated same-PG, Unix/TLS and witness/later-member schedules through success,
+lost apply/release replies, retirement and reinspection failures. Applied members
+must lose both the current and exact null-version rows and their segment rows,
+retain the exact reclaim root and transition the exact owner to reclaim references.
+Unapplied members retain the full old object/segments/owner without a reclaim root.
+Files, acknowledgement rows and payload decryptability remain unchanged. Fresh PUT
+decisions see no object; independent UploadPart and reservation custody are preserved.
+
+All six focused cases passed in 12.683s (Nextest
+`dda038a7-cce5-41e4-a1ff-9050a87e109e`); all 221 selected regressions passed in
+320.269s (`db116b81-cfb8-478f-ab79-e6e19cdd0c6e`, 18 slow completion-matrix
+annotations). Strict all-target/all-feature Clippy, formatting, storage boundary
+and diff checks passed. Full workspace validation remains outstanding. Other
+explicit-deletion targets, ordinary abort and source-bound mixed integration
+remain gated, as does live frontend selection.
+
+#### Mixed specific deletion of a standard null-version object
+
+Specific-mode deletion now shares the null-version Standard/Segments gate. The
+matrix deletes the null version when current, below a retained numbered marker,
+and below a retained numbered live object. The retained live row is explicitly a
+zero-length metadata-only canary; the deleted predecessor carries real encrypted
+payload, shard files and acknowledgements.
+
+Six cases cover 144 schedules across those three relationships, waiting
+PUT/UploadPart, matching/unrelated same-PG keys, Unix/TLS and witness/later-member
+placement. They cover success, lost apply/release replies, retirement failures and
+lost replies, and reinspection failure. Every member must retain the exact current
+and target rows before publication; partial apply and convergence must remove only
+the targeted null version and segment rows, retain any numbered current row, and
+transfer the exact payload owner to its reclaim root without deleting files or
+acknowledgements. Fresh waiting decisions must see the retained current row when
+applicable. Independent upload and reservation custody remain unchanged.
+
+All 227 selected mixed/related regressions passed in 344.652s (Nextest
+`92344990-f76b-4360-8f56-08e3691a5a58`, 18 completion-matrix slow annotations).
+After adding the all-member pre-publication row assertions, all 12 current and
+specific standard-deletion cases passed in 40.649s. Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. Numbered-version,
+multipart and marker-only deletion, ordinary abort, source-bound mixed integration
+and live frontend selection remain gated. Full workspace validation remains
+outstanding.
+
+#### Mixed current deletion of a completed multipart null-version object
+
+This slice initially admitted Current-mode deletion of a live multipart null
+version with its exact Multipart reclaim payload. Its Specific-mode exclusion
+assertion is superseded by the following explicit Specific-mode matrix.
+
+Six cases cover 48 schedules across PUT/UploadPart waiters, same/unrelated same-PG
+keys, Unix/TLS and witness/later-member failure positions. The predecessor is a
+completed encrypted multipart object with selected parts, an omitted part and
+unfinished replacement/empty sessions. Every member must initially expose the
+exact current null version. Partial apply and convergence must remove that object,
+its object_parts rows and selected multipart_part_segments rows; install the exact
+reclaim root; and transfer selected owners to reclaim references while preserving
+omitted/unfinished owners. All physical files and acknowledgement rows remain
+unchanged. Success, apply/release reply loss, retirement failure/reply loss and
+reinspection failure preserve waiting custody and retry only unconfirmed work.
+
+All six focused cases passed in 14.643s (Nextest
+`8f5faf89-4c9f-4c70-8f70-646ffdf897d7`); all 233 selected regressions passed in
+351.662s (`55d6630f-5d2c-4d33-ba76-39ffab651d78`, 18 completion-matrix slow
+annotations). Strict all-target/all-feature Clippy, formatting, storage boundary
+and diff checks passed. The initial build caught an incorrect enum spelling in
+the fixture/gate, corrected to `MultipartManifest` before these runs. Specific
+multipart, numbered-version and marker-only deletion, ordinary abort and
+source-bound mixed integration remain gated, as does live frontend selection.
+Full workspace validation remains outstanding.
+
+#### Mixed specific deletion of a completed multipart null-version object
+
+Specific-mode multipart null-version deletion now joins Current mode in the mixed
+gate. Six cases cover 144 schedules: deletion while current, below a retained
+numbered marker, or below a retained numbered live row, crossed with PUT/UploadPart
+waiters, matching/unrelated same-PG keys, Unix/TLS and witness/later-member failure
+positions. The retained live row is a zero-length metadata-only canary; the deleted
+multipart predecessor has real encrypted parts and captured physical evidence.
+
+Every replica must expose the exact target and retained current row before
+installation. Partial apply and convergence remove only the target object and its
+manifest rows, preserve any retained current row, install the exact reclaim root
+and transition selected owners to reclaim references. Omitted/unfinished owners,
+files and acknowledgement rows remain unchanged. Fresh waiting decisions observe
+the surviving current row, with independent upload and reservation custody intact.
+Success, apply/release reply loss, retirement failure/reply loss and reinspection
+failure retain the existing exact retry and one-contender assertions.
+
+All six focused cases passed in 45.541s (Nextest
+`6719e145-54a4-4234-9fd0-79f2b37c7b90`); all 239 selected regressions passed in
+380.809s (`175504ba-3ba2-48eb-9716-98fc12a8db78`, 24 slow annotations: eighteen
+completion matrices and six new 24-schedule deletion matrices). The new matrices
+completed in about 77s under the broader parallel run versus 46s focused. Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+Numbered-version and marker-only deletion, ordinary abort and source-bound mixed
+integration remain gated, as does live frontend selection. Full workspace
+validation remains outstanding.
+
+#### Mixed specific deletion of a numbered standard object
+
+The mixed gate now admits Specific-mode deletion of numbered live Standard objects
+with their exact Segments reclaim payload. Numbered multipart targets, Current-mode
+numbered deletion and marker-only deletion remain excluded. The encrypted fixture
+constructs its terminal command with the numbered version before publication;
+readback uses that exact version and verifies decryptability on every member.
+
+Six cases cover 144 schedules: version 42 is current, below numbered marker 43, or
+below live version 43, crossed with PUT/UploadPart waiters, matching/unrelated
+same-PG keys, Unix/TLS and witness/later-member positions. The retained live row is
+a zero-length metadata-only canary. Before installation, every member must expose
+the exact version 42 row and the expected current row. Partial apply and convergence
+remove version 42 and its segment rows, preserve any retained current version,
+install its exact reclaim root and transfer the retained owner to reclaim references
+without changing files or acknowledgements. Fresh waiting decisions observe the
+surviving current row, with independent upload and reservation custody intact.
+The six cases cover success, apply/release reply loss, retirement failure/reply
+loss and reinspection failure with the shared exact retry assertions.
+
+Exclusion canaries independently construct Current-mode numbered standard deletion,
+Specific-mode numbered multipart deletion, and Specific deletion of null/numbered
+markers. Their target rows are present on every replica: numbered payloads are
+published with real ciphertext, and markers retain their durable write sequence.
+Each command round-trips through the complete-command codec and must be embedded-
+eligible but mixed-ineligible. Across PUT/UploadPart waiters and Unix/TLS, two drain
+attempts without running peer servers must return the coverage-gate diagnostic,
+preserve the pending slot and reservation custody, and leave replica/shadow state,
+exact target/current rows, retained owners, files and acknowledgements unchanged.
+All three exclusion canaries passed in 8.628s (Nextest
+`355ece3f-e88c-4f72-a89b-b3bc87bc56bf`), covering 16 waiter/transport scenarios
+and 32 rejected drain attempts. All 30 selected exclusion, numbered-standard,
+multipart-deletion and completion regressions passed in 83.322s
+(`14317645-9c13-495a-9b7d-05685c7bcd5d`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Initial fixture errors
+(reading a non-projected marker write-sequence field and recreating an existing
+bucket when seeding its proof) were corrected to query the durable sequence and
+use the existing bucket's reservation allocator. Full workspace validation remains
+outstanding; production eligibility is unchanged by these canaries.
+
+All six focused cases passed in 37.224s (Nextest
+`be7b8b5f-c513-4c74-ba66-3da4a720926e`); all 245 selected regressions passed in
+401.043s (`3d148741-4763-4132-97ca-13516d13f12a`, 24 slow annotations). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+The first focused build still used the fixture's old null-version readback and
+failed during setup; the corrected exact-version readback passed in both runs
+above. Numbered multipart and marker-only deletion, ordinary abort and source-bound
+mixed integration remain gated, as does live frontend selection. Full workspace
+validation remains outstanding.
+
+#### Mixed specific deletion of a numbered multipart object
+
+Specific-mode numbered MultipartManifest/Multipart deletion is now admitted. Six
+cases cover 144 schedules: the completed encrypted multipart version 42 is current,
+below marker 43, or below live version 43, crossed with PUT/UploadPart waiters,
+matching/unrelated same-PG keys, Unix/TLS and witness/later-member positions. The
+retained live version is a zero-length metadata-only canary. All-member preflight
+assertions pin both the exact target version and current row before installation.
+
+The shared matrix checks partial apply and convergence: version 42 and its
+object_parts/multipart_part_segments rows disappear, selected retained owners
+transfer to the exact reclaim root, and omitted/unfinished owners plus files and
+acknowledgements remain unchanged. Fresh waiting decisions observe any surviving
+version. Success, apply/release reply loss, retirement failure/reply loss and
+reinspection failure preserve waiting custody and retry only unconfirmed work.
+
+The former numbered-multipart exclusion canary is narrowed to Current mode, which
+remains excluded alongside Current-mode numbered standard deletion and all marker
+deletion. It still round-trips the command, asserts embedded eligibility and
+requires the exact mixed-gate diagnostic twice without peer servers or mutation.
+The earlier Specific-mode exclusion is superseded only by this positive matrix.
+
+All nine focused positive/exclusion cases passed in 46.263s (Nextest
+`702a768e-6c9d-4643-bd39-40cd86178eb6`); all 254 selected regressions passed in
+435.758s (`52f0e4e3-9e24-4199-abdf-f3f660e561da`, 30 slow matrix annotations).
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. Current-mode numbered and marker-only deletion, ordinary abort and
+source-bound mixed integration remain gated, as does live frontend selection.
+Full workspace validation remains outstanding.
+
+#### Mixed current deletion of numbered live objects
+
+Current-mode numbered live deletion is now covered for both Standard/Segments and
+MultipartManifest/Multipart targets. Six cases cross both payload layouts with
+PUT/UploadPart waiters, same/unrelated same-PG keys, Unix/TLS and witness/later-member
+positions (96 schedules). Every replica must expose the exact numbered version 42
+as current before installation. This is storage command coverage, not a change to
+AWS-facing selection of deletion versus delete-marker insertion.
+
+The shared matrix covers success, apply/release reply loss, retirement failure/reply
+loss and reinspection failure. Partial apply and convergence must remove the exact
+current/version rows and their standard segments or multipart manifests, transfer
+the exact retained owners to reclaim references, and preserve physical files,
+acknowledgements and unrelated multipart owners. Fresh waiting decisions see no
+current object, with waiting upload/reservation custody unchanged.
+
+The Current-mode numbered exclusion canaries are superseded by this positive
+matrix. Null/numbered marker deletion still has its decoded, embedded-eligible,
+no-peer-server mixed-rejection canary. Marker-only deletion, ordinary abort and
+source-bound mixed integration remain gated, as does live frontend selection.
+All seven focused positive/exclusion cases passed in 35.799s (Nextest
+`6323fda6-3d0f-40e5-8956-a2ba0fbefa9b`); all 258 selected regressions passed in
+449.066s (`69f11b16-52fa-43eb-baa2-d33e6b2df9b9`, 30 slow matrix annotations).
+Strict all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. Full workspace validation remains outstanding.
+
+#### Mixed numbered-marker deletion
+
+Specific deletion of a numbered marker is now admitted. Six cases cover 240
+schedules: a marker with no predecessor, a current marker over real standard or
+multipart ciphertext, and a noncurrent marker beneath a newer live row or marker,
+crossed with PUT/UploadPart waiters, same/unrelated same-PG keys, Unix/TLS and
+witness/later-member positions. The newer live row is a zero-length metadata-only
+canary. Every member must expose the exact target marker, current row and retained
+version before installation; the retained live version's pre-delete noncurrent
+state is checked separately from its post-delete current state.
+
+Success and partial apply/retry must remove exactly the numbered marker and expose
+the expected surviving version (or absence). Real retained payloads keep their
+manifest, encrypted readback, owners, files and acknowledgements. Waiting decisions
+observe the resulting current row; independent upload/reservation custody remains
+unchanged. The matrix includes apply/release reply loss, retirement failure/reply
+loss and reinspection failure with exact retry checks.
+
+Null-marker deletion remains excluded and retains its decoded no-server rejection
+canary. Ordinary abort, source-bound mixed integration and live frontend selection
+also remain gated. All seven focused positive/exclusion cases passed in 63.247s
+(Nextest `6d17c1c7-5ff9-428f-9adc-830d6d807c64`, six 40-schedule matrix slow
+annotations); all 264 selected regressions passed in 486.478s
+(`eec78c24-e6df-425e-b414-2bfc1352d751`, 36 slow matrix annotations). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+The initial fixture assertion incorrectly used the restored-current row as its
+pre-delete noncurrent expectation; separate exact pre/post rows corrected that
+fixture without changing production behavior. Full workspace validation remains
+outstanding.
+
+#### Mixed null-marker deletion
+
+Specific deletion of a null marker joins numbered-marker deletion. Six cases cover
+336 schedules: no predecessor; revealing a numbered standard or multipart payload;
+remaining below a newer live row or marker; and preserving a pre-existing standard
+or multipart reclaim root. These seven relationships cross PUT/UploadPart waiters,
+same/unrelated same-PG keys, Unix/TLS and witness/later-member positions.
+
+The reclaim cases first apply the actual displacing null-marker command on every
+store, transferring retained owners to its exact reclaim root before deletion is
+installed. Each later partial/final check requires that root, owner references,
+files and acknowledgement rows to remain unchanged. The other cases pin exact
+marker/current/version rows, restore the retained version's current lifecycle when
+appropriate, and preserve encrypted payload readback and manifest ownership.
+Success, apply/release reply loss, retirement failure/reply loss and reinspection
+failure use the shared waiting-custody and exact retry assertions.
+
+The null-marker exclusion canary is superseded by this positive matrix. Ordinary
+abort and source-bound mixed integration remain gated, as does live frontend
+selection. All six focused cases passed in 90.237s (Nextest
+`1787ac7a-e885-4452-aec8-5601a3f9f268`, six 56-schedule matrix slow annotations);
+all 269 selected regressions passed in 540.176s
+(`bf82ae00-2b5b-4c52-99d0-814723052639`, 42 slow matrix annotations). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+The initial build referenced an inaccessible test helper; the fixture now derives
+its successor ID directly from durable replica state. Full workspace validation
+remains outstanding.
+
+#### Mixed ordinary streamed-PUT abort
+
+The mixed gate admits ordinary StreamAbort only with the exact streamed-PUT
+creation-proof operation class, command epoch, bucket and key, and consistent
+session identities throughout its staged-segment manifest. UploadPart abort,
+multipart-upload abort and
+source-bound abandonment remain excluded. Shared embedded abort canaries also
+assert this distinction using their coherent PUT/UploadPart commands.
+
+Six mixed cases cover empty/two-segment PUT sessions, PUT/UploadPart waiters,
+same/unrelated same-PG keys, Unix/TLS and witness/later-member positions. Additional
+exact-session PUT waiters exercise successful decision callbacks followed by the
+retained-attempt rejection. In total these cover 108 schedules across success,
+apply/release reply loss, retirement failure/reply loss and reinspection failure.
+
+Every applied member must lose its session and segment rows while retaining the
+exact Retiring(Unpublished) owner, including the unused window and ReleaseDue
+creation/generation responsibilities; unapplied members retain the original
+session, segment manifest and active owner. Physical files and acknowledgement
+rows remain exact. The creation proof releases before slot retirement, independent
+waiting proof/upload custody remains unchanged, and retry counters forbid replay
+of confirmed phases. Exact-session rejection leaves the retired owner intact.
+
+The pre-transport rejection matrix independently crosses proof epoch, bucket and
+key, and one staged segment's session ID, for PUT/UploadPart waiters over Unix/TLS.
+Each starts from a mixed-eligible real abort and leaves remote servers unstarted.
+All four crossed contexts must fail mixed eligibility. The proof cases additionally
+require the mixed-drain diagnostic; the crossed-segment case pins the earlier
+inventory rejection that prevents its installation. Both boundaries preserve
+replica observations, reservations, owner/session/segment custody, physical files
+and acknowledgement rows. Ordinary context decoding alone is not treated as
+semantic admission.
+
+Review follow-up validation: all 23 selected mixed PUT-abort, embedded PUT/UploadPart
+abort and mixed eligibility tests passed in 59.448s (Nextest
+`3d544152-9b68-4a2e-8314-58c4b70c284c`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+was not rerun for this follow-up.
+
+Validation: all six focused mixed PUT-abort tests passed in 26.847s; the broader
+290-test mixed-contender, completion and embedded-abort selection passed in
+577.503s (Nextest `c9d19523-0fd9-4950-b0bd-1c7f9025c8a2`). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+UploadPart/multipart abort and source-bound mixed integration remain gated, as
+does live frontend selection. Full workspace validation remains outstanding.
+
+#### Mixed UploadPart abort fixture and exclusion baseline
+
+The next mixed family at this baseline was ordinary UploadPart session abort.
+Unlike streamed PUT,
+its creation proof is already released by introduction; the abort carries no
+terminal bucket proof. Its mixed success/retry matrix must therefore assert no
+reservation release rather than copying the PUT abort release-loss scenario.
+
+The owner-local mixed fixture now stages a real provisional-encryption UploadPart
+attempt with zero or two segments, an independent populated sibling attempt, and
+optionally committed parts 3 and 11 (including an older selected part at the
+aborted attempt's part number). Every actual cohort member is checked for the
+exact upload, owners, session/segment rows, committed parts and manifests. Physical
+files and acknowledgement rows are captured and verified, and provisional-key
+opening pins the production encryption lineage. The common stream-abort evidence
+helper is shared with PUT without changing production APIs.
+
+The initial exclusion matrix covered 32 schedules: empty/populated aborted attempt,
+committed parts present/absent, PUT/independent-upload waiters, same/unrelated
+same-PG keys, Unix/TLS and witness/later remote members. Each coherent command
+was embedded-eligible but mixed-ineligible, with two rejected drain attempts and no
+peer servers started; all retained/physical custody and reservations remain
+unchanged. This is fixture and fail-closed admission evidence, **not** mixed abort
+convergence evidence. The gate remained closed until success, partial application,
+retirement/reinspection retry, same-upload/different-part and exact-session cases
+were covered. Multipart-upload abort, source-bound abandonment and live frontend
+selection also remained gated. The following slice replaces this temporary
+UploadPart exclusion with the positive mixed matrix.
+
+Validation: all 17 selected mixed/embedded abort tests passed in 43.489s (Nextest
+`ec0a651d-23d9-45ca-bef6-8f46d2a653cc`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Initial fixture failures
+exposed overlong session labels and independently generated replica initiation
+timestamps; the labels now satisfy the real session-ID limit and setup pins one
+clock value across replicas without weakening equality assertions. Full workspace
+validation remains outstanding.
+
+#### Mixed ordinary UploadPart abort
+
+The ordinary mixed stream-abort gate requires consistent segment session identities
+and a retained-owner subject validated in the same read snapshot as the exact
+pending context. Proof absence alone does not distinguish UploadPart from a
+malformed PUT. The opaque subject check loads the owner even for empty manifests:
+UploadPart requires no command proof and retained ReleaseDue creation custody;
+PUT requires its exact retained creation-proof identity. Proof-bearing PUT aborts
+also require the epoch/bucket/key/operation shape checks. Decoded wire evidence
+does not mint this retained-subject capability. Multipart-upload abort and
+source-bound abandonment remain excluded.
+
+Twelve cases exercise empty/two-segment aborts across seven waiter relationships:
+same-key PUT, independent upload, same upload/part, same upload/different part,
+exact session, unrelated same-PG PUT, and unrelated same-PG independent upload.
+Each runs Unix/TLS with a remote witness or later member, independently of key
+relationship. Success covers committed parts present/absent; fault schedules keep
+committed parts. The total is 392 schedules across success, marker reply loss,
+remote apply reply loss, retirement failure/reply loss and reinspection failure.
+
+Every interrupted boundary asserts exact per-member applied indices, session and
+segment removal, full retained owner state (including the unused window), sibling
+and committed-part custody, files and acknowledgements. No reservation release
+hook may run. Retries count marker/retirement/reinspection attempts and skip
+confirmed work. Fresh decisions compare the exact waiting upload and part;
+exact-session decisions proceed to capture and must reject retained-attempt reuse
+without mutation. A separate proof-free crossed-segment canary rejects mixed
+eligibility and pending installation before transport or mutation.
+
+The missing-PUT-proof regression strips only that proof from coherent empty and
+two-segment PUT aborts, recomputes their complete command and indexes, and proves
+that the command-only shape is still ambiguous. With peer servers unstarted,
+two mixed-drain attempts must reject with the retained-subject diagnostic before
+publication or transport, preserving pending state, all-member owner/session/
+segment custody, shard files, acknowledgements and reservations. PUT/UploadPart
+waiters and Unix/TLS are covered. Review follow-up validation: all 43 selected
+pending inspection/restart, mixed abort, embedded UploadPart abort and eligibility
+tests passed in 125.532s (Nextest `d3d21cc3-e024-46d3-9cf7-2f6594009c43`). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks passed.
+Full workspace validation remains outstanding.
+
+Validation: all 29 selected mixed PUT/UploadPart abort, embedded UploadPart abort
+and eligibility tests passed in 120.712s (Nextest
+`cf04d6a2-6c46-43a2-a912-a57a425d2e43`), including the 392-schedule positive matrix
+and four crossed-segment cases. Strict all-target/all-feature Clippy, formatting,
+storage boundary and diff checks passed. All seven neighboring multipart-abort
+tests also passed in 39.565s (Nextest `fde96b8a-ea6b-48c0-82a7-345f923893b7`).
+Full workspace validation remains outstanding. Live frontend
+selection remains gated; checkpoint transferability remains a separate
+workstream, not an activation prerequisite.
+
+#### Mixed multipart-upload abort fixture and exclusion baseline
+
+Whole-upload abort remained mixed-ineligible at this fixture baseline while its
+convergence matrix was built. The owner-local fixture supports an independent
+source upload/key and
+seeds exact Unix/TLS file and acknowledgement evidence for committed parts 3/7,
+an unfinished replacement of part 3, an empty part-15 session, and an already
+closed part-20 attempt. Both zero- and two-segment variants retain their real
+provisional MPU encryption lineage. Exact owner/upload/session/part/segment,
+generation-reservation and counter tables are compared on every actual member;
+all physical shards and acknowledgements are checked, with decrypted readback.
+
+The former 48-schedule exclusion matrix covered same-key PUT, independent upload,
+same-upload part, same-upload different part, unrelated same-PG PUT and unrelated
+same-PG independent upload; each crosses Unix/TLS and witness/later remote
+positions independently. The command was coherently checksummed/indexed and
+embedded-eligible. With no peer servers started, two mixed drain attempts
+rejected with the covered-family diagnostic and preserved all-member metadata,
+reservations, physical evidence and the exact pending slot. This fixture and
+exclusion baseline is superseded by the success/retry matrix below.
+
+The subsequent slice below adds publication, all-member apply, exact abort-proof
+release, retirement and
+fresh-decision retry coverage, including same-upload `NoSuchUpload` and independent
+waiter isolation before opening this family. Source-bound abandonment and live
+frontend selection remain gated. All 11 selected mixed, embedded and direct
+multipart-abort tests passed in 52.512s (Nextest
+`5b3d46f8-2498-4927-8f22-7627f54d308d`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+remains outstanding.
+
+#### Mixed multipart-upload abort publication and retries
+
+Mixed eligibility now includes ordinary whole-upload abort only with a consistent
+cleanup subject and the exact abort-proof epoch, bucket, key and operation class.
+The independent-waiter proof exclusion remains mandatory. Source-bound abandonment
+and live frontend selection remain gated.
+
+Fourteen cases cover 336 schedules: zero/two segments, six waiter relationships,
+Unix/TLS, remote witness/later member, and success or marker reply loss, remote
+apply reply loss, release reply loss, retirement failure/reply loss and reinspection
+failure. Every interrupted boundary pins exact per-member application, retained
+owner/reference/resource transitions, removal of upload/part/session/segment rows,
+and unchanged shard files/acknowledgements with provisional-key readback. Independent
+uploads and waiting owners remain unchanged. Same-upload waiters receive exact-ID
+`NoSuchUpload` without invoking the decision callback; other callbacks receive their
+exact original upload/part or current-object facts.
+
+The abort proof is released on its authoritative bucket primary before slot
+retirement. Bucket reservations are primary-local, not replicated command state:
+other members retain their original fixture rows. Tests compare each member's
+exact expected reservations, require the waiting proof to survive, and count
+marker/release/retirement/reinspection retries without repeating confirmed phases.
+Sixteen no-server negatives independently cross abort-proof operation, epoch,
+bucket and key and require rejection before publication/transport with unchanged
+metadata, custody, files, acknowledgements and reservations.
+
+All 24 selected mixed, embedded and direct multipart-abort tests passed in
+102.864s (Nextest `9b141767-514f-4060-b6e6-8ec775764567`). Strict
+all-target/all-feature Clippy, formatting, storage boundary and diff checks
+passed. The initial runs corrected fixture assumptions about primary-local
+reservation placement and pinned the earlier shared subject-rejection diagnostic;
+no production reservation semantics changed. Full workspace validation remains
+outstanding.
+
+#### Mixed source-bound abandonment fixture and exclusion baseline
+
+At this baseline the family remained mixed-ineligible. Its owner-local fixture starts
+from a real provisional-encrypted UploadPart finalizer, records abandonment
+through the existing primary/replica handoff, and installs the source-bearing
+cleanup. The independently encoded expected context must equal the durable
+pending bytes, not merely share its command ID. Both first publication and
+replacement attempts are covered; the latter preserves the previous committed
+part and its files/acknowledgements.
+
+The 48-schedule matrix crosses six waiter relationships (same-key PUT,
+independent upload, same-upload same/different part, unrelated same-PG PUT and
+independent upload), remote witness/later member and Unix/TLS. Each command is
+embedded-eligible but mixed-ineligible. With no peer servers, repeated mixed
+admission must reject before transport or publication and preserve the exact
+pending context, all-member metadata, source finalization reservation, waiting
+custody and real ciphertext/file/acknowledgement evidence. The source proof and
+a lease-renewed copy cannot masquerade as an independent waiting proof.
+
+This was not convergence evidence and did not open the family. At that point,
+remaining work included mixed publication/application/release/retirement/reinspection
+retries, empty and already-published source owners, exact-session reuse, and the
+source certificate/owner corruption matrix. The following slice advances only
+the nonempty unpublished case; its remaining gates are authoritative. Live
+frontend selection remains gated. Both new tests passed their 48 schedules;
+the combined mixed/embedded stream-introduction and Direct PUT finalizer
+selection passed all 24 tests in 40.057s (Nextest
+`afab6669-8060-4011-9c23-debfbe821d39`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+remains outstanding.
+
+#### Mixed nonempty source-bound abandonment convergence
+
+The first source-bound mixed gate admits only nonempty cleanup manifests. Empty
+unpublished and already-published cleanup remain excluded, with the existing
+zero/two-segment context corpus pinning the shape distinction. Live frontend
+selection remains gated. The preceding exclusion baseline is superseded for
+nonempty unpublished first-part/replacement finalizers only.
+
+The 392-schedule success/retry matrix crosses both source variants, seven waiter relationships
+(including exact-session reuse), remote witness/later member and Unix/TLS, with
+success, marker reply loss, remote apply reply loss, finalization-proof release
+reply loss, retirement failure/reply loss, and reinspection failure. It checks
+exact per-member partial application, source-owner closure and finalization-proof
+custody, unchanged upload/previous part, shard files and acknowledgements, and
+provisional-DEK readback. Retry counts pin the exact marker, release, retirement
+and reinspection boundaries and forbid replaying confirmed earlier phases.
+
+Fresh decisions retain the exact upload and requested part; exact-session reuse
+lets the decision callback succeed and must then reject adoption of the retained
+abandoned attempt without mutation. Other callbacks deliberately decline only
+after validating their fresh facts. The one-contender barrier remains enforced.
+Empty/published owner integration and the mixed source/owner corruption matrix
+remain separate work before broadening this gate. All 31 selected mixed,
+embedded, Direct PUT finalizer and context tests passed in 109.246s (Nextest
+`d49c1640-1fe9-4289-ae13-807d2b4f9fb0`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+remains outstanding.
+
+#### Mixed empty source-bound abandonment fixture baseline
+
+The fixture now constructs a genuinely empty UploadPart finalizer as well as the
+existing one-segment attempt. Both use the same provisional MPU lineage and
+production abandonment handoff; exact encoded cleanup bytes must match the
+installed pending context. Empty attempts retain one unused window and no
+segment ciphertext, rather than pretending an empty plaintext has an encrypted
+shard. The verifier checks absence of both files and acknowledgement rows at
+every participant in that unused window. For replacement attempts the old
+committed part remains nonempty, with exact retained metadata, files,
+acknowledgements and decryptable ciphertext.
+
+Two rejection tests cover 56 schedules across first/replacement finalizers,
+seven waiting-subject relationships including exact session, remote witness/later
+member and Unix/TLS. With no servers, two admission attempts must reject at the
+mixed family gate and leave all-member metadata, source and waiting proof
+custody, pending context and physical evidence unchanged. This independently
+pins the empty-manifest exclusion with coherent installed commands rather than
+malformed nonempty commands with their segments removed.
+
+No eligibility expanded at this fixture baseline. Empty unpublished and
+already-published cleanup share the empty command manifest; their retained-owner
+lifecycle had to be distinguished before opening one without the other. The
+next slice below supersedes this exclusion for unpublished owners only. The two new tests passed all
+56 schedules. The combined mixed, embedded, Direct PUT finalizer and context
+selection passed all 33 tests in 114.707s (Nextest
+`f08f7e45-1be4-4ea1-b3f3-947fa89193b4`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+remains outstanding.
+
+#### Mixed empty unpublished finalizer admission and convergence
+
+Mixed source-bound cleanup now requires an owner-local subject minted in the
+same read snapshot as pending inspection. It loads the exact retained
+bucket/key/session owner, validates topology and the generation high-water
+fence, and accepts only UploadPart owners that are Active or
+Retiring(Unpublished). The retained window count must equal the staged manifest
+plus its unused window, and selected segment references must match those windows.
+This distinction applies to empty and nonempty manifests, and to inspections
+after cleanup application as well as fresh publication. Command shape alone is
+not admission authority.
+
+The empty first/replacement cases now run the same 392 schedules as nonempty
+cleanup: all seven waiter relationships, both remote positions and Unix/TLS,
+success and all six interruption/retry boundaries. Together these cover 784
+schedules. Existing published-source fixtures independently prove that coherent
+zero/two-segment sources, including displaced published owners, remain
+embedded-eligible but fail the mixed retained-subject gate without mutation.
+These exclusions deliberately reach retained-subject validation rather than
+failing the command-family shape check.
+
+Already-published mixed convergence and the mixed source/owner corruption matrix
+remain outstanding. Live frontend selection remains gated. All 39 selected
+mixed, embedded, Direct PUT finalizer and context tests passed in 152.042s
+(Nextest `47fe4f53-accc-4cb3-a1be-925e624fce57`). Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. Full workspace
+validation remains outstanding.
+
+#### Mixed already-published source fixture and exclusion baseline
+
+The mixed fixture now publishes a real empty or encrypted part, then creates a
+distinct finalizer with a new command ID and independent finalization proof for
+that same payload. Only the duplicate is abandoned. The existing handoff records
+its primary/replica abandonment and installs the source-bearing empty cleanup;
+the exact durable bytes must match the independently constructed context. The
+successful publishing command is never relabeled as abandoned.
+
+The former four-test exclusion baseline covered 112 schedules: empty/nonempty published part, first publication
+or replacement of a previous nonempty part, seven waiter relationships including
+exact session, remote witness/later member and Unix/TLS. The command passes the
+embedded and mixed shape checks but, with no peer servers, two mixed attempts
+must reject specifically at retained-subject admission. All-member snapshots,
+pending context, published owner/references/resources, current and displaced
+part metadata, shard files, acknowledgements and provisional-DEK readback remain
+unchanged. The duplicate proof remains held and cannot serve as an independent
+waiting proof, including after changing only its renewable deadline.
+
+This established a coherent mixed fixture and executable exclusion, not mixed
+published-cleanup convergence. No eligibility expanded at that point. Published-owner proof
+retention/release and retirement retries, older displaced/completed/reclaim
+source destinations, and mixed corruption checks remain follow-up work. Live
+frontend activation remains gated. All four new tests passed their 112 schedules.
+The combined finalizer/context selection passed all 43 tests in 183.008s
+(Nextest `24633a0e-da22-4a82-90cb-22dc0903c989`). Strict all-target/all-feature
+Clippy, formatting, storage boundary and diff checks passed. Full workspace
+validation remains outstanding.
+
+#### Mixed selected-published-part finalizer convergence
+
+The next covered source is a still-selected published multipart part. Retained
+subject admission requires Published lifecycle, an empty cleanup manifest, the
+source's exact retained segment/window manifest, matching upload/part identity
+and payload generation, only Part destinations, and an exact durable current
+part row. The row check also separates empty published parts from completed
+objects whose empty reference sets cannot establish the destination alone.
+Displaced-source, completed-object and reclaim destinations remain mixed-gated;
+their coherent embedded fixtures independently assert the retained-subject
+rejection without mutations. The preceding selected-part exclusion baseline is
+superseded by this convergence matrix, not by a family-wide admission.
+
+Fourteen cases cover 784 schedules: empty/encrypted source, first/replacement
+publication, all seven waiter relationships, both remote positions and Unix/TLS,
+success and the six existing failure/retry boundaries. Every cohort member must
+retain its published owner, original finalization resource and exact references;
+application adds only the distinct abandoned-finalization proof. Partial apply
+checks that exact addition only on members already applied. The selected part,
+previous displaced part, upload, ciphertext/files/acknowledgements and independent
+waiter remain unchanged. Release removes only the duplicate proof; the existing
+phase counters require exact retries and skip confirmed earlier effects.
+
+Fresh callbacks still observe the exact upload/part, and exact-session reuse
+reaches storage capture then rejects adoption without mutation. The owner-local
+shared verifier covers both published and unpublished handoffs without weakening
+their different lifecycle expectations. No frontend selection is enabled.
+Older displaced/completed/reclaim-source convergence and mixed source/owner
+corruption remain outstanding. All 18 selected published convergence/exclusion
+tests passed in 136.859s (Nextest `8a88351a-7f91-4df4-b636-5c2d667af8a3`).
+All five neighboring unpublished success/context tests passed in 41.884s
+(`3d508e8c-cb28-4183-90a7-2301c4c69fb1`). Strict all-target/all-feature Clippy,
+formatting, storage boundary and diff checks passed. Full workspace validation
+remains outstanding.
+
+#### Mixed displaced-part source fixture and exclusion baseline (superseded gate)
+
+The mixed fixture now replaces an already-published empty/encrypted source part
+with a distinct nonempty encrypted successor before abandoning a separate
+finalizer for the original payload. The source's own successful publication is
+not abandoned. The successor command must name the original part as its exact
+displaced preimage and use a different physical generation. The installed
+source-bearing cleanup remains byte-bound to the independent finalizer.
+
+Two tests cover 56 schedules across empty/encrypted source, all seven waiter
+relationships, remote witness/later member and Unix/TLS. The source passes
+command-shape and embedded eligibility but, without peer servers, two mixed
+attempts must fail specifically at retained-subject admission. Every member
+retains the exact retired source owner and unchanged selected successor owner,
+part and segment rows. Both payloads retain exact files and acknowledgement
+rows with provisional-DEK readback; the empty source retains only its unused
+window. The pending context, source proof, waiting custody and unrelated metadata
+remain unchanged. Shared verification now explicitly distinguishes the original
+payload's ownership from the currently selected part instead of assuming they
+are the same record.
+
+No eligibility expands. Displaced-source proof handoff/retry convergence,
+completed/reclaim-source integration and mixed corruption coverage remain
+outstanding. Live activation remains gated. All seven focused displaced,
+selected-part, unpublished and embedded-lineage tests passed in 77.681s
+(Nextest `b369642d-3295-4f14-bbc1-70daa173ad69`). Formatting, strict all-target/
+all-feature Clippy, the storage boundary checker and diff checks passed. The full
+workspace suite has not been rerun for this fixture-only slice.
+
+#### Mixed displaced-part source convergence
+
+The mixed candidate now admits a source-bound finalizer for a displaced part
+only when the pinned snapshot retains its exact source manifest, a
+`Retiring(PublishedUnreferenced)` owner without references, and a newer selected
+generation for the same upload/part. Empty manifests require the same retained
+subject evidence. Completed-object and reclaim sources remain excluded; this
+does not enable live frontend selection.
+
+The displaced fixture now runs 392 schedules: empty/encrypted sources, seven
+waiter relationships, remote witness/later member, Unix/TLS, and success plus
+marker/application/release/retirement/lost-retirement-reply/reinspection retries.
+Each schedule checks exact retry counts, confirmed-work skipping, all-member
+source and successor ownership, current part/segment rows, both payloads' files
+and acknowledgement rows, provisional-key readback, and independent waiter
+custody. Exact-session reuse reaches storage capture and is rejected without
+mutation. Only the abandoned duplicate finalizer's proof is released.
+
+All 20 focused displaced, selected-part and embedded lineage/exclusion tests
+passed in 105.603s (Nextest `2f14da54-76fc-4966-ac78-aa375bdb752b`). Formatting,
+strict all-target/all-feature Clippy, the storage boundary checker and diff
+checks passed. The full workspace suite has not been rerun for this slice.
+Completed/reclaim-source convergence and mixed corruption coverage remain
+outstanding.
+
+#### Mixed completed-object source fixture and exclusion baseline
+
+A new mixed fixture completes a real encrypted two-part upload, then installs
+source-bound cleanup for a distinct duplicate finalizer of its first part. The
+successful original publication remains applied. The duplicate owns an
+independent reservation proof and is authenticated through the ordinary
+abandonment/cleanup handoff before conversion to Unix/TLS peers.
+
+Sixteen schedules cross same-key/unrelated-same-PG waiters, PUT/independent
+UploadPart, remote witness/later member and Unix/TLS. Without peer servers,
+two attempts must reject specifically at retained-subject admission, despite
+passing command-shape and embedded eligibility. Every member retains the
+completed object, exact manifest and complete retained owners. All source files
+and acknowledgement rows remain exact, and committed-DEK readback still opens
+both parts. Pending context, source/waiter reservations and unused embedded
+copies remain unchanged.
+
+This is a fixture baseline, not an eligibility expansion. Completed-object
+handoff/retry convergence (including same-upload waiters and empty parts),
+reclaim-bound source integration and mixed corruption coverage remain open.
+All five focused completed-source, displaced and selected-part tests passed in
+65.159s (Nextest `ca20e2fe-55d2-4d06-8947-7ec70dd7ab73`). Formatting, strict
+all-target/all-feature Clippy, the storage boundary checker and diff checks
+passed. The full workspace suite has not been rerun for this fixture-only slice.
+
+#### Completed-object source subject matrix before admission
+
+The completed-object fixture now supports empty as well as encrypted selected
+parts. Two tests cover 56 schedules across those payload shapes, all seven
+waiter relationships, remote witness/later member and Unix/TLS. The added
+relationships include the completed upload's same/different part and the exact
+old stream session, not only independent uploads. All still reject before
+transport at retained-subject admission; no family gate expands here.
+
+The owner-local verifier also requires, on every member, that the exact
+completed version is current and that the original upload is absent with its
+own `NoSuchUpload` identity. The shared physical readback derives expected
+plaintext from the fixture's selected segment count, supporting genuinely empty
+parts without weakening the encrypted part checks. Complete retained ownership,
+manifest, physical evidence, pending context and reservation assertions remain
+in place. These tests establish fixture provenance and exclusion, not successful
+waiting-request outcome or proof-transfer coverage.
+
+All six focused completed-source and neighboring convergence tests passed in
+71.538s (Nextest `9c4737c7-9a87-410d-9e97-a1ea22f8d123`). After removing an
+unnecessary comparison allocation, both completed-source tests passed again in
+37.165s (Nextest `c33cfcab-a6d3-48d7-998e-bd9cc3fc8341`). Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. The full
+workspace suite has not been rerun. Completed-object handoff/retry convergence,
+reclaim integration and corruption coverage remain outstanding before activation.
+
+#### Mixed completed-current-object handoff and retries
+
+The candidate gate now also admits a published source whose exact part and
+segment manifest are retained by the current completed object. Admission compares
+the full projected object-part row, the source segments at the object's version,
+and every reference's object generation/part destination. Empty parts require
+the same exact manifest evidence rather than inferring completion from empty
+references. Reclaim-bound and noncurrent-object sources remain gated.
+
+Fourteen tests cover 392 schedules: empty/encrypted sources, seven waiter
+relationships, remote witness/later member, Unix/TLS, and success plus marker,
+apply, release, retirement, lost-retirement-reply and reinspection retries.
+Only the duplicate finalizer's independent proof is released; its exact custody
+is appended to the source owner while siblings, completed object and manifest,
+files, acknowledgements and committed-DEK readback remain intact on all members.
+The matrix pins retry counts and confirmed-work skipping. Same-upload waiters
+(including different part and exact old session) receive the requested upload's
+`NoSuchUpload` before their callback; same-key PUT sees the exact completed
+object, and unrelated same-PG waiters retain their own decision facts.
+
+All 18 focused completed-object, displaced/selected-part and reclaim-exclusion
+tests passed in 116.710s (Nextest `7a829bef-3f7d-4b5e-89e8-a8722088e6c5`), after
+adding the all-replica exact-current-object checks to partial and final states.
+Formatting, strict all-target/all-feature Clippy, storage boundary and diff
+checks passed. The full workspace suite has not been rerun. Reclaim-bound and
+noncurrent-object source integration and mixed corruption coverage remain
+outstanding. Live frontend selection remains gated.
+
+#### Mixed reclaim-bound source fixture and exclusion baseline
+
+The completed-source fixture can now overwrite the original completed object
+with a distinct encrypted multipart successor before installing a separate
+abandoned finalizer for the original part. Expected old owners are transformed
+from Object to Reclaim destinations independently of the durable rows; the
+successful source publication is never abandoned. The successor has a different
+object generation and its own exact retained owners and manifest.
+
+Two tests cover 56 schedules: empty/encrypted old parts, all seven waiter
+relationships, remote witness/later member and Unix/TLS. With no peer servers,
+two mixed attempts must reject specifically at retained-subject admission while
+the shape and embedded gates accept the source. Every member preserves the exact
+reclaim record reconstructed from the old manifest, all old owner/resource rows,
+and the current successor and its owners. Both generations retain exact physical
+files and acknowledgement rows and committed-DEK readback. The source upload
+remains absent with its exact identity; pending context, source/waiter proofs
+and unused embedded copies remain unchanged.
+
+This slice does not expand eligibility. Reclaim-bound handoff/retry convergence,
+noncurrent-object sources and mixed corruption coverage remain outstanding.
+All six focused reclaim-bound, completed-object and embedded exclusion tests
+passed in 58.354s (Nextest `b3cb2ce0-3288-4374-90df-0d0e081476db`). Successor
+seeding uses a fixed fixture clock and asserts the complete upload record is
+identical on every member before publishing any part. Formatting, strict
+all-target/all-feature Clippy, storage boundary and diff checks passed. The full
+workspace suite has not been rerun for this fixture-only slice.
+
+#### Mixed reclaim-bound source handoff and retries
+
+Reclaim-bound source admission now requires a `Retiring(PublishedRetained)`
+owner whose source manifest matches its retained windows, the exact reclaim
+root at the source upload's object generation, and exactly one matching part
+entry containing the complete projected source segment list. Every retained
+reference must name that same reclaim generation and part. Empty source parts
+must have an exact empty part entry; empty references alone do not establish
+reclaim provenance. Noncurrent-object references remain excluded.
+
+Fourteen tests cover 392 schedules across empty/encrypted source payloads,
+seven waiter relationships, remote witness/later member, Unix/TLS, and success
+plus marker/application/release/retirement/lost-retirement-reply/reinspection
+retries. Partial and final assertions preserve the exact old reclaim root and
+owners while adding only the duplicate finalizer's proof custody. They also
+preserve the current replacement object, its complete owners and manifest,
+both generations' files/acknowledgements and committed-DEK readback. Retry
+counts and confirmed-work skipping are exact. Same-upload waiters get their
+own `NoSuchUpload`; same-key PUT sees the replacement object, not the reclaimed
+source. Independent waiters retain their own request facts and reservations.
+
+All 18 focused reclaim-bound, completed-object and embedded lineage tests
+passed in 108.920s (Nextest `be01f836-04ac-4218-a1a0-6fa9ee27b744`). Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+The full workspace suite has not been rerun. Noncurrent-object source
+integration and mixed corruption coverage remain outstanding. Live frontend
+selection remains gated.
+
+#### Mixed source-owner immutable binding correction
+
+Mixed admission now reuses the authoritative abandonment source-owner subject
+validator before any lineage-specific eligibility check. This binds bucket/key,
+upload ID and generation, part number, payload generation, introduction-before-
+source command ordering and the exact finalization proof subject. Both apply
+and admission call the same helper; admission still loads and validates the
+owner and high-water fence in its pinned read snapshot.
+
+A 24-schedule regression independently crosses upload generation (selecting a
+structurally valid placement collision), equal introduction/source position and
+later introduction position, across empty/encrypted published parts and remote
+witness/later member with Unix/TLS. The positive owner first passes inspection.
+Each crossed owner preserves physical window geometry, references and resources
+(with window owner IDs reconstructed from the parent just as SQL does) and independently
+passes structural validation, but fails inspection with the exact source-binding
+diagnostic. Two mixed attempts with no peer servers then reject at admission,
+leaving the pending slot, all metadata observations, proofs and unused embedded
+copies unchanged. Restoring the single damaged field restores the complete
+original durable state and physical/readback checks. SQLite write counters must
+remain unchanged during admission attempts; only the fixture's deliberate
+damage/restoration updates may advance them.
+
+The 24-case regression passed in 23.786s (Nextest
+`0a4bae94-143a-4a73-9847-1d41f2089cf1`) after correcting its snapshot and
+restoration bookkeeping. All nine neighboring selected recovery tests passed
+in the preceding run (`53bf4305-2bfe-4688-ba5a-c389204f0ef7`); that run still
+contained the then-failing regression fixture. Formatting, strict all-target/
+all-feature Clippy, storage boundary and diff checks passed. The full workspace
+suite has not been rerun. This closes a pre-effect admission gap; no new family
+is enabled and live frontend selection remains gated.
+
+#### Mixed noncurrent-object source fixture and exclusion baseline (superseded gate)
+
+The completed-source fixture now distinguishes current, reclaim and noncurrent
+destinations explicitly. The noncurrent variant publishes numbered version 42,
+asserts it is current on every member, then publishes version 43 and asserts
+that it becomes current everywhere before installing source-bound cleanup for
+an independent finalizer of version 42's selected part. No reclaim root is
+created for that retained numbered version.
+
+Every member must observe version 42 without a noncurrent timestamp before the
+transition and with `became_noncurrent_at` equal to version 43's publication
+timestamp afterward and after each rejected admission. The fixture gives the
+two versions distinct publication timestamps so accidentally retaining the old
+version's timestamp cannot pass.
+
+Two tests cover 56 schedules across empty/encrypted old parts, seven waiter
+relationships, remote witness/later member and Unix/TLS. With peer servers
+absent, two mixed attempts must stop at retained-subject admission while
+command-shape and embedded eligibility remain valid. Exact old-version and
+current-version manifests, owners, physical files, acknowledgements and
+committed-DEK readback remain intact. The old upload stays absent, the source
+and waiter proofs stay held, and pending context and unused embedded stores
+remain unchanged. This does not expand eligibility; noncurrent-object handoff
+and retry convergence and mixed corruption coverage remain outstanding.
+
+All six focused noncurrent-object, current-object and reclaim convergence tests
+passed in 65.775s (Nextest `cab75e00-9573-470c-9187-962cdf736397`). Formatting,
+strict all-target/all-feature Clippy, storage boundary and diff checks passed.
+Both noncurrent tests passed again with the timestamp assertions in 45.529s
+(Nextest `66c6aaa9-dd9e-40f6-b9a3-f4ba1d78dd83`).
+The full workspace suite has not been rerun for this fixture-only slice. Live
+frontend selection remains gated.
+
+#### Mixed noncurrent-object handoff and retries
+
+Completed-object contender admission resolves the exact object version by the
+durable completion-upload index, including for empty parts with no physical
+references. The live row must be a multipart manifest at the source upload's
+object generation. It must either be current or be a numbered version with a
+noncurrent timestamp. The existing exact part-row, segment and reference checks
+apply to that version, not to the winning current object. Reclaim sources
+continue to use their separate reclaim-root validation.
+
+Fourteen tests exercise 392 schedules over empty/encrypted old parts, seven
+waiter relationships, remote witness/later member, Unix/TLS and success plus
+the six terminal retry stages. The shared driver checks exact proof transfer
+and retry counts, independent waiter custody, and preservation of both versions'
+owners, manifests and decryptable payloads on every replica. Version 42 retains
+version 43's exact publication timestamp as its noncurrent timestamp, while
+same-key PUT waiters see version 43 and same-upload waiters receive the exact
+`NoSuchUpload` before the decision callback.
+
+All 21 focused tests passed in 140.710s (Nextest
+`f614f0bd-2ca0-45d1-a2a3-2ace8e520834`), including neighboring completed-current,
+reclaim and displaced-part cases. Formatting, strict Clippy, storage boundary
+and diff checks passed. The full workspace suite has not been rerun. Mixed
+corruption coverage and live frontend selection remain outstanding.
+
+#### Mixed completed-object corruption checks
+
+Two tests exercise 48 independent metadata mutations across current and
+noncurrent completed objects, empty and encrypted source parts, remote
+witness/later members and Unix/TLS. They cross the completion upload identity
+with a different upload, change the selected part's generation, change a
+nonempty segment's CRC, or remove the old numbered version's noncurrent
+timestamp. Each mutation touches exactly one row; the authenticated cleanup
+command and its retained owner are unchanged.
+
+An intact pending read passes admission before fault injection. With peer
+servers absent, each damaged state must reject two attempts at the retained
+subject gate, with unchanged replica and shadow snapshots and write counters,
+pending slot and reservation proofs. After restoration the fixture rechecks
+exact metadata and physical custody, including decryptability, and the same
+waiting request can obtain mixed admission. This adds coverage without
+expanding eligibility or changing live frontend selection.
+
+Both corruption tests and two neighboring convergence tests passed in 47.331s
+(Nextest `13b64cd5-e542-4f13-ab37-74c7d0bf433c`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not
+rerun. Reclaim-specific and remaining source integrity corruption coverage
+still need separate checks.
+
+#### Mixed reclaim-bound corruption checks
+
+Two tests cover 48 mutations across empty and encrypted source parts, remote
+witness/later members and Unix/TLS. They remove the root, move the otherwise
+exact root to a different generation, remove the selected part while retaining
+its sibling, or independently damage the selected segment's presence, hash,
+physical VID, data PG, index or EC geometry. Any replacement record must
+round-trip exactly, so the gate is tested with readable but incorrect evidence.
+
+The tests first verify the intact gate and then attempt admission twice per
+mutation with no peer servers. Both attempts must reject before publication or
+transport without changing any member or shadow store, pending slot, or
+reservation. Restoring the root restores exact durable state, both generations'
+physical custody and decryptability, and eligibility for the same waiting
+request. No production gate or live frontend selection changes in this slice.
+
+Both new tests passed in 7.524s (Nextest
+`aebfa69d-e21f-4ab5-8a3f-d2a546912cc3`); three neighboring convergence and
+corruption tests passed in 49.332s (Nextest
+`959d6b2d-c758-4ac7-bf00-2db00d664172`). Formatting, strict Clippy, storage
+boundary and diff checks passed. The full workspace suite was not rerun.
+Further source and retained-owner integrity coverage remains outstanding.
+
+#### Mixed pre-publication source tombstone integrity
+
+Complete pending inspection already authenticates the abandoned source when
+deriving its retained indexes, before the mixed subject gate runs. The
+regression exercises that earlier boundary through the mixed contender entry;
+no redundant admission lookup or production change is needed.
+
+The reclaim-bound fixture covers 24 mutations across empty/encrypted parts,
+remote witness/later members and Unix/TLS. Removing the exact source row,
+crossing its embedded source SHA-256 while recomputing the row checksum and
+hash link, or damaging only its hash link must reject before marker
+publication or transport. The cleanup context,
+payload and retained owner stay intact. Repeating rejected admission performs
+no writes on any member or shadow and retains the slot and proofs. Restoring
+the row restores the exact snapshot, physical custody and mixed eligibility.
+
+The 24-case regression passed in 11.829s (Nextest
+`b2cc37b3-e8c9-4484-aaf9-a5ddf6c874b6`). The nine neighboring RPC and
+mixed recovery tests passed in the preceding run with the original
+corruption-fixture assertion still failing. Formatting, strict Clippy, storage
+boundary and diff checks passed. The full workspace suite was not rerun. Live
+frontend selection remains gated.
+
+#### Mixed retained-owner manifest checks
+
+The completed-current and reclaim-bound encrypted fixtures now exercise 24
+retained-owner mutations across remote witness/later members and Unix/TLS.
+They change the logical and stored reference sizes together, cross a selected
+window's placement epoch, or switch the reference destination between Object
+and Reclaim while preserving its generation and part. Each damaged owner
+still passes structural and topology validation and retains identical subject
+and resources. The manifest mismatches and the wrong destination must fail
+their respective mixed-subject checks rather than an earlier owner decode.
+
+With no peers serving, two attempts per mutation must fail mixed admission
+without changing the pending slot, reservations, member or shadow rows, or
+their write counts. Restoring the owner restores the exact durable snapshots,
+physical custody and decryptability, and eligibility for the waiting request.
+This slice does not alter production admission or enable live selection.
+
+All five focused tests passed in 15.672s (Nextest
+`1c78eeae-9037-4b70-91b0-ff67b21219b1`), including the source, reclaim
+and completed-object corruption checks and the embedded post-apply manifest
+check. Formatting, strict Clippy, storage boundary and diff checks passed.
+The full workspace suite was not rerun. Mixed retirement-time proof custody
+still needs direct fault coverage.
+
+#### Mixed retirement-time finalization proof custody
+
+Two tests cover 64 schedules for completed-current and reclaim-bound
+finalizers: empty/encrypted sources, same-key PUT and exact-session UploadPart
+waiters, remote witness/later members, Unix/TLS, and interruptions before
+retirement deletion or after its committed reply is lost.
+
+After verifying applied cleanup on every member and exact release of only
+the duplicate proof, the tests cross that proof's retained owner token on the
+primary. The owner remains structurally valid. The same mixed drain must fail
+retry on the exact custody diagnostic before any effect hook, with no changes
+to any member or shadow, the pending slot or reservation inventory. Exact
+restoration allows that same drain to finish without repeating marker,
+application or release. All members then preserve the retained owner, the
+current result and physical evidence; a lost retirement reply must converge
+without an additional durable write. The waiting request is reinspected once.
+
+All four focused tests passed in 62.804s (Nextest
+`bf874f79-edf9-4162-af3f-4e92192a2070`), including the embedded proof-custody
+and noncurrent lost-retirement-reply controls. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not
+rerun. This slice changes test coverage only; live selection remains gated.
+
+#### Full mixed contender baseline validation
+
+The first workspace run exposed a stale command-shape expectation for
+source-bound abandonment. The corrected test requires the shape to pass,
+checks that the installed local pending snapshot admits the exact retained
+owner, and rejects the same command decoded from the wire without that
+observation. No production gate changed.
+
+Formatting, strict all-target/all-feature Clippy, storage boundary and diff
+checks passed. Full workspace Nextest with `--no-fail-fast` passed all
+12,172 tests in 2,731.960s (172 slow, 6 skipped; run
+`fc0ac13f-dbc5-483c-8bfc-5738ff1fc391`). This closes baseline validation for
+the accumulated mixed slice, not live frontend or remote-primary introduction
+contender activation.
+
 Initial source-bound contender validation: all 27 selected finalizer,
 source-context and ordinary-abort tests passed in 53.610s (Nextest
 `50749419-43c3-4e3a-b961-1ab939307372`), including the new eight-case matrix.

@@ -1,7 +1,8 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Mixed creation/metadata contenders; payload-changing families remain gated.
+//! Covered mixed creation, metadata, append and non-displacing stream publication.
+//! Other payload-changing families remain gated.
 use super::*;
 
 #[path = "payload_staging_stream_introduction_mixed_version_tests.rs"]
@@ -9,6 +10,12 @@ mod version;
 
 #[path = "payload_staging_stream_introduction_mixed_initiation_tests.rs"]
 mod initiation;
+
+#[path = "payload_staging_stream_introduction_mixed_append_tests.rs"]
+mod append_contender;
+
+#[path = "payload_staging_stream_introduction_mixed_publication_tests.rs"]
+mod publication_contender;
 
 fn matching_metadata_command(i: &RemoteInputs) -> MetadataCommandEnvelope {
     metadata_command(i, i.request.bucket.clone(), i.request.key.clone())
@@ -160,7 +167,7 @@ fn staging_stream_introduction_metadata_rejects_crossed_placement_before_apply()
         let expected = update.object.clone();
         let context = ContextualCommand::decode_field(command, &[1, 0, 0], &topology()).unwrap();
         assert!(context.permits_stream_introduction_contender(&waiting));
-        assert!(context.permits_mixed_stream_introduction_contender(&waiting));
+        assert!(context.has_mixed_stream_introduction_contender_shape(&waiting));
         with_pg(&i, |pg| {
             pg.apply_complete_metadata_command_and_record(
                 4,
@@ -177,7 +184,8 @@ fn staging_stream_introduction_metadata_rejects_crossed_placement_before_apply()
 }
 
 #[test]
-fn staging_stream_introduction_mixed_contender_rejects_uncovered_family_before_effects() {
+fn staging_stream_introduction_mixed_numbered_marker_rejects_multipart_displacement_before_effects()
+{
     reject_marker_before_effects(false);
 }
 
@@ -186,7 +194,7 @@ fn staging_stream_introduction_mixed_numbered_marker_rejects_displaced_payload_b
     reject_marker_before_effects(true);
 }
 
-fn reject_marker_before_effects(numbered: bool) {
+fn reject_marker_before_effects(standard_payload: bool) {
     for target in [StagingTarget::StreamPut, multipart_target()] {
         for tls in [false, true] {
             let i = fixture_with_remotes(target.clone(), [(0, tls)]);
@@ -202,15 +210,11 @@ fn reject_marker_before_effects(numbered: bool) {
                         bucket_write_reservation: proof,
                         bucket: i.request.bucket.clone(),
                         key: i.request.key.clone(),
-                        version_id: if numbered {
-                            crate::VersionId::from_u64(42)
-                        } else {
-                            crate::VersionId::Null
-                        },
+                        version_id: crate::VersionId::from_u64(42),
                         owner: crate::OwnerIdentity::from_principal("marker-owner"),
                         write_sequence: 1,
                         last_modified_millis: crate::clock::current_time_millis(),
-                        stale_payload: Some({
+                        stale_payload: Some(if standard_payload {
                             crate::metadata_command::ObjectPayloadReclaimCommand::Segments(
                                 crate::ObjectSegmentsReclaimRecord {
                                     bucket: i.request.bucket.clone(),
@@ -218,6 +222,16 @@ fn reject_marker_before_effects(numbered: bool) {
                                     generation_id: GenerationId::new(7).unwrap(),
                                     created_at: crate::clock::current_time_millis(),
                                     segments: Vec::new(),
+                                },
+                            )
+                        } else {
+                            crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(
+                                crate::types::MultipartReclaimRecord {
+                                    bucket: i.request.bucket.clone(),
+                                    key: i.request.key.clone(),
+                                    generation_id: GenerationId::new(7).unwrap(),
+                                    created_at: crate::clock::current_time_millis(),
+                                    parts: Vec::new(),
                                 },
                             )
                         }),
@@ -242,9 +256,9 @@ fn reject_marker_before_effects(numbered: bool) {
                 ContextualCommand::decode_field(command, &[1, 0, 0], &topology()).unwrap();
             let mut independent = i.proof.clone();
             independent.owner_token.push_str("-independent");
-            assert!(admitted.permits_mixed_stream_introduction_contender(&independent));
+            assert!(admitted.has_mixed_stream_introduction_contender_shape(&independent));
             assert!(context.permits_stream_introduction_contender(&independent));
-            assert!(!context.permits_mixed_stream_introduction_contender(&independent));
+            assert!(!context.has_mixed_stream_introduction_contender_shape(&independent));
             with_pg(&i, |pg| {
                 complete_pending::install(&mut context.into_submission(), pg).unwrap()
             });

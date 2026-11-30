@@ -104,6 +104,7 @@ pub(in crate::node_runtime) struct CompletePendingEvidence {
     epoch: ClusterEpoch,
     topology: PgTopology,
     pending: Option<(ContextualCommand, bool)>,
+    mixed_subject: Option<payload_staging::RetainedMixedContenderSubject>,
     publication_deadline: PublicationDeadline,
 }
 
@@ -123,13 +124,17 @@ impl CompletePendingEvidence {
         &self,
         proof: &crate::metadata_command::BucketWriteReservationProof,
     ) -> Result<(), StoreError> {
-        if !self
-            .pending
-            .as_ref()
-            .is_some_and(|(context, _)| context.permits_mixed_stream_introduction_contender(proof))
-        {
+        if !self.pending.as_ref().is_some_and(|(context, _)| {
+            context.has_mixed_stream_introduction_contender_shape(proof)
+        }) {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "mixed stream introduction contender requires a covered command family",
+            });
+        }
+        if self.mixed_subject.is_none() {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation:
+                    "mixed stream introduction contender requires validated retained subject",
             });
         }
         Ok(())
@@ -294,8 +299,15 @@ impl<'a> CompletePendingRequest<'a> {
         let pending = pending
             .filter(|pending| pending.observation.id.cluster_epoch() == self.epoch)
             .map(|pending| (pending.context, pending.observation.publication_started));
+        // A failed target check must not turn inspection into permission. Keep
+        // ordinary recovery inspection available, but refuse mixed admission.
+        let mixed_subject = pending
+            .as_ref()
+            .and_then(|(context, _)| context.inspect_mixed_contender_subject(pg).ok());
         snapshot.finish()?;
-        Ok(self.evidence(pending))
+        let mut evidence = self.evidence(pending);
+        evidence.mixed_subject = mixed_subject;
+        Ok(evidence)
     }
 
     pub(in crate::node_runtime) fn read_response(
@@ -346,6 +358,8 @@ impl<'a> CompletePendingRequest<'a> {
             epoch: self.epoch,
             topology: self.topology.clone(),
             pending,
+            // Wire command bytes alone do not authenticate a retained owner.
+            mixed_subject: None,
             publication_deadline: PublicationDeadline::default(),
         }
     }

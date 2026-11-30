@@ -305,6 +305,21 @@ fn published_finalizer_scenario(replaced: bool, damage: Option<(PublishedDamage,
                     let route = admission.embedded_publication_route(NodeId::new(4), original.subject.object_pg, original.subject.originating_epoch).unwrap();
                     let section = route.lock_until(deadline()).unwrap();
                     let cleanup_id = install_cleanup_command(&f, &admission, &section, &source);
+                    // Both selected and displaced part sources require retained
+                    // subject validation, even when their manifests are empty.
+                    let before_gate = members(&f);
+                    {
+                        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                        let pg = node.get_pg(cleanup_id.pg_id().get()).unwrap();
+                        let pending = crate::node_runtime::pg_store::CompletePendingRequest::new(
+                            cleanup_id.pg_id(), cleanup_id.cluster_epoch(), &topology(),
+                        ).unwrap().read(&pg, 4).unwrap();
+                        let mut independent = proof.clone();
+                        independent.owner_token.push_str("-mixed-independent");
+                        pending.require_stream_introduction_contender(&independent).unwrap();
+                        pending.require_mixed_stream_introduction_contender(&independent).unwrap();
+                    }
+                    assert_eq!(members(&f), before_gate);
                     let held = reservations(&f, &waiting.bucket);
                     let expected = held.iter().filter(|record| !BucketWriteReservationProof::from(*record).has_same_stable_identity(&proof)).cloned().collect::<Vec<_>>();
                     assert_eq!(expected.len() + 1, held.len());

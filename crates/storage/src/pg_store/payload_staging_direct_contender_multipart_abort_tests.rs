@@ -15,6 +15,157 @@ struct AbortedUpload {
     physical: Vec<Vec<(Vec<u8>, u64, u64)>>,
 }
 
+pub(in crate::node_runtime::pg_store) struct PendingMultipartAbort {
+    upload: AbortedUpload,
+    before: Vec<crate::node_runtime::pg_store::command_log::MetadataCheckpointTableBlock>,
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_multipart_abort(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    count: usize,
+) -> PendingMultipartAbort {
+    let _clock = crate::clock::test_time_override_guard(crate::clock::current_time_millis());
+    let id = crate::tests::multipart_upload_id("mixed-whole-abort");
+    seed_upload_at_key(f, Some(&id), Some(key));
+    let upload = prepare_abort_for_upload(f, count, Some(&id));
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(upload.command.id().pg_id().get()).unwrap();
+    let snapshot = pg.command_build_snapshot().unwrap();
+    let before = introduction::upload_custody(&pg);
+    snapshot.finish().unwrap();
+    f.context =
+        ContextualCommand::decode_field(upload.command.clone(), &[1, 0, 0], &topology()).unwrap();
+    PendingMultipartAbort { upload, before }
+}
+
+impl PendingMultipartAbort {
+    pub(in crate::node_runtime::pg_store) fn bind_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+        different_part: bool,
+    ) -> crate::MultipartUploadRecord {
+        let upload = &payload(&self.upload.command).cleanup.upload;
+        assert_eq!(request.bucket, upload.bucket);
+        assert_eq!(request.key, upload.key);
+        request.encryption = upload.encryption.clone();
+        request.target = crate::StreamUploadTarget::UploadPart {
+            upload_id: upload.upload_id.clone(),
+            part_number: if different_part { 15 } else { 3 },
+        };
+        upload.clone()
+    }
+
+    pub(in crate::node_runtime::pg_store) fn command(&self) -> &MetadataCommandEnvelope {
+        &self.upload.command
+    }
+
+    pub(in crate::node_runtime::pg_store) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        for (attempt, shards) in self.upload.attempts.iter().zip(&self.upload.physical) {
+            let mut evidence = shards.iter();
+            for window in attempt.owner.windows.iter().take(attempt.segments.len()) {
+                for (index, member) in window.participants.files.iter().enumerate() {
+                    let (bytes, size, crc) = evidence.next().unwrap();
+                    let key =
+                        crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8);
+                    if f.remote(*member).is_some() {
+                        let ack = f
+                            .node(*member)
+                            .write_shard_file(window.participants.data_pg.get(), &key, bytes)
+                            .unwrap();
+                        assert_eq!((ack.stored_size, ack.crc64), (*size, *crc));
+                    }
+                    if f.remote(window.participants.acknowledgement_primary)
+                        .is_some()
+                    {
+                        f.node(window.participants.acknowledgement_primary)
+                            .get_pg(window.participants.data_pg.get())
+                            .unwrap()
+                            .register_written_shard(
+                                &key,
+                                crate::WriteAck {
+                                    stored_size: *size,
+                                    crc64: *crc,
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            assert!(evidence.next().is_none());
+        }
+        for member in 0..5 {
+            self.require(f, member, false);
+        }
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        applied: bool,
+    ) {
+        let encryption = &payload(&self.upload.command).cleanup.upload.encryption;
+        assert_eq!(
+            encryption.key_binding(),
+            crate::ObjectEncryptionKeyBinding::ProvisionalV1
+        );
+        for (attempt, shards) in self.upload.attempts.iter().zip(&self.upload.physical) {
+            let mut evidence = shards.iter();
+            for (window, crypto) in attempt.owner.windows.iter().zip(&attempt.segments) {
+                let mut stored = Vec::new();
+                for (index, node) in window.participants.files.iter().enumerate() {
+                    let expected = evidence.next().unwrap();
+                    let key =
+                        crate::ShardKey::new(&window.segment_hash, window.start.get(), index as u8);
+                    let bytes = f
+                        .node(*node)
+                        .read_shard_file(window.participants.data_pg.get(), &key)
+                        .unwrap();
+                    let ack = f
+                        .node(window.participants.acknowledgement_primary)
+                        .get_pg(window.participants.data_pg.get())
+                        .unwrap()
+                        .stat_shard(&key)
+                        .unwrap();
+                    assert_eq!(
+                        (&bytes, ack.size, ack.crc64),
+                        (&expected.0, expected.1, expected.2)
+                    );
+                    if index < usize::from(window.geometry.ec.k) {
+                        stored.extend(bytes);
+                    }
+                }
+                stored.truncate(crypto.storage_bytes.len());
+                assert_eq!(stored, crypto.storage_bytes);
+                assert_eq!(
+                    crypto.open_provisional_payload(encryption, &stored),
+                    b"data"
+                );
+            }
+            assert!(evidence.next().is_none());
+        }
+        let node = f.node(NodeId::new(member));
+        let pg = node.get_pg(self.upload.command.id().pg_id().get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        if applied {
+            let owners = self
+                .upload
+                .attempts
+                .iter()
+                .map(|attempt| attempt.owner.clone())
+                .collect::<Vec<_>>();
+            abort::assert_aborted(&pg, &self.upload.command, &owners);
+        } else {
+            assert_eq!(introduction::upload_custody(&pg), self.before);
+            for attempt in &self.upload.attempts {
+                assert_eq!(append::load(&pg, &attempt.owner), attempt.owner);
+            }
+        }
+        snapshot.finish().unwrap();
+    }
+}
+
 fn payload(
     command: &MetadataCommandEnvelope,
 ) -> &crate::metadata_command::AbortMultipartUploadCommand {
@@ -25,9 +176,18 @@ fn payload(
 }
 
 fn prepare_abort(f: &Setup, count: usize) -> AbortedUpload {
+    prepare_abort_for_upload(f, count, None)
+}
+
+fn prepare_abort_for_upload(
+    f: &Setup,
+    count: usize,
+    upload: Option<&crate::UploadId>,
+) -> AbortedUpload {
     let mut attempts = Vec::new();
     for number in [3, 7] {
-        let staged = stage_attempt(f, count, &format!("abort-part-{number}"), number);
+        let staged =
+            stage_attempt_for_upload(f, count, &format!("abort-part-{number}"), number, upload);
         let part = finish_attempt(f, staged);
         let context =
             ContextualCommand::decode_field(part.command.clone(), &[1, 0, 0], &topology()).unwrap();
@@ -41,7 +201,8 @@ fn prepare_abort(f: &Setup, count: usize) -> AbortedUpload {
     // An unfinished replacement, an empty session, and a previously closed
     // attempt all retain separate physical generations and cleanup obligations.
     for (number, segments) in [(3, count), (15, 0), (20, count)] {
-        let mut staged = stage_attempt(f, segments, &format!("abort-open-{number}"), number);
+        let mut staged =
+            stage_attempt_for_upload(f, segments, &format!("abort-open-{number}"), number, upload);
         if number == 20 {
             let context = {
                 let pg = f

@@ -305,6 +305,19 @@ fn load_source_owner(
     let owner = sql::load(&pg.conn, PgId::new(pg.pg_id), &source.session_id)?
         .ok_or(AbandonmentError::Subject)?;
     owner.validate(topology)?;
+    require_source_owner_subject(&owner, abandoned)?;
+    Ok(owner)
+}
+
+/// Immutable source bindings shared by admission and authoritative application.
+/// The caller must also validate/load the owner in its pinned storage snapshot.
+pub(super) fn require_source_owner_subject(
+    owner: &StagingOwnerRecord,
+    abandoned: &MetadataCommandEnvelope,
+) -> Result<(), AbandonmentError> {
+    let MetadataCommandPayload::CommitStreamPart(source) = abandoned.payload() else {
+        return Err(AbandonmentError::Subject);
+    };
     if owner.subject.bucket != source.bucket
         || owner.subject.key != source.key
         || !matches!(&owner.subject.target, StagingTarget::UploadPart { upload_id, upload_generation, part_number }
@@ -322,7 +335,7 @@ fn load_source_owner(
     {
         return Err(AbandonmentError::Subject);
     }
-    Ok(owner)
+    Ok(())
 }
 
 /// Validate retained custody after exact cleanup application, without producing

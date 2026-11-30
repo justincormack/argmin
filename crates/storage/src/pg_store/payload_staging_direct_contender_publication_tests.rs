@@ -3,6 +3,7 @@
 
 //! Competing Direct PUTs use real request scopes, ciphertext and persisted acks.
 //! Only the test's stopped frontend is dropped; no raw terminal is reconstructed.
+use super::stream::part_payload::completion_payload::{published_multipart, PublishedMultipart};
 use super::*;
 use crate::metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload};
 use crate::node_runtime::pg_store::TerminalReservationObservation as Reservation;
@@ -14,6 +15,347 @@ pub(super) struct Put {
     crypto: crate::tests::SseS3SegmentTestFixture,
     wrap_context: Vec<u8>,
     plaintext: Vec<u8>,
+}
+
+pub(in crate::node_runtime::pg_store) struct PendingDirectPublication {
+    put: Put,
+    after: StagingOwnerRecord,
+    object: crate::StoredObject,
+    shards: Vec<(Vec<u8>, u64, u64)>,
+    displaced: Option<Box<PendingDirectPublication>>,
+    displaced_multipart: Option<PublishedMultipart>,
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_direct_publication_over_multipart(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingDirectPublication {
+    let old = published_multipart(f, key);
+    let mut pending = direct_publication_fixture(f, key, false, false);
+    pending.displaced_multipart = Some(old);
+    pending
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_direct_publication(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingDirectPublication {
+    pending_direct_publication_with_overwrite(f, key, false)
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_direct_publication_with_overwrite(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    overwrite: bool,
+) -> PendingDirectPublication {
+    direct_publication_fixture(f, key, overwrite, false)
+}
+
+fn direct_publication_fixture(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    overwrite: bool,
+    finish: bool,
+) -> PendingDirectPublication {
+    let displaced = overwrite.then(|| {
+        let old = direct_publication_fixture(f, key, false, true);
+        require_readable(f, &old.put);
+        Box::new(old)
+    });
+    let bucket = fresh_capture::template(StagingTarget::DirectPut)
+        .subject
+        .bucket;
+    let put = put_on_route(
+        f,
+        key,
+        if overwrite {
+            "mixed-new"
+        } else {
+            "mixed-direct"
+        },
+        if overwrite { 0x65 } else { 0x64 },
+        finish,
+        crate::VersionId::Null,
+        (
+            bucket,
+            f.context.id().pg_id(),
+            f.context.id().cluster_epoch(),
+        ),
+    );
+    f.context =
+        ContextualCommand::decode_field(put.command.clone(), &[1, 0, 0], &topology()).unwrap();
+    let w = &put.owner.windows[0];
+    let shards = w
+        .participants
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+            let bytes = f
+                .map
+                .node(*member)
+                .unwrap()
+                .test_node()
+                .read_shard_file(w.participants.data_pg.get(), &key)
+                .unwrap();
+            let ack = f
+                .map
+                .node(w.participants.acknowledgement_primary)
+                .unwrap()
+                .test_node()
+                .get_pg(w.participants.data_pg.get())
+                .unwrap()
+                .stat_shard(&key)
+                .unwrap();
+            (bytes, ack.size, ack.crc64)
+        })
+        .collect();
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(put.owner.subject.object_pg.get()).unwrap();
+    let before = introduction::state(&pg);
+    let snapshot = finish.then(|| pg.command_build_snapshot().unwrap());
+    if !finish {
+        pg.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        f.context
+            .application(&topology())
+            .unwrap()
+            .apply_in_open_transaction(&pg, 4)
+            .unwrap();
+    }
+    let after = append::load(&pg, &put.owner);
+    let object = pg.get_object_meta(&put.owner.subject.bucket, key).unwrap();
+    if !finish {
+        pg.conn.execute_batch("ROLLBACK").unwrap();
+    }
+    if let Some(snapshot) = snapshot {
+        snapshot.finish().unwrap();
+    }
+    assert_eq!(introduction::state(&pg), before);
+    PendingDirectPublication {
+        displaced_multipart: None,
+        displaced,
+        put,
+        after,
+        object,
+        shards,
+    }
+}
+
+impl PendingDirectPublication {
+    pub(in crate::node_runtime::pg_store) fn command(&self) -> &MetadataCommandEnvelope {
+        &self.put.command
+    }
+    pub(in crate::node_runtime::pg_store) fn proof(
+        &self,
+    ) -> crate::metadata_command::BucketWriteReservationProof {
+        self.put
+            .command
+            .payload()
+            .primary_bucket_write_reservation_proof()
+            .unwrap()
+            .clone()
+    }
+    pub(in crate::node_runtime::pg_store) fn expected(&self) -> crate::StoredObject {
+        self.object.clone()
+    }
+    pub(in crate::node_runtime::pg_store) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        self.seed_files(f);
+        for member in 0..5 {
+            self.require(f, member, false);
+        }
+    }
+
+    fn seed_files(&self, f: &fanout_mixed::Mixed) {
+        if let Some(old) = &self.displaced_multipart {
+            old.seed_remote_files(f);
+        }
+        if let Some(old) = &self.displaced {
+            old.seed_files(f);
+        }
+        let w = &self.put.owner.windows[0];
+        for (index, (bytes, size, crc)) in self.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+            if f.remote(w.participants.files[index]).is_some() {
+                let ack = f
+                    .node(w.participants.files[index])
+                    .write_shard_file(w.participants.data_pg.get(), &key, bytes)
+                    .unwrap();
+                assert_eq!((ack.stored_size, ack.crc64), (*size, *crc));
+            }
+            if f.remote(w.participants.acknowledgement_primary).is_some() {
+                f.node(w.participants.acknowledgement_primary)
+                    .get_pg(w.participants.data_pg.get())
+                    .unwrap()
+                    .register_written_shard(
+                        &key,
+                        crate::WriteAck {
+                            stored_size: *size,
+                            crc64: *crc,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    pub(in crate::node_runtime::pg_store) fn require(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        applied: bool,
+    ) {
+        self.require_files(f);
+        if let Some(old) = &self.displaced_multipart {
+            old.require_displaced_by_object(f, member, &self.put.command, applied);
+        }
+        self.require_metadata(f, member, applied);
+    }
+
+    fn require_files(&self, f: &fanout_mixed::Mixed) {
+        if let Some(old) = &self.displaced {
+            old.require_files(f);
+        }
+        let w = &self.put.owner.windows[0];
+        let mut stored = Vec::new();
+        for (index, expected) in self.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+            let bytes = f
+                .node(w.participants.files[index])
+                .read_shard_file(w.participants.data_pg.get(), &key)
+                .unwrap();
+            let ack = f
+                .node(w.participants.acknowledgement_primary)
+                .get_pg(w.participants.data_pg.get())
+                .unwrap()
+                .stat_shard(&key)
+                .unwrap();
+            assert_eq!(
+                (&bytes, ack.size, ack.crc64),
+                (&expected.0, expected.1, expected.2)
+            );
+            if index < usize::from(w.geometry.ec.k) {
+                stored.extend(bytes);
+            }
+        }
+        stored.truncate(self.put.crypto.storage_bytes.len());
+        assert_eq!(
+            self.put.crypto.open_committed_payload(
+                &self.put.crypto.encryption,
+                &self.put.wrap_context,
+                &stored
+            ),
+            self.put.plaintext
+        );
+    }
+
+    fn require_metadata(&self, f: &fanout_mixed::Mixed, member: u32, applied: bool) {
+        let node = f.node(NodeId::new(member));
+        let pg = node.get_pg(self.put.owner.subject.object_pg.get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        assert_eq!(
+            append::load(&pg, &self.put.owner),
+            if applied {
+                self.after.clone()
+            } else {
+                self.put.owner.clone()
+            }
+        );
+        let MetadataCommandPayload::CommitDirectPutObject(commit) = self.put.command.payload()
+        else {
+            unreachable!()
+        };
+        if let Some(old) = &self.displaced {
+            let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Segments(root)) =
+                &commit.stale_payload
+            else {
+                unreachable!()
+            };
+            assert_eq!(root.generation_id, old.put.owner.subject.payload_generation);
+            assert_eq!(root.created_at, commit.last_modified_millis);
+            let mut expected = old.after.clone();
+            if applied {
+                expected.lifecycle =
+                    StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                for reference in &mut expected.references {
+                    reference.destination = StagingDestination::Reclaim {
+                        generation: old.put.owner.subject.payload_generation,
+                        part_number: None,
+                    };
+                }
+            }
+            assert_eq!(append::load(&pg, &old.put.owner), expected);
+            assert_eq!(
+                pg.get_object_segments_reclaim(&root.bucket, &root.key, root.generation_id)
+                    .unwrap()
+                    .as_ref(),
+                applied.then_some(root)
+            );
+        }
+        if applied {
+            assert_eq!(
+                pg.get_object_meta(&commit.object.bucket, &commit.object.key)
+                    .unwrap(),
+                self.object
+            );
+            assert_eq!(
+                pg.get_object_segments(
+                    &commit.object.bucket,
+                    &commit.object.key,
+                    commit.object.version_id
+                )
+                .unwrap(),
+                commit.segments
+            );
+        } else {
+            if let Some(old) = &self.displaced {
+                let MetadataCommandPayload::CommitDirectPutObject(previous) =
+                    old.put.command.payload()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    pg.get_object_meta(&commit.object.bucket, &commit.object.key)
+                        .unwrap(),
+                    old.object
+                );
+                assert_eq!(
+                    pg.get_object_segments(
+                        &commit.object.bucket,
+                        &commit.object.key,
+                        commit.object.version_id
+                    )
+                    .unwrap(),
+                    previous.segments
+                );
+            } else if self.displaced_multipart.is_some() {
+                // The complete predecessor object/manifest is checked by its
+                // owner-local verifier before entering this metadata snapshot.
+                assert!(pg
+                    .get_object_meta(&commit.object.bucket, &commit.object.key)
+                    .is_ok());
+            } else {
+                assert!(pg
+                    .get_object_meta(&commit.object.bucket, &commit.object.key)
+                    .is_err());
+                assert!(pg
+                    .get_object_segments(
+                        &commit.object.bucket,
+                        &commit.object.key,
+                        commit.object.version_id
+                    )
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+        assert!(pg
+            .get_stream_upload(&self.put.owner.subject.id.attempt)
+            .is_err());
+        assert!(pg
+            .list_stream_segments(&self.put.owner.subject.id.attempt)
+            .unwrap()
+            .is_empty());
+        snapshot.finish().unwrap();
+    }
 }
 
 fn load_owner(f: &Setup, attempt: &crate::SessionId) -> StagingOwnerRecord {
@@ -45,23 +387,35 @@ pub(super) fn put_version(
     version: crate::VersionId,
 ) -> Put {
     let subject = files::load_owner(f).subject;
-    assert_eq!(
-        topology().object_pg_for(&subject.bucket, key),
-        subject.object_pg.get()
-    );
+    put_on_route(
+        f,
+        key,
+        attempt,
+        byte,
+        finish,
+        version,
+        (subject.bucket, subject.object_pg, subject.originating_epoch),
+    )
+}
+
+fn put_on_route(
+    f: &Setup,
+    key: &crate::ObjectKey,
+    attempt: &str,
+    byte: u8,
+    finish: bool,
+    version: crate::VersionId,
+    route_subject: (crate::BucketName, PgId, crate::ClusterEpoch),
+) -> Put {
+    let (bucket, object_pg, epoch) = route_subject;
+    assert_eq!(topology().object_pg_for(&bucket, key), object_pg.get());
     let admission = f.handle.admit_current_route().unwrap();
-    let route = admission
-        .active_put_object_route(&subject.bucket, key)
-        .unwrap();
+    let route = admission.active_put_object_route(&bucket, key).unwrap();
     let attempt = crate::tests::stream_session_id(attempt);
     *route
         .with_direct_put_scope(Default::default(), |_, scope| {
             let primary = admission
-                .embedded_publication_route(
-                    NodeId::new(4),
-                    subject.object_pg,
-                    subject.originating_epoch,
-                )
+                .embedded_publication_route(NodeId::new(4), object_pg, epoch)
                 .unwrap();
             let section = primary.lock_until(deadline()).unwrap();
             let mut introduction = section

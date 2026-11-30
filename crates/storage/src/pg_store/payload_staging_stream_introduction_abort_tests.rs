@@ -13,6 +13,15 @@ pub(super) fn assert_abort_proof_isolation(
         ContextualCommand::decode_field(command.clone(), &[1, 0, 0], &topology()).unwrap();
     assert!(!released.has_same_stable_identity(waiting));
     assert!(context.permits_stream_introduction_contender(waiting));
+    assert_eq!(
+        context.has_mixed_stream_introduction_contender_shape(waiting),
+        matches!(
+            command.payload(),
+            MetadataCommandPayload::AbortMultipartUpload(_)
+        ) || released.operation_kind
+            == crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND,
+        "only covered abort lineages have a mixed command shape"
+    );
     assert!(!context.permits_stream_introduction_contender(released));
     let mut renewed = released.clone();
     renewed.lease_deadline += 1;

@@ -8,6 +8,7 @@ use super::*;
 use crate::metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload};
 use crate::node_runtime::traits::{DurableBucketWriteReservationAcquire, PgMetadataStore};
 use crate::types::{ObjectEncryptionSubject, SegmentShardIntegrityWitness};
+use part_payload::completion_payload::{published_multipart, PublishedMultipart};
 
 #[path = "payload_staging_direct_contender_part_tests.rs"]
 pub(in super::super::super::super::super) mod part_payload;
@@ -17,6 +18,151 @@ struct Stream {
     command: MetadataCommandEnvelope,
     segments: Vec<crate::tests::SseS3SegmentTestFixture>,
     wrap_context: Vec<u8>,
+}
+
+pub(in crate::node_runtime::pg_store) struct PendingStreamAbort {
+    stream: Stream,
+    session: crate::StreamUploadRecord,
+    shards: Vec<(Vec<u8>, u64, u64)>,
+}
+
+pub(in super::super::super::super::super) fn pending_put_abort(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    count: usize,
+) -> PendingStreamAbort {
+    let stream = prepare_stream_terminal(f, key, count, true);
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let session = node
+        .get_pg(stream.owner.subject.object_pg.get())
+        .unwrap()
+        .get_stream_upload(&stream.owner.subject.id.attempt)
+        .unwrap();
+    let shards = physical_evidence(f, &stream.owner, count);
+    f.context =
+        ContextualCommand::decode_field(stream.command.clone(), &[1, 0, 0], &topology()).unwrap();
+    PendingStreamAbort {
+        stream,
+        session,
+        shards,
+    }
+}
+
+impl PendingStreamAbort {
+    pub(in super::super::super::super::super) fn bind_exact_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+    ) {
+        request.session_id = self.session.session_id.clone();
+        request.encryption = self.session.encryption.clone();
+    }
+    pub(in super::super::super::super::super) fn command(&self) -> &MetadataCommandEnvelope {
+        &self.stream.command
+    }
+    pub(in super::super::super::super::super) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        let mut evidence = self.shards.iter();
+        for w in self
+            .stream
+            .owner
+            .windows
+            .iter()
+            .take(self.stream.segments.len())
+        {
+            for (index, member) in w.participants.files.iter().enumerate() {
+                let (bytes, size, crc) = evidence.next().unwrap();
+                let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+                if f.remote(*member).is_some() {
+                    let ack = f
+                        .node(*member)
+                        .write_shard_file(w.participants.data_pg.get(), &key, bytes)
+                        .unwrap();
+                    assert_eq!((ack.stored_size, ack.crc64), (*size, *crc));
+                }
+                if f.remote(w.participants.acknowledgement_primary).is_some() {
+                    f.node(w.participants.acknowledgement_primary)
+                        .get_pg(w.participants.data_pg.get())
+                        .unwrap()
+                        .register_written_shard(
+                            &key,
+                            crate::WriteAck {
+                                stored_size: *size,
+                                crc64: *crc,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        assert!(evidence.next().is_none());
+        for member in 0..5 {
+            self.require(f, member, false);
+        }
+    }
+    pub(in super::super::super::super::super) fn require(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        applied: bool,
+    ) {
+        let mut evidence = self.shards.iter();
+        for (w, crypto) in self.stream.owner.windows.iter().zip(&self.stream.segments) {
+            let mut stored = Vec::new();
+            for (index, node) in w.participants.files.iter().enumerate() {
+                let expected = evidence.next().unwrap();
+                let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+                let bytes = f
+                    .node(*node)
+                    .read_shard_file(w.participants.data_pg.get(), &key)
+                    .unwrap();
+                let ack = f
+                    .node(w.participants.acknowledgement_primary)
+                    .get_pg(w.participants.data_pg.get())
+                    .unwrap()
+                    .stat_shard(&key)
+                    .unwrap();
+                assert_eq!(
+                    (&bytes, ack.size, ack.crc64),
+                    (&expected.0, expected.1, expected.2)
+                );
+                if index < usize::from(w.geometry.ec.k) {
+                    stored.extend(bytes);
+                }
+            }
+            stored.truncate(crypto.storage_bytes.len());
+            assert_eq!(stored, crypto.storage_bytes);
+        }
+        assert!(evidence.next().is_none());
+        let node = f.node(NodeId::new(member));
+        let pg = node
+            .get_pg(self.stream.owner.subject.object_pg.get())
+            .unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        let mut expected = self.stream.owner.clone();
+        if applied {
+            expected.lifecycle = StagingLifecycle::Retiring(StagingRetirement::Unpublished);
+            expected.references.clear();
+            release_due(&mut expected.resources.creation);
+            release_due(&mut expected.resources.generation);
+        }
+        assert_eq!(append::load(&pg, &self.stream.owner), expected);
+        let session = pg.get_stream_upload(&self.session.session_id);
+        let segments = pg.list_stream_segments(&self.session.session_id).unwrap();
+        if applied {
+            assert!(matches!(
+                session,
+                Err(crate::MetadataError::StreamSessionNotFound { .. })
+            ));
+            assert!(segments.is_empty());
+        } else {
+            assert_eq!(session.unwrap(), self.session);
+            let MetadataCommandPayload::AbortStreamUpload(abort) = self.stream.command.payload()
+            else {
+                unreachable!()
+            };
+            assert_eq!(segments, abort.staged_segments);
+        }
+        snapshot.finish().unwrap();
+    }
 }
 
 /// Test-only bridge: publish coherent encrypted data before replacing fixture
@@ -31,8 +177,16 @@ pub(in super::super::super::super::super) fn published_ciphertext(
     f: &mut Setup,
     key: &crate::ObjectKey,
 ) -> PublishedCiphertext {
+    published_ciphertext_at_version(f, key, crate::VersionId::Null)
+}
+
+pub(in super::super::super::super::super) fn published_ciphertext_at_version(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    version: crate::VersionId,
+) -> PublishedCiphertext {
     let _clock = crate::clock::test_time_override_guard(2_000);
-    let stream = prepare_stream(f, key, 1);
+    let stream = prepare_stream_terminal_at_version(f, key, 1, false, None, version);
     let context =
         ContextualCommand::decode_field(stream.command.clone(), &[1, 0, 0], &topology()).unwrap();
     publish(f, &context);
@@ -64,6 +218,154 @@ pub(in super::super::super::super::super) fn published_ciphertext(
 }
 
 impl PublishedCiphertext {
+    pub(in crate::node_runtime::pg_store) fn marker_reclaim(
+        &self,
+        created_at: u64,
+    ) -> crate::metadata_command::ObjectPayloadReclaimCommand {
+        let source = object::payload(&self.stream.command);
+        crate::metadata_command::ObjectPayloadReclaimCommand::Segments(
+            crate::ObjectSegmentsReclaimRecord {
+                bucket: source.object.bucket.clone(),
+                key: source.object.key.clone(),
+                generation_id: source.object.generation_id,
+                created_at,
+                segments: source
+                    .segments
+                    .iter()
+                    .map(|s| crate::types::ObjectSegmentsReclaimSegmentRecord {
+                        segment_index: s.segment_index,
+                        segment_okh: s.segment_okh,
+                        segment_vid: s.segment_vid,
+                        data_pg_id: s.data_pg_id,
+                        ec: crate::EcShape {
+                            k: s.ec_k,
+                            m: s.ec_m,
+                        },
+                    })
+                    .collect(),
+            },
+        )
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_marker_displacement(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        marker: &crate::metadata_command::InsertDeleteMarkerCommand,
+        applied: bool,
+    ) {
+        let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Segments(root)) =
+            &marker.stale_payload
+        else {
+            panic!("standard reclaim")
+        };
+        self.require_reclaim(f, member, root, marker.last_modified_millis, applied);
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_standard_deletion(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        command: &crate::metadata_command::DeleteObjectVersionCommand,
+        applied: bool,
+    ) {
+        let crate::metadata_command::DeleteObjectVersionTarget::Live {
+            payload: crate::metadata_command::ObjectPayloadReclaimCommand::Segments(root),
+            generation_id,
+            ..
+        } = &command.target
+        else {
+            panic!("standard deletion")
+        };
+        assert_eq!(*generation_id, self.owner.subject.payload_generation);
+        self.require_reclaim(
+            f,
+            member,
+            root,
+            command.bucket_write_reservation.created_at,
+            applied,
+        );
+    }
+
+    fn require_reclaim(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        root: &crate::ObjectSegmentsReclaimRecord,
+        created_at: u64,
+        applied: bool,
+    ) {
+        let stored = self.stored(f);
+        let source = object::payload(&self.stream.command);
+        assert_eq!(
+            self.stream.segments[0].open_committed_payload(
+                &source.object.encryption,
+                &self.stream.wrap_context,
+                &stored
+            ),
+            b"data"
+        );
+        assert_eq!(
+            (&root.bucket, &root.key, root.generation_id, root.created_at),
+            (
+                &source.object.bucket,
+                &source.object.key,
+                source.object.generation_id,
+                created_at
+            )
+        );
+        assert_eq!(root.segments.len(), source.segments.len());
+        for (r, s) in root.segments.iter().zip(&source.segments) {
+            assert_eq!(
+                (
+                    r.segment_index,
+                    r.segment_okh,
+                    r.segment_vid,
+                    r.data_pg_id,
+                    r.ec.k,
+                    r.ec.m
+                ),
+                (
+                    s.segment_index,
+                    s.segment_okh,
+                    s.segment_vid,
+                    s.data_pg_id,
+                    s.ec_k,
+                    s.ec_m
+                )
+            );
+        }
+        let node = f.node(NodeId::new(member));
+        let pg = node.get_pg(self.owner.subject.object_pg.get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        let mut expected = self.owner.clone();
+        if applied {
+            expected.lifecycle = StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+            for r in &mut expected.references {
+                r.destination = StagingDestination::Reclaim {
+                    generation: self.owner.subject.payload_generation,
+                    part_number: None,
+                };
+            }
+        }
+        assert_eq!(append::load(&pg, &self.owner), expected);
+        assert_eq!(
+            pg.get_object_segments_reclaim(&root.bucket, &root.key, root.generation_id)
+                .unwrap()
+                .as_ref(),
+            applied.then_some(root)
+        );
+        let segments = pg
+            .get_object_segments(&root.bucket, &root.key, source.object.version_id)
+            .unwrap();
+        if applied {
+            assert!(segments.is_empty());
+        } else {
+            assert_eq!(segments, source.segments);
+        }
+        snapshot.finish().unwrap();
+    }
+
     pub(in super::super::super::super::super) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
         let window = &self.owner.windows[0];
         for (index, (bytes, size, crc)) in self.shards.iter().enumerate() {
@@ -93,7 +395,7 @@ impl PublishedCiphertext {
         self.require(f);
     }
 
-    pub(in super::super::super::super::super) fn require(&self, f: &fanout_mixed::Mixed) {
+    fn stored(&self, f: &fanout_mixed::Mixed) -> Vec<u8> {
         let window = &self.owner.windows[0];
         let mut stored = Vec::new();
         for (index, expected) in self.shards.iter().enumerate() {
@@ -119,6 +421,12 @@ impl PublishedCiphertext {
         let crypto = &self.stream.segments[0];
         stored.truncate(crypto.storage_bytes.len());
         assert_eq!(stored, crypto.storage_bytes);
+        stored
+    }
+
+    pub(in super::super::super::super::super) fn require(&self, f: &fanout_mixed::Mixed) {
+        let stored = self.stored(f);
+        let crypto = &self.stream.segments[0];
         let commit = object::payload(&self.stream.command);
         for member in 0..5 {
             let node = f.node(NodeId::new(member));
@@ -150,6 +458,321 @@ impl PublishedCiphertext {
             );
             snapshot.finish().unwrap();
         }
+    }
+}
+
+pub(in super::super::super::super::super) struct PendingPublication {
+    published: PublishedCiphertext,
+    before: StagingOwnerRecord,
+    session: crate::StreamUploadRecord,
+    staged: Vec<crate::StreamUploadSegmentRecord>,
+    object: crate::StoredObject,
+    displaced: Option<(PublishedCiphertext, crate::StoredObject)>,
+    displaced_multipart: Option<PublishedMultipart>,
+}
+
+pub(in super::super::super::super::super) fn pending_publication(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingPublication {
+    pending_stream_publication(f, key, false)
+}
+
+pub(in super::super::super::super::super) fn pending_stream_publication(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    overwrite: bool,
+) -> PendingPublication {
+    pending_stream_publication_fixture(f, key, overwrite, None)
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_stream_publication_over_multipart(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingPublication {
+    let old = published_multipart(f, key);
+    pending_stream_publication_fixture(f, key, false, Some(old))
+}
+
+fn pending_stream_publication_fixture(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    overwrite: bool,
+    displaced_multipart: Option<PublishedMultipart>,
+) -> PendingPublication {
+    let _clock = crate::clock::test_time_override_guard(2_000);
+    let displaced = overwrite.then(|| {
+        let old = published_ciphertext(f, key);
+        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+        let pg = node.get_pg(old.owner.subject.object_pg.get()).unwrap();
+        let object = pg.get_object_meta(&old.owner.subject.bucket, key).unwrap();
+        (old, object)
+    });
+    let stream = prepare_stream_terminal_with_reclaim(
+        f,
+        key,
+        1,
+        false,
+        displaced
+            .as_ref()
+            .map(|(old, _)| &old.stream.command)
+            .or_else(|| {
+                displaced_multipart
+                    .as_ref()
+                    .map(PublishedMultipart::command)
+            }),
+    );
+    f.context =
+        ContextualCommand::decode_field(stream.command.clone(), &[1, 0, 0], &topology()).unwrap();
+    let before = load_owner(f, &stream.owner);
+    let shards = physical_evidence(f, &before, 1);
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(before.subject.object_pg.get()).unwrap();
+    let session = pg.get_stream_upload(&before.subject.id.attempt).unwrap();
+    let staged = pg.list_stream_segments(&before.subject.id.attempt).unwrap();
+    let original = introduction::state(&pg);
+    pg.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    f.context
+        .application(&topology())
+        .unwrap()
+        .apply_in_open_transaction(&pg, 4)
+        .unwrap();
+    let owner = append::load(&pg, &before);
+    let object = pg
+        .get_object_meta(&before.subject.bucket, &before.subject.key)
+        .unwrap();
+    pg.conn.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(introduction::state(&pg), original);
+    PendingPublication {
+        displaced_multipart,
+        displaced,
+        object,
+        published: PublishedCiphertext {
+            stream,
+            owner,
+            shards,
+        },
+        before,
+        session,
+        staged,
+    }
+}
+
+impl PendingPublication {
+    pub(in super::super::super::super::super) fn command(&self) -> &MetadataCommandEnvelope {
+        &self.published.stream.command
+    }
+    pub(in super::super::super::super::super) fn proof(
+        &self,
+    ) -> crate::metadata_command::BucketWriteReservationProof {
+        object::payload(&self.published.stream.command)
+            .bucket_write_reservation
+            .clone()
+    }
+
+    pub(in super::super::super::super::super) fn expected(&self) -> crate::StoredObject {
+        self.object.clone()
+    }
+
+    pub(in super::super::super::super::super) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        if let Some(old) = &self.displaced_multipart {
+            old.seed_remote_files(f);
+        }
+        if let Some((old, _)) = &self.displaced {
+            old.seed_remote_files(f);
+        }
+        let w = &self.before.windows[0];
+        for (index, (bytes, size, crc)) in self.published.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+            if f.remote(w.participants.files[index]).is_some() {
+                let ack = f
+                    .node(w.participants.files[index])
+                    .write_shard_file(w.participants.data_pg.get(), &key, bytes)
+                    .unwrap();
+                assert_eq!((ack.stored_size, ack.crc64), (*size, *crc));
+            }
+            if f.remote(w.participants.acknowledgement_primary).is_some() {
+                f.node(w.participants.acknowledgement_primary)
+                    .get_pg(w.participants.data_pg.get())
+                    .unwrap()
+                    .register_written_shard(
+                        &key,
+                        crate::WriteAck {
+                            stored_size: *size,
+                            crc64: *crc,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        for member in 0..5 {
+            self.require(f, member, false);
+        }
+    }
+
+    pub(in super::super::super::super::super) fn require(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        applied: bool,
+    ) {
+        if let Some(old) = &self.displaced_multipart {
+            old.require_displaced_by_object(f, member, &self.published.stream.command, applied);
+        }
+        let w = &self.before.windows[0];
+        let mut stored = Vec::new();
+        for (index, expected) in self.published.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+            let bytes = f
+                .node(w.participants.files[index])
+                .read_shard_file(w.participants.data_pg.get(), &key)
+                .unwrap();
+            let ack = f
+                .node(w.participants.acknowledgement_primary)
+                .get_pg(w.participants.data_pg.get())
+                .unwrap()
+                .stat_shard(&key)
+                .unwrap();
+            assert_eq!(
+                (&bytes, ack.size, ack.crc64),
+                (&expected.0, expected.1, expected.2)
+            );
+            if index < usize::from(w.geometry.ec.k) {
+                stored.extend(bytes);
+            }
+        }
+        let crypto = &self.published.stream.segments[0];
+        stored.truncate(crypto.storage_bytes.len());
+        if let Some((old, _)) = &self.displaced {
+            let bytes = old.stored(f);
+            assert_eq!(
+                old.stream.segments[0].open_committed_payload(
+                    &object::payload(&old.stream.command).object.encryption,
+                    &old.stream.wrap_context,
+                    &bytes
+                ),
+                b"data"
+            );
+        }
+        let node = f.node(NodeId::new(member));
+        let pg = node.get_pg(self.before.subject.object_pg.get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        assert_eq!(
+            append::load(&pg, &self.before),
+            if applied {
+                self.published.owner.clone()
+            } else {
+                self.before.clone()
+            }
+        );
+        let commit = object::payload(&self.published.stream.command);
+        if let Some((old, _)) = &self.displaced {
+            let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Segments(root)) =
+                &commit.stale_payload
+            else {
+                unreachable!()
+            };
+            let mut expected = old.owner.clone();
+            if applied {
+                expected.lifecycle =
+                    StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                for reference in &mut expected.references {
+                    reference.destination = StagingDestination::Reclaim {
+                        generation: old.owner.subject.payload_generation,
+                        part_number: None,
+                    };
+                }
+            }
+            assert_eq!(append::load(&pg, &old.owner), expected);
+            assert_eq!(
+                pg.get_object_segments_reclaim(&root.bucket, &root.key, root.generation_id)
+                    .unwrap()
+                    .as_ref(),
+                applied.then_some(root)
+            );
+            assert_eq!(root.created_at, commit.last_modified_millis);
+        }
+        if applied {
+            assert!(pg
+                .get_stream_upload(&self.before.subject.id.attempt)
+                .is_err());
+            assert!(pg
+                .list_stream_segments(&self.before.subject.id.attempt)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                pg.get_object_meta(&commit.object.bucket, &commit.object.key)
+                    .unwrap(),
+                self.expected()
+            );
+            assert_eq!(
+                pg.get_object_segments(
+                    &commit.object.bucket,
+                    &commit.object.key,
+                    commit.object.version_id
+                )
+                .unwrap(),
+                commit.segments
+            );
+            assert_eq!(
+                crypto.open_committed_payload(
+                    &commit.object.encryption,
+                    &self.published.stream.wrap_context,
+                    &stored
+                ),
+                b"data"
+            );
+        } else {
+            assert_eq!(
+                pg.get_stream_upload(&self.before.subject.id.attempt)
+                    .unwrap(),
+                self.session
+            );
+            assert_eq!(
+                pg.list_stream_segments(&self.before.subject.id.attempt)
+                    .unwrap(),
+                self.staged
+            );
+            if let Some((old, object)) = &self.displaced {
+                assert_eq!(
+                    &pg.get_object_meta(&commit.object.bucket, &commit.object.key)
+                        .unwrap(),
+                    object
+                );
+                assert_eq!(
+                    pg.get_object_segments(
+                        &commit.object.bucket,
+                        &commit.object.key,
+                        commit.object.version_id
+                    )
+                    .unwrap(),
+                    object::payload(&old.stream.command).segments
+                );
+            } else if self.displaced_multipart.is_some() {
+                // The predecessor verifier above checks the exact current
+                // object and full manifest before this snapshot is acquired.
+                assert!(pg
+                    .get_object_meta(&commit.object.bucket, &commit.object.key)
+                    .is_ok());
+            } else {
+                assert!(pg
+                    .get_object_meta(&commit.object.bucket, &commit.object.key)
+                    .is_err());
+                assert!(pg
+                    .get_object_segments(
+                        &commit.object.bucket,
+                        &commit.object.key,
+                        commit.object.version_id
+                    )
+                    .unwrap()
+                    .is_empty());
+            }
+            assert_eq!(
+                crypto.open_provisional_payload(&self.session.encryption, &stored),
+                b"data"
+            );
+        }
+        snapshot.finish().unwrap();
     }
 }
 
@@ -208,18 +831,16 @@ fn prepare_stream_terminal(f: &Setup, key: &crate::ObjectKey, count: usize, abor
     prepare_stream_terminal_with_reclaim(f, key, count, abort, None)
 }
 
-fn prepare_stream_terminal_with_reclaim(
-    f: &Setup,
-    key: &crate::ObjectKey,
-    count: usize,
-    abort: bool,
-    displaced: Option<&MetadataCommandEnvelope>,
-) -> Stream {
+fn create_stream(f: &Setup, key: &crate::ObjectKey) -> StagingOwnerRecord {
+    create_stream_named(f, key, "stream-contender")
+}
+
+fn create_stream_named(f: &Setup, key: &crate::ObjectKey, attempt: &str) -> StagingOwnerRecord {
     let node = f.map.node(NodeId::new(4)).unwrap().test_node();
     let mut owner = fresh_capture::template(StagingTarget::StreamPut);
     owner.subject.key = key.clone();
     owner.subject.object_pg = PgId::new(topology().object_pg_for(&owner.subject.bucket, key));
-    owner.subject.id.attempt = crate::tests::stream_session_id("stream-contender");
+    owner.subject.id.attempt = crate::tests::stream_session_id(attempt);
     assert_eq!(
         topology().object_pg_for(&owner.subject.bucket, key),
         f.context.id().pg_id().get()
@@ -257,7 +878,246 @@ fn prepare_stream_terminal_with_reclaim(
         assert!(proof.matches_record(&actual));
     }
     publish(f, &context);
-    owner = load_owner(f, &owner);
+    load_owner(f, &owner)
+}
+
+pub(in super::super::super::super::super) struct PendingAppend {
+    before: StagingOwnerRecord,
+    after: StagingOwnerRecord,
+    segment: crate::StreamUploadSegmentRecord,
+    crypto: crate::tests::SseS3SegmentTestFixture,
+    shards: Vec<(Vec<u8>, u64, u64)>,
+    upload: Option<crate::MultipartUploadRecord>,
+}
+
+pub(in super::super::super::super::super) fn pending_append(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingAppend {
+    let _clock = crate::clock::test_time_override_guard(2_000);
+    let before = create_stream(f, key);
+    let mut crypto = crate::tests::sse_s3_segment_test_fixture(b"data", 0);
+    let subject = crate::SegmentEncryptionSubject::standard_object(
+        ObjectEncryptionSubject::standard_object(
+            before.subject.bucket_incarnation,
+            &before.subject.bucket,
+            key,
+            before.subject.payload_generation,
+            &crypto.encryption,
+        ),
+        0,
+        4,
+    );
+    crypto.encrypt_standard_segment_for_subject(&subject, 0, b"data");
+    capture_pending_append(f, before, crypto, None)
+}
+
+fn capture_pending_append(
+    f: &mut Setup,
+    before: StagingOwnerRecord,
+    crypto: crate::tests::SseS3SegmentTestFixture,
+    upload: Option<crate::MultipartUploadRecord>,
+) -> PendingAppend {
+    let (context, segment) = prepare_ciphertext_append(f, &before, &crypto);
+    f.context = context;
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(before.subject.object_pg.get()).unwrap();
+    // Preview the exact descriptor's owner transition, then restore every row.
+    let original = introduction::state(&pg);
+    pg.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    f.context
+        .application(&topology())
+        .unwrap()
+        .apply_in_open_transaction(&pg, 4)
+        .unwrap();
+    let after = append::load(&pg, &before);
+    pg.conn.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(introduction::state(&pg), original);
+    assert_eq!(after.resources, before.resources);
+    assert_eq!(after.windows.len(), 2);
+    assert_eq!(
+        after.references,
+        vec![before.selected_stream_reference(&segment).unwrap()]
+    );
+    let shards = physical_evidence(f, &before, 1);
+    PendingAppend {
+        before,
+        after,
+        segment,
+        crypto,
+        shards,
+        upload,
+    }
+}
+
+impl PendingAppend {
+    pub(in super::super::super::super::super) fn bind_exact_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+    ) {
+        self.bind_subject_waiter(request, false);
+        request.session_id = self.before.subject.id.attempt.clone();
+    }
+
+    pub(in super::super::super::super::super) fn bind_subject_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+        different_part: bool,
+    ) {
+        request.bucket = self.before.subject.bucket.clone();
+        request.key = self.before.subject.key.clone();
+        request.encryption = self.crypto.encryption.clone();
+        request.target = match &self.before.subject.target {
+            StagingTarget::StreamPut => {
+                assert!(!different_part);
+                crate::StreamUploadTarget::PutObject
+            }
+            StagingTarget::UploadPart {
+                upload_id,
+                part_number,
+                ..
+            } => crate::StreamUploadTarget::UploadPart {
+                upload_id: upload_id.clone(),
+                part_number: if different_part {
+                    part_number + 1
+                } else {
+                    *part_number
+                },
+            },
+            StagingTarget::DirectPut => unreachable!(),
+        };
+    }
+
+    pub(in super::super::super::super::super) fn source_upload(
+        &self,
+    ) -> Option<crate::MultipartUploadRecord> {
+        self.upload.clone()
+    }
+
+    pub(in super::super::super::super::super) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        let w = &self.before.windows[0];
+        for (index, (bytes, size, crc)) in self.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+            if f.remote(w.participants.files[index]).is_some() {
+                let ack = f
+                    .node(w.participants.files[index])
+                    .write_shard_file(w.participants.data_pg.get(), &key, bytes)
+                    .unwrap();
+                assert_eq!((ack.stored_size, ack.crc64), (*size, *crc));
+            }
+            if f.remote(w.participants.acknowledgement_primary).is_some() {
+                f.node(w.participants.acknowledgement_primary)
+                    .get_pg(w.participants.data_pg.get())
+                    .unwrap()
+                    .register_written_shard(
+                        &key,
+                        crate::WriteAck {
+                            stored_size: *size,
+                            crc64: *crc,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        for member in 0..5 {
+            self.require(f, member, false);
+        }
+    }
+
+    pub(in super::super::super::super::super) fn require(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        applied: bool,
+    ) {
+        let w = &self.before.windows[0];
+        let mut stored = Vec::new();
+        for (index, expected) in self.shards.iter().enumerate() {
+            let key = crate::ShardKey::new(&w.segment_hash, w.start.get(), index as u8);
+            let bytes = f
+                .node(w.participants.files[index])
+                .read_shard_file(w.participants.data_pg.get(), &key)
+                .unwrap();
+            let ack = f
+                .node(w.participants.acknowledgement_primary)
+                .get_pg(w.participants.data_pg.get())
+                .unwrap()
+                .stat_shard(&key)
+                .unwrap();
+            assert_eq!(
+                (&bytes, ack.size, ack.crc64),
+                (&expected.0, expected.1, expected.2)
+            );
+            if index < usize::from(w.geometry.ec.k) {
+                stored.extend(bytes);
+            }
+        }
+        stored.truncate(self.crypto.storage_bytes.len());
+        let node = f.node(NodeId::new(member));
+        let pg = node.get_pg(self.before.subject.object_pg.get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        if let Some(upload) = &self.upload {
+            assert_eq!(&pg.get_multipart_upload(&upload.upload_id).unwrap(), upload);
+        }
+        assert_eq!(
+            append::load(&pg, &self.before),
+            if applied {
+                self.after.clone()
+            } else {
+                self.before.clone()
+            }
+        );
+        assert_eq!(
+            pg.list_stream_segments(&self.before.subject.id.attempt)
+                .unwrap(),
+            if applied {
+                vec![self.segment.clone()]
+            } else {
+                vec![]
+            }
+        );
+        let session = pg
+            .get_stream_upload(&self.before.subject.id.attempt)
+            .unwrap();
+        assert_eq!(session.encryption, self.crypto.encryption);
+        assert_eq!(
+            self.crypto
+                .open_provisional_payload(&session.encryption, &stored),
+            b"data"
+        );
+        snapshot.finish().unwrap();
+    }
+}
+
+fn prepare_stream_terminal_with_reclaim(
+    f: &Setup,
+    key: &crate::ObjectKey,
+    count: usize,
+    abort: bool,
+    displaced: Option<&MetadataCommandEnvelope>,
+) -> Stream {
+    prepare_stream_terminal_at_version(f, key, count, abort, displaced, crate::VersionId::Null)
+}
+
+fn prepare_stream_terminal_at_version(
+    f: &Setup,
+    key: &crate::ObjectKey,
+    count: usize,
+    abort: bool,
+    displaced: Option<&MetadataCommandEnvelope>,
+    version: crate::VersionId,
+) -> Stream {
+    let mut owner = create_stream_named(
+        f,
+        key,
+        if displaced.is_some() {
+            "stream-replace"
+        } else {
+            "stream-contender"
+        },
+    );
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let crypto = crate::tests::sse_s3_segment_test_fixture(b"data", 0);
     let object_subject = || {
         ObjectEncryptionSubject::standard_object(
             owner.subject.bucket_incarnation,
@@ -292,12 +1152,17 @@ fn prepare_stream_terminal_with_reclaim(
         let raw = if abort {
             close::command(&pg, &owner)
         } else {
-            object::command(&pg, &owner, crate::VersionId::Null)
+            object::command(&pg, &owner, version)
         };
         let mut payload = raw.payload().clone();
         if let MetadataCommandPayload::CommitDirectPutObject(commit) = &mut payload {
             commit.object.encryption = committed;
-            if let Some(displaced) = displaced {
+            if let Some(displaced) = displaced.filter(|command| {
+                matches!(
+                    command.payload(),
+                    MetadataCommandPayload::CommitDirectPutObject(_)
+                )
+            }) {
                 let old = object::payload(displaced);
                 commit.stale_payload = Some(
                     crate::metadata_command::ObjectPayloadReclaimCommand::Segments(
@@ -324,6 +1189,22 @@ fn prepare_stream_terminal_with_reclaim(
                     ),
                 );
             }
+            if let Some(MetadataCommandPayload::CommitMultipartObject(old)) =
+                displaced.map(MetadataCommandEnvelope::payload)
+            {
+                commit.stale_payload = Some(
+                    crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(
+                        crate::types::MultipartReclaimRecord::from_object_parts(
+                            &old.object.bucket,
+                            &old.object.key,
+                            old.object.generation_id,
+                            commit.last_modified_millis,
+                            &old.parts,
+                            &old.selected_streaming_segments,
+                        ),
+                    ),
+                );
+            }
         }
         let command = MetadataCommandEnvelope::new(next_id(&pg), payload);
         let context =
@@ -341,13 +1222,23 @@ fn prepare_stream_terminal_with_reclaim(
 
 fn append_ciphertext(
     f: &Setup,
-    mut owner: StagingOwnerRecord,
+    owner: StagingOwnerRecord,
     crypto: &crate::tests::SseS3SegmentTestFixture,
 ) -> StagingOwnerRecord {
+    let (context, _) = prepare_ciphertext_append(f, &owner, crypto);
+    publish(f, &context);
+    load_owner(f, &owner)
+}
+
+fn prepare_ciphertext_append(
+    f: &Setup,
+    owner: &StagingOwnerRecord,
+    crypto: &crate::tests::SseS3SegmentTestFixture,
+) -> (ContextualCommand, crate::StreamUploadSegmentRecord) {
     let node = f.map.node(NodeId::new(4)).unwrap().test_node();
     {
         let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
-        fresh_append_capture::prepare(&pg, &owner);
+        fresh_append_capture::prepare(&pg, owner);
     }
     let window = owner.windows.last().unwrap();
     let shape = window.geometry.ec;
@@ -404,28 +1295,26 @@ fn append_ciphertext(
         &keys.iter().zip(acks.iter().copied()).collect::<Vec<_>>(),
     )
     .unwrap();
-    let context = {
+    {
         let pg = node.get_pg(owner.subject.object_pg.get()).unwrap();
-        let mut payload = append::command(&owner).payload().clone();
+        let mut payload = append::command(owner).payload().clone();
         let MetadataCommandPayload::AppendStreamSegment(append) = &mut payload else {
             unreachable!()
         };
         append.segment.segment_crc64 = crypto.storage_crc64;
         append.segment.payload_crc64 = crypto.payload_crc64;
         append.segment.shard_integrity = Some(witness.durable_record());
+        let segment = append.segment.clone();
         let command = MetadataCommandEnvelope::new(next_id(&pg), payload);
         let context =
-            ContextualCommand::from_described(candidate::capture(&pg, &owner, command, true));
+            ContextualCommand::from_described(candidate::capture(&pg, owner, command, true));
         pg.recover_complete_command_state(
             PgStoreRecoveryContext::for_node(NodeId::new(4)),
             &topology(),
         )
         .unwrap();
-        context
-    };
-    publish(f, &context);
-    owner = load_owner(f, &owner);
-    owner
+        (context, segment)
+    }
 }
 
 fn readback(f: &Setup, stream: &Stream) {
@@ -447,7 +1336,7 @@ fn readback(f: &Setup, stream: &Stream) {
             .get_object_version(
                 &commit.object.bucket,
                 &commit.object.key,
-                crate::VersionId::Null,
+                commit.object.version_id,
             )
             .unwrap()
         else {

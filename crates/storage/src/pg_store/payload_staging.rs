@@ -125,6 +125,7 @@ pub(super) use command_context::EncodedContextualCommand;
 pub(in crate::node_runtime) use command_context::RemoteDirectPreparationQuery;
 pub(in crate::node_runtime) use command_context::RemoteStreamPartPreparationQuery;
 pub(in crate::node_runtime) use command_context::RemoteStreamPutPreparationQuery;
+pub(super) use command_context::RetainedMixedContenderSubject;
 pub(in crate::node_runtime) use command_context::{
     AbandonedPartCustodyError, AbandonedPartCustodyObservation,
 };

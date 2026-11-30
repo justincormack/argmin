@@ -27,14 +27,376 @@ pub(in super::super::super::super::super::super::super) struct PublishedMultipar
     retained: Vec<StagingOwnerRecord>,
 }
 
+/// Completed-object lineage for mixed terminal handoff. The abandoned finalizer
+/// is not the publication that successfully selected the part.
+pub(in crate::node_runtime::pg_store) struct PendingCompletedFinalizer {
+    published: PublishedMultipart,
+    proof: BucketWriteReservationProof,
+    object: crate::StoredObject,
+    successor: Option<PublishedMultipart>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::node_runtime::pg_store) enum FinalizerDestination {
+    Current,
+    Reclaim,
+    Noncurrent,
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_completed_finalizer(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    count: usize,
+    destination: FinalizerDestination,
+) -> PendingCompletedFinalizer {
+    use crate::node_runtime::pg_store::payload_staging::abandonment::source::PartFinalizationSource;
+    let _clock = crate::clock::test_time_override_guard(2_000);
+    let version = if destination == FinalizerDestination::Noncurrent {
+        crate::VersionId::from_u64(42)
+    } else {
+        crate::VersionId::Null
+    };
+    let mut published = published_multipart_with_count(f, key, version, count);
+    // Establish that the old numbered object really is current before replacing it.
+    for member in 0..5 {
+        let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+        let pg = node.get_pg(published.command().id().pg_id().get()).unwrap();
+        let source = completion::payload(published.command());
+        let version_row = pg
+            .get_object_version(&source.object.bucket, key, version)
+            .unwrap();
+        assert_eq!(
+            pg.get_object_meta(&source.object.bucket, key).unwrap(),
+            version_row
+        );
+        assert!(
+            matches!(version_row, StoredObject::Live(live) if live.became_noncurrent_at.is_none())
+        );
+    }
+    let successor = (destination != FinalizerDestination::Current).then(|| {
+        let id = crate::tests::multipart_upload_id("fin-reclaim-next");
+        seed_upload_at_key(f, Some(&id), Some(key));
+        let expected_upload = f
+            .map
+            .node(NodeId::new(4))
+            .unwrap()
+            .test_node()
+            .get_pg(f.context.id().pg_id().get())
+            .unwrap()
+            .get_multipart_upload(&id)
+            .unwrap();
+        for member in 0..5 {
+            assert_eq!(
+                f.map
+                    .node(NodeId::new(member))
+                    .unwrap()
+                    .test_node()
+                    .get_pg(f.context.id().pg_id().get())
+                    .unwrap()
+                    .get_multipart_upload(&id)
+                    .unwrap(),
+                expected_upload
+            );
+        }
+        let upload = prepare_completion_with_prefix(
+            f,
+            1,
+            (destination == FinalizerDestination::Reclaim).then_some(published.command()),
+            Some(&id),
+            if destination == FinalizerDestination::Noncurrent {
+                crate::VersionId::from_u64(43)
+            } else {
+                crate::VersionId::Null
+            },
+            "r-",
+            (destination == FinalizerDestination::Noncurrent).then_some(5_000),
+        );
+        let context =
+            ContextualCommand::decode_field(upload.command.clone(), &[1, 0, 0], &topology())
+                .unwrap();
+        publish(f, &context);
+        assert_completed(f, &upload);
+        for member in 0..5 {
+            let node = f.map.node(NodeId::new(member)).unwrap().test_node();
+            let pg = node.get_pg(upload.command.id().pg_id().get()).unwrap();
+            let successor = completion::payload(&upload.command);
+            assert_eq!(
+                pg.get_object_meta(&successor.object.bucket, key).unwrap(),
+                pg.get_object_version(&successor.object.bucket, key, successor.object.version_id)
+                    .unwrap()
+            );
+        }
+        let source_generation = completion::payload(published.command())
+            .object
+            .generation_id;
+        assert_ne!(
+            completion::payload(&upload.command).object.generation_id,
+            source_generation
+        );
+        for owner in &mut published.retained {
+            if destination == FinalizerDestination::Reclaim
+                && owner.lifecycle == StagingLifecycle::Published
+            {
+                owner.lifecycle = StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                for reference in &mut owner.references {
+                    let StagingDestination::Object {
+                        generation,
+                        part_number,
+                    } = reference.destination
+                    else {
+                        panic!("completed source")
+                    };
+                    assert_eq!(generation, source_generation);
+                    reference.destination = StagingDestination::Reclaim {
+                        generation,
+                        part_number,
+                    };
+                }
+            }
+        }
+        let retained = upload
+            .owners
+            .iter()
+            .map(|owner| load_owner(f, owner))
+            .collect();
+        PublishedMultipart { upload, retained }
+    });
+    let selected = &published.upload.selected[0];
+    let MetadataCommandPayload::CommitStreamPart(mut duplicate) =
+        selected.command.payload().clone()
+    else {
+        unreachable!()
+    };
+    duplicate
+        .bucket_write_reservation
+        .reservation_id
+        .push_str("-duplicate");
+    duplicate
+        .bucket_write_reservation
+        .owner_token
+        .push_str("-duplicate");
+    let proof = duplicate.bucket_write_reservation.clone();
+    let MetadataCommandPayload::CommitStreamPart(original) = selected.command.payload() else {
+        unreachable!()
+    };
+    assert!(!proof.has_same_stable_identity(&original.bucket_write_reservation));
+    acquire(f, &proof);
+    let source = {
+        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+        let pg = node.get_pg(selected.owner.subject.object_pg.get()).unwrap();
+        MetadataCommandEnvelope::new(
+            next_id(&pg),
+            MetadataCommandPayload::CommitStreamPart(duplicate),
+        )
+    };
+    assert_ne!(source.id(), selected.command.id());
+    let cleanup = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(
+            source.id().cluster_epoch(),
+            source.id().pg_id(),
+            crate::metadata_command::MetadataCommandLogIndex::new(
+                source.id().log_index().get() + 1,
+            )
+            .unwrap(),
+        ),
+        MetadataCommandPayload::AbortStreamUpload(Box::new(
+            crate::metadata_command::AbortStreamUploadCommand {
+                bucket: original.bucket.clone(),
+                key: original.key.clone(),
+                session_id: original.session_id.clone(),
+                staged_segments: Vec::new(),
+                stream_create_bucket_write_reservation: None,
+            },
+        )),
+    );
+    let cleanup = ContextualCommand::abandoned_part(
+        PartFinalizationSource::capture_for_test(&source)
+            .unwrap()
+            .bind_cleanup(cleanup, &topology())
+            .unwrap(),
+        &topology(),
+    )
+    .unwrap();
+    install_finalizer_context(f, &source, cleanup);
+    let object = {
+        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+        let pg = node.get_pg(source.id().pg_id().get()).unwrap();
+        pg.get_object_meta(&original.bucket, &original.key).unwrap()
+    };
+    PendingCompletedFinalizer {
+        published,
+        proof,
+        object,
+        successor,
+    }
+}
+
+impl PendingCompletedFinalizer {
+    pub(in crate::node_runtime::pg_store) fn expected(&self) -> crate::StoredObject {
+        self.object.clone()
+    }
+    pub(in crate::node_runtime::pg_store) fn require_applied(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        applied: bool,
+    ) {
+        let mut owners = self.published.upload.owners.clone();
+        let mut retained = self.published.retained.clone();
+        if applied {
+            let resource = StagingBucketResource::capture(
+                &self.proof,
+                PgId::new(topology().bucket_pg_for(&self.proof.bucket)),
+            );
+            owners[0]
+                .resources
+                .abandoned_finalizations
+                .push(resource.clone());
+            retained[0].resources.abandoned_finalizations.push(resource);
+        }
+        self.published.require_files(f);
+        if let Some(successor) = &self.successor {
+            successor.require_files(f);
+            successor.require_member(f, member);
+            let source = completion::payload(self.published.command());
+            self.published
+                .require_payload(f, &source.object.encryption, source.object.size);
+            let command = completion::payload(successor.command());
+            if let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(root)) =
+                &command.stale_payload
+            {
+                assert_eq!(
+                    self.published.marker_reclaim(root.created_at),
+                    crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(root.clone())
+                );
+                let node = f.node(NodeId::new(member));
+                let pg = node.get_pg(successor.command().id().pg_id().get()).unwrap();
+                let snapshot = pg.command_build_snapshot().unwrap();
+                for owner in &retained {
+                    assert_eq!(append::load(&pg, owner), *owner);
+                }
+                assert_eq!(
+                    pg.get_multipart_reclaim(&root.bucket, &root.key, root.generation_id)
+                        .unwrap()
+                        .as_ref(),
+                    Some(root)
+                );
+                snapshot.finish().unwrap();
+            } else {
+                assert!(command.stale_payload.is_none());
+                assert_ne!(source.object.version_id, command.object.version_id);
+                self.published
+                    .require_member_expected(f, member, &owners, &retained);
+                let node = f.node(NodeId::new(member));
+                let pg = node.get_pg(successor.command().id().pg_id().get()).unwrap();
+                let StoredObject::Live(old) = pg
+                    .get_object_version(
+                        &source.object.bucket,
+                        &source.object.key,
+                        source.object.version_id,
+                    )
+                    .unwrap()
+                else {
+                    panic!("retained noncurrent multipart object")
+                };
+                assert_ne!(old.last_modified, command.last_modified_millis);
+                assert_eq!(old.became_noncurrent_at, Some(command.last_modified_millis));
+                assert!(pg
+                    .get_multipart_reclaim(
+                        &source.object.bucket,
+                        &source.object.key,
+                        source.object.generation_id
+                    )
+                    .unwrap()
+                    .is_none());
+            }
+        } else {
+            self.published
+                .require_member_expected(f, member, &owners, &retained);
+        }
+        self.require_subject(f, member);
+    }
+    pub(in crate::node_runtime::pg_store) fn bind_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+        different_part: bool,
+        exact_session: bool,
+    ) -> crate::MultipartUploadRecord {
+        let MetadataCommandPayload::CommitStreamPart(source) =
+            self.published.upload.selected[0].command.payload()
+        else {
+            unreachable!()
+        };
+        request.target = crate::StreamUploadTarget::UploadPart {
+            upload_id: source.upload.upload_id.clone(),
+            part_number: source.part.part_number + u32::from(different_part),
+        };
+        request.encryption = source.upload.encryption.clone();
+        if exact_session {
+            request.session_id = source.session_id.clone();
+        }
+        source.upload.clone()
+    }
+    pub(in crate::node_runtime::pg_store) fn proof(&self) -> &BucketWriteReservationProof {
+        &self.proof
+    }
+    pub(in crate::node_runtime::pg_store) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        self.published.seed_files(f);
+        if let Some(successor) = &self.successor {
+            successor.seed_files(f);
+        }
+        self.require(f);
+    }
+    pub(in crate::node_runtime::pg_store) fn require(&self, f: &fanout_mixed::Mixed) {
+        for member in 0..5 {
+            self.require_applied(f, member, false);
+        }
+    }
+    fn require_subject(&self, f: &fanout_mixed::Mixed, member: u32) {
+        let command = completion::payload(self.published.command());
+        let node = f.node(NodeId::new(member));
+        let pg = node
+            .get_pg(self.published.command().id().pg_id().get())
+            .unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        assert_eq!(
+            pg.get_object_meta(&command.object.bucket, &command.object.key)
+                .unwrap(),
+            self.object
+        );
+        assert!(
+            matches!(pg.get_multipart_upload(&command.upload_id), Err(crate::MetadataError::NoSuchUpload { upload_id }) if upload_id == command.upload_id)
+        );
+        snapshot.finish().unwrap();
+    }
+}
+
 pub(in super::super::super::super::super::super::super) fn published_multipart(
     f: &mut Setup,
     key: &crate::ObjectKey,
 ) -> PublishedMultipart {
+    published_multipart_at_version(f, key, crate::VersionId::Null)
+}
+
+pub(in super::super::super::super::super::super::super) fn published_multipart_at_version(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    version: crate::VersionId,
+) -> PublishedMultipart {
+    published_multipart_with_count(f, key, version, 1)
+}
+
+fn published_multipart_with_count(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    version: crate::VersionId,
+    count: usize,
+) -> PublishedMultipart {
     let _clock = crate::clock::test_time_override_guard(2_000);
     let upload_id = crate::tests::multipart_upload_id("mixed-completed-source");
     seed_upload_at_key(f, Some(&upload_id), Some(key));
-    let upload = prepare_completion_for_upload(f, 1, None, Some(&upload_id));
+    let upload =
+        prepare_completion_with_prefix(f, count, None, Some(&upload_id), version, "o-", None);
     let context =
         ContextualCommand::decode_field(upload.command.clone(), &[1, 0, 0], &topology()).unwrap();
     publish(f, &context);
@@ -66,10 +428,213 @@ pub(in super::super::super::super::super::super::super) fn published_multipart(
 }
 
 impl PublishedMultipart {
+    pub(in crate::node_runtime::pg_store) fn command(&self) -> &MetadataCommandEnvelope {
+        &self.upload.command
+    }
+    pub(in crate::node_runtime::pg_store) fn marker_reclaim(
+        &self,
+        created_at: u64,
+    ) -> crate::metadata_command::ObjectPayloadReclaimCommand {
+        let source = completion::payload(self.command());
+        crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(
+            crate::types::MultipartReclaimRecord::from_object_parts(
+                &source.object.bucket,
+                &source.object.key,
+                source.object.generation_id,
+                created_at,
+                &source.parts,
+                &source.selected_streaming_segments,
+            ),
+        )
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_marker_displacement(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        marker: &crate::metadata_command::InsertDeleteMarkerCommand,
+        applied: bool,
+    ) {
+        let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(root)) =
+            &marker.stale_payload
+        else {
+            panic!("multipart reclaim")
+        };
+        self.require_displacement(f, member, root, marker.last_modified_millis, applied);
+    }
+    pub(in crate::node_runtime::pg_store) fn require_multipart_deletion(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        command: &crate::metadata_command::DeleteObjectVersionCommand,
+        applied: bool,
+    ) {
+        let crate::metadata_command::DeleteObjectVersionTarget::Live {
+            payload: crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(root),
+            generation_id,
+            ..
+        } = &command.target
+        else {
+            panic!("multipart deletion")
+        };
+        assert_eq!(
+            *generation_id,
+            completion::payload(self.command()).object.generation_id
+        );
+        self.require_displacement(
+            f,
+            member,
+            root,
+            command.bucket_write_reservation.created_at,
+            applied,
+        );
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_displaced_by_object(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        command: &MetadataCommandEnvelope,
+        applied: bool,
+    ) {
+        let successor = object::payload(command);
+        let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(root)) =
+            &successor.stale_payload
+        else {
+            panic!("multipart reclaim")
+        };
+        self.require_displacement(f, member, root, successor.last_modified_millis, applied);
+    }
+
+    fn require_displacement(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        root: &crate::types::MultipartReclaimRecord,
+        created_at: u64,
+        applied: bool,
+    ) {
+        self.require_files(f);
+        let source = completion::payload(&self.upload.command);
+        assert_eq!(
+            (&root.bucket, &root.key, root.generation_id, root.created_at),
+            (
+                &source.object.bucket,
+                &source.object.key,
+                source.object.generation_id,
+                created_at
+            )
+        );
+        assert_eq!(root.parts.len(), source.parts.len());
+        for (r, part) in root.parts.iter().zip(&source.parts) {
+            assert_eq!(r.part_number, part.part_number);
+            let segments: Vec<_> = source
+                .selected_streaming_segments
+                .iter()
+                .filter(|s| s.part_number == part.part_number)
+                .collect();
+            assert_eq!(r.segments.len(), segments.len());
+            for (r, s) in r.segments.iter().zip(segments) {
+                assert_eq!(
+                    (
+                        r.part_number,
+                        r.segment_index,
+                        r.segment_okh,
+                        r.segment_vid,
+                        r.data_pg_id,
+                        r.ec.k,
+                        r.ec.m
+                    ),
+                    (
+                        s.part_number,
+                        s.segment_index,
+                        s.segment_okh,
+                        s.segment_vid,
+                        s.data_pg_id,
+                        s.ec_k,
+                        s.ec_m
+                    )
+                );
+            }
+        }
+        let node = f.node(NodeId::new(member));
+        let pg = node.get_pg(self.upload.command.id().pg_id().get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        for owner in &self.retained {
+            let mut expected = owner.clone();
+            if applied && matches!(expected.lifecycle, StagingLifecycle::Published) {
+                expected.lifecycle =
+                    StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                for reference in &mut expected.references {
+                    let StagingDestination::Object {
+                        generation,
+                        part_number,
+                    } = reference.destination
+                    else {
+                        panic!("object reference")
+                    };
+                    assert_eq!(generation, root.generation_id);
+                    reference.destination = StagingDestination::Reclaim {
+                        generation,
+                        part_number,
+                    };
+                }
+            }
+            assert_eq!(append::load(&pg, owner), expected);
+        }
+        assert_eq!(
+            pg.get_multipart_reclaim(&root.bucket, &root.key, root.generation_id)
+                .unwrap()
+                .as_ref(),
+            applied.then_some(root)
+        );
+        let parts = pg
+            .get_object_parts(&root.bucket, &root.key, source.object.version_id)
+            .unwrap();
+        if applied {
+            assert!(parts.is_empty());
+        } else {
+            assert_eq!(parts, source.parts);
+        }
+        for part in &source.parts {
+            let segments = pg
+                .get_multipart_part_segments(
+                    &root.bucket,
+                    &root.key,
+                    source.object.version_id,
+                    part.part_number,
+                )
+                .unwrap();
+            if applied {
+                assert!(segments.is_empty());
+            } else {
+                assert_eq!(
+                    segments,
+                    source
+                        .selected_streaming_segments
+                        .iter()
+                        .filter(|s| s.part_number == part.part_number)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        snapshot.finish().unwrap();
+        drop(pg);
+        if !applied {
+            self.require_member(f, member);
+        }
+    }
+
     pub(in super::super::super::super::super::super::super) fn seed_remote_files(
         &self,
         f: &fanout_mixed::Mixed,
     ) {
+        self.seed_files(f);
+        self.require(f);
+    }
+
+    fn seed_files(&self, f: &fanout_mixed::Mixed) {
         for (owner, evidence) in self.upload.owners.iter().zip(&self.upload.physical) {
             let mut evidence = evidence.iter();
             for window in &owner.windows[..owner.windows.len() - 1] {
@@ -102,13 +667,19 @@ impl PublishedMultipart {
             }
             assert!(evidence.next().is_none());
         }
-        self.require(f);
     }
 
     pub(in super::super::super::super::super::super::super) fn require(
         &self,
         f: &fanout_mixed::Mixed,
     ) {
+        self.require_files(f);
+        for member in 0..5 {
+            self.require_member(f, member);
+        }
+    }
+
+    fn require_files(&self, f: &fanout_mixed::Mixed) {
         for (owner, evidence) in self.upload.owners.iter().zip(&self.upload.physical) {
             let mut evidence = evidence.iter();
             for window in &owner.windows[..owner.windows.len() - 1] {
@@ -131,63 +702,506 @@ impl PublishedMultipart {
             }
             assert!(evidence.next().is_none());
         }
+    }
+
+    fn require_member(&self, f: &fanout_mixed::Mixed, member: u32) {
+        self.require_member_expected(f, member, &self.upload.owners, &self.retained);
+    }
+
+    fn require_member_expected(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        owners: &[StagingOwnerRecord],
+        retained: &[StagingOwnerRecord],
+    ) {
         let command = completion::payload(&self.upload.command);
-        for member in 0..5 {
-            let node = f.node(NodeId::new(member));
-            let pg = node.get_pg(self.upload.command.id().pg_id().get()).unwrap();
-            let snapshot = pg.command_build_snapshot().unwrap();
-            completion::assert_complete(&pg, &self.upload.command, &self.upload.owners);
-            for owner in &self.retained {
-                assert_eq!(append::load(&pg, owner), *owner);
-            }
-            let StoredObject::Live(object) = pg
-                .get_object_version(
-                    &command.object.bucket,
-                    &command.object.key,
-                    command.object.version_id,
-                )
-                .unwrap()
-            else {
-                panic!("retained multipart object")
-            };
-            let mut plaintext = Vec::new();
-            for part in &self.upload.selected {
-                for (index, crypto) in part.segments.iter().enumerate() {
-                    let window = &part.owner.windows[index];
-                    let mut bytes = Vec::new();
-                    for (shard, member) in window
-                        .participants
-                        .files
-                        .iter()
-                        .enumerate()
-                        .take(usize::from(window.geometry.ec.k))
-                    {
-                        bytes.extend(
-                            f.node(*member)
-                                .read_shard_file(
-                                    window.participants.data_pg.get(),
-                                    &crate::ShardKey::new(
-                                        &window.segment_hash,
-                                        window.start.get(),
-                                        shard as u8,
-                                    ),
-                                )
-                                .unwrap(),
-                        );
-                    }
-                    bytes.truncate(crypto.storage_bytes.len());
-                    assert_eq!(bytes, crypto.storage_bytes);
-                    let opened = crypto.open_committed_payload(
-                        &object.encryption,
-                        &self.upload.wrap_context,
-                        &bytes,
+        let node = f.node(NodeId::new(member));
+        let pg = node.get_pg(self.upload.command.id().pg_id().get()).unwrap();
+        let snapshot = pg.command_build_snapshot().unwrap();
+        completion::assert_complete(&pg, &self.upload.command, owners);
+        for owner in retained {
+            assert_eq!(append::load(&pg, owner), *owner);
+        }
+        let StoredObject::Live(object) = pg
+            .get_object_version(
+                &command.object.bucket,
+                &command.object.key,
+                command.object.version_id,
+            )
+            .unwrap()
+        else {
+            panic!("retained multipart object")
+        };
+        self.require_payload(f, &object.encryption, object.size);
+        snapshot.finish().unwrap();
+    }
+
+    fn require_payload(
+        &self,
+        f: &fanout_mixed::Mixed,
+        encryption: &crate::ObjectEncryption,
+        size: u64,
+    ) {
+        let mut plaintext = Vec::new();
+        for part in &self.upload.selected {
+            for (index, crypto) in part.segments.iter().enumerate() {
+                let window = &part.owner.windows[index];
+                let mut bytes = Vec::new();
+                for (shard, member) in window
+                    .participants
+                    .files
+                    .iter()
+                    .enumerate()
+                    .take(usize::from(window.geometry.ec.k))
+                {
+                    bytes.extend(
+                        f.node(*member)
+                            .read_shard_file(
+                                window.participants.data_pg.get(),
+                                &crate::ShardKey::new(
+                                    &window.segment_hash,
+                                    window.start.get(),
+                                    shard as u8,
+                                ),
+                            )
+                            .unwrap(),
                     );
-                    assert_eq!(opened, b"data");
-                    plaintext.extend(opened);
+                }
+                bytes.truncate(crypto.storage_bytes.len());
+                assert_eq!(bytes, crypto.storage_bytes);
+                let opened =
+                    crypto.open_committed_payload(encryption, &self.upload.wrap_context, &bytes);
+                assert_eq!(opened, b"data");
+                plaintext.extend(opened);
+            }
+        }
+        let segment_count = self
+            .upload
+            .selected
+            .iter()
+            .map(|part| part.segments.len())
+            .sum::<usize>();
+        assert_eq!(plaintext, b"data".repeat(segment_count));
+        assert_eq!(plaintext.len() as u64, size);
+    }
+}
+
+pub(in crate::node_runtime::pg_store) struct PendingCompletion {
+    published: PublishedMultipart,
+    upload: crate::MultipartUploadRecord,
+    sessions: Vec<crate::StreamUploadRecord>,
+    parts: Vec<(
+        crate::types::MultipartPartRecord,
+        Vec<crate::types::MultipartPartSegmentRecord>,
+    )>,
+    object: crate::StoredObject,
+    displaced: Option<(super::super::PublishedCiphertext, crate::StoredObject)>,
+    displaced_multipart: Option<(PublishedMultipart, crate::StoredObject)>,
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_completion(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingCompletion {
+    pending_completion_with_overwrite(f, key, false)
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_completion_with_overwrite(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    overwrite: bool,
+) -> PendingCompletion {
+    pending_completion_displacing(
+        f,
+        key,
+        if overwrite {
+            CompletionDisplacement::Standard
+        } else {
+            CompletionDisplacement::None
+        },
+    )
+}
+
+pub(in crate::node_runtime::pg_store) fn pending_completion_over_multipart(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+) -> PendingCompletion {
+    pending_completion_displacing(f, key, CompletionDisplacement::Multipart)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionDisplacement {
+    None,
+    Standard,
+    Multipart,
+}
+
+fn pending_completion_displacing(
+    f: &mut Setup,
+    key: &crate::ObjectKey,
+    overwrite: CompletionDisplacement,
+) -> PendingCompletion {
+    let _clock = crate::clock::test_time_override_guard(2_000);
+    let displaced = (overwrite == CompletionDisplacement::Standard).then(|| {
+        let old = super::super::published_ciphertext(f, key);
+        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+        let pg = node.get_pg(old.owner.subject.object_pg.get()).unwrap();
+        let row = pg.get_object_meta(&old.owner.subject.bucket, key).unwrap();
+        (old, row)
+    });
+    let displaced_multipart = (overwrite == CompletionDisplacement::Multipart).then(|| {
+        let old = published_multipart(f, key);
+        let command = completion::payload(&old.upload.command);
+        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+        let pg = node.get_pg(old.upload.command.id().pg_id().get()).unwrap();
+        let row = pg.get_object_meta(&command.object.bucket, key).unwrap();
+        assert_eq!(row, pg.get_object_version(&command.object.bucket, key, command.object.version_id).unwrap());
+        assert!(matches!(&row, crate::StoredObject::Live(live) if live.generation_id == command.object.generation_id));
+        (old, row)
+    });
+    let upload_id = crate::tests::multipart_upload_id("mixed-completion-source");
+    seed_upload_at_key(f, Some(&upload_id), Some(key));
+    let completed = prepare_completion_for_upload(
+        f,
+        1,
+        displaced
+            .as_ref()
+            .map(|(old, _)| &old.stream.command)
+            .or_else(|| {
+                displaced_multipart
+                    .as_ref()
+                    .map(|(old, _)| &old.upload.command)
+            }),
+        Some(&upload_id),
+    );
+    f.context = ContextualCommand::decode_field(completed.command.clone(), &[1, 0, 0], &topology())
+        .unwrap();
+    let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+    let pg = node.get_pg(completed.command.id().pg_id().get()).unwrap();
+    let upload = pg.get_multipart_upload(&upload_id).unwrap();
+    let sessions = completion::payload(&completed.command)
+        .stream_uploads
+        .iter()
+        .map(|session| pg.get_stream_upload(&session.session_id).unwrap())
+        .collect();
+    let parts = [3, 7, 11]
+        .into_iter()
+        .map(|number| {
+            (
+                pg.get_multipart_part(&upload_id, number).unwrap(),
+                pg.get_multipart_part_segments_for_upload_part(
+                    &upload.bucket,
+                    &upload.key,
+                    &upload_id,
+                    number,
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let original = introduction::state(&pg);
+    pg.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    f.context
+        .application(&topology())
+        .unwrap()
+        .apply_in_open_transaction(&pg, 4)
+        .unwrap();
+    let retained = completed
+        .owners
+        .iter()
+        .map(|owner| append::load(&pg, owner))
+        .collect();
+    let object = pg.get_object_meta(&upload.bucket, &upload.key).unwrap();
+    pg.conn.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(introduction::state(&pg), original);
+    PendingCompletion {
+        sessions,
+        published: PublishedMultipart {
+            upload: completed,
+            retained,
+        },
+        upload,
+        parts,
+        object,
+        displaced,
+        displaced_multipart,
+    }
+}
+
+impl PendingCompletion {
+    pub(in crate::node_runtime::pg_store) fn bind_waiter(
+        &self,
+        request: &mut crate::CreateStreamUploadReq,
+        part_number: u32,
+    ) -> crate::MultipartUploadRecord {
+        request.bucket = self.upload.bucket.clone();
+        request.key = self.upload.key.clone();
+        request.encryption = self.upload.encryption.clone();
+        request.target = crate::StreamUploadTarget::UploadPart {
+            upload_id: self.upload.upload_id.clone(),
+            part_number,
+        };
+        self.upload.clone()
+    }
+    pub(in crate::node_runtime::pg_store) fn command(&self) -> &MetadataCommandEnvelope {
+        &self.published.upload.command
+    }
+    pub(in crate::node_runtime::pg_store) fn proof(&self) -> BucketWriteReservationProof {
+        completion::payload(self.command())
+            .bucket_write_reservation
+            .clone()
+    }
+    pub(in crate::node_runtime::pg_store) fn expected(&self) -> crate::StoredObject {
+        self.object.clone()
+    }
+    pub(in crate::node_runtime::pg_store) fn seed_remote_files(&self, f: &fanout_mixed::Mixed) {
+        if let Some((old, _)) = &self.displaced_multipart {
+            old.seed_remote_files(f);
+        }
+        if let Some((old, _)) = &self.displaced {
+            old.seed_remote_files(f);
+        }
+        self.published.seed_files(f);
+        for member in 0..5 {
+            self.require(f, member, false);
+        }
+    }
+    pub(in crate::node_runtime::pg_store) fn require(
+        &self,
+        f: &fanout_mixed::Mixed,
+        member: u32,
+        applied: bool,
+    ) {
+        self.published.require_files(f);
+        if let Some((old, _)) = &self.displaced_multipart {
+            old.require_files(f);
+            let source = completion::payload(&old.upload.command);
+            let commit = completion::payload(self.command());
+            let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(root)) =
+                &commit.stale_payload
+            else {
+                panic!("multipart reclaim")
+            };
+            assert_eq!(root.bucket, source.object.bucket);
+            assert_eq!(root.key, source.object.key);
+            assert_eq!(root.generation_id, source.object.generation_id);
+            assert_eq!(root.created_at, commit.last_modified_millis);
+            assert_eq!(root.parts.len(), source.parts.len());
+            for (retained, part) in root.parts.iter().zip(&source.parts) {
+                assert_eq!(retained.part_number, part.part_number);
+                let segments: Vec<_> = source
+                    .selected_streaming_segments
+                    .iter()
+                    .filter(|s| s.part_number == part.part_number)
+                    .collect();
+                assert_eq!(retained.segments.len(), segments.len());
+                for (r, s) in retained.segments.iter().zip(segments) {
+                    assert_eq!(
+                        (
+                            r.part_number,
+                            r.segment_index,
+                            r.segment_okh,
+                            r.segment_vid,
+                            r.data_pg_id,
+                            r.ec.k,
+                            r.ec.m
+                        ),
+                        (
+                            s.part_number,
+                            s.segment_index,
+                            s.segment_okh,
+                            s.segment_vid,
+                            s.data_pg_id,
+                            s.ec_k,
+                            s.ec_m
+                        )
+                    );
                 }
             }
-            assert_eq!(plaintext, b"datadata");
-            assert_eq!(plaintext.len() as u64, object.size);
+            let node = f.node(NodeId::new(member));
+            let pg = node.get_pg(self.command().id().pg_id().get()).unwrap();
+            let snapshot = pg.command_build_snapshot().unwrap();
+            for owner in &old.retained {
+                let mut expected = owner.clone();
+                if applied && matches!(expected.lifecycle, StagingLifecycle::Published) {
+                    expected.lifecycle =
+                        StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                    for reference in &mut expected.references {
+                        let StagingDestination::Object {
+                            generation,
+                            part_number,
+                        } = reference.destination
+                        else {
+                            panic!("object-bound predecessor")
+                        };
+                        assert_eq!(generation, root.generation_id);
+                        reference.destination = StagingDestination::Reclaim {
+                            generation,
+                            part_number,
+                        };
+                    }
+                }
+                assert_eq!(append::load(&pg, owner), expected);
+            }
+            assert_eq!(
+                pg.get_multipart_reclaim(&root.bucket, &root.key, root.generation_id)
+                    .unwrap()
+                    .as_ref(),
+                applied.then_some(root)
+            );
+            snapshot.finish().unwrap();
+        }
+        if let Some((old, _)) = &self.displaced {
+            let bytes = old.stored(f);
+            assert_eq!(
+                old.stream.segments[0].open_committed_payload(
+                    &object::payload(&old.stream.command).object.encryption,
+                    &old.stream.wrap_context,
+                    &bytes,
+                ),
+                b"data"
+            );
+            let node = f.node(NodeId::new(member));
+            let pg = node.get_pg(self.command().id().pg_id().get()).unwrap();
+            let snapshot = pg.command_build_snapshot().unwrap();
+            let commit = completion::payload(self.command());
+            let Some(crate::metadata_command::ObjectPayloadReclaimCommand::Segments(root)) =
+                &commit.stale_payload
+            else {
+                panic!("standard displaced payload")
+            };
+            let source = object::payload(&old.stream.command);
+            assert_eq!(root.bucket, source.object.bucket);
+            assert_eq!(root.key, source.object.key);
+            assert_eq!(root.generation_id, source.object.generation_id);
+            assert_eq!(root.segments.len(), source.segments.len());
+            for (retained, original) in root.segments.iter().zip(&source.segments) {
+                assert_eq!(retained.segment_index, original.segment_index);
+                assert_eq!(retained.segment_okh, original.segment_okh);
+                assert_eq!(retained.segment_vid, original.segment_vid);
+                assert_eq!(retained.data_pg_id, original.data_pg_id);
+                assert_eq!(
+                    (retained.ec.k, retained.ec.m),
+                    (original.ec_k, original.ec_m)
+                );
+            }
+            assert_eq!(root.created_at, commit.last_modified_millis);
+            let mut expected = old.owner.clone();
+            if applied {
+                expected.lifecycle =
+                    StagingLifecycle::Retiring(StagingRetirement::PublishedRetained);
+                for reference in &mut expected.references {
+                    reference.destination = StagingDestination::Reclaim {
+                        generation: old.owner.subject.payload_generation,
+                        part_number: None,
+                    };
+                }
+            }
+            assert_eq!(append::load(&pg, &old.owner), expected);
+            assert_eq!(
+                pg.get_object_segments_reclaim(&root.bucket, &root.key, root.generation_id)
+                    .unwrap()
+                    .as_ref(),
+                applied.then_some(root)
+            );
+            snapshot.finish().unwrap();
+        }
+        if applied {
+            self.published.require_member(f, member);
+            let node = f.node(NodeId::new(member));
+            let pg = node.get_pg(self.command().id().pg_id().get()).unwrap();
+            assert_eq!(
+                pg.get_object_meta(&self.upload.bucket, &self.upload.key)
+                    .unwrap(),
+                self.object
+            );
+        } else {
+            let node = f.node(NodeId::new(member));
+            let pg = node.get_pg(self.command().id().pg_id().get()).unwrap();
+            let snapshot = pg.command_build_snapshot().unwrap();
+            assert_eq!(
+                pg.get_multipart_upload(&self.upload.upload_id).unwrap(),
+                self.upload
+            );
+            if let Some((_, old)) = &self.displaced {
+                assert_eq!(
+                    &pg.get_object_meta(&self.upload.bucket, &self.upload.key)
+                        .unwrap(),
+                    old
+                );
+            } else if let Some((old, row)) = &self.displaced_multipart {
+                assert_eq!(
+                    &pg.get_object_meta(&self.upload.bucket, &self.upload.key)
+                        .unwrap(),
+                    row
+                );
+                let source = completion::payload(&old.upload.command);
+                assert_eq!(
+                    pg.get_object_parts(
+                        &source.object.bucket,
+                        &source.object.key,
+                        source.object.version_id
+                    )
+                    .unwrap(),
+                    source.parts
+                );
+                for part in &source.parts {
+                    assert_eq!(
+                        pg.get_multipart_part_segments(
+                            &source.object.bucket,
+                            &source.object.key,
+                            source.object.version_id,
+                            part.part_number,
+                        )
+                        .unwrap(),
+                        source
+                            .selected_streaming_segments
+                            .iter()
+                            .filter(|s| s.part_number == part.part_number)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    );
+                }
+            } else {
+                assert!(pg
+                    .get_object_meta(&self.upload.bucket, &self.upload.key)
+                    .is_err());
+            }
+            for owner in &self.published.upload.owners {
+                assert_eq!(append::load(&pg, owner), *owner);
+            }
+            for (part, segments) in &self.parts {
+                assert_eq!(
+                    pg.get_multipart_part(&self.upload.upload_id, part.part_number)
+                        .unwrap(),
+                    *part
+                );
+                assert_eq!(
+                    &pg.get_multipart_part_segments_for_upload_part(
+                        &self.upload.bucket,
+                        &self.upload.key,
+                        &self.upload.upload_id,
+                        part.part_number
+                    )
+                    .unwrap(),
+                    segments
+                );
+            }
+            let command = completion::payload(self.command());
+            for session in &self.sessions {
+                assert_eq!(pg.get_stream_upload(&session.session_id).unwrap(), *session);
+                let expected = command
+                    .stream_upload_segments
+                    .iter()
+                    .filter(|segment| segment.session_id == session.session_id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    pg.list_stream_segments(&session.session_id).unwrap(),
+                    expected
+                );
+            }
             snapshot.finish().unwrap();
         }
     }
@@ -221,11 +1235,30 @@ fn prepare_completion_for_version(
     upload: Option<&crate::UploadId>,
     version: crate::VersionId,
 ) -> CompletedUpload {
+    prepare_completion_with_prefix(
+        f,
+        count,
+        displaced,
+        upload,
+        version,
+        if upload.is_some() { "n-" } else { "" },
+        None,
+    )
+}
+
+fn prepare_completion_with_prefix(
+    f: &Setup,
+    count: usize,
+    displaced: Option<&MetadataCommandEnvelope>,
+    upload: Option<&crate::UploadId>,
+    version: crate::VersionId,
+    prefix: &str,
+    last_modified_millis: Option<u64>,
+) -> CompletedUpload {
     let mut selected = Vec::new();
     let mut owners = Vec::new();
     let mut physical = Vec::new();
     for number in [3, 7, 11] {
-        let prefix = if upload.is_some() { "n-" } else { "" };
         let staged = stage_attempt_for_upload(
             f,
             count,
@@ -246,7 +1279,6 @@ fn prepare_completion_for_version(
     }
     // One unfinalized replacement of a selected part and an empty attempt.
     for (number, segments) in [(3, count), (15, 0)] {
-        let prefix = if upload.is_some() { "n-" } else { "" };
         let staged = stage_attempt_for_upload(
             f,
             segments,
@@ -266,6 +1298,9 @@ fn prepare_completion_for_version(
         let MetadataCommandPayload::CommitMultipartObject(commit) = &mut payload else {
             unreachable!()
         };
+        if let Some(timestamp) = last_modified_millis {
+            commit.last_modified_millis = timestamp;
+        }
         let upload = pg.get_multipart_upload(&commit.upload_id).unwrap();
         assert_eq!(
             upload.encryption.key_binding(),

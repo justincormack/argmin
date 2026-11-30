@@ -96,6 +96,7 @@ pub(in super::super) use carrier::EncodedContextualCommand;
 pub(in super::super) use carrier::{CompletePendingIndexes, CompletePendingProjection};
 #[cfg(test)]
 pub(in super::super) use inventory::ContextPendingRetention;
+pub(in crate::node_runtime::pg_store) use inventory::RetainedMixedContenderSubject;
 pub(in super::super) use inventory::{ContextPendingInventory, PendingInventoryObservation};
 pub(in super::super) use pending_match::PendingContextMatch;
 pub(in super::super) use preparation::{ContextPreparationFailure, PendingContextPreparation};

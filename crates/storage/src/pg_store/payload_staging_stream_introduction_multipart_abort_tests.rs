@@ -50,7 +50,7 @@ fn staging_stream_introduction_multipart_abort_retries_partial_publication() {
     }
 }
 
-fn upload_custody(
+pub(super) fn upload_custody(
     pg: &PgStore,
 ) -> Vec<crate::node_runtime::pg_store::command_log::MetadataCheckpointTableBlock> {
     crate::node_runtime::pg_store::payload_staging::tests::introduction::state(pg)

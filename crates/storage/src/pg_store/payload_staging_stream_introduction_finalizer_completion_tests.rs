@@ -89,6 +89,19 @@ fn completed_finalizer(displaced: bool) {
                         snapshot.finish().unwrap();
                     }
                     let cleanup_id = finalizer::install_cleanup_command(&f, &admission, &section, &source);
+                    {
+                        let node = f.map.node(NodeId::new(4)).unwrap().test_node();
+                        let pg = node.get_pg(cleanup_id.pg_id().get()).unwrap();
+                        let writes = pg.conn.total_changes();
+                        let pending = crate::node_runtime::pg_store::CompletePendingRequest::new(
+                            cleanup_id.pg_id(), cleanup_id.cluster_epoch(), &topology(),
+                        ).unwrap().read(&pg, 4).unwrap();
+                        let mut independent = proof.clone();
+                        independent.owner_token.push_str("-mixed-independent");
+                        pending.require_stream_introduction_contender(&independent).unwrap();
+                        pending.require_mixed_stream_introduction_contender(&independent).unwrap();
+                        assert_eq!(pg.conn.total_changes(), writes);
+                    }
                     let held = reservations(&f, &waiting.bucket);
                     let expected_proofs = held.iter().filter(|record| !BucketWriteReservationProof::from(*record).has_same_stable_identity(&proof)).cloned().collect::<Vec<_>>();
                     assert_eq!(expected_proofs.len() + 1, held.len());

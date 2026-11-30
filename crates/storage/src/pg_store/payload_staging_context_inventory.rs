@@ -9,6 +9,7 @@ use super::{ContextError, ContextualCommand, Input};
 #[cfg(test)]
 use crate::node_runtime::pg_store::PendingShardScavengerReferencePages;
 use crate::node_runtime::pg_store::PgStore;
+use crate::node_runtime::traits::PgMetadataStore;
 use crate::types::ShardScavengerPayloadReference;
 use crate::{PgTopology, StoreError};
 use rusqlite::OptionalExtension;
@@ -21,6 +22,187 @@ pub(in super::super::super) use retention::ContextPendingRetention;
 pub(in super::super::super) struct ContextPendingInventory {
     pub(super) retention: ContextPendingRetention,
     pub(super) payload: Vec<ShardScavengerPayloadReference>,
+}
+
+/// Minted only alongside the exact pending context in its held read snapshot.
+/// Command syntax (especially absence of a proof) cannot establish this subject.
+pub(in crate::node_runtime::pg_store) struct RetainedMixedContenderSubject {
+    _seal: (),
+}
+
+impl ContextualCommand {
+    pub(in crate::node_runtime::pg_store) fn inspect_mixed_contender_subject(
+        &self,
+        pg: &PgStore,
+    ) -> Result<RetainedMixedContenderSubject, StoreError> {
+        use super::super::{ResourceResponsibility as R, StagingBucketResource, StagingTarget};
+        pg.require_usable_connection()?;
+        if pg.conn.is_autocommit() || self.id().pg_id().get() != pg.pg_id() {
+            return Err(incomplete(
+                "mixed contender subject requires its pending snapshot",
+            ));
+        }
+        if let Input::AbandonedPart(candidate) = &self.input {
+            use super::super::{StagingLifecycle, StagingRetirement};
+            let crate::metadata_command::MetadataCommandPayload::AbortStreamUpload(abort) =
+                candidate.command().payload()
+            else {
+                return Err(incomplete("mixed finalizer requires stream cleanup"));
+            };
+            // Empty syntax also describes already-published cleanup. Only the
+            // exact retained owner and selected part in this snapshot establish
+            // the covered lineage, including exact applied-slot retries.
+            let owner = load_retained_owner(
+                pg,
+                &self.topology,
+                &abort.bucket,
+                &abort.key,
+                &abort.session_id,
+            )?;
+            let bound = candidate
+                .bind(&self.topology)
+                .map_err(|error| incomplete(&error.to_string()))?;
+            let (_, source_envelope, _) = bound.inputs();
+            super::super::abandonment::require_source_owner_subject(&owner, source_envelope)
+                .map_err(|error| incomplete(&error.to_string()))?;
+            let published_part = if matches!(
+                owner.lifecycle,
+                StagingLifecycle::Published
+                    | StagingLifecycle::Retiring(StagingRetirement::PublishedUnreferenced)
+                    | StagingLifecycle::Retiring(StagingRetirement::PublishedRetained)
+            ) {
+                let crate::metadata_command::MetadataCommandPayload::CommitStreamPart(source) =
+                    source_envelope.payload()
+                else {
+                    unreachable!()
+                };
+                super::super::part::require_published_manifest(&owner, source)
+                    .map_err(|error| incomplete(&error.to_string()))?;
+                let reclaimed_part = owner.lifecycle == StagingLifecycle::Retiring(StagingRetirement::PublishedRetained)
+                    && pg.get_multipart_reclaim(&source.bucket, &source.key, source.upload.object_generation_id)
+                        .is_ok_and(|root| root.is_some_and(|root| {
+                            let expected = crate::types::MultipartReclaimPartRecord {
+                                part_number: source.part.part_number,
+                                segments: source.segments.iter().map(|segment| crate::types::MultipartReclaimPartSegmentRecord {
+                                    part_number: segment.part_number, segment_index: segment.segment_index,
+                                    segment_okh: segment.segment_okh, segment_vid: segment.segment_vid,
+                                    data_pg_id: segment.data_pg_id, ec: crate::EcShape { k: segment.ec_k, m: segment.ec_m },
+                                }).collect(),
+                            };
+                            root.bucket == source.bucket && root.key == source.key
+                                && root.generation_id == source.upload.object_generation_id
+                                && root.parts.iter().filter(|part| part.part_number == source.part.part_number).eq(std::iter::once(&expected))
+                                && owner.references.iter().all(|reference| matches!(reference.destination,
+                                    super::super::StagingDestination::Reclaim { generation, part_number }
+                                    if generation == root.generation_id && part_number == Some(source.part.part_number)))
+                        }));
+                let completed_object = owner.lifecycle == StagingLifecycle::Published
+                    && completed_object_version(pg, source).is_some_and(|object| {
+                        let part = &source.part;
+                        let expected = crate::types::ObjectPartRecord {
+                            bucket: source.bucket.clone(), key: source.key.clone(), version_id: object.version_id,
+                            part_number: part.part_number, size: part.size, payload_crc64: part.payload_crc64,
+                            etag: part.etag.clone(), etag_kind: part.etag_kind, part_vid: part.part_vid,
+                            placement_cluster_epoch: part.placement_cluster_epoch, ec_k: part.ec_k, ec_m: part.ec_m,
+                            data_pg_id: self.topology.object_generation_multipart_part_data_pg(&source.bucket, &source.key, object.generation_id, part.part_number).get(),
+                            checksum: part.checksum.clone(),
+                        };
+                        let mut segments = source.segments.clone();
+                        for segment in &mut segments { segment.version_id = object.version_id.to_u64(); }
+                        pg.get_object_parts(&source.bucket, &source.key, object.version_id).is_ok_and(|parts| parts.iter().filter(|p| p.part_number == part.part_number).eq(std::iter::once(&expected)))
+                            && pg.get_multipart_part_segments(&source.bucket, &source.key, object.version_id, part.part_number).is_ok_and(|actual| actual == segments)
+                            && owner.references.iter().all(|reference| matches!(reference.destination,
+                                super::super::StagingDestination::Object { generation, part_number }
+                                if generation == object.generation_id && part_number == Some(part.part_number)))
+                    });
+                // A Published owner can also belong to a completed object.
+                // Require the exact selected part or a newer replacement, including
+                // empty payloads whose references cannot identify a destination.
+                abort.staged_segments.is_empty()
+                    && matches!(&owner.subject.target, StagingTarget::UploadPart { upload_id, part_number, .. }
+                        if *upload_id == source.upload.upload_id && *part_number == source.part.part_number)
+                    && owner.subject.payload_generation == source.part.part_vid
+                    && (reclaimed_part
+                        || completed_object
+                        || (pg
+                            .get_multipart_part(&source.upload.upload_id, source.part.part_number)
+                            .is_ok_and(|part| match owner.lifecycle {
+                                StagingLifecycle::Published => part == source.part,
+                                StagingLifecycle::Retiring(
+                                    StagingRetirement::PublishedUnreferenced,
+                                ) => {
+                                    part.part_vid.get() > source.part.part_vid.get()
+                                        && owner.references.is_empty()
+                                }
+                                _ => false,
+                            })
+                            && owner.references.iter().all(|reference| {
+                                matches!(
+                                    reference.destination,
+                                    super::super::StagingDestination::Part { .. }
+                                )
+                            })))
+            } else {
+                false
+            };
+            if !matches!(owner.subject.target, StagingTarget::UploadPart { .. })
+                || (!published_part
+                    && (!matches!(
+                        owner.lifecycle,
+                        StagingLifecycle::Active
+                            | StagingLifecycle::Retiring(StagingRetirement::Unpublished)
+                    ) || owner.windows.len() != abort.staged_segments.len() + 1))
+            {
+                return Err(incomplete(
+                    "mixed finalizer requires retained unpublished, selected, displaced, completed-object or reclaim custody",
+                ));
+            }
+            for segment in &abort.staged_segments {
+                owner
+                    .selected_stream_reference(segment)
+                    .map_err(|error| incomplete(&error.to_string()))?;
+            }
+        }
+        if let Input::Ordinary(command) = &self.input {
+            if let crate::metadata_command::MetadataCommandPayload::AbortStreamUpload(abort) =
+                command.payload()
+            {
+                // Do not skip empty manifests: their unused window still owns
+                // the target and creation-proof responsibility.
+                let owner = load_retained_owner(
+                    pg,
+                    &self.topology,
+                    &abort.bucket,
+                    &abort.key,
+                    &abort.session_id,
+                )?;
+                let matches = match (
+                    &owner.subject.target,
+                    &abort.stream_create_bucket_write_reservation,
+                    &owner.resources.creation,
+                ) {
+                    (StagingTarget::UploadPart { .. }, None, R::ReleaseDue(_)) => true,
+                    (
+                        StagingTarget::StreamPut,
+                        Some(proof),
+                        R::Live(resource) | R::ReleaseDue(resource),
+                    ) => {
+                        StagingBucketResource::capture(proof, resource.release_pg).identity
+                            == resource.identity
+                    }
+                    _ => false,
+                };
+                if !matches
+                    || !super::super::command_follows(owner.subject.id.introduction, command.id())
+                {
+                    return Err(incomplete(
+                        "mixed abort target and creation proof differ from retained owner",
+                    ));
+                }
+            }
+        }
+        Ok(RetainedMixedContenderSubject { _seal: () })
+    }
 }
 
 /// Freely copyable diagnostics, not reference identities or encoded indexes.
@@ -143,6 +325,36 @@ fn derive_inner(
         }
     }
     Ok(ContextPendingInventory { retention, payload })
+}
+
+/// Use the durable completion-upload index, not a scan of the key's versions or
+/// a reference destination (which is absent for a selected empty part).
+fn completed_object_version(
+    pg: &PgStore,
+    source: &crate::metadata_command::CommitStreamPartCommand,
+) -> Option<crate::LiveObjectRecord> {
+    let replay = pg
+        .get_multipart_completion_replay(&source.bucket, &source.key, &source.upload.upload_id)
+        .ok()??;
+    let crate::StoredObject::Live(object) = pg
+        .get_object_version(&source.bucket, &source.key, replay.version_id)
+        .ok()?
+    else {
+        return None;
+    };
+    if object.generation_id != source.upload.object_generation_id
+        || !matches!(object.layout, crate::ObjectLayout::MultipartManifest { .. })
+    {
+        return None;
+    }
+    let current = pg.get_object_meta(&source.bucket, &source.key).ok()?;
+    if matches!(&current, crate::StoredObject::Live(live) if live.version_id == object.version_id)
+        || (object.version_id != crate::VersionId::Null && object.became_noncurrent_at.is_some())
+    {
+        Some(object)
+    } else {
+        None
+    }
 }
 
 fn load_retained_owner(

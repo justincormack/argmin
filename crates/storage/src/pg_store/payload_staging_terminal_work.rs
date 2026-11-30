@@ -112,24 +112,75 @@ impl TerminalWorkObservation {
 }
 
 impl ContextualCommand {
-    /// Exact mixed families; never infer transport coverage from quiescence or
-    /// the broader embedded eligibility gate.
-    pub(in crate::node_runtime::pg_store) fn permits_mixed_stream_introduction_contender(
+    /// Covered command shapes only, not admission: proof-free stream aborts
+    /// additionally require the retained-owner subject captured by pending
+    /// inspection. Never infer transport coverage from quiescence or the
+    /// broader embedded eligibility gate.
+    pub(in crate::node_runtime::pg_store) fn has_mixed_stream_introduction_contender_shape(
         &self,
         waiting: &crate::metadata_command::BucketWriteReservationProof,
     ) -> bool {
         let covered = match &self.input {
-            Input::Described(candidate) => {
-                matches!(candidate.command().payload(), P::CreateStreamUpload(_))
-            }
+            Input::Described(candidate) => matches!(
+                candidate.command().payload(),
+                P::CreateStreamUpload(_) | P::AppendStreamSegment(_)
+            ),
             Input::Ordinary(command) => match command.payload() {
+                P::AbortMultipartUpload(abort) => {
+                    self.terminal_slot_work() == TerminalSlotWork::MultipartAbort
+                        && command.bucket_write_reservation_subject_matches(&abort.bucket_write_reservation)
+                }
+                P::AbortStreamUpload(abort) => {
+                    self.terminal_slot_work() == TerminalSlotWork::StreamAbort
+                        && abort.has_consistent_segment_subjects()
+                        && abort.stream_create_bucket_write_reservation.as_ref().is_none_or(|proof|
+                            command.bucket_write_reservation_subject_matches(proof)
+                                && proof.matches_exact_mutation_subject(
+                                    command.id().cluster_epoch(),
+                                    &abort.bucket,
+                                    crate::metadata_command::PUT_OBJECT_STREAM_CREATE_BUCKET_WRITE_OPERATION_KIND,
+                                    Some(abort.key.as_str()),
+                                ))
+                }
+                P::CommitMultipartObject(_) => {
+                    self.terminal_slot_work() == TerminalSlotWork::MultipartCompletion
+                }
+                P::CommitStreamPart(_) => matches!(
+                    self.terminal_slot_work(),
+                    TerminalSlotWork::FirstPartPublication
+                        | TerminalSlotWork::PartReplacementPublication
+                ),
+                P::CommitDirectPutObject(_) => matches!(
+                    self.terminal_slot_work(),
+                    TerminalSlotWork::DirectPutPublication | TerminalSlotWork::StreamPutPublication
+                ),
                 P::ReserveObjectVersion(_)
                 | P::CreateMultipartUpload(_)
                 | P::PutObjectMetadata(_) => true,
-                P::InsertDeleteMarker(marker) => marker.stale_payload.is_none(),
+                P::InsertDeleteMarker(marker) => {
+                    marker.stale_payload.is_none() || marker.version_id == crate::VersionId::Null
+                }
+                P::DeleteObjectVersion(delete) => match &delete.target {
+                    crate::metadata_command::DeleteObjectVersionTarget::Live {
+                        layout: crate::ObjectLayout::Standard,
+                        payload: crate::metadata_command::ObjectPayloadReclaimCommand::Segments(_),
+                        ..
+                    }
+                    | crate::metadata_command::DeleteObjectVersionTarget::Live {
+                        layout: crate::ObjectLayout::MultipartManifest { .. },
+                        payload: crate::metadata_command::ObjectPayloadReclaimCommand::Multipart(_),
+                        ..
+                    } => true,
+                    crate::metadata_command::DeleteObjectVersionTarget::DeleteMarker { .. } => {
+                        delete.mode == crate::metadata_command::DeleteObjectVersionMode::Specific
+                    }
+                    _ => false,
+                },
                 _ => false,
             },
-            Input::AbandonedPart(_) => false,
+            // Syntax cannot distinguish empty unpublished and published cleanup.
+            // Pending inspection must bind the retained unpublished lifecycle.
+            Input::AbandonedPart(_) => true,
         };
         covered && self.permits_stream_introduction_contender(waiting)
     }
