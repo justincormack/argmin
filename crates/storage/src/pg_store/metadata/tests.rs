@@ -95,7 +95,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v11_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v12_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -103,7 +103,7 @@ fn current_pg_schema_v11_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        11
+        12
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -7442,7 +7442,7 @@ fn recovery_rejects_resealed_unsupported_abandoned_command_versions_before_mutat
 
 #[test]
 fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 14] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 15] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -7535,7 +7535,7 @@ fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutatio
 
 #[test]
 fn recovery_rejects_resealed_unsupported_applied_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 14] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 15] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -8513,6 +8513,7 @@ fn abort_stream_upload_command_binds_stable_reservation_identity() {
             key: key.clone(),
             session_id: session_id.clone(),
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation: Some(substituted_proof),
         })),
     );
@@ -8550,6 +8551,7 @@ fn abort_stream_upload_command_binds_stable_reservation_identity() {
             key,
             session_id: session_id.clone(),
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation: Some(renewed_proof),
         })),
     );

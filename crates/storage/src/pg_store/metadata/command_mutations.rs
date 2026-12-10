@@ -528,6 +528,7 @@ impl PgStore {
     pub(super) fn stream_abort_snapshot_conflict(
         &self,
         command: &AbortStreamUploadCommand,
+        check_issuer_preparation: bool,
     ) -> Result<Option<MetadataError>, MetadataError> {
         let session = match self.get_stream_upload(&command.session_id) {
             Ok(session) => session,
@@ -568,6 +569,34 @@ impl PgStore {
                 reason: "metadata state does not satisfy the operation invariant".into(),
             }));
         }
+        if let Some(preparation) = command.prepared_segment {
+            let next_index = staged_segments.last().map_or(Some(0), |segment| {
+                segment.segment_index.checked_add(1)
+            });
+            let next_vid = staged_segments
+                .iter()
+                .map(|segment| segment.segment_vid.get())
+                .max()
+                .unwrap_or(0)
+                .checked_add(1);
+            if next_index != Some(preparation.segment_index)
+                || next_vid != Some(preparation.segment_vid.get())
+            {
+                return Ok(Some(MetadataError::InvariantViolation {
+                    context: "abort stream upload command issued segment mismatch",
+                    reason: "issued segment does not follow the recorded manifest".into(),
+                }));
+            }
+        }
+        let local_preparation = self.load_stream_segment_preparation(&command.session_id)?;
+        if (check_issuer_preparation || local_preparation.is_some())
+            && local_preparation != command.prepared_segment
+        {
+            return Ok(Some(MetadataError::InvariantViolation {
+                context: "abort stream upload command issued segment changed",
+                reason: "abort must retain the exact preparation on its issuer".into(),
+            }));
+        }
         Ok(None)
     }
 
@@ -579,7 +608,7 @@ impl PgStore {
             "abort stream upload command (begin txn)",
             "abort stream upload command (commit txn)",
             |store| {
-                if let Some(conflict) = store.stream_abort_snapshot_conflict(command)? {
+                if let Some(conflict) = store.stream_abort_snapshot_conflict(command, false)? {
                     return Err(conflict);
                 }
                 store.set_stream_upload_state_direct(

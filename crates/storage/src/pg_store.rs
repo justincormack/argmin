@@ -1323,6 +1323,7 @@ impl PgStore {
         .and_then(|store| {
             store.ensure_metadata_digest_bootstrap()?;
             store.ensure_metadata_command_replica_state(initial_cluster_epoch)?;
+            store.restore_shard_write_revocations()?;
             Ok(store)
         })
     }

@@ -435,7 +435,7 @@ fn families() -> [(&'static str, StorageRpcMessageKind); 7] {
 
 fn frozen() -> BTreeMap<String, Vec<u8>> {
     let mut cases = BTreeMap::new();
-    for line in include_str!("testdata/bucket_reservation_rpc_v34.hex")
+    for line in include_str!("testdata/bucket_reservation_rpc_v35.hex")
         .lines()
         .filter(|line| !line.starts_with('#'))
     {
@@ -449,7 +449,7 @@ fn frozen() -> BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn bucket_reservation_v34_writer_and_reader_match_frozen_lifecycle() {
-    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 34);
+    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 35);
     assert_eq!(
         families().map(|(_, kind)| kind as u16),
         [38, 39, 123, 40, 11, 84, 83]
@@ -494,7 +494,7 @@ fn bucket_reservation_v34_rejects_truncation_trailing_data_and_other_versions() 
         let mut trailing = frame.payload.clone();
         trailing.push(0);
         assert!(case.rejects(&trailing), "{name}: accepted trailing data");
-        for version in [33, 35] {
+        for version in [34, 36] {
             let bytes = encode_storage_rpc_frame_with_version_for_test(
                 REQUEST_ID,
                 case.kind(),

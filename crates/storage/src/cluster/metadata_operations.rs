@@ -6340,22 +6340,23 @@ impl StorageCluster {
             );
         let payload_cleanup = match command.payload() {
             MetadataCommandPayload::AbortStreamUpload(abort) => self
-                .delete_staged_stream_segment_payload_shards_at_retained_epoch(&abort.staged_segments)
+                .clean_stream_abort_payload(abort)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),
             MetadataCommandPayload::AbortMultipartUpload(abort) => self
                 .delete_abort_multipart_cleanup_at_retained_epoch(&abort.cleanup)
+                .map(|()| true)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),
             MetadataCommandPayload::CommitStreamPart(commit) => self
                 .delete_finalize_upload_part_cleanup_at_retained_epoch(&crate::FinalizeStreamPartCleanup {
                     displaced_segments: commit.displaced_segments.clone(),
                 })
+                .map(|()| true)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),
-            _ => Ok(()),
+            _ => Ok(true),
         };
         // Attempt every physical participant even if reservation release failed.
         let released = reservation_release?;
-        payload_cleanup?;
-        Ok(released)
+        Ok(payload_cleanup? && released)
     }
 
     fn release_applied_metadata_command_bucket_write_reservations_for_terminal_cleanup(

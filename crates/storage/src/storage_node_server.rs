@@ -1956,8 +1956,10 @@ impl StorageNodeConnectionHandler {
                 }
             }
             StorageRpcMessageKind::ShardAckDelete => {
-                match decode_shard_ack_item_request(&frame.payload) {
-                    Ok(request) => self.shard_ack_delete_response(route_permit, request),
+                match crate::storage_rpc::decode_shard_ack_delete_request(&frame.payload) {
+                    Ok((request, revocation_cutoff)) => {
+                        self.shard_ack_delete_response(route_permit, request, revocation_cutoff)
+                    }
                     Err(error) => encode_storage_rpc_error_response(&StorageRpcErrorResponse {
                         code: StorageRpcErrorCode::PayloadDecode,
                         message: error.to_string(),
@@ -4635,7 +4637,7 @@ impl StorageNodeConnectionHandler {
             Ok(route) => route,
             Err(error) => return encode_storage_rpc_error_response(&error),
         };
-        let outcome = match route.load_stream_upload_segments(&request.session_id) {
+        let outcome = match route.load_stream_abort_payload_snapshot(&request.session_id) {
             Ok(segments) => StorageRpcStreamUploadSegmentsOutcome::Loaded(segments),
             Err(StorageNodeObjectRouteError::Object(ObjectPgActionError::Metadata(
                 MetadataError::StreamSessionNotFound { .. },
@@ -6631,7 +6633,7 @@ impl StorageNodeConnectionHandler {
             Ok(route) => route,
             Err(error) => return encode_storage_rpc_error_response(&error),
         };
-        let response = match route.delete() {
+        let response = match route.delete(request.revocation_cutoff) {
             Ok(()) => encode_storage_rpc_success_response(&[]),
             Err(StorageNodeDataRouteError::Route(error)) => {
                 encode_storage_rpc_error_response(&error)?
@@ -6767,6 +6769,7 @@ impl StorageNodeConnectionHandler {
         &self,
         route_permit: &StorageNodeRouteAdmissionPermit,
         request: StorageRpcShardAckItemRequest,
+        revocation_cutoff: Option<u64>,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
         let route = match self.retained_shard_ack_delete_route(
             route_permit,
@@ -6776,7 +6779,7 @@ impl StorageNodeConnectionHandler {
             Ok(route) => route,
             Err(error) => return encode_storage_rpc_error_response(&error),
         };
-        let response = match route.delete() {
+        let response = match route.delete(revocation_cutoff) {
             Ok(()) => encode_storage_rpc_success_response(&[]),
             Err(StorageNodeDataRouteError::Route(error)) => {
                 encode_storage_rpc_error_response(&error)?

@@ -20,7 +20,23 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
-## Local Stream Preparation Evidence
+## Stream Abort Preparation Handoff
+
+PG schema **12** adds the PG-local shard write revocation table and its expiry
+index. Earlier binaries could store an issuer cutoff or omit the delegated
+cutoff. Version 12 permits abort cleanup to use the stored authority bound for
+slots issued by the current binary. Canonical state **9** and checkpoint **7**
+exclude local preparation fields and data-node revocations.
+
+Applied command **14** adds the optional issued segment to stream abort. Its
+fixed-width placement record contains the segment index and VID, the data PG,
+placement epoch, EC shape and wall-clock publication cutoff. Storage RPC **35**
+carries the same optional record in stream segment snapshots. Retained shard
+file and acknowledgement deletion carry an optional revocation cutoff.
+Immutable v14 and v35 fixtures pin the prepared-only abort and preserve
+predecessor bytes.
+
+## Local Stream Preparation Evidence at Schema 11
 
 PG schema **11** adds the exact locally issued segment index, VID, data PG,
 placement epoch, EC shape and optional authority cutoff to `stream_uploads`.
@@ -361,7 +377,7 @@ to add an inner frame. Neither status permits adding a fallback reader.
 
 | Boundary family | Owner | Current candidate baseline | Gate status |
 | --- | --- | --- | --- |
-| PG SQLite schema and physical layout | `storage` | `PRAGMA user_version = 11`. Version zero is valid only with no user schema objects. | Immutable catalogues retain versions 1 through 11. Version 11 records the locally issued next segment in the stream session. Production initialization matches the exact v11 catalogue. Nonempty version-zero state, versions 1 through 10, and 12 are rejected before initialization. Checkpoint import rejects malformed issuer fields before mutation. |
+| PG SQLite schema and physical layout | `storage` | `PRAGMA user_version = 12`. Version zero is valid only with no user schema objects. | Version 12 adds the shard write revocation table and binds the preparation cutoff to the delegated publication grant used by cleanup. Nonempty version-zero state, versions 1 through 11, and 13 are rejected before initialization. Checkpoint import rejects malformed issuer fields before mutation. |
 | Applied metadata-command envelope | `storage` | magic `argmin-metadata-command`; command encoding 13 | Recorded: v13 adds the stream allocation issuer to the exact generation/session creation command. All current variants have stable checksum evidence; the 30 literal v12/SSE-S3-v5 object specimens remain rejection-only beside earlier corpora. Header/full decoders reject noncurrent outer and nested versions before effects. |
 | Abandoned metadata-command record | `storage` | magic `argmin-metadata-command-abandoned`; abandoned-command encoding 1 | Recorded: exact current bytes, typed framing/version failures, and resealed persisted old/new-version rejection before recovery mutation or publication |
 | Metadata-command log hash chain | `storage` | private `ARGMIN-METADATA-COMMAND-LOG-V1` hash domain and opaque fixed-width `MetadataCommandLogHash` carrier version 1 | Recorded for the coordinated carrier slice: PG hash columns remain schema-bound and every exported proof carries the independent version and value; broader command-log-format evidence remains a separate row below |
@@ -472,7 +488,8 @@ The SQLite-specific baseline is recorded by the owner-local
    the bucket incarnation captured when the durable session was created. Version 9 adds the
    durable segment integrity witnesses. Version 10 adds the stream allocation issuer node and
    process lifetime, and advances the replica-state canonical-digest constraint to version 9.
-   Version 11 adds the primary-local stream preparation fields.
+   Version 11 adds the primary-local stream preparation fields. Version 12 adds
+   the local shard write revocation table and its expiry index.
 2. The test creates a fresh current database through the production schema initializer, reads the
    complete `sqlite_schema` catalogue through storage-owned code, canonicalizes it deterministically,
    and requires exact equality with the manifest selected by `CURRENT_PG_SCHEMA_VERSION`.
@@ -480,8 +497,8 @@ The SQLite-specific baseline is recorded by the owner-local
    statements seal columns, defaults, constraints, foreign keys, strict/rowid properties, view and
    trigger bodies, and ordinary indexes. Selecting by owning table also retains SQLite-created
    primary/unique auto-indexes whose own SQL text is null.
-4. Fresh construction separately proves that it writes version 11 to `PRAGMA user_version`.
-   Nonempty version-zero stores and versions 1 through 10 and 12 fail closed. Any later
+4. Fresh construction separately proves that it writes version 12 to `PRAGMA user_version`.
+   Nonempty version-zero stores and versions 1 through 11 and 13 fail closed. Any later
    schema change with the version constant left unchanged fails against the frozen manifest.
 5. Every historical manifest remains permanent. The repair for an intentional physical change is
    to add the next version and append its manifest, never to rewrite an existing entry. These

@@ -3989,7 +3989,7 @@ impl PgStore {
             return Ok(());
         }
         if self
-            .stream_abort_snapshot_conflict(abort)
+            .stream_abort_snapshot_conflict(abort, true)
             .map_err(|error| match error {
                 MetadataError::Db { context, source } => StoreError::Db { context, source },
                 error => StoreError::Io {

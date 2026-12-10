@@ -246,6 +246,39 @@ and test matrices are superseded by this section.
   three late shard files in each case when run explicitly before the
   missing-deadline check.
 
+### Transfer the issued slot into the abort envelope
+
+- The stream snapshot carries the published manifest and the issued slot.
+  Fresh abort installation compares both under the write transaction that
+  installs the pending command. Replica apply can carry an issued slot that
+  was visible only on the primary, and same-epoch recovery keeps even an empty
+  manifest's abort pending while it owns that slot.
+- While the delegated grant is live, cleanup durably revokes the exact shard
+  keys at the file destinations and acknowledgement primary. File deletion
+  drains each per-shard guard, and the acknowledgement primary serializes
+  revocation with acknowledgement registration. Once the bound and clock-skew
+  margin have elapsed, cleanup can delete without adding a revocation. The
+  shard maintenance pass reaps expired revocations.
+- The original streamed PUT and UploadPart prepared-write tests use this
+  cleanup path. The recovery fixture stages files and acknowledgements
+  without appending a manifest, injects a file cleanup failure, and reopens
+  the cluster. Recovery completes the pending abort. A second reopen checks
+  that the original grant remains blocked after the pending command retires.
+  Static reopen in a different epoch rejects an applied abort with prepared
+  payload cleanup still pending when the historical placement is unavailable.
+  Recovery after issuer loss before abort remains open.
+- The [prepared-stream model](../crates/storage/src/cleanup_ownership_model/prepared_stream.rs)
+  checks one issued slot, one delivery per participant, three clock values and
+  one issuer restart, with a 2,000-state exploration limit. Recording the
+  shorter issuer cutoff, dropping the slot at abort or losing the pending
+  abort at reopen each produces a counterexample.
+- Both original prepared-write regressions, the partial-revocation recovery
+  case, the revocation expiry check and the bounded model passed in 0.723
+  seconds of Nextest execution. Formatting, strict Clippy and storage boundary
+  checks passed. Full Nextest passed 9,351 tests with four skips in 240.763
+  seconds. The two duplicate-append and two Direct PUT regressions remain
+  ignored.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

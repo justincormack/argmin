@@ -1919,6 +1919,7 @@ impl SharedStorageNode {
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
         paths.shard_file_mutations.publish(key, || {
+            paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable(&paths.tmp_dir, &paths.shards_dir, key, data)
         })
     }
@@ -1943,6 +1944,7 @@ impl SharedStorageNode {
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
         paths.shard_file_mutations.publish(key, || {
+            paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable_if_absent(
                 &paths.tmp_dir,
                 &paths.shards_dir,
@@ -1972,6 +1974,7 @@ impl SharedStorageNode {
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
         paths.shard_file_mutations.publish(key, || {
+            paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable_with_effect_fence(
                 &paths.tmp_dir,
                 &paths.shards_dir,
@@ -2002,6 +2005,7 @@ impl SharedStorageNode {
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
         paths.shard_file_mutations.publish(key, || {
+            paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable_if_absent_with_effect_fence(
                 &paths.tmp_dir,
                 &paths.shards_dir,
@@ -2232,8 +2236,20 @@ impl SharedStorageNode {
         })
     }
 
-    /// List local shard files for scavenger audit without taking the per-PG
-    /// metadata mutex.
+    /// Durably revoke a prepared write before deleting the file under its
+    /// publication guard. The PG lock is released before waiting for file I/O.
+    pub(crate) fn revoke_prepared_shard_file(
+        &self,
+        pg_id: u32,
+        key: &ShardKey,
+        cutoff: u64,
+    ) -> Result<(), StoreError> {
+        self.get_pg(pg_id)?.revoke_shard_write(key, cutoff)?;
+        self.delete_shard_file(pg_id, key)
+    }
+
+    /// List local shard files for scavenger audit. Reap expired write
+    /// revocations in this PG as part of the same maintenance pass.
     pub(crate) fn list_scavenger_shard_files(
         &self,
         pg_id: u32,
@@ -2261,6 +2277,10 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
+        if paths.shard_file_mutations.has_revocations() {
+            self.get_pg(pg_id)?
+                .prune_expired_shard_write_revocations()?;
+        }
         PgStore::list_scavenger_shard_files_in_dir(&paths.shards_dir)
     }
 

@@ -1859,10 +1859,10 @@ impl StorageNodeActivePrimaryObjectRoute<'_> {
             .map_err(StorageNodeObjectRouteError::Object)
     }
 
-    fn load_stream_upload_segments(
+    fn load_stream_abort_payload_snapshot(
         &self,
         session_id: &SessionId,
-    ) -> Result<Vec<StreamUploadSegmentRecord>, StorageNodeObjectRouteError> {
+    ) -> Result<crate::types::StreamAbortPayloadSnapshot, StorageNodeObjectRouteError> {
         self.route.require_valid_now()?;
         let local_client = LocalStorageNodeClient::new(
             self.route.handler.config.node_id,
@@ -1876,7 +1876,7 @@ impl StorageNodeActivePrimaryObjectRoute<'_> {
             self.route.key,
             session_id,
         )
-        .and_then(|route| route.load_segments())
+        .and_then(|route| route.load_abort_payload_snapshot())
         .map_err(StorageNodeObjectRouteError::Object)
     }
 
@@ -3843,17 +3843,19 @@ impl StorageNodeRetainedShardPayloadDeleteRoute<'_> {
         Ok(())
     }
 
-    fn delete(self) -> Result<(), StorageNodeDataRouteError> {
+    fn delete(self, revocation_cutoff: Option<u64>) -> Result<(), StorageNodeDataRouteError> {
         self.require_valid_now()
             .map_err(StorageNodeDataRouteError::Route)?;
         let _delete_fence = self
             .handler
             .try_begin_shard_delete(self.location, self.shard_key)
             .map_err(StorageNodeDataRouteError::Route)?;
-        self.handler
-            .node
-            .delete_shard_file(self.location.data_pg_id().get(), self.shard_key)
-            .map_err(StorageNodeDataRouteError::Store)
+        let node = &self.handler.node;
+        let pg_id = self.location.data_pg_id().get();
+        match revocation_cutoff {
+            Some(cutoff) => node.revoke_prepared_shard_file(pg_id, self.shard_key, cutoff),
+            None => node.delete_shard_file(pg_id, self.shard_key),
+        }.map_err(StorageNodeDataRouteError::Store)
     }
 }
 
@@ -3948,13 +3950,18 @@ impl StorageNodeRetainedShardAckDeleteRoute<'_> {
         Ok(())
     }
 
-    fn delete(self) -> Result<(), StorageNodeDataRouteError> {
+    fn delete(self, revocation_cutoff: Option<u64>) -> Result<(), StorageNodeDataRouteError> {
         self.require_valid_now()
             .map_err(StorageNodeDataRouteError::Route)?;
         self.handler
             .node
             .get_pg(self.pg_id.get())
-            .and_then(|pg| pg.delete_shard_record(self.shard_key))
+            .and_then(|pg| {
+                if let Some(cutoff) = revocation_cutoff {
+                    pg.revoke_shard_write(self.shard_key, cutoff)?;
+                }
+                pg.delete_shard_record(self.shard_key)
+            })
             .map_err(StorageNodeDataRouteError::Store)
     }
 }

@@ -237,17 +237,19 @@ impl UnixStorageNodeClient {
     }
 
     fn delete_placed_shard(&self, data_pg_id: DataPgId, key: &ShardKey) -> Result<(), StoreError> {
-        self.delete_placed_shard_at_location(self.shard_location(data_pg_id, key), key)
+        self.delete_placed_shard_at_location(self.shard_location(data_pg_id, key), key, None)
     }
 
     pub(crate) fn delete_placed_shard_at_location(
         &self,
         location: crate::cluster::ShardLocation,
         key: &ShardKey,
+        revocation_cutoff: Option<u64>,
     ) -> Result<(), StoreError> {
         let request = StorageRpcShardDeleteRequest {
             location: location.into(),
             shard_key: key.clone(),
+            revocation_cutoff,
         };
         let payload = encode_shard_delete_request(&request).map_err(|error| {
             self.rpc_payload_error("encode shard delete request", error.to_string())
@@ -353,7 +355,7 @@ impl UnixStorageNodeClient {
         data_pg_id: DataPgId,
         key: &ShardKey,
     ) -> Result<(), StoreError> {
-        self.delete_written_shard_ack_at_epoch(self.cluster_epoch, data_pg_id, key)
+        self.delete_written_shard_ack_at_epoch(self.cluster_epoch, data_pg_id, key, None)
     }
 
     pub(crate) fn delete_written_shard_ack_at_epoch(
@@ -361,13 +363,17 @@ impl UnixStorageNodeClient {
         cluster_epoch: ClusterEpoch,
         data_pg_id: DataPgId,
         key: &ShardKey,
+        revocation_cutoff: Option<u64>,
     ) -> Result<(), StoreError> {
-        let payload = encode_shard_ack_item_request(&StorageRpcShardAckItemRequest {
-            node_id: self.node_id,
-            cluster_epoch,
-            pg_id: data_pg_id.pg_id(),
-            shard_key: key.clone(),
-        });
+        let payload = crate::storage_rpc::encode_shard_ack_delete_request(
+            &StorageRpcShardAckItemRequest {
+                node_id: self.node_id,
+                cluster_epoch,
+                pg_id: data_pg_id.pg_id(),
+                shard_key: key.clone(),
+            },
+            revocation_cutoff,
+        );
         let response = self.rpc_request(StorageRpcMessageKind::ShardAckDelete, payload)?;
         if response.is_empty() {
             Ok(())
@@ -1277,11 +1283,15 @@ impl RetainedPlacedShardRoute for UnixRetainedPlacedShardRoute<'_> {
         )
     }
 
-    fn delete_placed_shard_for_historical_cleanup(&self) -> Result<(), StoreError> {
+    fn delete_placed_shard_for_historical_cleanup(
+        &self,
+        revocation_cutoff: Option<u64>,
+    ) -> Result<(), StoreError> {
         UnixStorageNodeClient::delete_placed_shard_at_location(
             self.client,
             self.location,
             &self.key,
+            revocation_cutoff,
         )
     }
 }
@@ -1667,12 +1677,13 @@ impl RetainedShardAckRoute for UnixRetainedShardAckRoute<'_> {
         )
     }
 
-    fn delete_retained_shard_ack(&self) -> Result<(), StoreError> {
+    fn delete_retained_shard_ack(&self, revocation_cutoff: Option<u64>) -> Result<(), StoreError> {
         UnixStorageNodeClient::delete_written_shard_ack_at_epoch(
             self.client,
             self.route_cluster_epoch,
             self.data_pg_id,
             &self.key,
+            revocation_cutoff,
         )
     }
 }

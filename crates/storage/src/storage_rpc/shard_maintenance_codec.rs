@@ -319,6 +319,7 @@ pub(crate) fn encode_shard_delete_request(
     let mut out = Vec::new();
     put_shard_location(&mut out, request.location);
     put_bytes(&mut out, request.shard_key.as_bytes());
+    put_optional_u64(&mut out, request.revocation_cutoff);
     Ok(out)
 }
 
@@ -328,11 +329,13 @@ pub(crate) fn decode_shard_delete_request(
     let mut decoder = StorageRpcDecoder::new(bytes);
     let location = decoder.read_shard_location()?;
     let shard_key = decoder.read_shard_key()?;
+    let revocation_cutoff = decoder.read_optional_u64()?;
     decoder.finish()?;
     validate_shard_location_matches_key(&location, &shard_key)?;
     Ok(StorageRpcShardDeleteRequest {
         location,
         shard_key,
+        revocation_cutoff,
     })
 }
 
@@ -430,6 +433,25 @@ pub(crate) fn encode_shard_ack_item_request(request: &StorageRpcShardAckItemRequ
     put_u32(&mut out, request.pg_id.get());
     put_bytes(&mut out, request.shard_key.as_bytes());
     out
+}
+
+pub(crate) fn encode_shard_ack_delete_request(
+    item: &StorageRpcShardAckItemRequest,
+    revocation_cutoff: Option<u64>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_optional_u64(&mut out, revocation_cutoff);
+    out.extend_from_slice(&encode_shard_ack_item_request(item));
+    out
+}
+
+pub(crate) fn decode_shard_ack_delete_request(
+    bytes: &[u8],
+) -> Result<(StorageRpcShardAckItemRequest, Option<u64>), StorageRpcPayloadError> {
+    let mut decoder = StorageRpcDecoder::new(bytes);
+    let revocation_cutoff = decoder.read_optional_u64()?;
+    let item = decode_shard_ack_item_request(&bytes[decoder.cursor..])?;
+    Ok((item, revocation_cutoff))
 }
 
 pub(crate) fn decode_shard_ack_item_request(

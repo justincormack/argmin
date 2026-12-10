@@ -739,7 +739,13 @@ pub(crate) trait StreamUploadSessionMetadataRoute: Send {
 
     fn load_session(&self) -> Result<StreamUploadRecord, ObjectPgActionError>;
 
-    fn load_segments(&self) -> Result<Vec<StreamUploadSegmentRecord>, ObjectPgActionError>;
+    fn load_abort_payload_snapshot(
+        &self,
+    ) -> Result<StreamAbortPayloadSnapshot, ObjectPgActionError>;
+
+    fn load_segments(&self) -> Result<Vec<StreamUploadSegmentRecord>, ObjectPgActionError> {
+        Ok(self.load_abort_payload_snapshot()?.staged_segments)
+    }
 
     fn prepare_segment_append_with_expected_append_state(
         &self,
@@ -1305,7 +1311,10 @@ pub(crate) trait RetainedPlacedShardRoute: Send {
         dst: &mut [u8],
     ) -> Result<(), StoreError>;
 
-    fn delete_placed_shard_for_historical_cleanup(&self) -> Result<(), StoreError>;
+    fn delete_placed_shard_for_historical_cleanup(
+        &self,
+        revocation_cutoff: Option<u64>,
+    ) -> Result<(), StoreError>;
 }
 
 pub(crate) trait ShardReadHandleLease: Send {
@@ -1532,7 +1541,7 @@ pub(crate) trait RetainedShardAckNodeClient: Send + Sync {
 pub(crate) trait RetainedShardAckRoute: Send {
     fn load_written_shard_ack_for_historical_inspection(&self) -> Result<WriteAck, StoreError>;
 
-    fn delete_retained_shard_ack(&self) -> Result<(), StoreError>;
+    fn delete_retained_shard_ack(&self, revocation_cutoff: Option<u64>) -> Result<(), StoreError>;
 }
 
 pub(crate) trait ShardScavengerNodeClient: Send + Sync {

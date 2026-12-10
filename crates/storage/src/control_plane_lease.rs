@@ -13,6 +13,15 @@ use thiserror::Error;
 /// Maximum supported wall-clock offset between any two control-plane participants.
 pub(crate) const CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS: u64 = 1_000;
 
+/// An authority cutoff at or before this bound has elapsed at every healthy
+/// participant, including a receiver that bound it before a clock correction.
+pub(crate) fn expired_publication_cutoffs_through() -> Option<u64> {
+    let now = crate::clock::current_time_millis();
+    let skew = CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS;
+    validate_process_lease_clock(now, crate::clock::clock_health_time_millis(), skew).ok()?;
+    now.checked_sub(2 * skew)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub(crate) enum LeaseClockError {
     #[error("{field} timestamp arithmetic overflowed")]

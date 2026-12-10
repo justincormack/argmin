@@ -1,6 +1,8 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+use request_ops::NewObjectMetadataCommandApplyOutcome;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SystematicShardRange {
     shard_index: usize,
@@ -947,7 +949,7 @@ impl StorageCluster {
             pending_completed_session |=
                 self.pending_command_completes_stream_session(pg_id, bucket, key, session_id)?;
             if let Some(command) = self.pending_metadata_command_for_bucket(pg_id, bucket)? {
-                self.drain_pending_object_metadata_command(publisher, pg_id, &command)?;
+                self.drain_pending_stream_abort_work(publisher, pg_id, &command, bucket, key, session_id)?;
                 work_budget
                     .sleep_after_contention(
                         "stream abort initial pending drain retry budget exhausted",
@@ -975,7 +977,7 @@ impl StorageCluster {
             pending_completed_session |=
                 self.pending_command_completes_stream_session(pg_id, bucket, key, session_id)?;
             if let Some(command) = self.pending_metadata_command_for_bucket(pg_id, bucket)? {
-                self.drain_pending_object_metadata_command(publisher, pg_id, &command)?;
+                self.drain_pending_stream_abort_work(publisher, pg_id, &command, bucket, key, session_id)?;
                 work_budget
                     .sleep_after_contention("stream abort pending drain retry budget exhausted")
                     .map_err(ObjectPgActionError::Store)?;
@@ -991,8 +993,8 @@ impl StorageCluster {
                 }
                 Err(error) => return Err(error),
             };
-            let staged_segments = match stream_route.load_segments() {
-                Ok(staged_segments) => staged_segments,
+            let payload = match stream_route.load_abort_payload_snapshot() {
+                Ok(payload) => payload,
                 Err(ObjectPgActionError::Metadata(MetadataError::StreamSessionNotFound {
                     ..
                 })) if pending_completed_session || observed_stream_session => {
@@ -1022,13 +1024,15 @@ impl StorageCluster {
                 }
                 Err(error) => return Err(error),
             };
+            let prepared_cleanup = payload.preparation.is_some();
             let command = MetadataCommandEnvelope::new(
                 command_id,
                 MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
                     bucket: bucket.clone(),
                     key: key.clone(),
                     session_id: session_id.clone(),
-                    staged_segments,
+                    staged_segments: payload.staged_segments,
+                    prepared_segment: payload.preparation,
                     stream_create_bucket_write_reservation: stream_session
                         .bucket_write_reservation
                         .clone(),
@@ -1056,9 +1060,40 @@ impl StorageCluster {
                     continue;
                 }
             }
-            self.apply_new_object_metadata_command_for_bucket(pg_id, bucket, &command)?;
-            return Ok(());
+            if !prepared_cleanup {
+                return self.apply_new_object_metadata_command_for_bucket(pg_id, bucket, &command);
+            }
+            return match self.apply_new_object_metadata_command_for_bucket_or_reinspect(
+                pg_id, bucket, &command, &mut work_budget,
+            )? {
+                NewObjectMetadataCommandApplyOutcome::Applied => Ok(()),
+                NewObjectMetadataCommandApplyOutcome::TerminalCleanupPending
+                | NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery => {
+                    Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery)
+                }
+                NewObjectMetadataCommandApplyOutcome::Abandoned(error)
+                | NewObjectMetadataCommandApplyOutcome::Reinspect(error) => Err(error),
+            };
         }
+    }
+
+    fn drain_pending_stream_abort_work(
+        &self,
+        publisher: impl crate::metadata_command::MetadataCommandPublisher,
+        pg_id: PgId,
+        command: &MetadataCommandEnvelope,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        session_id: &SessionId,
+    ) -> Result<(), ObjectPgActionError> {
+        let outcome = self.drain_pending_object_metadata_command_outcome(publisher, pg_id, command)?;
+        if matches!(outcome, PendingMetadataCommandOutcome::TerminalCleanupPending { .. })
+            && matches!(command.payload(), MetadataCommandPayload::AbortStreamUpload(abort)
+                if abort.prepared_segment.is_some() && abort.matches_session(bucket, key, session_id))
+        {
+            return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
+        }
+        Ok(())
     }
 
     fn abort_stream_upload_session_with_retained_cleanup(
@@ -1117,10 +1152,11 @@ impl StorageCluster {
         // The abort is applied on every replica: reservation release and exact
         // payload deletion are independent cleanup obligations. Attempt both,
         // retain the first error, and keep the pending abort until both succeed.
-        let payload_cleanup = self
-            .delete_staged_stream_segment_payload_shards_at_retained_epoch(&abort.staged_segments);
+        let payload_cleanup = self.clean_stream_abort_payload(abort);
         reservation_release?;
-        payload_cleanup?;
+        if !payload_cleanup? {
+            return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
+        }
         primary
             .retained_metadata_command_client()
             .open_retained_stream_upload_abort_route(&prepared)
@@ -4434,6 +4470,14 @@ impl StorageCluster {
                 return Err(error);
             }
         };
+        self.finish_retained_payload_cleanup(cleanup, None)
+    }
+
+    fn finish_retained_payload_cleanup(
+        &self,
+        cleanup: local::LocalRetainedPayloadCleanup<'_>,
+        revocation_cutoff: Option<u64>,
+    ) -> Result<(), StoreError> {
         let mut first_error = None;
         for entry in cleanup.entries() {
             if let Err(error) = self.maybe_run_before_placed_payload_shard_delete_hook(entry.key()) {
@@ -4441,7 +4485,7 @@ impl StorageCluster {
                 first_error.get_or_insert(error);
                 continue;
             }
-            if let Err(error) = entry.delete_file() {
+            if let Err(error) = entry.delete_file(revocation_cutoff) {
                 self.emit_best_effort_payload_cleanup_error("delete placed payload shard", &error);
                 first_error.get_or_insert(error);
             }
@@ -4454,7 +4498,7 @@ impl StorageCluster {
                 first_error.get_or_insert(error);
                 continue;
             }
-            if let Err(error) = entry.delete_acknowledgement() {
+            if let Err(error) = entry.delete_acknowledgement(revocation_cutoff) {
                 self.emit_best_effort_payload_cleanup_error("delete payload ack", &error);
                 first_error.get_or_insert(error);
             }
@@ -4545,6 +4589,47 @@ impl StorageCluster {
             }
         }
         first_error.map_or(Ok(()), |error| Err(ObjectPgActionError::Store(error)))
+    }
+
+    fn clean_stream_abort_payload(
+        &self,
+        abort: &AbortStreamUploadCommand,
+    ) -> Result<bool, ObjectPgActionError> {
+        let staged = self.delete_staged_stream_segment_payload_shards_at_retained_epoch(
+            &abort.staged_segments,
+        );
+        let prepared = match abort.prepared_segment {
+            Some(prepared) => self.clean_prepared_stream_payload(&abort.session_id, prepared),
+            None => Ok(true),
+        };
+        staged?;
+        prepared
+    }
+
+    fn clean_prepared_stream_payload(
+        &self,
+        session_id: &SessionId,
+        preparation: crate::types::StreamSegmentPreparation,
+    ) -> Result<bool, ObjectPgActionError> {
+        let Some(cutoff) = preparation.authority_valid_until_ms else {
+            return Ok(false);
+        };
+        let revocation_cutoff = (!crate::control_plane_lease::expired_publication_cutoffs_through()
+            .is_some_and(|through| through >= cutoff)).then_some(cutoff);
+        let okh = crate::stream_segment_key_hash(session_id, preparation.segment_index);
+        let ec = preparation.ec;
+        let keys = (0..u16::from(ec.k) + u16::from(ec.m))
+            .map(|index| ShardKey::new(&okh, preparation.segment_vid.get(), index as u8));
+        let cleanup = self.local_map.open_retained_payload_cleanup(
+            preparation.placement_cluster_epoch,
+            self.validated_data_pg(PgId::new(preparation.data_pg_id))?,
+            ec,
+            &okh,
+            preparation.segment_vid,
+            keys.collect(),
+        )?;
+        self.finish_retained_payload_cleanup(cleanup, revocation_cutoff)?;
+        Ok(true)
     }
 
     fn delete_object_segment_payload_shards_best_effort(&self, segment: &ObjectSegmentRecord) {

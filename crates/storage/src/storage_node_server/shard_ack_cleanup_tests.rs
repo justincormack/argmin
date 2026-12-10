@@ -164,7 +164,7 @@ fn admitted_batch_then_cleanup(remote: bool) {
                     checked.store(true, Ordering::SeqCst);
                 },
                 false,
-                || delete.delete_retained_shard_ack(),
+                || delete.delete_retained_shard_ack(None),
             )
             .unwrap();
             deleted_tx.send(()).unwrap();

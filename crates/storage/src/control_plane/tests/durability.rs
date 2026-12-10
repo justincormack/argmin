@@ -1782,6 +1782,7 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
             key,
             session_id,
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation: Some(proof.clone()),
         })),
     );

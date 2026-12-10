@@ -705,9 +705,17 @@ impl RetainedPlacedShardRoute for LocalRetainedPlacedShardRoute {
         )
     }
 
-    fn delete_placed_shard_for_historical_cleanup(&self) -> Result<(), StoreError> {
-        self.storage_node
-            .delete_shard_file(self.location.data_pg_id().get(), &self.key)
+    fn delete_placed_shard_for_historical_cleanup(
+        &self,
+        revocation_cutoff: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let pg_id = self.location.data_pg_id().get();
+        match revocation_cutoff {
+            Some(cutoff) => self
+                .storage_node
+                .revoke_prepared_shard_file(pg_id, &self.key, cutoff),
+            None => self.storage_node.delete_shard_file(pg_id, &self.key),
+        }
     }
 }
 
@@ -1176,8 +1184,11 @@ impl RetainedShardAckRoute for LocalRetainedShardAckRoute {
         })
     }
 
-    fn delete_retained_shard_ack(&self) -> Result<(), StoreError> {
+    fn delete_retained_shard_ack(&self, revocation_cutoff: Option<u64>) -> Result<(), StoreError> {
         let pg = self.storage_node.get_pg(self.data_pg_id.get())?;
+        if let Some(cutoff) = revocation_cutoff {
+            pg.revoke_shard_write(&self.key, cutoff)?;
+        }
         pg.delete_shard_record(&self.key)
     }
 }
@@ -3395,6 +3406,7 @@ impl RetainedObjectMutationMetadataRoute for LocalRetainedObjectMutationMetadata
         };
         validate_stream_upload_session_binding(&stream_session, &self.bucket, &self.key)?;
         let staged_segments = pg.list_stream_segments(session_id)?;
+        let prepared_segment = pg.load_stream_segment_preparation(session_id)?;
         let command_id = self.client.next_metadata_command_id_from_locked_pg(
             raw_pg_id,
             self.cluster_epoch,
@@ -3407,6 +3419,7 @@ impl RetainedObjectMutationMetadataRoute for LocalRetainedObjectMutationMetadata
                 key: self.key.clone(),
                 session_id: session_id.clone(),
                 staged_segments,
+                prepared_segment,
                 stream_create_bucket_write_reservation: stream_session
                     .bucket_write_reservation
                     .clone(),
@@ -4157,8 +4170,10 @@ impl StreamUploadSessionMetadataRoute for LocalStreamUploadSessionMetadataRoute<
         )
     }
 
-    fn load_segments(&self) -> Result<Vec<StreamUploadSegmentRecord>, ObjectPgActionError> {
-        self.client.load_stream_upload_segments(
+    fn load_abort_payload_snapshot(
+        &self,
+    ) -> Result<StreamAbortPayloadSnapshot, ObjectPgActionError> {
+        self.client.load_stream_abort_payload_snapshot(
             self.pg_id,
             &self.bucket,
             &self.key,
@@ -5720,17 +5735,20 @@ impl LocalStorageNodeClient {
         ))
     }
 
-    fn load_stream_upload_segments(
+    fn load_stream_abort_payload_snapshot(
         &self,
         pg_id: ObjectMetadataPgId,
         bucket: &BucketName,
         key: &ObjectKey,
         session_id: &SessionId,
-    ) -> Result<Vec<StreamUploadSegmentRecord>, ObjectPgActionError> {
+    ) -> Result<StreamAbortPayloadSnapshot, ObjectPgActionError> {
         let pg = self.storage_node.get_pg(pg_id.get())?;
         let session = pg.get_stream_upload(session_id)?;
         validate_stream_upload_session_bucket_key(&session, bucket, key)?;
-        Ok(pg.list_stream_segments(session_id)?)
+        Ok(StreamAbortPayloadSnapshot {
+            staged_segments: pg.list_stream_segments(session_id)?,
+            preparation: pg.load_stream_segment_preparation(session_id)?,
+        })
     }
 
     fn list_all_stream_uploads_page(

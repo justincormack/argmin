@@ -120,7 +120,7 @@
             &mut client,
             7,
             StorageRpcMessageKind::ShardAckDelete,
-            encode_shard_ack_item_request(&unknown_canary_item),
+            crate::storage_rpc::encode_shard_ack_delete_request(&unknown_canary_item, None),
         );
         let delete_error = decode_storage_rpc_response_payload(&delete_response.payload)
             .unwrap()

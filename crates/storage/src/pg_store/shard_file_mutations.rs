@@ -8,10 +8,10 @@
 //! must still pass its effect fence after acquiring access. No registry lock is
 //! held across IO, and unrelated shard keys do not exclude each other.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
-use crate::ShardKey;
+use crate::{error::StoreError, ShardKey};
 
 #[cfg(test)]
 pub(in crate::node_runtime) mod test_hook {
@@ -59,6 +59,8 @@ type DeleteWaitHook = Box<dyn FnOnce(&ShardKey) + Send>;
 #[derive(Default)]
 pub(in crate::node_runtime) struct ShardFileMutations {
     entries: Mutex<HashMap<ShardKey, Arc<RwLock<()>>>>,
+    // Rebuilt from the PG's durable revocation table before serving file I/O.
+    revoked: RwLock<HashSet<ShardKey>>,
     #[cfg(test)]
     before_delete_wait: Mutex<Option<DeleteWaitHook>>,
     #[cfg(test)]
@@ -72,6 +74,28 @@ struct Entry<'a> {
 }
 
 impl ShardFileMutations {
+    pub(super) fn record_revocation(&self, key: ShardKey) {
+        self.revoked.write().unwrap().insert(key);
+    }
+
+    pub(super) fn forget_revocation(&self, key: &ShardKey) {
+        self.revoked.write().unwrap().remove(key);
+    }
+
+    pub(in crate::node_runtime) fn has_revocations(&self) -> bool {
+        !self.revoked.read().unwrap().is_empty()
+    }
+
+    pub(in crate::node_runtime) fn require_write_allowed(
+        &self,
+        key: &ShardKey,
+    ) -> Result<(), StoreError> {
+        if self.revoked.read().unwrap().contains(key) {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     fn entry(&self, key: &ShardKey) -> Entry<'_> {
         let mut entries = self
             .entries

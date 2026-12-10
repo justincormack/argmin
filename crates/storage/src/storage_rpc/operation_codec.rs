@@ -1824,18 +1824,24 @@ pub(crate) fn encode_stream_upload_segments_response(
 ) -> Result<Vec<u8>, StorageRpcPayloadError> {
     let mut out = Vec::new();
     match &response.outcome {
-        StorageRpcStreamUploadSegmentsOutcome::Loaded(segments) => {
+        StorageRpcStreamUploadSegmentsOutcome::Loaded(snapshot) => {
             put_u8(&mut out, 1);
             put_u32(
                 &mut out,
-                u32::try_from(segments.len()).map_err(|_| {
+                u32::try_from(snapshot.staged_segments.len()).map_err(|_| {
                     StorageRpcPayloadError::InvalidObjectMetadataRequest(
                         "too many stream upload segments",
                     )
                 })?,
             );
-            for segment in segments {
+            for segment in &snapshot.staged_segments {
                 put_stream_upload_segment_record(&mut out, segment);
+            }
+            if let Some(preparation) = snapshot.preparation {
+                put_u8(&mut out, 1);
+                out.extend_from_slice(&preparation.encode());
+            } else {
+                put_u8(&mut out, 0);
             }
         }
         StorageRpcStreamUploadSegmentsOutcome::NotFound { session_id } => {
@@ -1860,7 +1866,24 @@ pub(crate) fn decode_stream_upload_segments_response(
             for _ in 0..segment_count {
                 segments.push(decoder.read_stream_upload_segment_record()?);
             }
-            StorageRpcStreamUploadSegmentsOutcome::Loaded(segments)
+            let preparation = match decoder.read_u8()? {
+                0 => None,
+                1 => Some(
+                    crate::types::StreamSegmentPreparation::decode(
+                        decoder.read_exact(crate::types::StreamSegmentPreparation::ENCODED_LEN)?,
+                    )
+                    .ok_or(StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                        "invalid issued stream segment",
+                    ))?,
+                ),
+                _ => return Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                    "invalid issued stream segment tag",
+                )),
+            };
+            StorageRpcStreamUploadSegmentsOutcome::Loaded(crate::types::StreamAbortPayloadSnapshot {
+                staged_segments: segments,
+                preparation,
+            })
         }
         2 => StorageRpcStreamUploadSegmentsOutcome::NotFound {
             session_id: decoder.read_session_id()?,

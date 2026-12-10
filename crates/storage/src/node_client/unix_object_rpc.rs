@@ -2558,13 +2558,13 @@ impl UnixStorageNodeClient {
         }
     }
 
-    fn load_stream_upload_segments_rpc(
+    fn load_stream_abort_payload_snapshot_rpc(
         &self,
         pg_id: ObjectMetadataPgId,
         bucket: &BucketName,
         key: &ObjectKey,
         session_id: &SessionId,
-    ) -> Result<Vec<StreamUploadSegmentRecord>, ObjectPgActionError> {
+    ) -> Result<StreamAbortPayloadSnapshot, ObjectPgActionError> {
         let request = StorageRpcStreamUploadSessionRequest {
             object: self.object_request(pg_id.pg_id(), bucket, key),
             session_id: session_id.clone(),
@@ -2582,13 +2582,13 @@ impl UnixStorageNodeClient {
             )
         })?;
         match response.outcome {
-            StorageRpcStreamUploadSegmentsOutcome::Loaded(segments) => {
+            StorageRpcStreamUploadSegmentsOutcome::Loaded(snapshot) => {
                 self.validate_stream_upload_segments_response(
-                    &segments,
+                    &snapshot.staged_segments,
                     session_id,
                     "validate stream upload segments response",
                 )?;
-                Ok(segments)
+                Ok(snapshot)
             }
             StorageRpcStreamUploadSegmentsOutcome::NotFound {
                 session_id: returned_session_id,
@@ -4821,8 +4821,10 @@ impl StreamUploadSessionMetadataRoute for UnixStreamUploadSessionMetadataRoute<'
         )
     }
 
-    fn load_segments(&self) -> Result<Vec<StreamUploadSegmentRecord>, ObjectPgActionError> {
-        self.client.load_stream_upload_segments_rpc(
+    fn load_abort_payload_snapshot(
+        &self,
+    ) -> Result<StreamAbortPayloadSnapshot, ObjectPgActionError> {
+        self.client.load_stream_abort_payload_snapshot_rpc(
             self.pg_id,
             &self.bucket,
             &self.key,

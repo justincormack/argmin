@@ -697,7 +697,10 @@ impl RetainedPlacedShardRoute for RecordingRetainedPlacedShardRoute {
         })
     }
 
-    fn delete_placed_shard_for_historical_cleanup(&self) -> Result<(), StoreError> {
+    fn delete_placed_shard_for_historical_cleanup(
+        &self,
+        _revocation_cutoff: Option<u64>,
+    ) -> Result<(), StoreError> {
         Ok(())
     }
 }
@@ -2821,7 +2824,7 @@ impl RetainedShardAckRoute for RecordingRetainedShardAckRoute {
         Err(StoreError::NotFound)
     }
 
-    fn delete_retained_shard_ack(&self) -> Result<(), StoreError> {
+    fn delete_retained_shard_ack(&self, _revocation_cutoff: Option<u64>) -> Result<(), StoreError> {
         Err(StoreError::NotFound)
     }
 }
@@ -12572,7 +12575,7 @@ fn historical_payload_shard_inspection_can_route_to_unix_storage_node_client() {
         payload
     );
     deleter.delete_matching_key(&shard_key).unwrap();
-    shard_ack_route.delete_retained_shard_ack().unwrap();
+    shard_ack_route.delete_retained_shard_ack(None).unwrap();
     assert!(matches!(
         remote.read_shard_file(data_pg_id.get(), &shard_key),
         Err(StoreError::NotFound)

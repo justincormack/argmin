@@ -110,7 +110,7 @@ fn unix_file_cleanup_waits_through_admitted_publication() {
                 );
             });
             let deleter = scope.spawn(move || {
-                delete.delete_placed_shard_for_historical_cleanup().unwrap();
+                delete.delete_placed_shard_for_historical_cleanup(None).unwrap();
                 deleted_tx.send(()).unwrap();
             });
             // This is actual failed try_write, not merely thread/RPC start.
@@ -205,7 +205,7 @@ fn unix_delayed_file_expires_behind_cleanup_without_resurrection() {
     });
     thread::scope(|scope| {
         let deleter =
-            scope.spawn(move || delete.delete_placed_shard_for_historical_cleanup().unwrap());
+            scope.spawn(move || delete.delete_placed_shard_for_historical_cleanup(None).unwrap());
         deleting_rx.recv_timeout(WAIT).unwrap();
         let (blocked_tx, blocked_rx) = mpsc::channel();
         let writing_server = Arc::clone(&server);

@@ -1325,6 +1325,14 @@ impl LocalPlacedSegmentShardDeleter<'_> {
     }
 
     pub(super) fn delete_matching_key(&self, key: &ShardKey) -> Result<(), ShardIoError> {
+        self.delete_matching_key_with_revocation(key, None)
+    }
+
+    fn delete_matching_key_with_revocation(
+        &self,
+        key: &ShardKey,
+        revocation_cutoff: Option<u64>,
+    ) -> Result<(), ShardIoError> {
         let location = self.require_matching_key(key)?;
         match self.route_kind {
             LocalPlacedSegmentShardDeleteRouteKind::Current => {
@@ -1336,7 +1344,7 @@ impl LocalPlacedSegmentShardDeleter<'_> {
             }
             LocalPlacedSegmentShardDeleteRouteKind::Retained => self
                 .cluster_map
-                .delete_payload_shard_for_historical_cleanup(location, key),
+                .delete_payload_shard_for_historical_cleanup(location, key, revocation_cutoff),
         }
     }
 }
@@ -1371,19 +1379,22 @@ impl LocalRetainedPayloadCleanupEntry<'_, '_> {
         self.key
     }
 
-    pub(super) fn delete_file(&self) -> Result<(), StoreError> {
+    pub(super) fn delete_file(&self, revocation_cutoff: Option<u64>) -> Result<(), StoreError> {
         self.scope
             .files
-            .delete_matching_key(self.key)
+            .delete_matching_key_with_revocation(self.key, revocation_cutoff)
             .map_err(super::shard_io_error_to_store)
     }
 
-    pub(super) fn delete_acknowledgement(&self) -> Result<(), StoreError> {
+    pub(super) fn delete_acknowledgement(
+        &self,
+        revocation_cutoff: Option<u64>,
+    ) -> Result<(), StoreError> {
         let subject = &self.scope.files.subject;
         self.scope
             .ack_client
             .open_retained_shard_ack_route(subject.operation_epoch, subject.data_pg_id, self.key)?
-            .delete_retained_shard_ack()
+            .delete_retained_shard_ack(revocation_cutoff)
     }
 }
 
@@ -3927,6 +3938,18 @@ impl LocalClusterMap {
                     }
                 }
                 if applied == route.acting_set().len() {
+                    if matches!(command.payload(), crate::metadata_command::MetadataCommandPayload::AbortStreamUpload(abort)
+                        if abort.prepared_segment.is_some())
+                    {
+                        // Startup in a different static epoch has no historical
+                        // placement authority for this still-pending cleanup.
+                        return Err(ClusterBuildError::open_local_node(
+                            route.primary_node_id().as_u32(),
+                            StoreError::MetadataCommandContention {
+                                context: "recover prepared stream abort in its retained epoch before replacing the static map",
+                            },
+                        ));
+                    }
                     release_open_applied_metadata_command_bucket_write_reservations(
                         &nodes, &pg_routes, command,
                     )?;
@@ -6913,6 +6936,7 @@ impl LocalClusterMap {
         &self,
         location: ShardLocation,
         key: &ShardKey,
+        revocation_cutoff: Option<u64>,
     ) -> Result<(), ShardIoError> {
         if location.shard_index() != key.shard_index() {
             return Err(ShardIoError::ShardIndexMismatch {
@@ -6933,7 +6957,7 @@ impl LocalClusterMap {
             })?;
         node.retained_shard_client()
             .open_retained_placed_shard_route(location, key)
-            .and_then(|route| route.delete_placed_shard_for_historical_cleanup())
+            .and_then(|route| route.delete_placed_shard_for_historical_cleanup(revocation_cutoff))
             .map_err(|source| ShardIoError::Store {
                 node_id: location.node_id().as_u32(),
                 pg_id: location.data_pg_id().get(),

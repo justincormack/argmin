@@ -271,6 +271,7 @@ mod prepared_retained_stream_upload_abort_tests {
                 key: key.clone(),
                 session_id: session_id.clone(),
                 staged_segments,
+                prepared_segment: None,
                 stream_create_bucket_write_reservation: None,
             })),
         )

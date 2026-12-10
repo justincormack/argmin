@@ -242,30 +242,32 @@ fn failed_stream_append_after_session_abort_removes_all_staged_payload() {
 }
 
 #[test]
-fn failed_stream_append_placed_cleanup_failure_leaves_only_files() {
+fn prepared_stream_abort_placed_cleanup_failure_retains_owned_files() {
     let _serial = lock_payload_cleanup_hook_test();
-    let fixture = stream_payload_cleanup_fixture("a2", b"orphan-me");
-    let cleanup_failure = fixture.cluster.test_fail_placed_payload_shard_cleanup();
-    let _trace = observability::AttachedTrace::new(observability::TraceContext::new_request());
-
-    let error = fixture
-        .cluster
-        .test_append_stream_segment_with_after_prepare(
+    let fixture = stream_payload_cleanup_fixture("a2", b"prepared payload");
+    let cluster = &fixture.cluster;
+    let (_, segment) = cluster
+        .prepare_stream_segment_append(
             &fixture.bucket,
             &fixture.key,
-            crate::StreamSegmentAppendInput {
-                session_id: &fixture.session_id,
+            &crate::PrepareStreamUploadSegmentAppendReq {
+                session_id: fixture.session_id.clone(),
                 segment_index: 0,
+                size: fixture.encrypted.logical_size,
+                segment_crc64: fixture.encrypted.storage_crc64,
                 payload_crc64: fixture.encrypted.payload_crc64,
-                storage_bytes: &fixture.encrypted.storage_bytes,
-            },
-            || {
-                fixture
-                    .cluster
-                    .abort_stream_upload_session(&fixture.bucket, &fixture.key, &fixture.session_id)
-                    .unwrap();
             },
         )
+        .unwrap();
+    cluster
+        .write_stream_segment_payload_shards(&segment, &fixture.encrypted.storage_bytes)
+        .unwrap();
+    assert_stream_payload_shard_state(&fixture, false, true);
+
+    let cleanup_failure = cluster.test_fail_placed_payload_shard_cleanup();
+    let _trace = observability::AttachedTrace::new(observability::TraceContext::new_request());
+    let error = cluster
+        .abort_stream_upload_session(&fixture.bucket, &fixture.key, &fixture.session_id)
         .unwrap_err();
     assert!(
         matches!(
@@ -279,6 +281,24 @@ fn failed_stream_append_placed_cleanup_failure_leaves_only_files() {
         usize::from(fixture.ec.k + fixture.ec.m)
     );
     assert_stream_payload_shard_state(&fixture, false, true);
+    let pg_id = cluster
+        .object_metadata_pg(&fixture.bucket, &fixture.key)
+        .pg_id();
+    let command =
+        pending_metadata_command_for_test(&cluster.local_map, pg_id, &fixture.bucket).unwrap();
+    assert!(
+        matches!(command.payload(), MetadataCommandPayload::AbortStreamUpload(abort)
+        if abort.prepared_segment.is_some() && abort.staged_segments.is_empty())
+    );
+
+    drop(cleanup_failure);
+    assert_eq!(
+        cluster
+            .drain_pending_metadata_commands_for_static_map()
+            .unwrap(),
+        1
+    );
+    assert_stream_payload_shard_state(&fixture, false, false);
 }
 
 #[test]
@@ -3541,6 +3561,7 @@ fn unpublished_stream_abort_reopen_retains_live_session_reservation() {
             key: key.clone(),
             session_id: session_id.clone(),
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation: Some(
                 stream_create_bucket_write_reservation.clone(),
             ),
@@ -4132,6 +4153,7 @@ fn stream_abort_matching_pending_install_race_returns_success() {
             key: key.clone(),
             session_id: session_id.clone(),
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation,
         })),
     );
@@ -4233,6 +4255,7 @@ fn stream_put_waits_for_unrelated_abort_authorized_recovery() {
             key,
             session_id,
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation,
         })),
     );
@@ -4391,6 +4414,7 @@ fn stream_put_create_waits_for_unrelated_abort_authorized_recovery() {
             key,
             session_id,
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation,
         })),
     );
@@ -4748,6 +4772,7 @@ fn stream_append_waits_for_unrelated_abort_recovery_before_preparation() {
             key,
             session_id,
             staged_segments: Vec::new(),
+            prepared_segment: None,
             stream_create_bucket_write_reservation,
         })),
     );

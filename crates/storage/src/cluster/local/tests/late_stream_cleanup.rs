@@ -13,6 +13,7 @@ enum Target {
 enum PauseAfter {
     Preparation,
     PublishedAppend,
+    PreparedPayloadBeforeRestart,
 }
 
 fn shard_state(
@@ -43,6 +44,8 @@ fn shard_state(
 }
 
 fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAfter) {
+    let time = matches!(pause_after, PauseAfter::PreparedPayloadBeforeRestart)
+        .then(|| crate::clock::test_time_override_guard(1_000));
     let tmp = test_util::tempdir();
     let map = Arc::new(
         LocalClusterMap::open(
@@ -138,6 +141,131 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
             &mut || Ok(()),
         )
     };
+    if let Some(_time) = time {
+        let written = write().unwrap();
+        let batch = written
+            .iter()
+            .map(|shard| (&shard.key, shard.ack))
+            .collect::<Vec<_>>();
+        let ec = EcShape {
+            k: segment.ec_k,
+            m: segment.ec_m,
+        };
+        let witness = StorageCluster::build_payload_shard_integrity_witness(
+            segment.data_pg_id,
+            ec,
+            &segment.segment_okh,
+            segment.segment_vid,
+            encrypted.storage_bytes.len() as u64,
+            segment.segment_crc64,
+            &batch,
+        )
+        .unwrap();
+        cluster
+            .register_fresh_payload_shard_acks(&witness, prepared.effect_fence)
+            .unwrap();
+        let present = vec![(true, true); absent.len()];
+        assert_eq!(shard_state(&cluster, segment), present);
+
+        let _serial = lock_payload_cleanup_hook_test();
+        let failed_key = ShardKey::new(&segment.segment_okh, segment.segment_vid.get(), 0);
+        let hook =
+            cluster.test_install_before_placed_payload_shard_delete_hook(Arc::new(move |key| {
+                if *key == failed_key {
+                    return Err(StoreError::Io {
+                        context: "prepared abort participant unavailable",
+                        source: std::io::Error::other("injected file cleanup failure"),
+                    });
+                }
+                Ok(())
+            }));
+        assert!(cluster
+            .abort_stream_upload_session(&bucket, &key, &session_id)
+            .is_err());
+        drop(hook);
+        let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
+        let command = pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket)
+            .expect("applied abort holds prepared payload cleanup");
+        let MetadataCommandPayload::AbortStreamUpload(abort) = command.payload() else {
+            panic!("expected the prepared stream abort");
+        };
+        assert!(abort.staged_segments.is_empty());
+        let placed = abort.prepared_segment.unwrap();
+        assert_eq!(placed.segment_index, segment.segment_index);
+        assert_eq!(placed.segment_vid, segment.segment_vid);
+        assert_eq!(placed.data_pg_id, segment.data_pg_id);
+        assert_eq!(
+            placed.placement_cluster_epoch,
+            segment.placement_cluster_epoch
+        );
+        assert_eq!(placed.ec, ec);
+        let cutoff = prepared
+            .effect_fence
+            .deadline()
+            .unwrap()
+            .authority_valid_until_ms();
+        assert_eq!(placed.authority_valid_until_ms, Some(cutoff));
+        let mut partial = absent.clone();
+        partial[0] = (false, true);
+        assert_eq!(shard_state(&cluster, segment), partial);
+
+        drop(admission);
+        drop(handle);
+        drop(cluster);
+        let map = Arc::new(
+            LocalClusterMap::open(
+                tmp.path(),
+                &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
+                &[0, 1, 2, 3],
+                ec,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            pending_metadata_command_for_test(&map, object_pg, &bucket),
+            Some(command)
+        );
+        let reopened = StorageCluster::from_static_local_map(map.clone()).unwrap();
+        assert_eq!(
+            reopened
+                .drain_pending_metadata_commands_for_static_map()
+                .unwrap(),
+            1
+        );
+        assert!(pending_metadata_command_for_test(&map, object_pg, &bucket).is_none());
+        assert_eq!(shard_state(&reopened, segment), absent);
+        // Reopen again after the pending command is retired. The data
+        // participants must retain revocation even with the original grant live.
+        drop(reopened);
+        drop(map);
+        let map = Arc::new(
+            LocalClusterMap::open(
+                tmp.path(),
+                &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
+                &[0, 1, 2, 3],
+                ec,
+            )
+            .unwrap(),
+        );
+        let reopened = StorageCluster::from_static_local_map(map).unwrap();
+        prepared
+            .effect_fence
+            .require_valid_for(ClusterEpoch::INITIAL)
+            .unwrap();
+        assert!(reopened
+            .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+                &prepared,
+                &encrypted.storage_bytes,
+                || Ok(()),
+                &mut || Ok(())
+            )
+            .is_err());
+        assert!(reopened
+            .register_fresh_payload_shard_acks(&witness, prepared.effect_fence)
+            .is_err());
+        assert_eq!(shard_state(&reopened, segment), absent);
+        return;
+    }
     if matches!(pause_after, PauseAfter::PublishedAppend) {
         let written = write().unwrap();
         let batch: Vec<_> = written
@@ -193,13 +321,18 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
 }
 
 #[test]
-#[ignore = "known late-write cleanup gap; see plans/durable-generation-cleanup-ownership.md"]
+fn prepared_stream_abort_recovers_issued_slot_after_partial_revocation() {
+    for target in [Target::PutObject, Target::UploadPart] {
+        assert_abort_fences_delayed_stream_write(target, PauseAfter::PreparedPayloadBeforeRestart);
+    }
+}
+
+#[test]
 fn streamed_put_abort_fences_prepared_write() {
     assert_abort_fences_delayed_stream_write(Target::PutObject, PauseAfter::Preparation);
 }
 
 #[test]
-#[ignore = "known late-write cleanup gap; see plans/durable-generation-cleanup-ownership.md"]
 fn upload_part_abort_fences_prepared_write() {
     assert_abort_fences_delayed_stream_write(Target::UploadPart, PauseAfter::Preparation);
 }

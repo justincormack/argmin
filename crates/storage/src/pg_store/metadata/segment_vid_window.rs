@@ -14,8 +14,8 @@ use crate::{
     error::{MetadataError, StoreError},
     metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload},
     node_runtime::traits::PgMetadataStore,
-    types::AdmittedRouteEffectFence,
-    GenerationId, NodeId, SessionId, StreamUploadSegmentRecord, StreamUploadState,
+    types::{AdmittedRouteEffectFence, StreamSegmentPreparation},
+    EcShape, GenerationId, NodeId, SessionId, StreamUploadSegmentRecord, StreamUploadState,
 };
 
 #[cfg(test)]
@@ -187,18 +187,55 @@ impl PgStore {
             })
     }
 
+    pub(crate) fn load_stream_segment_preparation(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<StreamSegmentPreparation>, MetadataError> {
+        self.conn
+            .prepare_cached(
+                "SELECT prepared_segment_index, prepared_segment_vid, prepared_data_pg_id, \
+                        prepared_placement_cluster_epoch, prepared_ec_k, prepared_ec_m, \
+                        prepared_authority_valid_until_ms \
+                 FROM stream_uploads WHERE session_id = ?1 AND prepared_segment_index IS NOT NULL",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row([session_id.as_str()], |row| {
+                    Ok(StreamSegmentPreparation {
+                        segment_index: row.get(0)?,
+                        segment_vid: Self::parse_generation_id(
+                            row.get(1)?,
+                            1,
+                            "prepared_segment_vid",
+                        )?,
+                        data_pg_id: row.get(2)?,
+                        placement_cluster_epoch: Self::parse_cluster_epoch(
+                            row.get(3)?,
+                            3,
+                            "prepared_placement_cluster_epoch",
+                        )?,
+                        ec: EcShape {
+                            k: row.get(4)?,
+                            m: row.get(5)?,
+                        },
+                        authority_valid_until_ms: row.get(6)?,
+                    })
+                })
+                .optional()
+            })
+            .map_err(|source| MetadataError::Db {
+                context: "load stream segment preparation",
+                source: source.into(),
+            })
+    }
+
     #[cfg(test)]
     pub(crate) fn test_stream_segment_preparation_cutoff(
         &self,
         session_id: &SessionId,
     ) -> Option<u64> {
-        self.conn
-            .query_row(
-                "SELECT prepared_authority_valid_until_ms FROM stream_uploads WHERE session_id = ?1",
-                [session_id.as_str()],
-                |row| row.get(0),
-            )
+        self.load_stream_segment_preparation(session_id)
             .unwrap()
+            .and_then(|prepared| prepared.authority_valid_until_ms)
     }
 
     pub(super) fn advance_stream_segment_vid_floor(
@@ -787,6 +824,7 @@ mod tests {
                     key: before.key.clone(),
                     session_id: id.clone(),
                     staged_segments: Vec::new(),
+                    prepared_segment: None,
                     stream_create_bucket_write_reservation: None,
                 },
             )),
@@ -815,6 +853,35 @@ mod tests {
             .remove_pending_metadata_command_slot(0, &abort)
             .unwrap());
         assert_eq!(allocate(&id).unwrap(), Some(GenerationId::MIN));
+
+        // The issued slot changed while the published manifest stayed empty.
+        let next_id = MetadataCommandId::new(
+            epoch,
+            crate::PgId::new(0),
+            MetadataCommandLogIndex::new(2).unwrap(),
+        );
+        let stale = MetadataCommandEnvelope::new(next_id, abort.payload().clone());
+        assert!(matches!(
+            store.try_insert_pending_metadata_command_slot(0, &stale, Some(&before.bucket)),
+            Err(StoreError::MetadataCommandPendingConflict {
+                existing_log_index: 0,
+                ..
+            })
+        ));
+        let MetadataCommandPayload::AbortStreamUpload(mut refreshed) = stale.payload().clone()
+        else {
+            unreachable!();
+        };
+        refreshed.prepared_segment = store.load_stream_segment_preparation(&id).unwrap();
+        assert!(refreshed.staged_segments.is_empty());
+        assert!(refreshed.prepared_segment.is_some());
+        let command = MetadataCommandEnvelope::new(
+            next_id,
+            MetadataCommandPayload::AbortStreamUpload(refreshed),
+        );
+        store
+            .try_insert_pending_metadata_command_slot(0, &command, Some(&before.bucket))
+            .unwrap();
     }
 
     #[test]

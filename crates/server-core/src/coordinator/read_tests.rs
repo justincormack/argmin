@@ -198,7 +198,7 @@ fn failed_stream_put_append_commit_cleans_placed_shards() {
 }
 
 #[test]
-fn failed_stream_put_append_cleanup_failure_traces_allowed_orphan() {
+fn prepared_stream_put_abort_reports_unconfirmed_file_cleanup() {
     let _storage_serial = STORAGE_TEST_HOOK_SERIAL
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
@@ -226,9 +226,14 @@ fn failed_stream_put_append_cleanup_failure_traces_allowed_orphan() {
     let _stream_guard = coord.install_stream_append_test_hooks(StreamAppendTestHooks {
         target: Some((session_id.as_str().to_owned(), 0)),
         after_prepare: Some(Arc::new(move || {
-            hook_storage
+            let error = hook_storage
                 .test_abort_stream_upload_session(&hook_bucket, &hook_key, &hook_session_id)
-                .unwrap();
+                .expect_err("abort cannot report success while a file participant failed");
+            assert_eq!(
+                error.kind(),
+                storage::StreamUploadFailureKind::InternalError
+            );
+            assert_eq!(error.diagnostic_cause_label(), "store_io_failure");
         })),
     });
 
@@ -240,10 +245,9 @@ fn failed_stream_put_append_cleanup_failure_traces_allowed_orphan() {
         matches!(
             err,
             ServerError::StreamUpload(ref error)
-                if error.kind() == storage::StreamUploadFailureKind::InternalError
-                    && error.diagnostic_cause_label() == "store_io_failure"
+                if error.kind() == storage::StreamUploadFailureKind::SessionNotFound
         ),
-        "expected cleanup IO failure to take precedence over the missing session, got {err:?}"
+        "the acknowledgement primary is also the file node and must reject the aborted write: {err:?}"
     );
 
     assert!(

@@ -8841,6 +8841,67 @@ pub struct StreamUploadSegmentRecord {
     pub(crate) shard_integrity: Option<SegmentShardIntegrityRecord>,
 }
 
+/// Exact physical placement issued for the next append before a manifest exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamSegmentPreparation {
+    pub(crate) segment_index: u32,
+    pub(crate) segment_vid: GenerationId,
+    pub(crate) data_pg_id: u32,
+    pub(crate) placement_cluster_epoch: ClusterEpoch,
+    pub(crate) ec: EcShape,
+    pub(crate) authority_valid_until_ms: Option<u64>,
+}
+
+impl StreamSegmentPreparation {
+    pub(crate) const ENCODED_LEN: usize = 34;
+
+    pub(crate) fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut bytes = [0; Self::ENCODED_LEN];
+        bytes[..4].copy_from_slice(&self.segment_index.to_le_bytes());
+        bytes[4..12].copy_from_slice(&self.segment_vid.get().to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.data_pg_id.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.placement_cluster_epoch.get().to_le_bytes());
+        bytes[24] = self.ec.k;
+        bytes[25] = self.ec.m;
+        bytes[26..].copy_from_slice(&self.authority_valid_until_ms.unwrap_or(0).to_le_bytes());
+        bytes
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; Self::ENCODED_LEN] = bytes.try_into().ok()?;
+        let segment_index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let vid = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+        let ec = EcShape {
+            k: bytes[24],
+            m: bytes[25],
+        };
+        if segment_index >= crate::payload_limits::MAX_STREAM_SEGMENTS
+            || vid >= i64::MAX as u64
+            || ec.k == 0
+            || u16::from(ec.k) + u16::from(ec.m) > 256
+        {
+            return None;
+        }
+        let cutoff = u64::from_le_bytes(bytes[26..].try_into().unwrap());
+        Some(Self {
+            segment_index,
+            segment_vid: GenerationId::new(vid)?,
+            data_pg_id: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            placement_cluster_epoch: ClusterEpoch::new(u64::from_le_bytes(
+                bytes[16..24].try_into().unwrap(),
+            ))?,
+            ec,
+            authority_valid_until_ms: (cutoff != 0).then_some(cutoff),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamAbortPayloadSnapshot {
+    pub(crate) staged_segments: Vec<StreamUploadSegmentRecord>,
+    pub(crate) preparation: Option<StreamSegmentPreparation>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamPartFinalizeSnapshot {
     pub upload_checksum: Option<MultipartChecksumConfig>,

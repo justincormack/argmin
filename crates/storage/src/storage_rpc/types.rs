@@ -1478,7 +1478,7 @@ pub(crate) struct StorageRpcStreamUploadSessionResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StorageRpcStreamUploadSegmentsOutcome {
-    Loaded(Vec<StreamUploadSegmentRecord>),
+    Loaded(crate::types::StreamAbortPayloadSnapshot),
     NotFound { session_id: SessionId },
 }
 
@@ -2831,6 +2831,7 @@ pub(crate) struct StorageRpcShardReadRangeRequest {
 pub(crate) struct StorageRpcShardDeleteRequest {
     pub(crate) location: StorageRpcShardLocation,
     pub(crate) shard_key: ShardKey,
+    pub(crate) revocation_cutoff: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

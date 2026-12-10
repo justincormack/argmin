@@ -7056,12 +7056,34 @@ impl StorageCluster {
             .map_err(E::from)?;
         (callbacks.after_prepare)();
         (callbacks.maintain_lease)()?;
-        let written_shards = self.write_stream_segment_payload_shards_with_route_validation(
+        enum StreamWriteError<E> {
+            Storage(StoreError),
+            Lease(E),
+        }
+        impl<E> From<StoreError> for StreamWriteError<E> {
+            fn from(error: StoreError) -> Self {
+                Self::Storage(error)
+            }
+        }
+        let written_shards = match self.write_stream_segment_payload_shards_with_route_validation(
             &prepared,
             input.storage_bytes,
             &mut callbacks.require_valid_route,
-            &mut callbacks.maintain_lease,
-        )?;
+            &mut || (callbacks.maintain_lease)().map_err(StreamWriteError::Lease),
+        ) {
+            Ok(written) => written,
+            Err(StreamWriteError::Lease(error)) => return Err(error),
+            Err(StreamWriteError::Storage(error)) => {
+                if error.is_payload_not_found() {
+                    if let Err(missing @ ObjectPgActionError::Metadata(MetadataError::StreamSessionNotFound { .. })) =
+                        self.load_stream_upload_session_on_route(route, input.session_id)
+                    {
+                        return Err(E::from(missing));
+                    }
+                }
+                return Err(E::from(error));
+            }
+        };
         if let Err(error) = (callbacks.maintain_lease)() {
             self.try_delete_stream_segment_payload_shard_keys(
                 &prepared.segment,

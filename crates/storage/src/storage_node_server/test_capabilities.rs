@@ -458,8 +458,9 @@
                 Some(&stream_proof)
             );
             assert!(primary_route
-                .load_stream_upload_segments(&reservation_id)
+                .load_stream_abort_payload_snapshot(&reservation_id)
                 .unwrap()
+                .staged_segments
                 .is_empty());
             let (target, segment) = primary_route
                 .prepare_stream_segment_append(
@@ -1890,7 +1891,7 @@
                 (
                     "stream upload segment list",
                     primary_route
-                        .load_stream_upload_segments(&reservation_id)
+                        .load_stream_abort_payload_snapshot(&reservation_id)
                         .map(|_| ()),
                 ),
                 (
@@ -4223,6 +4224,7 @@
         let location = test_location(1, 0, 7);
         let shard_key = test_shard_key(0);
         let request = StorageRpcShardDeleteRequest {
+            revocation_cutoff: None,
             location: location.into(),
             shard_key: shard_key.clone(),
         };
@@ -4286,6 +4288,7 @@
         let mut client = UnixStream::connect(socket_path).unwrap();
         for (index, (location, expected_code)) in requests.into_iter().enumerate() {
             let request = StorageRpcShardDeleteRequest {
+            revocation_cutoff: None,
                 location: location.into(),
                 shard_key: shard_key.clone(),
             };
@@ -4348,10 +4351,12 @@
         let foreign_permit = StorageNodeRouteAdmissionGate::default()
             .acquire(StorageNodeRouteAdmissionClass::RetainedCleanup);
         let payload_request = StorageRpcShardDeleteRequest {
+            revocation_cutoff: None,
             location: test_location(1, 0, 7).into(),
             shard_key: shard_key.clone(),
         };
         let mismatched_payload_request = StorageRpcShardDeleteRequest {
+            revocation_cutoff: None,
             location: test_location_with_shard(1, 0, 7, 1).into(),
             shard_key: shard_key.clone(),
         };
@@ -4418,7 +4423,7 @@
                 "test shard payload delete",
             )
             .unwrap()
-            .delete()
+            .delete(None)
             .unwrap();
         handler
             .retained_shard_ack_delete_route(
@@ -4427,7 +4432,7 @@
                 "test shard ack delete",
             )
             .unwrap()
-            .delete()
+            .delete(None)
             .unwrap();
         assert!(matches!(
             server._node.read_shard_file(0, &shard_key),
@@ -5322,7 +5327,7 @@
                 &mut client,
                 request_id,
                 StorageRpcMessageKind::ShardAckDelete,
-                encode_shard_ack_item_request(&item),
+                crate::storage_rpc::encode_shard_ack_delete_request(&item, None),
             );
             decode_storage_rpc_response_payload(&delete_response.payload)
                 .unwrap()
@@ -5416,7 +5421,7 @@
             ),
             (
                 StorageRpcMessageKind::ShardAckDelete,
-                encode_shard_ack_item_request(&existing_item),
+                crate::storage_rpc::encode_shard_ack_delete_request(&existing_item, None),
             ),
         ];
         for (index, (kind, payload)) in requests.into_iter().enumerate() {

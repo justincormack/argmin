@@ -596,6 +596,7 @@ impl PgStore {
     }
 
     pub fn register_written_shard(&self, key: &ShardKey, ack: WriteAck) -> Result<(), StoreError> {
+        self.shard_file_mutations.require_write_allowed(key)?;
         let now = Self::now_secs();
         self.conn
             .execute(
@@ -665,6 +666,75 @@ impl PgStore {
         Ok(())
     }
 
+    pub(in crate::node_runtime) fn revoke_shard_write(
+        &self,
+        key: &ShardKey,
+        authority_valid_until_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.execute_cached(
+            "INSERT INTO shard_write_revocations (shard_key, authority_valid_until_ms) \
+             VALUES (?1, ?2) ON CONFLICT(shard_key) DO UPDATE SET authority_valid_until_ms = \
+                 MAX(shard_write_revocations.authority_valid_until_ms, excluded.authority_valid_until_ms)",
+            params![key.as_bytes().as_slice(), authority_valid_until_ms],
+            "persist shard write revocation",
+        )?;
+        self.shard_file_mutations.record_revocation(key.clone());
+        Ok(())
+    }
+
+    pub(super) fn restore_shard_write_revocations(&self) -> Result<(), StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT shard_key FROM shard_write_revocations")
+            .map_err(|source| StoreError::Db {
+                context: "load shard write revocations",
+                source: source.into(),
+            })?;
+        let mut rows = statement.query([]).map_err(|source| StoreError::Db {
+            context: "query shard write revocations",
+            source: source.into(),
+        })?;
+        while let Some(row) = rows.next().map_err(|source| StoreError::Db {
+            context: "read shard write revocations",
+            source: source.into(),
+        })? {
+            let key: Vec<u8> = row.get(0).map_err(|source| StoreError::Db {
+                context: "read revoked shard key",
+                source: source.into(),
+            })?;
+            self.shard_file_mutations
+                .record_revocation(ShardKey::from_bytes(&key)?);
+        }
+        Ok(())
+    }
+
+    pub(in crate::node_runtime) fn prune_expired_shard_write_revocations(
+        &self,
+    ) -> Result<(), StoreError> {
+        let Some(through) = crate::control_plane_lease::expired_publication_cutoffs_through()
+        else {
+            return Ok(());
+        };
+        let expired = (|| -> rusqlite::Result<Vec<Vec<u8>>> {
+            let mut statement = self.conn.prepare_cached(
+                "DELETE FROM shard_write_revocations WHERE shard_key IN (\
+                     SELECT shard_key FROM shard_write_revocations \
+                     WHERE authority_valid_until_ms <= ?1 ORDER BY authority_valid_until_ms LIMIT 256\
+                 ) RETURNING shard_key",
+            )?;
+            let keys = statement.query_map([through], |row| row.get(0))?;
+            keys.collect()
+        })().map_err(|source| StoreError::Db {
+            context: "prune expired shard write revocations",
+            source: source.into(),
+        })?;
+        for key in expired {
+            self.shard_file_mutations
+                .forget_revocation(&ShardKey::from_bytes(&key)?);
+        }
+        Ok(())
+    }
+
     pub fn register_written_shards_batch(
         &self,
         shards: &[(&ShardKey, WriteAck)],
@@ -697,6 +767,7 @@ impl PgStore {
                 })?;
 
             for (key, ack) in shards {
+                self.shard_file_mutations.require_write_allowed(key)?;
                 stmt.execute(params![
                     key.as_bytes().as_slice(),
                     ack.stored_size as i64,
@@ -834,6 +905,7 @@ impl PgStore {
                 // beside every insertion (and exact retry), not only before
                 // opening the transaction. The existing batch remains atomic.
                 check_effect()?;
+                self.shard_file_mutations.require_write_allowed(key)?;
 
                 if let Some((actual_size, actual_crc, status)) = row {
                     let actual_size = actual_size as u64;
@@ -993,6 +1065,7 @@ impl ShardStore for PgStore {
             data.len()
         );
         self.shard_file_mutations.publish(key, || {
+            self.shard_file_mutations.require_write_allowed(key)?;
             let ack = Self::write_shard_file_durable(&self.tmp_dir, &self.shards_dir, key, data)?;
             self.register_written_shard(key, ack)?;
             Ok(ack)
@@ -1106,6 +1179,34 @@ impl ShardStore for PgStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_write_revocation_reopens_and_retires_after_its_longest_cutoff() {
+        let time = crate::clock::test_time_override_guard(10_000);
+        let dir = test_util::tempdir();
+        let key = ShardKey::new(&[0xA1; 16], 1, 0);
+        let store = PgStore::open(dir.path(), 0).unwrap();
+        store.revoke_shard_write(&key, 12_000).unwrap();
+        store.revoke_shard_write(&key, 11_000).unwrap();
+        drop(store);
+
+        let store = PgStore::open(dir.path(), 0).unwrap();
+        let skew = crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS;
+        time.set(12_000 + 2 * skew - 1);
+        store.prune_expired_shard_write_revocations().unwrap();
+        assert!(matches!(
+            store.write_shard(&key, b"late"),
+            Err(StoreError::NotFound)
+        ));
+        time.set(12_000 + 2 * skew);
+        store.prune_expired_shard_write_revocations().unwrap();
+        assert!(!store.shard_file_mutations.has_revocations());
+        drop(store);
+        assert!(!PgStore::open(dir.path(), 0)
+            .unwrap()
+            .shard_file_mutations
+            .has_revocations());
+    }
 
     #[test]
     fn first_renamed_shard_requires_durable_prefix_and_retry_reestablishes_barrier() {

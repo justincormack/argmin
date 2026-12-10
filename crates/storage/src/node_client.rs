@@ -307,10 +307,11 @@ use crate::types::{
     PrepareStreamUploadSegmentAppendReq, PutLiveObjectReq, SessionId, ShardKey,
     ShardScavengerObservation, ShardScavengerObservationKey, ShardScavengerObservationRecord,
     ShardScavengerPayloadReference, ShardScavengerPlacedShardSetReference,
-    ShardScavengerReferenceCursor, ShardScavengerReferencePage, StoredObject, StreamPutCommitInput,
-    StreamPutFinalizeStorageSnapshot, StreamUploadCommandRecord, StreamUploadPartStorageSnapshot,
-    StreamUploadRecord, StreamUploadRecordPage, StreamUploadSegmentRecord, StreamUploadState,
-    StreamUploadTarget, TerminalStreamCleanupRecord, UploadId, UploadState, VersionId, WriteAck,
+    ShardScavengerReferenceCursor, ShardScavengerReferencePage, StoredObject,
+    StreamAbortPayloadSnapshot, StreamPutCommitInput, StreamPutFinalizeStorageSnapshot,
+    StreamUploadCommandRecord, StreamUploadPartStorageSnapshot, StreamUploadRecord,
+    StreamUploadRecordPage, StreamUploadSegmentRecord, StreamUploadState, StreamUploadTarget,
+    TerminalStreamCleanupRecord, UploadId, UploadState, VersionId, WriteAck,
 };
 use crate::BucketAclSummary;
 use crate::BucketDeleteBeginRoot;

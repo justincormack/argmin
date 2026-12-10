@@ -700,7 +700,9 @@ fn local_retained_placed_shard_route_is_bound_to_exact_placement() {
         bound_ack
     );
     assert_eq!(direct, bound_data);
-    route.delete_placed_shard_for_historical_cleanup().unwrap();
+    route
+        .delete_placed_shard_for_historical_cleanup(None)
+        .unwrap();
     assert!(storage_node.read_shard_file(0, &bound_key).is_err());
     assert_eq!(
         storage_node.read_shard_file(0, &foreign_key).unwrap(),
@@ -835,7 +837,7 @@ fn local_retained_shard_ack_route_is_bound_to_exact_pg_and_key() {
             .unwrap(),
         bound_ack
     );
-    route.delete_retained_shard_ack().unwrap();
+    route.delete_retained_shard_ack(None).unwrap();
     assert!(matches!(
         active_route.load_shard_ack(&bound_key),
         Err(StoreError::NotFound)
