@@ -151,6 +151,12 @@ impl StorageNodeConnectionHandler {
 fn inspection_error(error: StagingWindowConfirmationError) -> StorageRpcErrorResponse {
     match error {
         StagingWindowConfirmationError::Store(error) => store_error_response(error),
+        StagingWindowConfirmationError::Prefix(
+            crate::node_runtime::pg_store::CompleteSettledPrefixError::ValidationRequired,
+        ) => StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::MetadataCommandContention,
+            message: "settled primary requires explicit local validation".into(),
+        },
         StagingWindowConfirmationError::Prefix(error) => {
             super::complete_settled_prefix::prefix_error(error)
         }

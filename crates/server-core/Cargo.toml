@@ -31,6 +31,7 @@ openssl = [
     "storage/openssl",
 ]
 test-utils = []
+retained-upload-part-test = ["storage/test-hooks"]
 deep-tracing = [
     "auth/deep-tracing",
     "ec/deep-tracing",

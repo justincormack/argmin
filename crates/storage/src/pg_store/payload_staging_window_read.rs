@@ -64,6 +64,225 @@ impl ContextualCommand {
 }
 
 impl CapturedWindowRead {
+    pub(in crate::node_runtime::pg_store) fn stream_part_eof_expected(
+        &self,
+        topology: &crate::PgTopology,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::types::ExpectedStreamAppendState, Error> {
+        self.require_valid()?;
+        self.descriptor
+            .request(topology)?
+            .stream_part_eof_expected(expected)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn capture_parked_put_abort_reply(
+        &self,
+        topology: &crate::PgTopology,
+        expected: &crate::ExpectedStreamAppendState,
+        reply: crate::storage_rpc::complete_applied::BorrowedRequest<'_>,
+    ) -> Result<super::ContextualCommand, Error> {
+        self.capture_parked_abort_reply(topology, expected, reply, false)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn capture_parked_part_abort_reply(
+        &self,
+        topology: &crate::PgTopology,
+        expected: &crate::ExpectedStreamAppendState,
+        reply: crate::storage_rpc::complete_applied::BorrowedRequest<'_>,
+    ) -> Result<super::ContextualCommand, Error> {
+        self.capture_parked_abort_reply(topology, expected, reply, true)
+    }
+
+    fn capture_parked_abort_reply(
+        &self,
+        topology: &crate::PgTopology,
+        expected: &crate::ExpectedStreamAppendState,
+        reply: crate::storage_rpc::complete_applied::BorrowedRequest<'_>,
+        part: bool,
+    ) -> Result<super::ContextualCommand, Error> {
+        use crate::metadata_command::MetadataCommandPayload;
+        self.require_valid()?;
+        let invalid = || {
+            Error::Window(if part {
+                "parked UploadPart abort reply command correspondence".into()
+            } else {
+                "parked PUT abort reply command correspondence".into()
+            })
+        };
+        let context =
+            super::ContextualCommand::decode_command(reply.command, reply.checksum, topology)
+                .map_err(|e| Error::Window(e.to_string()))?;
+        let super::Input::Ordinary(envelope) = &context.input else {
+            return Err(invalid());
+        };
+        let MetadataCommandPayload::AbortStreamUpload(abort) = envelope.payload() else {
+            return Err(invalid());
+        };
+        let (session, proof_matches) = match (part, expected) {
+            (false, crate::ExpectedStreamAppendState::PutObject { session, .. }) => (
+                session,
+                abort
+                    .stream_create_bucket_write_reservation
+                    .as_ref()
+                    .zip(session.bucket_write_reservation.as_ref())
+                    .is_some_and(|(actual, expected)| actual.has_same_stable_identity(expected)),
+            ),
+            (true, crate::ExpectedStreamAppendState::UploadPart { session, .. }) => (
+                session,
+                session.bucket_write_reservation.is_none()
+                    && abort.stream_create_bucket_write_reservation.is_none(),
+            ),
+            _ => return Err(invalid()),
+        };
+        if envelope.id().pg_id() != reply.pg_id
+            || envelope.id().cluster_epoch() != self.epoch
+            || Some(envelope.id().log_index().get())
+                != self.observation.prefix.applied_log_index.checked_add(1)
+            || abort.session_id != session.session_id
+            || abort.bucket != session.bucket
+            || abort.key != session.key
+            || !abort.has_consistent_segment_subjects()
+            || !proof_matches
+        {
+            return Err(invalid());
+        }
+        Ok(context)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_put_eof_expected(
+        &self,
+        topology: &crate::PgTopology,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::types::ExpectedStreamAppendState, Error> {
+        self.require_valid()?;
+        self.descriptor
+            .request(topology)?
+            .stream_put_eof_expected(expected)
+    }
+
+    /// Rebind only after confirming the original frontier on the same held
+    /// primary connection. A moved prefix needs the original terminal command
+    /// and a complete, independently witnessed, unrelated suffix.
+    pub(in crate::node_runtime::pg_store) fn reconfirm_parked_append<'anchor>(
+        &mut self,
+        released: &crate::node_client::CompletePrimaryReleaseReceipt,
+        route: &CompleteFanoutRoute<'_>,
+        client: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+        (deadline, cutoff): (Instant, crate::storage_rpc::StorageRpcOperationDeadline),
+        anchor: impl FnOnce() -> Result<
+            crate::node_runtime::pg_store::CompletePublicationRequest<'anchor>,
+            Error,
+        >,
+    ) -> Result<(), Error> {
+        self.require_valid()?;
+        let identity = self.remote_session.as_ref().ok_or_else(|| {
+            Error::Window("parked re-entry requires a previously confirmed remote section".into())
+        })?;
+        released.require_identity(identity)?;
+        let deadline = deadline.min(self.deadline);
+        let cutoff = crate::storage_rpc::StorageRpcOperationDeadline {
+            portable_wall_valid_until_ms: cutoff
+                .portable_wall_valid_until_ms
+                .min(self.portable_cutoff_ms),
+        };
+        let window = self.descriptor.request(route.topology())?;
+        let (fresh, deadline, cutoff) = route.inspect_staging_window_remote_with_cutoff(
+            &window,
+            client,
+            session,
+            deadline,
+            Some(cutoff),
+            #[cfg(test)]
+            |_| {},
+        )?;
+        self.require_valid()?;
+        route.require_valid()?;
+        if fresh.witness != self.observation.witness {
+            return Err(Error::PrefixDisagreement);
+        }
+        if fresh.prefix != self.observation.prefix {
+            use crate::metadata_command::MetadataCommandLogIndex;
+            use crate::storage_rpc::{
+                complete_held_log as log, complete_settled_prefix as wire,
+                complete_window_primary as primary_wire,
+            };
+            let parked = self.observation.prefix;
+            let anchor = anchor()?;
+            if fresh.witness.is_none()
+                || parked.cluster_epoch != route.epoch()
+                || fresh.prefix.cluster_epoch != parked.cluster_epoch
+                || fresh.prefix.applied_log_index <= parked.applied_log_index
+                || anchor.id().cluster_epoch() != parked.cluster_epoch
+                || anchor.id().pg_id() != route.pg_id()
+                || anchor.id().log_index().get() != parked.applied_log_index
+            {
+                return Err(Error::PrefixDisagreement);
+            }
+            let first = anchor.id().log_index();
+            let last = MetadataCommandLogIndex::new(fresh.prefix.applied_log_index)
+                .ok_or(Error::PrefixDisagreement)?;
+            // Keep the freshly acquired section exclusively borrowed across
+            // both range reads and the final primary frontier inspection.
+            let mut held =
+                session.borrow_complete_primary(client, route.pg_id(), route.epoch(), deadline)?;
+            let scope = wire::Request {
+                node: route.primary(),
+                epoch: route.epoch(),
+                pg: route.pg_id(),
+                deadline: cutoff,
+                topology: wire::topology_digest(route.topology()),
+            };
+            let witness = route.inspect_remote_append_witness_log(first, last, deadline, cutoff)?;
+            let primary = held.inspect_held_primary_log(
+                client,
+                log::Request {
+                    route: scope,
+                    first,
+                    last,
+                },
+            )?;
+            primary
+                .require_witnessed_parked_suffix(
+                    &witness,
+                    route.topology(),
+                    window.object_subject(),
+                    (parked, anchor.command_sha256()),
+                    fresh.prefix,
+                )
+                .map_err(|error| Error::UnverifiedPrefixAdvance(error.to_string()))?;
+            self.require_valid()?;
+            route.require_valid()?;
+            let descriptor = window.encode_descriptor()?;
+            let reconciled = held.inspect_window_primary(
+                primary_wire::Request {
+                    route: scope,
+                    descriptor: &descriptor,
+                },
+                fresh.witness,
+            )?;
+            if reconciled != fresh.prefix {
+                return Err(Error::PrefixDisagreement);
+            }
+        }
+        self.require_valid()?;
+        route.require_valid()?;
+        if Instant::now() >= deadline
+            || crate::clock::current_time_millis() >= cutoff.portable_wall_valid_until_ms
+        {
+            return Err(StoreError::OperationDeadlineExceeded {
+                context: "parked append original inspection cutoff",
+            }
+            .into());
+        }
+        self.remote_session = Some(session.identity());
+        self.observation = fresh;
+        self.deadline = deadline;
+        self.portable_cutoff_ms = cutoff.portable_wall_valid_until_ms;
+        Ok(())
+    }
+
     /// Consuming terminal handoff only: the publication owner has already
     /// confirmed every member and keeps the original route and command cutoff.
     pub(in crate::node_runtime::pg_store) fn into_remote_session_identity(
@@ -650,6 +869,17 @@ impl CapturedWindowRead {
             shard_index,
             bytes,
         )
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_acknowledgement_route(
+        &self,
+        topology: &crate::PgTopology,
+        segment: &crate::StreamUploadSegmentRecord,
+    ) -> Result<(crate::PgId, crate::NodeId), Error> {
+        self.require_valid()?;
+        self.descriptor
+            .request(topology)?
+            .stream_acknowledgement_route(segment)
     }
 
     pub(in crate::node_runtime::pg_store) fn require_direct_files(

@@ -103,7 +103,10 @@ fn schema_transaction_failed_open_closes_connection_and_retries_without_partial_
                         effect: Some(Box::new(move |pg| {
                             hook_reached.store(true, std::sync::atomic::Ordering::Relaxed);
                             assert!(!pg.conn.is_autocommit());
-                            assert_eq!(pg_schema_version(&pg.conn).unwrap(), 13);
+                            assert_eq!(
+                                pg_schema_version(&pg.conn).unwrap(),
+                                CURRENT_PG_SCHEMA_VERSION
+                            );
                             assert!(user_objects(&pg.conn) > 50, "no real schema effects");
                             let observer = Connection::open(pg.conn.path().unwrap()).unwrap();
                             assert_eq!(pg_schema_version(&observer).unwrap(), 0);
@@ -136,7 +139,10 @@ fn schema_transaction_failed_open_closes_connection_and_retries_without_partial_
                             if failed_rollback {
                                 assert!(pg.require_usable_connection().is_err());
                                 assert!(pg.require_live_allocation_lifetime().is_err());
-                                assert_eq!(pg_schema_version(&pg.conn).unwrap(), 13);
+                                assert_eq!(
+                                    pg_schema_version(&pg.conn).unwrap(),
+                                    CURRENT_PG_SCHEMA_VERSION
+                                );
                                 let writes = pg.conn.total_changes();
                                 assert!(initialize_inner(pg)
                                     .unwrap_err()
@@ -192,7 +198,10 @@ fn schema_transaction_failed_open_closes_connection_and_retries_without_partial_
             assert_eq!(user_objects(&observer), 0);
             drop(observer);
             let pg = PgStore::open(dir.path(), 0).unwrap();
-            assert_eq!(pg_schema_version(&pg.conn).unwrap(), 13);
+            assert_eq!(
+                pg_schema_version(&pg.conn).unwrap(),
+                CURRENT_PG_SCHEMA_VERSION
+            );
             pg.require_usable_connection().unwrap();
             pg.metadata_command_replica_state().unwrap();
             assert!(!residue.exists());
@@ -241,7 +250,10 @@ fn schema_transaction_fresh_has_one_commit_and_current_reopen_has_none() {
                         );
                     }
                     let observer = Connection::open(pg.conn.path().unwrap()).unwrap();
-                    assert_eq!(pg_schema_version(&observer).unwrap(), 13);
+                    assert_eq!(
+                        pg_schema_version(&observer).unwrap(),
+                        CURRENT_PG_SCHEMA_VERSION
+                    );
                     assert_eq!(user_objects(&observer), user_objects(&pg.conn));
                 })),
                 ..Hooks::default()

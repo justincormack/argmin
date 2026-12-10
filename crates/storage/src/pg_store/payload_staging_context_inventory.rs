@@ -5,10 +5,12 @@
 //! Current v13 slots cannot authenticate the context; the coordinated carrier
 //! switch must bind these indexes to the complete command in one transaction.
 
+use super::super::close::OrdinaryAbortTarget;
 use super::{ContextError, ContextualCommand, Input};
+use crate::metadata_command::MetadataCommandPayload;
 #[cfg(test)]
 use crate::node_runtime::pg_store::PendingShardScavengerReferencePages;
-use crate::node_runtime::pg_store::PgStore;
+use crate::node_runtime::pg_store::{MetadataCommandStartupDisposition, PgStore};
 use crate::node_runtime::traits::PgMetadataStore;
 use crate::types::ShardScavengerPayloadReference;
 use crate::{PgTopology, StoreError};
@@ -27,15 +29,74 @@ pub(in super::super::super) struct ContextPendingInventory {
 /// Minted only alongside the exact pending context in its held read snapshot.
 /// Command syntax (especially absence of a proof) cannot establish this subject.
 pub(in crate::node_runtime::pg_store) struct RetainedMixedContenderSubject {
-    _seal: (),
+    ordinary_abort: Option<OrdinaryAbortTarget>,
+}
+
+impl RetainedMixedContenderSubject {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime::pg_store) fn is_upload_part_abort(&self) -> bool {
+        self.ordinary_abort == Some(OrdinaryAbortTarget::UploadPart)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn confirms_context(
+        &self,
+        context: &ContextualCommand,
+    ) -> bool {
+        match (self.ordinary_abort, context.ordinary_stream_abort()) {
+            (Some(OrdinaryAbortTarget::UploadPart), Some(abort)) => {
+                abort.stream_create_bucket_write_reservation.is_none()
+            }
+            (Some(OrdinaryAbortTarget::StreamPut), Some(abort)) => {
+                abort.stream_create_bucket_write_reservation.is_some()
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 impl ContextualCommand {
+    fn ordinary_stream_abort(&self) -> Option<&crate::metadata_command::AbortStreamUploadCommand> {
+        let Input::Ordinary(command) = &self.input else {
+            return None;
+        };
+        match command.payload() {
+            MetadataCommandPayload::AbortStreamUpload(abort) => Some(abort),
+            _ => None,
+        }
+    }
+
+    pub(in crate::node_runtime::pg_store) fn inspect_pending_contender_subject(
+        &self,
+        pg: &PgStore,
+        terminal: MetadataCommandStartupDisposition,
+    ) -> Result<RetainedMixedContenderSubject, StoreError> {
+        if let Input::Ordinary(command) = &self.input {
+            if matches!(
+                command.payload(),
+                MetadataCommandPayload::AbortStreamUpload(_)
+            ) {
+                pg.require_usable_connection()?;
+                let target = super::super::close::inspect_pending_stream_abort(
+                    pg,
+                    &self.topology,
+                    command,
+                    terminal,
+                )
+                .map_err(|error| incomplete(&error.to_string()))?;
+                return Ok(RetainedMixedContenderSubject {
+                    ordinary_abort: Some(target),
+                });
+            }
+        }
+        self.inspect_mixed_contender_subject(pg)
+    }
+
     pub(in crate::node_runtime::pg_store) fn inspect_mixed_contender_subject(
         &self,
         pg: &PgStore,
     ) -> Result<RetainedMixedContenderSubject, StoreError> {
-        use super::super::{ResourceResponsibility as R, StagingBucketResource, StagingTarget};
+        use super::super::StagingTarget;
         pg.require_usable_connection()?;
         if pg.conn.is_autocommit() || self.id().pg_id().get() != pg.pg_id() {
             return Err(incomplete(
@@ -163,45 +224,14 @@ impl ContextualCommand {
                     .map_err(|error| incomplete(&error.to_string()))?;
             }
         }
-        if let Input::Ordinary(command) = &self.input {
-            if let crate::metadata_command::MetadataCommandPayload::AbortStreamUpload(abort) =
-                command.payload()
-            {
-                // Do not skip empty manifests: their unused window still owns
-                // the target and creation-proof responsibility.
-                let owner = load_retained_owner(
-                    pg,
-                    &self.topology,
-                    &abort.bucket,
-                    &abort.key,
-                    &abort.session_id,
-                )?;
-                let matches = match (
-                    &owner.subject.target,
-                    &abort.stream_create_bucket_write_reservation,
-                    &owner.resources.creation,
-                ) {
-                    (StagingTarget::UploadPart { .. }, None, R::ReleaseDue(_)) => true,
-                    (
-                        StagingTarget::StreamPut,
-                        Some(proof),
-                        R::Live(resource) | R::ReleaseDue(resource),
-                    ) => {
-                        StagingBucketResource::capture(proof, resource.release_pg).identity
-                            == resource.identity
-                    }
-                    _ => false,
-                };
-                if !matches
-                    || !super::super::command_follows(owner.subject.id.introduction, command.id())
-                {
-                    return Err(incomplete(
-                        "mixed abort target and creation proof differ from retained owner",
-                    ));
-                }
-            }
+        if self.ordinary_stream_abort().is_some() {
+            return Err(incomplete(
+                "ordinary abort requires its exact pending disposition",
+            ));
         }
-        Ok(RetainedMixedContenderSubject { _seal: () })
+        Ok(RetainedMixedContenderSubject {
+            ordinary_abort: None,
+        })
     }
 }
 

@@ -380,6 +380,10 @@ fn validate_placed_segment_shard_backfill_claim_epoch(
 #[allow(dead_code)] // Candidate interface; production switches with complete custody.
 #[path = "node_client/complete_pending.rs"]
 mod complete_pending;
+pub(crate) use complete_pending::AuthenticatedPeeringAbandonmentRestart;
+pub(crate) use complete_pending::AuthenticatedPeeringReceiptRemoval;
+pub(crate) use complete_pending::AuthenticatedPeeringRetirement;
+pub use complete_pending::{PeeringFinalizerConnectors, PeeringReceiptRemovalReader};
 #[path = "node_client/interface.rs"]
 mod interface;
 #[path = "node_client/local.rs"]
@@ -394,9 +398,12 @@ mod unix_object_rpc;
 mod unix_rpc;
 #[path = "node_client/unix_sessions.rs"]
 mod unix_sessions;
+#[cfg(test)]
+pub(in crate::node_runtime) use unix_sessions::ParkedPartAbortTransport;
+pub(in crate::node_runtime) use unix_sessions::ParkedPutAbortTransport;
 pub(crate) use unix_sessions::{
-    CompletePrimarySessionBorrow, MetadataCommandSessionIdentity, StreamIntroductionPendingReply,
-    UnixStorageNodeMetadataCommandSession,
+    CompletePrimaryReleaseReceipt, CompletePrimarySessionBorrow, MetadataCommandSessionIdentity,
+    StreamIntroductionPendingReply, UnixStorageNodeMetadataCommandSession,
 };
 
 use super::payload_placement::PayloadPlacementInput;
@@ -1498,7 +1505,7 @@ pub(crate) struct UnixStorageNodeClient {
     cluster_epoch: ClusterEpoch,
     endpoint: StorageRpcClientEndpoint,
     pg_topology: Option<Arc<PgTopology>>,
-    next_request_id: AtomicU64,
+    next_request_id: Arc<AtomicU64>,
     rpc_admission: Arc<UnixStorageNodeRpcAdmission>,
     rpc_auth: Option<Arc<StorageRpcClientAuthConfig>>,
 }

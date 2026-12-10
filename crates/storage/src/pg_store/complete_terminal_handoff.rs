@@ -47,11 +47,19 @@ pub(in crate::node_runtime) use retirement::{
     CompleteRetirementAttempt, CompleteRetirementSendError, TerminalSlotRetirementAuthority,
     TerminalSlotRetirementObservation,
 };
+pub(in crate::node_runtime::pg_store) use window::ParkedEmptyUploadPart;
+pub(in crate::node_runtime::pg_store) use window::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use window::RemoteDirectStagingFileWriter;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use window::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use window::TestRetainedUploadPartBody;
 pub(in crate::node_runtime) use window::{
     AllocatedStreamWindow, ConfirmedStagingWindow, RemoteStreamAllocationAttempt,
     StagingWindowHandoffFailure, StreamWindowAllocationFailure, StreamWindowAllocationPermit,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use window::{BufferedAppendRecovery, RemotePartEofStopped};
 pub(in crate::node_runtime) use window::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
@@ -66,6 +74,54 @@ pub(in crate::node_runtime) struct CompleteTerminalHandoff<'route> {
     reservation: TerminalReservationObservation,
     retained_finalizer_reservation: TerminalReservationObservation,
     retirement: TerminalSlotRetirementObservation,
+}
+
+// Preserve the exact command and terminal observations without its active
+// fanout route. This evidence does not grant reinspection or allocation.
+struct ParkedAppendTerminalEvidence {
+    sender: CompletePublicationSender,
+    work: TerminalWorkObservation,
+    slot_work: TerminalSlotWork,
+    reservation: TerminalReservationObservation,
+    retained_finalizer_reservation: TerminalReservationObservation,
+    retirement: TerminalSlotRetirementObservation,
+}
+
+impl ParkedAppendTerminalEvidence {
+    fn captured_deadline(&self) -> CapturedPublicationDeadline {
+        self.sender.captured_deadline()
+    }
+
+    fn anchor_request(
+        &self,
+    ) -> Result<
+        CompletePublicationRequest<'_>,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.sender
+            .source
+            .request(self.sender.node_id)
+            .map_err(|error| {
+                crate::node_runtime::pg_store::StagingWindowConfirmationError::Window(
+                    error.to_string(),
+                )
+            })
+    }
+
+    // Only the owning parked successor pairs this with a newly confirmed read.
+    fn into_resumed_terminal(self, route: CompleteFanoutRoute<'_>) -> CompleteTerminalHandoff<'_> {
+        CompleteTerminalHandoff {
+            owner: CompleteFanoutSender {
+                route,
+                sender: self.sender,
+            },
+            work: self.work,
+            slot_work: self.slot_work,
+            reservation: self.reservation,
+            retained_finalizer_reservation: self.retained_finalizer_reservation,
+            retirement: self.retirement,
+        }
+    }
 }
 
 #[must_use = "failed handoff retains the original fanout holder and its uncertainty"]
@@ -147,6 +203,78 @@ impl CompletePublicationSender {
 }
 
 impl<'route> CompleteFanoutSender<'route> {
+    /// Reconcile a missing reported UploadPart slot using the exact retained
+    /// command and independent applied proofs from the full admitted cohort.
+    /// Unlike publication, this never claims to have confirmed a marker.
+    pub(in crate::node_runtime::pg_store) fn into_applied_upload_part_recovery_terminal(
+        mut self,
+        primary: &UnixStorageNodeClient,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<CompleteTerminalHandoff<'route>, FanoutError> {
+        self.require_authority()?;
+        self.route.require_complete_replica_clients(replicas)?;
+        self.route.require_client(primary)?;
+        let mismatch = || StoreError::RouteCapabilitySubjectMismatch {
+            operation: "retired UploadPart requires exact reported all-member apply evidence",
+        };
+        if self.route.reported_command_id().is_none()
+            || primary.node_id() != self.route.primary()
+            || replicas.len() + 1 != self.route.nodes().count()
+        {
+            return Err(mismatch().into());
+        }
+        let PublicationSource::Inspected(evidence) = &self.sender.source else {
+            return Err(mismatch().into());
+        };
+        if !evidence
+            .pending
+            .as_ref()
+            .is_some_and(|(context, _)| context.supports_absent_reported_upload_part_retirement())
+        {
+            return Err(mismatch().into());
+        }
+        let mut hashes = None;
+        for client in std::iter::once(primary).chain(replicas.iter().copied()) {
+            self.require_authority()?;
+            let applied = client
+                .complete_applied_command_until(evidence, self.work_deadline())?
+                .hashes()
+                .ok_or_else(mismatch)?;
+            if *hashes.get_or_insert(applied) != applied {
+                return Err(mismatch().into());
+            }
+            self.sender
+                .applications
+                .insert(client.node_id(), ApplicationObservation::Applied);
+        }
+        self.require_authority()?;
+        let (work, slot_work) = terminal_work_for_handoff(&self.route, &self.sender)?;
+        if slot_work == TerminalSlotWork::AbandonedPart {
+            // All members proved exact application. The primary must now
+            // independently prove absence and still-retained source custody
+            // before the returned holder can attempt a bucket proof release.
+            let deadline = self.work_deadline();
+            let request = self
+                .sender
+                .source
+                .request(self.route.primary())
+                .map_err(|_| mismatch())?;
+            let session = self.open_primary_session(primary, deadline)?;
+            let mut held = session.borrow_complete_primary(
+                primary,
+                self.route.pg_id(),
+                self.route.epoch(),
+                deadline,
+            )?;
+            held.inspect_retired_part_cleanup(&request)?;
+            held.release_until()?;
+            self.require_authority()?;
+        }
+        Ok(CompleteTerminalHandoff::from_confirmed_owner(
+            self, work, slot_work,
+        ))
+    }
+
     pub(in crate::node_runtime) fn into_terminal(
         self,
     ) -> Result<CompleteTerminalHandoff<'route>, TerminalHandoffFailure<'route>> {
@@ -208,6 +336,25 @@ fn terminal_work_for_handoff(
 }
 
 impl<'route> CompleteTerminalHandoff<'route> {
+    fn into_parked_append_terminal(self) -> ParkedAppendTerminalEvidence {
+        let Self {
+            owner,
+            work,
+            slot_work,
+            reservation,
+            retained_finalizer_reservation,
+            retirement,
+        } = self;
+        ParkedAppendTerminalEvidence {
+            sender: owner.sender,
+            work,
+            slot_work,
+            reservation,
+            retained_finalizer_reservation,
+            retirement,
+        }
+    }
+
     // Private to this owner subtree. No fallible work after consuming the
     // confirmed owner, and no reset of its command/installation/apply history.
     fn from_confirmed_owner(
@@ -237,6 +384,12 @@ impl<'route> CompleteTerminalHandoff<'route> {
 }
 
 impl<'route> TerminalHandoffFailure<'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (Box<CompleteFanoutSender<'route>>, FanoutError) {
+        (self.owner, self.error)
+    }
+
     pub(in crate::node_runtime) fn error(&self) -> &FanoutError {
         &self.error
     }

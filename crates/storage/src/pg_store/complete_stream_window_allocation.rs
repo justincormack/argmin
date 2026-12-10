@@ -22,6 +22,17 @@ pub(in crate::node_runtime) use remote::RemoteStreamAllocationAttempt;
 
 #[path = "complete_stream_window_allocation/files.rs"]
 mod files;
+pub(in crate::node_runtime::pg_store) use files::ParkedEmptyUploadPart;
+pub(in crate::node_runtime::pg_store) use files::RemoteBoundStreamFileDispatch;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use files::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use files::TestRetainedUploadPartBody;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use files::{BufferedAppendRecovery, RemotePartEofStopped};
+pub(in crate::node_runtime::pg_store) use files::{
+    DeclinedPartParkResult, DeclinedPartSnapshotPark,
+};
 pub(in crate::node_runtime) use files::{RemoteStreamFileAttempt, StreamStagingFileWriter};
 pub(in crate::node_runtime) use files::{RemoteStreamStagingFileWriter, StreamStagingFileFailure};
 
@@ -34,8 +45,14 @@ pub(in crate::node_runtime) struct AllocatedStreamWindow<'route> {
 
 #[must_use]
 pub(in crate::node_runtime) struct StreamWindowAllocationFailure<'route> {
-    window: Box<ConfirmedStagingWindow<'route>>,
+    custody: Box<FailedAllocationCustody<'route>>,
     error: Error,
+}
+
+struct FailedAllocationCustody<'route> {
+    window: ConfirmedStagingWindow<'route>,
+    // Encoding the request is not evidence that the peer received or applied it.
+    remote_request_sha256: Option<[u8; 32]>,
 }
 
 /// Borrowed only from the consuming operation below. Both this custody permit
@@ -47,6 +64,19 @@ pub(in crate::node_runtime) struct StreamWindowAllocationPermit<'a, 'route> {
 }
 
 impl<'route> ConfirmedStagingWindow<'route> {
+    pub(in crate::node_runtime::pg_store) fn reject_allocation(
+        self,
+        error: Error,
+    ) -> StreamWindowAllocationFailure<'route> {
+        StreamWindowAllocationFailure {
+            custody: Box::new(FailedAllocationCustody {
+                window: self,
+                remote_request_sha256: None,
+            }),
+            error,
+        }
+    }
+
     pub(in crate::node_runtime) fn allocate_stream_embedded(
         self,
         section: &EmbeddedPublicationSection<'_>,
@@ -70,10 +100,7 @@ impl<'route> ConfirmedStagingWindow<'route> {
                 segment,
                 expected: expected.clone(),
             }),
-            Err(error) => Err(StreamWindowAllocationFailure {
-                window: Box::new(self),
-                error,
-            }),
+            Err(error) => Err(self.reject_allocation(error)),
         }
     }
 }
@@ -194,15 +221,21 @@ impl AllocatedStreamWindow<'_> {
 }
 
 impl StreamWindowAllocationFailure<'_> {
+    pub(in crate::node_runtime::pg_store) fn into_remote_diagnostic(
+        self,
+    ) -> (Option<[u8; 32]>, Error) {
+        (self.custody.remote_request_sha256, self.error)
+    }
+
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_installation_observation(
         &self,
     ) -> Option<ContextSubmissionObservation> {
-        self.window.installation_observation()
+        self.custody.window.installation_observation()
     }
 
     pub(in crate::node_runtime) fn id(&self) -> MetadataCommandId {
-        self.window.id()
+        self.custody.window.id()
     }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error

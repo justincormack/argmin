@@ -1750,8 +1750,60 @@ fn control_plane_raft_peer_rpc_v4_catalogue_is_exact() {
     );
 
     assert_eq!(sample, 20);
+    let predecessor = raft_test_decode_hex(include_str!("peer_v4_command_v22_state_v34.hex"));
+    let mut remaining = predecessor.as_slice();
+    let mut checked = 0;
+    while !remaining.is_empty() {
+        let (tag_and_len, tail) = remaining.split_at(5);
+        let (frame, next) = tail.split_at(u32::from_be_bytes(tag_and_len[1..].try_into().unwrap()) as usize);
+        let identity = match tag_and_len[0] {
+            18 => Some(&identity_with_topology),
+            19 => None,
+            _ => { remaining = next; continue; }
+        };
+        let error = ControlPlaneRaftPeerSnapshotRequest::decode_frame_with_identity(
+            frame, usize::MAX, usize::MAX, identity,
+        ).expect_err("peer decode must reject the old state before installation");
+        assert!(error.to_string().contains("unsupported control-plane state version 34"), "{error}");
+        checked += 1;
+        remaining = next;
+    }
+    assert_eq!(checked, 2, "both frozen snapshot request branches");
+    let predecessor = raft_test_decode_hex(include_str!("peer_v4_command_v22_state_v35.hex"));
+    assert_eq!(predecessor[0], 1, "first catalogue specimen is append");
+    let length = u32::from_be_bytes(predecessor[1..5].try_into().unwrap()) as usize;
+    let error = ControlPlaneRaftPeerRpcRequest::decode_frame_for_peer(
+        &predecessor[5..5 + length],
+        &identity_with_topology,
+    ).expect_err("V22 command embedded in a peer append must be rejected");
+    assert!(error.to_string().contains("unsupported control-plane command version 22"), "{error}");
     let frozen = raft_test_decode_hex(include_str!("peer_v4_command_v20_state_v32.hex"));
-    assert_eq!(aggregate, crate::tests::frozen_hex_fixture(include_str!("peer_v4_command_v21_state_v33.hex")));
+    let predecessor = raft_test_decode_hex(include_str!("peer_v4_command_v23_state_v35.hex"));
+    assert_eq!(predecessor[0], 1, "first catalogue specimen is append");
+    let length = u32::from_be_bytes(predecessor[1..5].try_into().unwrap()) as usize;
+    let error = ControlPlaneRaftPeerRpcRequest::decode_frame_for_peer(
+        &predecessor[5..5 + length], &identity_with_topology,
+    ).unwrap_err();
+    assert!(error.to_string().contains("unsupported control-plane command version 23"), "{error}");
+    let mut remaining = predecessor.as_slice();
+    let mut checked = 0;
+    while !remaining.is_empty() {
+        let (prefix, tail) = remaining.split_at(5);
+        let (frame, next) = tail.split_at(u32::from_be_bytes(prefix[1..].try_into().unwrap()) as usize);
+        remaining = next;
+        let identity = match prefix[0] {
+            18 => Some(&identity_with_topology),
+            19 => None,
+            _ => continue,
+        };
+        let error = ControlPlaneRaftPeerSnapshotRequest::decode_frame_with_identity(
+            frame, usize::MAX, usize::MAX, identity,
+        ).unwrap_err();
+        assert!(error.to_string().contains("unsupported control-plane state version 35"), "{error}");
+        checked += 1;
+    }
+    assert_eq!(checked, 2, "both V35 snapshot branches must be rejected");
+    assert_eq!(aggregate, crate::tests::frozen_hex_fixture(include_str!("peer_v4_command_v24_state_v36.hex")));
     assert_eq!(
         (
             frozen.len(),
@@ -2430,7 +2482,7 @@ fn control_plane_raft_peer_server_poison_after_validation_prevents_dispatch() {
 
 #[test]
 fn control_plane_raft_peer_server_rejects_resigned_auth_versions_before_dispatch() {
-    for auth_version in [0_u16, 2] {
+    for auth_version in [0_u16, 1, 3] {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

@@ -197,7 +197,7 @@ Closed enum values are:
 - `endpoints.protocol`: `raft-peer`, `control-plane`,
   `authority-clock-recovery`, `storage-rpc`
 - `auth_credentials.principal`: `raft-peer`, `storage-node`, `frontend`,
-  `admin`, `maintenance`
+  `admin`, `maintenance`, `peering-receipt-reader`, `peering-finalizer-release`
 
 Scalar sections use these fields:
 
@@ -222,7 +222,7 @@ Array records use these fields:
 | `[[endpoints]]` | `id`, `owner_process_id`, `protocol`, `priority`, `listen`, `advertise`, `transport_profile_id` | `tls_identity_id`, `tls_trust_bundle_id`, and `tls_server_name` together for TCP; all omitted for Unix |
 | `[[tls_identities]]` | `id`, `certificate_ref`, `private_key_ref` | none |
 | `[[tls_trust_bundles]]` | `id`, `ca_bundle_ref` | none |
-| `[[auth_credentials]]` | `principal`, `credential_id`, `credential_version`, `use_for_signing`, `accept_from_ms`, `secret_ref` | `node_id` for Raft/storage nodes or `instance_id` for frontend/admin/maintenance; optional `accept_until_ms` |
+| `[[auth_credentials]]` | `principal`, `credential_id`, `credential_version`, `use_for_signing`, `accept_from_ms`, `secret_ref` | `node_id` for Raft/storage nodes or `instance_id` for frontend/admin/maintenance; neither for the two Peering service principals; optional `accept_until_ms` |
 
 Within a complete manifest, numeric Raft and storage node IDs are opaque
 unsigned values. Zero is valid, and IDs need not be one-based, contiguous, or
@@ -356,6 +356,35 @@ They cannot raise hard allocation ceilings or describe a frame too small for
 the configured maximum request, Raft append batch, membership, or snapshot.
 
 ### Secret and TLS references
+
+The optional `peering-receipt-reader` credential is only for replicated
+deployments. It is loaded by Raft authorities and storage RPC listeners, not
+by frontends. If present, exactly one signing credential for the service
+must be active at startup; deploy its secret to the participating authority
+and storage processes. The authority uses the manifest's canonical storage
+RPC endpoints. A provisioned storage RPC listener can answer authenticated,
+read-only receipt and Peering restart inspection, including confirmation of
+an exact already-installed successor. Restart inspection also requires a
+matching full runtime-map projection; successor confirmation requires its
+Raft read-index term to match as well. Raft heartbeat refreshes for a
+locally nominated historical Peering reporter install that term evidence.
+A managed storage node
+with both the credential and its configured authenticated control-plane
+client also runs bounded local receipt retirement with its refresh service. Provisioned
+Raft authorities likewise run a bounded ledger pass and a separate
+read-only restart scan when serving. Neither scan selects retained
+UploadPart writes.
+
+The optional `peering-finalizer-release` credential is also limited to
+replicated deployments. Use a distinct secret from the receipt reader and
+other service credentials. Exactly one signing credential for the service
+must be active at startup when configured. The Raft authority prepares a
+directory of canonical storage RPC endpoints. The recovery candidate binds
+each operation to the serving epoch selected by Raft without changing the
+configured endpoint or signing domain. Storage RPC listeners load the
+verifier credential. Frontends do not
+load it. Provisioning does not enable finalizer mutation RPCs or start a
+retained UploadPart worker.
 
 Version 1 accepts only absolute file references:
 

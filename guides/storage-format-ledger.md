@@ -125,6 +125,745 @@ not metadata commands. The concatenated decoded frames are 386 bytes,
 SHA-256 `f7c603b73905fe5719d2750dabe821cadeb3012e7a8d2d7f0cabe35ed02c58c7`.
 Generic pending frames and earlier corpora are unchanged.
 
+### Candidate reported UploadPart abort inspection
+
+RPC V37 kind **203** (`StagingReportedPartAbortInspect`) is a frontend-only,
+test-selected read. The 90-byte V1 request appends the exact complete-command
+SHA-256 to the existing V1 node/PG/epoch/deadline/topology tuple. A successful
+38-byte reply is `RPAI`, little-endian version 1 and SHA-256 of the whole
+request. Success means the requested command still occupies the slot and the
+receiver validated ordinary UploadPart owner custody in its pending snapshot.
+Neither a generic pending reply nor a proof-free PUT abort can supply this
+confirmation. The operation cannot inspect or certify an already-retired slot.
+
+`storage_rpc/testdata/reported_part_abort_inspection_rpc_v37_v1.hex` pins the
+exact request and success frames, 238 decoded bytes, aggregate SHA-256
+`3ba246c1f8792ef156d703bed005871faafe39dfc6c0a0e35e04611ecbd81012`.
+No predecessor frame, durable format or RPC envelope grammar changed.
+
+### Candidate retired UploadPart cleanup custody inspection
+
+RPC V37 kind **204** (`StagingRetiredPartCleanupInspect`) reuses the
+`RTIR` V1 request and `RTOK` V1 response bodies on a distinct authenticated
+frontend-only read operation. Success confirms the exact applied source-bound
+cleanup, an empty pending slot and indexes, and its retained finalizer custody
+in the held primary section. It is not a slot-removal or release receipt. The
+existing mutating retirement kind and its predecessors remain unchanged.
+
+`storage_rpc/testdata/retired_part_cleanup_inspection_rpc_v37_v1.hex` pins
+the request and success frames, 305 decoded bytes, aggregate SHA-256
+`97d7cf1a2e96d0ea1b03ced7c79589e54b5c6245533d537c8c3c0ec955848bbb`.
+These are framing specimens; the source-bound eligibility checks are exercised
+separately against real persisted commands and owners.
+
+### Candidate Peering UploadPart abandonment inspection
+
+RPC V37 kind **205** (`StagingPeeringAbandonmentInspect`) selects independent
+preflight V1 framing: old replica prefix, nested APCQ V1 destination route and
+exact source bytes. Success is a V1 confirmation bound by SHA-256 to the whole
+request. It does not certify nomination, install a successor, or alter metadata
+state. The operation uses frontend authentication and candidate selection only.
+
+`storage_rpc/testdata/peering_abandonment_inspection_rpc_v37_v1.hex` pins the
+request and success frames, 267 decoded bytes, aggregate SHA-256
+`466086b7ac780817efbc670d9cec5f9e7b402284b8a748958f3da7fd7f6b873d`.
+The specimen's source is opaque framing data; the Unix/TLS regression uses an
+actual retained finalizer. No predecessor bytes or outer framing changed.
+
+The separate candidate restart observation uses **PBRQ/PBRR V1**. Its
+request binds the later route and absolute cutoff to the earlier pending
+command's epoch, index, CRC64, and SHA-256. Its response binds the canonical
+request with SHA-256 and distinguishes no pending evidence, original source
+pending, and an installed, publication-started, or applied successor. A
+successor carries its own exact identity and the versioned replica prefix.
+These are payloads only: no message kind, frame version, or durable format
+has changed, and decoding does not authenticate a speaker or grant authority.
+
+`storage_rpc/testdata/peering_abandonment_restart_payload_v1.hex` pins the
+request and all five replies as six standalone payloads, 585 decoded bytes,
+aggregate SHA-256
+`3e319b839a76d10a23b873dbd9e448c35a61885917e0ba9a143e24a2b91539bd`.
+The specimen uses settled-prefix request V1 and metadata proof carriers
+log-hash V1 and canonical state digest V10.
+
+The applied observation must be anchored at index one with the hash
+derived from the request PG and destination epoch, genesis predecessor,
+and successor checksum. The last payload in the original specimen had an
+arbitrary hash and remains frozen as rejection evidence. The corrected
+`storage_rpc/testdata/peering_abandonment_restart_applied_payload_v1.hex`
+appends the valid 129-byte reply, SHA-256
+`9319e741ba5458f50e7638ff2610c58ce6ac9be510d1ae2dda48136b5636cb64`.
+This tightens validation of the candidate V1 payload without changing the
+grammar or any activated transport.
+
+RPC V37 kind **206** (`StagingPeeringAbandonmentRestartInspect`) selects
+PBRQ/PBRR V1 for authenticated frontends and the dedicated Peering
+receipt reader. Outside the test selector, the storage node must be
+provisioned with the receipt-reader credential and have an installed,
+process-bound full map matching the reported source and successor cohort.
+This read grants no mutation authority. Existing kind 205 remains
+unchanged. The independent
+`storage_rpc/testdata/peering_abandonment_restart_rpc_v37_v1.hex` fixture
+pins one request frame, all five success frames, and a work-budget
+exhaustion error frame: 1,035 decoded bytes, aggregate SHA-256
+`e5288878125172eb2c8f211788d6bd61ef49a80cf57cc91225194267d007c85c`.
+No outer or durable format version changes; disabled nodes return
+UnsupportedOperation.
+
+### Candidate Peering successor handoff payloads — 2026-12-08
+
+**PSHQ/PSHR V1** is the standalone payload for handing an already-installed
+successor back to the selected storage primary. It binds the exact PBRQ
+V1 route and historical source, authority incarnation and Raft term,
+target process, ordered cohort digest, successor identity, prefix, phase,
+and original absolute cutoff. A confirmation hashes the entire request
+and can be encoded only for an exact matching successor report. A hash
+match is not authentication and does not admit effects.
+
+`storage_rpc/testdata/peering_successor_handoff_payload_v1.hex` freezes
+the request/confirmation pair for each of the three phases (957 decoded
+bytes, aggregate SHA-256
+`9439e5121be0500607882f56c8c47d16b95f58eecc36020331341917ede6cd54`).
+The nested proof uses log-hash V1 and canonical state digest V10. No
+outer RPC kind, wire dispatch or durable format was introduced by the
+standalone payload slice.
+
+V37 kind **211** (`StagingPeeringSuccessorHandoff`) carries those unchanged
+payloads. Only the dedicated Peering authority credential is allowed.
+The receiver requires a process-bound full map with the same Raft
+read-index term, authority incarnation and ordered cohort, then compares
+fresh durable evidence. This is read-only confirmation, not recovery apply.
+`storage_rpc/testdata/peering_successor_handoff_rpc_v37_v1.hex` freezes the
+six corresponding frames (1,287 decoded bytes, aggregate SHA-256
+`49bb0f1539dad37bba68c0ecf17bf5ded8e86f191a3c29b4c6248262eb42c694`).
+No prior frame grammar or durable format changed.
+
+### Candidate Peering replica delivery payloads — 2026-12-06
+
+**PDRQ/PDRR V1** separates replica delivery from source preflight and restart
+discovery. The request carries the recipient route and signed selection's
+portable cutoff, primary, authority incarnation, cohort digest, historical
+tip and command identity, and exactly one complete successor (CRC64 and
+SHA-256). Its context carries the original finalizer; the request does not
+repeat that body. A confirmation carries the SHA-256 of the exact request
+and the applied replica prefix at index one, with the expected log hash
+derived from the request PG, destination epoch and successor checksum.
+These checks bind a reply; they do not authenticate a peer or admit apply.
+
+`storage_rpc/testdata/peering_replica_delivery_payload_v1.hex` freezes the
+standalone request and reply (301 decoded bytes, aggregate SHA-256
+`ca6de71008919be1a7f94574afe4f3d31cf5f8a467244583caefa3024f091450`).
+The framing specimen uses opaque successor bytes, settled-prefix request
+V1, and proof carriers log-hash V1 and canonical state digest V10. The
+separate owner canary serializes a real source-bearing successor. No
+message kind, outer frame, or durable format changed in that slice.
+
+The test-only receiver now assigns V37 kind **207**
+(`StagingPeeringReplicaDelivery`) to those payloads. It requires a storage
+credential with the selected primary's current process incarnation. The
+connection is one-shot; the reply envelope sets reuse to false. The frame
+test appends the unchanged frozen payloads to independently pinned request
+and reply headers and the literal success envelope. Together those two
+frames are 411 decoded bytes, aggregate SHA-256
+`25f29009103f2deaa1e02301bc5b6debaaf59f0ecf442591b39a734b498baf2e`.
+No previously assigned kind, outer frame version, or durable format changed.
+
+V37 kind **208** (`StagingPeeringReplicaProgress`) uses
+**PPRQ/PPRR V1**. It shares the request fields and bounds of delivery,
+but separate request and reply magic prevent cross-dispatch. The reply
+binds the complete request by SHA-256 and carries either the exact old
+prefix or the applied destination prefix. As with kind 207, a one-shot
+connection requires the installed primary's current storage credential.
+The ordinary receiver requires the installed full-map projection to carry a
+Raft ReadIndex term and one read-only PG snapshot; it issues no write
+authority. Kind 207 remains test-only. No envelope or payload bytes changed.
+`storage_rpc/testdata/peering_replica_progress_payload_v1.hex` freezes one
+request and both reply forms (375 decoded bytes, aggregate SHA-256
+`613eb78514d2e7d53f885df5e8482f59c17b3cfe040a965687c5d2c9531f0191`).
+The frame test also pins all three V37 headers and the two one-shot
+success envelopes. Kind 207 and its fixtures are unchanged.
+
+### Test-only applied Peering cohort confirmation
+
+V37 kind **212** (`StagingPeeringAppliedCohort`) reuses the Applied
+`PSHQ/PSHR` V1 pair. The authenticated operation distinguishes it from kind
+211: a kind 212 response also requires a successful read of every replica
+in the ordered cohort. Neither reply is authority to mutate a PG. The
+candidate is control-plane-service-only and rejects non-Applied requests.
+`storage_rpc/testdata/peering_applied_cohort_rpc_v37_v1.hex` pins the two
+outer frames (429 decoded bytes, aggregate SHA-256
+`0db4cdd392c8ee82f18e3cfe6959daffd7d8890c750b46fbe8f3a05378c6ad90`).
+Kind 211, the payload versions, and the production frame version are unchanged.
+
+### Test-only Peering finalizer preparation
+
+V37 kind **213** (`StagingPeeringFinalizerPrepare`) carries the bounded
+`PFRQ/PFRR` V1 pair. It is control-plane-service-only and still requires the
+candidate receiver selector. The authenticated kind distinguishes it from
+the advisory handoffs at 211 and 212. A successful response follows exact
+Applied cohort inspection but authorizes neither release nor retirement.
+`storage_rpc/testdata/peering_finalizer_preparation_rpc_v37_v1.hex` pins the
+request frame and success response frame (624 decoded bytes, aggregate SHA-256
+`097cfc6b6c521de8a61af7917e1a26c56a43905ebe6b6d963b1aef3256696c28`).
+The previous payload fixtures and production frame version are unchanged.
+
+### Candidate Peering finalizer release payload
+
+`PFLQ/PFLR` V1 is test-only. The request
+wraps the canonical `PFRQ/PFRR` V1 pair, retaining the original term, nonce,
+cutoff, and exact proof and bucket identity. The confirmation carries
+SHA-256 of the entire release request and has its own magic and version.
+It is correlation evidence only: these codecs confer no authentication or
+release authority. `storage_rpc/testdata/peering_finalizer_release_v1.hex`
+pins both payloads (558 decoded bytes, aggregate SHA-256
+`4c0d3d7a41ddc91fc0e95f6be83dec5d2abf8a5f665c4b9d63cd36a78f325485`).
+
+Test-only V37 kind **214** (`StagingPeeringFinalizerRelease`) carries these
+payloads under the distinct V1 `PeeringFinalizerRelease` service tag **7**.
+The principal bytes are `06 07`; the V1 production catalogue does not contain
+this tag. V2 now recognizes the principal without activating the candidate RPC.
+The credential cannot prepare or call legacy ProofRelease, and the
+advisory authority credential cannot use kind 214.
+`storage_rpc/testdata/peering_finalizer_release_rpc_v37_v1.hex` pins both
+frames (668 decoded bytes, aggregate SHA-256
+`69a53aa621a93f070303989527195a3553483b2961424d9337257ee9e36404c7`).
+The candidate carrier did not by itself advance either outer version.
+
+### Authentication-envelope V1 predecessor bytes
+
+`control_plane/testdata/auth_envelope_v1_catalogue.hex` preserves the original
+27 signed V1 envelopes, including their authenticators. The 4,093-byte
+aggregate retains SHA-256
+`d98b0d064e3d8c3544b338ab0dda0c6967b4353d5df9ab6eaefe484001c5c975`.
+`control_plane/testdata/runtime_map_status_cp_rpc_v14_v15_v16_v18_v19_auth_v1.hex`
+preserves all ten signed request/response frames covered by the existing
+composite test (1,860 bytes, SHA-256
+`36d5148ebcc270b0e1c145ca0fb162898c9f0eb863c0795696854be4a4c10a5a`).
+These files are immutable across the next
+authentication version advance, including when an outer RPC version stays
+unchanged. Existing V20/V21 Peering composites remain separate exact fixtures.
+
+### Authentication-envelope V2
+
+V2 adds the dedicated Peering finalizer service tag 7 to the production
+principal and target grammar. The signed header and authenticator layout are
+unchanged. `auth_envelope_v2_catalogue.hex` in `control_plane/testdata/` pins
+29 frames (4,382 bytes, SHA-256
+`e158e8bb2924f1058f8745f94799f677e15ad319ea2ebbd285b828bf1a5d0015`).
+The separate `*_auth_v2*.hex` composites in that directory pin RuntimeMapStatus,
+Peering selection, retirement acknowledgement, and both marker lookups.
+Their predecessors remain byte-for-byte unchanged.
+
+Control-plane, Raft peer, and storage-node listeners reject correctly signed
+V1 frames before dispatch. There is no mixed V1/V2 interoperability or
+fallback. The transport and payload versions did not change for this
+independently framed envelope advance. The dedicated finalizer's mutation
+RPCs and managed credential provisioning are still gated.
+
+### Signed V37 Peering finalizer predecessors
+
+`storage_rpc/testdata/peering_finalizer_rpc_v37_auth_v2_transport_v1.hex`
+freezes six complete authenticated records: a request, success response,
+and stale-route response for each of kinds 214 and 215. It includes the
+V37 inner frame, V2 authentication envelope, transcript binding, and V1
+authenticated transport prefix. The aggregate is 2,953 bytes, SHA-256
+`9890ef2fadae458295dc85b489b33368d4e3b369cb3b0bc94c9e9db91f053d72`.
+This is candidate-only evidence, not production dispatch admission. Keep
+these bytes along with the inner frame specimens when the frame version
+advances.
+
+### Storage-node RPC frame V38
+
+V38 adds kinds 214 (finalizer release) and 215 (finalizer retirement) to the
+production frame reader and gives each its exact candidate request cap.
+This is framing only: production authentication admits neither operation,
+and the production handler does not dispatch either effect. The candidate
+payloads remain V1; the shared authentication envelope remains V2.
+
+The current frame catalogue appends V38 composites alongside the existing
+V37 files. The reader rejects the frozen V37 outer-frame corpus and inline
+predecessor specimens before interpreting their kinds or payloads. Signed
+V37 finalizer composites also remain rejection evidence. The V38 composite
+`peering_finalizer_rpc_v38_auth_v2_transport_v1.hex` keeps the existing
+authentication and transport grammars (2,953 bytes, SHA-256
+`9bec3ae6adf386e70836ac867344873cf4f749cc7a8b48696807700e5f203f49`).
+There is no V37 reader or mixed-version mode.
+
+### Candidate Peering finalizer retirement payload
+
+`PFTQ/PFTR` V1 is test-only and has no assigned RPC message kind. The
+request carries the original preparation, exact historical bucket target,
+and SHA-256 of the confirmed PFLQ—not the proof bytes. A receiver with the
+exact durable proof can reconstruct and check that digest. PFTR separately
+binds the entire retirement request. The codec itself proves neither
+authentication nor retirement. The frozen pair,
+`storage_rpc/testdata/peering_finalizer_retirement_v1.hex`, is 395 decoded
+bytes, aggregate SHA-256
+`f6e6fdf1f55666c8d1949d33494c0f97cfd672201ef2f7c431e1c494f6e385e1`.
+
+Test-only storage RPC V37 kind 215 carries the unchanged PFTQ/PFTR V1 pair.
+Only the dedicated Peering finalizer service credential can use it; the
+receipt reader and ordinary client roles cannot. Neither the frame grammar
+nor the release kind (214) changes. The frozen request and success-response
+frames in `storage_rpc/testdata/peering_finalizer_retirement_rpc_v37_v1.hex`
+are 505 decoded bytes with SHA-256
+`1d57658ea0398e1cfe6eafb7cfe16858dc18af04cc68db544ec820c8661f7869`.
+
+### PG schema V17: request-bound Peering retirement receipt
+
+V17 adds nullable, length-checked `retirement_request_sha256` to the existing
+local Peering retirement singleton. NULL identifies a local receipt; a bound
+receipt carries the SHA-256 of the complete canonical PFTQ. The candidate
+writer inserts the binding in the slot-deletion transaction; exact retries
+must match the binding as well as the complete command and applied prefix.
+This table remains outside canonical state and checkpoint transfer. No extra
+durability commit, command or wire format is added; remote dispatch is gated.
+
+`pg_store/schema_manifests/pg_schema_v17.catalogue` freezes all 107 objects
+(62,374 bytes, SHA-256
+`12e1ea8b67458c9163ade95b935414fc861ab0b7389208f24f6a26865490efdf`).
+V16 remains immutable predecessor rejection evidence.
+
+### PG schema V16: exact Peering marker deletion receipt
+
+V16 adds one nullable, length-checked `prune_command_sha256` column to
+the existing local removal singleton. NULL denotes an active removal
+marker; completing its deletion replaces that phase with the exact
+prune digest in the same row and transaction. Old marker readers and
+receipt-removal retries do not accept the completed phase. The
+completion receipt authorizes exact local retry, not deletion based on
+absence, and still occupies the singleton until final retirement. No
+new file, table, command, checkpoint, transfer, or RPC grammar is added.
+The mutation is test-gated.
+
+`pg_store/schema_manifests/pg_schema_v16.catalogue` freezes all 107
+objects (62,254 bytes, SHA-256
+`941fdef6df0dec4d980b5130c5c088090dc0df4d6ce90dc6477323b547544b40`).
+The V15 catalogue remains immutable predecessor evidence.
+
+### PG schema V15: durable Peering receipt removal
+
+V15 adds the STRICT, singleton `metadata_command_peering_retirement_removals`
+table. A local receipt carries the maintenance pin until the same SQLite
+transaction copies its exact identity into the removal table and deletes the
+receipt. The removal record contains the same source and successor command
+identities and the unchanged versioned applied-prefix bytes. An exact retry
+checks all fields and requires no coexisting live receipt; absence, a crossed
+record, or a recreated receipt is not success. The record does not pin local
+history and is not included in canonical state or checkpoint transfer.
+
+`pg_store/schema_manifests/pg_schema_v15.catalogue` freezes all 107 objects
+(62,149 bytes, SHA-256
+`6f2daa344dbf4d95b0ef43ea65f50a761b46e0cc22c19c8de1cd9f557dd66fa9`).
+V14 remains immutable rejection evidence. No command, checkpoint, RPC, or
+canonical digest format advances.
+
+The V37 inspection kind **210** reads only the durable
+removal marker. `PRMQ` V1 (234 bytes) carries the reporter/PG/topology and
+absolute cutoff, exact source identity, reporting process incarnation, fresh
+16-byte attempt ID, exact successor and versioned prefix. Positive-only
+`PRMR` V1 (38 bytes) binds the full request by SHA-256. The authenticated
+storage transport covers the exchange; decoding alone is not evidence.
+The operation permits only a separately provisioned control-plane
+service principal. Its reader has no other storage-RPC permissions; the
+existing authentication envelope and operation binding are unchanged.
+`peering_receipt_removal_rpc_v37_v1.hex` freezes both frames (382 bytes,
+SHA-256 `8665548848c0cf2feaa7cd0ee0803731e47b7c608696fc397e14a38db29176df`).
+V2 uses the same widths with a strictly later access epoch in the route
+header; the successor and its proof retain the original epoch. Replies
+carry the request version and hash the complete request, including both
+epochs. `peering_receipt_removal_rpc_v37_v2.hex` freezes both frames (382 bytes,
+SHA-256 `05ba45c172364ce13b149db90e426d21e4793d8f0af6b2f27d3a11f7e67309f8`).
+V3 asks for the completed deletion receipt, not the active marker. The
+access epoch may equal or exceed the successor epoch; the 266-byte request
+appends the exact committed prune-command SHA-256. The 38-byte reply binds
+that digest and the rest of the request by SHA-256. V1/V2 still reject
+completed receipts and V3 rejects an active marker or an absent receipt.
+`peering_receipt_removal_rpc_v37_v3.hex` freezes both frames (414 bytes,
+SHA-256 `324cb7d583ee21d9b605b6fb84c2cad8f651a65368923afb5e1c53cfc4357893`).
+The existing kind 209 and its exact fixtures are unchanged.
+
+The receiver now serves the already reserved kind 210 in ordinary dispatch
+when the receipt-reader credential is provisioned. It does not require the
+candidate write selector. There is no change to the pinned V37 frame, the
+V1–V3 request/reply bytes, or the authentication envelope. The authority
+can qualify individual read-only observations and consume each exact
+observation once for prune or completion. Provisioned managed storage nodes
+resume local receipt work periodically; provisioned Raft authorities
+periodically select the corresponding ledger transitions.
+
+The test-gated authority retirement trial has an inner `CPTC` V1
+completion input (256 bytes). It binds the exact receipt and prune
+digest plus the authority, access epoch, reporter process and endpoint,
+acceptance time and cutoff. Its magic is distinct from `CPTP` V1 so
+completion cannot decode as prune authorization.
+`peering_retirement_completion_input_v1.hex` freezes the inner input
+(SHA-256 `df7fb0ef662417994da44a049510b967229716f6399dd383b34eb54967828d9f`).
+The trial input is retained unchanged inside the V24 Raft command.
+
+The separately gated `CPTX` V1 candidate snapshot pairs the complete
+framed V35 snapshot (snapshot V1) with a `CPTL` V1 terminal ledger.
+Two big-endian u32 lengths delimit the nested carriers; a SHA-256 digest
+covers all preceding bytes. `CPTL` contains independent, sorted floor
+and receipt tables. A 12-byte PG floor binds a PG and inclusive retired
+source epoch. A 210-byte receipt binds the receipt subject, exact prune
+digest, and exact completion input digest. The restore path checks the
+count, topology and epoch bounds, retained reports and live authority.
+The ordinary Raft snapshot decoder still rejects `CPTX`.
+`peering_terminal_cptx_v1_state_v35_cptl_v1.hex` freezes one exact
+nonempty composite (739 bytes; SHA-256
+`21bc821742613588308010536842c092c32e58494a92e9d23d2fd2eb4c424331`).
+
+The V36 snapshot instead embeds that same `CPTL` V1 ledger
+in the canonical `peering_terminal_retirements` field. Empty ledgers
+omit the field. The ordinary snapshot envelope remains V1. The
+reader uses the ordinary canonical parser and validates the terminal
+fence before pruning route history. Current readers reject V35; only
+the historical CPTX fixture parser still checks the nested V35 grammar.
+`state_v36_cptl_v1_snapshot_v1_terminal_candidate.hex` freezes the
+nonempty candidate (959 bytes; SHA-256
+`d483e9de13a2d1cf04b5e90d101127977a5aa687762e47ee91b41aac8ce004e9`).
+
+### PG schema V14: local Peering retirement evidence
+
+V14 adds one STRICT, singleton `metadata_command_peering_retirements`
+table per PG. The test-gated writer inserts the exact reporting node,
+historical source identity, index-one destination successor identity
+(including both SHA-256 digests), and the 34-byte versioned applied
+prefix in the same transaction as deleting the marked slot. The receipt
+is local coordination state, not a canonical metadata row or a
+checkpoint-transfer payload. No additional durability commit, command,
+or RPC is introduced. While the receipt exists, its PG's checkpoint
+recording and pruning, log compaction, and transfer initialization,
+replacement or adoption are blocked in their existing transactions.
+The pin also prevents new command admission or prefix advancement;
+an exact read-only contextual replay remains valid.
+Authority history retention now uses the historical pending report before
+acknowledgement and the acknowledgement ledger afterward. The ledger pins
+the exact source and successor PG routes; loading a snapshot restores
+those roots before pruning. This does not change the carrier layout.
+An acknowledged successor's epoch exit records its ordered PG route
+even if the route is unchanged. Restore requires that explicit entry
+for a historical successor; a newer route with the same member set
+and primary cannot stand in for it.
+Production reporting and acknowledgement-driven receipt removal remain gated.
+
+`pg_store/schema_manifests/pg_schema_v14.catalogue` freezes all 106
+catalogue objects (61,273 bytes, SHA-256
+`c4df419259995154694838060680b89973f63050efcce2b3da5a6e1f01bda36f`).
+V13 remains frozen and is rejected as a predecessor; no implicit
+migration is supplied.
+
+The test-only V37 retirement inspection uses kind **209** and
+`PTRQ/PTRR` V1. The 120-byte query binds the destination route and
+historical source. The 128-byte positive reply binds that exact query
+by SHA-256 and carries the exact destination successor and applied
+prefix. Missing or conflicting evidence yields an error, never a
+success variant. `storage_rpc/testdata/peering_retirement_payload_v1.hex`
+freezes both payloads (248 decoded bytes, aggregate SHA-256
+`def8dc16b40aaa035bd1c9ef6fda48894585cc62a1d4a3bb719c2a0cdd417636`);
+the frame test independently pins the two V37 headers. Kind 206
+restart discovery and its earlier absence/rejection evidence are unchanged.
+
+### Peering acknowledgement carriers and state V34
+
+The test-only CPTS V3 retirement-phase candidate keeps the V2 header
+and row identity, changes the inner version, and appends one phase byte
+per row: 1 for an acknowledgement; 2 for exact marker-deletion authority.
+The same one-row-per-PG bound applies across both phases. The V34
+snapshot path does not write or accept CPTS V3. The independent
+`peering_retirement_phased_ledgers_v3.hex` corpus freezes the empty,
+acknowledged, deletion-authorized, and mixed ledgers (916 binary bytes,
+SHA-256 `798427e47e7689c20ad06940faa9fc0f6c24d1a97f4ba9e3ffae4fd0d09e838d`).
+CPTS V4 appends a 32-byte slot to each V3 row. An acknowledged row must
+leave it zero, and a deletion-authorized row carries SHA-256 of the
+entire canonical CPTP command that changed its phase. The V4 candidate
+reader rejects V3, which cannot establish exact replay identity. The
+append-only `peering_retirement_phased_ledgers_v4.hex` corpus freezes the
+same four shapes (1,044 binary bytes, SHA-256
+`49c87c1e45b3f2198ab4bef694b37ec29d0c9bb23680fb454d029ca5959beca4`).
+State V34 keeps CPTS V2; state V35 selects CPTS V4.
+
+The test-only CPTP V1 prune replay input binds the complete receipt, a
+domain-separated SHA-256 of the V2 acknowledgement row (including its
+ordered-cohort digest), current access epoch and authority, reporter
+incarnation and endpoint digest, and the accepted time and immutable
+cutoff. `peering_retirement_prune_input_v1.hex` freezes all 256 bytes
+(SHA-256 `27fe50ec0215d4e079e91f4b7d154e500d58bfe400afdaf957db2cf3aeb054d9`).
+CPTP V1 is carried by V23 command tag 19; bare CPTP bytes are not a
+framed command and decoded log data is not proposal authority.
+
+`CPTA` V1 is a fixed 216-byte command payload carrying the retirement
+identity and the authority observation, acceptance and upper cutoff times.
+`CPTS` V2 is the state V34 snapshot ledger: a fixed header and one
+218-byte row per acknowledged PG in ascending PG order. Each 186-byte
+identity binds the reporter, exact source and successor, versioned
+applied prefix, authority incarnation and ordered process-cohort digest.
+V2 appends a 32-byte SHA-256 of the domain
+`argmin-peering-retirement-successor-order-v1\0` followed by the
+big-endian u32 node IDs in acknowledged order. Apply derives it after
+validating the command's process-cohort digest. Restore compares it
+with the retained successor route, without needing historical process
+incarnations, endpoints, or primary-selection leases. It requires the
+reporter to belong to the retained cohort, not to be first in its order;
+replicated apply checks the actual primary selection. V1 lacks the order
+proof and is rejected. The ledger reader requires a known PG and reporter,
+consistent epoch and incarnation, and rejects coexistence with the exact
+acknowledged anchor.
+State V34 writes a nonempty ledger as one lowercase-hex field after the
+PG records. An empty ledger is represented only by field absence. The
+reader caps the field at one row per configured PG before hex decoding.
+The candidate acknowledgement read uses `PTCQ` V1 (184 bytes) and `PTCR`
+V1 (38 bytes). Both use a four-byte marker and big-endian u16 version.
+The query carries a 16-byte attempt ID, u64 process incarnation, u64 absolute
+cutoff, and the 146-byte receipt subject (PG, reporter, source, successor and
+prefix). A positive confirmation carries SHA-256 of the complete query. The
+inner fixtures pin both byte sequences. Control-plane RPC V21 carries this
+exchange under kind 21 (diagnostics metric tag 19), with a 4 KiB envelope cap
+before allocation. The existing authentication envelope binds the outer
+kind, cluster and storage reporter. The linearized read requires the
+reporter's current process incarnation. No storage mutation is authorized.
+
+`rpc_v21_canonical_v10_aggregate.hex` is 15,635 bytes, SHA-256
+`4b156e77c8e9888fbd5a0797595b8fcf20391b926a3a42a427049780c5adc205`.
+`peering_retirement_ack_cp_rpc_v21_auth_v1_payload_v1_state_v10.hex`
+pins the signed request, positive reply and rejection in 830 bytes, SHA-256
+`7d9f46f776eebd13c42e1f9bf33b3823543b06050b92ffcce8ec83faf001fc12`.
+The V20 catalogue and signed selection composite remain immutable, and
+the V21 reader rejects V20 frames before payload reservation.
+
+`ARGCPCMD` V22 selects `CPTA` V1 as fixed-width tag 18. Replicated
+apply validates the current anchor, prefix, cohort and captured time before
+recording an acknowledgement. Wire decoding is not live proposal
+authorization. Live submission and receipt pruning are not enabled.
+
+`control_plane/testdata/peering_retirement_acknowledgement_carriers_v1.hex`
+freezes the current command and the predecessor empty, single-row and
+two-row V1 ledgers (804 decoded
+bytes, aggregate SHA-256
+`bb75f19e20db2347c33356f240a57b9af240fc4d75d6774b5e18a662bbbacf57`).
+`control_plane/testdata/peering_retirement_acknowledgement_ledgers_v2.hex`
+freezes the current three ledger forms (684 decoded bytes, SHA-256
+`5557e05b9dd4c142fe60604d74ae6b78c5da317262ea190cb081999573465dd0`).
+Snapshot envelope V1, journal record/file V2, peer V4, restart artifact V6,
+and WAL framing remain unchanged. The V34 logical-state corpus and the
+affected snapshot, journal-chain, restart, peer, and compaction composites
+are appended alongside their V33 predecessors:
+
+- `state_v34_canonical_v10_aggregate.hex`: 11,221 bytes, SHA-256
+  `8bfcbe31c5abee45304ef4bd87e6b89eabbf8470d81cd9b2d5bb1c699e3005ea`.
+- `state_v34_cpts_v2_snapshot_v1_with_routes.hex`: 950 bytes, SHA-256
+  `ec396519c8465fa627996f8efe2c495807e8285155e1613de8f1bfc486f9cd3d`.
+- `state_v34_cpts_v2_snapshot_v1_no_source.hex`: 854-byte missing-source
+  rejection specimen, SHA-256
+  `c2e8bf6e4d1f5654e59d4951bc170a94fc53b00d0e2e5fececa71919b8f1758a`.
+- `state_v34_cpts_v1_snapshot_v1_with_routes.hex`: 886-byte predecessor
+  rejected at the inner ledger version, SHA-256
+  `231fe897892f2f62d37b0a76c025a6774efb28528c5e593e4895d8ea8b8dd6eb`.
+- `state_v34_cpts_v1_snapshot_v1.hex`: 790-byte rejection specimen with a
+  nonempty ledger but no source route, SHA-256
+  `51024a3848ab89f1a379d9a6b8ae591df507c48f67c10e7f5ef1488b2e3e1747`.
+- `restart_v6_command_v21_state_v34.hex`: 2,200 bytes, SHA-256
+  `252e8f8f449429eb6eaaffdce4589e9d7d78ffadd8dee7eb1a833a7141dbdb4b`.
+- `peer_v4_command_v21_state_v34.hex`: 2,402 bytes, SHA-256
+  `fd31b444b04da74087a6761f10348e12d2955891fdc36b6e35467a270f0efbb6`.
+- `compaction_v6_state_v34.hex`: 236 bytes, SHA-256
+  `611688fcd310c447b13f4314fb3b979ff34711fb3edac12d83fb5808ac0c45ce`.
+
+The journal state seed and two successive command-chain digests are
+`2b114e897823d267`, `86b81be5a0a71676`, and `6dfde51f55d3c11e` at V34,
+following V33's `712810a129ee6062`, `1276146504238987`, and
+`5f3dc2398b95617b`.
+
+The V22 command bump leaves state V34 and the nested CPTA V1 grammar
+unchanged. CPTS V2 advances independently. The V21 command catalogue and composites remain
+immutable; current readers reject V21 at the inner command marker.
+The new command catalogue and enclosing composites are:
+
+- `command_v22_canonical_v10_aggregate.hex`: 3,071 bytes, SHA-256
+  `d94635c510df3e70e311410dd172bfd19f7b7cce9d0344c951ec189f1033fefa`.
+- `restart_v6_command_v22_state_v34.hex`: 2,200 bytes, SHA-256
+  `64d84adebd941d79fd4053de85670bfbfc06de619ad775b9e527f381b84a67ac`.
+- `peer_v4_command_v22_state_v34.hex`: 2,402 bytes, SHA-256
+  `30d28365979f026a8fd578b1af3a6f0d5bda593606e657d7c18e0f0a3f087de5`.
+- `wal_v2_command_v22.hex`: 714 bytes, SHA-256
+  `316dac2f940903908022538724515d0a36aa66db3ae6e78779620b825ab62e11`.
+
+Journal V2 keeps the V34 state seed `2b114e897823d267`; the two
+successive V22 command-chain digests are `30ace8bc9690feaf` and
+`801c866449cb82af`. The state-only compaction fixture is unchanged.
+
+### Control-plane state V35: exact Peering prune identity in snapshots
+
+State V35 writes the CPTS V4 ledger in the existing canonical field and
+omits an empty ledger. Both phases retain the source and ordered
+successor routes. A deletion-authorized row survives snapshot restore
+with the digest needed for exact replay, but does not count as a live
+acknowledgement. The snapshot envelope stays V1. V35 rejects V2 and V3
+ledger bytes; the current reader also rejects V34 logical state before
+installation. V22 commands did not produce the deletion-authorized phase.
+
+V35 appends these exact composites without replacing predecessor bytes:
+
+- `state_v35_canonical_v10_aggregate.hex`: 11,221 bytes,
+  SHA-256 `f9d1e99b06fc8a2f7fe276b7547d6d8eb08fd6ad46bc0608ce01c2f314ad92ba`.
+- `state_v35_snapshot_v1_empty.hex`: 143 bytes,
+  SHA-256 `851a4562783dd4c965eb34aa71878ad9fe3016e6d692489f59d807ae53ee0990`.
+- `state_v35_cpts_v4_snapshot_v1_acknowledged.hex`: 1,016 bytes,
+  SHA-256 `e4670c66af8a94e9d666b6e1680ae3a5cf5b704f09493cec9879795a88449b1a`.
+- `state_v35_cpts_v4_snapshot_v1_deletion_authorized.hex`: 1,016 bytes,
+  SHA-256 `47f32406b56236fcf0ea5f130f99c1a609ac533ff4052a3b608bef2cdab80a3b`.
+- `state_v35_cpts_v4_snapshot_v1_no_source.hex`: 920-byte missing-source
+  rejection, SHA-256 `65f19fc6eedbc8fddf584e81773c137244598e9f04262ed451b1a5d9f4373141`.
+- `restart_v6_command_v22_state_v35.hex`: 2,200 bytes,
+  SHA-256 `2ac308657ed41831d35ad7a9f6d8c8d1ea45e84580201d692bc7d2f607b67386`.
+- `peer_v4_command_v22_state_v35.hex`: 2,402 bytes,
+  SHA-256 `880c1e9b5595f381ac01528abdecfe6b17fa0860ccd93b65e5fd470af8571aa3`.
+- `compaction_v6_state_v35.hex`: 236 bytes,
+  SHA-256 `f6e027b2675c86fc2863501078adec7807b3483c9c341fd904936cda2483b379`.
+- `journal_record_v2_state_v35_command_v22.hex` and
+  `journal_file_v2_state_v35_command_v22.hex`: 96 and 209 bytes,
+  SHA-256 `757d7567f2bf28b730673c57d291ec37867a4340df5f8ba4dd93f6af32f195a0`
+  and `bcbfaa2e950198fc58535de6a7b22a580487a26c1a949c827357dab4b486cdae`.
+  The V35 empty-state seed and two successive V22 chain digests are
+  `fb9293d035b5e3fa`, `e8a8a40d0f7e4d9d`, and `7b08e3626788ea74`.
+
+### Control-plane command V23: authorize exact Peering marker deletion
+
+V23 adds tag 19, with the fixed CPTP V1 replay payload. State stays V35,
+and the snapshot V1, restart V6, peer V4, WAL V2, and journal V2 outer
+grammars are unchanged. The generic Raft command sink rejects decoded
+prune commands as proposals. The one-shot authenticated owner alone
+submits them after exact preflight, while committed Raft replay can
+apply the transition and restore its digest. The worker remains disabled;
+local marker deletion requires a separate signed V2 lookup.
+
+The V22 command catalogue and composites remain immutable predecessor
+evidence. V23 appends:
+
+- `command_v23_canonical_v10_aggregate.hex`: 3,351 bytes, SHA-256
+  `1f37109c84b1fe34602f8dddef56afbf6457414f159c40c062d6fd3eba26b08e`.
+- `restart_v6_command_v23_state_v35.hex`: 2,200 bytes, SHA-256
+  `1e46ccfb3f4b4bcca286d9e431f804da35b180f75e1ee88831dbb8d712c93b1f`.
+- `peer_v4_command_v23_state_v35.hex`: 2,402 bytes, SHA-256
+  `a55ac9f4b49768234c78e537c2aa1666bdab006f487f48138c6fcf0366075413`.
+- `wal_v2_command_v23.hex`: 714 bytes, SHA-256
+  `ec481b1d8e35bf217772ec07c33337812939f421b5946838529cee26864a919f`.
+- `journal_record_v2_state_v35_command_v23.hex` and
+  `journal_file_v2_state_v35_command_v23.hex`: 96 and 209 bytes,
+  SHA-256 `34730cb295a7c16f8ce111b160dca3253586f6d792ef931659d9c68f9443dfc2`
+  and `ad1a0eaf913642a96356882fd2a6dd322f388da03717ba85f0bf6b5ecfb99e3f`.
+  The V35 seed remains `fb9293d035b5e3fa`; the two V23 chain digests are
+  `bffda6338a19dcda` and `30d6642f946ad442`.
+
+### Control-plane state V36 and command V24: retire marker authorization
+
+V24 adds tag 20 with the exact `CPTC` V1 payload. Committed replay
+atomically removes the live marker-deletion authorization and records
+the reporter receipt and PG floor in V36. Generic Raft submission and
+the single-authority command sink reject this command. The Raft host
+can submit it once from an authenticated completion holder; no production
+worker submits it yet. The snapshot V1, restart V6, peer V4, WAL V2 and journal V2
+grammars are unchanged. Exact V35/V23 predecessor bytes are retained.
+
+- `state_v36_canonical_v10_aggregate.hex`: 11,221 bytes, SHA-256
+  `dd5cf94d329d06909b36732097f16ca6849f6c36981c2c9b8bf7b4b04471cb0f`.
+- `command_v24_canonical_v10_aggregate.hex`: 3,631 bytes, SHA-256
+  `0a73abe1b1a294e5f8ff819107b422fff3da62b9ee2736f8a2125dcb1c970d5b`.
+- `restart_v6_command_v24_state_v36.hex`: 2,200 bytes, SHA-256
+  `d69e27f2d523b117f415b089be64950f8a97a6fd115fe4ba84cdb0dd54403f5b`.
+- `peer_v4_command_v24_state_v36.hex`: 2,402 bytes, SHA-256
+  `f932bd9e01fcb216a6e3a19b188cf2cdfdaf17a7b612441f44a25a9e73e8183c`.
+- `compaction_v6_state_v36.hex`: 236 bytes, SHA-256
+  `2e8a314a43b6490d01522b8216fc25f1ba055f56cfc19fbfa2b2032be8a765a0`.
+- `wal_v2_command_v24.hex`: 714 bytes, SHA-256
+  `6723dfae354627e7f329acb8936673e5e205002ee20135b82584cd4c51e42592`.
+- `journal_record_v2_state_v36_command_v24.hex` and
+  `journal_file_v2_state_v36_command_v24.hex`: 96 and 209 bytes, SHA-256
+  `c422d34651a05a23cedb470e4cee540ecfe27950a4164095a772ff5bcea7de70`
+  and `545afdca86e2ee56fe457b494a7c17ba6b3474d249c660550ef72828ff3efa19`.
+  The seed is `becfd268bb982236`; the two V24 chain digests are
+  `30fc84080feee32b` and `ccd6ad3b607c24bd`.
+
+### Authenticated Peering marker-completion lookup
+
+PTCQ/PTCR V3 shares the control-plane RPC V21/auth V1 retirement lookup
+operation. Its 216-byte request appends the exact prune SHA-256, and the
+38-byte positive reply hashes the complete request, including the
+attempt and reporter process. The V1 acknowledgement and V2 deletion
+authorization grammars and fixtures are unchanged. Positive lookup
+requires the exact durably covered V36 completion receipt and a
+current leased reporter. The reply alone authorizes no local mutation;
+storage must reacquire current admission and match the exact local receipt
+before clearing it.
+
+- `peering_marker_completion_lookup_payload_v3.hex`: 254 bytes,
+  SHA-256 `353a0ee65aa77bdd1e3c0d8804cf2a3ad82acb096345d83d9a2aa26195bf2e6f`.
+- `peering_marker_completion_cp_rpc_v21_auth_v1_payload_v3_state_v10.hex`:
+  851 bytes (signed request, positive, and negative replies), SHA-256
+  `052124be54b7a4147b0cdedb05fb9043f64cb4c6436ef5381c57b23e9fa52cae`.
+
+### Authenticated Peering marker-deletion query
+
+The V2 query shares the existing authenticated retirement read
+operation (control-plane RPC V21, auth V1 and signed payload binding).
+The inner PTCQ/PTCR V2 grammar distinguishes marker-deletion authority
+from the V1 acknowledgement. Both queries encode the same fixed
+184-byte subject/attempt/process/cutoff layout. A positive V2 reply
+contains its V2 header, SHA-256 of the exact query, and the committed
+prune-command SHA-256. Its 70-byte reply cannot be used as a V1
+acknowledgement. Missing, crossed, unsigned, and expired observations
+do not grant authority.
+
+- `peering_marker_deletion_lookup_payload_v2.hex`: 254 bytes,
+  SHA-256 `23e31cd42b8134b02ee35592e4a51c84530467f5a9f379c015d579f97c1f638b`.
+- `peering_marker_deletion_cp_rpc_v21_auth_v1_payload_v2_state_v10.hex`:
+  signed request, positive reply, and rejection frames, 865 bytes,
+  SHA-256 `5b051005c215a6cd34b1f0f902b3235eee0ec4ea07ad7a6c34391066ed87b425`.
+
+The V1 payload and envelope specimens remain unchanged. V2 dispatch
+remains test-gated; no live format or mutation path changes.
+
+### Candidate control-plane Peering primary selection payloads — 2026-12-06
+
+The **PSLQ/PSLR V1** payloads were frozen independently of the outer RPC.
+The fixed 105-byte query carries a per-dispatch 128-bit
+attempt ID, PG/destination epoch, requesting process incarnation, exact
+historical command identity (epoch, index, CRC64, SHA-256), and absolute
+cutoff. It carries no caller-selected node ID; future transport admission
+must supply the authenticated storage-node principal. The fixed 123-byte
+reply binds the full query by SHA-256 and carries the selected primary,
+authority incarnation, historical tip, ordered cohort SHA-256, and issue
+and expiry times. Scalars are big-endian. A reply contains no remaining
+duration, route permit, or mutation authority.
+
+Independent exact specimens in `control_plane/testdata/`:
+
+- `peering_primary_selection_request_v1.hex`: 105 bytes, SHA-256
+  `6db374fc84bb5baa7eef1dc4874a7ac455d22dfdc095281def79cf7e14209ff2`.
+- `peering_primary_selection_reply_v1_log_v1_state_v10.hex`: 123 bytes,
+  SHA-256 `9f91a7842e463176ecfc1da9b15d04a6b88e93091e69b96b1c5ad4452084cb4d`.
+
+The reply pins the independent V1 log hash and V10 canonical state digest
+carriers; a nested version advance needs a new composite, not replacement
+of this specimen. Decoding verifies correspondence, not authentication.
+
+Control-plane RPC **V20** now registers kind **20** for this operation,
+with a 4 KiB envelope cap applied before buffer reservation or allocation.
+It uses the existing storage-runtime-map request and runtime-map response
+authentication roles; the signed inner kind distinguishes the read from a
+heartbeat. The diagnostic metric catalogue appends tag **18**. Runtime-map,
+heartbeat, and authentication envelopes retain their prior inner grammars.
+The V19 aggregate remains immutable and is rejected by the outer reader.
+
+- `rpc_v20_canonical_v10_aggregate.hex`: all current operation families
+  and response statuses, 14,997 bytes, SHA-256
+  `2ce984acfccff96618470fbc128a9f7fae04aa244c0125d12362e7efa0dee1f5`.
+- `peering_primary_selection_cp_rpc_v20_auth_v1_payload_v1_state_v10.hex`:
+  independently encoded signed request, success and rejection frames,
+  840 bytes, SHA-256
+  `d3d5c09ff9eacea9b2f72238eab8ddc04d75830096c284c25f7f186de58ba818`.
+
 ### Candidate stream introduction request-decision carrier — 2026-11-27
 
 `storage_rpc/complete_stream_introduction_decision.rs` adds an independently
@@ -179,7 +918,7 @@ exact-command authorization. The live V13 and candidate complete V14 encodings
 are hashed as stored, including V14's required context. The historical primary's
 reported digest must match, independently of a replica's own exact pending slot.
 
-Coordinated current versions: PG schema **13**, control-plane command **21**,
+Coordinated versions for that advance: PG schema **13**, control-plane command **21**,
 logical state **33**, control-plane RPC **19**, persisted storage-node runtime
 configuration **6**, runtime-map content/current-state digest domains **V4**.
 The pending route-dependency table adds a mandatory 32-byte `command_sha256`;
@@ -200,7 +939,7 @@ grammars likewise remain unchanged; their independently versioned nested
 command/state composites are appended, not substituted. There is no old-format
 fallback. Schema catalogues 1–12 and all prior frozen bytes/hashes remain evidence.
 
-Exact current control-plane corpora (decoded bytes / SHA-256):
+Exact control-plane corpora for that slice (decoded bytes / SHA-256):
 
 - State-v33/canonical-v10: 11,221 /
   `d3e01d164175b375ee8b78ee6caec2dc495c89bba8d1e0edacfaad85bc8e66b7`.
@@ -974,6 +1713,43 @@ overhead additional to it. The response preserves the existing 64 MiB transport
 budget, subtracting the 42-byte request-bound header and six-byte success envelope
 before nested decoding. This is neither a new PG-size guarantee nor a solution
 to the separately tracked checkpoint-transfer limitations.
+
+### Candidate parked streamed-PUT abort installation framing V1 — 2026-12-01
+
+RPC v37 kind 201 uses the unchanged SPSQ v1 request (descriptor v1, replica
+state v10, SSE-S3 v5). It is selected by message kind, never by examining a
+legacy abort or snapshot body. A successful `PAIC` v1 reply binds SHA-256
+of the exact request to a bounded complete-command carrier. The receiver
+constructs the ordinary abort under the held primary section, pins the
+request and command digests before insertion, and rederives the command
+at the SQL boundary. The reply is installation evidence only.
+Before accepting it, the sender reads the validated unstarted slot on
+the same held section and compares the complete command and checksum.
+
+The test `complete_parked_put_abort_v1_frozen_frames_and_binding` appends
+literal v37/kind-201 request and response frame headers and CRC64s, the
+existing frozen 749-byte SPSQ request, and a 67-byte literal PAIC payload
+with a one-byte command framing specimen. No prior specimen or wire
+grammar is changed. The authenticated Unix/TLS test uses real complete
+commands. Dispatch remains test-selector-only.
+
+### Candidate parked UploadPart abort installation framing V1
+
+The test build reserves kind 202 for the candidate, using v37 framing; the
+production kind registry does not accept it. Its
+request is the unchanged SUSQ v1 UploadPart snapshot grammar (descriptor
+v1, replica state v10, SSE-S3 v5). The test-selected, frontend-only Progress
+operation builds a proof-free abort on the held current-primary section.
+`TAIC` v1 is distinct from PUT's `PAIC`: it binds the SHA-256 of the exact
+SUSQ request to a bounded complete-command response. The reply confirms
+installation only. No PUT-abort or snapshot specimen changes.
+
+`complete_parked_part_abort_v1_frozen_frames_and_binding` pins the candidate
+v37/kind-202
+headers and CRC64s, the existing 1,519-byte SUSQ specimen, and a literal
+67-byte TAIC response with a one-byte carrier framing specimen. The real
+receiver regression checks the complete command over authenticated Unix/TLS.
+Production registration requires a coordinated frame-version advance.
 
 ### Candidate streamed-PUT terminal preparation framing V1 — 2026-11-22
 
@@ -2159,22 +2935,22 @@ to add an inner frame. Neither status permits adding a fallback reader.
 
 | Boundary family | Owner | Current candidate baseline | Gate status |
 | --- | --- | --- | --- |
-| PG SQLite schema and physical layout | `storage` | `PRAGMA user_version = 13`; version zero requires no user schema objects | Recorded: immutable catalogues retain versions 1–13. Schema 13 adds mandatory 32-byte pending-command SHA-256 to the transactionally maintained route sidecar; schema 12 is rejected before storage opens. The sidecar is excluded from materialized checkpoint state. |
+| PG SQLite schema and physical layout | `storage` | `PRAGMA user_version = 16`; version zero requires no user schema objects | Recorded: immutable catalogues retain versions 1–16. Schema 16 adds the exact prune-command digest to the Peering removal singleton. Schema 15 is rejected before storage opens. This node-local evidence is excluded from materialized checkpoint state. |
 | Applied metadata-command envelope | `storage` | magic `argmin-metadata-command`; command encoding 13 | Recorded: v13 adds the stream allocation issuer to the exact generation/session creation command. All current variants have stable checksum evidence; the 30 literal v12/SSE-S3-v5 object specimens remain rejection-only beside earlier corpora. Header/full decoders reject noncurrent outer and nested versions before effects. |
 | Abandoned metadata-command record | `storage` | magic `argmin-metadata-command-abandoned`; abandoned-command encoding 2 | Recorded: V2 binds original-command SHA-256 as well as CRC64; exact V1 bytes remain rejection evidence. Current literal/composite, framing/version failures, CRC-collision rejection and resealed persisted old/new-version rejection precede recovery effects. |
 | Metadata-command log hash chain | `storage` | private `ARGMIN-METADATA-COMMAND-LOG-V1` hash domain and opaque fixed-width `MetadataCommandLogHash` carrier version 1 | Recorded for the coordinated carrier slice: PG hash columns remain schema-bound and every exported proof carries the independent version and value; broader command-log-format evidence remains a separate row below |
 | Metadata checkpoint payload | `storage` | private `ARGMCPKT` plus big-endian `u16` checkpoint encoding 8 | Recorded: v8 carries the owner/window/resource materialized tables and canonical-state v10. Exact v8 composites are appended beside immutable v7 and earlier evidence; noncurrent nested checkpoints are rejected. Schema-13 pending sidecars are not checkpoint materialized state and do not advance this format. |
 | Canonical metadata state digest | `storage` | private domain `argmin.metadata.pg-state`; opaque `CanonicalStateDigest` carrier version 10 | Recorded: v10 includes owner/window/resource state. All earlier proof-carrier composites remain immutable; current independently versioned outer carriers append v10 evidence. The schema-13 pending-sidecar digest is outside materialized state and does not advance this carrier. |
 | Storage-node persisted runtime configuration | `storage` | canonical text beginning `argmin-storage-node-runtime-config-v6`; exact recovery reports include SHA-256 | Recorded: v5 text remains rejection evidence; current v6 appends the mandatory report digest. Exact text, complete proof carriers, restart and publication are tested. |
-| Storage-node RPC frame | `storage` | magic `argmin-storage-rpc-frame`; frame encoding 37 | Recorded: v37 adds distinct retained-log validation-budget error 28, preserving generic resource exhaustion 11 and all v36 evidence with appended v37 composites. V36 adds slot/index/topology-bound pending-window cursor tag 8, appending complete v36 composites and preserving v35 rejection evidence. V35 adds exact-participant staging protection pages and appends v35 enclosing corpora, retaining v34 rejection evidence. V34 adds delegated acknowledgement-registration deadlines, with a maximum 17-byte request increase. Bounded/unbounded acknowledgement specimens, all 37 creation composites and authentication-v2 composites are appended at v34; immutable v33 and earlier specimens remain rejection evidence. |
+| Storage-node RPC frame | `storage` | magic `argmin-storage-rpc-frame`; frame encoding 38 | Recorded: V38 recognizes capped finalizer kinds 214/215 without production mutation admission; the V37 frame corpus and complete signed finalizer records remain exact rejection evidence. V37 introduced retained-log validation-budget error 28 without changing resource exhaustion 11. |
 | Storage-node RPC authentication binding | `storage` | magic `ARGSRPCB`; binding encoding 2 | Recorded: exact request/response bytes cover absent and present transcript tags, a fixed production-derived transcript digest seals its domain/length/input grammar, typed framing/version failures are distinct owner-locally, and authenticator-valid versions 0/3 are rejected before server dispatch or mutation |
 | Storage-node RPC authenticated transport frame | `storage` | magic `ARGSRPCA`; transport encoding 1 | Recorded: exact v1 bytes, owner-typed framing/version failures, allocation-ordering evidence, and valid signed inner envelopes in server-facing versions 0/2 fixtures prove rejection before authentication, dispatch, or mutation |
-| Control-plane logical state | `storage` | canonical text with leading `version=33` | Recorded: exact 11,221-byte state-v33/canonical-v10 aggregate includes the mandatory pending-command digest. V32/canonical-v10 and all older composites remain immutable rejection evidence. |
-| Control-plane command envelope | `storage` | magic `ARGCPCMD`; command encoding 21 | Recorded: exact 2,831-byte all-variant command-v21/canonical-v10 corpus includes the heartbeat digest. V20 and older bytes remain rejection evidence, including nested journal/Raft composites. |
-| Control-plane replicated snapshot envelope | `storage` | magic `ARGCPSNP`; snapshot encoding 1 containing logical state 33 | Recorded: exact state-v33 composite appended beside immutable state-v28 through v32 specimens. Noncurrent inner state is rejected before installation. |
+| Control-plane logical state | `storage` | canonical text with leading `version=36` | Recorded: V36 adds CPTL V1 terminal receipts and PG floors. V35 and earlier remain immutable rejection evidence. |
+| Control-plane command envelope | `storage` | magic `ARGCPCMD`; command encoding 24 | Recorded: V24 adds retirement tag 20. V23 and older bytes remain rejection evidence, including nested journal/Raft composites. |
+| Control-plane replicated snapshot envelope | `storage` | magic `ARGCPSNP`; snapshot encoding 1 containing logical state 36 | Recorded: state-v36 composites appended beside immutable predecessor specimens. Noncurrent inner state is rejected before installation. |
 | Control-plane RPC frame and payloads | `storage` | magic `argmin-control-plane-rpc`; frame/payload encoding 19 | Recorded: exact 14,349-byte request/success/error catalogue includes heartbeat, recovery listing, runtime-map and pending-command error digests. V18 and all older aggregates remain immutable rejection evidence. |
 | Authenticated control-plane RPC payload binding | `storage` | untagged big-endian RPC kind plus logical payload, bound to RPC encoding 19 | Recorded: authentication-envelope-v1 composites for RPC-v14 through v18 remain immutable; new v19 request/response fingerprints are appended. |
-| Shared control-plane authentication envelope | `storage` | magic `ARGCPAUT`; authentication-envelope encoding 1 | Recorded: owner-typed marker/version rejection, an exhaustive exact signed v1 catalogue, and correctly re-signed versions 0/2 rejected before dispatch or mutation by control-plane RPC, Raft peer RPC, and storage-node RPC |
+| Shared control-plane authentication envelope | `storage` | magic `ARGCPAUT`; authentication-envelope encoding 2 | Recorded: exact V2 signed catalogue (including finalizer service tag 7), immutable signed V1 evidence, and correctly re-signed versions 0, 1, and 3 rejected before dispatch or mutation by control-plane RPC, Raft peer RPC, and storage-node RPC |
 | Single-authority control-plane journal hash chain | `storage` | untagged CRC64 seed and transition algorithms, bound to journal-record encoding 2 | Recorded: fixed canonical-state-v32 seed, one-step and multi-step v20-command transition vectors, and exact journal-record-v2 bytes seal the current algorithm, byte order, command contribution, and containing version. Complete v28/v15, v29/v16, v30/v17, and v31/v19 seed, transition, and record bytes remain immutable rejection evidence. |
 | Shared durable-journal header and frame stream | `storage` | configured magic/version plus big-endian base offset, CRC64, and length/complement frames; bound to single-authority journal file 2, Raft WAL file 2, and Raft restart artifact 6 for logical-offset semantics | Recorded: the production shared reader has typed header failures, exact owner-specific full-file fixtures seal both v2 instantiations and every frame kind, and fixed restart-v6/compacted-WAL-frame-v2 plus predecessor v5/v1 pairs seal logical replay-offset semantics |
 | Authority-clock durable-state binding | `storage` | opaque 32-byte single-authority identity or Raft SHA-256 derivation domain `argmin-control-plane-clock-checkpoint-raft-v1\0`; carried without an inner marker | Recorded: a fixed Raft derivation seals the domain, field order, lengths, and byte order, while one fixed single-authority value is byte-identical across identity v1, initialization marker v1, clock checkpoint v2, and journal record v2 |
@@ -2183,8 +2959,8 @@ to add an inner frame. Neither status permits adding a fallback reader.
 | Single-authority initialization marker | `storage` | magic `ARGCPINI`; marker encoding 1 | Recorded: exact v1 bytes, owner-typed length/framing/version rejection, binding-mismatch rejection before replay, and complete standalone-process v0/v2 rejection before journal repair, mutation, replacement, listener binding, or serving |
 | Single-authority journal file | `storage` | magic `ARGCPSJL`; file encoding 2 using the shared durable-journal frame stream | Recorded: exact current checkpoint/command bytes, typed header rejection, owner-specific zero/maximum frame-length semantics, record-decoding precedence, and complete standalone-process v1/v3 rejection before replay, torn-tail repair, mutation, replacement, listener binding, or serving |
 | Single-authority journal record | `storage` | magic `ARGCPSJR`; record encoding 2 | Recorded: exact checkpoint/command bytes, owner-typed framing/version rejection, complete semantic-invalidity coverage, and standalone-process v1/v3 rejection before inner-command decode, replay, torn-tail repair, mutation, replacement, listener binding, or serving |
-| Raft peer transport record | `storage` | untagged big-endian `u32` length prefix under the private `argmin-raft/1` TLS ALPN; the production record contains shared authentication envelope 1 | Recorded: exact framing, owner-typed empty/truncated/oversized rejection, and authenticated-server no-auth/no-dispatch evidence; incompatible framing changes advance peer RPC 4 and the independently inventoried Raft ALPN baseline |
-| Raft peer RPC frame and payloads | `storage` | magic `ARGMINCPRAFTPEER`; peer RPC encoding 4, carried as the payload of shared authentication envelope 1 | Recorded: owner-typed marker/version rejection, a sealed all-frame/all-operation v4 aggregate covering the complete peer-applicable logical grammar, exact v3 and v2 aggregates retained, and correctly re-signed v1/v2/v3/v5 rejection before OpenRaft dispatch, checkpointing, publication, or response write |
+| Raft peer transport record | `storage` | untagged big-endian `u32` length prefix under the private `argmin-raft/1` TLS ALPN; the production record contains shared authentication envelope 2 | Recorded: exact framing, owner-typed empty/truncated/oversized rejection, and authenticated-server no-auth/no-dispatch evidence; incompatible framing changes advance peer RPC 4 and the independently inventoried Raft ALPN baseline |
+| Raft peer RPC frame and payloads | `storage` | magic `ARGMINCPRAFTPEER`; peer RPC encoding 4, carried as the payload of shared authentication envelope 2 | Recorded: owner-typed marker/version rejection, a sealed all-frame/all-operation v4 aggregate covering the complete peer-applicable logical grammar, exact v3 and v2 aggregates retained, and correctly re-signed v1/v2/v3/v5 rejection before OpenRaft dispatch, checkpointing, publication, or response write |
 | Shared OpenRaft logical value encoding | `storage` | untagged big-endian OpenRaft primitive and wrapper codecs; the exact peer RPC 4, Raft restart artifact 6, and Raft WAL frame 2 dependency set varies by codec as recorded below | Recorded: containing-format aggregates seal every shared value and option branch; the alpha.37 configurable entry-payload type remains bound to all three containing versions, with exact previous-format evidence retained. The alpha.35-to-alpha.37 review found no change to the encoded OpenRaft value types, so the containing versions remain unchanged |
 | Raft restart artifact | `storage` | magic `ARGMINCPRAFT`; restart encoding 6 | Recorded: a sealed four-artifact v6 aggregate covers every field, entry kind, vote boolean, and both arms of all eight production-registered optional sites; exact v5 and v4 aggregates remain pinned, while typed malformed-frame rejection and complete noncurrent-version rejection before restore, WAL replay/repair, durable mutation, or authority construction are pinned |
 | Raft restart sentinel | `storage` | magic `ARGMINCPRAFTSEEN`; sentinel encoding 1 | Recorded: exact current bytes, typed malformed-frame rejection, direct old/new rejection, and complete startup rejection beside both a current artifact and a missing artifact are pinned without durable mutation or authority construction |
@@ -2233,8 +3009,8 @@ no equivalent negotiation marker and remain an identical-binary protocol until o
 | Format | Current identifier and writer | First rejecting reader | Permanent evidence | Advancement rule |
 | --- | --- | --- | --- | --- |
 | Storage-node RPC TLS protocol | Private `InternalTlsProtocol::StorageRpc` emits exact bytes `argmin-storage-rpc/1`. The storage-owned client endpoint and server-listener profile constructors install it as their sole ALPN under TLS 1.3. | Both the client connect path and accepted server stream require the exact negotiated registry value after the handshake and before returning a stream to storage-RPC framing. Configured profiles are also rejected unless their sole offered value is the current registry value. | Recorded. The exhaustive registry fixture pins the exact identifier and complete three-protocol set. A production client/server profile handshake negotiates the current bytes. Cloned peer profiles offering adjacent `/0` and `/2` values are rejected in both client and server directions without application bytes. Existing TLS 1.2-only, profile-shape, transport, deadline, and complete RPC exchange tests remain. | Any incompatible identifier or TLS-profile semantic change advances this `/1` protocol to a new value, retains the exact current and adjacent rejection fixture append-only, and does not add fallback negotiation. The independently versioned storage-RPC frame advances only when its own grammar changes. |
-| Control-plane RPC TLS protocol | Private `InternalTlsProtocol::ControlPlaneRpc` emits exact bytes `argmin-control-plane/1`. The storage-owned logical client endpoint and role-aware server-listener constructors install it as their sole ALPN under TLS 1.3. | Client connection and server worker admission both require the exact negotiated registry value before frame read, authentication, authority confirmation, dispatch, or response publication. | Recorded. The exhaustive registry fixture pins the exact identifier. Production endpoint/listener profiles negotiate it in a real current/current handshake; adjacent `/0` and `/2` peers are rejected in both directions without application bytes. Existing missing-ALPN server admission proves the worker exits before frame authentication or authority confirmation, while complete TLS exchange and deadline/failover tests remain. | Any incompatible identifier or TLS-profile semantic change advances this `/1` protocol independently, retains current and adjacent rejection evidence, and adds no fallback negotiation. Control-plane RPC frame v18 and authentication-envelope v1 advance only for their own representation changes. |
-| Raft peer TLS protocol | Private `InternalTlsProtocol::RaftPeer` emits exact bytes `argmin-raft/1`. Storage-owned Raft peer endpoint and listener constructors install it as their sole ALPN under TLS 1.3. | The peer client rejects a noncurrent negotiation before writing the transport record; the peer server rejects it before authentication-envelope reading, OpenRaft dispatch, checkpointing, or response publication. | Recorded. The exhaustive registry fixture pins the exact identifier. Production peer client/server profiles negotiate it in a real current/current handshake; adjacent `/0` and `/2` peers are rejected in both directions without application bytes. Existing missing-ALPN client/server tests retain no-frame/no-authentication behavior and complete authenticated peer exchange coverage. | Any incompatible identifier or TLS-profile semantic change advances this `/1` protocol independently and retains current plus adjacent rejection evidence. The untagged transport record, peer RPC v4, and shared authentication envelope v1 follow their separate dependency rules unless their bytes or semantics also change. |
+| Control-plane RPC TLS protocol | Private `InternalTlsProtocol::ControlPlaneRpc` emits exact bytes `argmin-control-plane/1`. The storage-owned logical client endpoint and role-aware server-listener constructors install it as their sole ALPN under TLS 1.3. | Client connection and server worker admission both require the exact negotiated registry value before frame read, authentication, authority confirmation, dispatch, or response publication. | Recorded. The exhaustive registry fixture pins the exact identifier. Production endpoint/listener profiles negotiate it in a real current/current handshake; adjacent `/0` and `/2` peers are rejected in both directions without application bytes. Existing missing-ALPN server admission proves the worker exits before frame authentication or authority confirmation, while complete TLS exchange and deadline/failover tests remain. | Any incompatible identifier or TLS-profile semantic change advances this `/1` protocol independently, retains current and adjacent rejection evidence, and adds no fallback negotiation. Control-plane RPC frame v18 and authentication-envelope v2 advance only for their own representation changes. |
+| Raft peer TLS protocol | Private `InternalTlsProtocol::RaftPeer` emits exact bytes `argmin-raft/1`. Storage-owned Raft peer endpoint and listener constructors install it as their sole ALPN under TLS 1.3. | The peer client rejects a noncurrent negotiation before writing the transport record; the peer server rejects it before authentication-envelope reading, OpenRaft dispatch, checkpointing, or response publication. | Recorded. The exhaustive registry fixture pins the exact identifier. Production peer client/server profiles negotiate it in a real current/current handshake; adjacent `/0` and `/2` peers are rejected in both directions without application bytes. Existing missing-ALPN client/server tests retain no-frame/no-authentication behavior and complete authenticated peer exchange coverage. | Any incompatible identifier or TLS-profile semantic change advances this `/1` protocol independently and retains current plus adjacent rejection evidence. The untagged transport record, peer RPC v4, and shared authentication envelope v2 follow their separate dependency rules unless their bytes or semantics also change. |
 
 The registry module is private and every production negotiated-ALPN comparison uses its typed
 protocol selection. The boundary gate rejects any duplicate internal identifier in another crate,
@@ -2483,8 +3259,8 @@ not implicitly versioned by the binding.
 ### Control-plane logical-state, command, and snapshot evidence inventory (2026-08-09)
 
 The V32/V20 descriptions below are retained predecessor evidence. Current state
-is V33 and commands V21; snapshot framing stays V1 with new composites, as
-recorded in the 2026-11-10 correction above.
+is V36 and commands V24; snapshot framing stays V1 with new composites, as
+recorded under Peering marker authorization retirement above.
 
 The former combined control-plane logical-state row contains three independently versioned
 formats. The command envelope is nested in single-authority journals, OpenRaft entries, restart
@@ -2515,8 +3291,9 @@ or the way those encoded bytes contribute to it advances the journal-record vers
 
 ### Control-plane RPC and shared-authentication evidence inventory (2026-08-09)
 
-RPC V18 below is predecessor evidence. Current RPC V19 carries mandatory recovery
-SHA-256; authentication framing remains V1, with appended authenticated composites.
+Current control-plane RPC is V20. The rows below describe historical V18
+evidence; V19 added mandatory recovery SHA-256. V20 registers the Peering
+primary selection read. Authentication framing remains V1.
 
 The former combined control-plane RPC/authentication row contains an outer control-plane RPC frame,
 an untagged control-plane-specific authenticated payload binding, and a shared authentication
@@ -2527,10 +3304,10 @@ protocol.
 | Format | Defining marker | Current writer | First rejecting reader | Existing permanent evidence | Evidence still required |
 | --- | --- | --- | --- | --- | --- |
 | Control-plane RPC frame and operation payloads | Private `CONTROL_PLANE_RPC_MAGIC = argmin-control-plane-rpc` followed by a big-endian `CONTROL_PLANE_RPC_VERSION = 18`, big-endian kind and payload length, and a big-endian stored CRC64 computed over the magic plus little-endian version/kind/length and the payload | `encode_control_plane_rpc_frame()` is the common Unix/TLS request and response writer. The same v18 boundary governs every `ControlPlaneRpcKind` request payload, success response, semantic error response, and nested runtime-map/diagnostic representation. | `read_control_plane_rpc_frame_with_reservation()` validates the exact magic and version before interpreting the kind or payload length and before byte-budget reservation, payload allocation, authentication, or dispatch. Every non-v18 version is rejected through the private frame-format error. | Recorded. The current 14,125-byte v18 aggregate has SHA-256 `d6a3d04b98c7d2a2c6dfdcbc2e38a4d5fa5d45512235b33b0f40bbd0ba84f3ab` and covers every accepted kind, request, success codec, semantic response status, runtime-map branch, exact transition mutation binding, and transient authority-clock layout. Immutable v14-v17 frames and operation aggregates remain rejection-only evidence; correctly checksummed v13-v17/v19 fixtures reject before byte reservation or mutation. | Exactly RPC version 18 is accepted. Any incompatible outer frame, kind table, logical operation payload, response, or nested diagnostic grammar change advances the current version and appends a complete aggregate; it does not add an older reader. |
-| Authenticated control-plane RPC payload binding | No independent marker. `write_authenticated_control_plane_rpc_payload()` prefixes the logical v18 request or response payload with the RPC kind encoded as a big-endian `u16`; the outer v18 frame repeats the same kind and the signed envelope binds the inner bytes. | Every authenticated control-plane request and response constructs this prefix before signing the envelope | After envelope decoding and authenticator verification, the reader rejects any inner/outer kind mismatch before returning the logical payload. | Recorded. Append-only fixtures retain `(control-plane RPC v14-v17, authentication envelope v1)` fingerprints as rejection-only evidence and pin current `(v18, v1)` request and response SHA-256 fingerprints `5261e9e25d892d569ab7a828ebd15c38995bcec3c618571c5022faab01c2573a` and `4495d60d3e3b5cc2bd733ff0b9e92c28af038c505b61fd8718e68d5a8a908ad5`. Validly re-signed kind mismatches remain rejected before dispatch or semantic response decoding. | Exactly `(v18, v1)` is accepted. This untagged subformat is bound to `CONTROL_PLANE_RPC_VERSION = 18`; incompatible changes advance that version and append evidence. |
-| Shared control-plane authentication envelope | Private fixed `CONTROL_PLANE_AUTH_MAGIC = ARGCPAUT` followed by big-endian `CONTROL_PLANE_AUTH_VERSION = 1`; the covered bytes contain length-prefixed cluster/credential identity, credential version, source principal, target, operation, optional issue/expiry/sequence fields, nonce, and payload, followed by a length-prefixed HMAC-SHA256 authenticator | `ControlPlaneScopedCredential::sign_envelope()` builds the canonical covered bytes and authenticates them with HMAC-SHA256; `ControlPlaneAuthEnvelope::encode_frame()` appends the authenticator. Control-plane RPC, Raft peer RPC, and storage-node RPC all use this owner codec. | `ControlPlaneAuthEnvelope::decode_frame_classified()` validates the complete fixed marker and version through private `ControlPlaneAuthEnvelopeFormatError` before decoding any identity, role, operation, replay, payload, or authenticator field. Consumers deliberately map an unsupported envelope version to `ControlPlaneAuthRejectionReason::UnsupportedVersion`, then authenticate accepted current-version covered bytes with HMAC-SHA256 before constructing a verified operation capability. | Recorded. Production-owned exhaustive tag registries cover every source-principal, target, service, and operation encoding. A 4,093-byte aggregate of 27 production-signed v1 frames seals their exact covered bytes and HMACs, both storage-RPC message-kind forms, and absent/present arms of every optional field; the registry test also proves that the production readers accept exactly those tags. Typed owner tests distinguish truncated markers, unknown magic, and unsupported versions. Correctly re-signed versions 0 and 2 are rejected through the control-plane, Raft-peer, and storage-node server paths before credential lookup, replay evaluation, operation decoding, dispatch, response publication, or mutation; the authority/state and authentication metrics prove the no-dispatch boundary. | None for the current baseline. Any change to the marker, tag table, field order or width, optional-field grammar, nonce/payload carrier, covered-byte definition, HMAC-SHA256 algorithm, or authenticator encoding advances authentication-envelope version 1. Retain this v1 catalogue append-only and add a new version-vector fixture; do not add an old-version reader. |
+| Authenticated control-plane RPC payload binding | No independent marker. `write_authenticated_control_plane_rpc_payload()` prefixes the logical v18 request or response payload with the RPC kind encoded as a big-endian `u16`; the outer v18 frame repeats the same kind and the signed envelope binds the inner bytes. | Every authenticated control-plane request and response constructs this prefix before signing the envelope | After envelope decoding and authenticator verification, the reader rejects any inner/outer kind mismatch before returning the logical payload. | Recorded. Append-only fixtures retain `(control-plane RPC v14-v17, authentication envelope v1)` fingerprints as rejection-only evidence and pin current `(v18, v1)` request and response SHA-256 fingerprints `5261e9e25d892d569ab7a828ebd15c38995bcec3c618571c5022faab01c2573a` and `4495d60d3e3b5cc2bd733ff0b9e92c28af038c505b61fd8718e68d5a8a908ad5`. Validly re-signed kind mismatches remain rejected before dispatch or semantic response decoding. | The current outer RPC encoder uses V21 and the shared authentication envelope uses V2. This untagged subformat is bound to the outer RPC version; incompatible changes to that binding advance the outer version and append evidence. |
+| Shared control-plane authentication envelope | Private fixed `CONTROL_PLANE_AUTH_MAGIC = ARGCPAUT` followed by big-endian `CONTROL_PLANE_AUTH_VERSION = 2`; the covered bytes contain length-prefixed cluster/credential identity, credential version, source principal, target, operation, optional issue/expiry/sequence fields, nonce, and payload, followed by a length-prefixed HMAC-SHA256 authenticator | `ControlPlaneScopedCredential::sign_envelope()` builds the canonical covered bytes and authenticates them with HMAC-SHA256; `ControlPlaneAuthEnvelope::encode_frame()` appends the authenticator. Control-plane RPC, Raft peer RPC, and storage-node RPC all use this owner codec. | `ControlPlaneAuthEnvelope::decode_frame_classified()` validates the complete fixed marker and version through private `ControlPlaneAuthEnvelopeFormatError` before decoding any identity, role, operation, replay, payload, or authenticator field. Consumers deliberately map an unsupported envelope version to `ControlPlaneAuthRejectionReason::UnsupportedVersion`, then authenticate accepted current-version covered bytes with HMAC-SHA256 before constructing a verified operation capability. | Recorded. Production-owned exhaustive tag registries cover every source-principal, target, service, and operation encoding. The 29-frame V2 catalogue pins exact covered bytes and HMACs, both storage-RPC message-kind forms, and absent/present arms of every optional field. The reader accepts service tag 7 in V2; all 27 frozen V1 envelopes are rejected before decoding the principal. Typed owner tests distinguish truncated markers, unknown magic, and unsupported versions. Correctly re-signed versions 0, 1, and 3 are rejected through the control-plane, Raft-peer, and storage-node server paths before credential lookup, replay evaluation, operation decoding, dispatch, response publication, or mutation; the authority/state and authentication metrics prove the no-dispatch boundary. | None for the current baseline. Any change to the marker, tag table, field order or width, optional-field grammar, nonce/payload carrier, covered-byte definition, HMAC-SHA256 algorithm, or authenticator encoding advances authentication-envelope version 2. Retain both catalogues append-only and add a new version-vector fixture; do not add an old-version reader. |
 
-RPC version 18 is authoritative for the outer control-plane frame, its kind table, all logical
+The control-plane RPC version governs the outer frame, its kind table, all logical
 request/response payload codecs, and the duplicated kind binding inside authenticated payloads.
 Authentication-envelope version 1 is authoritative for the complete canonical covered-byte
 definition, shared identity, target, operation, replay-field and payload-carrier layout, and the
@@ -2543,9 +3320,9 @@ old/new envelope before dispatch.
 ### Single-authority durable-artifact evidence inventory (2026-08-09)
 
 Nested state V32/command V20 below are predecessor composites. Current journal
-records contain state V33-derived chain seeds and commands V21, without changing
-the independently versioned outer journal grammar. Both sets of exact evidence
-are retained.
+records contain state V36-derived chain seeds and commands V24, without changing
+the independently versioned outer journal grammar. The earlier exact evidence
+is retained.
 
 The former combined single-authority durable-artifact row contains four self-describing artifacts,
 the journal's length framing, and one untagged 32-byte binding shared across the identity,
@@ -2575,21 +3352,21 @@ command version 20 independently.
 
 The former Raft peer RPC row combines an untagged transport record, a self-describing peer frame,
 and untagged OpenRaft logical-value codecs shared with durable Raft artifacts. In production, the
-transport record contains the shared authentication envelope v1, whose payload is the peer frame
+transport record contains the shared authentication envelope v2, whose payload is the peer frame
 v4. The peer frame does not contain the authentication envelope. The shared envelope remains in
 its own inventory above and is not counted as a peer-specific format here.
 
 | Format | Defining marker | Current writer | First rejecting reader | Existing permanent evidence | Evidence still required |
 | --- | --- | --- | --- | --- | --- |
-| Raft peer transport record | No in-record marker. `write_control_plane_raft_peer_transport_frame()` writes the nonzero contained-frame length as a big-endian `u32`, followed by the exact frame bytes. TLS peers additionally negotiate private ALPN `argmin-raft/1`; Unix peers have no separate transport negotiation. In authenticated production operation, the contained frame is authentication envelope v1, which in turn carries peer frame v4. | The Unix and TLS peer clients frame every signed request and read every signed response through the common transport writer; the storage-owned peer server uses the same writer after authentication, dispatch, checkpoint/publication admission, and response signing. | `read_control_plane_raft_peer_transport_frame_classified()` reads the four-byte length and reports private typed truncated-header, empty-frame, platform-length, oversized-frame, and truncated-payload failures. It rejects zero and over-limit lengths before reservation or payload read, reserves an admitted nonzero size, and only then reads exactly that many bytes. The public conversion preserves I/O retry semantics for transport truncation while retaining protocol failures for canonicality and bounds. Only after a complete record can authentication-envelope and peer-frame decoding begin. | Recorded. An exact `00 00 00 04 70 65 65 72` fixture seals the big-endian width, length meaning, and exact payload, while the writer rejects an empty payload. Owner fixtures distinguish missing and partial headers, zero length, over-limit length, and truncated payload through the classified production reader. An authenticated server fixture carries each malformed record to the production admission boundary and proves no authentication metric, OpenRaft state, checkpoint/publication event, or response changes. Existing Unix and TLS exchanges retain complete framed request/response, absolute-deadline, allocation-admission, response-loss, and required-ALPN coverage. | Recorded for the untagged transport record. Any incompatible prefix width, byte order, length meaning, empty-record rule, or multi-record semantic advances peer RPC v4 and the private Raft TLS ALPN profile rather than adding a fallback reader. The exact Raft ALPN current/old/new negotiation evidence remains tracked by the separate internal-TLS-protocol row; Unix remains an identical-binary protocol until explicit negotiation is designed. |
-| Raft peer RPC frame and payloads | Private `CONTROL_PLANE_RAFT_PEER_RPC_MAGIC = ARGMINCPRAFTPEER`, followed by big-endian `CONTROL_PLANE_RAFT_PEER_RPC_VERSION = 4`, frame-kind tag, peer identity, request/response payload, and trailing big-endian CRC64 | Request, response, snapshot-request, and snapshot-response encoders write v4 before the transport signs the complete frame as the payload of authentication envelope v1. | The classified reader validates CRC64, magic, and exact version before identity, operation, payload, or OpenRaft dispatch. | Recorded. The exhaustive 2,402-byte v4 aggregate has SHA-256 `545b8dce4a167aa276609a3c67cb3a5b67baf8d552134c964a89a15ddbaa0826` and covers all frame, operation, response, identity, vote, membership, entry, and optional-field branches. The exact v3 aggregate at SHA-256 `40b998f30d8e86c27386fdc3574c706dfb5f5e189d4c5d0d4139a82253d2bd6a` and peer-v2 aggregates remain fixed rejection evidence. | Recorded for peer RPC v4. Nested command-v20 and snapshot-v1/state-v32 formats advance independently; no older peer reader is added. |
+| Raft peer transport record | No in-record marker. `write_control_plane_raft_peer_transport_frame()` writes the nonzero contained-frame length as a big-endian `u32`, followed by the exact frame bytes. TLS peers additionally negotiate private ALPN `argmin-raft/1`; Unix peers have no separate transport negotiation. In authenticated production operation, the contained frame is authentication envelope v2, which in turn carries peer frame v4. | The Unix and TLS peer clients frame every signed request and read every signed response through the common transport writer; the storage-owned peer server uses the same writer after authentication, dispatch, checkpoint/publication admission, and response signing. | `read_control_plane_raft_peer_transport_frame_classified()` reads the four-byte length and reports private typed truncated-header, empty-frame, platform-length, oversized-frame, and truncated-payload failures. It rejects zero and over-limit lengths before reservation or payload read, reserves an admitted nonzero size, and only then reads exactly that many bytes. The public conversion preserves I/O retry semantics for transport truncation while retaining protocol failures for canonicality and bounds. Only after a complete record can authentication-envelope and peer-frame decoding begin. | Recorded. An exact `00 00 00 04 70 65 65 72` fixture seals the big-endian width, length meaning, and exact payload, while the writer rejects an empty payload. Owner fixtures distinguish missing and partial headers, zero length, over-limit length, and truncated payload through the classified production reader. An authenticated server fixture carries each malformed record to the production admission boundary and proves no authentication metric, OpenRaft state, checkpoint/publication event, or response changes. Existing Unix and TLS exchanges retain complete framed request/response, absolute-deadline, allocation-admission, response-loss, and required-ALPN coverage. | Recorded for the untagged transport record. Any incompatible prefix width, byte order, length meaning, empty-record rule, or multi-record semantic advances peer RPC v4 and the private Raft TLS ALPN profile rather than adding a fallback reader. The exact Raft ALPN current/old/new negotiation evidence remains tracked by the separate internal-TLS-protocol row; Unix remains an identical-binary protocol until explicit negotiation is designed. |
+| Raft peer RPC frame and payloads | Private `CONTROL_PLANE_RAFT_PEER_RPC_MAGIC = ARGMINCPRAFTPEER`, followed by big-endian `CONTROL_PLANE_RAFT_PEER_RPC_VERSION = 4`, frame-kind tag, peer identity, request/response payload, and trailing big-endian CRC64 | Request, response, snapshot-request, and snapshot-response encoders write v4 before the transport signs the complete frame as the payload of authentication envelope v2. | The classified reader validates CRC64, magic, and exact version before identity, operation, payload, or OpenRaft dispatch. | Recorded. The exhaustive 2,402-byte v4 aggregate has SHA-256 `545b8dce4a167aa276609a3c67cb3a5b67baf8d552134c964a89a15ddbaa0826` and covers all frame, operation, response, identity, vote, membership, entry, and optional-field branches. The exact v3 aggregate at SHA-256 `40b998f30d8e86c27386fdc3574c706dfb5f5e189d4c5d0d4139a82253d2bd6a` and peer-v2 aggregates remain fixed rejection evidence. | Recorded for peer RPC v4. Nested command-v20 and snapshot-v1/state-v32 formats advance independently; no older peer reader is added. |
 | Shared OpenRaft logical value encoding | No independent marker. Common big-endian helpers encode leader IDs, votes, log IDs, entries, memberships, snapshot metadata, and optional wrappers. Normal entries contain command-v20 envelopes; snapshot bytes contain replicated-snapshot-v1/state-v32 envelopes. | Peer request/response/snapshot writers, restart-artifact capture, and WAL-frame append call the applicable private helpers. | Each containing reader rejects its own outer version before using the shared logical decoders; no compatibility decoder remains. | Recorded. Exact peer-v4, restart-v6, and WAL-v2 aggregates seal every shared logical value and optional branch. Historical peer-v3, peer-v2, restart-v5, restart-v4, and WAL-v1 aggregates remain rejection evidence. | Incompatible shared logical changes advance every applicable containing format and retain append-only evidence. |
 
 Peer RPC version 4 is authoritative for its frame magic, checksum, direction and operation tags,
 identity layout, operation payloads, and the shared logical values as embedded in peer frames. The
 authentication envelope independently authenticates the exact peer-frame bytes and binds the
 cluster, principals, target, and operation; changing peer v4 does not silently advance shared
-authentication-envelope v1. Conversely, changing the shared envelope requires the consumer-level
+authentication-envelope v2. Conversely, changing the shared envelope requires the consumer-level
 peer rejection evidence listed in that format's audit. Transport length framing is parsed before
 either inner version, so its explicit peer-v4/ALPN binding is required even though no compatibility
 window is supported.

@@ -66,7 +66,7 @@ fn abandoned_part_install_frozen_grammar_and_fail_closed_decoding() {
 }
 
 #[test]
-fn abandoned_part_rpc_v37_complete_v14_source_v2_state_v10_frozen_composites() {
+fn abandoned_part_rpc_v38_complete_v14_source_v2_state_v10_frozen_composites() {
     let q = hex(include_str!(
         "testdata/abandoned_part_prepare_v1_command_v14_source_v2_state_v10_request.hex"
     ));
@@ -96,13 +96,13 @@ fn abandoned_part_rpc_v37_complete_v14_source_v2_state_v10_frozen_composites() {
     // from today's constants, checksums, or constructors.
     for (kind, header, payload) in [
         (StorageRpcMessageKind::StagingAbandonedPartPrepare,
-         "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000bb009a060000600aa597b59c6b34", q),
+         "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000bb009a060000edd74be7ddf36c47", q),
         (StorageRpcMessageKind::StagingAbandonedPartPrepare,
-         "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000bb00cc080000b7cf686c8fa4ebb1", [hex("0000c6080000"), r].concat()),
+         "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000bb00cc0800007ad526be94816cf7", [hex("0000c6080000"), r].concat()),
         (StorageRpcMessageKind::StagingAbandonedPartInstall,
-         "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000bc006e0f000019cb17ea5e43c01c", install),
+         "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000bc006e0f0000f0730c5434c62974", install),
         (StorageRpcMessageKind::StagingAbandonedPartInstall,
-         "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000bc002c00000093786b941c4c4802", [hex("000026000000"), confirmation].concat()),
+         "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000bc002c0000000ffca4825a881160", [hex("000026000000"), confirmation].concat()),
     ] {
         let frozen = [hex(header), payload.clone()].concat();
         assert_eq!(encode_storage_rpc_frame(17, kind, &payload).unwrap(), frozen);

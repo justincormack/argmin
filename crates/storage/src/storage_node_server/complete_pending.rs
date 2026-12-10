@@ -11,13 +11,135 @@ use crate::node_runtime::pg_store::{
 };
 
 impl StorageNodeConnectionHandler {
+    pub(super) fn staging_reported_part_abort_inspect(
+        &self,
+        session: &StorageNodeSession,
+        _admission: &StorageNodeRouteAdmissionPermit,
+        _payload: &[u8],
+    ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.complete_log_operations {
+            return match self.read_reported_part_abort(session, _admission, _payload) {
+                Ok(reply) => Ok(encode_storage_rpc_success_response(&reply)),
+                Err(error) => encode_storage_rpc_error_response(&error),
+            };
+        }
+        let _ = session;
+        encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::PayloadDecode,
+            message: "reported UploadPart abort inspection is not enabled".into(),
+        })
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn read_reported_part_abort(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        payload: &[u8],
+    ) -> Result<[u8; 38], StorageRpcErrorResponse> {
+        use crate::storage_rpc::complete_pending as wire;
+        const OPERATION: &str = "reported UploadPart abort inspection";
+        self.validate_active_admission(admission, OPERATION)?;
+        let malformed =
+            |error: crate::storage_rpc::StorageRpcPayloadError| StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::PayloadDecode,
+                message: error.to_string(),
+            };
+        let request = wire::ReportedPartAbortRequest::decode(payload).map_err(malformed)?;
+        let route = request.route;
+        let topology = self.node.pg_topology();
+        if route.topology != crate::storage_rpc::complete_settled_prefix::topology_digest(topology)
+        {
+            return Err(StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::PayloadDecode,
+                message: "reported UploadPart abort inspection topology mismatch".into(),
+            });
+        }
+        let fence = if route.epoch < self.config.cluster_epoch {
+            self.validate_metadata_command_recovery_primary_lock(
+                route.node,
+                route.epoch,
+                route.pg,
+            )?;
+            if !self
+                .config
+                .pending_metadata_command_recoveries
+                .iter()
+                .any(|(pg, recovery)| {
+                    *pg == route.pg
+                        && recovery.reporting_node_id() == route.node
+                        && recovery.pending().cluster_epoch() == route.epoch
+                        && recovery.pending().command_sha256() == request.command_sha256
+                })
+            {
+                return Err(StorageRpcErrorResponse {
+                    code: StorageRpcErrorCode::StaleShardLocation,
+                    message: "reported UploadPart abort differs from historical authorization"
+                        .into(),
+                });
+            }
+            self.bounded_historical_metadata_command_fence(route.epoch, route.pg)?
+        } else {
+            self.validate_pg_route(route.node, route.epoch, route.pg)?;
+            self.validate_primary_pg(route.pg, OPERATION)?;
+            StorageNodeRouteFence::current(&self.config, self.current_route_map_lease())
+        };
+        let now = Instant::now();
+        let mut deadline = route.deadline.local_deadline().min(
+            now.checked_add(storage_node_rpc_io_timeout(self.rpc_auth.as_deref()))
+                .unwrap_or(now),
+        );
+        if let Some(cutoff) = fence.local_valid_until_monotonic_ms {
+            deadline = deadline.min(
+                now.checked_add(Duration::from_millis(
+                    cutoff.saturating_sub(crate::clock::monotonic_time_millis()),
+                ))
+                .unwrap_or(now),
+            );
+        }
+        let require = || {
+            fence.validate_rpc_at(
+                crate::clock::current_time_millis(),
+                crate::clock::monotonic_time_millis(),
+            )?;
+            if Instant::now() >= deadline {
+                return Err(store_error_response(
+                    StoreError::OperationDeadlineExceeded { context: OPERATION },
+                ));
+            }
+            Ok(())
+        };
+        require()?;
+        let _guard = self.metadata_command_pg_guard_until(session, route.pg, Some(deadline))?;
+        let pg = self
+            .node
+            .get_pg_until(route.pg.get(), deadline)
+            .map_err(store_error_response)?;
+        require()?;
+        let scope =
+            CompletePendingRequest::new(route.pg, route.epoch, topology).map_err(malformed)?;
+        scope
+            .require_reported_part_abort(&pg, route.node.as_u32(), request.command_sha256)
+            .map_err(|error| match error {
+                CompletePendingInspectionError::Store(error) => store_error_response(error),
+                error => StorageRpcErrorResponse {
+                    code: StorageRpcErrorCode::Internal,
+                    message: error.to_string(),
+                },
+            })?;
+        let response = wire::reported_part_abort_confirmation(payload);
+        require()?;
+        Ok(response)
+    }
+
     pub(super) fn metadata_command_acceptance_dispatch(
         &self,
         session: &StorageNodeSession,
         payload: &[u8],
         kind: CompleteAcceptanceKind,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_acceptance_response(session, payload, kind);
         }
@@ -74,7 +196,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         payload: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_abandoned_response(session, payload);
         }
@@ -123,7 +245,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         payload: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_applied_response(session, payload);
         }

@@ -349,11 +349,71 @@ fn staging_complete_node_startup_requires_exclusive_root_and_explicit_grammar() 
         "current startup silently accepted the complete grammar"
     );
     assert_eq!(snapshot(&reopen_raw(&config, pg_id)), before);
-    let server = prepared(&config).0.bind_complete_for_test().unwrap();
+    let server = prepared(&config)
+        .0
+        .bind_authenticated_complete_fixture()
+        .unwrap();
     assert_eq!(
         snapshot(&server.test_storage_node().get_pg(pg_id.get()).unwrap()),
         before
     );
+}
+
+#[test]
+fn staging_complete_request_fixture_requires_auth_before_opening_storage() {
+    let dir = test_util::tempdir();
+    let (server, _, mut config) =
+        installed_at_epoch(&dir, PgState::Active, ClusterEpoch::new(5).unwrap(), false);
+    drop(server);
+    config.data_dir = dir.path().join("unopened-fixture");
+    config.socket_path = dir.path().join("unbound-fixture.sock");
+    let error = crate::storage_node_server::PreparedStorageNodeServer::new(config.clone())
+        .bind_authenticated_complete_fixture()
+        .err()
+        .expect("fixture without storage authentication must be rejected");
+    let StorageNodeServerError::Store(failure) = &error else {
+        panic!("unexpected fixture rejection: {error:?}");
+    };
+    assert!(matches!(
+        failure.retained_store_error(),
+        Some(StoreError::Io {
+            context: "bind complete request fixture",
+            ..
+        })
+    ));
+    assert!(!config.data_dir.exists());
+    assert!(!config.socket_path.exists());
+}
+
+#[test]
+fn staging_complete_request_fixture_selection_is_local_to_its_listener() {
+    use crate::storage_rpc::{StorageRpcErrorCode as Code, StorageRpcMessageKind as Kind};
+    let current_dir = test_util::tempdir();
+    let complete_dir = test_util::tempdir();
+    let prepare = |dir| {
+        let (server, _, config) =
+            installed_at_epoch(dir, PgState::Active, ClusterEpoch::new(5).unwrap(), false);
+        drop(server);
+        prepared(&config)
+    };
+    let (current, current_client) = prepare(&current_dir);
+    let (candidate, candidate_client) = prepare(&complete_dir);
+    let current_socket = current.config().socket_path.clone();
+    let candidate_socket = candidate.config().socket_path.clone();
+    let _current = Running::start(current.bind().unwrap(), current_socket);
+    let _candidate = Running::start(
+        candidate.bind_authenticated_complete_fixture().unwrap(),
+        candidate_socket,
+    );
+    let response = |client: &crate::node_client::UnixStorageNodeClient| {
+        client
+            .rpc_request_result(Kind::StagingStreamIntroductionDecision, vec![])
+            .unwrap()
+            .unwrap_err()
+            .code
+    };
+    assert_eq!(response(&candidate_client), Code::PayloadDecode);
+    assert_eq!(response(&current_client), Code::UnsupportedOperation);
 }
 
 #[test]

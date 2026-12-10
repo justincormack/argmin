@@ -56,7 +56,7 @@ use std::time::Instant;
 
 #[path = "complete_prefix_validation_work.rs"]
 mod complete_prefix_validation_work;
-use complete_prefix_validation_work::PrefixValidationWork;
+pub(super) use complete_prefix_validation_work::PrefixValidationWork;
 
 // Preserve both existing deadline checks at the final pending-slot effect.
 struct PendingSlotEffectBounds {
@@ -104,8 +104,21 @@ pub(in crate::node_runtime) use complete_pending_inspection::ApplicationObservat
 pub(in crate::node_runtime) use complete_pending_inspection::CompleteAcceptanceDisposition;
 pub(in crate::node_runtime) use complete_pending_inspection::CompletePublicationError;
 pub(in crate::node_runtime) use complete_pending_inspection::CompletePublicationQuery;
+pub(in crate::node_runtime::pg_store) use complete_pending_inspection::ParkedEmptyUploadPart;
+pub(crate) use complete_pending_inspection::PeeringReceiptRemovalProof;
+#[cfg(test)]
+pub(crate) use complete_pending_inspection::PeeringRetirementReport;
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_pending_inspection::PeeringSuccessorProbeMaterial;
 pub(in crate::node_runtime) use complete_pending_inspection::PublicationObservation;
+pub(in crate::node_runtime::pg_store) use complete_pending_inspection::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use complete_pending_inspection::RemoteDirectStagingFileWriter;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use complete_pending_inspection::RemoteUploadPartFirstBodyHandoff;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use complete_pending_inspection::RetiredRemoteFinalizerSubject;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use complete_pending_inspection::TestRetainedUploadPartBody;
 pub(in crate::node_runtime) use complete_pending_inspection::{
     AllocatedStreamWindow, CompleteApplicationAttempt, CompleteApplicationSendError,
     CompleteFanoutCompletion, CompleteFanoutSender, CompletePublicationAttempt,
@@ -117,6 +130,10 @@ pub(in crate::node_runtime) use complete_pending_inspection::{
     TerminalReservationAuthority, TerminalReservationObservation, TerminalSlotRetirementAuthority,
     TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
     UnstartedAbandonmentObservation,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use complete_pending_inspection::{
+    BufferedAppendRecovery, RemotePartEofStopped,
 };
 pub(in crate::node_runtime) use complete_pending_inspection::{
     CompleteAbandonedEvidence, CompleteAbandonedQuery, CompleteAcceptanceEvidence,
@@ -131,6 +148,9 @@ pub(in crate::node_runtime) use complete_pending_inspection::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
 };
+pub(crate) use complete_pending_inspection::{
+    PeeringAbandonmentRestart, PeeringAbandonmentSuccessorReport, PeeringSuccessorPhase,
+};
 pub(in crate::node_runtime) use complete_pending_inspection::{
     RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
@@ -139,11 +159,21 @@ pub(in crate::node_runtime) use complete_pending_inspection::{
 #[allow(dead_code)] // Local bounded observation; admitted witness confirmation is not selected yet.
 mod complete_settled_prefix;
 pub(super) use complete_settled_prefix::CompletePrefixValidationCache;
+#[cfg(test)]
+pub(super) use complete_settled_prefix::PeeringFinalizerReleasePermit;
 pub(in crate::node_runtime) use complete_settled_prefix::{
     CompleteApplicationError, CompleteApplicationQuery, CompleteApplicationRequest,
 };
 pub(in crate::node_runtime) use complete_settled_prefix::{
     CompleteSettledPrefixError, CompleteSettledPrefixRead,
+};
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_settled_prefix::{
+    PeeringReplicaDelivery, PeeringReplicaRemoteAttempt, PeeringRestartResumeError,
+};
+#[cfg(test)]
+pub(super) use complete_settled_prefix::{
+    PeeringReplicaFixtureInputs, PeeringReplicaRestartProgress,
 };
 
 #[path = "complete_abandonment_record.rs"]
@@ -216,8 +246,22 @@ pub(crate) fn decode_metadata_command_checkpoint_candidate_rows(
     pg_id: PgId,
     limit: usize,
 ) -> Vec<MetadataCommandCheckpoint> {
+    decode_checkpoint_candidates_with_work(rows, cluster_epoch, pg_id, limit, None)
+        .expect("unbounded checkpoint candidate decode")
+}
+
+fn decode_checkpoint_candidates_with_work(
+    rows: Vec<MetadataCommandCheckpointCandidateRow>,
+    cluster_epoch: ClusterEpoch,
+    pg_id: PgId,
+    limit: usize,
+    work: Option<&PrefixValidationWork>,
+) -> Result<Vec<MetadataCommandCheckpoint>, StoreError> {
     let mut checkpoints = Vec::new();
     for row in rows {
+        if let Some(work) = work {
+            work.check()?;
+        }
         let Ok(applied_log_index) = decode_nonnegative_u64(
             "decode metadata command checkpoint candidate log index",
             row.applied_log_index,
@@ -243,7 +287,10 @@ pub(crate) fn decode_metadata_command_checkpoint_candidate_rows(
             break;
         }
     }
-    checkpoints
+    if let Some(work) = work {
+        work.check()?;
+    }
+    Ok(checkpoints)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1549,6 +1596,29 @@ struct MetadataTableDigestStats {
 }
 
 impl PgStore {
+    /// A retirement receipt is still an owner until an explicit acknowledged
+    /// removal. Its report needs both the exact successor log row and the
+    /// source-epoch proof chain, not just the singleton receipt bytes.
+    /// Call within the transaction that would change that evidence.
+    pub(super) fn require_unpinned_peering_retirement_history(&self) -> Result<(), StoreError> {
+        debug_assert!(!self.conn.is_autocommit());
+        self.check_peering_retirement_history_pin()
+    }
+
+    fn check_peering_retirement_history_pin(&self) -> Result<(), StoreError> {
+        if self.query_row_cached(
+            "SELECT EXISTS(SELECT 1 FROM metadata_command_peering_retirements)",
+            [],
+            "check Peering retirement history pin",
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::MetadataCommandContention {
+                context: "metadata history pinned by pending Peering retirement acknowledgement",
+            });
+        }
+        Ok(())
+    }
+
     fn pending_metadata_command_route_dependency_checksum(
         command_id: MetadataCommandId,
         command_checksum: u64,
@@ -2535,6 +2605,7 @@ impl PgStore {
         )?;
 
         let result = (|| {
+            self.require_unpinned_peering_retirement_history()?;
             if self
                 .query_row_cached_optional(
                     "SELECT 1 FROM metadata_command_pending_slot WHERE singleton = 0",
@@ -2601,6 +2672,7 @@ impl PgStore {
         )?;
 
         let result = (|| {
+            self.require_unpinned_peering_retirement_history()?;
             if self
                 .query_row_cached_optional(
                     "SELECT 1 FROM metadata_command_pending_slot WHERE singleton = 0",
@@ -2693,6 +2765,7 @@ impl PgStore {
         )?;
 
         let result = (|| {
+            self.require_unpinned_peering_retirement_history()?;
             self.conn
                 .execute_batch("PRAGMA defer_foreign_keys = ON")
                 .map_err(|e| StoreError::Db {
@@ -2770,6 +2843,7 @@ impl PgStore {
         )?;
 
         let result = (|| {
+            self.require_unpinned_peering_retirement_history()?;
             if self
                 .query_row_cached_optional(
                     "SELECT 1 FROM metadata_command_pending_slot WHERE singleton = 0",
@@ -3608,6 +3682,7 @@ impl PgStore {
             )
         })?;
         let result = (|| {
+            self.require_unpinned_peering_retirement_history()?;
             let trial = MetadataTransaction::begin(
                 self,
                 "validate metadata command publication start (savepoint)",
@@ -3771,6 +3846,15 @@ impl PgStore {
         node_id: u32,
         command: &payload_staging::EncodedContextualCommand<'_>,
     ) -> Result<MetadataCommandStartupDisposition, StoreError> {
+        self.complete_command_startup_disposition_with_work(node_id, command, None)
+    }
+
+    pub(super) fn complete_command_startup_disposition_with_work(
+        &self,
+        node_id: u32,
+        command: &payload_staging::EncodedContextualCommand<'_>,
+        work: Option<&PrefixValidationWork>,
+    ) -> Result<MetadataCommandStartupDisposition, StoreError> {
         self.require_usable_connection()?;
         if self.conn.is_autocommit() {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
@@ -3785,9 +3869,10 @@ impl PgStore {
                 cluster_epoch: command.id().cluster_epoch(),
             });
         }
-        self.metadata_command_identity_startup_disposition(
+        self.metadata_command_identity_startup_disposition_with_work(
             node_id,
             &TerminalCommandIdentity::complete(command),
+            work,
         )
     }
 
@@ -3815,8 +3900,17 @@ impl PgStore {
         node_id: u32,
         command: &TerminalCommandIdentity<'_>,
     ) -> Result<MetadataCommandStartupDisposition, StoreError> {
+        self.metadata_command_identity_startup_disposition_with_work(node_id, command, None)
+    }
+
+    fn metadata_command_identity_startup_disposition_with_work(
+        &self,
+        node_id: u32,
+        command: &TerminalCommandIdentity<'_>,
+        work: Option<&PrefixValidationWork>,
+    ) -> Result<MetadataCommandStartupDisposition, StoreError> {
         let Some((abandoned, previous_log_hash, log_hash)) =
-            self.validated_historical_terminal_metadata_command(node_id, command)?
+            self.validated_historical_terminal_metadata_command(node_id, command, work)?
         else {
             return Ok(MetadataCommandStartupDisposition::Absent);
         };
@@ -3891,17 +3985,25 @@ impl PgStore {
         &self,
         node_id: u32,
         command: &TerminalCommandIdentity<'_>,
+        work: Option<&PrefixValidationWork>,
     ) -> Result<Option<(bool, u64, u64)>, StoreError> {
+        if let Some(work) = work {
+            work.check()?;
+        }
         let command_id = command.id();
         let terminal = self.exact_terminal_metadata_command(node_id, command)?;
+        if let Some(work) = work {
+            work.check()?;
+        }
         let Some((abandoned, target_previous_log_hash, target_log_hash)) = terminal else {
             return Ok(None);
         };
         let target_index = command_id.log_index().get();
-        let checkpoints = self.metadata_command_checkpoint_candidates(
+        let checkpoints = self.metadata_command_checkpoint_candidates_with_work(
             command_id.cluster_epoch(),
             u64::MAX,
             METADATA_COMMAND_CHECKPOINT_RETAIN_PER_EPOCH,
+            work,
         )?;
         let (mut raw_log_index, last_index, mut applied_log_hash, anchor_hash) =
             if let Some(anchor) = checkpoints
@@ -3931,6 +4033,9 @@ impl PgStore {
             };
         let mut last_previous_log_hash = applied_log_hash;
         while raw_log_index <= last_index {
+            if let Some(work) = work {
+                work.historical_link()?;
+            }
             let log_index = MetadataCommandLogIndex::new(raw_log_index)
                 .expect("historical metadata command log index is non-zero");
             let (command_checksum, previous_log_hash, log_hash) = if let Some(entry) = self
@@ -4009,6 +4114,9 @@ impl PgStore {
             raw_log_index = raw_log_index
                 .checked_add(1)
                 .expect("historical metadata command log index can advance");
+        }
+        if let Some(work) = work {
+            work.check()?;
         }
         if applied_log_hash != anchor_hash {
             return Err(StoreError::MetadataCommandLogHashMismatch {
@@ -4717,6 +4825,7 @@ impl PgStore {
         if let Some(hook) = BEFORE_PENDING_SLOT_EFFECT.with(|slot| slot.borrow_mut().take()) {
             hook(!self.conn.is_autocommit());
         }
+        self.require_unpinned_peering_retirement_history()?;
         if let Some(prefix) = prefix {
             prefix.before_effect()?;
         }
@@ -5155,6 +5264,7 @@ impl PgStore {
                 {
                     hook(!self.conn.is_autocommit());
                 }
+                self.require_unpinned_peering_retirement_history()?;
                 let updated = self.execute_cached(
                     "UPDATE metadata_command_pending_slot \
                  SET cluster_epoch = ?1, pg_id = ?2, log_index = ?3, \
@@ -5539,6 +5649,7 @@ impl PgStore {
         self.with_metadata_command_checkpoint_transaction(|| {
             #[cfg(test)]
             self.test_before_complete_maintenance_effect();
+            self.require_unpinned_peering_retirement_history()?;
             recording.require_effect(self, checkpoint.cluster_epoch)?;
             self.conn
                 .execute(
@@ -5648,17 +5759,36 @@ impl PgStore {
         max_applied_log_index: u64,
         limit: usize,
     ) -> Result<Vec<MetadataCommandCheckpoint>, StoreError> {
+        self.metadata_command_checkpoint_candidates_with_work(
+            cluster_epoch,
+            max_applied_log_index,
+            limit,
+            None,
+        )
+    }
+
+    fn metadata_command_checkpoint_candidates_with_work(
+        &self,
+        cluster_epoch: ClusterEpoch,
+        max_applied_log_index: u64,
+        limit: usize,
+        work: Option<&PrefixValidationWork>,
+    ) -> Result<Vec<MetadataCommandCheckpoint>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let rows =
-            self.metadata_command_checkpoint_candidate_rows(cluster_epoch, max_applied_log_index)?;
-        Ok(decode_metadata_command_checkpoint_candidate_rows(
+        let rows = self.metadata_command_checkpoint_candidate_rows_with_work(
+            cluster_epoch,
+            max_applied_log_index,
+            work,
+        )?;
+        decode_checkpoint_candidates_with_work(
             rows,
             cluster_epoch,
             PgId::new(self.pg_id),
             limit,
-        ))
+            work,
+        )
     }
 
     pub(crate) fn metadata_command_checkpoint_candidate_rows(
@@ -5666,6 +5796,22 @@ impl PgStore {
         cluster_epoch: ClusterEpoch,
         max_applied_log_index: u64,
     ) -> Result<Vec<MetadataCommandCheckpointCandidateRow>, StoreError> {
+        self.metadata_command_checkpoint_candidate_rows_with_work(
+            cluster_epoch,
+            max_applied_log_index,
+            None,
+        )
+    }
+
+    fn metadata_command_checkpoint_candidate_rows_with_work(
+        &self,
+        cluster_epoch: ClusterEpoch,
+        max_applied_log_index: u64,
+        work: Option<&PrefixValidationWork>,
+    ) -> Result<Vec<MetadataCommandCheckpointCandidateRow>, StoreError> {
+        if let Some(work) = work {
+            work.check()?;
+        }
         let catalogue_rows: i64 = self
             .conn
             .query_row(
@@ -5711,7 +5857,7 @@ impl PgStore {
                 context: "prepare metadata command checkpoint candidate scan",
                 source: source.into(),
             })?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(
                 rusqlite::params![
                     cluster_epoch.get() as i64,
@@ -5733,13 +5879,18 @@ impl PgStore {
                 context: "scan metadata command checkpoint candidates",
                 source: source.into(),
             })?;
-        let rows = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| StoreError::Db {
+        let mut candidates = Vec::new();
+        loop {
+            if let Some(work) = work {
+                work.check()?;
+            }
+            let Some(row) = rows.next() else { break };
+            candidates.push(row.map_err(|source| StoreError::Db {
                 context: "decode metadata command checkpoint candidate row",
                 source: source.into(),
-            })?;
-        Ok(rows)
+            })?);
+        }
+        Ok(candidates)
     }
 
     fn validate_metadata_command_checkpoint_state_read_only(
@@ -6069,6 +6220,12 @@ impl PgStore {
             else {
                 break;
             };
+            if !advanced {
+                // Startup replay has the PG owner but may be in autocommit.
+                // A valid retirement cannot be created alongside this tail:
+                // retirement requires the exact settled successor with no tail.
+                self.check_peering_retirement_history_pin()?;
+            }
             self.verify_metadata_command_log_entry(
                 node_id,
                 cluster_epoch,
@@ -6563,6 +6720,9 @@ impl PgStore {
         node_id: u32,
         slot: &PendingMetadataCommandSlot,
     ) -> Result<(), StoreError> {
+        // Recovery must not repair away conflicting slot evidence behind an
+        // extant retirement receipt. Valid receipt creation removed this slot.
+        self.check_peering_retirement_history_pin()?;
         let removed = self.execute_cached(
             "DELETE FROM metadata_command_pending_slot \
              WHERE singleton = 0 \
@@ -7042,6 +7202,7 @@ impl PgStore {
         let (command_checksum, command_bytes) = command.record(true);
         #[cfg(test)]
         before_insert()?;
+        self.require_unpinned_peering_retirement_history()?;
         // Complete authority is checked after position/receipt reads and
         // encoding, immediately beside the first durable write.
         record.require_effect(self, node_id)?;
@@ -7245,6 +7406,7 @@ impl PgStore {
             )?;
             #[cfg(test)]
             self.test_before_complete_maintenance_effect();
+            self.require_unpinned_peering_retirement_history()?;
             compaction.require_effect(self, cluster_epoch)?;
             for (log_index, receipt) in receipts {
                 self.insert_metadata_command_terminal_receipt(cluster_epoch, log_index, &receipt)?;

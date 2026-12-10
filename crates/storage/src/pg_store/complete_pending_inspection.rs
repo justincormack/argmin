@@ -50,6 +50,18 @@ pub(in crate::node_runtime) use transport::{
     StreamPartTerminalInstallationProof,
 };
 
+#[path = "complete_peering_abandonment_restart.rs"]
+mod peering_abandonment_restart;
+pub(crate) use peering_abandonment_restart::PeeringReceiptRemovalProof;
+#[cfg(test)]
+pub(crate) use peering_abandonment_restart::PeeringRetirementReport;
+#[cfg(test)]
+pub(in crate::node_runtime) use peering_abandonment_restart::PeeringSuccessorProbeMaterial;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use peering_abandonment_restart::RetiredRemoteFinalizerSubject;
+pub(crate) use peering_abandonment_restart::{
+    PeeringAbandonmentRestart, PeeringAbandonmentSuccessorReport, PeeringSuccessorPhase,
+};
 #[path = "payload_staging_remote_part_preparation.rs"]
 mod remote_part_preparation;
 #[path = "complete_pending_transport.rs"]
@@ -60,8 +72,15 @@ pub(in crate::node_runtime) use transport::CompleteAcceptanceDisposition;
 pub(in crate::node_runtime) use transport::CompletePublicationError;
 pub(in crate::node_runtime) use transport::CompletePublicationQuery;
 pub(super) use transport::CompletePublicationTransport;
+pub(in crate::node_runtime::pg_store) use transport::ParkedEmptyUploadPart;
 pub(in crate::node_runtime) use transport::PublicationObservation;
+pub(in crate::node_runtime::pg_store) use transport::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use transport::RemoteDirectStagingFileWriter;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use transport::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use transport::TestRetainedUploadPartBody;
+pub(in crate::node_runtime::pg_store) use transport::UploadPartAppliedLogPermit;
 pub(in crate::node_runtime) use transport::{
     AllocatedStreamWindow, CompleteApplicationAttempt, CompleteApplicationSendError,
     CompleteFanoutCompletion, CompleteFanoutSender, CompletePublicationAttempt,
@@ -74,6 +93,8 @@ pub(in crate::node_runtime) use transport::{
     TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
     UnstartedAbandonmentObservation,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use transport::{BufferedAppendRecovery, RemotePartEofStopped};
 pub(in crate::node_runtime) use transport::{
     CompleteAbandonedEvidence, CompleteAbandonedQuery, CompleteAcceptanceEvidence,
     CompleteAcceptanceKind, CompleteAcceptanceQuery, CompleteAppliedEvidence, CompleteAppliedQuery,
@@ -113,7 +134,230 @@ struct RetainedPending {
     observation: CompletePendingObservation,
 }
 
+impl RetainedPending {
+    /// A linked tombstone somewhere in the retained log is insufficient for
+    /// carrying a pending source into another epoch. The slot must be
+    /// unstarted and its exact tombstone must be the stored prefix tip.
+    /// This observation belongs to the transaction that loaded the slot; it
+    /// grants neither destination admission nor installation authority.
+    fn require_abandoned_source_tip(
+        &self,
+        pg: &PgStore,
+        node_id: u32,
+    ) -> Result<MetadataCommandReplicaState, StoreError> {
+        let id = self.observation.id;
+        let invalid = || StoreError::MetadataCommandLogConflict {
+            node_id,
+            pg_id: pg.pg_id,
+            cluster_epoch: id.cluster_epoch(),
+            log_index: id.log_index().get(),
+        };
+        let MetadataCommandStartupDisposition::Abandoned { log_hash, .. } =
+            self.observation.terminal
+        else {
+            return Err(invalid());
+        };
+        let prefix = pg.metadata_command_replica_state()?;
+        if pg.conn.is_autocommit()
+            || self.observation.publication_started
+            || prefix.cluster_epoch != id.cluster_epoch()
+            || prefix.applied_log_index != id.log_index().get()
+            || prefix.applied_log_hash.value() != log_hash
+        {
+            return Err(invalid());
+        }
+        Ok(prefix)
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::node_runtime::server::retained_upload_part_fixture::FixturePendingSlotState;
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl CompletePendingObservation {
+    fn matches_fixture_state(&self, state: FixturePendingSlotState) -> bool {
+        use FixturePendingSlotState as Slot;
+        use MetadataCommandStartupDisposition as Terminal;
+        matches!(
+            (state, self.publication_started, self.terminal),
+            (Slot::Unmarked, false, Terminal::Absent)
+                | (Slot::Marked, true, Terminal::Absent)
+                | (Slot::Applied, true, Terminal::Applied { .. })
+        )
+    }
+}
+
 impl PgStore {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn fixture_pending_part_eof(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        session: &crate::StreamUploadRecord,
+        segments: &[crate::StreamUploadSegmentRecord],
+        stopped: &super::RemotePartEofStopped,
+        expectation: (
+            &crate::BucketWriteReservationRecord,
+            FixturePendingSlotState,
+        ),
+    ) -> Result<bool, CompletePendingInspectionError> {
+        let (proof, state) = expectation;
+        if stopped.id().log_index().get() != segments.len() as u64 + 2 {
+            return Ok(false);
+        }
+        self.fixture_exact_part_eof_slot(
+            node_id,
+            topology,
+            &session.bucket,
+            stopped,
+            state,
+            |context| context.fixture_matches_part_eof_install(session, segments, proof),
+        )
+    }
+
+    /// Only used with the fixture's independent applied-log and manifest checks.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn fixture_pending_applied_part_eof(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        bucket: &BucketName,
+        stopped: &super::RemotePartEofStopped,
+    ) -> Result<bool, CompletePendingInspectionError> {
+        self.fixture_exact_part_eof_slot(
+            node_id,
+            topology,
+            bucket,
+            stopped,
+            FixturePendingSlotState::Applied,
+            |_| true,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn fixture_exact_part_eof_slot(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        bucket: &BucketName,
+        stopped: &super::RemotePartEofStopped,
+        state: FixturePendingSlotState,
+        matches_context: impl FnOnce(&ContextualCommand) -> bool,
+    ) -> Result<bool, CompletePendingInspectionError> {
+        let snapshot = self.command_build_snapshot()?;
+        let mut exact = false;
+        let pending = self.inspect_pending_with_slot_observation(node_id, topology, |slot| {
+            exact = slot.scope_bucket.as_ref() == Some(bucket)
+                && stopped.matches_command(slot.id, checksum::sha256::digest(&slot.command_bytes));
+        })?;
+        let matches = exact
+            && pending.is_some_and(|pending| {
+                pending.observation.matches_fixture_state(state)
+                    && matches_context(&pending.context)
+            });
+        snapshot.finish()?;
+        Ok(matches)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn fixture_pending_part_append(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        session: &crate::StreamUploadRecord,
+        recovery: &super::BufferedAppendRecovery,
+        expected: (u32, FixturePendingSlotState),
+    ) -> Result<Option<crate::StreamUploadSegmentRecord>, CompletePendingInspectionError> {
+        let snapshot = self.command_build_snapshot()?;
+        let mut matches = false;
+        let pending = self.inspect_pending_with_slot_observation(node_id, topology, |slot| {
+            matches = slot.id.log_index().get() == u64::from(expected.0) + 2
+                && slot.scope_bucket.as_ref() == Some(&session.bucket)
+                && recovery.matches_command(slot.id, checksum::sha256::digest(&slot.command_bytes));
+        })?;
+        let segment = pending
+            .filter(|pending| matches && pending.observation.matches_fixture_state(expected.1))
+            .and_then(|pending| {
+                pending
+                    .context
+                    .fixture_stream_part_segment(session, expected.0)
+                    .cloned()
+            });
+        snapshot.finish()?;
+        Ok(segment)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn matches_fixture_retirement_slot(
+        &self,
+        request: &CompleteRetirementRequest<'_>,
+    ) -> Result<bool, CompletePendingInspectionError> {
+        let snapshot = self.command_build_snapshot()?;
+        let mut matches_identity = false;
+        let pending = self.inspect_pending_with_slot_observation(
+            request.node_id().as_u32(),
+            request.topology(),
+            |slot| {
+                matches_identity = slot.id == request.id()
+                    && checksum::sha256::digest(&slot.command_bytes) == request.command_sha256();
+            },
+        )?;
+        let matches = matches_identity
+            && pending.is_some_and(|pending| {
+                pending.observation.publication_started
+                    && matches!(
+                        pending.observation.terminal,
+                        MetadataCommandStartupDisposition::Applied { .. }
+                    )
+            });
+        snapshot.finish()?;
+        Ok(matches)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn matches_retained_part_fixture_pending(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        bucket: &BucketName,
+        expected: Option<(
+            &crate::node_runtime::pg_store::StoppedRemoteIntroduction,
+            FixturePendingSlotState,
+        )>,
+    ) -> Result<bool, CompletePendingInspectionError> {
+        let snapshot = self.command_build_snapshot()?;
+        let mut matches_bytes = false;
+        let pending = self.inspect_pending_with_slot_observation(node_id, topology, |slot| {
+            matches_bytes = expected.is_some_and(|(expected, _)| {
+                slot.scope_bucket.as_ref() == Some(bucket)
+                    && expected
+                        .matches_command(slot.id, checksum::sha256::digest(&slot.command_bytes))
+            });
+        })?;
+        let matches = match (pending, expected) {
+            (None, None) => self
+                .conn
+                .query_row(
+                    "SELECT NOT (EXISTS(SELECT 1 FROM metadata_command_pending_route_dependencies)
+                 OR EXISTS(SELECT 1 FROM metadata_command_pending_staging_protection)
+                 OR EXISTS(SELECT 1 FROM metadata_command_pending_placed_reference_pages)
+                 OR EXISTS(SELECT 1 FROM metadata_command_pending_reclaim_reference_pages))",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|source| StoreError::Db {
+                    context: "inspect fixture retired slot indexes",
+                    source: source.into(),
+                })?,
+            (Some(pending), Some((_, state))) => {
+                matches_bytes && pending.observation.matches_fixture_state(state)
+            }
+            _ => false,
+        };
+        snapshot.finish()?;
+        Ok(matches)
+    }
+
     pub(in super::super) fn inspect_complete_pending_command(
         &self,
         node_id: u32,
@@ -151,6 +395,26 @@ impl PgStore {
         node_id: u32,
         topology: &PgTopology,
     ) -> Result<Option<RetainedPending>, StoreError> {
+        self.inspect_pending_with_slot_observation(node_id, topology, |_| ())
+    }
+
+    fn inspect_pending_with_slot_observation(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        observe: impl FnOnce(&PendingMetadataCommandSlot),
+    ) -> Result<Option<RetainedPending>, StoreError> {
+        self.inspect_pending_checked(node_id, topology, None, |_| Ok(()), observe)
+    }
+
+    fn inspect_pending_checked(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        work: Option<&PrefixValidationWork>,
+        check_subject: impl FnOnce(&ContextualCommand) -> Result<(), StoreError>,
+        observe: impl FnOnce(&PendingMetadataCommandSlot),
+    ) -> Result<Option<RetainedPending>, StoreError> {
         self.require_usable_connection()?;
         if self.conn.is_autocommit() || !topology.contains_pg(PgId::new(self.pg_id)) {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
@@ -177,6 +441,7 @@ impl PgStore {
             })?;
         let observation = if let Some(slot) = slot {
             let context = context.expect("slot validator retains the complete context");
+            check_subject(&context)?;
             let encoded =
                 context
                     .encode_command()
@@ -186,8 +451,8 @@ impl PgStore {
                         cluster_epoch: slot.id.cluster_epoch(),
                         log_index: slot.id.log_index().get(),
                     })?;
-            encoded.require_retained_pending_indexes(self, node_id, topology)?;
-            let terminal = encoded.inspect_terminal_in_open_transaction(self, node_id)?;
+            encoded.require_retained_pending_indexes_with_work(self, node_id, topology, work)?;
+            let terminal = encoded.inspect_terminal_with_work(self, node_id, work)?;
             // A same-epoch missing terminal can only occupy the next slot. An
             // older/newer epoch stays explicitly unresolved for route-aware
             // recovery; this observation does not decide whether it may apply.
@@ -202,6 +467,7 @@ impl PgStore {
                     log_index: slot.id.log_index().get(),
                 });
             }
+            observe(&slot);
             Some(RetainedPending {
                 context,
                 observation: CompletePendingObservation {

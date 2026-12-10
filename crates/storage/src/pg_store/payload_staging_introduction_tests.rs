@@ -105,6 +105,13 @@ pub(super) fn seed_upload_with_encryption(
 }
 
 pub(super) fn command(owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
+    command_with_encryption(owner, crate::tests::metadata_only_test_encryption())
+}
+
+fn command_with_encryption(
+    owner: &StagingOwnerRecord,
+    encryption: crate::ObjectEncryption,
+) -> MetadataCommandEnvelope {
     let subject = &owner.subject;
     let payload = match &subject.target {
         StagingTarget::DirectPut => MetadataCommandPayload::ReserveObjectGeneration(
@@ -126,7 +133,7 @@ pub(super) fn command(owner: &StagingOwnerRecord) -> MetadataCommandEnvelope {
                         },
                         StagingTarget::DirectPut => unreachable!(),
                     },
-                    encryption: crate::tests::metadata_only_test_encryption(),
+                    encryption,
                 },
                 subject.payload_generation, 1_000, Some(50_000),
                 proof(subject, subject.creation_operation()), subject.issuer.clone(),
@@ -140,14 +147,39 @@ pub(super) fn setup(
     pg: &PgStore,
     target: StagingTarget,
 ) -> (StagingOwnerRecord, MetadataCommandEnvelope) {
-    let mut original = fixture(target);
+    setup_with_encryption(
+        pg,
+        target,
+        crate::tests::metadata_only_test_encryption(),
+        |_| {},
+    )
+}
+
+pub(super) fn setup_with_encryption(
+    pg: &PgStore,
+    target: StagingTarget,
+    encryption: crate::ObjectEncryption,
+    configure: impl FnOnce(&mut crate::storage_node_server::StorageNodeProcessConfig),
+) -> (StagingOwnerRecord, MetadataCommandEnvelope) {
+    setup_from_fixture(pg, fixture(target), encryption, configure)
+}
+
+pub(super) fn setup_from_fixture(
+    pg: &PgStore,
+    mut original: StagingOwnerRecord,
+    encryption: crate::ObjectEncryption,
+    configure: impl FnOnce(&mut crate::storage_node_server::StorageNodeProcessConfig),
+) -> (StagingOwnerRecord, MetadataCommandEnvelope) {
     original.subject.id.introduction = MetadataCommandId::new(
         original.subject.originating_epoch,
         original.subject.object_pg,
         MetadataCommandLogIndex::new(1).unwrap(),
     );
-    with_time_and_monotonic_override(1_000, 70_000, || seed_upload(pg, &mut original));
-    let config = capture::config(&original);
+    with_time_and_monotonic_override(1_000, 70_000, || {
+        seed_upload_with_encryption(pg, &mut original, encryption.clone());
+    });
+    let mut config = capture::config(&original);
+    configure(&mut config);
     let owner = with_time_and_monotonic_override(1_000, 70_000, || {
         capture::introduce(
             pg,
@@ -157,7 +189,7 @@ pub(super) fn setup(
         )
         .unwrap()
     });
-    let command = command(&owner);
+    let command = command_with_encryption(&owner, encryption);
     let decoded = crate::metadata_command::decode_metadata_command_envelope(
         &command.command_bytes(),
         &crate::node_runtime::MetadataCommandDecodeAuthority::new_for_test(),

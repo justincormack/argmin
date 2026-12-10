@@ -15,6 +15,9 @@ use crate::node_runtime::pg_store::{
     CompletePendingEvidence, CompletePendingRequest, CompleteRetirementSendError,
     TerminalReservationObservation,
 };
+pub(in crate::node_runtime::pg_store) use remote::{
+    RemoteStreamPutRequest, RemoteStreamPutRequestFailure, RemoteStreamPutRequestStep,
+};
 
 #[derive(Debug)]
 pub(in crate::node_runtime) enum StreamPutContenderError {

@@ -88,8 +88,8 @@ fn complete_stream_allocation_frozen_composites() {
     let reply = encode_response(digest(&bytes), &segment());
     let kind = StorageRpcMessageKind::ObjectStreamSegmentAppendPrepare;
     for (literal, payload) in [
-        (include_str!("testdata/stream_allocation_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"), bytes.clone()),
-        (include_str!("testdata/stream_allocation_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_response.hex"), encode_storage_rpc_success_response(&reply)),
+        (include_str!("testdata/stream_allocation_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"), bytes.clone()),
+        (include_str!("testdata/stream_allocation_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_response.hex"), encode_storage_rpc_success_response(&reply)),
     ] {
         let frame = encode_storage_rpc_frame(17, kind, &payload).unwrap();
         assert_eq!(frame, crate::tests::frozen_hex_fixture(literal));
@@ -209,8 +209,8 @@ fn complete_stream_file_primary_codec_and_framing() {
     assert!(decode_response(&response, digest(&allocation)).is_err());
     let kind = StorageRpcMessageKind::ObjectStreamSegmentAppendPrepare;
     for (literal, payload) in [
-        (include_str!("testdata/stream_file_primary_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"), bytes),
-        (include_str!("testdata/stream_file_primary_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_response.hex"), encode_storage_rpc_success_response(&response)),
+        (include_str!("testdata/stream_file_primary_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"), bytes),
+        (include_str!("testdata/stream_file_primary_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_response.hex"), encode_storage_rpc_success_response(&response)),
     ] {
         let frame = encode_storage_rpc_frame(17, kind, &payload).unwrap();
         assert_eq!(frame, crate::tests::frozen_hex_fixture(literal));

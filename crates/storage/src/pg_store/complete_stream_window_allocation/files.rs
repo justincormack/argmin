@@ -12,9 +12,21 @@ pub(in crate::node_runtime) use handoff::{
 
 #[path = "handoff.rs"]
 mod handoff;
+use handoff::AcknowledgedStreamStagingSegment;
+pub(in crate::node_runtime::pg_store) use handoff::ParkedEmptyUploadPart;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use handoff::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use handoff::TestRetainedUploadPartBody;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use handoff::{BufferedAppendRecovery, RemotePartEofStopped};
+pub(in crate::node_runtime::pg_store) use handoff::{
+    DeclinedPartParkResult, DeclinedPartSnapshotPark,
+};
 #[path = "file_sender.rs"]
 mod sender;
 use sender::FileAttempts;
+pub(in crate::node_runtime::pg_store) use sender::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use sender::RemoteStreamFileAttempt;
 
 #[must_use]
@@ -57,10 +69,44 @@ impl<'route> AllocatedStreamWindow<'route> {
                 .read
                 .deadline()
                 .min(window.terminal.owner.work_deadline());
+            // The held read and publication owner already carry conservative
+            // absolute cutoffs. Reprojecting their local deadline as fresh wire
+            // authority subtracts clock skew again on each segment handoff.
+            let route = &window.terminal.owner.route;
+            let (_, route_fence) = route.staging_file_placement()?;
+            let read_fence = window.read.file_effect_fence()?;
+            let mut cutoff = window.read.publication_cutoff();
+            cutoff.portable_wall_valid_until_ms = cutoff.portable_wall_valid_until_ms.min(
+                window
+                    .terminal
+                    .owner
+                    .captured_deadline()
+                    .portable
+                    .portable_wall_valid_until_ms,
+            );
+            if let Some(bound) = route_fence.deadline() {
+                cutoff.portable_wall_valid_until_ms = cutoff
+                    .portable_wall_valid_until_ms
+                    .min(bound.portable_wall_valid_until_ms());
+            }
+            if let Some(bound) = read_fence.deadline() {
+                cutoff.portable_wall_valid_until_ms = cutoff
+                    .portable_wall_valid_until_ms
+                    .min(bound.authority_valid_until_ms());
+            }
+            let (deadline, cutoff) = route.intersect_deadline(deadline, cutoff);
+            let fence = read_fence.intersect(route_fence)?.intersect(
+                AdmittedRouteEffectFence::bind_portable(
+                    route.epoch(),
+                    cutoff.portable_wall_valid_until_ms,
+                    cutoff.portable_wall_valid_until_ms,
+                ),
+            )?;
+            fence.require_valid_for(route.epoch())?;
             let mut held = session.borrow_complete_primary(
                 client,
                 self.id().pg_id(),
-                window.terminal.owner.route.epoch(),
+                route.epoch(),
                 deadline,
             )?;
             // Compare under the transport mutex before constructing/sending the
@@ -69,14 +115,17 @@ impl<'route> AllocatedStreamWindow<'route> {
             let bytes = self.file_inspection_bytes()?;
             held.inspect_stream_file_primary(&bytes)?;
             window.require_valid()?;
-            let fence = window.capture_file_fence_until(deadline)?;
             held.release_until()?;
             window.require_valid()?;
             fence.require_valid_for(window.terminal.owner.route.epoch())?;
-            Ok((fence, deadline))
+            Ok((fence, deadline, cutoff))
         })();
-        self.finish_file_binding(result)
-            .and_then(StreamStagingFileWriter::into_remote_dispatch)
+        let (binding, cutoff) = match result {
+            Ok((fence, deadline, cutoff)) => (Ok((fence, deadline)), Some(cutoff)),
+            Err(error) => (Err(error), None),
+        };
+        self.finish_file_binding(binding)
+            .and_then(|writer| writer.into_remote_dispatch(cutoff))
     }
 
     pub(in crate::node_runtime) fn into_stream_file_dispatch_embedded(
@@ -85,7 +134,7 @@ impl<'route> AllocatedStreamWindow<'route> {
     ) -> Result<RemoteStreamStagingFileWriter<'route>, StreamStagingFileFailure<'route>> {
         let result = self.into_stream_file_writer_embedded(&section);
         drop(section);
-        result.and_then(StreamStagingFileWriter::into_remote_dispatch)
+        result.and_then(|writer| writer.into_remote_dispatch(None))
     }
 
     pub(in crate::node_runtime) fn into_stream_file_writer_embedded(
@@ -167,6 +216,7 @@ impl<'route> AllocatedStreamWindow<'route> {
 impl<'route> StreamStagingFileWriter<'route> {
     fn into_remote_dispatch(
         self,
+        captured: Option<crate::storage_rpc::StorageRpcOperationDeadline>,
     ) -> Result<RemoteStreamStagingFileWriter<'route>, StreamStagingFileFailure<'route>> {
         let window = &self.allocated.window;
         let checked = window.require_valid().and_then(|()| {
@@ -178,12 +228,14 @@ impl<'route> StreamStagingFileWriter<'route> {
             Ok(inspection) => {
                 // Freeze the transport upper bound once; retries cannot project
                 // a later cutoff or replace the successful allocation evidence.
-                let deadline = self.fence.deadline().expect("bounded confirmed window");
-                let cutoff = crate::storage_rpc::StorageRpcOperationDeadline {
-                    portable_wall_valid_until_ms: deadline
-                        .portable_wall_valid_until_ms()
-                        .min(deadline.authority_valid_until_ms()),
-                };
+                let cutoff = captured.unwrap_or_else(|| {
+                    let deadline = self.fence.deadline().expect("bounded confirmed window");
+                    crate::storage_rpc::StorageRpcOperationDeadline {
+                        portable_wall_valid_until_ms: deadline
+                            .portable_wall_valid_until_ms()
+                            .min(deadline.authority_valid_until_ms()),
+                    }
+                });
                 Ok(RemoteStreamStagingFileWriter {
                     writer: self,
                     inspection,
@@ -301,6 +353,20 @@ impl RemoteStreamStagingFileWriter<'_> {
 }
 
 impl StreamStagingFileFailure<'_> {
+    pub(in crate::node_runtime::pg_store) fn into_recovery_parts(
+        self,
+    ) -> (
+        MetadataCommandId,
+        (crate::BucketName, crate::ObjectKey),
+        StreamUploadSegmentRecord,
+        Error,
+    ) {
+        let id = self.id();
+        let session = self.allocated.expected.session();
+        let object = (session.bucket.clone(), session.key.clone());
+        (id, object, self.allocated.segment, self.error)
+    }
+
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_binding_state(
         &self,

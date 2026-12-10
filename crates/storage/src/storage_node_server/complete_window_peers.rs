@@ -19,6 +19,22 @@ pub(super) struct WindowPeers {
     clients: BTreeMap<NodeId, UnixStorageNodeClient>,
 }
 
+/// Only process-owned endpoint provisioning can build this read roster. A
+/// raw client with a matching advertised TCP label does not qualify.
+#[cfg(test)]
+pub(super) struct ProvisionedPeeringProgressClients(BTreeMap<NodeId, UnixStorageNodeClient>);
+
+#[cfg(test)]
+impl ProvisionedPeeringProgressClients {
+    pub(super) fn get(&self, member: NodeId) -> Option<&UnixStorageNodeClient> {
+        self.0.get(&member)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 fn invalid(message: &'static str) -> StorageNodeServerError {
     StoreError::Io {
         context: "receiver window peer configuration",
@@ -40,7 +56,24 @@ impl PeerTransport {
         }
         Ok(())
     }
-    fn new(
+
+    pub(super) fn require_peering_progress_auth(
+        &self,
+        node: NodeId,
+        process: Option<u64>,
+        verifier: Option<&StorageRpcServerAuthConfig>,
+    ) -> Result<(), StorageNodeServerError> {
+        if !process.zip(verifier).is_some_and(|(process, verifier)| {
+            process != 0
+                && self
+                    .auth
+                    .matches_peering_primary_process((node, process), verifier)
+        }) {
+            return Err(StorageNodeServerError::PeeringProgressSignerIdentityMismatch);
+        }
+        Ok(())
+    }
+    pub(super) fn new(
         endpoints: Vec<(NodeId, StorageRpcClientEndpoint)>,
         auth: StorageNodeStorageRpcClientCapability,
     ) -> Result<Self, StorageNodeServerError> {
@@ -114,6 +147,67 @@ impl PeerTransport {
             );
         }
         Ok(WindowPeers { clients })
+    }
+
+    /// Materialize only the selected Peering cohort from process-owned
+    /// endpoint provisioning. The local verifier must accept the exact
+    /// incarnation-bound signer; a window-only credential is insufficient.
+    #[cfg(test)]
+    pub(super) fn bind_peering_progress(
+        &self,
+        config: &StorageNodeProcessConfig,
+        installed: &peering_selection_route::InstalledPeeringSelectionRoute,
+        process: u64,
+        members: &[NodeId],
+        topology: &crate::PgTopology,
+        verifier: &StorageRpcServerAuthConfig,
+    ) -> Result<ProvisionedPeeringProgressClients, StoreError> {
+        let mismatch = || StoreError::RouteCapabilitySubjectMismatch {
+            operation: "bind provisioned Peering progress peers",
+        };
+        if installed.raft_term().is_none()
+            || installed.process_incarnation(config.node_id) != Some(process)
+        {
+            return Err(mismatch());
+        }
+        self.require_peering_progress_auth(config.node_id, Some(process), Some(verifier))
+            .map_err(|_| mismatch())?;
+        let rpc_auth = Some(Arc::new(self.auth.clone().into()));
+        let topology = Arc::new(topology.clone());
+        members
+            .iter()
+            .copied()
+            .filter(|&node| node != config.node_id)
+            .map(|node| {
+                let endpoint = self.endpoints.get(&node).ok_or_else(mismatch)?;
+                let expected = installed.endpoint(node).ok_or_else(mismatch)?;
+                // Match the route to its trusted connector without rebuilding
+                // TCP addresses, TLS identity, or trust roots from the label.
+                let matches = match endpoint.authority_identity() {
+                    StorageRpcEndpointAuthorityIdentity::Unix(path) => {
+                        !expected.starts_with("tcp://") && path == Path::new(expected)
+                    }
+                    StorageRpcEndpointAuthorityIdentity::Tcp(label) => {
+                        expected.starts_with("tcp://") && label == expected
+                    }
+                };
+                if !matches {
+                    return Err(mismatch());
+                }
+                Ok((
+                    node,
+                    UnixStorageNodeClient::with_endpoint_rpc_admission_settings_and_auth(
+                        node,
+                        config.cluster_epoch,
+                        endpoint.clone(),
+                        LocalUnixStorageNodeClientAdmissionSettings::DEFAULT,
+                        rpc_auth.clone(),
+                    )
+                    .with_pg_topology(Arc::clone(&topology)),
+                ))
+            })
+            .collect::<Result<_, _>>()
+            .map(ProvisionedPeeringProgressClients)
     }
 }
 

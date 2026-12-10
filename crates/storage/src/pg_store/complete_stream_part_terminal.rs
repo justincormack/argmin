@@ -24,8 +24,10 @@ pub(in crate::node_runtime) use installation::{
     StreamPartTerminalInstallation, StreamPartTerminalInstallationObservation,
     StreamPartTerminalInstallationProof,
 };
-use publication::RemoteStreamPartFinishFailure;
 use publication::StreamPartFinishFailure;
+pub(in crate::node_runtime::pg_store) use publication::{
+    RemoteStreamPartFinishError, RemoteStreamPartFinishFailure,
+};
 use reinspection::StreamPartReinspection;
 
 /// The command and exclusive reservation borrow must remain in the request
@@ -38,6 +40,15 @@ pub(in crate::node_runtime) struct RequestStreamPartTerminal<'request, 'route> {
 }
 
 impl RequestStreamPartTerminal<'_, '_> {
+    pub(in crate::node_runtime::pg_store) fn recovery_evidence(
+        &self,
+    ) -> Result<([u8; 32], BucketWriteReservationProof), Error> {
+        Ok((
+            self.terminal.command.digest()?,
+            self.binding.proof().clone(),
+        ))
+    }
+
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_binding_state(
         &self,

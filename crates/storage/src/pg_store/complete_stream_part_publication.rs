@@ -16,8 +16,10 @@ use retirement::StreamPartTerminal;
 
 #[path = "complete_stream_part_remote_terminal.rs"]
 mod remote_terminal;
-pub(in crate::node_runtime) use remote_terminal::RemoteStreamPartFinishFailure;
 use remote_terminal::RemoteStreamPartTerminal;
+pub(in crate::node_runtime) use remote_terminal::{
+    RemoteStreamPartFinishError, RemoteStreamPartFinishFailure,
+};
 
 struct TerminalParts<'request, 'route> {
     terminal: CompleteTerminalHandoff<'route>,

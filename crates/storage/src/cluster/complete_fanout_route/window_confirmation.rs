@@ -18,7 +18,7 @@ impl CompleteFanoutRoute<'_> {
         client: &UnixStorageNodeClient,
         deadline: Instant,
     ) -> Result<Instant, StoreError> {
-        if self.is_historical() {
+        if !matches!(self.subject, FanoutSubject::Current) {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "window confirmation requires current primary admission",
             });
@@ -31,7 +31,7 @@ impl CompleteFanoutRoute<'_> {
         &self,
     ) -> Result<Option<RemotePrimaryWindowWitness<'_>>, StoreError> {
         self.require_valid()?;
-        if self.is_historical() {
+        if !matches!(self.subject, FanoutSubject::Current) {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "window confirmation requires current primary admission",
             });

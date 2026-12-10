@@ -284,7 +284,7 @@ impl ActiveWriteEncryption {
         }
     }
 
-    fn encrypt_authorized_segment(
+    pub(super) fn encrypt_authorized_segment(
         &self,
         subject: &storage::SegmentEncryptionSubject,
         segment_index: u32,

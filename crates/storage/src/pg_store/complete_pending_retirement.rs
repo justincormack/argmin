@@ -75,6 +75,59 @@ impl CompleteRetirementQuery {
 }
 
 impl CompleteRetirementRequest<'_> {
+    /// A distinct, read-only operation. It can neither remove a pending slot
+    /// nor infer finalizer release from slot absence.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn inspect_retired_part_cleanup_response(
+        &self,
+        pg: &PgStore,
+        authority: &CompleteRetirementAuthority<'_>,
+    ) -> Result<Vec<u8>, CompletePendingInspectionError> {
+        let command = &self.inner.command;
+        let mismatch = || {
+            StoreError::RouteCapabilitySubjectMismatch {
+            operation: "retired source-bound cleanup requires exact applied identity and retained finalizer custody",
+        }
+        };
+        authority.require_effect(pg, &self.inner)?;
+        let snapshot = pg.command_build_snapshot()?;
+        let state = pg.metadata_command_replica_state()?;
+        if !command.is_source_bound_upload_part_cleanup()
+            || state.cluster_epoch != self.id().cluster_epoch()
+            || state.applied_log_index < self.id().log_index().get()
+            || !matches!(
+                command.inspect_terminal_in_open_transaction(pg, self.node_id().as_u32())?,
+                MetadataCommandStartupDisposition::Applied { .. }
+            )
+        {
+            return Err(mismatch().into());
+        }
+        let occupied: bool = pg.query_row_cached(
+            "SELECT EXISTS(SELECT 1 FROM metadata_command_pending_slot)
+                 OR EXISTS(SELECT 1 FROM metadata_command_pending_route_dependencies)
+                 OR EXISTS(SELECT 1 FROM metadata_command_pending_staging_protection)
+                 OR EXISTS(SELECT 1 FROM metadata_command_pending_placed_reference_pages)
+                 OR EXISTS(SELECT 1 FROM metadata_command_pending_reclaim_reference_pages)",
+            [],
+            "inspect retired source-bound cleanup slot absence",
+            |row| row.get(0),
+        )?;
+        if occupied {
+            return Err(mismatch().into());
+        }
+        command
+            .require_slot_retirement_custody(pg, self.node_id().as_u32())
+            .map_err(|_| mismatch())?;
+        snapshot.finish()?;
+        let response = wire::encode_confirmation(wire::Confirmation {
+            node_id: self.node_id(),
+            id: self.id(),
+            command_sha256: self.command_sha256(),
+        });
+        authority.require_effect(pg, &self.inner)?;
+        Ok(response)
+    }
+
     // Borrowed only; retirement still requires its separate admitted authority.
     pub(in crate::node_runtime) fn publication_request(&self) -> &CompletePublicationRequest<'_> {
         &self.inner

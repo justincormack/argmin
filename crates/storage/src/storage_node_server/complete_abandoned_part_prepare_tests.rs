@@ -241,6 +241,15 @@ impl StorageNodeServer {
                     }
                 }
             }
+            "later-tip" | "tip-hash" => {
+                let error = prepare().err().expect("invalid prefix tip accepted");
+                assert!(
+                    error
+                        .message
+                        .contains("conflicts with already-applied log index"),
+                    "{error:?}"
+                );
+            }
             _ => {
                 assert!(prepare().is_err(), "damaged {case} accepted");
             }

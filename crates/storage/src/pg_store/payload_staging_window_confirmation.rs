@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 mod direct_terminal;
 #[path = "payload_staging_stream_part_terminal_command.rs"]
 mod stream_part_terminal;
+#[path = "payload_staging_stream_put_abort_command.rs"]
+mod stream_put_abort;
 #[path = "payload_staging_stream_put_terminal_command.rs"]
 mod stream_put_terminal;
 
@@ -101,6 +103,8 @@ pub(in crate::node_runtime) enum StagingWindowConfirmationError {
     Window(String),
     #[error("staging window primary and designated witness prefixes differ")]
     PrefixDisagreement,
+    #[error("parked append prefix advance could not be verified: {0}")]
+    UnverifiedPrefixAdvance(String),
 }
 
 /// Scalar evidence only; no descriptor extraction or physical-effect consumer.
@@ -118,6 +122,12 @@ pub(in crate::node_runtime) struct StagingWindowConfirmationRequest<'a> {
     window: &'a StagingWindow,
     topology: &'a PgTopology,
     creation: Option<&'a StagingBucketResource>,
+}
+
+impl StagingWindowConfirmationRequest<'_> {
+    pub(in crate::node_runtime::pg_store) fn object_subject(&self) -> (&BucketName, &ObjectKey) {
+        (&self.subject.bucket, &self.subject.key)
+    }
 }
 
 /// Payload evidence, never independent write/publication authority. The owning
@@ -501,6 +511,41 @@ impl StagingWindowConfirmationRequest<'_> {
         Ok(())
     }
 
+    pub(in crate::node_runtime::pg_store) fn stream_put_eof_expected(
+        &self,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::types::ExpectedStreamAppendState, StagingWindowConfirmationError> {
+        let mut expected = expected.clone();
+        let crate::types::ExpectedStreamAppendState::PutObject { session, .. } = &mut expected
+        else {
+            return Err(StagingWindowConfirmationError::Window(
+                "stream PUT EOF target".into(),
+            ));
+        };
+        // The original append evidence keeps stable identity, not the next VID.
+        // Derive the cursor only from the confirmed successor descriptor.
+        session.next_segment_vid = self.window.start;
+        self.require_stream_put_snapshot_inputs(&expected)?;
+        Ok(expected)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_part_eof_expected(
+        &self,
+        expected: &crate::types::ExpectedStreamAppendState,
+    ) -> Result<crate::types::ExpectedStreamAppendState, StagingWindowConfirmationError> {
+        let mut expected = expected.clone();
+        let crate::types::ExpectedStreamAppendState::UploadPart { session, .. } = &mut expected
+        else {
+            return Err(StagingWindowConfirmationError::Window(
+                "stream UploadPart EOF target".into(),
+            ));
+        };
+        // Append retains stable authority, not the successor allocator cursor.
+        session.next_segment_vid = self.window.start;
+        self.require_stream_part_snapshot_inputs(&expected)?;
+        Ok(expected)
+    }
+
     pub(in crate::node_runtime::pg_store) fn stream_put_finalize_snapshot(
         &self,
         pg: &PgStore,
@@ -726,6 +771,15 @@ impl StagingWindowConfirmationRequest<'_> {
     {
         self.file_segment_request(segment)?;
         self.file_location(placement, shard_index, segment.size, bytes)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn stream_acknowledgement_route(
+        &self,
+        segment: &crate::StreamUploadSegmentRecord,
+    ) -> Result<(PgId, NodeId), StagingWindowConfirmationError> {
+        self.file_segment_request(segment)?;
+        let participants = &self.window.participants;
+        Ok((participants.data_pg, participants.acknowledgement_primary))
     }
 
     fn file_location(

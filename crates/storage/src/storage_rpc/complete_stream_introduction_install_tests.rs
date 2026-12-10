@@ -46,7 +46,7 @@ fn complete_stream_introduction_install_frozen_exchange() {
     }
     assert_eq!(
         corpus,
-        include_str!("testdata/stream_introduction_install_rpc_v37_payload_v1.hex")
+        include_str!("testdata/stream_introduction_install_rpc_v38_payload_v1.hex")
     );
 }
 #[test]

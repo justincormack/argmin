@@ -18,6 +18,12 @@ mod finish;
 mod remote_request;
 pub(in crate::node_runtime) use decision::StreamIntroductionRequestFacts;
 pub(in crate::node_runtime) use decision::StreamIntroductionRequestSnapshot;
+pub(in crate::node_runtime::pg_store) use remote_request::AuthorizedRemoteUploadPartIngress;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime::pg_store) use remote_request::RemoteIntroductionRequestFailure;
+pub(in crate::node_runtime) use remote_request::RemoteIntroductionRunError;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use remote_request::StoppedRemoteIntroduction;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum State {
@@ -31,8 +37,30 @@ enum State {
 #[derive(Default)]
 pub(crate) struct StreamIntroductionRequestCustody {
     state: Cell<State>,
+    preserves_release_failure: bool,
 }
 impl StreamIntroductionRequestCustody {
+    pub(crate) fn new(preserves_release_failure: bool) -> Self {
+        Self {
+            preserves_release_failure,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn can_detach_unaccepted(&self) -> bool {
+        self.preserves_release_failure && self.may_release()
+    }
+
+    pub(in crate::node_runtime::pg_store) fn installation(&self) -> StreamIntroductionInstallation {
+        match self.state.get() {
+            State::Unbound | State::NoAcceptance => {
+                StreamIntroductionInstallation::NoAcceptanceObserved
+            }
+            State::Unconfirmed => StreamIntroductionInstallation::Unconfirmed,
+            State::Installed => StreamIntroductionInstallation::Installed,
+        }
+    }
+
     pub(crate) fn engaged(&self) -> bool {
         self.state.get() != State::Unbound
     }
@@ -102,6 +130,15 @@ impl<'route> EmbeddedPublicationSection<'route> {
         cleanup_after: Option<u64>,
     ) -> Result<RequestStreamIntroduction<'request, 'section, 'route>, StreamIntroductionError>
     {
+        crate::cluster::StreamIntroductionScope::require_authorized_upload(
+            scope.authorized_upload(),
+            match precondition {
+                CreateStreamUploadPrecondition::UploadPart { expected_upload } => {
+                    Some(expected_upload)
+                }
+                _ => None,
+            },
+        )?;
         let (request, proof, custody) = scope.introduction_subject(self)?;
         let captured =
             self.prepare_stream_introduction(request, precondition, cleanup_after, proof)?;

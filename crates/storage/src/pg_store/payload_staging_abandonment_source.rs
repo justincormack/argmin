@@ -25,6 +25,8 @@ use std::sync::Arc;
 #[path = "payload_staging_terminal_release.rs"]
 mod terminal_release;
 pub(crate) use terminal_release::CompleteTerminalReservationRelease;
+#[cfg(test)]
+pub(in crate::node_runtime) use terminal_release::PeeringFinalizerRelease;
 
 const MAGIC: &[u8; 8] = b"stg-abnd";
 const VERSION: u16 = 2;
@@ -206,6 +208,53 @@ impl PartFinalizationSource {
 }
 
 impl AbandonedPartCleanupCommand {
+    pub(super) fn restart_source(&self) -> &ContextualCommand {
+        &self.source.0
+    }
+
+    pub(super) fn require_restart_source(
+        &self,
+        expected: crate::control_plane::PendingMetadataCommandObservation,
+    ) -> Result<(), super::ContextError> {
+        let original = self.source.0.encode_command().map_err(|_| {
+            super::ContextError::Encoding("encode retained Peering abandonment source")
+        })?;
+        if original.id().cluster_epoch() != expected.cluster_epoch()
+            || original.id().log_index().get() != expected.log_index()
+            || original.checksum_crc64() != expected.command_checksum()
+            || original.command_sha256() != expected.command_sha256()
+        {
+            return Err(super::ContextError::Encoding(
+                "crossed retained Peering abandonment source",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_unapplied_restart_manifest(
+        &self,
+        pg: &PgStore,
+        node_id: u32,
+        work: &crate::node_runtime::pg_store::command_log::PrefixValidationWork,
+    ) -> Result<(), super::ContextError> {
+        let fresh = self.source.0.capture_part_abandonment_with_work(
+            pg,
+            node_id,
+            &self.topology,
+            self.command.id(),
+            Some(work),
+        )?;
+        let Input::AbandonedPart(fresh) = fresh.input else {
+            unreachable!("source constructs cleanup")
+        };
+        if fresh.command() != self.command() || !fresh.has_same_context(self) {
+            return Err(super::ContextError::Encoding(
+                "retained Peering abandonment manifest changed",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn require_exact_source(&self, expected: &[u8]) -> Result<(), super::ContextError> {
         let encoded = self
             .source
@@ -296,6 +345,7 @@ impl BoundPartCleanup<'_> {
         &self,
         pg: &PgStore,
         node_id: u32,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
     ) -> Result<MetadataCommandStartupDisposition, AbandonmentError> {
         let encoded = self
             .0
@@ -303,7 +353,7 @@ impl BoundPartCleanup<'_> {
             .0
             .encode_command()
             .map_err(PartFinalizationSource::carrier_error)?;
-        Ok(encoded.inspect_terminal_in_open_transaction(pg, node_id)?)
+        Ok(encoded.inspect_terminal_with_work(pg, node_id, work)?)
     }
 
     /// Read-only inspection in the caller's PG snapshot. Replica application
@@ -315,6 +365,15 @@ impl BoundPartCleanup<'_> {
         node_id: u32,
     ) -> Result<(), AbandonmentError> {
         abandonment::require_abandoned_source_in_open_transaction(pg, node_id, self)
+    }
+
+    pub(in super::super::super) fn require_abandoned_source_with_work(
+        &self,
+        pg: &PgStore,
+        node_id: u32,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
+    ) -> Result<(), AbandonmentError> {
+        abandonment::require_abandoned_source_with_work(pg, node_id, self, work)
     }
 
     /// Project cleanup payload using the immutable original source, not a live
@@ -393,16 +452,26 @@ impl BoundPartCleanup<'_> {
         (&self.0.topology, self.0.source.draft(), &self.0.command)
     }
 
+    #[cfg(test)]
     pub(in super::super::super) fn apply_in_open_transaction(
         self,
         pg: &PgStore,
         node_id: u32,
+    ) -> Result<AbandonmentOutcome, AbandonmentError> {
+        self.apply_in_open_transaction_with_work(pg, node_id, None)
+    }
+
+    pub(in super::super::super) fn apply_in_open_transaction_with_work(
+        self,
+        pg: &PgStore,
+        node_id: u32,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
     ) -> Result<AbandonmentOutcome, AbandonmentError> {
         // Neither canonical bytes nor a valid CRC proves that this command was
         // abandoned. The durable V2 tombstone (or its compacted receipt) binds
         // the original command's SHA-256, not just its CRC64. Do not cache the
         // disposition: validate the exact source and
         // follow-up under the same transaction that transfers custody.
-        abandonment::apply_part_closure_in_open_transaction(pg, node_id, self)
+        abandonment::apply_part_closure_in_open_transaction(pg, node_id, self, work)
     }
 }

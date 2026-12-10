@@ -154,7 +154,7 @@ impl StorageNodeConnectionHandler {
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             let result = self.read_introduction_contender(session, admission, bytes);
             return match result {
@@ -432,14 +432,20 @@ impl StorageNodeConnectionHandler {
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             let action = || -> Result<Vec<u8>, StorageRpcErrorResponse> {
                 let request = wire::decode_request(bytes).map_err(|e| StorageRpcErrorResponse {
                     code: StorageRpcErrorCode::PayloadDecode,
                     message: e.to_string(),
                 })?;
-                self.park_stream_introduction(session, admission, &request, |_| {})
+                self.park_stream_introduction(
+                    session,
+                    admission,
+                    &request,
+                    #[cfg(test)]
+                    |_| {},
+                )
             };
             return match action() {
                 Ok(bytes) => Ok(encode_storage_rpc_success_response(&bytes)),
@@ -458,7 +464,7 @@ impl StorageNodeConnectionHandler {
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             let action = || -> Result<Vec<u8>, StorageRpcErrorResponse> {
                 let request =
@@ -470,6 +476,7 @@ impl StorageNodeConnectionHandler {
                     session,
                     admission,
                     StreamIntroductionCaptureRequest::Decision(&request),
+                    #[cfg(test)]
                     |_| {},
                 )
             };

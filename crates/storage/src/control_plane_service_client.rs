@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::control_plane::{
-    AuthenticatedUnixControlPlaneClient, ClusterRuntimeMapSnapshot,
+    AuthenticatedUnixControlPlaneClient, ClusterRuntimeMapSnapshot, ControlPlaneError,
     ControlPlaneFrontendAuthCredential, ControlPlaneFrontendAuthCredentialInput,
     ControlPlaneHeartbeatRefresh, ControlPlaneHeartbeatRuntimeMapSource,
     ControlPlaneRpcClientEndpoint, ControlPlaneRuntimeMapDiagnostics, ControlPlaneRuntimeMapSource,
@@ -62,6 +62,108 @@ impl ControlPlaneRuntimeMapNodeExclusionStatus {
 /// Opaque storage-node heartbeat transport and authentication capability.
 pub struct ControlPlaneStorageNodeClient {
     dispatch: ControlPlaneServiceClientDispatch,
+}
+
+impl ControlPlaneStorageNodeClient {
+    pub(crate) fn confirm_peering_marker_completion(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        prune_sha256: [u8; 32],
+        deadline: std::time::Instant,
+        not_after_ms: u64,
+    ) -> Result<
+        crate::control_plane::ConfirmedPeeringMarkerCompletion,
+        crate::control_plane::ControlPlaneError,
+    > {
+        match &self.dispatch {
+            ControlPlaneServiceClientDispatch::Authenticated(client) => client
+                .confirm_peering_marker_completion(query, prune_sha256, deadline, not_after_ms),
+            ControlPlaneServiceClientDispatch::Plain(_) => {
+                Err(crate::control_plane::ControlPlaneError::rpc_protocol(
+                    "Peering marker completion requires a storage-node credential",
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn confirm_peering_marker_deletion(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        deadline: std::time::Instant,
+        not_after_ms: u64,
+    ) -> Result<
+        crate::control_plane::ConfirmedPeeringMarkerDeletion,
+        crate::control_plane::ControlPlaneError,
+    > {
+        match &self.dispatch {
+            ControlPlaneServiceClientDispatch::Authenticated(client) => {
+                client.confirm_peering_marker_deletion(query, deadline, not_after_ms)
+            }
+            ControlPlaneServiceClientDispatch::Plain(_) => {
+                Err(crate::control_plane::ControlPlaneError::rpc_protocol(
+                    "Peering marker deletion requires a storage-node credential",
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn matches_storage_process(
+        &self,
+        cluster_id: &str,
+        node_id: placement::NodeId,
+        incarnation: u64,
+    ) -> bool {
+        let ControlPlaneServiceClientDispatch::Authenticated(client) = &self.dispatch else {
+            return false;
+        };
+        let credential = client.credential();
+        credential.cluster_id() == cluster_id
+            && *credential.principal()
+                == (crate::control_plane_auth::ControlPlaneAuthPrincipal::StorageNode {
+                    node_id,
+                    incarnation,
+                })
+    }
+
+    pub(crate) fn confirm_peering_retirement(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        deadline: std::time::Instant,
+        not_after_ms: u64,
+    ) -> Result<
+        crate::control_plane::ConfirmedPeeringRetirement,
+        crate::control_plane::ControlPlaneError,
+    > {
+        match &self.dispatch {
+            ControlPlaneServiceClientDispatch::Authenticated(client) => {
+                client.confirm_peering_retirement_acknowledgement(query, deadline, not_after_ms)
+            }
+            ControlPlaneServiceClientDispatch::Plain(_) => {
+                Err(crate::control_plane::ControlPlaneError::rpc_protocol(
+                    "Peering retirement requires a storage-node credential",
+                ))
+            }
+        }
+    }
+
+    #[allow(dead_code)] // Read-only transport; destination mutation admission is not wired.
+    pub(crate) fn peering_primary_selection(
+        &self,
+        subject: crate::control_plane::PeeringPrimarySelectionSubject,
+        deadline: std::time::Instant,
+    ) -> Result<
+        crate::control_plane::AuthenticatedPeeringPrimarySelection,
+        crate::control_plane::ControlPlaneError,
+    > {
+        match &self.dispatch {
+            ControlPlaneServiceClientDispatch::Authenticated(client) => {
+                client.peering_primary_selection(subject, deadline)
+            }
+            ControlPlaneServiceClientDispatch::Plain(_) => Err(ControlPlaneError::rpc_protocol(
+                "Peering primary selection requires a storage-node credential".to_owned(),
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

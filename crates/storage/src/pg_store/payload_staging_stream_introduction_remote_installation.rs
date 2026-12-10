@@ -6,11 +6,13 @@ use super::*;
 pub(in crate::node_runtime::pg_store) use publication::RemoteStreamIntroductionTerminalTransfer;
 #[path = "payload_staging_stream_introduction_remote_publication.rs"]
 mod publication;
+pub(in crate::node_runtime::pg_store) use publication::{
+    ClosedFirstSegmentRejection, EmptyUploadPartParkFailure, ReleasedEmptyUploadPart,
+    RemoteFirstStreamFileHandoffFailure, RemoteFirstStreamSegmentFailure,
+    RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
+};
 pub(in crate::node_runtime) use publication::{
     RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
-};
-pub(in crate::node_runtime::pg_store) use publication::{
-    RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
 };
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamIntroductionSubmission<'a> {
@@ -24,6 +26,18 @@ impl<'a> RemoteStreamIntroductionPreparation<'a> {
     }
 }
 impl RemoteStreamIntroductionSubmission<'_> {
+    pub(in crate::node_runtime::pg_store) fn into_recovery_identity(
+        self,
+    ) -> RemoteIntroductionRecoveryIdentity {
+        self.prepared.binding.recovery
+    }
+
+    pub(in crate::node_runtime::pg_store) fn retry_bounds(
+        &self,
+    ) -> Result<(Instant, StorageRpcOperationDeadline), StoreError> {
+        self.prepared.binding.retry_bounds()
+    }
+
     pub(in crate::node_runtime::pg_store) fn require_finish_clients(
         &self,
         replicas: &[&UnixStorageNodeClient],

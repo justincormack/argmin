@@ -39,13 +39,13 @@ fn complete_abandonment_wire_frozen_composites_and_exact_frame_cap() {
     decode_confirmation_for(&response, NodeId::new(4), id, sha).unwrap();
     let kind = StorageRpcMessageKind::MetadataCommandRecordAbandoned;
     for (payload, frozen) in [
-        (request, include_str!("testdata/complete_abandonment_rpc_v37_payload_v1_command_v14_context_v1_request.hex")),
-        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_abandonment_rpc_v37_payload_v1_command_v14_context_v1_response.hex")),
+        (request, include_str!("testdata/complete_abandonment_rpc_v38_payload_v1_command_v14_context_v1_request.hex")),
+        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_abandonment_rpc_v38_payload_v1_command_v14_context_v1_response.hex")),
     ] {
         let frame = crate::tests::frozen_hex_fixture(frozen);
         assert_eq!(encode_storage_rpc_frame(17, kind, &payload).unwrap(), frame);
         assert_eq!(decode_storage_rpc_frame(&frame).unwrap().payload, payload);
-        for version in [36, 38] {
+        for version in [36, 37, 39] {
             let wrong = encode_storage_rpc_frame_with_version_for_test(17, kind, &payload, version);
             assert!(matches!(read_storage_rpc_request_frame_from(&mut Cursor::new(wrong)), Err(StorageRpcStreamError::Frame(StorageRpcFrameError::UnsupportedVersion(_)))));
         }

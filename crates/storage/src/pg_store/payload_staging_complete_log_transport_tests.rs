@@ -8,7 +8,10 @@ use super::super::abandonment::source::PartFinalizationSource;
 use super::complete_log_range::{apply, index, ordinary};
 use super::*;
 use crate::clock::test_time_override_guard;
-use crate::metadata_command::{abandoned_command_log_bytes, metadata_command_log_hash};
+use crate::metadata_command::{
+    abandoned_command_log_bytes, metadata_command_log_hash, MetadataCommandEnvelope,
+    MetadataCommandPayload, ReserveObjectVersionCommand,
+};
 use crate::node_runtime::pg_store::command_log::{
     CompleteCommandLogEntryKind, CompleteLogRangeRequest,
 };
@@ -20,6 +23,381 @@ fn encode_untrusted(entries: Vec<wire::WireEntry<'_>>) -> Vec<u8> {
         .try_fold(wire::Encoder::new(), |encoder, entry| encoder.push(entry))
         .unwrap()
         .finish()
+}
+
+#[test]
+fn staging_complete_log_transport_receiver_deadline_stops_row_validation() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let _clock = test_time_override_guard(2_000);
+    let topology = topology();
+    let (_dir, mut pg, context) = complete_application::setup(3);
+    apply(&pg, &context);
+    let id = context.id();
+    let scope = CompleteLogRangeRequest::new(
+        id.pg_id(),
+        id.cluster_epoch(),
+        id.log_index(),
+        index(id.log_index().get() + 1),
+        &topology,
+    )
+    .unwrap();
+    let writes = pg.conn.total_changes();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&reads);
+    let loads = Arc::new(AtomicUsize::new(0));
+    let observed_loads = Arc::clone(&loads);
+    let deadline = Instant::now() + Duration::from_millis(250);
+    pg.conn
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                let TraceEvent::Stmt(_, sql) = event else {
+                    return;
+                };
+                if sql.contains("SELECT CASE WHEN typeof(command_bytes)") {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                } else if sql.contains("SELECT command_checksum, command_bytes, abandoned") {
+                    observed_loads.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+    let failure = scope.read_response_until(&pg, 0, deadline).unwrap_err();
+    pg.conn
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
+    assert!(
+        matches!(
+            failure,
+            crate::node_runtime::pg_store::command_log::CompleteLogReadError::Store(
+                crate::StoreError::OperationDeadlineExceeded {
+                    context: "complete retained command log read"
+                }
+            )
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(loads.load(Ordering::Relaxed), 0);
+    assert!(pg.conn.is_autocommit());
+    assert_eq!(pg.conn.total_changes(), writes);
+    // Retry succeeds with the same live SQLite connection and range.
+    let bytes = scope
+        .read_response_until(&pg, 0, Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(scope.decode_page(&bytes).unwrap().len(), 1);
+}
+
+#[test]
+fn staging_complete_log_transport_checks_parked_append_suffix_coverage_and_subject() {
+    use crate::control_plane::{CanonicalStateDigest, MetadataCommandLogHash};
+
+    let _clock = test_time_override_guard(2_000);
+    let topology = topology();
+    let subject = fixture(StagingTarget::StreamPut).subject;
+    let (_dir, pg, origin) = complete_application::setup(3);
+    let epoch = origin.id().cluster_epoch();
+    let id = |position| MetadataCommandId::new(epoch, subject.object_pg, index(position));
+    apply(&pg, &origin);
+    let parked = pg.metadata_command_replica_state().unwrap();
+    let first = parked.applied_log_index + 1;
+    let last = first + 1;
+
+    let keys: Vec<_> = (0..1000)
+        .map(|n| ObjectKey::new(format!("other-suffix-key-{n}")).unwrap())
+        .filter(|key| topology.object_pg_for(&subject.bucket, key) == subject.object_pg.get())
+        .take(2)
+        .collect();
+    assert_eq!(keys.len(), 2);
+    for (position, key) in (first..=last).zip(&keys) {
+        assert_ne!(key, &subject.key);
+        let command = MetadataCommandEnvelope::new(
+            id(position),
+            MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
+                subject.bucket.clone(),
+                key.clone(),
+                crate::VersionId::from_u64(17),
+            )),
+        );
+        apply(
+            &pg,
+            &ContextualCommand::decode_field(command, &[1, 0, 0], &topology).unwrap(),
+        );
+    }
+    let fresh = pg.metadata_command_replica_state().unwrap();
+    let request = CompleteLogRangeRequest::new(
+        subject.object_pg,
+        epoch,
+        index(first),
+        index(last),
+        &topology,
+    )
+    .unwrap();
+    let bytes = request.read_response(&pg, 0).unwrap();
+    let page = request.decode_page(&bytes).unwrap();
+    let check = |key, parked, fresh| {
+        page.require_unrelated_version_reservation_suffix(
+            &topology,
+            &subject.bucket,
+            key,
+            parked,
+            fresh,
+        )
+    };
+    check(&subject.key, parked, fresh).unwrap();
+    for key in &keys {
+        assert_eq!(
+            check(key, parked, fresh).unwrap_err(),
+            rpc::StorageRpcPayloadError::InvalidResponseEnvelope(
+                "parked append suffix command family or subject"
+            )
+        );
+    }
+    for (parked_side, expected) in [
+        (true, "parked append suffix continuity"),
+        (false, "parked append suffix endpoint"),
+    ] {
+        let original = if parked_side { parked } else { fresh };
+        for changed in [
+            crate::metadata_command::MetadataCommandReplicaState {
+                applied_log_hash: MetadataCommandLogHash::for_test(
+                    original.applied_log_hash.value() ^ 1,
+                ),
+                ..original
+            },
+            crate::metadata_command::MetadataCommandReplicaState {
+                state_digest: CanonicalStateDigest::for_test(original.state_digest.value() ^ 1),
+                ..original
+            },
+        ] {
+            let result = if parked_side {
+                check(&subject.key, changed, fresh)
+            } else {
+                check(&subject.key, parked, changed)
+            };
+            assert_eq!(
+                result.unwrap_err(),
+                rpc::StorageRpcPayloadError::InvalidResponseEnvelope(expected)
+            );
+        }
+    }
+    let mut wire_entries = wire::decode(&bytes).unwrap();
+    wire_entries[1].pre_state_digest = Some(CanonicalStateDigest::for_test(
+        wire_entries[0].post_state_digest.unwrap().value() ^ 1,
+    ));
+    let broken_link = request
+        .decode_page(&encode_untrusted(wire_entries))
+        .unwrap();
+    assert_eq!(
+        broken_link
+            .require_unrelated_version_reservation_suffix(
+                &topology,
+                &subject.bucket,
+                &subject.key,
+                parked,
+                fresh,
+            )
+            .unwrap_err(),
+        rpc::StorageRpcPayloadError::InvalidResponseEnvelope("parked append suffix continuity")
+    );
+    let sparse = request
+        .decode_page(&request.encode_response(&page.entries()[1..]).unwrap())
+        .unwrap();
+    let short = CompleteLogRangeRequest::new(
+        subject.object_pg,
+        epoch,
+        index(first),
+        index(first),
+        &topology,
+    )
+    .unwrap();
+    let reduced = short
+        .decode_page(&short.read_response(&pg, 0).unwrap())
+        .unwrap();
+    for incomplete in [sparse, reduced] {
+        assert_eq!(
+            incomplete
+                .require_unrelated_version_reservation_suffix(
+                    &topology,
+                    &subject.bucket,
+                    &subject.key,
+                    parked,
+                    fresh,
+                )
+                .unwrap_err(),
+            rpc::StorageRpcPayloadError::InvalidResponseEnvelope(
+                "parked append suffix scope or coverage"
+            )
+        );
+    }
+
+    let anchored = CompleteLogRangeRequest::new(
+        subject.object_pg,
+        epoch,
+        origin.id().log_index(),
+        index(last),
+        &topology,
+    )
+    .unwrap();
+    let anchored_bytes = anchored.read_response(&pg, 0).unwrap();
+    let primary = anchored.decode_page(&anchored_bytes).unwrap();
+    let digest = origin.encode_command().unwrap().command_sha256();
+    let subject = (&subject.bucket, &subject.key);
+    let check = |witness: &crate::node_runtime::pg_store::CompleteLogPage, digest| {
+        primary.require_witnessed_parked_suffix(
+            witness,
+            &topology,
+            subject,
+            (parked, digest),
+            fresh,
+        )
+    };
+    check(&anchored.decode_page(&anchored_bytes).unwrap(), digest).unwrap();
+    assert_eq!(
+        check(&page, digest).unwrap_err(),
+        rpc::StorageRpcPayloadError::InvalidResponseEnvelope(
+            "parked append suffix witness scope or coverage"
+        )
+    );
+    let mut rows = wire::decode(&anchored_bytes).unwrap();
+    rows[1].post_state_digest = Some(CanonicalStateDigest::for_test(
+        rows[1].post_state_digest.unwrap().value() ^ 1,
+    ));
+    let crossed = anchored.decode_page(&encode_untrusted(rows)).unwrap();
+    assert_eq!(
+        check(&crossed, digest).unwrap_err(),
+        rpc::StorageRpcPayloadError::InvalidResponseEnvelope(
+            "parked append suffix witness disagreement"
+        )
+    );
+}
+
+#[test]
+fn staging_complete_log_transport_equal_crc_cannot_substitute_anchored_command() {
+    let _clock = test_time_override_guard(2_000);
+    let topology = topology();
+    let dir = test_util::tempdir();
+    let subject = fixture(multipart_target()).subject;
+    let pg =
+        crate::node_runtime::pg_store::PgStore::open(dir.path(), subject.object_pg.get()).unwrap();
+    let owner = part::initialize(&pg, 2);
+    let command = part::command(&pg, &owner);
+    let crossed = abandonment::source_carrier::crossed_proof_with_equal_crc(&command, "etag");
+    let command = ContextualCommand::decode_field(command, &[1, 0, 0], &topology).unwrap();
+    let crossed = ContextualCommand::decode_field(crossed, &[1, 0, 0], &topology).unwrap();
+    let original = command.encode_command().unwrap();
+    let crossed = crossed.encode_command().unwrap();
+    assert_eq!(original.checksum_crc64(), crossed.checksum_crc64());
+    assert_ne!(original.command_sha256(), crossed.command_sha256());
+    let id = original.id();
+    complete_application::anchor(&pg, id);
+    apply(&pg, &command);
+    let parked = pg.metadata_command_replica_state().unwrap();
+    let next = index(id.log_index().get() + 1);
+    let unrelated = (0..1000)
+        .map(|n| ObjectKey::new(format!("after-anchor-{n}")).unwrap())
+        .find(|key| topology.object_pg_for(&subject.bucket, key) == id.pg_id().get())
+        .unwrap();
+    let suffix = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(id.cluster_epoch(), id.pg_id(), next),
+        MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
+            subject.bucket.clone(),
+            unrelated,
+            crate::VersionId::from_u64(17),
+        )),
+    );
+    apply(
+        &pg,
+        &ContextualCommand::decode_field(suffix, &[1, 0, 0], &topology).unwrap(),
+    );
+    let fresh = pg.metadata_command_replica_state().unwrap();
+    let request = CompleteLogRangeRequest::new(
+        id.pg_id(),
+        id.cluster_epoch(),
+        id.log_index(),
+        next,
+        &topology,
+    )
+    .unwrap();
+    let bytes = request.read_response(&pg, 0).unwrap();
+    let exact = request.decode_page(&bytes).unwrap();
+    let mut rows = wire::decode(&bytes).unwrap();
+    rows[0].kind = wire::WireKind::Applied {
+        checksum: crossed.checksum_crc64(),
+        bytes: crossed.bytes(),
+    };
+    let substitute = request.decode_page(&encode_untrusted(rows)).unwrap();
+    let check = |primary: &crate::node_runtime::pg_store::CompleteLogPage, witness, digest| {
+        primary.require_witnessed_parked_suffix(
+            witness,
+            &topology,
+            (&subject.bucket, &subject.key),
+            (parked, digest),
+            fresh,
+        )
+    };
+    check(&exact, &exact, original.command_sha256()).unwrap();
+    for (primary, witness, reason) in [
+        (&substitute, &substitute, "parked append suffix anchor"),
+        (
+            &exact,
+            &substitute,
+            "parked append suffix witness disagreement",
+        ),
+    ] {
+        assert_eq!(
+            check(primary, witness, original.command_sha256()).unwrap_err(),
+            rpc::StorageRpcPayloadError::InvalidResponseEnvelope(reason)
+        );
+    }
+}
+
+#[test]
+fn staging_complete_log_transport_rejects_other_command_families_in_parked_suffix() {
+    let _clock = test_time_override_guard(2_000);
+    let topology = topology();
+    let (_dir, pg, command) = complete_application::setup(3);
+    let subject = fixture(StagingTarget::StreamPut).subject;
+    let id = command.id();
+    assert_eq!(subject.object_pg, id.pg_id());
+    let unrelated_key = (0..1000)
+        .map(|n| ObjectKey::new(format!("parked-suffix-{n}")).unwrap())
+        .find(|key| topology.object_pg_for(&subject.bucket, key) == id.pg_id().get())
+        .unwrap();
+    let parked = pg.metadata_command_replica_state().unwrap();
+    apply(&pg, &command);
+    let fresh = pg.metadata_command_replica_state().unwrap();
+    let request = CompleteLogRangeRequest::new(
+        id.pg_id(),
+        id.cluster_epoch(),
+        id.log_index(),
+        id.log_index(),
+        &topology,
+    )
+    .unwrap();
+    let page = request
+        .decode_page(&request.read_response(&pg, 0).unwrap())
+        .unwrap();
+    assert_eq!(
+        page.require_unrelated_version_reservation_suffix(
+            &topology,
+            &subject.bucket,
+            &unrelated_key,
+            parked,
+            fresh,
+        )
+        .unwrap_err(),
+        rpc::StorageRpcPayloadError::InvalidResponseEnvelope(
+            "parked append suffix command family or subject"
+        )
+    );
 }
 
 #[test]
@@ -358,7 +736,7 @@ fn staging_complete_log_transport_validates_scope_topology_and_truncated_framing
 }
 
 #[test]
-fn staging_complete_log_transport_v37_v14_context_v1_composite() {
+fn staging_complete_log_transport_v38_v14_context_v1_composite() {
     let _clock = test_time_override_guard(2_000);
     let topology = topology();
     let (_dir, pg, context) = complete_application::setup(5);
@@ -392,7 +770,7 @@ fn staging_complete_log_transport_v37_v14_context_v1_composite() {
     assert_eq!(
         frame,
         crate::tests::frozen_hex_fixture(include_str!(
-            "testdata/complete_log_range_rpc_v37_command_v14_context_v1.hex"
+            "testdata/complete_log_range_rpc_v38_command_v14_context_v1.hex"
         ))
     );
     assert_eq!(

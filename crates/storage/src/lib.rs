@@ -111,7 +111,7 @@ pub use cluster::{
     StorageClusterRuntimeMapHandle, StorageClusterRuntimeMapRefreshError,
     StorageClusterRuntimeMapRefreshLoop, StorageClusterRuntimeMapRefreshLoopFailure,
     StorageClusterRuntimeMapRefreshLoopStatus, StorageClusterRuntimeMapRefreshLoopStatusHandle,
-    StorageClusterRuntimeMapRefreshLoopSuccess,
+    StorageClusterRuntimeMapRefreshLoopSuccess, StreamPutPromotionOutcome,
 };
 pub use control_plane_client_bootstrap::{
     control_plane_clock_recovery_socket_path, ControlPlaneAdminClientBootstrap,
@@ -186,6 +186,7 @@ pub use maintenance::{
     StorageShardBackfillSweeper, StorageShardRepairSweeper, StorageShardScavengerSweeper,
     StorageStreamSessionSweeper,
 };
+pub use node_client::{PeeringFinalizerConnectors, PeeringReceiptRemovalReader};
 pub use unavailable_pg_reconciliation::UnavailablePgReconciliationWorker;
 
 /// Feature-gated support for tests which must cross the storage crate boundary.
@@ -206,6 +207,10 @@ pub mod test_support {
     use std::sync::Arc;
 
     use super::*;
+
+    pub use crate::node_runtime::{
+        TestRetainedUploadPartBody, TestRetainedUploadPartCohort, TestRetainedUploadPartCohortError,
+    };
 
     /// Construct a cache entry for coordinator cache-behavior tests without
     /// exposing the storage-owned read-incarnation provenance field.
@@ -4556,9 +4561,9 @@ pub use types::{
     StorageClass, StoredLegalHoldStatus, StoredObject, StreamPartFinalizeInput,
     StreamPartFinalizeSnapshot, StreamPutCommitInput, StreamPutFinalizeSnapshot,
     StreamPutFinalizeStorageSnapshot, StreamSegmentAppendInput, StreamSegmentAppendOutcome,
-    StreamUploadKind, StreamUploadRecord, StreamUploadRecordPage, StreamUploadSegmentRecord,
-    StreamUploadState, StreamUploadTarget, UploadId, UploadIdError, UploadState, VersionId,
-    WriteAck, WrittenShardAck, MULTIPART_PART_SEGMENT_STAGING_VERSION_ID,
+    StreamSegmentEncryptionContext, StreamUploadKind, StreamUploadRecord, StreamUploadRecordPage,
+    StreamUploadSegmentRecord, StreamUploadState, StreamUploadTarget, UploadId, UploadIdError,
+    UploadState, VersionId, WriteAck, WrittenShardAck, MULTIPART_PART_SEGMENT_STAGING_VERSION_ID,
     OBJECT_ENCRYPTION_CHECKSUM_NONCE_LEN, OBJECT_ENCRYPTION_INSTANCE_RANDOM_LEN,
     OBJECT_ENCRYPTION_SEGMENT_NONCE_PREFIX_LEN, OBJECT_ENCRYPTION_SEGMENT_NONCE_SCOPE_LEN,
     OBJECT_ENCRYPTION_WRAPPED_DEK_LEN, OBJECT_ENCRYPTION_WRAP_NONCE_LEN, SESSION_ID_LEN,

@@ -33,6 +33,438 @@ use crate::control_plane_server_bootstrap::{
 use crate::static_topology::UncertifiedInitialControlPlaneTopology;
 use crate::types::{ClusterEpoch, PgId, PgState};
 
+#[path = "control_plane_raft_host/peering_retirement_worker.rs"]
+mod peering_retirement_worker;
+pub(crate) use peering_retirement_worker::PeeringRetirementAuthorityWorker;
+#[cfg(test)]
+pub(crate) use peering_retirement_worker::{
+    ReportedPeeringRecoveryProgress, RetainedAppliedPeeringPass, RetainedPeeringWorkerEvent,
+};
+
+/// Located and selected in one serving term, but not handed to any mutator.
+#[derive(Debug)]
+pub(crate) enum PeeringRestartObservation {
+    NoPendingEvidence,
+    OriginalSourcePending,
+    Successor(TermBoundPeeringSuccessor),
+}
+
+#[derive(Debug)]
+pub(crate) struct TermBoundPeeringSuccessor {
+    origin: std::sync::Weak<ControlPlaneRaftAuthority>,
+    term: crate::control_plane_raft::ControlPlaneRaftTerm,
+    selection: Box<crate::control_plane::PeeringSuccessorSelection>,
+}
+
+/// The exact selection has survived a fresh authority read. Not a wire
+/// credential or a storage-effect permit; the receiver still needs its own
+/// process, route, deadline and exact durable-phase validation.
+#[derive(Debug)]
+pub(crate) struct PreparedPeeringSuccessorHandoff(TermBoundPeeringSuccessor);
+
+/// Owns the exact selection after the signed primary reply and a fresh
+/// authority read in the original term. This is still only an observation:
+/// a later effect must be admitted against current storage state and cutoff.
+#[derive(Debug)]
+pub(crate) struct ConfirmedPeeringSuccessorHandoff(TermBoundPeeringSuccessor);
+
+/// An authenticated all-member Applied observation requalified in the
+/// issuing term. It is not interchangeable with a primary-only confirmation.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ConfirmedPeeringAppliedCohort(TermBoundPeeringSuccessor);
+
+/// Exact signed preparation and the independently qualified historical
+/// receiver. Neither raw response bytes nor a decoded proof can mint this.
+#[cfg(test)]
+pub(crate) struct QualifiedPeeringFinalizerPreparation {
+    selected: TermBoundPeeringSuccessor,
+    request: crate::storage_rpc::complete_peering_finalizer_preparation::Request,
+    evidence: crate::storage_rpc::complete_peering_finalizer_preparation::Evidence,
+    target: crate::storage_rpc::complete_peering_finalizer_preparation::BucketTarget,
+    endpoint: String,
+    release: PeeringFinalizerReleaseState,
+}
+
+#[cfg(test)]
+enum PeeringFinalizerReleaseState {
+    NotSent,
+    Unconfirmed,
+    Confirmed { request_sha256: [u8; 32] },
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeeringFinalizerReleaseObservation {
+    NotSent,
+    Unconfirmed,
+    Confirmed,
+}
+
+#[cfg(test)]
+pub(crate) struct PreparedPeeringFinalizerReleaseDispatch {
+    payload: Vec<u8>,
+    deadline: std::time::Instant,
+}
+
+#[cfg(test)]
+impl PreparedPeeringFinalizerReleaseDispatch {
+    pub(crate) fn into_transport(self) -> (Vec<u8>, std::time::Instant) {
+        (self.payload, self.deadline)
+    }
+}
+
+/// An issuer-bound retirement payload, not an authenticated frame, signed
+/// reply, or object-store admission. Retries retain the original bytes and cutoff.
+#[cfg(test)]
+pub(crate) struct PreparedPeeringFinalizerRetirement {
+    payload: Vec<u8>,
+    deadline: std::time::Instant,
+    observation: PeeringFinalizerRetirementObservation,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeeringFinalizerRetirementObservation {
+    NotSent,
+    Unconfirmed,
+    Confirmed,
+    /// Raft acknowledged the exact subject. This does not claim PFTR delivery.
+    Acknowledged,
+}
+
+/// One selected Applied successor owns its exact release and retirement
+/// requests across attempts. Only the test-gated periodic worker selects it.
+#[cfg(test)]
+pub(crate) struct AppliedPeeringFinalizerRecovery {
+    release: QualifiedPeeringFinalizerPreparation,
+    retirement: Option<PreparedPeeringFinalizerRetirement>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AppliedPeeringFinalizerProgress {
+    ReleaseConfirmed,
+    RetirementPrepared,
+    Retired(PeeringFinalizerRetirementObservation),
+    HandedOff,
+    ExpiredBeforeDispatch,
+}
+
+#[cfg(test)]
+impl AppliedPeeringFinalizerRecovery {
+    fn pg(&self) -> PgId {
+        self.release.request.applied.restart.route().pg
+    }
+
+    fn resume_pass<C: std::borrow::Borrow<crate::node_client::UnixStorageNodeClient>>(
+        &mut self,
+        host: &ControlPlaneRaftAuthorityHost,
+        object_client: impl FnOnce(NodeId, ClusterEpoch, &str) -> Result<C, ControlPlaneError>,
+        pass_deadline: std::time::Instant,
+        running: impl Fn() -> bool,
+    ) -> Result<AppliedPeeringFinalizerProgress, ControlPlaneError> {
+        use PeeringFinalizerRetirementObservation as Observation;
+        if let Some(retirement) = &self.retirement {
+            match retirement.observation() {
+                Observation::Acknowledged => {
+                    return Ok(AppliedPeeringFinalizerProgress::HandedOff);
+                }
+                Observation::Confirmed => {
+                    let observed = if self.reconcile(host, pass_deadline, &running)? {
+                        Observation::Acknowledged
+                    } else {
+                        Observation::Confirmed
+                    };
+                    return Ok(AppliedPeeringFinalizerProgress::Retired(observed));
+                }
+                Observation::Unconfirmed => {
+                    if self.reconcile(host, pass_deadline, &running)? {
+                        return Ok(AppliedPeeringFinalizerProgress::Retired(
+                            Observation::Acknowledged,
+                        ));
+                    }
+                }
+                Observation::NotSent => {}
+            }
+        }
+        // Drop an expired qualification only if it never dispatched a
+        // mutation. In particular, a confirmed release still has an unfinished
+        // object retirement, and an unconfirmed release may already be durable.
+        let effect_deadline = self.release.selected.selection.deadline();
+        let expired = std::time::Instant::now() >= effect_deadline
+            || crate::clock::current_time_millis()
+                >= self
+                    .release
+                    .request
+                    .applied
+                    .restart
+                    .route()
+                    .deadline
+                    .portable_wall_valid_until_ms;
+        if expired
+            && self.retirement.is_none()
+            && self.release.release_observation() == PeeringFinalizerReleaseObservation::NotSent
+        {
+            return Ok(AppliedPeeringFinalizerProgress::ExpiredBeforeDispatch);
+        }
+        // A short visit cannot evict or renew even an undispatched owner.
+        if expired || effect_deadline > pass_deadline {
+            return Err(ControlPlaneError::rpc_remote(
+                "retained Peering effect cutoff is outside the pass",
+            ));
+        }
+        let route = self.release.request.applied.restart.route();
+        let client = object_client(
+            route.node,
+            route.epoch,
+            self.release.selected.selection.primary_endpoint(),
+        )?;
+        self.advance(host, client.borrow(), running)
+    }
+
+    pub(crate) fn qualified(&self) -> &QualifiedPeeringFinalizerPreparation {
+        &self.release
+    }
+
+    pub(crate) fn retirement(&self) -> Option<&PreparedPeeringFinalizerRetirement> {
+        self.retirement.as_ref()
+    }
+
+    pub(crate) fn test_effect_bounds(&self) -> (std::time::Instant, u64) {
+        (
+            self.release.selected.selection.deadline(),
+            self.release
+                .request
+                .applied
+                .restart
+                .route()
+                .deadline
+                .portable_wall_valid_until_ms,
+        )
+    }
+
+    /// Advance at most one stage. Errors retain the owner and its original
+    /// selection and cutoff, including when the prior effect may have applied.
+    fn advance(
+        &mut self,
+        host: &ControlPlaneRaftAuthorityHost,
+        object_client: &crate::node_client::UnixStorageNodeClient,
+        running: impl Fn() -> bool,
+    ) -> Result<AppliedPeeringFinalizerProgress, ControlPlaneError> {
+        if !running() {
+            return Err(ControlPlaneError::rpc_remote(
+                "Applied Peering recovery stopped",
+            ));
+        }
+        use PeeringFinalizerRetirementObservation as Observation;
+        if let Some(retirement) = &self.retirement {
+            let observed = retirement.observation();
+            if matches!(observed, Observation::Confirmed | Observation::Acknowledged) {
+                return Ok(AppliedPeeringFinalizerProgress::Retired(observed));
+            }
+        }
+        object_client
+            .require_peering_finalizer_retirement_connector(
+                self.release.request.applied.restart.route(),
+                self.release.selected.selection.primary_endpoint(),
+            )
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        if self.release.release_observation() != PeeringFinalizerReleaseObservation::Confirmed {
+            host.test_relay_peering_finalizer_release(&mut self.release, running)?;
+            return Ok(AppliedPeeringFinalizerProgress::ReleaseConfirmed);
+        }
+        let Some(retirement) = self.retirement.as_mut() else {
+            let prepared = host.test_prepare_remote_finalizer_retirement(&self.release);
+            if !running() {
+                return Err(ControlPlaneError::rpc_remote(
+                    "Applied Peering recovery stopped",
+                ));
+            }
+            self.retirement = Some(prepared?);
+            return Ok(AppliedPeeringFinalizerProgress::RetirementPrepared);
+        };
+        host.test_relay_remote_finalizer_retirement(
+            &self.release,
+            retirement,
+            object_client,
+            running,
+        )?;
+        Ok(AppliedPeeringFinalizerProgress::Retired(
+            retirement.observation(),
+        ))
+    }
+
+    fn reconcile(
+        &mut self,
+        host: &ControlPlaneRaftAuthorityHost,
+        deadline: std::time::Instant,
+        running: impl Fn() -> bool,
+    ) -> Result<bool, ControlPlaneError> {
+        let Some(retirement) = self.retirement.as_mut() else {
+            return Ok(false);
+        };
+        host.test_reconcile_remote_finalizer_retirement(retirement, deadline, running)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct PreparedPeeringFinalizerRetirementDispatch<'a> {
+    prepared: &'a PreparedPeeringFinalizerRetirement,
+    endpoint: &'a str,
+}
+
+#[cfg(test)]
+impl<'a> PreparedPeeringFinalizerRetirementDispatch<'a> {
+    pub(crate) fn into_transport(self) -> (&'a [u8], std::time::Instant, &'a str) {
+        (
+            &self.prepared.payload,
+            self.prepared.deadline,
+            self.endpoint,
+        )
+    }
+}
+
+#[cfg(test)]
+impl PreparedPeeringFinalizerRetirement {
+    pub(crate) fn observation(&self) -> PeeringFinalizerRetirementObservation {
+        self.observation
+    }
+
+    pub(crate) fn test_view(&self) -> (&[u8], std::time::Instant) {
+        (&self.payload, self.deadline)
+    }
+}
+
+#[cfg(test)]
+impl QualifiedPeeringFinalizerPreparation {
+    pub(crate) fn release_observation(&self) -> PeeringFinalizerReleaseObservation {
+        match self.release {
+            PeeringFinalizerReleaseState::NotSent => PeeringFinalizerReleaseObservation::NotSent,
+            PeeringFinalizerReleaseState::Unconfirmed => {
+                PeeringFinalizerReleaseObservation::Unconfirmed
+            }
+            PeeringFinalizerReleaseState::Confirmed { .. } => {
+                PeeringFinalizerReleaseObservation::Confirmed
+            }
+        }
+    }
+
+    pub(crate) fn test_matches(
+        &self,
+        term: crate::control_plane_raft::ControlPlaneRaftTerm,
+        deadline: std::time::Instant,
+        target: crate::storage_rpc::complete_peering_finalizer_preparation::BucketTarget,
+        endpoint: &str,
+        proof: &crate::BucketWriteReservationProof,
+    ) -> bool {
+        self.selected.term == term
+            && self.selected.selection.deadline() == deadline
+            && self.target == target
+            && self.endpoint == endpoint
+            && std::num::NonZeroU64::new(term)
+                .and_then(|term| self.selected.selection.handoff_request(term).ok())
+                == Some(self.request.applied)
+            && self.evidence.matches_proof(self.request, proof)
+    }
+}
+
+#[cfg(test)]
+impl ConfirmedPeeringAppliedCohort {
+    pub(crate) fn test_view(&self) -> &TermBoundPeeringSuccessor {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PeeringHandoffScope {
+    Primary,
+    #[cfg(test)]
+    AppliedCohort,
+}
+
+#[cfg(test)]
+impl ConfirmedPeeringSuccessorHandoff {
+    pub(crate) fn test_selection(&self) -> &crate::control_plane::PeeringSuccessorSelection {
+        &self.0.selection
+    }
+}
+
+/// Outer signing input, not an authenticated frame. Retains
+/// the preflight's captured deadline; encoding does not renew it.
+pub(crate) struct EncodedPeeringSuccessorHandoff {
+    bytes: Vec<u8>,
+    deadline: std::time::Instant,
+    endpoint: String,
+}
+
+impl PreparedPeeringSuccessorHandoff {
+    fn encode_payload(&self) -> Result<EncodedPeeringSuccessorHandoff, ControlPlaneError> {
+        let TermBoundPeeringSuccessor {
+            term, selection, ..
+        } = &self.0;
+        let require_live = || {
+            selection
+                .require_live(crate::clock::current_time_millis())
+                .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))
+        };
+        require_live()?;
+        let term =
+            std::num::NonZeroU64::new(*term).ok_or(ControlPlaneError::AuthorityNotServing)?;
+        let bytes = selection
+            .handoff_request(term)
+            .and_then(|request| request.encode())
+            .map_err(|error| ControlPlaneError::rpc_protocol(error.to_string()))?;
+        require_live()?;
+        Ok(EncodedPeeringSuccessorHandoff {
+            bytes,
+            deadline: selection.deadline(),
+            endpoint: selection.primary_endpoint().to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_payload(self) -> Result<EncodedPeeringSuccessorHandoff, ControlPlaneError> {
+        self.encode_payload()
+    }
+}
+
+impl EncodedPeeringSuccessorHandoff {
+    pub(crate) fn into_transport(self) -> (Vec<u8>, std::time::Instant, String) {
+        (self.bytes, self.deadline, self.endpoint)
+    }
+}
+
+#[cfg(test)]
+impl EncodedPeeringSuccessorHandoff {
+    pub(crate) fn test_view(&self) -> (&[u8], std::time::Instant) {
+        (&self.bytes, self.deadline)
+    }
+}
+
+#[cfg(test)]
+impl PreparedPeeringSuccessorHandoff {
+    pub(crate) fn test_selection(&self) -> &crate::control_plane::PeeringSuccessorSelection {
+        &self.0.selection
+    }
+}
+
+#[cfg(test)]
+impl TermBoundPeeringSuccessor {
+    pub(crate) fn test_view(
+        &self,
+    ) -> (
+        crate::control_plane_raft::ControlPlaneRaftTerm,
+        &crate::control_plane::PeeringSuccessorSelection,
+    ) {
+        (self.term, &self.selection)
+    }
+}
+#[cfg(test)]
+pub(crate) use peering_retirement_worker::{
+    PeeringRestartAuthorityCursor, PeeringRestartOutcome, PeeringRetirementAuthorityCursor,
+};
+
 #[cfg(test)]
 type UnavailableReconciliationCommandDerivedHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 #[cfg(test)]
@@ -50,12 +482,51 @@ pub struct ControlPlaneRaftAuthorityHost {
     durability: Option<ControlPlaneRaftAuthorityDurability>,
     resample_authority_time: bool,
     authority_clock: Option<Arc<Mutex<ControlPlaneAuthorityClock>>>,
+    peering_receipt_reader: Option<crate::node_runtime::PeeringReceiptRemovalReader>,
+    peering_finalizer_connectors: Option<crate::node_client::PeeringFinalizerConnectors>,
     #[cfg(any(test, feature = "test-hooks"))]
     after_heartbeat_commit_term: Arc<Mutex<Option<u64>>>,
     #[cfg(test)]
     after_unavailable_reconciliation_command_derived: UnavailableReconciliationCommandDerivedHook,
     #[cfg(test)]
     after_unavailable_reconciliation_time_sampled: UnavailableReconciliationTimeSampledHook,
+}
+
+/// Clock sampling for this host's exact Raft authority. The proposal owner
+/// cannot supply its own timestamps or borrow another authority's clock.
+pub(crate) struct PeeringRetirementProposalClock<'a>(&'a ControlPlaneRaftAuthorityHost);
+
+impl PeeringRetirementProposalClock<'_> {
+    pub(crate) fn require_authority(
+        &self,
+        authority: &ControlPlaneRaftAuthority,
+    ) -> Result<(), ControlPlaneError> {
+        if std::ptr::eq(self.0.authority.as_ref(), authority) {
+            Ok(())
+        } else {
+            Err(ControlPlaneError::AuthorityNotServing)
+        }
+    }
+
+    pub(crate) fn sample(
+        &self,
+        term: u64,
+        watermark: Option<u64>,
+    ) -> Result<u64, ControlPlaneError> {
+        self.0.ensure_not_durably_poisoned()?;
+        let Some(clock) = &self.0.authority_clock else {
+            #[cfg(any(test, feature = "test-hooks"))]
+            return Ok(crate::clock::current_time_millis());
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            return Err(ControlPlaneError::AuthorityNotServing);
+        };
+        let mut clock = clock
+            .lock()
+            .expect("control-plane authority clock mutex poisoned");
+        clock.observe_committed_timestamp_high_water(watermark);
+        clock.validate_raft_leadership_term(term)?;
+        clock.effective_process_now_ms()
+    }
 }
 
 pub(crate) struct DurableAuthorityHostLifecycle {
@@ -151,6 +622,11 @@ impl std::fmt::Debug for ControlPlaneRaftAuthorityHost {
         f.debug_struct("ControlPlaneRaftAuthorityHost")
             .field("durable", &self.durability.is_some())
             .field("authority_clock", &self.authority_clock.is_some())
+            .field("peering_receipt_reader", &self.peering_receipt_reader)
+            .field(
+                "peering_finalizer_connectors",
+                &self.peering_finalizer_connectors,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -270,6 +746,8 @@ impl ControlPlaneRaftAuthorityHost {
             durability: Some(lifecycle.durability.clone()),
             resample_authority_time: true,
             authority_clock: Some(Arc::clone(&lifecycle.authority_clock)),
+            peering_receipt_reader: None,
+            peering_finalizer_connectors: None,
             #[cfg(any(test, feature = "test-hooks"))]
             after_heartbeat_commit_term: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -621,6 +1099,787 @@ impl ControlPlaneRaftAuthorityHost {
         self.finish_submitted_raft_command(submitted, true)
     }
 
+    /// Authority-side entry for a locally authenticated retirement read.
+    /// No frontend-provided bytes or detached decoded command are accepted.
+    #[allow(dead_code)] // The production collector and receipt retention handshake are gated.
+    pub(crate) fn acknowledge_peering_retirement(
+        &mut self,
+        observation: crate::node_runtime::AuthenticatedPeeringRetirement<'_>,
+    ) -> Result<(), ControlPlaneError> {
+        self.acknowledge_peering_retirement_while(observation, || true)
+    }
+
+    fn acknowledge_peering_retirement_while(
+        &self,
+        observation: crate::node_runtime::AuthenticatedPeeringRetirement<'_>,
+        running: impl Fn() -> bool,
+    ) -> Result<(), ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let submitted = self.block_on(self.authority.submit_authenticated_peering_retirement(
+            observation,
+            PeeringRetirementProposalClock(self),
+            running,
+        ))?;
+        match self.finish_submitted_raft_command(submitted, true)? {
+            ControlPlaneCommandResponse::AcknowledgePeeringRetirement => Ok(()),
+            _ => Err(ControlPlaneError::invariant_failure(
+                "Peering retirement submission returned the wrong response",
+            )),
+        }
+    }
+
+    /// Recover the acknowledgement from the durable receipt alone. This path
+    /// cannot release a proof or retire a slot, and does not accept an RPC
+    /// sender's volatile confirmation in place of a fresh receipt read.
+    #[cfg(test)]
+    pub(crate) fn test_recover_reported_peering_retirement(
+        &self,
+        pg: PgId,
+        source: crate::control_plane::PendingMetadataCommandRecovery,
+        deadline: std::time::Instant,
+        running: impl Fn() -> bool,
+    ) -> Result<(), ControlPlaneError> {
+        let require_live = || {
+            if !running() || std::time::Instant::now() >= deadline {
+                return Err(ControlPlaneError::rpc_remote(
+                    "Peering retirement receipt recovery stopped or expired",
+                ));
+            }
+            Ok(())
+        };
+        require_live()?;
+        self.ensure_not_durably_poisoned()?;
+        let reader = self.peering_receipt_reader.as_ref().ok_or_else(|| {
+            ControlPlaneError::rpc_protocol(
+                "no authority-owned Peering receipt reader is configured",
+            )
+        })?;
+        let current = self.block_on(self.authority.linearized_peering_restart_snapshot(deadline));
+        require_live()?;
+        let (_, snapshot) = current?;
+        let probe = snapshot
+            .prepare_peering_abandonment_restart(pg, source, deadline)
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        let observed = reader.inspect_reported_retirement(probe);
+        require_live()?;
+        let observed =
+            observed.map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        self.acknowledge_peering_retirement_while(observed, running)
+    }
+
+    /// Observe a committed acknowledgement, not merely an absent recovery
+    /// anchor. Neither result authorizes mutation of the node-local receipt.
+    pub(crate) fn peering_retirement_acknowledged(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        incarnation: u64,
+    ) -> Result<bool, ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let acknowledged = self.block_on(
+            self.authority
+                .linearized_peering_retirement_acknowledged(query, incarnation),
+        )?;
+        if acknowledged {
+            self.checkpoint_successful_linearized_read()?;
+        }
+        Ok(acknowledged)
+    }
+
+    /// Keep the configured reader for this authority process. This only
+    /// provisions credentials and endpoints; it does not run a recovery pass.
+    pub fn install_peering_receipt_reader(
+        &mut self,
+        reader: crate::PeeringReceiptRemovalReader,
+    ) -> Result<(), ControlPlaneError> {
+        if self.peering_receipt_reader.is_some() {
+            return Err(ControlPlaneError::rpc_protocol(
+                "cannot replace the authority reader",
+            ));
+        }
+        self.peering_receipt_reader = Some(reader);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_peering_receipt_reader(
+        mut self,
+        reader: crate::PeeringReceiptRemovalReader,
+    ) -> Self {
+        self.install_peering_receipt_reader(reader).unwrap();
+        self
+    }
+
+    /// One advisory restart observation in the same serving term before and
+    /// after the signed storage read. No proposal or checkpoint is emitted.
+    fn observe_peering_abandonment_restart(
+        &self,
+        pg: PgId,
+        source: crate::control_plane::PendingMetadataCommandRecovery,
+        deadline: std::time::Instant,
+        running: impl Fn() -> bool,
+    ) -> Result<PeeringRestartObservation, ControlPlaneError> {
+        use crate::control_plane::PeeringRestartDecision;
+        self.ensure_not_durably_poisoned()?;
+        let reader = self.peering_receipt_reader.as_ref().ok_or_else(|| {
+            ControlPlaneError::rpc_protocol(
+                "no authority-owned Peering receipt reader is configured",
+            )
+        })?;
+        let (term, before) =
+            self.block_on(self.authority.linearized_peering_restart_snapshot(deadline))?;
+        let probe = before
+            .prepare_peering_abandonment_restart(pg, source, deadline)
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        let deadline = probe.deadline();
+        if !running() {
+            return Err(ControlPlaneError::rpc_remote(
+                "Peering restart observation stopped",
+            ));
+        }
+        let observed = reader
+            .inspect_restart(probe)
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        if !running() {
+            return Err(ControlPlaneError::rpc_remote(
+                "Peering restart observation stopped",
+            ));
+        }
+        self.ensure_not_durably_poisoned()?;
+        let (observed_term, after) =
+            self.block_on(self.authority.linearized_peering_restart_snapshot(deadline))?;
+        if term != observed_term {
+            return Err(ControlPlaneError::AuthorityNotServing);
+        }
+        let decision = after
+            .decide_peering_abandonment_restart(observed)
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        self.ensure_not_durably_poisoned()?;
+        Ok(match decision {
+            PeeringRestartDecision::NoPendingEvidence => {
+                PeeringRestartObservation::NoPendingEvidence
+            }
+            PeeringRestartDecision::OriginalSourcePending => {
+                PeeringRestartObservation::OriginalSourcePending
+            }
+            PeeringRestartDecision::Successor(selection) => {
+                PeeringRestartObservation::Successor(TermBoundPeeringSuccessor {
+                    origin: Arc::downgrade(&self.authority),
+                    term,
+                    selection,
+                })
+            }
+        })
+    }
+
+    pub(crate) fn prepare_peering_successor_handoff(
+        &self,
+        selected: TermBoundPeeringSuccessor,
+    ) -> Result<PreparedPeeringSuccessorHandoff, ControlPlaneError> {
+        self.revalidate_peering_successor_handoff(&selected)?;
+        Ok(PreparedPeeringSuccessorHandoff(selected))
+    }
+
+    fn revalidate_peering_successor_handoff(
+        &self,
+        selected: &TermBoundPeeringSuccessor,
+    ) -> Result<(), ControlPlaneError> {
+        self.peering_successor_snapshot(selected).map(|_| ())
+    }
+
+    fn peering_successor_snapshot(
+        &self,
+        selected: &TermBoundPeeringSuccessor,
+    ) -> Result<Arc<crate::control_plane::ClusterControlSnapshot>, ControlPlaneError> {
+        if !selected.origin.ptr_eq(&Arc::downgrade(&self.authority)) {
+            return Err(ControlPlaneError::AuthorityNotServing);
+        }
+        self.ensure_not_durably_poisoned()?;
+        let (term, snapshot) = self.block_on(
+            self.authority
+                .linearized_peering_restart_snapshot(selected.selection.deadline()),
+        )?;
+        if term != selected.term {
+            return Err(ControlPlaneError::AuthorityNotServing);
+        }
+        selected
+            .selection
+            .require_current(&snapshot, crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        self.ensure_not_durably_poisoned()?;
+        selected
+            .selection
+            .require_live(crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        Ok(snapshot)
+    }
+
+    #[cfg(test)]
+    fn test_start_applied_peering_finalizer_recovery(
+        &self,
+        selected: TermBoundPeeringSuccessor,
+        running: impl Fn() -> bool,
+    ) -> Result<AppliedPeeringFinalizerRecovery, ControlPlaneError> {
+        let release = self.test_qualify_peering_finalizer_preparation(selected, running)?;
+        Ok(AppliedPeeringFinalizerRecovery {
+            release,
+            retirement: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_qualify_peering_finalizer_preparation(
+        &self,
+        selected: TermBoundPeeringSuccessor,
+        running: impl Fn() -> bool,
+    ) -> Result<QualifiedPeeringFinalizerPreparation, ControlPlaneError> {
+        use crate::storage_rpc::complete_peering_finalizer_preparation::Request;
+        let require_running = || {
+            if running() {
+                Ok(())
+            } else {
+                Err(ControlPlaneError::rpc_remote(
+                    "Peering finalizer preparation stopped",
+                ))
+            }
+        };
+        require_running()?;
+        if selected.selection.phase() != crate::node_runtime::PeeringSuccessorPhase::Applied {
+            return Err(ControlPlaneError::rpc_protocol(
+                "Peering finalizer preparation requires an Applied selection",
+            ));
+        }
+        let reader = self.peering_receipt_reader.as_ref().ok_or_else(|| {
+            ControlPlaneError::rpc_protocol(
+                "no authority-owned Peering receipt reader is configured",
+            )
+        })?;
+        self.revalidate_peering_successor_handoff(&selected)?;
+        let term = std::num::NonZeroU64::new(selected.term)
+            .ok_or(ControlPlaneError::AuthorityNotServing)?;
+        let applied = selected
+            .selection
+            .handoff_request(term)
+            .map_err(|error| ControlPlaneError::rpc_protocol(error.to_string()))?;
+        let mut nonce = [0; 16];
+        argmin_crypto::random::fill(&mut nonce).map_err(|_| {
+            ControlPlaneError::rpc_protocol(
+                "could not generate Peering finalizer preparation nonce",
+            )
+        })?;
+        let request = Request { applied, nonce };
+        require_running()?;
+        let evidence = reader
+            .test_prepare_peering_finalizer(
+                request,
+                selected.selection.deadline(),
+                selected.selection.primary_endpoint(),
+            )
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        require_running()?;
+        let current = self.peering_successor_snapshot(&selected)?;
+        let (target, endpoint) = selected
+            .selection
+            .qualify_finalizer_bucket(&current, &evidence, crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        require_running()?;
+        self.ensure_not_durably_poisoned()?;
+        selected
+            .selection
+            .require_live(crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        Ok(QualifiedPeeringFinalizerPreparation {
+            selected,
+            request,
+            evidence,
+            target,
+            endpoint,
+            release: PeeringFinalizerReleaseState::NotSent,
+        })
+    }
+
+    /// Installs prepared finalizer connectors without starting a worker or
+    /// changing the operations admitted by storage-node listeners.
+    pub fn install_peering_finalizer_connectors(
+        &mut self,
+        directory: crate::node_client::PeeringFinalizerConnectors,
+    ) -> Result<(), ControlPlaneError> {
+        if self.peering_finalizer_connectors.is_some() {
+            return Err(ControlPlaneError::rpc_protocol(
+                "Peering finalizer connectors are already configured",
+            ));
+        }
+        self.peering_finalizer_connectors = Some(directory);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_peering_finalizer_connectors(
+        mut self,
+        clients: impl IntoIterator<Item = crate::node_client::UnixStorageNodeClient>,
+    ) -> Result<Self, ControlPlaneError> {
+        self.install_peering_finalizer_connectors(
+            crate::node_client::PeeringFinalizerConnectors::from_clients(clients)?,
+        )?;
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    fn peering_finalizer_connector(
+        &self,
+        node: NodeId,
+        epoch: ClusterEpoch,
+        endpoint: &str,
+    ) -> Result<crate::node_client::UnixStorageNodeClient, ControlPlaneError> {
+        self.peering_finalizer_connectors
+            .as_ref()
+            .ok_or_else(|| {
+                ControlPlaneError::rpc_protocol(
+                    "no authority-owned Peering finalizer connectors are configured",
+                )
+            })?
+            .bind_selected_route(node, epoch, endpoint)
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))
+    }
+
+    /// One candidate bucket dispatch. Retry borrows the same retained
+    /// preparation rather than minting a new request after uncertainty.
+    #[cfg(test)]
+    pub(crate) fn test_relay_peering_finalizer_release(
+        &self,
+        prepared: &mut QualifiedPeeringFinalizerPreparation,
+        running: impl Fn() -> bool,
+    ) -> Result<(), ControlPlaneError> {
+        let require_running = || {
+            if running() {
+                Ok(())
+            } else {
+                Err(ControlPlaneError::rpc_remote(
+                    "Peering finalizer release stopped",
+                ))
+            }
+        };
+        require_running()?;
+        self.revalidate_remote_finalizer_bucket(prepared)?;
+        if matches!(
+            prepared.release,
+            PeeringFinalizerReleaseState::Confirmed { .. }
+        ) {
+            require_running()?;
+            return Ok(());
+        }
+        let client = self.peering_finalizer_connector(
+            prepared.target.node,
+            prepared.request.applied.restart.route().epoch,
+            &prepared.endpoint,
+        )?;
+        let payload = client
+            .prepare_requalified_peering_finalizer_release(
+                &prepared.evidence,
+                prepared.target,
+                prepared.request.applied.restart.route().epoch,
+                &prepared.endpoint,
+            )
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        require_running()?;
+        prepared
+            .selected
+            .selection
+            .require_live(crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        // Conservative until signed exact success AND post-reply ReadIndex.
+        // No automatic retry or fallback after the dispatch boundary.
+        let request_sha256 = checksum::sha256::digest(&payload);
+        prepared.release = PeeringFinalizerReleaseState::Unconfirmed;
+        client
+            .send_peering_finalizer_release(PreparedPeeringFinalizerReleaseDispatch {
+                payload,
+                deadline: prepared.selected.selection.deadline(),
+            })
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        require_running()?;
+        self.revalidate_remote_finalizer_bucket(prepared)?;
+        require_running()?;
+        self.ensure_not_durably_poisoned()?;
+        prepared
+            .selected
+            .selection
+            .require_live(crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        prepared.release = PeeringFinalizerReleaseState::Confirmed { request_sha256 };
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn revalidate_remote_finalizer_bucket(
+        &self,
+        prepared: &QualifiedPeeringFinalizerPreparation,
+    ) -> Result<(), ControlPlaneError> {
+        let current = self.peering_successor_snapshot(&prepared.selected)?;
+        let (target, endpoint) = prepared
+            .selected
+            .selection
+            .qualify_finalizer_bucket(
+                &current,
+                &prepared.evidence,
+                crate::clock::current_time_millis(),
+            )
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        if target != prepared.target || endpoint != prepared.endpoint {
+            return Err(ControlPlaneError::rpc_remote(
+                "qualified Peering bucket receiver changed",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_prepare_remote_finalizer_retirement(
+        &self,
+        prepared: &QualifiedPeeringFinalizerPreparation,
+    ) -> Result<PreparedPeeringFinalizerRetirement, ControlPlaneError> {
+        let PeeringFinalizerReleaseState::Confirmed { request_sha256 } = prepared.release else {
+            return Err(ControlPlaneError::rpc_protocol(
+                "Peering retirement requires confirmed remote finalizer release",
+            ));
+        };
+        self.revalidate_remote_finalizer_bucket(prepared)?;
+        let payload = crate::storage_rpc::complete_peering_finalizer_retirement::Request {
+            preparation: prepared.request,
+            bucket_target: prepared.target,
+            release_sha256: request_sha256,
+        }
+        .encode()
+        .map_err(|error| ControlPlaneError::rpc_protocol(error.to_string()))?;
+        self.ensure_not_durably_poisoned()?;
+        prepared
+            .selected
+            .selection
+            .require_live(crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        Ok(PreparedPeeringFinalizerRetirement {
+            payload,
+            deadline: prepared.selected.selection.deadline(),
+            observation: PeeringFinalizerRetirementObservation::NotSent,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_relay_remote_finalizer_retirement(
+        &self,
+        release: &QualifiedPeeringFinalizerPreparation,
+        prepared: &mut PreparedPeeringFinalizerRetirement,
+        client: &crate::node_client::UnixStorageNodeClient,
+        running: impl Fn() -> bool,
+    ) -> Result<(), ControlPlaneError> {
+        use PeeringFinalizerRetirementObservation as Observation;
+        let require_running = || {
+            if running() {
+                Ok(())
+            } else {
+                Err(ControlPlaneError::rpc_remote(
+                    "Peering finalizer retirement stopped",
+                ))
+            }
+        };
+        require_running()?;
+        if prepared.observation() == Observation::Acknowledged {
+            return Err(ControlPlaneError::rpc_protocol(
+                "Peering retirement is already reconciled from Raft",
+            ));
+        }
+        let endpoint = release.selected.selection.primary_endpoint();
+        let route = release.request.applied.restart.route();
+        if prepared.observation() != Observation::Confirmed {
+            client
+                .require_peering_finalizer_retirement_connector(route, endpoint)
+                .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        }
+        require_running()?;
+        let expected = self.test_prepare_remote_finalizer_retirement(release);
+        require_running()?;
+        let expected = expected?;
+        if expected.payload != prepared.payload || expected.deadline != prepared.deadline {
+            return Err(ControlPlaneError::rpc_protocol(
+                "retirement differs from the exact confirmed release",
+            ));
+        }
+        if prepared.observation() == Observation::Confirmed {
+            return Ok(());
+        }
+        prepared.observation = Observation::Unconfirmed;
+        client
+            .send_peering_finalizer_retirement(PreparedPeeringFinalizerRetirementDispatch {
+                prepared,
+                endpoint,
+            })
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        require_running()?;
+        let qualified = self.revalidate_remote_finalizer_bucket(release);
+        require_running()?;
+        qualified?;
+        prepared.observation = Observation::Confirmed;
+        Ok(())
+    }
+
+    /// Establish a durable authority handoff, whether or not PFTR arrived,
+    /// even after the object receipt has become a removal marker.
+    /// The deadline bounds this read only; it never renews dispatch authority.
+    #[cfg(test)]
+    pub(crate) fn test_reconcile_remote_finalizer_retirement(
+        &self,
+        prepared: &mut PreparedPeeringFinalizerRetirement,
+        deadline: std::time::Instant,
+        running: impl Fn() -> bool,
+    ) -> Result<bool, ControlPlaneError> {
+        use crate::control_plane::PeeringRetirementReceiptQuery;
+        use crate::storage_rpc::complete_peering_finalizer_retirement::Request;
+        use PeeringFinalizerRetirementObservation as Observation;
+        let require_live = || {
+            if !running() || std::time::Instant::now() >= deadline {
+                return Err(ControlPlaneError::rpc_remote(
+                    "Peering retirement reconciliation stopped or expired",
+                ));
+            }
+            self.ensure_not_durably_poisoned()
+        };
+        require_live()?;
+        match prepared.observation() {
+            Observation::NotSent => return Ok(false),
+            Observation::Acknowledged => return Ok(true),
+            Observation::Confirmed | Observation::Unconfirmed => {}
+        }
+        let request = Request::decode(&prepared.payload)
+            .map_err(|error| ControlPlaneError::rpc_protocol(error.to_string()))?;
+        let applied = request.preparation.applied;
+        let query = PeeringRetirementReceiptQuery {
+            pg: applied.restart.route().pg,
+            source: applied.restart.source(),
+            successor: applied.successor,
+            prefix: applied.prefix,
+        };
+        let observed = self.block_on(self.authority.linearized_peering_restart_snapshot(deadline));
+        require_live()?;
+        let (_, snapshot) = observed?;
+        if !snapshot.reconcile_peering_retirement_acknowledgement(
+            query,
+            applied.authority,
+            applied.cohort,
+        )? {
+            return Ok(false);
+        }
+        prepared.observation = Observation::Acknowledged;
+        Ok(true)
+    }
+
+    /// One signed, read-only handoff to the exact storage primary.
+    pub(crate) fn confirm_peering_successor_handoff(
+        &self,
+        selected: TermBoundPeeringSuccessor,
+        running: impl Fn() -> bool,
+    ) -> Result<ConfirmedPeeringSuccessorHandoff, ControlPlaneError> {
+        self.confirm_peering_handoff(selected, running, PeeringHandoffScope::Primary)
+            .map(ConfirmedPeeringSuccessorHandoff)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_confirm_peering_applied_cohort(
+        &self,
+        selected: TermBoundPeeringSuccessor,
+        running: impl Fn() -> bool,
+    ) -> Result<ConfirmedPeeringAppliedCohort, ControlPlaneError> {
+        if selected.selection.phase() != crate::node_runtime::PeeringSuccessorPhase::Applied {
+            return Err(ControlPlaneError::rpc_protocol(
+                "Peering cohort confirmation requires an Applied selection",
+            ));
+        }
+        self.confirm_peering_handoff(selected, running, PeeringHandoffScope::AppliedCohort)
+            .map(ConfirmedPeeringAppliedCohort)
+    }
+
+    fn confirm_peering_handoff(
+        &self,
+        selected: TermBoundPeeringSuccessor,
+        running: impl Fn() -> bool,
+        scope: PeeringHandoffScope,
+    ) -> Result<TermBoundPeeringSuccessor, ControlPlaneError> {
+        let require_running = || {
+            if running() {
+                Ok(())
+            } else {
+                Err(ControlPlaneError::rpc_remote(
+                    "Peering successor handoff stopped",
+                ))
+            }
+        };
+        require_running()?;
+        let reader = self.peering_receipt_reader.as_ref().ok_or_else(|| {
+            ControlPlaneError::rpc_protocol(
+                "no authority-owned Peering receipt reader is configured",
+            )
+        })?;
+        let prepared = self.prepare_peering_successor_handoff(selected)?;
+        let payload = prepared.encode_payload()?;
+        require_running()?;
+        match scope {
+            PeeringHandoffScope::Primary => reader.confirm_successor_handoff(payload),
+            #[cfg(test)]
+            PeeringHandoffScope::AppliedCohort => reader.confirm_applied_cohort_handoff(payload),
+        }
+        .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        require_running()?;
+        self.revalidate_peering_successor_handoff(&prepared.0)?;
+        require_running()?;
+        prepared
+            .0
+            .selection
+            .require_live(crate::clock::current_time_millis())
+            .map_err(|error| ControlPlaneError::rpc_remote(error.to_string()))?;
+        Ok(prepared.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_revalidate_peering_successor_handoff(
+        &self,
+        selected: &TermBoundPeeringSuccessor,
+    ) -> Result<(), ControlPlaneError> {
+        self.revalidate_peering_successor_handoff(selected)
+    }
+
+    /// One read-only observation for the scheduler.
+    pub(crate) fn observe_peering_receipt_removal(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        deadline: std::time::Instant,
+    ) -> Result<crate::control_plane_raft::QualifiedPeeringReceiptRemoval<'_>, ControlPlaneError>
+    {
+        self.ensure_not_durably_poisoned()?;
+        let reader = self.peering_receipt_reader.as_ref().ok_or_else(|| {
+            ControlPlaneError::rpc_protocol(
+                "no authority-owned Peering receipt reader is configured",
+            )
+        })?;
+        let prepared = self.block_on(
+            self.authority
+                .linearized_peering_receipt_removal_probe(query, deadline),
+        )?;
+        // Both quorum reads release serialization before the external RPC.
+        let observed = prepared.inspect(reader)?;
+        self.ensure_not_durably_poisoned()?;
+        let qualified = self.block_on(observed.qualify())?;
+        self.ensure_not_durably_poisoned()?;
+        Ok(qualified)
+    }
+
+    /// One read-only observation of completed deletion, not a proposal.
+    pub(crate) fn observe_peering_marker_deletion(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        deadline: std::time::Instant,
+    ) -> Result<crate::control_plane_raft::QualifiedPeeringMarkerDeletion<'_>, ControlPlaneError>
+    {
+        self.ensure_not_durably_poisoned()?;
+        let reader = self.peering_receipt_reader.as_ref().ok_or_else(|| {
+            ControlPlaneError::rpc_protocol(
+                "no authority-owned Peering receipt reader is configured",
+            )
+        })?;
+        let prepared = self.block_on(
+            self.authority
+                .linearized_peering_marker_deletion_probe(query, deadline),
+        )?;
+        let observed = prepared.inspect(reader)?;
+        self.ensure_not_durably_poisoned()?;
+        let qualified = self.block_on(observed.qualify_deletion())?;
+        self.ensure_not_durably_poisoned()?;
+        Ok(qualified)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_trial_peering_marker_deletion(
+        &self,
+        observation: crate::control_plane_raft::QualifiedPeeringMarkerDeletion<'_>,
+    ) -> Result<
+        (
+            crate::control_plane_raft::ControlPlaneRaftLogId,
+            Vec<u8>,
+            crate::control_plane::PeeringCompletionTrial,
+        ),
+        ControlPlaneError,
+    > {
+        self.block_on(observation.test_trial_retirement_on(
+            self.authority.as_ref(),
+            PeeringRetirementProposalClock(self),
+        ))
+    }
+
+    /// Finalize the exact deletion authorization from one qualified local receipt.
+    pub(crate) fn submit_peering_marker_completion(
+        &self,
+        observation: crate::control_plane_raft::QualifiedPeeringMarkerDeletion<'_>,
+    ) -> Result<(), ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let submitted = self.block_on(observation.submit_retirement_on(
+            self.authority.as_ref(),
+            PeeringRetirementProposalClock(self),
+        ))?;
+        // The WAL-backed authority already durably recorded committed apply.
+        // A checkpoint-backed fixture must establish durability before reply.
+        let checkpoint = self.authority.durability_metric_snapshots().wal.is_none();
+        match self.finish_submitted_raft_command(submitted, checkpoint)? {
+            ControlPlaneCommandResponse::RetirePeeringMarkerAuthorization => Ok(()),
+            _ => Err(ControlPlaneError::invariant_failure(
+                "Peering marker completion returned an unexpected response",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reconcile_peering_marker_completion(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        prune_sha256: [u8; 32],
+        deadline: std::time::Instant,
+    ) -> Result<bool, ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let completed = self.block_on(self.authority.linearized_peering_marker_completion(
+            query,
+            prune_sha256,
+            deadline,
+        ))?;
+        self.ensure_not_durably_poisoned()?;
+        Ok(completed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_trial_peering_receipt_prune(
+        &self,
+        observation: crate::control_plane_raft::QualifiedPeeringReceiptRemoval<'_>,
+    ) -> Result<(Vec<u8>, ClusterControlSnapshot), ControlPlaneError> {
+        self.block_on(observation.test_trial_prune_on(
+            self.authority.as_ref(),
+            PeeringRetirementProposalClock(self),
+        ))
+    }
+
+    /// Consume exact removal evidence once.
+    pub(crate) fn submit_peering_receipt_prune(
+        &self,
+        observation: crate::control_plane_raft::QualifiedPeeringReceiptRemoval<'_>,
+    ) -> Result<(), ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let submitted = self.block_on(observation.submit_prune_on(
+            self.authority.as_ref(),
+            PeeringRetirementProposalClock(self),
+        ))?;
+        let checkpoint = self.authority.durability_metric_snapshots().wal.is_none();
+        match self.finish_submitted_raft_command(submitted, checkpoint)? {
+            ControlPlaneCommandResponse::PrunePeeringRetirement => Ok(()),
+            _ => Err(ControlPlaneError::invariant_failure(
+                "Peering receipt prune returned an unexpected response",
+            )),
+        }
+    }
+
     fn submit_raft_liveness_command(
         &mut self,
         command: ControlPlaneCommand,
@@ -640,7 +1899,7 @@ impl ControlPlaneRaftAuthorityHost {
     }
 
     fn finish_submitted_raft_command(
-        &mut self,
+        &self,
         submitted: SubmittedControlPlaneRaftCommand,
         checkpoint_after_commit: bool,
     ) -> Result<ControlPlaneCommandResponse, ControlPlaneError> {
@@ -713,6 +1972,8 @@ impl ControlPlaneRaftAuthorityHost {
             durability,
             resample_authority_time: false,
             authority_clock: None,
+            peering_receipt_reader: None,
+            peering_finalizer_connectors: None,
             after_heartbeat_commit_term: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             after_unavailable_reconciliation_command_derived: Arc::new(Mutex::new(None)),
@@ -866,6 +2127,70 @@ impl ControlPlaneRaftAuthorityHost {
 }
 
 impl ControlPlaneRuntimeMapSource for ControlPlaneRaftAuthorityHost {
+    fn read_peering_retirement_acknowledgement(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        incarnation: u64,
+    ) -> Result<bool, ControlPlaneError> {
+        self.peering_retirement_acknowledged(query, incarnation)
+    }
+
+    fn read_peering_marker_deletion_authorization(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        incarnation: u64,
+        now_ms: u64,
+        not_after_ms: u64,
+    ) -> Result<Option<[u8; 32]>, ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let observed = self.block_on(
+            self.authority
+                .linearized_peering_marker_deletion_authorization(
+                    query,
+                    incarnation,
+                    now_ms,
+                    not_after_ms,
+                ),
+        )?;
+        self.ensure_not_durably_poisoned()?;
+        Ok(observed)
+    }
+
+    fn read_peering_marker_completion(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        prune_sha256: [u8; 32],
+        incarnation: u64,
+        now_ms: u64,
+        not_after_ms: u64,
+    ) -> Result<bool, ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let observed = self.block_on(
+            self.authority
+                .linearized_peering_marker_completion_for_reporter(
+                    query,
+                    prune_sha256,
+                    incarnation,
+                    now_ms,
+                    not_after_ms,
+                ),
+        )?;
+        self.ensure_not_durably_poisoned()?;
+        Ok(observed)
+    }
+
+    fn prepare_peering_primary_selection(
+        &self,
+        request: crate::control_plane::PeeringPrimarySelectionIssue,
+    ) -> Result<crate::control_plane::PreparedPeeringPrimarySelection, ControlPlaneError> {
+        self.ensure_not_durably_poisoned()?;
+        let request = request.with_authority_clock(|now_ms| self.authority_now_ms(now_ms))?;
+        let selection =
+            self.block_on(self.authority.linearized_peering_primary_selection(request))?;
+        self.checkpoint_successful_linearized_read()?;
+        Ok(selection)
+    }
+
     fn runtime_map_snapshot(
         &self,
         authority_now_ms: u64,
@@ -945,6 +2270,7 @@ impl ControlPlaneHeartbeatRuntimeMapSource for ControlPlaneRaftAuthorityHost {
         heartbeat: NodeHeartbeat,
         authority_now_ms: u64,
     ) -> Result<ControlPlaneHeartbeatRefresh, ControlPlaneError> {
+        let refresh_started = std::time::Instant::now();
         let (authority_now_ms, lease_horizon_authority) =
             self.authority_time_and_lease_horizon_binding(authority_now_ms)?;
         let node_id = heartbeat.node_id;
@@ -1051,9 +2377,35 @@ impl ControlPlaneHeartbeatRuntimeMapSource for ControlPlaneRaftAuthorityHost {
             .filter(|observed_epoch| *observed_epoch <= current_epoch)
             .max()
             .unwrap_or(requested_observed_epoch);
-        let runtime_map = self
-            .current_snapshot()?
-            .runtime_map_for_storage_node_refresh(authority_now_ms, node_id, observed_epoch)?;
+        let mut runtime_map = current_snapshot.runtime_map_for_storage_node_refresh(
+            authority_now_ms,
+            node_id,
+            observed_epoch,
+        )?;
+        // Only the locally nominated Peering reporter needs term evidence.
+        // Never relabel the above snapshot using a separately sampled term.
+        if runtime_map.pg_routes().iter().any(|route| {
+            route.state() == PgState::Peering
+                && route.primary_node_id() == node_id
+                && route
+                    .pending_metadata_command_recovery()
+                    .is_some_and(|report| {
+                        report.reporting_node_id() == node_id
+                            && report.pending().cluster_epoch() < runtime_map.cluster_epoch()
+                    })
+        }) {
+            let deadline = refresh_started
+                .checked_add(Duration::from_millis(requested_lease_duration_ms))
+                .unwrap_or(refresh_started);
+            runtime_map =
+                self.block_on(self.authority.linearized_peering_storage_node_refresh_map(
+                    authority_now_ms,
+                    node_id,
+                    observed_epoch,
+                    lease_horizon_authority.and_then(|binding| binding.raft_term()),
+                    deadline,
+                ))?;
+        }
         Ok(ControlPlaneHeartbeatRefresh::new(
             lease,
             runtime_map,

@@ -2,6 +2,44 @@
 // SPDX-License-Identifier: Apache-2.0
 
 impl PgStore {
+    /// Install only the isolated request fixture's initial materialized state,
+    /// before its listener starts. No command or pending state is written.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn seed_retained_upload_part_fixture(
+        &self,
+        seed: &crate::node_runtime::server::retained_upload_part_fixture::RetainedUploadPartFixtureSeed,
+        context: super::PgStoreRecoveryContext,
+        topology: &crate::PgTopology,
+    ) -> Result<(), MetadataError> {
+        const CONTEXT: &str = "seed retained UploadPart fixture genesis";
+        let map_error = |error| Self::store_error_as_metadata_db(CONTEXT, error);
+        self.with_immediate_txn(CONTEXT, CONTEXT, |store| {
+            let has_command_authority: bool = store.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata_command_pending_slot)
+                     OR EXISTS(SELECT 1 FROM metadata_command_checkpoints)", [], |row| row.get(0),
+            ).map_err(|error| MetadataError::Db { context: CONTEXT, source: error.into() })?;
+            if has_command_authority
+                || store.metadata_command_replica_state().map_err(map_error)?.applied_log_index != 0
+                || !store.metadata_command_replica_state_can_initialize().map_err(map_error)?
+            {
+                return Err(MetadataError::InvariantViolation {
+                    context: CONTEXT,
+                    reason: "fixture requires pristine metadata and command history".into(),
+                });
+            }
+            let (bucket, upload) = seed.records();
+            store.insert_bucket_record_explicit(bucket)?;
+            store.create_multipart_upload_explicit(upload)?;
+            store.invalidate_clean_metadata_digest_revision();
+            store.refresh_metadata_command_state_digest().map_err(map_error)
+        })?;
+        // Startup validated the empty store before seeding. Re-establish
+        // settled-prefix evidence after the fixture transaction commits, and
+        // before its node can accept a request as primary or witness.
+        self.recover_complete_command_state(context, topology).map_err(map_error)?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn create_bucket_with_config(
         &self,
@@ -636,10 +674,14 @@ impl PgStore {
             )
         })?;
 
-        let result = (|| match self
-            .metadata_command_acceptance(node_id, command)
-            .map_err(BucketSnapshotLoadError::Store)?
-        {
+        let result = (|| {
+            // The legacy replay arm can run terminal cleanup and update the
+            // digest. Only the contextual exact replay is read-only.
+            self.require_unpinned_peering_retirement_history()?;
+            self.metadata_command_acceptance(node_id, command)
+                .map_err(BucketSnapshotLoadError::Store)
+        })()
+        .and_then(|acceptance| match acceptance {
             MetadataCommandAcceptance::Apply => {
                 self.apply_metadata_command(command)
                     .map_err(BucketSnapshotLoadError::Metadata)?;
@@ -665,7 +707,7 @@ impl PgStore {
                     Ok(record)
                 }
             }
-        })()
+        })
         .and_then(|record| {
             // This is the live server's final captured-route fence, including
             // AlreadyApplied replay cleanup. Keep it inside the owned scope.

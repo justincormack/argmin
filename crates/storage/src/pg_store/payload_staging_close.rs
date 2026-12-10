@@ -211,6 +211,46 @@ pub(super) fn validate_in_open_transaction(
     prepare_in_open_transaction(pg, configured_topology, envelope).map(|_| ())
 }
 
+/// A local observation, not permission to apply or retire an abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::node_runtime::pg_store) enum OrdinaryAbortTarget {
+    StreamPut,
+    UploadPart,
+}
+
+impl OrdinaryAbortTarget {
+    fn from_owner(owner: &StagingOwnerRecord) -> Result<Self, CloseError> {
+        match owner.subject.target {
+            StagingTarget::StreamPut => Ok(Self::StreamPut),
+            StagingTarget::UploadPart { .. } => Ok(Self::UploadPart),
+            StagingTarget::DirectPut => Err(CloseError::CommandBinding),
+        }
+    }
+}
+
+pub(super) fn inspect_pending_stream_abort(
+    pg: &PgStore,
+    topology: &PgTopology,
+    envelope: &MetadataCommandEnvelope,
+    terminal: super::super::MetadataCommandStartupDisposition,
+) -> Result<OrdinaryAbortTarget, CloseError> {
+    use super::super::MetadataCommandStartupDisposition as Terminal;
+    if !matches!(
+        envelope.payload(),
+        MetadataCommandPayload::AbortStreamUpload(_)
+    ) {
+        return Err(CloseError::CommandBinding);
+    }
+    match terminal {
+        Terminal::Absent => {
+            let (_, owner, _) = prepare_in_open_transaction(pg, topology, envelope)?;
+            OrdinaryAbortTarget::from_owner(&owner)
+        }
+        Terminal::Applied { .. } => inspect_stream_retirement(pg, topology, envelope),
+        Terminal::Abandoned { .. } => Err(CloseError::CommandBinding),
+    }
+}
+
 /// Read-only custody after an exactly applied Direct PUT release. Removing the
 /// generation reservation closes allocation; it does not retire its cleanup
 /// owner, physical window or bucket-proof responsibility. Applied evidence is
@@ -256,6 +296,14 @@ pub(super) fn require_stream_retirement(
     topology: &PgTopology,
     envelope: &MetadataCommandEnvelope,
 ) -> Result<(), CloseError> {
+    inspect_stream_retirement(pg, topology, envelope).map(|_| ())
+}
+
+fn inspect_stream_retirement(
+    pg: &PgStore,
+    topology: &PgTopology,
+    envelope: &MetadataCommandEnvelope,
+) -> Result<OrdinaryAbortTarget, CloseError> {
     if pg.conn.is_autocommit() {
         return Err(CloseError::TransactionRequired);
     }
@@ -317,7 +365,7 @@ pub(super) fn require_stream_retirement(
     if live {
         return Err(CloseError::LiveResponsibility);
     }
-    Ok(())
+    OrdinaryAbortTarget::from_owner(&owner)
 }
 
 pub(in super::super) fn apply_in_open_transaction(

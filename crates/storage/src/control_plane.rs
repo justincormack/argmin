@@ -60,7 +60,7 @@ pub(crate) const MAX_LEASE_GRANT_HORIZON_MS: u64 = 60_000;
 pub(crate) const CONTROL_PLANE_LEASE_GRANT_HORIZON_DURATION_MS: u64 = 2 * MAX_HEARTBEAT_LEASE_MS;
 pub const CONTROL_PLANE_AUTHORITY_CLOCK_SKEW_BUDGET_MS: u64 = CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS;
 const CONTROL_PLANE_RPC_MAGIC: &[u8] = b"argmin-control-plane-rpc";
-const CONTROL_PLANE_RPC_VERSION: u16 = 19;
+const CONTROL_PLANE_RPC_VERSION: u16 = 21;
 const CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN: usize = 8 * 1024 * 1024;
 pub const CONTROL_PLANE_RPC_MAX_FRAME_BYTES: usize =
     CONTROL_PLANE_RPC_MAGIC.len() + 16 + CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN;
@@ -72,7 +72,9 @@ const CONTROL_PLANE_RPC_SNAPSHOT_PURGE_TIMEOUT: Duration = Duration::from_secs(1
 const CONTROL_PLANE_RPC_AUTHORITY_CLOCK_ADMIN_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_PLANE_RPC_AUTHORITY_CLOCK_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_PLANE_RPC_AUTHORITY_CLOCK_RETRY_BACKOFF: Duration = Duration::from_millis(50);
-const CURRENT_CONTROL_PLANE_STATE_VERSION: u64 = 33;
+const CURRENT_CONTROL_PLANE_STATE_VERSION: u64 = 36;
+#[cfg(test)]
+const CPTX_HISTORICAL_STATE_VERSION: u64 = 35;
 pub const CONTROL_PLANE_TOPOLOGY_DIGEST_LEN: usize = 32;
 pub const CONTROL_PLANE_BOOTSTRAP_MAP_DIGEST_LEN: usize = 32;
 const CONTROL_PLANE_BOOTSTRAP_MAP_DIGEST_DOMAIN: &[u8] =
@@ -837,6 +839,8 @@ pub struct ClusterControlSnapshot {
     lease_grant_horizon: Option<CommittedLeaseGrantHorizon>,
     nodes: BTreeMap<NodeId, NodeControlRecord>,
     pgs: BTreeMap<PgId, PgControlRecord>,
+    peering_retirement_acknowledgements: PeeringRetirementAcknowledgements,
+    peering_terminal_retirements: PeeringTerminalLedger,
     unavailable_node_observations: BTreeMap<NodeId, NodeUnavailableObservation>,
     unavailable_pg_placement_transitions: BTreeMap<PgId, UnavailablePgPlacementTransition>,
     retained_unavailable_pg_placement_transitions:
@@ -1155,6 +1159,8 @@ impl ClusterControlSnapshot {
             lease_grant_horizon: None,
             nodes: BTreeMap::new(),
             pgs: BTreeMap::new(),
+            peering_retirement_acknowledgements: PeeringRetirementAcknowledgements::default(),
+            peering_terminal_retirements: PeeringTerminalLedger::default(),
             unavailable_node_observations: BTreeMap::new(),
             unavailable_pg_placement_transitions: BTreeMap::new(),
             retained_unavailable_pg_placement_transitions: BTreeMap::new(),
@@ -1420,22 +1426,28 @@ impl ClusterControlSnapshot {
         pg: &PgControlRecord,
         now_ms: u64,
     ) -> bool {
-        let Some(topology) = self.initial_topology.as_ref() else {
-            return false;
-        };
+        self.unavailable_replacement_grace_cutoff_for_pg(pg)
+            .is_some_and(|cutoff| now_ms >= cutoff)
+    }
+
+    fn unavailable_replacement_grace_cutoff_for_pg(&self, pg: &PgControlRecord) -> Option<u64> {
+        let topology = self.initial_topology.as_ref()?;
         let grace_ms = topology
             .placement_policy()
             .unavailable_replacement_grace_ms();
-        pg.acting_set.iter().any(|node_id| {
-            self.unavailable_node_observations
-                .get(node_id)
-                .is_some_and(|observation| {
-                    observation
-                        .observed_at_ms
-                        .checked_add(grace_ms)
-                        .is_none_or(|cutoff_ms| now_ms >= cutoff_ms)
-                })
-        })
+        pg.acting_set
+            .iter()
+            .filter_map(|node_id| {
+                self.unavailable_node_observations
+                    .get(node_id)
+                    .map(|observation| {
+                        observation
+                            .observed_at_ms
+                            .checked_add(grace_ms)
+                            .unwrap_or(0)
+                    })
+            })
+            .min()
     }
 
     pub(crate) fn begin_unavailable_pg_placement_transition_command(
@@ -2039,6 +2051,24 @@ impl ClusterControlSnapshot {
         refreshing_node_id: NodeId,
         refreshing_node_observed_epoch: ClusterEpoch,
     ) -> Result<ClusterRuntimeMapSnapshot, ControlPlaneError> {
+        self.runtime_map_for_storage_node_refresh_with_freshness_proof(
+            now_ms,
+            refreshing_node_id,
+            refreshing_node_observed_epoch,
+            RuntimeMapFreshnessProof::SingleAuthority {
+                authority_incarnation: self.authority_incarnation,
+                issued_at_ms: now_ms,
+            },
+        )
+    }
+
+    pub(crate) fn runtime_map_for_storage_node_refresh_with_freshness_proof(
+        &self,
+        now_ms: u64,
+        refreshing_node_id: NodeId,
+        refreshing_node_observed_epoch: ClusterEpoch,
+        freshness_proof: RuntimeMapFreshnessProof,
+    ) -> Result<ClusterRuntimeMapSnapshot, ControlPlaneError> {
         let pg_routes = self.pg_routes_for_storage_node_refresh(now_ms, refreshing_node_id)?;
         let node = self
             .node(refreshing_node_id)
@@ -2069,10 +2099,7 @@ impl ClusterControlSnapshot {
             pg_routes,
             historical_pg_routes,
             historical_cluster_epochs,
-            RuntimeMapFreshnessProof::SingleAuthority {
-                authority_incarnation: self.authority_incarnation,
-                issued_at_ms: now_ms,
-            },
+            freshness_proof,
             [refreshing_node_id],
             non_serving_runtime_map_validity(now_ms),
         )
@@ -2791,6 +2818,9 @@ impl ClusterControlSnapshot {
     }
 
     fn validate_current_state_invariants(&self) -> Result<(), String> {
+        self.peering_terminal_retirements
+            .validate_snapshot_bindings(self)
+            .map_err(|error| error.to_string())?;
         if let Some(certificate) = &self.initial_topology {
             certificate.validate()?;
             if self.nodes.is_empty() || self.pgs.is_empty() {
@@ -3363,13 +3393,38 @@ impl ClusterControlSnapshot {
             self.history
                 .push(ClusterMapHistoryRecord::delta_between(previous, self));
         }
-        let protection = required_cluster_map_history_protection(
+        self.prune_retained_cluster_map_history();
+    }
+
+    /// Recovery anchors and acknowledged-but-not-retired receipts keep exact
+    /// history in the authority. These roots are not added to the explicit
+    /// storage-node refresh route-reference set.
+    fn cluster_map_history_retention(&self) -> ClusterMapHistoryProtection {
+        let mut protection = required_cluster_map_history_protection(
             self.pgs.values(),
             self.nodes.values(),
             self.unavailable_pg_placement_transitions
                 .values()
                 .chain(self.retained_unavailable_pg_placement_transitions.values()),
         );
+        protection
+            .exact_routes
+            .extend(self.nodes.values().flat_map(|node| {
+                node.pg_observations.values().filter_map(|observation| {
+                    let pending = observation.pending_metadata_command()?;
+                    (pending.cluster_epoch() < self.cluster_epoch)
+                        .then_some((pending.cluster_epoch(), observation.pg_id()))
+                })
+            }));
+        protection.exact_routes.extend(
+            self.peering_retirement_acknowledgements
+                .history_route_keys(),
+        );
+        protection
+    }
+
+    fn prune_retained_cluster_map_history(&mut self) {
+        let protection = self.cluster_map_history_retention();
         prune_cluster_map_history(&mut self.history, &protection, self.cluster_epoch);
     }
 
@@ -3505,6 +3560,43 @@ impl ControlPlaneCommandStateMachine for ClusterControlSnapshot {
         command: ControlPlaneCommand,
     ) -> Result<AppliedControlPlaneCommand, ControlPlaneError> {
         let applied = (|| match command {
+            ControlPlaneCommand::AcknowledgePeeringRetirement(command) => {
+                let (next, _, changed) = self
+                    .peering_retirement_acknowledgements
+                    .apply(self, command)
+                    .map_err(|error| ControlPlaneError::PeeringRetirementRejected {
+                        reason: error.to_string(),
+                    })?;
+                Ok(AppliedControlPlaneCommand::new(
+                    next,
+                    ControlPlaneCommandResponse::AcknowledgePeeringRetirement,
+                    changed,
+                ))
+            }
+            ControlPlaneCommand::PrunePeeringRetirement(command) => {
+                let (next, changed) = command.apply(self).map_err(|error| {
+                    ControlPlaneError::PeeringRetirementRejected {
+                        reason: error.to_string(),
+                    }
+                })?;
+                Ok(AppliedControlPlaneCommand::new(
+                    next,
+                    ControlPlaneCommandResponse::PrunePeeringRetirement,
+                    changed,
+                ))
+            }
+            ControlPlaneCommand::RetirePeeringMarkerAuthorization(command) => {
+                let (next, changed) = command.apply(self).map_err(|error| {
+                    ControlPlaneError::PeeringRetirementRejected {
+                        reason: error.to_string(),
+                    }
+                })?;
+                Ok(AppliedControlPlaneCommand::new(
+                    next,
+                    ControlPlaneCommandResponse::RetirePeeringMarkerAuthorization,
+                    changed,
+                ))
+            }
             ControlPlaneCommand::BootstrapInitialClusterMap { nodes, pg_ids } => {
                 let node_ids = nodes
                     .iter()
@@ -3786,6 +3878,28 @@ impl ControlPlaneCommandStateMachine for ClusterControlSnapshot {
                 lease_deadline_ms,
                 lease_horizon_authority,
             } => {
+                // Both current and historical-epoch heartbeats can carry recovery
+                // evidence. Neither may resurrect a source already acknowledged.
+                if !self.peering_terminal_retirements.is_empty() {
+                    for observation in &heartbeat.pg_observations {
+                        if let Some(pending) = observation.pending_metadata_command {
+                            self.peering_terminal_retirements
+                                .check_pending(observation.pg_id, heartbeat.node_id, pending)
+                                .map_err(|error| ControlPlaneError::PeeringRetirementRejected {
+                                    reason: error.to_string(),
+                                })?;
+                        }
+                    }
+                }
+                if !self.peering_retirement_acknowledgements.is_empty() {
+                    for observation in &heartbeat.pg_observations {
+                        self.peering_retirement_acknowledgements
+                            .check_retired_source_report(heartbeat.node_id, observation)
+                            .map_err(|error| ControlPlaneError::PeeringRetirementRejected {
+                                reason: error.to_string(),
+                            })?;
+                    }
+                }
                 if heartbeat.requested_lease_duration_ms == 0 {
                     return Err(ControlPlaneError::InvalidLeaseDuration);
                 }
@@ -6352,6 +6466,27 @@ fn peering_pg_primary_for_snapshot(
     deterministic_pg_primary_for_snapshot(snapshot, record.acting_set(), now_ms)
 }
 
+mod peering_abandonment;
+use peering_abandonment::retirement_exchange;
+#[doc(hidden)]
+pub use peering_abandonment::AcknowledgePeeringRetirement;
+pub(crate) use peering_abandonment::PeeringAbandonmentDestination;
+#[cfg(test)]
+pub(crate) use peering_abandonment::PeeringAbandonmentRestartDiscovery;
+pub(crate) use peering_abandonment::PeeringAbandonmentRestartProbe;
+#[cfg(test)]
+pub(crate) use peering_abandonment::PeeringCompletionTrial;
+pub(crate) use peering_abandonment::PeeringReceiptRemovalProbe;
+#[doc(hidden)]
+pub use peering_abandonment::PeeringRetirementReceiptQuery;
+use peering_abandonment::PeeringTerminalLedger;
+pub use peering_abandonment::PrunePeeringRetirement;
+pub use peering_abandonment::RetirePeeringMarkerAuthorization;
+pub(crate) use peering_abandonment::{PeeringRestartDecision, PeeringSuccessorSelection};
+pub(crate) use peering_abandonment::{
+    PeeringRetirementAcknowledgements, PeeringRetirementAuthorityWork,
+};
+
 fn peering_metadata_read_route_for_snapshot(
     snapshot: &ClusterControlSnapshot,
     record: &PgControlRecord,
@@ -6819,6 +6954,45 @@ pub(crate) fn reconstruct_sparse_pg_route_at_epoch<'a>(
 }
 
 impl ClusterRuntimeMapSnapshot {
+    /// Fixed process-local cohort for the retained UploadPart request fixture.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn test_retained_upload_part_cohort(endpoints: [String; 3]) -> Self {
+        // This isolated map has no heartbeat or renewal loop. Keep it bounded,
+        // but allow the whole signed HTTP canary to run under suite load.
+        const FIXTURE_ROUTE_LIFETIME_MS: u64 = 60 * 60 * 1_000;
+        let issued_at_ms = crate::clock::current_time_millis();
+        let nodes: Vec<_> = [0, 1, 2]
+            .into_iter()
+            .zip(endpoints)
+            .map(|(id, endpoint)| NodeRouteSnapshot {
+                node_id: NodeId::new(id),
+                node_incarnation: 1,
+                endpoint,
+                cluster_map_history_floor_epoch: None,
+            })
+            .collect();
+        Self {
+            cluster_epoch: ClusterEpoch::INITIAL,
+            validity: RouteMapValidity::until_ms_saturating(
+                issued_at_ms.saturating_add(FIXTURE_ROUTE_LIFETIME_MS),
+            ),
+            freshness_proof: RuntimeMapFreshnessProof::SingleAuthority {
+                authority_incarnation: AuthorityIncarnation::INITIAL,
+                issued_at_ms,
+            },
+            pg_routes: vec![PgRouteSnapshot::reconstructed(
+                ClusterEpoch::INITIAL,
+                PgId::new(0),
+                nodes[0].node_id,
+                nodes.iter().map(NodeRouteSnapshot::node_id).collect(),
+                PgState::Active,
+            )],
+            nodes,
+            historical_pg_routes: Vec::new(),
+            historical_cluster_epochs: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn cluster_epoch(&self) -> ClusterEpoch {
         self.cluster_epoch
@@ -7316,13 +7490,18 @@ impl ClusterMapHistoryRecord {
             .pgs
             .values()
             .filter(|previous_pg| {
-                current
-                    .pgs
-                    .get(&previous_pg.pg_id)
-                    .is_none_or(|current_pg| {
-                        HistoricalPgRouteRecord::from(*previous_pg)
-                            != HistoricalPgRouteRecord::from(current_pg)
-                    })
+                // This is an exact historical witness for the ordered
+                // acknowledgement cohort, even when the PG did not change.
+                previous
+                    .peering_retirement_acknowledgements
+                    .pins_successor_route(previous_pg.pg_id, previous.cluster_epoch)
+                    || current
+                        .pgs
+                        .get(&previous_pg.pg_id)
+                        .is_none_or(|current_pg| {
+                            HistoricalPgRouteRecord::from(*previous_pg)
+                                != HistoricalPgRouteRecord::from(current_pg)
+                        })
             })
             .map(HistoricalPgRouteRecord::from)
             .collect();
@@ -8766,6 +8945,52 @@ pub trait ControlPlaneHeartbeatRuntimeMapSource {
 }
 
 pub trait ControlPlaneRuntimeMapSource {
+    #[doc(hidden)]
+    fn read_peering_retirement_acknowledgement(
+        &self,
+        _query: PeeringRetirementReceiptQuery,
+        _incarnation: u64,
+    ) -> Result<bool, ControlPlaneError> {
+        Err(ControlPlaneError::rpc_remote(
+            "Peering retirement acknowledgement requires a Raft authority",
+        ))
+    }
+
+    fn read_peering_marker_deletion_authorization(
+        &self,
+        _query: PeeringRetirementReceiptQuery,
+        _incarnation: u64,
+        _now_ms: u64,
+        _not_after_ms: u64,
+    ) -> Result<Option<[u8; 32]>, ControlPlaneError> {
+        Err(ControlPlaneError::rpc_remote(
+            "Peering marker deletion authorization requires a Raft authority",
+        ))
+    }
+
+    fn read_peering_marker_completion(
+        &self,
+        _query: PeeringRetirementReceiptQuery,
+        _prune_sha256: [u8; 32],
+        _incarnation: u64,
+        _now_ms: u64,
+        _not_after_ms: u64,
+    ) -> Result<bool, ControlPlaneError> {
+        Err(ControlPlaneError::rpc_remote(
+            "Peering marker completion requires a Raft authority",
+        ))
+    }
+
+    #[doc(hidden)]
+    fn prepare_peering_primary_selection(
+        &self,
+        _request: PeeringPrimarySelectionIssue,
+    ) -> Result<PreparedPeeringPrimarySelection, ControlPlaneError> {
+        Err(ControlPlaneError::rpc_remote(
+            "Peering primary selection is unsupported by this authority".to_owned(),
+        ))
+    }
+
     fn runtime_map_snapshot(
         &self,
         authority_now_ms: u64,
@@ -9597,6 +9822,8 @@ impl PgOperationAuthorization {
 include!("control_plane/single_authority.rs");
 
 include!("control_plane/rpc.rs");
+include!("control_plane/peering_primary_selection_rpc.rs");
+include!("control_plane/peering_retirement_receipt_rpc.rs");
 
 include!("control_plane/error.rs");
 
@@ -9611,8 +9838,17 @@ fn next_epoch(epoch: ClusterEpoch) -> Result<ClusterEpoch, ControlPlaneError> {
 }
 
 pub(crate) fn format_snapshot(snapshot: &ClusterControlSnapshot) -> String {
+    format_snapshot_for_version(snapshot, CURRENT_CONTROL_PLANE_STATE_VERSION)
+}
+
+#[cfg(test)]
+pub(crate) fn format_cptx_historical_snapshot(snapshot: &ClusterControlSnapshot) -> String {
+    format_snapshot_for_version(snapshot, CPTX_HISTORICAL_STATE_VERSION)
+}
+
+fn format_snapshot_for_version(snapshot: &ClusterControlSnapshot, version: u64) -> String {
     let mut out = String::new();
-    out.push_str(&format!("version={CURRENT_CONTROL_PLANE_STATE_VERSION}\n"));
+    out.push_str(&format!("version={version}\n"));
     out.push_str(&format!(
         "authority_incarnation={}\n",
         snapshot.authority_incarnation.get()
@@ -9631,18 +9867,7 @@ pub(crate) fn format_snapshot(snapshot: &ClusterControlSnapshot) -> String {
         format_lease_grant_horizon(snapshot.lease_grant_horizon)
     ));
     let mut history_records = snapshot.history.clone();
-    let protection = required_cluster_map_history_protection(
-        snapshot.pgs.values(),
-        snapshot.nodes.values(),
-        snapshot
-            .unavailable_pg_placement_transitions
-            .values()
-            .chain(
-                snapshot
-                    .retained_unavailable_pg_placement_transitions
-                    .values(),
-            ),
-    );
+    let protection = snapshot.cluster_map_history_retention();
     prune_cluster_map_history(&mut history_records, &protection, snapshot.cluster_epoch);
     for history in &history_records {
         out.push_str(&format!(
@@ -9722,6 +9947,32 @@ pub(crate) fn format_snapshot(snapshot: &ClusterControlSnapshot) -> String {
     }
     for record in snapshot.pgs.values() {
         out.push_str(&format!("pg={}\n", format_pg_record(record)));
+    }
+    // The empty ledger is represented by omitting the field. Only a
+    // nonempty, canonical inner ledger adds a section to this snapshot.
+    if !snapshot.peering_retirement_acknowledgements.is_empty() {
+        let encoded = snapshot
+            .peering_retirement_acknowledgements
+            .encode_snapshot_ledger()
+            .expect("PG-keyed retirement ledger length fits its schema");
+        out.push_str(&format!(
+            "peering_retirement_acknowledgements={}\n",
+            hex_encode(&encoded)
+        ));
+    }
+    if !snapshot.peering_terminal_retirements.is_empty() {
+        assert_eq!(
+            version, CURRENT_CONTROL_PLANE_STATE_VERSION,
+            "terminal ledger must not be silently dropped"
+        );
+        let encoded = snapshot
+            .peering_terminal_retirements
+            .encode()
+            .expect("bounded terminal ledger length fits its schema");
+        out.push_str(&format!(
+            "peering_terminal_retirements={}\n",
+            hex_encode(&encoded)
+        ));
     }
     out
 }
@@ -10255,9 +10506,16 @@ enum ControlPlaneStateVersionError {
 fn require_current_control_plane_state_version(
     version: Option<u64>,
 ) -> Result<u64, ControlPlaneStateVersionError> {
+    require_control_plane_state_version(version, CURRENT_CONTROL_PLANE_STATE_VERSION)
+}
+
+fn require_control_plane_state_version(
+    version: Option<u64>,
+    expected: u64,
+) -> Result<u64, ControlPlaneStateVersionError> {
     match version {
         None => Err(ControlPlaneStateVersionError::Missing),
-        Some(version) if version != CURRENT_CONTROL_PLANE_STATE_VERSION => {
+        Some(version) if version != expected => {
             Err(ControlPlaneStateVersionError::Unsupported(version))
         }
         Some(version) => Ok(version),
@@ -10282,6 +10540,24 @@ fn control_plane_state_version_parse_error(
 pub(crate) fn parse_snapshot_without_publication_validation(
     contents: &str,
 ) -> Result<ClusterControlSnapshot, ControlPlaneError> {
+    parse_snapshot_for_version(contents, CURRENT_CONTROL_PLANE_STATE_VERSION)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_cptx_historical_snapshot(
+    contents: &str,
+) -> Result<ClusterControlSnapshot, ControlPlaneError> {
+    let snapshot = parse_snapshot_for_version(contents, CPTX_HISTORICAL_STATE_VERSION)?;
+    snapshot
+        .validate_current_state_invariants()
+        .map_err(|message| parse_error(0, &message))?;
+    Ok(snapshot)
+}
+
+fn parse_snapshot_for_version(
+    contents: &str,
+    expected_version: u64,
+) -> Result<ClusterControlSnapshot, ControlPlaneError> {
     let mut version = None;
     let mut authority_incarnation = None;
     let mut cluster_epoch = None;
@@ -10293,6 +10569,8 @@ pub(crate) fn parse_snapshot_without_publication_validation(
     let mut lease_grant_horizon_seen = false;
     let mut nodes = BTreeMap::new();
     let mut pgs = BTreeMap::new();
+    let mut retirement_acknowledgements = None;
+    let mut terminal_retirements = None;
     let mut unavailable_node_observations = BTreeMap::new();
     let mut unavailable_pg_placement_transitions = BTreeMap::new();
     let mut retained_unavailable_pg_placement_transitions = BTreeMap::new();
@@ -10307,7 +10585,12 @@ pub(crate) fn parse_snapshot_without_publication_validation(
         }
         if let Some(value) = line.strip_prefix("version=") {
             let parsed_version = parse_u64(line_number, value, "version")?;
-            require_current_control_plane_state_version(Some(parsed_version))
+            let require_version = if expected_version == CURRENT_CONTROL_PLANE_STATE_VERSION {
+                require_current_control_plane_state_version(Some(parsed_version))
+            } else {
+                require_control_plane_state_version(Some(parsed_version), expected_version)
+            };
+            require_version
                 .map_err(|error| control_plane_state_version_parse_error(line_number, error))?;
             version = Some(parsed_version);
         } else if let Some(value) = line.strip_prefix("authority_incarnation=") {
@@ -10347,6 +10630,25 @@ pub(crate) fn parse_snapshot_without_publication_validation(
             }
             lease_grant_horizon_seen = true;
             lease_grant_horizon = parse_lease_grant_horizon(line_number, value)?;
+        } else if let Some(value) = line.strip_prefix("peering_retirement_acknowledgements=") {
+            if retirement_acknowledgements
+                .replace((line_number, value))
+                .is_some()
+            {
+                return Err(parse_error(
+                    line_number,
+                    "duplicate Peering retirement acknowledgement ledger",
+                ));
+            }
+        } else if let Some(value) = line.strip_prefix("peering_terminal_retirements=") {
+            if version != Some(CURRENT_CONTROL_PLANE_STATE_VERSION)
+                || terminal_retirements.replace((line_number, value)).is_some()
+            {
+                return Err(parse_error(
+                    line_number,
+                    "unexpected or duplicate terminal Peering ledger",
+                ));
+            }
         } else if let Some(value) = line.strip_prefix("history=") {
             let record = parse_history_record(line_number, value)?;
             if history
@@ -10507,7 +10809,7 @@ pub(crate) fn parse_snapshot_without_publication_validation(
         }
     }
 
-    require_current_control_plane_state_version(version)
+    require_control_plane_state_version(version, expected_version)
         .map_err(|error| control_plane_state_version_parse_error(0, error))?;
     if !max_committed_timestamp_seen {
         return Err(parse_error(0, "missing max committed timestamp"));
@@ -10521,20 +10823,65 @@ pub(crate) fn parse_snapshot_without_publication_validation(
     let cluster_epoch = cluster_epoch.ok_or_else(|| parse_error(0, "missing cluster epoch"))?;
     validate_current_pgs(&pgs, &pg_lines, &nodes, cluster_epoch)?;
     validate_parsed_history(&history, cluster_epoch)?;
-    let mut history: Vec<ClusterMapHistoryRecord> =
-        history.into_values().map(|record| record.record).collect();
-    let protection = required_cluster_map_history_protection(
-        pgs.values(),
-        nodes.values(),
-        unavailable_pg_placement_transitions
-            .values()
-            .chain(retained_unavailable_pg_placement_transitions.values()),
-    );
-    prune_cluster_map_history(&mut history, &protection, cluster_epoch);
-    validate_metadata_transfer_route_references(
-        &history,
+    let mut snapshot = ClusterControlSnapshot {
+        authority_incarnation: authority_incarnation
+            .ok_or_else(|| parse_error(0, "missing authority incarnation"))?,
         cluster_epoch,
-        pgs.values().map(|pg| {
+        initial_topology,
+        nodes,
+        pgs,
+        peering_retirement_acknowledgements: PeeringRetirementAcknowledgements::default(),
+        peering_terminal_retirements: PeeringTerminalLedger::default(),
+        unavailable_node_observations,
+        unavailable_pg_placement_transitions,
+        retained_unavailable_pg_placement_transitions,
+        max_committed_timestamp_ms,
+        lease_grant_horizon,
+        history: history.into_values().map(|record| record.record).collect(),
+    };
+    if let Some((line, encoded)) = retirement_acknowledgements {
+        let max_bytes =
+            PeeringRetirementAcknowledgements::max_candidate_ledger_bytes(snapshot.pgs.len());
+        if encoded.len() > max_bytes.saturating_mul(2) {
+            return Err(parse_error(
+                line,
+                "Peering retirement acknowledgement ledger exceeds PG bound",
+            ));
+        }
+        let bytes = hex_decode(line, encoded)?;
+        snapshot.peering_retirement_acknowledgements =
+            PeeringRetirementAcknowledgements::decode_snapshot_ledger(&snapshot, &bytes)
+                .map_err(|error| parse_error(line, &error.to_string()))?;
+    }
+    if let Some((line, encoded)) = terminal_retirements {
+        let max_bytes =
+            PeeringTerminalLedger::max_encoded_bytes(snapshot.pgs.len(), snapshot.nodes.len());
+        if encoded.len() > max_bytes.saturating_mul(2) {
+            return Err(parse_error(
+                line,
+                "terminal Peering ledger exceeds topology bound",
+            ));
+        }
+        let bytes = hex_decode(line, encoded)?;
+        snapshot.peering_terminal_retirements = PeeringTerminalLedger::decode(&snapshot, &bytes)
+            .map_err(|error| parse_error(line, &error.to_string()))?;
+    }
+    // Load both ledgers before pruning. Otherwise old routes kept by a
+    // committed acknowledgement would be discarded on restart.
+    snapshot.prune_retained_cluster_map_history();
+    snapshot
+        .peering_retirement_acknowledgements
+        .validate_history_routes(&snapshot)
+        .map_err(|message| {
+            parse_error(
+                retirement_acknowledgements.map_or(0, |(line, _)| line),
+                &message,
+            )
+        })?;
+    validate_metadata_transfer_route_references(
+        &snapshot.history,
+        cluster_epoch,
+        snapshot.pgs.values().map(|pg| {
             (
                 pg.pg_id,
                 pg.peering_metadata_transfer_source_route_epoch,
@@ -10544,29 +10891,15 @@ pub(crate) fn parse_snapshot_without_publication_validation(
     )
     .map_err(|message| parse_error(0, &message))?;
     validate_required_cluster_map_history(
-        &history,
-        &pgs,
-        &nodes,
-        &unavailable_pg_placement_transitions,
-        &retained_unavailable_pg_placement_transitions,
+        &snapshot.history,
+        &snapshot.pgs,
+        &snapshot.nodes,
+        &snapshot.unavailable_pg_placement_transitions,
+        &snapshot.retained_unavailable_pg_placement_transitions,
         cluster_epoch,
     )?;
-    let snapshot = ClusterControlSnapshot {
-        authority_incarnation: authority_incarnation
-            .ok_or_else(|| parse_error(0, "missing authority incarnation"))?,
-        cluster_epoch,
-        initial_topology,
-        nodes,
-        pgs,
-        unavailable_node_observations,
-        unavailable_pg_placement_transitions,
-        retained_unavailable_pg_placement_transitions,
-        max_committed_timestamp_ms,
-        lease_grant_horizon,
-        history,
-    };
     validate_current_pg_observations(&snapshot, &node_pg_lines)?;
-    if format_snapshot(&snapshot) != contents {
+    if format_snapshot_for_version(&snapshot, expected_version) != contents {
         return Err(parse_error(
             0,
             "control-plane state must use canonical snapshot encoding",
@@ -12355,6 +12688,12 @@ fn validate_pending_metadata_command_reporter(
     node_id: NodeId,
     pending: PendingMetadataCommandObservation,
 ) -> Result<(), ControlPlaneError> {
+    snapshot
+        .peering_terminal_retirements
+        .check_pending(pg_id, node_id, pending)
+        .map_err(|error| ControlPlaneError::PeeringRetirementRejected {
+            reason: error.to_string(),
+        })?;
     let historical = snapshot.reconstructed_pg_route_at_epoch(pg_id, pending.cluster_epoch())?;
     if historical.state() != PgState::Active || historical.primary_node_id() != node_id {
         return Err(

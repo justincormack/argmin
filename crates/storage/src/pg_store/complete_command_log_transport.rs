@@ -42,6 +42,161 @@ impl CompleteLogPage {
         self.entries.len()
     }
 
+    /// An observation for an exact one-position read, not a pending command
+    /// or recovery authority. A tombstone cannot reconstruct applied bytes.
+    pub(in crate::node_runtime::pg_store) fn into_single_applied(
+        self,
+        permit: crate::node_runtime::pg_store::command_log::complete_pending_inspection::UploadPartAppliedLogPermit,
+    ) -> Option<ContextualCommand> {
+        let id = permit.id();
+        if (self.pg_id, self.epoch, self.first, self.last)
+            != (
+                id.pg_id(),
+                id.cluster_epoch(),
+                id.log_index(),
+                id.log_index(),
+            )
+            || self.entries.len() != 1
+        {
+            return None;
+        }
+        let entry = self.entries.into_iter().next()?;
+        if entry.id != id {
+            return None;
+        }
+        match entry.kind {
+            CompleteCommandLogEntryKind::Applied(context) => Some(*context),
+            CompleteCommandLogEntryKind::Abandoned { .. } => None,
+        }
+    }
+
+    /// Check a candidate same-epoch suffix between two independently observed
+    /// states. The CRC-linked log is not exact-byte authentication, and this
+    /// observation cannot by itself authorize reopening a parked append.
+    #[allow(dead_code)] // Candidate only; parked append still requires exact prefix equality.
+    pub(in crate::node_runtime::pg_store) fn require_unrelated_version_reservation_suffix(
+        &self,
+        topology: &PgTopology,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        parked: MetadataCommandReplicaState,
+        fresh: MetadataCommandReplicaState,
+    ) -> Result<(), StorageRpcPayloadError> {
+        self.check_version_reservation_suffix(
+            topology,
+            (bucket, key),
+            parked,
+            fresh,
+            self.first.get(),
+            &self.entries,
+        )
+    }
+
+    /// Compare independent observations of the complete inclusive
+    /// [parked, fresh] interval. The original append's exact digest must come
+    /// from its retained terminal command, not from either log response.
+    /// This checks content only; the caller still has to acquire both pages
+    /// under the correct admission, serialization and immutable deadline.
+    #[allow(dead_code)] // Candidate only; no changed-prefix authority is minted here.
+    pub(in crate::node_runtime::pg_store) fn require_witnessed_parked_suffix(
+        &self,
+        witness: &Self,
+        topology: &PgTopology,
+        subject: (&BucketName, &ObjectKey),
+        parked: (MetadataCommandReplicaState, [u8; 32]),
+        fresh: MetadataCommandReplicaState,
+    ) -> Result<(), StorageRpcPayloadError> {
+        let (parked, original_sha256) = parked;
+        let Some((anchor, suffix)) = self.entries.split_first() else {
+            return Err(invalid("parked append suffix anchor"));
+        };
+        if self.first.get() != parked.applied_log_index
+            || anchor.id.log_index() != self.first
+            || anchor.log_hash != parked.applied_log_hash
+            || anchor.post_state_digest != Some(parked.state_digest)
+            || applied_command_sha256(anchor)? != original_sha256
+        {
+            return Err(invalid("parked append suffix anchor"));
+        }
+        // Bound work before re-encoding additional rows. Both inputs have
+        // already passed the complete-log decoder's entry and byte limits.
+        self.check_version_reservation_suffix(
+            topology,
+            subject,
+            parked,
+            fresh,
+            self.first.get() + 1,
+            suffix,
+        )?;
+        if self.pg_id != witness.pg_id
+            || self.epoch != witness.epoch
+            || self.topology != witness.topology
+            || self.covered_range() != witness.covered_range()
+            || self.len() != witness.len()
+        {
+            return Err(invalid("parked append suffix witness scope or coverage"));
+        }
+        for (primary, witness) in self.entries.iter().zip(&witness.entries) {
+            if primary.id != witness.id
+                || primary.previous_log_hash != witness.previous_log_hash
+                || primary.log_hash != witness.log_hash
+                || primary.pre_state_digest != witness.pre_state_digest
+                || primary.post_state_digest != witness.post_state_digest
+                || applied_command_sha256(primary)? != applied_command_sha256(witness)?
+            {
+                return Err(invalid("parked append suffix witness disagreement"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_version_reservation_suffix(
+        &self,
+        topology: &PgTopology,
+        (bucket, key): (&BucketName, &ObjectKey),
+        parked: MetadataCommandReplicaState,
+        fresh: MetadataCommandReplicaState,
+        first: u64,
+        entries: &[CompleteCommandLogEntry],
+    ) -> Result<(), StorageRpcPayloadError> {
+        if &self.topology != topology
+            || topology.object_pg_for(bucket, key) != self.pg_id.get()
+            || parked.cluster_epoch != self.epoch
+            || fresh.cluster_epoch != self.epoch
+            || parked.applied_log_index.checked_add(1) != Some(first)
+            || first > self.last.get()
+            || fresh.applied_log_index != self.last.get()
+            || entries.len() as u64 != self.last.get() - first + 1
+        {
+            return Err(invalid("parked append suffix scope or coverage"));
+        }
+
+        let mut hash = parked.applied_log_hash;
+        let mut digest = parked.state_digest;
+        for (index, entry) in (first..=self.last.get()).zip(entries) {
+            if entry.id.log_index().get() != index
+                || entry.previous_log_hash != hash
+                || entry.pre_state_digest != Some(digest)
+            {
+                return Err(invalid("parked append suffix continuity"));
+            }
+            let CompleteCommandLogEntryKind::Applied(context) = &entry.kind else {
+                return Err(invalid("parked append suffix command family or subject"));
+            };
+            if !context.is_version_reservation_for_other_object(bucket, key) {
+                return Err(invalid("parked append suffix command family or subject"));
+            }
+            hash = entry.log_hash;
+            digest = entry
+                .post_state_digest
+                .ok_or_else(|| invalid("parked append suffix continuity"))?;
+        }
+        if hash != fresh.applied_log_hash || digest != fresh.state_digest {
+            return Err(invalid("parked append suffix endpoint"));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn entries(&self) -> &[CompleteCommandLogEntry] {
         &self.entries
@@ -51,6 +206,19 @@ impl CompleteLogPage {
     pub(in crate::node_runtime::pg_store) fn into_entries(self) -> Vec<CompleteCommandLogEntry> {
         self.entries
     }
+}
+
+fn applied_command_sha256(
+    entry: &CompleteCommandLogEntry,
+) -> Result<[u8; 32], StorageRpcPayloadError> {
+    let CompleteCommandLogEntryKind::Applied(context) = &entry.kind else {
+        return Err(invalid("parked append suffix expected applied command"));
+    };
+    // The decoder already verified canonical byte-for-byte round trip.
+    context
+        .encode_command()
+        .map(|encoded| encoded.command_sha256())
+        .map_err(|_| StorageRpcPayloadError::InvalidMetadataCommandEnvelope)
 }
 
 fn invalid(reason: &'static str) -> StorageRpcPayloadError {
@@ -109,7 +277,33 @@ impl<'a> CompleteLogRangeRequest<'a> {
             self.last,
             self.topology,
         )?;
-        Ok(self.encode_response(&entries)?)
+        self.encode_response(&entries)
+    }
+
+    /// A held-section observation must return no page if its immutable
+    /// receiver deadline expires during row validation or serialization.
+    pub(in crate::node_runtime) fn read_response_until(
+        &self,
+        pg: &PgStore,
+        node_id: u32,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, CompleteLogReadError> {
+        if pg.pg_id != self.pg_id.get() {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "read complete log response PG",
+            }
+            .into());
+        }
+        let deadline = Some(deadline);
+        let entries = pg.retained_complete_metadata_command_log_entries_with_deadline(
+            node_id,
+            self.epoch,
+            self.first,
+            self.last,
+            self.topology,
+            deadline,
+        )?;
+        self.encode_response_with_deadline(&entries, deadline)
     }
 
     pub(in crate::node_runtime) fn decode_page(
@@ -124,6 +318,17 @@ impl<'a> CompleteLogRangeRequest<'a> {
             last: self.last,
             entries: self.decode_response(bytes)?,
         })
+    }
+
+    pub(in crate::node_runtime) fn decode_exact_page(
+        &self,
+        bytes: &[u8],
+    ) -> Result<CompleteLogPage, StorageRpcPayloadError> {
+        let page = self.decode_page(bytes)?;
+        if page.len() as u64 != self.last.get() - self.first.get() + 1 {
+            return Err(invalid("incomplete retained log coverage"));
+        }
+        Ok(page)
     }
 
     fn validate(
@@ -173,14 +378,23 @@ impl<'a> CompleteLogRangeRequest<'a> {
     pub(in super::super::super) fn encode_response(
         &self,
         entries: &[CompleteCommandLogEntry],
-    ) -> Result<Vec<u8>, StorageRpcPayloadError> {
+    ) -> Result<Vec<u8>, CompleteLogReadError> {
+        self.encode_response_with_deadline(entries, None)
+    }
+
+    fn encode_response_with_deadline(
+        &self,
+        entries: &[CompleteCommandLogEntry],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, CompleteLogReadError> {
         if entries.len() as u64 > self.last.get() - self.first.get() + 1 {
-            return Err(invalid("complete log response count exceeds request"));
+            return Err(invalid("complete log response count exceeds request").into());
         }
         let mut encoder = wire::Encoder::new();
         let mut previous = None;
         let mut total = 0;
         for entry in entries {
+            require_read_deadline(deadline)?;
             let encoded;
             let kind = match &entry.kind {
                 CompleteCommandLogEntryKind::Applied(context) => {
@@ -188,7 +402,7 @@ impl<'a> CompleteLogRangeRequest<'a> {
                         .encode_command()
                         .map_err(|_| StorageRpcPayloadError::InvalidMetadataCommandEnvelope)?;
                     if encoded.topology() != self.topology {
-                        return Err(invalid("complete log response encoder topology"));
+                        return Err(invalid("complete log response encoder topology").into());
                     }
                     charge(&mut total, encoded.bytes().len())?;
                     self.validate(entry, encoded.checksum_crc64(), previous)?;
@@ -224,6 +438,7 @@ impl<'a> CompleteLogRangeRequest<'a> {
             })?;
             previous = Some(entry);
         }
+        require_read_deadline(deadline)?;
         Ok(encoder.finish())
     }
 

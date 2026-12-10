@@ -440,6 +440,111 @@ fn control_plane_raft_durable_restart_artifact_v5_aggregate_remains_exact_and_re
 }
 
 #[test]
+fn peering_retirement_raft_entry_replays_after_snapshot_and_rejects_resurrection() {
+    let (snapshot, command, primary, pg) =
+        ClusterControlSnapshot::test_peering_retirement_raft_fixture();
+    let reporter = snapshot.node(primary).unwrap();
+    let observed = reporter.pg_observation(pg).unwrap();
+    let pending = observed.pending_metadata_command().unwrap();
+    let heartbeat = |observed_epoch, metadata_log_epoch, metadata_proof| {
+        ControlPlaneCommand::RecordNodeHeartbeat {
+            heartbeat: crate::control_plane::NodeHeartbeat::test_fixture(
+                primary, reporter.node_incarnation(), reporter.endpoint().to_owned(),
+                observed_epoch, 10_000, Default::default(), vec![
+                    crate::control_plane::NodePgHeartbeatObservation {
+                        pg_id: pg,
+                        state: crate::types::PgState::Peering,
+                        metadata_log_epoch, metadata_proof,
+                        pending_metadata_command: Some(pending),
+                    },
+                ],
+            ),
+            heartbeat_at_ms: 10_002,
+            lease_deadline_ms: 20_002,
+            lease_horizon_authority: Some(LeaseHorizonAuthorityBinding::new(1, Some(3))),
+        }
+    };
+    let mut leader = ControlPlaneRaftStateMachine::new(
+        ReplicatedControlPlaneStateMachine::new(snapshot.clone(), None).unwrap(),
+        None,
+        StoredMembership::default(),
+    ).unwrap();
+    let apply = |machine: &mut ControlPlaneRaftStateMachine, index, command| {
+        let entry = normal_entry(3, 1, index, command);
+        let mut encoded = Vec::new();
+        write_raft_entry(&mut encoded, &entry).unwrap();
+        let mut reader = RaftArtifactReader::new(&encoded);
+        let decoded = reader.read_entry().unwrap();
+        reader.finish().unwrap();
+        assert_eq!(decoded, entry);
+        machine.apply_entry(decoded).unwrap()
+    };
+    let command = ControlPlaneCommand::AcknowledgePeeringRetirement(command);
+    assert!(matches!(apply(&mut leader, 1, command.clone()), ControlPlaneRaftApplyResponse::Applied(
+        ControlPlaneCommandResponse::AcknowledgePeeringRetirement
+    )));
+    let applied = leader.inner().snapshot().clone();
+    assert!(applied.pending_metadata_command_recoveries().tasks().is_empty());
+    assert_ne!(applied, snapshot);
+
+    let installed = leader.build_snapshot().unwrap();
+    let mut follower = ControlPlaneRaftStateMachine::empty();
+    follower.install_snapshot(&installed.meta, installed.snapshot).unwrap();
+    assert_eq!(follower.inner().snapshot(), &applied);
+    assert!(matches!(apply(&mut follower, 2, command), ControlPlaneRaftApplyResponse::Applied(
+        ControlPlaneCommandResponse::AcknowledgePeeringRetirement
+    )));
+    for (index, heartbeat) in [
+        heartbeat(snapshot.cluster_epoch(), observed.metadata_log_epoch(), observed.metadata_proof()),
+        heartbeat(pending.cluster_epoch(), pending.cluster_epoch(), PgMetadataProof::current(7, 23, 42)),
+    ].into_iter().enumerate() {
+        assert!(matches!(apply(&mut follower, index as u64 + 3, heartbeat),
+            ControlPlaneRaftApplyResponse::Rejected(ControlPlaneError::PeeringRetirementRejected { reason })
+            if reason.contains("reported the acknowledged retired source")
+        ));
+        assert_eq!(follower.inner().snapshot(), &applied);
+    }
+    assert_eq!(follower.last_applied(), Some(raft_log_id(3, 1, 4)));
+}
+
+#[test]
+fn control_plane_raft_restart_restores_exact_peering_prune_authorization() {
+    let bytes = raft_test_decode_hex(include_str!(
+        "../../control_plane/testdata/state_v36_cpts_v4_snapshot_v1_deletion_authorized.hex"
+    ));
+    let snapshot = crate::control_plane_command::decode_control_plane_snapshot(&bytes).unwrap();
+    let state_machine = ControlPlaneRaftStateMachine::new(
+        ReplicatedControlPlaneStateMachine::new(snapshot.clone(), None).unwrap(),
+        None,
+        StoredMembership::default(),
+    )
+    .unwrap();
+    let artifact = ControlPlaneRaftRestartArtifact {
+        cluster_name: "peering-prune-restart".into(),
+        local_node_id: 1,
+        wal_replay_offset: 0,
+        log_store: ControlPlaneRaftLogStoreRestartArtifact::default(),
+        state_machine: state_machine.export_restart_artifact(),
+    };
+    let encoded = artifact.encode_durable_artifact().unwrap();
+    let (_, restored) = ControlPlaneRaftRestartArtifact::decode_durable_artifact(&encoded)
+        .unwrap()
+        .restore()
+        .unwrap();
+    assert_eq!(restored.inner().snapshot(), &snapshot);
+    let command = raft_test_decode_hex(include_str!(
+        "../../control_plane/testdata/peering_retirement_prune_input_v1.hex"
+    ));
+    assert_eq!(
+        restored.inner().snapshot().test_replay_peering_prune(&command).unwrap(),
+        (snapshot, false)
+    );
+    let mut crossed = command;
+    crossed[207] = 2; // A different reporter process, with the same receipt.
+    assert!(restored.inner().snapshot().test_replay_peering_prune(&crossed).is_err());
+}
+
+#[test]
 fn control_plane_raft_durable_restart_artifact_v6_aggregate_is_exact_and_complete() {
     let empty = ControlPlaneRaftRestartArtifact {
         cluster_name: "restart-v6-empty".to_string(),
@@ -559,8 +664,76 @@ fn control_plane_raft_durable_restart_artifact_v6_aggregate_is_exact_and_complet
         let decoded = ControlPlaneRaftRestartArtifact::decode_durable_artifact(bytes).unwrap();
         assert_eq!(decoded.encode_durable_artifact().unwrap(), *bytes);
     }
+    let predecessor = raft_test_decode_hex(include_str!("restart_v6_command_v21_state_v33.hex"));
+    let mut remaining = predecessor.as_slice();
+    for index in 0..artifacts.len() {
+        let (length, tail) = remaining.split_at(4);
+        let (bytes, tail) = tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+        let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(bytes).unwrap_err();
+        let diagnostic = if index == 2 {
+            "unsupported control-plane command version 21"
+        } else {
+            "unsupported control-plane state version 33"
+        };
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        remaining = tail;
+    }
+    assert!(remaining.is_empty());
     let frozen = raft_test_decode_hex(include_str!("restart_v6_command_v20_state_v32.hex"));
-    assert_eq!(aggregate, crate::tests::frozen_hex_fixture(include_str!("restart_v6_command_v21_state_v33.hex")));
+    let predecessor = raft_test_decode_hex(include_str!("restart_v6_command_v21_state_v34.hex"));
+    let mut remaining = predecessor.as_slice();
+    for index in 0..encoded.len() {
+        let (length, tail) = remaining.split_at(4);
+        let (bytes, tail) = tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+        let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(bytes).unwrap_err();
+        let diagnostic = if index == 2 {
+            "unsupported control-plane command version 21"
+        } else {
+            "unsupported control-plane state version 34"
+        };
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        remaining = tail;
+    }
+    assert!(remaining.is_empty());
+    let predecessor = raft_test_decode_hex(include_str!("restart_v6_command_v22_state_v34.hex"));
+    let mut remaining = predecessor.as_slice();
+    for index in 0..encoded.len() {
+        let (length, tail) = remaining.split_at(4);
+        let (bytes, tail) = tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+        let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(bytes).unwrap_err();
+        let diagnostic = if index == 2 { "unsupported control-plane command version 22" }
+            else { "unsupported control-plane state version 34" };
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        remaining = tail;
+    }
+    assert!(remaining.is_empty());
+    let predecessor = raft_test_decode_hex(include_str!("restart_v6_command_v22_state_v35.hex"));
+    let mut remaining = predecessor.as_slice();
+    for index in 0..encoded.len() {
+        let (length, tail) = remaining.split_at(4);
+        let (bytes, tail) = tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+        let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(bytes).unwrap_err();
+        if index == 2 {
+            assert!(error.to_string().contains("unsupported control-plane command version 22"), "{error}");
+        } else {
+            assert!(error.to_string().contains("unsupported control-plane state version 35"), "{error}");
+        }
+        remaining = tail;
+    }
+    assert!(remaining.is_empty());
+    let predecessor = raft_test_decode_hex(include_str!("restart_v6_command_v23_state_v35.hex"));
+    let mut remaining = predecessor.as_slice();
+    for index in 0..encoded.len() {
+        let (length, tail) = remaining.split_at(4);
+        let (bytes, tail) = tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+        let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(bytes).unwrap_err();
+        let diagnostic = if index == 2 { "unsupported control-plane command version 23" }
+            else { "unsupported control-plane state version 35" };
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        remaining = tail;
+    }
+    assert!(remaining.is_empty());
+    assert_eq!(aggregate, crate::tests::frozen_hex_fixture(include_str!("restart_v6_command_v24_state_v36.hex")));
     assert_eq!(
         (
             frozen.len(),

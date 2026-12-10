@@ -6,7 +6,7 @@ use super::*;
 
 fn allocation_frame() -> StorageRpcFrame {
     decode_storage_rpc_frame(&crate::tests::frozen_hex_fixture(include_str!(
-        "testdata/stream_allocation_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"
+        "testdata/stream_allocation_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"
     ))).unwrap()
 }
 
@@ -26,8 +26,8 @@ fn complete_stream_put_snapshot_framed_admission() {
     // bodies are the complete version-vector specimens. Do not regenerate old
     // evidence when a nested grammar advances.
     let headers = [
-        "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000bd00ed020000063fddd04d4ae491",
-        "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000bd001101000092f6f6e74288637d",
+        "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000bd00ed0200000403775ebb10af0c",
+        "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000bd0011010000c9fa710a553b43f4",
     ];
     let bodies = [
         crate::tests::frozen_hex_fixture(include_str!(
@@ -101,7 +101,7 @@ fn snapshot(request: &Request<'_>) -> StreamPutFinalizeStorageSnapshot {
 fn segment() -> StreamUploadSegmentRecord {
     let source = allocation_frame();
     let response = decode_storage_rpc_frame(&crate::tests::frozen_hex_fixture(include_str!(
-        "testdata/stream_allocation_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_response.hex"
+        "testdata/stream_allocation_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_response.hex"
     ))).unwrap();
     let response = decode_storage_rpc_response_payload(&response.payload)
         .unwrap()

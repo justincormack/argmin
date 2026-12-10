@@ -12,8 +12,10 @@ struct StorageNodeConnectionHandler {
     read_handles: Arc<Mutex<StorageNodeReadHandleState>>,
     metadata_command_locks: StorageNodeMetadataCommandLocks,
     rpc_auth: Option<Arc<StorageRpcServerAuthConfig>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     complete_log_operations: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    retained_part_intro_reply_fault: Option<Arc<retained_upload_part_fixture::IntroductionReplyFault>>,
     #[cfg(test)]
     runtime_route_capture_test_hook: Arc<Mutex<Option<RuntimeConfigStageTestHook>>>,
     #[cfg(test)]

@@ -7,9 +7,6 @@ use crate::metadata_command::DeleteFinalizedBucketCommand;
 #[path = "metadata/segment_vid_window.rs"]
 mod segment_vid_window;
 
-#[path = "metadata/bucket_reservation_acquire.rs"]
-mod bucket_reservation_acquire;
-
 #[path = "metadata/bucket_drain_begin.rs"]
 mod bucket_drain_begin;
 
@@ -18,8 +15,6 @@ mod bucket_drain_begin;
 mod manual_transaction_tests;
 #[path = "metadata/reservation_heartbeat.rs"]
 mod reservation_heartbeat;
-#[path = "metadata/reservation_proof_release.rs"]
-mod reservation_proof_release;
 #[cfg(test)]
 #[path = "metadata/reservation_release_tests.rs"]
 mod reservation_release_tests;

@@ -8,6 +8,16 @@ use crate::node_runtime::pg_store::payload_staging::CapturedStreamAppend;
 
 #[path = "install.rs"]
 mod installation;
+pub(in crate::node_runtime::pg_store) use installation::ParkedEmptyUploadPart;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use installation::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use installation::TestRetainedUploadPartBody;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use installation::{BufferedAppendRecovery, RemotePartEofStopped};
+pub(in crate::node_runtime::pg_store) use installation::{
+    DeclinedPartParkResult, DeclinedPartSnapshotPark,
+};
 pub(in crate::node_runtime) use installation::{
     StreamAppendInstallation, StreamAppendInstallationObservation, StreamAppendInstallationProof,
 };

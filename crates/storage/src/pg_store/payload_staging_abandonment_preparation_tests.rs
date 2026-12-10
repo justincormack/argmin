@@ -190,7 +190,15 @@ fn staging_abandonment_preparation_wrong_kind_returns_original_ambiguous_holder(
 
 #[test]
 fn staging_abandonment_preparation_rechecks_durable_source_and_indexes() {
-    for damage in ["scope", "slot", "routes", "tombstone", "started"] {
+    for damage in [
+        "scope",
+        "slot",
+        "routes",
+        "tombstone",
+        "started",
+        "later-tip",
+        "tip-hash",
+    ] {
         let dir = test_util::tempdir();
         let (map, handle, context, _) = setup(&dir, 2);
         let admission = handle.admit_current_route().unwrap();
@@ -213,24 +221,76 @@ fn staging_abandonment_preparation_rechecks_durable_source_and_indexes() {
         let history = owner.installation_observation();
         let node = map.node(NodeId::new(4)).unwrap().test_node();
         let pg = node.get_pg(context.id().pg_id().get()).unwrap();
-        let sql = match damage {
-            "scope" => "UPDATE metadata_command_pending_slot SET scope_bucket = NULL",
-            "slot" => "DELETE FROM metadata_command_pending_slot",
-            "routes" => "DELETE FROM metadata_command_pending_route_dependencies",
-            "tombstone" => "DELETE FROM metadata_command_log",
-            "started" => "UPDATE metadata_command_pending_slot SET publication_started = 1",
-            _ => unreachable!(),
-        };
-        pg.conn.execute_batch(sql).unwrap();
+        match damage {
+            "later-tip" | "tip-hash" => damage_source_tip(&pg, context.id(), damage),
+            _ => pg
+                .conn
+                .execute_batch(match damage {
+                    "scope" => "UPDATE metadata_command_pending_slot SET scope_bucket = NULL",
+                    "slot" => "DELETE FROM metadata_command_pending_slot",
+                    "routes" => "DELETE FROM metadata_command_pending_route_dependencies",
+                    "tombstone" => "DELETE FROM metadata_command_log",
+                    "started" => "UPDATE metadata_command_pending_slot SET publication_started = 1",
+                    _ => unreachable!(),
+                })
+                .unwrap(),
+        }
         let before = (snapshot(&pg), pg.conn.total_changes());
         drop(pg);
         let failure = owner.prepare_part_cleanup(&section).err().expect(damage);
+        if matches!(damage, "later-tip" | "tip-hash") {
+            assert!(
+                failure
+                    .error()
+                    .to_string()
+                    .contains("conflicts with already-applied log index"),
+                "{}",
+                failure.error()
+            );
+        }
         let owner = failure.into_handoff();
         assert_eq!(owner.installation_observation(), history);
         owner.assert_context_for_test(&context, &topology());
         let pg = node.get_pg(context.id().pg_id().get()).unwrap();
         assert_eq!((snapshot(&pg), pg.conn.total_changes()), before, "{damage}");
     }
+}
+
+pub(super) fn damage_source_tip(pg: &PgStore, source: MetadataCommandId, damage: &str) {
+    match damage {
+        "later-tip" => {
+            // Preserve the exact, linked source while appending an unrelated
+            // real tombstone. Generic pending inspection must still see it.
+            complete_application::anchor(
+                pg,
+                MetadataCommandId::new(
+                    source.cluster_epoch(),
+                    source.pg_id(),
+                    MetadataCommandLogIndex::new(source.log_index().get() + 2).unwrap(),
+                ),
+            );
+        }
+        "tip-hash" => {
+            assert_eq!(
+                pg.conn.execute(
+                    "UPDATE metadata_command_replica_state SET applied_log_hash = ~applied_log_hash",
+                    [],
+                ).unwrap(),
+                1
+            );
+        }
+        _ => unreachable!(),
+    }
+    let observed = pg
+        .inspect_complete_pending_command(4, &topology())
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.id, source);
+    assert!(!observed.publication_started);
+    assert!(matches!(
+        observed.terminal,
+        crate::node_runtime::pg_store::MetadataCommandStartupDisposition::Abandoned { .. }
+    ));
 }
 
 #[test]

@@ -10,7 +10,7 @@ fn descriptor() -> Vec<u8> {
     ))
 }
 fn inspection() -> Vec<u8> {
-    let frame = crate::tests::frozen_hex_fixture(include_str!("testdata/stream_file_primary_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"));
+    let frame = crate::tests::frozen_hex_fixture(include_str!("testdata/stream_file_primary_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"));
     decode_storage_rpc_frame(&frame).unwrap().payload
 }
 fn request(provenance: Provenance<'_>) -> Request<'_> {
@@ -82,27 +82,13 @@ fn complete_staging_ack_frozen_composites_and_exact_roundtrip() {
             )
             .unwrap();
             assert_eq!(decode_storage_rpc_frame(&frame).unwrap().payload, payload);
-            let digest = checksum::compute_checksum(checksum::ChecksumAlgorithm::Sha256, &frame)
-                .bytes()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let expected = match (name, part) {
-                ("direct", "request") => {
-                    "dcb2f348c26c54a9665dbceb87af1926a7c1294a66f614a863305f939f8c4f55"
-                }
-                ("direct", "reply") => {
-                    "c2e5f483f69aab2bf22dd1be45bf62c7384afba1982bbb237252b48605f628e7"
-                }
-                ("stream", "request") => {
-                    "542c96463a99e2a319c8600e0cd2922c85f27b5f206edecb8e2ba1ef15ed9dd0"
-                }
-                ("stream", "reply") => {
-                    "c2ecb9e5034a687aaf2a09fc51b7c51c5f272b418254716a21459d17d33f28f1"
-                }
-                _ => unreachable!(),
-            };
-            assert_eq!(digest, expected, "{name} {part}");
+            crate::storage_rpc::frame_predecessor_tests::assert_versioned_frame_pair(
+                &format!("{name}-{part}"),
+                include_str!("testdata/staging_ack_rpc_v37_payload_v1.hex"),
+                include_str!("testdata/staging_ack_rpc_v38_payload_v1.hex"),
+                StorageRpcMessageKind::StagingShardAckRecord,
+                &payload,
+            );
         }
         assert!(file::decode_request(encoded.bytes()).is_err());
         assert!(decode_shard_ack_record_request(encoded.bytes()).is_err());

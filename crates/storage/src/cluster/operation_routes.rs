@@ -666,6 +666,18 @@ pub struct AuthorizedStreamPartSegment<'route, 'admission> {
 }
 
 impl AuthorizedStreamPartSegment<'_, '_> {
+    pub fn encryption_context(&self) -> crate::StreamSegmentEncryptionContext<'_> {
+        let StreamUploadTarget::UploadPart { upload_id, part_number } = &self.session.target else {
+            unreachable!("authorized stream part has an UploadPart target");
+        };
+        crate::StreamSegmentEncryptionContext::multipart(
+            &self.session.encryption,
+            &self.subject,
+            self.segment_index,
+            (upload_id, *part_number, self.part_generation_id),
+        )
+    }
+
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session.session_id
@@ -716,6 +728,14 @@ impl AuthorizedStreamPartSegment<'_, '_> {
 }
 
 impl AuthorizedStreamPutSegment<'_, '_> {
+    pub fn encryption_context(&self) -> crate::StreamSegmentEncryptionContext<'_> {
+        crate::StreamSegmentEncryptionContext::standard(
+            &self.session.encryption,
+            &self.subject,
+            self.segment_index,
+        )
+    }
+
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session.session_id
@@ -1462,6 +1482,40 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             .map_err(crate::StreamUploadFailure::from_object_pg_action)
     }
 
+    /// Promote already-buffered PUT data on one admitted route. The frontend
+    /// arms cleanup in `on_created` once creation is confirmed, before any
+    /// encryption or append work. A false result leaves the created session for
+    /// that cleanup owner and does not prepare or allocate the first segment.
+    pub fn promote_stream_session_with_first_segment<E>(
+        &self,
+        session_id: &SessionId,
+        encryption: ObjectEncryption,
+        cleanup_after: Option<u64>,
+        logical_len: u64,
+        on_created: impl FnOnce() -> bool,
+        prepare: impl FnOnce(crate::StreamSegmentEncryptionContext<'_>) -> Result<(Vec<u8>, u64), E>,
+    ) -> Result<StreamPutPromotionOutcome<E>, crate::StreamUploadFailure> {
+        use StreamPutPromotionOutcome as Outcome;
+        // The coordinated selector can replace this workflow as one unit.
+        // Until then, preserve the live legacy creation and append contracts.
+        self.create_stream_session_record(session_id, encryption, cleanup_after)?;
+        if !on_created() {
+            return Ok(Outcome::Canceled);
+        }
+        let authorization = match self.authorize_stream_segment(session_id, 0, logical_len) {
+            Ok(authorization) => authorization,
+            Err(error) => return Ok(Outcome::AppendFailed(error)),
+        };
+        let (bytes, payload_crc64) = match prepare(authorization.encryption_context()) {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(Outcome::PreparationRejected(error)),
+        };
+        Ok(match self.append_authorized_stream_segment(authorization, payload_crc64, &bytes) {
+            Ok(appended) => Outcome::Appended(appended),
+            Err(error) => Outcome::AppendFailed(error),
+        })
+    }
+
     pub fn load_stream_session(
         &self,
         session_id: &SessionId,
@@ -1784,6 +1838,16 @@ impl<'admission> ActiveMultipartObjectRoute<'admission> {
         )
     }
 
+}
+
+/// The first segment completes inside the creation workflow. An introduction
+/// failure is returned separately: it need not mean that creation was absent.
+#[must_use]
+pub enum StreamPutPromotionOutcome<E> {
+    Canceled,
+    Appended(StreamSegmentAppendOutcome),
+    PreparationRejected(E),
+    AppendFailed(crate::StreamUploadFailure),
 }
 
 impl<'admission> ActivePutObjectRoute<'admission> {

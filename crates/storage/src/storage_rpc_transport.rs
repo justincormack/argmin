@@ -246,6 +246,26 @@ impl StorageRpcClientEndpoint {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_with_tls_server_name(&self, name: &str) -> Self {
+        let StorageRpcClientEndpointInner::Tcp {
+            advertised_endpoint,
+            addresses,
+            tls_client_config,
+            ..
+        } = &self.inner
+        else {
+            panic!("test endpoint must be TLS");
+        };
+        Self::tcp_with_config(
+            advertised_endpoint.clone(),
+            addresses.clone(),
+            name,
+            Arc::clone(tls_client_config),
+        )
+        .unwrap()
+    }
+
     #[must_use]
     pub fn unix_socket_path(&self) -> Option<&Path> {
         match &self.inner {

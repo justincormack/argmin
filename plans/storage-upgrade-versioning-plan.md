@@ -15,6 +15,33 @@ advances and append-only enclosing composites are recorded in the
 This does not introduce migration or mixed-version support; a future upgrade
 must not downgrade exact recovery authorization to CRC64-only reports.
 
+Current-format correction (2026-12-07): control-plane logical state V35
+persists CPTS V4, including the exact prune-command digest for an authorized
+Peering marker deletion. Snapshot V1, restart V6, peer V4, and journal V2
+retain their outer grammars and get new V35 composites; commands remain
+V22. See the [format ledger](../guides/storage-format-ledger.md#control-plane-state-v35-exact-peering-prune-identity-in-snapshots).
+This does not add mixed-version support. Future migration must not infer
+exact replay authority from a phased record without the digest.
+
+The subsequent V23 command adds CPTP V1 for the exact transition. State
+stays V35; the journal, Raft WAL, restart artifact and peer formats retain
+their outer grammars and append new V23 composites. See the
+[format ledger](../guides/storage-format-ledger.md#control-plane-command-v23-authorize-exact-peering-marker-deletion).
+The exact-current boundary remains unchanged; this is not an upgrade path.
+
+Control-plane state V36 and command V24 persist Peering marker authorization
+retirement, exact reporter replay receipts, and the independent PG retired-epoch
+floor. The enclosing codecs retain their versions and freeze new composites
+alongside V35/V23 rejection evidence. A future migration must preserve the floor
+even when the reporter receipt or the historical route no longer exists. See
+the [format ledger](../guides/storage-format-ledger.md#control-plane-state-v36-and-command-v24-retire-marker-authorization).
+
+PG schema V16 adds the exact prune-command digest to the node-local
+Peering removal singleton. Its new catalogue is append-only. V15 stores
+are rejected before use, and no checkpoint or transfer representation
+changes. Migration must distinguish a live marker from a completed
+deletion receipt; neither phase is inferred from an absent row.
+
 ## Related Documents
 
 - [`guides/versioning.md`](../guides/versioning.md) defines the rules for changing and evidencing

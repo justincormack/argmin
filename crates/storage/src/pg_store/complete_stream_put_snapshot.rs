@@ -14,6 +14,9 @@ mod remote;
 
 #[path = "complete_stream_put_terminal.rs"]
 mod terminal;
+pub(in crate::node_runtime::pg_store) use terminal::{
+    RemoteStreamPutRequest, RemoteStreamPutRequestFailure, RemoteStreamPutRequestStep,
+};
 pub(in crate::node_runtime) use terminal::{
     StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
     StreamPutTerminalInstallationProof, StreamPutTerminalPreparation,
@@ -45,6 +48,9 @@ impl<'route> StreamPutSnapshotFailure<'route> {
     }
     pub(in crate::node_runtime) fn into_window(self) -> ConfirmedStagingWindow<'route> {
         *self.custody
+    }
+    pub(super) fn into_parts(self) -> (ConfirmedStagingWindow<'route>, Error) {
+        (*self.custody, self.error)
     }
 }
 

@@ -175,10 +175,27 @@ mod command_build_snapshot;
 pub(in crate::node_runtime) mod command_build_snapshot_tests;
 #[path = "pg_store/command_log.rs"]
 mod command_log;
+pub(crate) use command_log::PeeringReceiptRemovalProof;
+#[cfg(test)]
+pub(crate) use command_log::PeeringRetirementReport;
+#[cfg(test)]
+pub(in crate::node_runtime) use command_log::PeeringSuccessorProbeMaterial;
+use command_log::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use command_log::RemoteDirectStagingFileWriter;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use command_log::TestRetainedUploadPartBody;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use command_log::{BufferedAppendRecovery, RemotePartEofStopped};
 pub(in crate::node_runtime) use command_log::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
+};
+pub(crate) use command_log::{
+    PeeringAbandonmentRestart, PeeringAbandonmentSuccessorReport, PeeringSuccessorPhase,
+};
+#[cfg(test)]
+pub(in crate::node_runtime) use command_log::{
+    PeeringReplicaDelivery, PeeringReplicaRemoteAttempt, PeeringRestartResumeError,
 };
 pub(in crate::node_runtime) use command_log::{
     RemoteStreamStagingFileWriter, StreamStagingFileFailure,
@@ -201,6 +218,8 @@ pub(crate) use payload_staging::DirectPutRequestCustody;
 pub(in crate::node_runtime) use payload_staging::ParkedStreamIntroduction;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectPreparationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteDirectSnapshotQuery;
+#[cfg(test)]
+pub(in crate::node_runtime) use payload_staging::RemoteIntroductionRunError;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAllocationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamAppendQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamIntroductionSubmission;
@@ -208,7 +227,9 @@ pub(in crate::node_runtime) use payload_staging::RemoteStreamPartPreparationQuer
 pub(in crate::node_runtime) use payload_staging::RemoteStreamPartSnapshotQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamPutPreparationQuery;
 pub(in crate::node_runtime) use payload_staging::RemoteStreamPutSnapshotQuery;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use payload_staging::StoppedRemoteIntroduction;
+#[cfg(any(test, feature = "test-hooks"))]
 pub(in crate::node_runtime) use payload_staging::StreamIntroductionInstallation;
 pub(in crate::node_runtime) use payload_staging::StreamIntroductionPendingCapture;
 pub(crate) use payload_staging::StreamIntroductionRequestCustody;
@@ -316,6 +337,8 @@ pub use command_log::{
 };
 use command_log::{ObjectGenerationReservationConstraint, ObjectGenerationReservationIdentity};
 pub(crate) use payload_staging::CompleteTerminalReservationRelease;
+#[cfg(test)]
+pub(in crate::node_runtime) use payload_staging::PeeringFinalizerRelease;
 pub(crate) use scavenger::{ScavengerShardFile, ScavengerShardFileScan, ScavengerShardRow};
 
 const LIFECYCLE_SUBRESOURCE_KIND_SQL: i64 = BucketSubresourceKind::Lifecycle as u8 as i64;

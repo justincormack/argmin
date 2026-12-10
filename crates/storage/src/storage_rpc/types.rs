@@ -203,6 +203,26 @@ pub(crate) enum StorageRpcMessageKind {
     StagingStreamIntroductionInstall = 198,
     StagingStreamIntroductionDecision = 199,
     StagingStreamIntroductionContender = 200,
+    StagingParkedPutAbortInstall = 201,
+    #[cfg(test)]
+    StagingParkedPartAbortInstall = 202,
+    StagingReportedPartAbortInspect = 203,
+    StagingRetiredPartCleanupInspect = 204,
+    StagingPeeringAbandonmentInspect = 205,
+    StagingPeeringAbandonmentRestartInspect = 206,
+    #[cfg(test)]
+    StagingPeeringReplicaDelivery = 207,
+    StagingPeeringReplicaProgress = 208,
+    #[cfg(test)]
+    StagingPeeringRetirementInspect = 209,
+    StagingPeeringReceiptRemovalInspect = 210,
+    StagingPeeringSuccessorHandoff = 211,
+    #[cfg(test)]
+    StagingPeeringAppliedCohort = 212,
+    #[cfg(test)]
+    StagingPeeringFinalizerPrepare = 213,
+    StagingPeeringFinalizerRelease = 214,
+    StagingPeeringFinalizerRetire = 215,
 }
 
 /// Opaque diagnostic identifying a failure reported by a storage node.
@@ -378,6 +398,26 @@ impl StorageRpcMessageKind {
             Self::StagingStreamIntroductionInstall => "staging stream introduction installation",
             Self::StagingStreamIntroductionDecision => "staging stream introduction decision",
             Self::StagingStreamIntroductionContender => "staging stream introduction contender",
+            Self::StagingParkedPutAbortInstall => "staging parked PUT abort installation",
+            #[cfg(test)]
+            Self::StagingParkedPartAbortInstall => "staging parked UploadPart abort installation",
+            Self::StagingReportedPartAbortInspect => "staging reported UploadPart abort inspection",
+            Self::StagingRetiredPartCleanupInspect => "staging retired UploadPart cleanup inspection",
+            Self::StagingPeeringAbandonmentInspect => "staging Peering abandonment inspection",
+            Self::StagingPeeringAbandonmentRestartInspect => "staging Peering abandonment restart inspection",
+            #[cfg(test)]
+            Self::StagingPeeringReplicaDelivery => "staging Peering replica delivery",
+            Self::StagingPeeringReplicaProgress => "staging Peering replica progress",
+            #[cfg(test)]
+            Self::StagingPeeringRetirementInspect => "staging Peering retirement inspection",
+            Self::StagingPeeringReceiptRemovalInspect => "staging Peering receipt removal inspection",
+            Self::StagingPeeringSuccessorHandoff => "staging Peering successor handoff",
+            #[cfg(test)]
+            Self::StagingPeeringAppliedCohort => "staging Peering applied cohort",
+            #[cfg(test)]
+            Self::StagingPeeringFinalizerPrepare => "staging Peering finalizer release preparation",
+            Self::StagingPeeringFinalizerRelease => "staging Peering finalizer release",
+            Self::StagingPeeringFinalizerRetire => "staging Peering finalizer retirement",
             Self::StagingStreamPartSnapshot => "staging stream UploadPart snapshot",
             Self::StagingStreamPartPrepare => "staging stream UploadPart terminal preparation",
             Self::StagingStreamPartInstall => "staging stream UploadPart terminal installation",
@@ -811,6 +851,26 @@ impl StorageRpcMessageKind {
             198 => Ok(Self::StagingStreamIntroductionInstall),
             199 => Ok(Self::StagingStreamIntroductionDecision),
             200 => Ok(Self::StagingStreamIntroductionContender),
+            201 => Ok(Self::StagingParkedPutAbortInstall),
+            #[cfg(test)]
+            202 => Ok(Self::StagingParkedPartAbortInstall),
+            203 => Ok(Self::StagingReportedPartAbortInspect),
+            204 => Ok(Self::StagingRetiredPartCleanupInspect),
+            205 => Ok(Self::StagingPeeringAbandonmentInspect),
+            206 => Ok(Self::StagingPeeringAbandonmentRestartInspect),
+            #[cfg(test)]
+            207 => Ok(Self::StagingPeeringReplicaDelivery),
+            208 => Ok(Self::StagingPeeringReplicaProgress),
+            #[cfg(test)]
+            209 => Ok(Self::StagingPeeringRetirementInspect),
+            210 => Ok(Self::StagingPeeringReceiptRemovalInspect),
+            211 => Ok(Self::StagingPeeringSuccessorHandoff),
+            #[cfg(test)]
+            212 => Ok(Self::StagingPeeringAppliedCohort),
+            #[cfg(test)]
+            213 => Ok(Self::StagingPeeringFinalizerPrepare),
+            214 => Ok(Self::StagingPeeringFinalizerRelease),
+            215 => Ok(Self::StagingPeeringFinalizerRetire),
             193 => Ok(Self::StagingStreamPartSnapshot),
             194 => Ok(Self::StagingStreamPartPrepare),
             195 => Ok(Self::StagingStreamPartInstall),

@@ -37,17 +37,17 @@ fn complete_settled_witness_frozen_payloads_frames_and_exact_admission_cap() {
     for (payload, literal) in [
         (
             req.clone(),
-            include_str!("testdata/settled_witness_rpc_v37_payload_v1_request.hex"),
+            include_str!("testdata/settled_witness_rpc_v38_payload_v1_request.hex"),
         ),
         (
             encode_storage_rpc_success_response(&res),
-            include_str!("testdata/settled_witness_rpc_v37_payload_v1_state_v10_response.hex"),
+            include_str!("testdata/settled_witness_rpc_v38_payload_v1_state_v10_response.hex"),
         ),
     ] {
         let frame = crate::tests::frozen_hex_fixture(literal);
         assert_eq!(encode_storage_rpc_frame(17, kind, &payload).unwrap(), frame);
         assert_eq!(decode_storage_rpc_frame(&frame).unwrap().payload, payload);
-        for version in [36, 38] {
+        for version in [36, 37, 39] {
             let wrong = encode_storage_rpc_frame_with_version_for_test(17, kind, &payload, version);
             assert!(matches!(
                 decode_storage_rpc_frame(&wrong),

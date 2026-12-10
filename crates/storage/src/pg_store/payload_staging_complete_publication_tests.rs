@@ -103,6 +103,8 @@ mod abandonment_installation;
 mod abandonment_preparation;
 #[path = "payload_staging_abandonment_remote_tests.rs"]
 mod abandonment_remote;
+#[path = "payload_staging_peering_abandonment_restart_tests.rs"]
+mod peering_abandonment_restart;
 #[path = "payload_staging_remote_part_installation_tests.rs"]
 mod remote_part_installation;
 #[path = "payload_staging_remote_part_preparation_tests.rs"]

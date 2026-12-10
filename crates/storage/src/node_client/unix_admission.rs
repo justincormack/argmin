@@ -512,7 +512,33 @@ pub(crate) fn storage_rpc_admission_class(
     kind: StorageRpcMessageKind,
 ) -> UnixStorageNodeRpcAdmissionClass {
     match kind {
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringReplicaDelivery => {
+            UnixStorageNodeRpcAdmissionClass::Completion
+        }
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringRetirementInspect => {
+            UnixStorageNodeRpcAdmissionClass::Progress
+        }
+        StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect
+        | StorageRpcMessageKind::StagingPeeringReplicaProgress
+        | StorageRpcMessageKind::StagingPeeringSuccessorHandoff => {
+            UnixStorageNodeRpcAdmissionClass::Progress
+        }
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringAppliedCohort
+        | StorageRpcMessageKind::StagingPeeringFinalizerPrepare => {
+            UnixStorageNodeRpcAdmissionClass::Progress
+        }
+        StorageRpcMessageKind::StagingPeeringFinalizerRelease
+        | StorageRpcMessageKind::StagingPeeringFinalizerRetire => {
+            UnixStorageNodeRpcAdmissionClass::Completion
+        }
         StorageRpcMessageKind::Health => UnixStorageNodeRpcAdmissionClass::Control,
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingParkedPartAbortInstall => {
+            UnixStorageNodeRpcAdmissionClass::Progress
+        }
 
         StorageRpcMessageKind::ShardRead
         | StorageRpcMessageKind::ShardHistoricalRead
@@ -589,6 +615,7 @@ pub(crate) fn storage_rpc_admission_class(
         | StorageRpcMessageKind::StagingAbandonedPartPrepare
         | StorageRpcMessageKind::StagingAbandonedPartInstall
         | StorageRpcMessageKind::StagingStreamPutSnapshot
+        | StorageRpcMessageKind::StagingParkedPutAbortInstall
         | StorageRpcMessageKind::StagingStreamPartSnapshot
         | StorageRpcMessageKind::StagingStreamPartPrepare
         | StorageRpcMessageKind::StagingStreamPartInstall
@@ -649,6 +676,10 @@ pub(crate) fn storage_rpc_admission_class(
         | StorageRpcMessageKind::MetadataCommandPendingSlotRemove
         | StorageRpcMessageKind::MetadataCommandMaxLogIndex
         | StorageRpcMessageKind::MetadataCommandPendingEnvelope
+        | StorageRpcMessageKind::StagingReportedPartAbortInspect
+        | StorageRpcMessageKind::StagingRetiredPartCleanupInspect
+        | StorageRpcMessageKind::StagingPeeringAbandonmentInspect
+        | StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect
         | StorageRpcMessageKind::MetadataCommandPublicationStart
         | StorageRpcMessageKind::MetadataCommandValidateReplayState
         | StorageRpcMessageKind::MetadataCommandValidateReplayStatePreservingPending
@@ -1285,6 +1316,8 @@ mod tests {
             StorageRpcMessageKind::StagingAbandonedPartPrepare,
             StorageRpcMessageKind::StagingAbandonedPartInstall,
             StorageRpcMessageKind::StagingStreamPutSnapshot,
+            StorageRpcMessageKind::StagingParkedPutAbortInstall,
+            StorageRpcMessageKind::StagingParkedPartAbortInstall,
             StorageRpcMessageKind::StagingStreamPartSnapshot,
             StorageRpcMessageKind::StagingStreamPartPrepare,
             StorageRpcMessageKind::StagingStreamPartInstall,

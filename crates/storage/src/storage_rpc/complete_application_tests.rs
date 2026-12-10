@@ -4,7 +4,7 @@
 use super::*;
 
 #[test]
-fn complete_application_wire_frozen_v37_request_response_composites() {
+fn complete_application_wire_frozen_v38_request_response_composites() {
     let request = crate::tests::frozen_hex_fixture(include_str!(
         "../pg_store/testdata/complete_application_payload_v1_command_v14_context_v1.hex"
     ));
@@ -36,14 +36,14 @@ fn complete_application_wire_frozen_v37_request_response_composites() {
     assert_eq!(encode_confirmation(expected), response);
     let kind = StorageRpcMessageKind::MetadataCommandApplyAndRecord;
     for (payload, literal) in [
-        (request, include_str!("testdata/complete_application_rpc_v37_payload_v1_command_v14_context_v1_request.hex")),
-        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_application_rpc_v37_payload_v1_command_v14_context_v1_state_v10_response.hex")),
+        (request, include_str!("testdata/complete_application_rpc_v38_payload_v1_command_v14_context_v1_request.hex")),
+        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_application_rpc_v38_payload_v1_command_v14_context_v1_state_v10_response.hex")),
     ] {
         let frozen = crate::tests::frozen_hex_fixture(literal);
         assert_eq!(encode_storage_rpc_frame(17, kind, &payload).unwrap(), frozen);
         let decoded = read_storage_rpc_request_frame_from(&mut std::io::Cursor::new(&frozen)).unwrap();
         assert_eq!(decoded.kind, kind); assert_eq!(decoded.request_id, 17); assert_eq!(decoded.payload, payload);
-        for version in [36, 38] {
+        for version in [36, 37, 39] {
             let other = encode_storage_rpc_frame_with_version_for_test(17, kind, &payload, version);
             assert!(matches!(read_storage_rpc_request_frame_from(&mut std::io::Cursor::new(other)), Err(StorageRpcStreamError::Frame(StorageRpcFrameError::UnsupportedVersion(_)))));
         }

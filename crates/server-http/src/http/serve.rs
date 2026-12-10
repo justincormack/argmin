@@ -370,6 +370,12 @@ struct StreamingAbortGuard {
     put_heartbeat_started: AtomicBool,
 }
 
+// The storage candidate is not selectable from HTTP yet. This seam tests
+// the blocking-worker/cleanup boundary without pretending to install it.
+#[cfg(test)]
+pub(super) type TestPartFinalizeHandoff =
+    Arc<dyn Fn(&super::StreamingPartContext) -> ServerError + Send + Sync>;
+
 impl StreamingAbortGuard {
     fn new(state: &Arc<ServerState>) -> Arc<Self> {
         Arc::new(Self {
@@ -485,18 +491,14 @@ impl StreamingAbortGuard {
         self.disarmed.store(true, Ordering::Release);
         *lock_mutex_unpoisoned(&self.cleanup) = None;
     }
-}
 
-impl Drop for StreamingAbortGuard {
-    fn drop(&mut self) {
+    fn start_cleanup(&self) -> Option<tokio::task::JoinHandle<()>> {
         if self.disarmed.load(Ordering::Acquire) {
-            return;
+            return None;
         }
-        let Some(cleanup) = lock_mutex_unpoisoned(&self.cleanup).take() else {
-            return;
-        };
+        let cleanup = lock_mutex_unpoisoned(&self.cleanup).take()?;
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || {
+        Some(tokio::task::spawn_blocking(move || {
             let frontend = acquire_frontend(&state);
             match cleanup {
                 StreamingAbortCleanup::Put { ctx, session_id } => {
@@ -509,7 +511,19 @@ impl Drop for StreamingAbortGuard {
                     frontend.abort_streaming_part(&ctx);
                 }
             }
-        });
+        }))
+    }
+
+    async fn finish_cleanup(&self) {
+        if let Some(cleanup) = self.start_cleanup() {
+            let _ = cleanup.await;
+        }
+    }
+}
+
+impl Drop for StreamingAbortGuard {
+    fn drop(&mut self) {
+        let _ = self.start_cleanup();
     }
 }
 
@@ -3679,72 +3693,106 @@ fn emit_streaming_put_event(
     let _ = observability::event_in_context(&ctx.trace, TRACE_TARGET, name, Some(fields));
 }
 
-async fn ensure_streaming_put_session(
-    state: &Arc<ServerState>,
-    ctx: &Arc<super::StreamingPutContext>,
-    session_id: &mut Option<SessionId>,
+struct BufferedPutSegment<'a> {
+    index: u32,
+    data: &'a [u8],
     body_bytes_received: u64,
-    abort_guard: &Arc<StreamingAbortGuard>,
-) -> Result<(), Box<S3Response>> {
-    let wire_ids = WireResponseIds::new(ctx.trace.request_id(), state.host_id.clone());
-    if let Some(existing) = session_id.as_ref() {
-        abort_guard.arm_put(ctx, existing);
-        abort_guard.start_put_heartbeat(ctx, existing);
-        return Ok(());
-    }
+}
 
-    emit_streaming_put_event(
-        ctx,
-        "streaming_put_session_start_dispatch",
-        format_args!(
-            "bucket={:?} key={:?} body_bytes_received={}",
-            ctx.bucket(),
-            ctx.key(),
-            body_bytes_received
-        ),
-    );
-    let ctx_ref = Arc::clone(ctx);
-    let st = Arc::clone(state);
-    let trace = ctx.trace.clone();
-    let abort_guard_for_worker = Arc::clone(abort_guard);
-    match spawn_blocking_with_trace(trace, move || {
+enum BufferedPutTarget {
+    Existing(SessionId),
+    Promote(Weak<()>),
+}
+
+enum BufferedPutAppend {
+    Canceled,
+    Attempted {
+        session_id: SessionId,
+        result: Result<(), ServerError>,
+    },
+}
+
+/// Run promotion and the first append on the same worker with already-decoded
+/// bytes. Never keep a storage section alive while waiting for an HTTP frame.
+fn append_buffered_streaming_put_on_worker(
+    frontend: &HttpFrontend,
+    ctx: &Arc<super::StreamingPutContext>,
+    abort_guard: &Arc<StreamingAbortGuard>,
+    target: BufferedPutTarget,
+    segment: BufferedPutSegment<'_>,
+) -> Result<BufferedPutAppend, ServerError> {
+    use crate::coordinator::StreamPutPromotion as Outcome;
+    let emit_append = |session_id: &SessionId| {
         emit_streaming_put_event(
-            &ctx_ref,
-            "streaming_put_session_start_worker",
-            format_args!("bucket={:?} key={:?}", ctx_ref.bucket(), ctx_ref.key()),
+            ctx,
+            "streaming_put_segment_ready",
+            format_args!(
+                "bucket={:?} key={:?} session_id={:?} segment_index={} segment_bytes={} body_bytes_received={}",
+                ctx.bucket(), ctx.key(), session_id,
+                segment.index, segment.data.len(), segment.body_bytes_received
+            ),
         );
-        let frontend = acquire_frontend(&st);
         emit_streaming_put_event(
-            &ctx_ref,
-            "streaming_put_session_start_frontend_acquired",
-            format_args!("bucket={:?} key={:?}", ctx_ref.bucket(), ctx_ref.key()),
+            ctx,
+            "streaming_put_append_worker_start",
+            format_args!(
+                "bucket={:?} key={:?} session_id={:?} segment_index={} segment_bytes={}",
+                ctx.bucket(),
+                ctx.key(),
+                session_id,
+                segment.index,
+                segment.data.len()
+            ),
         );
-        let result = frontend.start_streaming_put_session(&ctx_ref);
-        if let Ok(session_id) = result.as_ref() {
-            abort_guard_for_worker.arm_put(&ctx_ref, session_id);
+    };
+    match target {
+        BufferedPutTarget::Existing(session_id) => {
+            emit_append(&session_id);
+            let result =
+                frontend.streaming_append_segment(ctx, &session_id, segment.index, segment.data);
+            Ok(BufferedPutAppend::Attempted { session_id, result })
         }
-        result
-    })
-    .await
-    {
-        Ok(Ok(new_session_id)) => {
+        BufferedPutTarget::Promote(request_waiter) => {
+            if request_waiter.upgrade().is_none() {
+                return Ok(BufferedPutAppend::Canceled);
+            }
             emit_streaming_put_event(
                 ctx,
-                "streaming_put_session_started",
-                format_args!(
-                    "bucket={:?} key={:?} session_id={:?} body_bytes_received={}",
-                    ctx.bucket(),
-                    ctx.key(),
-                    new_session_id,
-                    body_bytes_received
-                ),
+                "streaming_put_session_start_worker",
+                format_args!("bucket={:?} key={:?}", ctx.bucket(), ctx.key()),
             );
-            abort_guard.start_put_heartbeat(ctx, &new_session_id);
-            *session_id = Some(new_session_id);
-            Ok(())
+            let promoted = frontend.promote_streaming_put(ctx, segment.data, |session_id| {
+                // Even a request dropped during creation needs cleanup.
+                abort_guard.arm_put(ctx, session_id);
+                if request_waiter.upgrade().is_none() {
+                    return false;
+                }
+                abort_guard.start_put_heartbeat(ctx, session_id);
+                emit_streaming_put_event(
+                    ctx,
+                    "streaming_put_session_started",
+                    format_args!(
+                        "bucket={:?} key={:?} session_id={:?} body_bytes_received={}",
+                        ctx.bucket(),
+                        ctx.key(),
+                        session_id,
+                        segment.body_bytes_received
+                    ),
+                );
+                emit_append(session_id);
+                true
+            })?;
+            Ok(match promoted {
+                Outcome::Canceled => BufferedPutAppend::Canceled,
+                Outcome::Started {
+                    session_id,
+                    first_append,
+                } => BufferedPutAppend::Attempted {
+                    session_id,
+                    result: first_append,
+                },
+            })
         }
-        Ok(Err(err)) => Err(Box::new(error_response(&err, &wire_ids))),
-        Err(_) => Err(Box::new(internal_error_response(&wire_ids))),
     }
 }
 
@@ -3756,94 +3804,77 @@ async fn append_streaming_put_buffer(
     body_bytes_received: u64,
 ) -> Result<(), Box<S3Response>> {
     let wire_ids = WireResponseIds::new(ctx.trace.request_id(), state.host_id.clone());
-    ensure_streaming_put_session(
-        state,
-        ctx,
-        append.session_id,
-        body_bytes_received,
-        append.abort_guard,
-    )
-    .await?;
-    let session_id_value = append
-        .session_id
-        .as_ref()
-        .expect("session must exist before appending a promoted segment");
     let idx = *append.segment_index;
-    emit_streaming_put_event(
-        ctx,
-        "streaming_put_segment_ready",
-        format_args!(
-            "bucket={:?} key={:?} session_id={:?} segment_index={} segment_bytes={} body_bytes_received={}",
-            ctx.bucket(),
-            ctx.key(),
-            session_id_value,
-            idx,
-            flush_data.len(),
-            body_bytes_received
-        ),
-    );
-    let ctx_ref = Arc::clone(ctx);
-    let st = Arc::clone(state);
-    let dispatch_start = Instant::now();
+    let (target, pending_promotion) = match append.session_id.as_ref() {
+        Some(existing) => (BufferedPutTarget::Existing(existing.clone()), None),
+        None => {
+            emit_streaming_put_event(
+                ctx,
+                "streaming_put_session_start_dispatch",
+                format_args!(
+                    "bucket={:?} key={:?} body_bytes_received={}",
+                    ctx.bucket(),
+                    ctx.key(),
+                    body_bytes_received
+                ),
+            );
+            let waiter = Arc::new(());
+            (
+                BufferedPutTarget::Promote(Arc::downgrade(&waiter)),
+                Some(waiter),
+            )
+        }
+    };
     emit_streaming_put_event(
         ctx,
         "streaming_put_append_dispatch",
         format_args!(
             "bucket={:?} key={:?} session_id={:?} segment_index={} segment_bytes={} body_bytes_received={}",
-            ctx.bucket(),
-            ctx.key(),
-            session_id_value,
-            idx,
-            flush_data.len(),
-            body_bytes_received
+            ctx.bucket(), ctx.key(), streaming_put_session_label(append.session_id.as_ref()),
+            idx, flush_data.len(), body_bytes_received
         ),
     );
+
+    let ctx_ref = Arc::clone(ctx);
+    let st = Arc::clone(state);
+    let dispatch_start = Instant::now();
     let trace = ctx.trace.clone();
-    let session_id_owned = session_id_value.clone();
-    let abort_guard_for_append = Arc::clone(append.abort_guard);
-    match spawn_blocking_with_trace(trace, move || {
-        let _abort_guard = abort_guard_for_append;
-        emit_streaming_put_event(
-            &ctx_ref,
-            "streaming_put_append_worker_start",
-            format_args!(
-                "bucket={:?} key={:?} session_id={:?} segment_index={} segment_bytes={}",
-                ctx_ref.bucket(),
-                ctx_ref.key(),
-                session_id_owned,
-                idx,
-                flush_data.len()
-            ),
-        );
+    let abort_guard_for_worker = Arc::clone(append.abort_guard);
+    let result = spawn_blocking_with_trace(trace, move || {
         let frontend = acquire_frontend(&st);
-        emit_streaming_put_event(
+        append_buffered_streaming_put_on_worker(
+            &frontend,
             &ctx_ref,
-            "streaming_put_append_frontend_acquired",
-            format_args!(
-                "bucket={:?} key={:?} session_id={:?} segment_index={} segment_bytes={}",
-                ctx_ref.bucket(),
-                ctx_ref.key(),
-                session_id_owned,
-                idx,
-                flush_data.len()
-            ),
-        );
-        let result =
-            frontend.streaming_append_segment(&ctx_ref, &session_id_owned, idx, &flush_data);
-        (result, flush_data)
+            &abort_guard_for_worker,
+            target,
+            BufferedPutSegment {
+                index: idx,
+                data: &flush_data,
+                body_bytes_received,
+            },
+        )
     })
-    .await
-    {
-        Ok((Ok(()), _flush_data)) => {
-            *append.segment_index += 1;
-            append.timing.append_wait_us += elapsed_micros(dispatch_start);
-            Ok(())
+    .await;
+    // The worker holds only a weak reference; dropping the request while
+    // session creation is in progress cancels the still-unstarted append.
+    drop(pending_promotion);
+    match result {
+        Ok(Ok(BufferedPutAppend::Attempted { session_id, result })) => {
+            *append.session_id = Some(session_id);
+            match result {
+                Ok(()) => {
+                    *append.segment_index += 1;
+                    append.timing.append_wait_us += elapsed_micros(dispatch_start);
+                    Ok(())
+                }
+                Err(err) => {
+                    abort_streaming(state, ctx, append.session_id.clone()).await;
+                    Err(Box::new(error_response(&err, &wire_ids)))
+                }
+            }
         }
-        Ok((Err(err), _flush_data)) => {
-            abort_streaming(state, ctx, append.session_id.clone()).await;
-            Err(Box::new(error_response(&err, &wire_ids)))
-        }
-        Err(_) => {
+        Ok(Err(err)) => Err(Box::new(error_response(&err, &wire_ids))),
+        Ok(Ok(BufferedPutAppend::Canceled)) | Err(_) => {
             abort_streaming(state, ctx, append.session_id.clone()).await;
             Err(Box::new(internal_error_response(&wire_ids)))
         }
@@ -4135,7 +4166,9 @@ async fn handle_streaming_part(
         );
         result.map(|ctx| {
             let ctx = Arc::new(ctx);
-            abort_guard_for_prepare.arm_part(&ctx);
+            if ctx.backend.legacy_cleanup().is_some() {
+                abort_guard_for_prepare.arm_part(&ctx);
+            }
             ctx
         })
     })
@@ -4172,7 +4205,7 @@ async fn handle_streaming_part(
             idle_timeout,
         )
         .await;
-        abort_streaming_part_ctx(&state, &ctx).await;
+        abort_guard.finish_cleanup().await;
         return error_response(&err, &wire_ids);
     }
     if trailing_hasher.is_none() {
@@ -4227,7 +4260,7 @@ async fn handle_streaming_part(
                             let payload = match payload {
                                 Ok(p) => p,
                                 Err(err) => {
-                                    abort_streaming_part_ctx(&state, &ctx).await;
+                                    abort_guard.finish_cleanup().await;
                                     return error_response(&err, &wire_ids);
                                 }
                             };
@@ -4277,7 +4310,7 @@ async fn handle_streaming_part(
                 }
             }
             RouteBoundedBodyWait::Ready(Some(Err(_))) => {
-                abort_streaming_part_ctx(&state, &ctx).await;
+                abort_guard.finish_cleanup().await;
                 return error_response(
                     &ServerError::InvalidRequest {
                         reason: "failed to read request body".to_string(),
@@ -4287,14 +4320,14 @@ async fn handle_streaming_part(
             }
             RouteBoundedBodyWait::Ready(None) => break,
             RouteBoundedBodyWait::TimedOut => {
-                abort_streaming_part_ctx(&state, &ctx).await;
+                abort_guard.finish_cleanup().await;
                 return error_response(
                     &route_bounded_body_timeout_error(Some(ctx.storage_route_admission())),
                     &wire_ids,
                 );
             }
             RouteBoundedBodyWait::RouteInvalid(error) => {
-                abort_streaming_part_ctx(&state, &ctx).await;
+                abort_guard.finish_cleanup().await;
                 return error_response(&error, &wire_ids);
             }
         }
@@ -4333,7 +4366,7 @@ async fn handle_streaming_part(
     let mut trailer_checksums: Vec<(String, String)> = Vec::new();
     if let Some(dec) = decoder {
         if !dec.is_done() {
-            abort_streaming_part_ctx(&state, &ctx).await;
+            abort_guard.finish_cleanup().await;
             return error_response(&ServerError::IncompleteBody, &wire_ids);
         }
         let trailers = dec.into_trailers();
@@ -4343,13 +4376,13 @@ async fn handle_streaming_part(
             &trailers,
             declared_trailer.as_deref(),
         ) {
-            abort_streaming_part_ctx(&state, &ctx).await;
+            abort_guard.finish_cleanup().await;
             return error_response(&err, &wire_ids);
         }
         match extract_checksum_trailers(&trailers) {
             Ok(tc) => trailer_checksums = tc,
             Err(err) => {
-                abort_streaming_part_ctx(&state, &ctx).await;
+                abort_guard.finish_cleanup().await;
                 return error_response(&err, &wire_ids);
             }
         }
@@ -4358,7 +4391,7 @@ async fn handle_streaming_part(
     if let (Some(claimed), Some(h)) = (claimed_payload_sha256.as_ref(), payload_sha256_hasher) {
         let actual = sha256_hex_from_digest(&h.finalize());
         if &actual != claimed {
-            abort_streaming_part_ctx(&state, &ctx).await;
+            abort_guard.finish_cleanup().await;
             return error_response(
                 &ServerError::XAmzContentSHA256Mismatch {
                     client_hash: claimed.clone(),
@@ -4374,7 +4407,7 @@ async fn handle_streaming_part(
         let mut actual_bytes = [0u8; 16];
         actual_bytes.copy_from_slice(actual.as_ref());
         if let Err(err) = claim.verify(&actual_bytes) {
-            abort_streaming_part_ctx(&state, &ctx).await;
+            abort_guard.finish_cleanup().await;
             return error_response(&err, &wire_ids);
         }
     }
@@ -4389,7 +4422,7 @@ async fn handle_streaming_part(
         if let Some(ref claimed) = inline_checksum_claim {
             // Inline checksum header: verify against streamed body.
             if *claimed != actual_b64 {
-                abort_streaming_part_ctx(&state, &ctx).await;
+                abort_guard.finish_cleanup().await;
                 return error_response(
                     &ServerError::ChecksumDigestMismatch { algorithm },
                     &wire_ids,
@@ -4400,7 +4433,7 @@ async fn handle_streaming_part(
             match trailer_checksums.len() {
                 1 => {
                     if trailer_checksums[0].1 != actual_b64 {
-                        abort_streaming_part_ctx(&state, &ctx).await;
+                        abort_guard.finish_cleanup().await;
                         return error_response(
                             &ServerError::ChecksumDigestMismatch { algorithm },
                             &wire_ids,
@@ -4409,7 +4442,7 @@ async fn handle_streaming_part(
                 }
                 0 => {}
                 _ => {
-                    abort_streaming_part_ctx(&state, &ctx).await;
+                    abort_guard.finish_cleanup().await;
                     return error_response(
                         &ServerError::InvalidRequest {
                             reason: "multiple checksum trailers not supported".to_string(),
@@ -4525,7 +4558,7 @@ async fn handle_streaming_part(
                     None,
                     None,
                 );
-                abort_streaming_part_ctx(&state, &ctx).await;
+                abort_guard.finish_cleanup().await;
                 return error_response(&err, &wire_ids);
             }
             Err(_) => {
@@ -4537,7 +4570,7 @@ async fn handle_streaming_part(
                     None,
                     None,
                 );
-                abort_streaming_part_ctx(&state, &ctx).await;
+                abort_guard.finish_cleanup().await;
                 return internal_error_response(&wire_ids);
             }
         }
@@ -4615,6 +4648,13 @@ async fn handle_streaming_part(
                 total_size
             ),
         );
+        #[cfg(test)]
+        if let Some(handoff) = &frontend.test_part_finalize_handoff {
+            // Do this in the worker before a result or unwind can reach
+            // the HTTP task and before its guard can be dropped.
+            abort_guard_for_finalize.disarm();
+            return Err(handoff(&ctx_ref));
+        }
         let result = frontend.finalize_streaming_part(
             &ctx_ref,
             crc64,
@@ -4649,7 +4689,7 @@ async fn handle_streaming_part(
                 None,
                 Some(segment_index + u32::from(had_tail)),
             );
-            abort_streaming_part_ctx(&state, &ctx).await;
+            abort_guard.finish_cleanup().await;
             error_response(&err, &wire_ids)
         }
         Err(_) => {
@@ -4661,24 +4701,10 @@ async fn handle_streaming_part(
                 None,
                 Some(segment_index + u32::from(had_tail)),
             );
-            abort_streaming_part_ctx(&state, &ctx).await;
+            abort_guard.finish_cleanup().await;
             internal_error_response(&wire_ids)
         }
     }
-}
-
-/// Best-effort abort of a streaming `UploadPart` session.
-async fn abort_streaming_part_ctx(
-    state: &Arc<ServerState>,
-    ctx: &Arc<super::StreamingPartContext>,
-) {
-    let st = Arc::clone(state);
-    let ctx = Arc::clone(ctx);
-    let _ = tokio::task::spawn_blocking(move || {
-        let frontend = acquire_frontend(&st);
-        frontend.abort_streaming_part(&ctx);
-    })
-    .await;
 }
 
 struct StreamingPartIngestState<'a> {
@@ -4759,7 +4785,7 @@ async fn ingest_streaming_part_payload(
     }
     *ingest.total_size += payload.len() as u64;
     if *ingest.total_size > MAX_OBJECT_SIZE {
-        abort_streaming_part_ctx(state, ctx).await;
+        ingest.abort_guard.finish_cleanup().await;
         return Err(Box::new(error_response(
             &ServerError::ObjectTooLarge {
                 size: *ingest.total_size,
@@ -4911,7 +4937,7 @@ async fn ingest_streaming_part_payload(
                     Some(segment_bytes),
                     None,
                 );
-                abort_streaming_part_ctx(state, ctx).await;
+                ingest.abort_guard.finish_cleanup().await;
                 return Err(Box::new(error_response(&err, &wire_ids)));
             }
             Err(_) => {
@@ -4923,7 +4949,7 @@ async fn ingest_streaming_part_payload(
                     Some(segment_bytes),
                     None,
                 );
-                abort_streaming_part_ctx(state, ctx).await;
+                ingest.abort_guard.finish_cleanup().await;
                 return Err(Box::new(internal_error_response(&wire_ids)));
             }
         }

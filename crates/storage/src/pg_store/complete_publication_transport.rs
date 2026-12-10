@@ -209,6 +209,22 @@ impl CompletePublicationTransport<'_> {
         terminal: &crate::node_runtime::pg_store::TerminalSlotRetirementAuthority<'_>,
     ) -> Result<Vec<u8>, CompletePendingInspectionError> {
         terminal.require_request(self.request)?;
+        self.encode_retirement_fields()
+    }
+
+    pub(in crate::node_runtime) fn encode_retired_part_cleanup_inspection(
+        &self,
+    ) -> Result<Vec<u8>, CompletePendingInspectionError> {
+        if !self.request.command.is_source_bound_upload_part_cleanup() {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "retired cleanup inspection requires a source-bound UploadPart cleanup",
+            }
+            .into());
+        }
+        self.encode_retirement_fields()
+    }
+
+    fn encode_retirement_fields(&self) -> Result<Vec<u8>, CompletePendingInspectionError> {
         if Instant::now() >= self.deadline {
             return Err(StoreError::OperationDeadlineExceeded {
                 context: "encode complete retirement request",
@@ -229,7 +245,7 @@ impl CompletePublicationTransport<'_> {
         )?)
     }
 
-    pub(in crate::node_runtime::pg_store) fn decode_retirement_confirmation(
+    pub(in crate::node_runtime) fn decode_retirement_confirmation(
         &self,
         bytes: &[u8],
     ) -> Result<(), StorageRpcPayloadError> {

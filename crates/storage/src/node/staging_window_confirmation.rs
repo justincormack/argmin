@@ -144,6 +144,43 @@ impl EmbeddedPublicationSection<'_> {
 }
 
 impl CompleteFanoutRoute<'_> {
+    /// The parked remote append protocol requires an independently admitted
+    /// remote witness. The caller cannot choose a different replica or fall
+    /// back to a local shadow store when that endpoint is unavailable.
+    #[allow(dead_code)] // Used by candidate verification before reopen wiring.
+    pub(in crate::node_runtime) fn inspect_remote_append_witness_log(
+        &self,
+        first: crate::metadata_command::MetadataCommandLogIndex,
+        last: crate::metadata_command::MetadataCommandLogIndex,
+        deadline: Instant,
+        cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
+    ) -> Result<crate::node_runtime::pg_store::CompleteLogPage, StoreError> {
+        use crate::storage_rpc::{complete_held_log as log, complete_settled_prefix as route};
+        let witness = self.window_confirmation_witness()?.ok_or(
+            StoreError::RouteCapabilitySubjectMismatch {
+                operation: "parked append requires its designated remote witness",
+            },
+        )?;
+        let client = self.remote_append_member_client(witness.node_id())?;
+        let (deadline, cutoff) = self.intersect_deadline(deadline, cutoff);
+        let page = client.inspect_window_witness_log(
+            log::Request {
+                route: route::Request {
+                    node: witness.node_id(),
+                    epoch: self.epoch(),
+                    pg: self.pg_id(),
+                    deadline: cutoff,
+                    topology: route::topology_digest(self.topology()),
+                },
+                first,
+                last,
+            },
+            deadline,
+        )?;
+        self.require_valid()?;
+        Ok(page)
+    }
+
     pub(in crate::node_runtime) fn inspect_staging_window_remote(
         &self,
         request: &StagingWindowConfirmationRequest<'_>,

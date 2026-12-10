@@ -246,7 +246,11 @@ fn staging_window_handoff_api_batch_requires_each_negative_independently() {
 }
 
 fn prepare_probe(name: &str, probe: &str) -> String {
-    if name.starts_with("part-remote-reinspection")
+    if name.starts_with("promotion-rejected-") {
+        format!("let window = crate::node_runtime::pg_store::payload_staging::RemoteStreamIntroductionWindow::fixture(); let failure = window.start_buffered_upload_part(4, |_| false, |_| Ok::<_, ()>((vec![], 0))).err().unwrap().into_before_append().ok().unwrap(); {probe}")
+    } else if name.starts_with("promotion-canceled-") {
+        format!("let window = crate::node_runtime::pg_store::payload_staging::RemoteStreamIntroductionWindow::fixture(); let outcome = window.promote_buffered_put(4, |_| false, |_| Ok::<_, ()>((vec![], 0))).ok().unwrap(); let canceled = outcome.into_parked().err().unwrap(); {probe}")
+    } else if name.starts_with("part-remote-reinspection")
         || name.starts_with("stream-part-contender-remote")
     {
         format!("let s = confirmed.prepare_stream_part_remote(client, session, expected).ok().unwrap(); let p = s.bind_remote_terminal(&crate::StreamPartFinalizeInput::fixture(), None, scope).ok().unwrap(); let terminal = p.prepare(client, session).ok().unwrap(); {probe}")
@@ -289,6 +293,15 @@ fn prepare_probe(name: &str, probe: &str) -> String {
         format!("let mut ready = confirmed.into_direct_file_writer_remote(client, session, &crate::ObjectEncryption).ok().unwrap().into_acknowledged().ok().unwrap(); let session = ready.open_direct_primary_session(client).ok().unwrap(); let witnessed = ready.prepare_direct_remote(client, &session).ok().unwrap().with_integrity(0).ok().unwrap(); let session = &session; {probe}")
     } else if name.starts_with("direct-terminal") {
         format!("let witnessed = confirmed.into_direct_file_writer_embedded(section, &crate::ObjectEncryption).ok().unwrap().into_acknowledged().ok().unwrap().prepare_direct_embedded(section).ok().unwrap().with_integrity(0).ok().unwrap(); {probe}")
+    } else if name.starts_with("drive-remote-append-") {
+        format!("let ready = allocated.into_stream_file_writer_remote(client, session).ok().unwrap().into_acknowledged().ok().unwrap(); {probe}")
+    } else if name.starts_with("owned-remote-append-") {
+        let input = if name.starts_with("owned-remote-append-part-reserved-eof") {
+            "let input = &crate::StreamPartFinalizeInput::fixture();"
+        } else {
+            ""
+        };
+        format!("let ready = allocated.into_stream_file_writer_remote(client, session).ok().unwrap().into_acknowledged().ok().unwrap(); let mut owned = ready.prepare_owned_remote_append().ok().unwrap(); {input} {probe}")
     } else if name.starts_with("append-publish-") || name.starts_with("append-apply-") {
         format!("let prepared = allocated.into_stream_file_writer_embedded(section).ok().unwrap().into_acknowledged().ok().unwrap().prepare_append_embedded(section).ok().unwrap(); let submission = prepared.into_submission(); {probe}")
     } else {

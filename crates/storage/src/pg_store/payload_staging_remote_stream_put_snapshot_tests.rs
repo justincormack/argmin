@@ -452,3 +452,30 @@ fn staging_remote_stream_put_snapshot_rechecks_client_and_server_cutoffs_after_c
         }
     }
 }
+#[test]
+fn staging_parked_put_abort_receiver_rejects_changed_request_on_same_section() {
+    for tls in [false, true] {
+        with_request(tls, true, false, |f, session, original| {
+            let wire_call = |bytes: &[u8]| {
+                session
+                    .test_parked_put_abort_install_request(bytes.to_vec())
+                    .unwrap()
+            };
+            let installed = wire_call(original.bytes()).unwrap();
+            let state = (f.observe(), f.shadows());
+            let mut changed = wire::decode_request(original.bytes()).unwrap();
+            changed.window.route.deadline.portable_wall_valid_until_ms -= 1;
+            let changed = wire::encode_request(&changed).unwrap();
+            let crossed = wire_call(changed.bytes()).unwrap_err();
+            assert!(
+                crossed
+                    .message
+                    .contains("parked PUT abort retry changed request or exact command"),
+                "{crossed:?}"
+            );
+            assert_eq!((f.observe(), f.shadows()), state);
+            assert_eq!(wire_call(original.bytes()).unwrap(), installed);
+            assert_eq!((f.observe(), f.shadows()), state);
+        });
+    }
+}

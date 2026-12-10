@@ -605,9 +605,53 @@ mod complete_log;
 #[allow(dead_code)]
 #[path = "storage_node_server/complete_maintenance.rs"]
 mod complete_maintenance;
+#[path = "storage_node_server/complete_peering_abandonment.rs"]
+mod complete_peering_abandonment;
+#[cfg(test)]
+#[path = "storage_node_server/complete_peering_abandonment_primary_installation.rs"]
+mod complete_peering_abandonment_primary_installation;
+#[cfg(test)]
+#[path = "storage_node_server/complete_peering_abandonment_replica_admission.rs"]
+mod complete_peering_abandonment_replica_admission;
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_peering_abandonment_replica_admission::PeeringReplicaWriteAuthority;
+#[path = "storage_node_server/complete_peering_replica_delivery.rs"]
+mod complete_peering_replica_delivery;
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_peering_replica_delivery::ReceivedPeeringReplicaAuthority;
+pub(in crate::node_runtime) use complete_peering_replica_delivery::ReceivedPeeringReplicaProbe;
+#[path = "storage_node_server/complete_peering_abandonment_restart.rs"]
+mod complete_peering_abandonment_restart;
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_peering_abandonment_restart::AdmittedRemoteFinalizerRetirement;
+#[cfg(test)]
+#[path = "storage_node_server/complete_peering_finalizer_release_admission.rs"]
+mod complete_peering_finalizer_release_admission;
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_peering_finalizer_release_admission::AdmittedPeeringFinalizerRelease;
+#[cfg(test)]
+#[path = "storage_node_server/complete_peering_successor_admission.rs"]
+mod complete_peering_successor_admission;
+#[path = "storage_node_server/peering_retirement_pass.rs"]
+mod peering_retirement_pass;
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_peering_successor_admission::{
+    PeeringReplicaCohortProgress, PeeringSuccessorSection,
+};
+#[path = "storage_node_server/peering_selection_route.rs"]
+mod peering_selection_route;
+#[cfg(test)]
+pub(in crate::node_runtime) use complete_peering_abandonment_primary_installation::PeeringPrimaryWriteAuthority;
+pub(in crate::node_runtime) use complete_peering_abandonment_restart::PeeringRestartHeartbeatProjection;
+pub(in crate::node_runtime) use complete_peering_abandonment_restart::{
+    PeeringMarkerCompletionClear, PeeringMarkerCompletionClearAuthority, PeeringMarkerDeletion,
+    PeeringMarkerDeletionAuthority, PeeringReceiptRemoval, PeeringReceiptRetirementAuthority,
+    PeeringReceiptRetirementError, PeeringRetirementResume, PeeringRetirementWork,
+};
 #[allow(dead_code)]
 #[path = "storage_node_server/complete_pending.rs"]
 mod complete_pending;
+pub(in crate::node_runtime) use complete_peering_abandonment::PeeringAbandonmentReadAuthority;
 #[allow(dead_code)]
 #[path = "storage_node_server/complete_publication.rs"]
 mod complete_publication;
@@ -665,6 +709,9 @@ mod complete_window_primary;
 #[allow(dead_code)] // Independent receiver observation; physical dispatch remains gated.
 #[path = "storage_node_server/complete_window_receiver.rs"]
 mod complete_window_receiver;
+#[cfg(any(test, feature = "test-hooks"))]
+#[path = "storage_node_server/retained_upload_part_fixture.rs"]
+pub(crate) mod retained_upload_part_fixture;
 pub(in crate::node_runtime) use complete_application::CompleteApplicationAuthority;
 pub(in crate::node_runtime) use complete_maintenance::{
     CompleteLogMutationAuthority, Mutation as CompleteLogMutation,
@@ -687,6 +734,23 @@ mod complete_replica_abandonment;
 #[cfg(test)]
 pub(in crate::node_runtime) use complete_replica_abandonment::test_replica_abandonment_stage;
 pub(in crate::node_runtime) use complete_replica_abandonment::RemoteReplicaAbandonmentAuthority;
+
+#[cfg(test)]
+thread_local! {
+    static LOSE_PROOF_RELEASE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_BUCKET_RESERVATION_ACQUIRE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+impl StorageNodeServer {
+    pub(in crate::node_runtime) fn test_lose_bucket_reservation_acquire_reply() {
+        LOSE_BUCKET_RESERVATION_ACQUIRE_REPLY.with(|slot| slot.set(true));
+    }
+
+    pub(in crate::node_runtime) fn test_lose_proof_release_reply() {
+        LOSE_PROOF_RELEASE_REPLY.with(|slot| slot.set(true));
+    }
+}
 
 impl StorageNodeConnectionHandler {
     fn read_request_frame(
@@ -724,6 +788,17 @@ impl StorageNodeConnectionHandler {
         request_auth: Option<&StorageRpcResponseSigningContext>,
         response: &StorageRpcFrame,
     ) -> Result<(), StorageRpcStreamError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self
+            .retained_part_intro_reply_fault
+            .as_ref()
+            .is_some_and(|fault| fault.drop_response(self.config.node_id, response))
+        {
+            stream
+                .shutdown(std::net::Shutdown::Both)
+                .map_err(StorageRpcStreamError::Io)?;
+            return Ok(());
+        }
         #[cfg(test)]
         let mut response = response.clone();
         #[cfg(test)]
@@ -738,11 +813,21 @@ impl StorageNodeConnectionHandler {
         #[cfg(test)]
         let response = &response;
         #[cfg(test)]
-        if complete_publication::test_lose_committed_reply(response)
+        if (response.kind == StorageRpcMessageKind::ProofRelease
+            && LOSE_PROOF_RELEASE_REPLY.with(|slot| slot.replace(false)))
+            || (response.kind == StorageRpcMessageKind::StagingPeeringFinalizerRelease
+                && crate::storage_rpc::decode_storage_rpc_response_payload(&response.payload)
+                    .is_ok_and(|reply| reply.is_ok())
+                && LOSE_PROOF_RELEASE_REPLY.with(|slot| slot.replace(false)))
+            || (response.kind == StorageRpcMessageKind::BucketWriteReservationAcquire
+                && LOSE_BUCKET_RESERVATION_ACQUIRE_REPLY.with(|slot| slot.replace(false)))
+            || complete_publication::test_lose_committed_reply(response)
             || complete_application_rpc::test_lose_committed_reply(response)
             || complete_retirement::test_lose_committed_reply(response)
             || complete_retirement::test_drop_expired_reply(response)
             || complete_abandonment::test_lose_committed_reply(response)
+            || complete_peering_replica_delivery::test_lose_committed_reply(response)
+            || complete_peering_abandonment_restart::test_lose_finalizer_retirement_reply(response)
             || complete_settled_prefix::test_lose_reply(response)
             || complete_stream_allocation::test_lose_reply(response)
             || complete_direct_file_receiver::test_lose_reply(response)
@@ -965,6 +1050,23 @@ impl StorageNodeConnectionHandler {
                 }
                 Err(error) => return Err(rpc_stream_error(error)),
             };
+            if complete_peering_replica_delivery::handles(frame.kind) {
+                // This one-shot RPC owns a bounded, independent section.
+                // Never borrow a section retained by this connection.
+                let response = self.peering_replica_delivery_frame(
+                    &frame,
+                    request_auth.as_ref(),
+                    session.has_metadata_command_pg_locks(),
+                )?;
+                stream
+                    .set_operation_deadline(
+                        Instant::now() + storage_node_rpc_io_timeout(self.rpc_auth.as_deref()),
+                    )
+                    .map_err(|error| rpc_stream_error(StorageRpcStreamError::Io(error)))?;
+                self.write_response_frame(stream, request_auth.as_ref(), &response)
+                    .map_err(rpc_stream_error)?;
+                return Ok(());
+            }
             let object_payload_lease_cleanup = frame.kind
                 == StorageRpcMessageKind::ObjectPayloadLeaseControl
                 && decode_object_payload_lease_control_request(&frame.payload)
@@ -977,7 +1079,13 @@ impl StorageNodeConnectionHandler {
                                 | StorageRpcObjectPayloadLeaseControlOperation::ReclaimFenceClear
                         )
                     });
+            #[cfg(test)]
+            let peering_finalizer_release =
+                frame.kind == StorageRpcMessageKind::StagingPeeringFinalizerRelease;
+            #[cfg(not(test))]
+            let peering_finalizer_release = false;
             let admission_class = if object_payload_lease_cleanup
+                || peering_finalizer_release
                 || matches!(
                     frame.kind,
                     StorageRpcMessageKind::MetadataCommandPgLockRelease
@@ -1032,6 +1140,8 @@ impl StorageNodeConnectionHandler {
                 &mut session_guard,
                 &route_permit,
                 &frame,
+                #[cfg(test)]
+                request_auth.as_ref(),
             ) {
                 Ok(response) => response,
                 Err(error) => {
@@ -1101,9 +1211,17 @@ impl StorageNodeConnectionHandler {
         session_guard: &mut StorageNodeActiveSessionGuard,
         route_permit: &StorageNodeRouteAdmissionPermit,
         frame: &StorageRpcFrame,
+        #[cfg(test)] request_auth: Option<&StorageRpcResponseSigningContext>,
     ) -> Result<StorageRpcFrame, StorageNodeServerError> {
         let command_decode_authority = MetadataCommandDecodeAuthority::new();
         let payload = match frame.kind {
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingPeeringReplicaDelivery => {
+                unreachable!("one-shot peer receiver")
+            }
+            StorageRpcMessageKind::StagingPeeringReplicaProgress => {
+                unreachable!("one-shot peer receiver")
+            }
             StorageRpcMessageKind::Health => {
                 if frame.payload.is_empty() {
                     let health = StorageRpcHealthResponse {
@@ -1167,7 +1285,9 @@ impl StorageNodeConnectionHandler {
             }
             StorageRpcMessageKind::ProofRelease => {
                 match decode_proof_release_request(&frame.payload) {
-                    Ok(request) => self.proof_release_response(route_permit, request),
+                    Ok(request) => {
+                        self.proof_release_response(route_permit, request, frame.request_id)
+                    }
                     Err(error) => encode_storage_rpc_error_response(&StorageRpcErrorResponse {
                         code: StorageRpcErrorCode::PayloadDecode,
                         message: error.to_string(),
@@ -2021,6 +2141,11 @@ impl StorageNodeConnectionHandler {
             StorageRpcMessageKind::StagingStreamPutInstall => {
                 self.staging_stream_put_install_dispatch(session, route_permit, &frame.payload)
             }
+            StorageRpcMessageKind::StagingParkedPutAbortInstall => self
+                .staging_parked_put_abort_install_dispatch(session, route_permit, &frame.payload),
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingParkedPartAbortInstall => self
+                .staging_parked_part_abort_install_dispatch(session, route_permit, &frame.payload),
             StorageRpcMessageKind::StagingDirectPrepare => {
                 self.staging_direct_prepare_dispatch(session, route_permit, &frame.payload)
             }
@@ -2045,6 +2170,55 @@ impl StorageNodeConnectionHandler {
                     route_permit,
                     &frame.payload,
                 ),
+            StorageRpcMessageKind::StagingReportedPartAbortInspect => {
+                self.staging_reported_part_abort_inspect(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingPeeringAbandonmentInspect => {
+                self.staging_peering_abandonment_inspect(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect => self
+                .staging_peering_abandonment_restart_inspect(session, route_permit, &frame.payload),
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingPeeringRetirementInspect => {
+                self.staging_peering_retirement_inspect(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect => {
+                self.staging_peering_receipt_removal_inspect(session, route_permit, &frame.payload)
+            }
+            StorageRpcMessageKind::StagingPeeringSuccessorHandoff => {
+                self.staging_peering_successor_handoff(session, route_permit, &frame.payload)
+            }
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingPeeringAppliedCohort => {
+                self.staging_peering_applied_cohort(session, route_permit, &frame.payload)
+            }
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingPeeringFinalizerPrepare => {
+                self.staging_peering_finalizer_prepare(session, route_permit, &frame.payload)
+            }
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingPeeringFinalizerRelease => {
+                self.staging_peering_finalizer_release(session, route_permit, &frame.payload)
+            }
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingPeeringFinalizerRetire => self
+                .staging_peering_finalizer_retire(
+                    session,
+                    route_permit,
+                    &frame.payload,
+                    request_auth,
+                ),
+            #[cfg(not(test))]
+            StorageRpcMessageKind::StagingPeeringFinalizerRelease
+            | StorageRpcMessageKind::StagingPeeringFinalizerRetire => {
+                encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+                    code: StorageRpcErrorCode::UnsupportedOperation,
+                    message: "Peering finalizer effects are not enabled".to_string(),
+                })
+            }
+            StorageRpcMessageKind::StagingRetiredPartCleanupInspect => {
+                self.staging_retired_part_cleanup_inspect(session, route_permit, &frame.payload)
+            }
             StorageRpcMessageKind::StagingStreamIntroductionInstall => self
                 .staging_stream_introduction_install_dispatch(
                     session,
@@ -3099,6 +3273,7 @@ impl StorageNodeConnectionHandler {
         &self,
         route_permit: &StorageNodeRouteAdmissionPermit,
         request: StorageRpcProofReleaseRequest,
+        _request_id: u64,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
         let route = match self.retained_metadata_command_proof_route(
             route_permit,
@@ -3114,6 +3289,10 @@ impl StorageNodeConnectionHandler {
         let operation_deadline = request
             .operation_deadline
             .map(StorageRpcOperationDeadline::local_deadline);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(fault) = &self.retained_part_intro_reply_fault {
+            fault.observe_release(&self.node, &request, _request_id);
+        }
         let release = match operation_deadline {
             Some(deadline) => route.release_until(deadline),
             None => route.release(),
@@ -7921,7 +8100,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         request: StorageRpcMetadataCommandLogHashRangeRequest,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_log_hash_range_response(session, request);
         }
@@ -7979,7 +8158,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         request: StorageRpcMetadataCommandLogHashRangeRequest,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_log_entry_range_response(session, request);
         }
@@ -8134,7 +8313,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         request: StorageRpcMetadataCommandStateRequest,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_pending_response(session, request);
         }
@@ -8248,7 +8427,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         request: StorageRpcMetadataCommandStateRequest,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_maintenance_response(
                 session,
@@ -8287,7 +8466,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         request: StorageRpcMetadataCommandStateRequest,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_maintenance_response(
                 session,
@@ -8336,7 +8515,7 @@ impl StorageNodeConnectionHandler {
         session: &StorageNodeSession,
         request: StorageRpcMetadataCommandStateRequest,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_maintenance_response(
                 session,

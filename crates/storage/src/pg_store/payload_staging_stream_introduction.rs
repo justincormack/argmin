@@ -36,9 +36,20 @@ pub(in crate::node_runtime::pg_store) use publication::StreamIntroductionTermina
 pub(in crate::node_runtime) use remote::ParkedStreamIntroduction;
 pub(in crate::node_runtime::pg_store) use remote::RemoteStreamIntroductionBinding;
 pub(in crate::node_runtime) use remote::RemoteStreamIntroductionSubmission;
+pub(in crate::node_runtime::pg_store) use remote::{
+    ClosedFirstSegmentRejection, EmptyUploadPartParkFailure, ReleasedEmptyUploadPart,
+    RemoteFirstStreamFileHandoffFailure, RemoteFirstStreamSegmentFailure,
+    RemoteStreamIntroductionWindow,
+};
 pub(in crate::node_runtime) use remote::{
     RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
 };
+pub(in crate::node_runtime::pg_store) use request::AuthorizedRemoteUploadPartIngress;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime::pg_store) use request::RemoteIntroductionRequestFailure;
+pub(in crate::node_runtime) use request::RemoteIntroductionRunError;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use request::StoppedRemoteIntroduction;
 pub(in crate::node_runtime) use request::StreamIntroductionPendingCapture;
 pub(crate) use request::StreamIntroductionRequestCustody;
 pub(in crate::node_runtime) use request::StreamIntroductionRequestFacts;

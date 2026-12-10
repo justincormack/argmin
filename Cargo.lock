@@ -2327,6 +2327,7 @@ dependencies = [
  "server-core",
  "storage",
  "test-util",
+ "tls-provider",
  "tokio",
  "tokio-rustls",
 ]

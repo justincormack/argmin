@@ -4,6 +4,50 @@
 use super::*;
 
 #[test]
+fn complete_retirement_source_cleanup_inspection_frozen_frames() {
+    use crate::tests::frozen_hex_fixture as hex;
+    let kind = StorageRpcMessageKind::StagingRetiredPartCleanupInspect;
+    assert_eq!(StorageRpcMessageKind::from_u16(204).unwrap(), kind);
+    let mut frames = include_str!("testdata/retired_part_cleanup_inspection_rpc_v38_v1.hex")
+        .lines()
+        .map(hex);
+    let request_frame = frames.next().unwrap();
+    let response_frame = frames.next().unwrap();
+    assert!(frames.next().is_none());
+    let request = decode_storage_rpc_frame(&request_frame).unwrap();
+    let response = decode_storage_rpc_frame(&response_frame).unwrap();
+    let decoded = decode_request(&request.payload).unwrap();
+    assert_eq!(decoded.deadline.portable_wall_valid_until_ms, 50_000);
+    let node = decoded.command.node_id;
+    let id = MetadataCommandId::new(
+        decoded.command.epoch,
+        decoded.command.pg_id,
+        MetadataCommandLogIndex::new(11).unwrap(),
+    );
+    let digest = checksum::sha256::digest(decoded.command.command);
+    let payload = encode_request(decoded).unwrap();
+    assert_eq!(
+        encode_storage_rpc_frame(17, kind, &payload).unwrap(),
+        request_frame
+    );
+    validate_storage_rpc_request_frame_payload_limit(&request).unwrap();
+    let reply = decode_storage_rpc_response_payload(&response.payload)
+        .unwrap()
+        .unwrap();
+    decode_confirmation_for(&reply, node, id, digest).unwrap();
+    let encoded = encode_storage_rpc_success_response(&encode_confirmation(Confirmation {
+        node_id: node,
+        id,
+        command_sha256: digest,
+    }));
+    assert_eq!(
+        encode_storage_rpc_frame(17, kind, &encoded).unwrap(),
+        response_frame
+    );
+    assert!(decode_confirmation_for(&reply, NodeId::new(2), id, digest).is_err());
+}
+
+#[test]
 fn complete_retirement_wire_frozen_composites_and_exact_frame_cap() {
     use std::io::Cursor;
     let request = crate::tests::frozen_hex_fixture(include_str!(
@@ -39,13 +83,13 @@ fn complete_retirement_wire_frozen_composites_and_exact_frame_cap() {
     decode_confirmation_for(&response, NodeId::new(4), id, sha).unwrap();
     let kind = StorageRpcMessageKind::MetadataCommandPendingSlotRemove;
     for (payload, frozen) in [
-        (request, include_str!("testdata/complete_retirement_rpc_v37_payload_v1_command_v14_context_v1_request.hex")),
-        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_retirement_rpc_v37_payload_v1_command_v14_context_v1_response.hex")),
+        (request, include_str!("testdata/complete_retirement_rpc_v38_payload_v1_command_v14_context_v1_request.hex")),
+        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_retirement_rpc_v38_payload_v1_command_v14_context_v1_response.hex")),
     ] {
         let frame = crate::tests::frozen_hex_fixture(frozen);
         assert_eq!(encode_storage_rpc_frame(17, kind, &payload).unwrap(), frame);
         assert_eq!(decode_storage_rpc_frame(&frame).unwrap().payload, payload);
-        for version in [36, 38] {
+        for version in [36, 37, 39] {
             let wrong = encode_storage_rpc_frame_with_version_for_test(17, kind, &payload, version);
             assert!(matches!(read_storage_rpc_request_frame_from(&mut Cursor::new(wrong)), Err(StorageRpcStreamError::Frame(StorageRpcFrameError::UnsupportedVersion(_)))));
         }

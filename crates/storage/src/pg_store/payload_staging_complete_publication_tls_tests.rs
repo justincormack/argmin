@@ -76,8 +76,18 @@ pub(super) fn tls_server_at(
         server
     };
     let address = server.tcp_listener_addr_for_test();
+    // A fixture can model a stable advertised address separately from its
+    // ephemeral listener. The execution address is still the actual TLS socket.
+    let advertised = config
+        .socket_path
+        .to_str()
+        .filter(|endpoint| endpoint.starts_with("tcp://"))
+        .map_or_else(
+            || format!("tcp://localhost:{}", address.port()),
+            str::to_owned,
+        );
     let endpoint = StorageRpcClientEndpoint::tcp_with_config(
-        format!("tcp://localhost:{}", address.port()),
+        advertised,
         vec![address],
         "localhost",
         transport::storage_rpc_tls_client_config(Arc::new(roots)).unwrap(),

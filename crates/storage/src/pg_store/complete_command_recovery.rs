@@ -193,6 +193,45 @@ impl PgStore {
         state: &MetadataCommandReplicaState,
         mut work: Option<&mut PrefixValidationWork>,
     ) -> Result<(), StoreError> {
+        self.validate_complete_prefix_storage(node_id, topology, state, work.as_deref_mut())?;
+        if let Some(work) = work.as_deref_mut() {
+            work.check()?;
+            if let Some(len) = self.query_row_cached_optional(
+                "SELECT length(command_bytes) FROM metadata_command_pending_slot",
+                [],
+                "size complete validation pending context",
+                |row| row.get::<_, usize>(0),
+            )? {
+                work.row(len)?;
+            }
+        }
+        if let Some(pending) =
+            self.inspect_complete_pending_in_open_transaction(node_id, topology)?
+        {
+            if pending.id.cluster_epoch() > state.cluster_epoch {
+                return Err(StoreError::MetadataCommandLogConflict {
+                    node_id,
+                    pg_id: self.pg_id,
+                    cluster_epoch: pending.id.cluster_epoch(),
+                    log_index: pending.id.log_index().get(),
+                });
+            }
+        }
+        if let Some(work) = work {
+            work.check()?;
+        }
+        Ok(())
+    }
+
+    // Shared with the primary-local Peering restart reader; callers must
+    // pass the replica state read from the same pinned SQLite snapshot.
+    pub(in crate::node_runtime::pg_store::command_log) fn validate_complete_prefix_storage(
+        &self,
+        node_id: u32,
+        topology: &PgTopology,
+        state: &MetadataCommandReplicaState,
+        mut work: Option<&mut PrefixValidationWork>,
+    ) -> Result<(), StoreError> {
         if let Some(work) = work.as_deref_mut() {
             self.require_complete_retained_evidence_pg_with_work(work)?;
         } else {
@@ -216,29 +255,6 @@ impl PgStore {
                 expected_digest: state.state_digest.value(),
                 actual_digest,
             });
-        }
-        if let Some(work) = work.as_deref_mut() {
-            work.check()?;
-            if let Some(len) = self.query_row_cached_optional(
-                "SELECT length(command_bytes) FROM metadata_command_pending_slot",
-                [],
-                "size complete validation pending context",
-                |row| row.get::<_, usize>(0),
-            )? {
-                work.row(len)?;
-            }
-        }
-        if let Some(pending) =
-            self.inspect_complete_pending_in_open_transaction(node_id, topology)?
-        {
-            if pending.id.cluster_epoch() > state.cluster_epoch {
-                return Err(StoreError::MetadataCommandLogConflict {
-                    node_id,
-                    pg_id: self.pg_id,
-                    cluster_epoch: pending.id.cluster_epoch(),
-                    log_index: pending.id.log_index().get(),
-                });
-            }
         }
         if let Some(work) = work {
             work.check()?;
@@ -323,3 +339,16 @@ impl PgStore {
         });
     }
 }
+
+#[path = "complete_peering_abandonment_source.rs"]
+mod peering_abandonment_source;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use peering_abandonment_source::PeeringFinalizerReleasePermit;
+#[cfg(test)]
+pub(in crate::node_runtime) use peering_abandonment_source::{
+    PeeringReplicaDelivery, PeeringReplicaRemoteAttempt, PeeringRestartResumeError,
+};
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use peering_abandonment_source::{
+    PeeringReplicaFixtureInputs, PeeringReplicaRestartProgress,
+};

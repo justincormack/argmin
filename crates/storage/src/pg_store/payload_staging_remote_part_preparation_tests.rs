@@ -110,6 +110,8 @@ fn staging_remote_part_preparation_receiver_binds_admission_source_cutoffs_witho
             "routes",
             "tombstone",
             "started",
+            "later-tip",
+            "tip-hash",
             "parked-reconnect",
             "parked-expiry",
         ] {
@@ -143,6 +145,9 @@ fn staging_remote_part_preparation_receiver_binds_admission_source_cutoffs_witho
                 };
                 if let Some(sql) = damage {
                     pg.conn.execute_batch(sql).unwrap();
+                }
+                if matches!(case, "later-tip" | "tip-hash") {
+                    abandonment_preparation::damage_source_tip(&pg, f.context.id(), case);
                 }
                 (snapshot(&pg), pg.conn.total_changes())
             };

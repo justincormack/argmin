@@ -7,13 +7,23 @@ use super::*;
 
 #[path = "prepare.rs"]
 mod preparation;
+pub(in crate::node_runtime::pg_store) use preparation::ParkedEmptyUploadPart;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use preparation::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use preparation::TestRetainedUploadPartBody;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use preparation::{BufferedAppendRecovery, RemotePartEofStopped};
+pub(in crate::node_runtime::pg_store) use preparation::{
+    DeclinedPartParkResult, DeclinedPartSnapshotPark,
+};
 pub(in crate::node_runtime) use preparation::{
     StreamAppendInstallation, StreamAppendInstallationObservation, StreamAppendInstallationProof,
     StreamAppendPreparation,
 };
 
-impl AcknowledgedStreamStagingSegment<'_> {
-    fn writer(&self) -> &StreamStagingFileWriter<'_> {
+impl<'route> AcknowledgedStreamStagingSegment<'route> {
+    fn writer(&self) -> &StreamStagingFileWriter<'route> {
         match &self.custody {
             Custody::Embedded(writer) => writer,
             Custody::Remote(writer) => &writer.writer,

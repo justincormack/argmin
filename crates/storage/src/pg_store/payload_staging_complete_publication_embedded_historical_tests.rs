@@ -134,15 +134,24 @@ impl Fixture {
         &mut self,
         pending: Option<PendingMetadataCommandObservation>,
     ) -> ClusterRuntimeMapSnapshot {
+        self.report_with_bucket(pending, None)
+    }
+
+    fn report_with_bucket(
+        &mut self,
+        pending: Option<PendingMetadataCommandObservation>,
+        bucket_pg: Option<PgId>,
+    ) -> ClusterRuntimeMapSnapshot {
         let pg_id = self.context.id().pg_id();
         let node = self.map.node(NodeId::new(4)).unwrap().test_node();
-        heartbeat(
+        heartbeat_with_bucket(
             &mut self.authority,
             &mut self.heartbeat_sequence,
             NodeId::new(4),
             pg_id,
             proof(&node.get_pg(pg_id.get()).unwrap()),
             pending,
+            bucket_pg,
         );
         self.authority
             .snapshot()
@@ -190,6 +199,26 @@ impl Fixture {
         members: &[u32],
         peering_members: Option<(&[u32], bool)>,
         release_route: bool,
+        build: impl FnOnce(&PgStore) -> ContextualCommand,
+    ) -> Self {
+        Self::with_context_builder_in_mode(
+            dir,
+            case,
+            members,
+            peering_members,
+            release_route,
+            false,
+            build,
+        )
+    }
+
+    fn with_context_builder_in_mode(
+        dir: &test_util::TempDir,
+        case: usize,
+        members: &[u32],
+        peering_members: Option<(&[u32], bool)>,
+        release_route: bool,
+        keep_active: bool,
         build: impl FnOnce(&PgStore) -> ContextualCommand,
     ) -> Self {
         let source_epoch = config(case).cluster_epoch;
@@ -273,7 +302,7 @@ impl Fixture {
         // Extra nodes are genuine registered nonmembers. Add them only after
         // retaining the command's Active epoch; their later registration does
         // not change that historical cohort.
-        for id in (0..5).filter(|id| !bootstrap_members.contains(id)) {
+        for id in (0..5).filter(|id| !keep_active && !bootstrap_members.contains(id)) {
             let node_id = NodeId::new(id);
             authority
                 .set_node_membership(node_id, crate::control_plane::NodeMembershipState::Active)
@@ -374,9 +403,11 @@ impl Fixture {
         drop(seed);
         let map = LocalClusterMap::open_frontend_with_configs_and_runtime_map(
             NodeId::new(4),
-            [0, 1, 2, 3, 4].map(|id| {
-                LocalNodeStoreConfig::new(NodeId::new(id), dir.path().join(id.to_string()))
-            }),
+            (0..5)
+                .filter(|id| !keep_active || members.contains(id))
+                .map(|id| {
+                    LocalNodeStoreConfig::new(NodeId::new(id), dir.path().join(id.to_string()))
+                }),
             config.default_ec_shape,
             &active,
         )
@@ -408,10 +439,26 @@ impl Fixture {
             Some(pending),
             release_route.then_some(bucket_pg),
         );
-        if peering_members.is_none() {
+        if keep_active {
+            assert_eq!(
+                authority.snapshot().cluster_epoch(),
+                context.id().cluster_epoch()
+            );
+            for &id in members.iter().filter(|&&id| id != 4) {
+                heartbeat_with_bucket(
+                    &mut authority,
+                    &mut sequence,
+                    NodeId::new(id),
+                    pg_id,
+                    proof,
+                    None,
+                    release_route.then_some(bucket_pg),
+                );
+            }
+        } else if peering_members.is_none() {
             authority.set_pg_state(pg_id, PgState::Peering).unwrap();
         }
-        if release_route {
+        if release_route && !keep_active {
             // The reservation proof belongs to the old Active bucket route. Its
             // replacement has a different primary and must not receive release.
             // Refresh the surviving peers after the object-PG epoch transition;
@@ -434,16 +481,18 @@ impl Fixture {
                 )
                 .unwrap();
         }
-        // Node 4 no longer belongs to the replacement bucket acting set.
-        heartbeat(
+        // In the historical fixture node 4 no longer belongs to the
+        // replacement bucket acting set.
+        heartbeat_with_bucket(
             &mut authority,
             &mut sequence,
             NodeId::new(4),
             pg_id,
             proof,
             Some(pending),
+            (keep_active && release_route).then_some(bucket_pg),
         );
-        if release_route {
+        if release_route && !keep_active {
             // The pending index and retained resources, not merely the
             // object-PG recovery report, pin the exact bucket release routes.
             // Exercise production discovery and the real refresh projection.

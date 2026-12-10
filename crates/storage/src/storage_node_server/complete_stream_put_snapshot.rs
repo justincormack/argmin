@@ -13,11 +13,12 @@ enum StreamPutReadQuery<'a> {
     Contender(Box<RemoteStreamPutSnapshotQuery<'a>>),
     Terminal(Box<RemoteStreamPutPreparationQuery<'a>>),
     Installation(Box<RemoteStreamPutPreparationQuery<'a>>, &'a [u8]),
+    ParkedAbort(Box<RemoteStreamPutSnapshotQuery<'a>>, &'a [u8]),
 }
 impl StreamPutReadQuery<'_> {
     fn snapshot(&self) -> &RemoteStreamPutSnapshotQuery<'_> {
         match self {
-            Self::Snapshot(q) | Self::Contender(q) => q,
+            Self::Snapshot(q) | Self::Contender(q) | Self::ParkedAbort(q, _) => q,
             Self::Terminal(q) | Self::Installation(q, _) => q.snapshot_query(),
         }
     }
@@ -30,6 +31,27 @@ impl StreamPutReadQuery<'_> {
             Self::Snapshot(q) => q.capture_response(pg, authority),
             Self::Contender(q) => q.capture_contender_response(pg, authority),
             Self::Terminal(q) => q.capture_response(pg, authority),
+            Self::ParkedAbort(q, bytes) => {
+                let install = || q.install_parked_put_abort(pg, authority, bytes);
+                #[cfg(test)]
+                let (command, checksum) = authority.test_with_install_expiry(install)?;
+                #[cfg(not(test))]
+                let (command, checksum) = install()?;
+                let route = q.route();
+                let response = crate::storage_rpc::complete_parked_put_abort::encode_response(
+                    bytes,
+                    crate::storage_rpc::complete_applied::BorrowedRequest {
+                        node_id: route.node,
+                        epoch: route.epoch,
+                        pg_id: route.pg,
+                        checksum,
+                        command: &command,
+                    },
+                )
+                .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))?;
+                authority.require_parked_abort_installation(pg, q, bytes)?;
+                Ok(response)
+            }
             Self::Installation(q, bytes) => {
                 #[cfg(test)]
                 {
@@ -79,9 +101,53 @@ pub(in crate::node_runtime) struct RemoteStreamPutSnapshotAuthority<'a, 'wire> {
     binding: StorageNodeMetadataCommandLockBinding,
     preparation: Option<[u8; 32]>,
     installation: Option<[u8; 32]>,
+    parked_abort_installation: Option<[u8; 32]>,
 }
 
 impl RemoteStreamPutSnapshotAuthority<'_, '_> {
+    pub(in crate::node_runtime) fn bind_parked_abort_command(
+        &self,
+        pg: &PgStore,
+        query: &RemoteStreamPutSnapshotQuery<'_>,
+        bytes: &[u8],
+        command: [u8; 32],
+    ) -> Result<(), StoreError> {
+        self.require_parked_abort_installation(pg, query, bytes)?;
+        let retained = &self
+            .session
+            .metadata_command_guards
+            .get(&self.binding.pg_id)
+            .expect("validated held section")
+            .parked_put_abort;
+        let identity = StreamPutPreparationIdentity {
+            preparation: checksum::sha256::digest(bytes),
+            command,
+        };
+        if retained.get().is_some_and(|prior| prior != identity) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "parked PUT abort retry changed request or exact command",
+            });
+        }
+        // Set this before SQL installation, not only after confirmed success.
+        // A post-commit error cannot open a path to replace the command.
+        retained.set(Some(identity));
+        Ok(())
+    }
+
+    pub(in crate::node_runtime) fn require_parked_abort_installation(
+        &self,
+        pg: &PgStore,
+        query: &RemoteStreamPutSnapshotQuery<'_>,
+        bytes: &[u8],
+    ) -> Result<(Instant, crate::types::AdmittedRouteEffectFence), StoreError> {
+        if self.parked_abort_installation != Some(checksum::sha256::digest(bytes)) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "parked PUT abort exact admitted installation request",
+            });
+        }
+        self.bounds(pg, query)
+    }
+
     pub(in crate::node_runtime) fn matches_prepared_command(
         &self,
         preparation: &[u8],
@@ -313,6 +379,27 @@ impl StorageNodeConnectionHandler {
             message: "staging stream PUT terminal installation is not activated".into(),
         })
     }
+    pub(super) fn staging_parked_put_abort_install_dispatch(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
+        #[cfg(test)]
+        if self.complete_log_operations {
+            return self.complete_stream_put_read_response(
+                session,
+                admission,
+                bytes,
+                StorageRpcMessageKind::StagingParkedPutAbortInstall,
+            );
+        }
+        let _ = (session, admission, bytes);
+        encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::UnsupportedOperation,
+            message: "staging parked PUT abort installation is not activated".into(),
+        })
+    }
     pub(super) fn staging_stream_put_prepare_dispatch(
         &self,
         session: &StorageNodeSession,
@@ -385,6 +472,10 @@ impl StorageNodeConnectionHandler {
                     RemoteStreamPutSnapshotQuery::decode(bytes, self.node.pg_topology())
                         .map(|q| StreamPutReadQuery::Snapshot(Box::new(q)))
                 }
+                StorageRpcMessageKind::StagingParkedPutAbortInstall => {
+                    RemoteStreamPutSnapshotQuery::decode(bytes, self.node.pg_topology())
+                        .map(|q| StreamPutReadQuery::ParkedAbort(Box::new(q), bytes))
+                }
                 StorageRpcMessageKind::StagingStreamPutPrepare => {
                     RemoteStreamPutPreparationQuery::decode(bytes, self.node.pg_topology())
                         .map(|q| StreamPutReadQuery::Terminal(Box::new(q)))
@@ -451,6 +542,8 @@ impl StorageNodeConnectionHandler {
                     .then(|| crate::storage_rpc::complete_stream_allocation::digest(bytes)),
                 installation: matches!(request, StreamPutReadQuery::Installation(_, _))
                     .then(|| crate::storage_rpc::complete_stream_allocation::digest(bytes)),
+                parked_abort_installation: matches!(request, StreamPutReadQuery::ParkedAbort(_, _))
+                    .then(|| checksum::sha256::digest(bytes)),
             };
             #[cfg(test)]
             let previous = session

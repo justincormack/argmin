@@ -108,6 +108,85 @@ pub(super) fn observe(pg: &PgStore) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn staging_complete_pending_ordinary_abort_requires_exact_live_and_applied_custody() {
+    use crate::node_runtime::pg_store::CompletePendingRequest;
+    use crate::NodeId;
+    for part in [false, true] {
+        for count in [0, 2] {
+            let dir = test_util::tempdir();
+            let pg = PgStore::open(
+                dir.path(),
+                fixture(multipart_target()).subject.object_pg.get(),
+            )
+            .unwrap();
+            let owner = if part {
+                part::initialize(&pg, count)
+            } else {
+                object::initialize(&pg, StagingTarget::StreamPut, count)
+            };
+            let command = close::command(&pg, &owner);
+            let context = application::ordinary_context(&command, &topology()).unwrap();
+            complete_application::anchor(&pg, context.id());
+            let topology = topology();
+            let request = CompletePendingRequest::new(
+                context.id().pg_id(),
+                context.id().cluster_epoch(),
+                &topology,
+            )
+            .unwrap();
+            let exact = context.encode_command().unwrap();
+            let install_context =
+                ContextualCommand::decode_command(exact.bytes(), exact.checksum_crc64(), &topology)
+                    .unwrap();
+            install(&mut install_context.into_submission(), &pg).unwrap();
+
+            let read = || request.read_stream_introduction_response(&pg, NodeId::new(0));
+            let fail_closed = || {
+                let changes = pg.conn.total_changes();
+                let slot = observe(&pg);
+                request.read_response(&pg, 0).unwrap_or_else(|error| {
+                    panic!("ordinary inspection must still return evidence for {part}/{count}: {error}")
+                });
+                let error = read().unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("requires validated retained subject"),
+                    "{part}/{count}: {error}"
+                );
+                assert_eq!(pg.conn.total_changes(), changes);
+                assert_eq!(observe(&pg), slot);
+            };
+            let installed = observe(&pg);
+            assert_eq!(request.read_response(&pg, 0).unwrap(), read().unwrap());
+            pg.conn
+                .execute_batch(
+                    "UPDATE stream_uploads SET next_segment_vid = next_segment_vid + 100;",
+                )
+                .unwrap();
+            fail_closed();
+            pg.conn
+                .execute_batch(
+                    "UPDATE stream_uploads SET next_segment_vid = next_segment_vid - 100;",
+                )
+                .unwrap();
+            assert_eq!(observe(&pg), installed);
+
+            pg.apply_complete_metadata_command_and_record(0, &exact, &topology)
+                .unwrap();
+            assert_eq!(request.read_response(&pg, 0).unwrap(), read().unwrap());
+            pg.conn
+                .execute_batch(
+                    "INSERT INTO object_generation_reservations
+                     SELECT attempt, bucket, key, payload_generation, 0 FROM payload_staging_owners;",
+                )
+                .unwrap();
+            fail_closed();
+        }
+    }
+}
+
+#[test]
 fn staging_complete_pending_installs_exact_carrier_and_all_indexes_then_reopens() {
     let _clock = test_time_override_guard(2_000);
     for case in 0..7 {

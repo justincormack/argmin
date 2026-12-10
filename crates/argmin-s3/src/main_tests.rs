@@ -666,6 +666,8 @@ mod tests {
             storage_rpc_maintenance_client_auth: None,
             storage_rpc_storage_node_client_auth: None,
             storage_rpc_server_auth: None,
+            peering_receipt_reader: None,
+            peering_finalizer_connectors: None,
             control_plane_state_path: None,
             control_plane_socket_path: None,
             control_plane_clock_recovery_socket_path: None,

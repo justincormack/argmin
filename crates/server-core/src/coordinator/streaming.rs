@@ -202,6 +202,34 @@ impl Coordinator {
         }
     }
 
+    /// Shared coordinator callback for an existing append or a confirmed
+    /// introduction. The storage capability, not the caller, selects the exact
+    /// encryption instance and standard-object or multipart subject.
+    pub(super) fn prepare_stream_segment_payload(
+        &self,
+        context: storage::StreamSegmentEncryptionContext<'_>,
+        sse_customer: Option<&SseCustomerRequest>,
+        data: &[u8],
+    ) -> Result<(Vec<u8>, u64), ServerError> {
+        let encryption = self.resume_write_encryption(context.encryption(), sse_customer, false)?;
+        let logical_size = u64::try_from(data.len()).map_err(|_| ServerError::InternalError {
+            reason: "stream segment length does not fit the encryption subject".to_string(),
+        })?;
+        if !context.matches_encryption_and_length(&encryption.object_encryption(), logical_size) {
+            return Err(ServerError::InternalError {
+                reason: "stream segment subject does not match the write encryption instance or geometry"
+                    .to_string(),
+            });
+        }
+        let payload_crc64 = checksum::crc64::checksum(data);
+        let bytes = encryption.encrypt_authorized_segment(
+            context.subject(),
+            context.segment_index(),
+            data,
+        )?;
+        Ok((bytes, payload_crc64))
+    }
+
     pub(super) fn load_stream_part_write_encryption_on_admitted_multipart_route(
         &self,
         authorization: &storage::AuthorizedStreamPartSegment<'_, '_>,
@@ -412,7 +440,7 @@ impl Coordinator {
         }
     }
 
-    fn emit_stream_segment_layout(
+    pub(super) fn emit_stream_segment_layout(
         target: &StreamUploadTarget,
         bucket: &str,
         key: &str,

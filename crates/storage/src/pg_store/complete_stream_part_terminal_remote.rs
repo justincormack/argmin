@@ -3,6 +3,7 @@
 
 //! Read-only preparation retains both physical custody and an exclusive proof
 //! borrow on every outcome. No detached command, reconnect or renewed cutoff.
+use super::super::super::allocation::{DeclinedPartParkResult, DeclinedPartSnapshotPark};
 use super::*;
 use crate::node_client::CompletePrimarySessionBorrow;
 use crate::storage_rpc::complete_stream_part_prepare as wire;
@@ -31,9 +32,77 @@ impl<'request, 'route> RemoteStreamPartPreparationFailure<'request, 'route> {
     ) -> RemoteStreamPartPreparation<'request, 'route> {
         *self.owner
     }
+
+    pub(in crate::node_runtime::pg_store) fn park_failed_preparation(
+        self,
+        park: DeclinedPartSnapshotPark<'route>,
+    ) -> (DeclinedPartParkResult, Error) {
+        let Self { owner, error } = self;
+        (owner.snapshot.park_declined(park), error)
+    }
 }
 
 impl<'route> PreparedStreamPartSnapshot<'route> {
+    pub(in crate::node_runtime::pg_store) fn require_parked_decision(
+        &self,
+        binding: &crate::cluster::StreamPartFinalizationBinding<'_>,
+        body: (u64, u64),
+        client: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+    ) -> Result<(), Error> {
+        self.require_bound_input(binding, body)?;
+        self.custody
+            .terminal
+            .owner
+            .require_primary(client, session)?;
+        let held = session.borrow_complete_primary(
+            client,
+            self.id().pg_id(),
+            self.id().cluster_epoch(),
+            self.custody.read.deadline(),
+        )?;
+        self.custody.read.require_remote_session(&held)
+    }
+
+    fn require_bound_input(
+        &self,
+        binding: &crate::cluster::StreamPartFinalizationBinding<'_>,
+        (size, crc): (u64, u64),
+    ) -> Result<(), Error> {
+        binding.require_valid()?;
+        let session = &self.captured.snapshot.auth_snapshot.session;
+        let crate::StreamUploadTarget::UploadPart {
+            upload_id,
+            part_number,
+        } = &session.target
+        else {
+            unreachable!("captured part snapshot")
+        };
+        self.require_remote_input(&crate::StreamPartFinalizeInput {
+            session_id: &session.session_id,
+            upload_id,
+            part_number: *part_number,
+            total_size: size,
+            payload_crc64: crc,
+        })?;
+        Ok(binding.require_remote_subject(&self.custody.terminal.owner.route, session)?)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn bind_parked_terminal<'request>(
+        self,
+        binding: crate::cluster::StreamPartFinalizationBinding<'request>,
+        (size, crc): (u64, u64),
+        checksum: Option<crate::ChecksumBytes>,
+    ) -> RemoteStreamPartPreparation<'request, 'route> {
+        RemoteStreamPartPreparation {
+            snapshot: self,
+            binding,
+            size,
+            crc,
+            checksum,
+        }
+    }
+
     pub(super) fn require_remote_input(
         &self,
         input: &crate::StreamPartFinalizeInput<'_>,
@@ -148,8 +217,8 @@ impl<'request, 'route> RemoteStreamPartPreparation<'request, 'route> {
         }
     }
     fn require_valid(&self) -> Result<(), Error> {
-        self.binding.require_valid()?;
-        self.snapshot.custody.require_valid()
+        self.snapshot
+            .require_bound_input(&self.binding, (self.size, self.crc))
     }
     pub(in crate::node_runtime) fn deadline(&self) -> Instant {
         self.snapshot.custody.read.deadline()

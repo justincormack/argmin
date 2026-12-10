@@ -9,6 +9,7 @@ use crate::storage_rpc::complete_stream_allocation as wire;
 pub(in crate::node_runtime) struct RemoteStreamAllocationAttempt<'a, 'route> {
     window: &'a ConfirmedStagingWindow<'route>,
     bytes: Vec<u8>,
+    request_sha256: [u8; 32],
 }
 
 impl<'route> ConfirmedStagingWindow<'route> {
@@ -45,15 +46,19 @@ impl<'route> ConfirmedStagingWindow<'route> {
         request: &PrepareStreamUploadSegmentAppendReq,
         expected: &ExpectedStreamAppendState,
     ) -> Result<AllocatedStreamWindow<'route>, StreamWindowAllocationFailure<'route>> {
+        let mut remote_request_sha256 = None;
         let result = (|| {
             self.require_valid()?;
             self.terminal.owner.require_primary(client, session)?;
             let bytes = self.stream_allocation_bytes(request, expected)?;
+            let request_sha256 = wire::digest(&bytes);
+            remote_request_sha256 = Some(request_sha256);
             session.send_stream_allocation(
                 client,
                 RemoteStreamAllocationAttempt {
                     window: &self,
                     bytes,
+                    request_sha256,
                 },
             )
         })();
@@ -64,7 +69,10 @@ impl<'route> ConfirmedStagingWindow<'route> {
                 expected: expected.clone(),
             }),
             Err(error) => Err(StreamWindowAllocationFailure {
-                window: Box::new(self),
+                custody: Box::new(FailedAllocationCustody {
+                    window: self,
+                    remote_request_sha256,
+                }),
                 error,
             }),
         }
@@ -100,7 +108,7 @@ impl RemoteStreamAllocationAttempt<'_, '_> {
         bytes: &[u8],
     ) -> Result<StreamUploadSegmentRecord, Error> {
         self.require_valid()?;
-        let segment = wire::decode_response(bytes, wire::digest(&self.bytes))
+        let segment = wire::decode_response(bytes, self.request_sha256)
             .map_err(|e| Error::Window(e.to_string()))?;
         let request =
             wire::decode_request(&self.bytes).map_err(|e| Error::Window(e.to_string()))?;

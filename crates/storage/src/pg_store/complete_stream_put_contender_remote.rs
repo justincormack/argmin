@@ -9,6 +9,9 @@ use crate::node_runtime::pg_store::TerminalSlotRetirementObservation;
 
 #[path = "complete_stream_put_request_remote.rs"]
 mod request;
+pub(in crate::node_runtime::pg_store) use request::{
+    RemoteStreamPutRequest, RemoteStreamPutRequestFailure, RemoteStreamPutRequestStep,
+};
 
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamPutAfterContender<'route> {

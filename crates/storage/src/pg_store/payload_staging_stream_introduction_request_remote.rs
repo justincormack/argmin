@@ -15,6 +15,12 @@ use crate::storage_rpc::StorageRpcCreateStreamUploadPrecondition;
 
 #[path = "payload_staging_stream_introduction_remote_contender.rs"]
 mod contender;
+pub(in crate::node_runtime::pg_store) use contender::AuthorizedRemoteUploadPartIngress;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime::pg_store) use contender::RemoteIntroductionRequestFailure;
+pub(in crate::node_runtime) use contender::RemoteIntroductionRunError;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use finish::StoppedRemoteIntroduction;
 #[path = "payload_staging_stream_introduction_remote_finish.rs"]
 mod finish;
 
@@ -107,23 +113,8 @@ impl<'route> CompleteFanoutRoute<'route> {
         RemoteStreamIntroductionContender<'request, 'admission, 'route>,
         StreamIntroductionError,
     > {
-        scope.require_contender_capture()?;
-        scope.introduction_subject_remote(self)?;
-        let (deadline, cutoff) = scope.contender_bounds();
-        let deadline = self.window_confirmation_deadline(client, deadline)?;
-        let (deadline, cutoff) = self.intersect_deadline(deadline, cutoff);
-        let deadline = deadline.min(cutoff.local_deadline());
-        require_contender_cutoff(self, deadline, cutoff)?;
-        scope.begin_contender_attempt()?;
-        let request = CompletePendingRequest::new(self.pg_id(), self.epoch(), self.topology())
-            .map_err(|error| Error::Window(error.to_string()))?;
-        let mut held =
-            session.borrow_complete_primary(client, self.pg_id(), self.epoch(), deadline)?;
-        require_contender_cutoff(self, deadline, cutoff)?;
-        let pending = held.inspect_stream_introduction_pending(client, &request, cutoff)?;
-        scope.introduction_subject_remote(self)?;
-        require_contender_cutoff(self, deadline, cutoff)?;
-        // This is an occupied-slot operation, not fresh preparation authority.
+        let (pending, deadline, cutoff) =
+            self.read_request_stream_introduction_pending(scope, client, session)?;
         let id = pending.id().ok_or_else(|| {
             StreamIntroductionError::Installation(
                 "remote stream introduction contender requires an occupied current slot".into(),
@@ -141,6 +132,40 @@ impl<'route> CompleteFanoutRoute<'route> {
         })
     }
 
+    fn read_request_stream_introduction_pending(
+        &self,
+        scope: &mut crate::cluster::StreamIntroductionScope<'_>,
+        client: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+    ) -> Result<
+        (
+            CompletePendingEvidence,
+            Instant,
+            StorageRpcOperationDeadline,
+        ),
+        StreamIntroductionError,
+    > {
+        scope.require_contender_capture()?;
+        scope.introduction_subject_remote(self)?;
+        let (deadline, cutoff) = scope.contender_bounds();
+        let deadline = self.window_confirmation_deadline(client, deadline)?;
+        let (deadline, cutoff) = self.intersect_deadline(deadline, cutoff);
+        let deadline = deadline.min(cutoff.local_deadline());
+        require_contender_cutoff(self, deadline, cutoff)?;
+        scope.begin_contender_attempt()?;
+        let request = CompletePendingRequest::new(self.pg_id(), self.epoch(), self.topology())
+            .map_err(|error| Error::Window(error.to_string()))?;
+        let mut held =
+            session.borrow_complete_primary(client, self.pg_id(), self.epoch(), deadline)?;
+        require_contender_cutoff(self, deadline, cutoff)?;
+        let pending = held.inspect_stream_introduction_pending(client, &request, cutoff)?;
+        scope.introduction_subject_remote(self)?;
+        require_contender_cutoff(self, deadline, cutoff)?;
+        // The receiver rejects a historical slot rather than projecting it as
+        // empty. Even an empty observation must go through a fresh decision.
+        Ok((pending, deadline, cutoff))
+    }
+
     pub(in crate::node_runtime) fn prepare_request_stream_introduction_remote_if<'request, T, E>(
         &'route self,
         scope: &'request mut crate::cluster::StreamIntroductionScope<'_>,
@@ -155,12 +180,15 @@ impl<'route> CompleteFanoutRoute<'route> {
     > {
         scope.require_contender_capture()?;
         let (request, proof, custody) = scope.introduction_subject_remote(self)?;
-        let prepared = self.prepare_stream_introduction_decision_if(
+        let prepared = self.prepare_stream_introduction_decision_bounded(
             client,
             session,
             (request, cleanup_after),
-            proof,
-            deadline,
+            (proof, scope.authorized_upload()),
+            (
+                deadline,
+                StorageRpcOperationDeadline::from_instant(deadline),
+            ),
             decide,
         )?;
         let (prepared, value) = match prepared {
@@ -186,6 +214,15 @@ impl<'route> CompleteFanoutRoute<'route> {
         deadline: Instant,
     ) -> Result<RemoteRequestStreamIntroduction<'request, 'route>, Error> {
         scope.require_contender_capture()?;
+        crate::cluster::StreamIntroductionScope::require_authorized_upload(
+            scope.authorized_upload(),
+            match &precondition {
+                StorageRpcCreateStreamUploadPrecondition::UploadPart { expected_upload } => {
+                    Some(expected_upload)
+                }
+                _ => None,
+            },
+        )?;
         let (request, proof, custody) = scope.introduction_subject_remote(self)?;
         // Preparation is read-only. A lost/invalid reply closes its parked
         // session, but cannot install a command or take creation-proof custody.

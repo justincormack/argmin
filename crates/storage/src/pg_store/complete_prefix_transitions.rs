@@ -11,6 +11,15 @@ use crate::node_runtime::engine::EmbeddedPublicationAuthority;
 use crate::node_runtime::pg_store::payload_staging::EncodedContextualCommand;
 use crate::node_runtime::server::{CompletePublicationAuthority, CompleteRetirementAuthority};
 
+// Own the exact sidecar SQL here as well as the observer. No caller may
+// preserve a prefix around arbitrary SQL.
+#[path = "complete_exact_shard_ack.rs"]
+mod exact_shard_ack;
+#[path = "metadata/bucket_reservation_acquire.rs"]
+mod reservation_acquire;
+#[path = "metadata/reservation_proof_release.rs"]
+mod reservation_proof_release;
+
 #[cfg(test)]
 thread_local! {
     static LOSE_COMPLETE_INSTALL_CONFIRMATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -76,17 +85,20 @@ pub(in crate::node_runtime::pg_store::command_log) struct PrefixTransition<'pg> 
 
 impl<'pg> PrefixTransition<'pg> {
     fn new(pg: &'pg PgStore, id: MetadataCommandId, topology: &PgTopology) -> Self {
+        Self::take(pg, |entry| {
+            entry.pg_id == id.pg_id().get()
+                && entry.state.cluster_epoch == id.cluster_epoch()
+                && entry.topology == *topology
+        })
+    }
+
+    fn take(pg: &'pg PgStore, matches: impl FnOnce(&ValidatedPrefix) -> bool) -> Self {
         let entry = pg
             .complete_prefix_validation
             .entry
             .borrow_mut()
             .take()
-            .filter(|entry| {
-                entry.pg_id == pg.pg_id
-                    && entry.pg_id == id.pg_id().get()
-                    && entry.state.cluster_epoch == id.cluster_epoch()
-                    && entry.topology == *topology
-            });
+            .filter(|entry| entry.pg_id == pg.pg_id && matches(entry));
         Self {
             pg,
             entry,
@@ -107,6 +119,20 @@ impl<'pg> PrefixTransition<'pg> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn after_exact_sidecar_effect(
+        &mut self,
+        changes_before: u64,
+        expected_changes: u64,
+    ) -> Result<(), StoreError> {
+        if self.pg.conn.total_changes().checked_sub(changes_before) != Some(expected_changes) {
+            // Neither an unexpected trigger effect nor a suppressed write
+            // can carry validation into a new SQLite state.
+            self.entry = None;
+            return Ok(());
+        }
+        self.after_effect()
     }
 
     /// Called inside the existing write transaction, after admission/inspection

@@ -6,7 +6,7 @@
 use super::*;
 
 fn inspection() -> Vec<u8> {
-    let frame = crate::tests::frozen_hex_fixture(include_str!("testdata/stream_file_primary_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"));
+    let frame = crate::tests::frozen_hex_fixture(include_str!("testdata/stream_file_primary_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"));
     decode_storage_rpc_frame(&frame).unwrap().payload
 }
 
@@ -169,18 +169,12 @@ fn complete_stream_append_prepare_distinct_kind_framing_and_admission_cap() {
             StorageRpcMessageKind::StagingStreamAppendPrepare
         );
         assert_eq!(decoded.payload, payload);
-        let digest = checksum::compute_checksum(checksum::ChecksumAlgorithm::Sha256, &frame)
-            .bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        assert_eq!(
-            digest,
-            match name {
-                "request" => "098a4beff69632e084c498b98c7b86a27f29d12449a0ad7e80a930e829dfddcd",
-                "reply" => "0321266c1c5fb51de332f357341004e72f6a46c9082e80f090e80537a7b092f7",
-                _ => unreachable!(),
-            }
+        crate::storage_rpc::frame_predecessor_tests::assert_versioned_frame_pair(
+            name,
+            include_str!("testdata/stream_append_prepare_rpc_v37_payload_v1.hex"),
+            include_str!("testdata/stream_append_prepare_rpc_v38_payload_v1.hex"),
+            StorageRpcMessageKind::StagingStreamAppendPrepare,
+            &payload,
         );
     }
 }

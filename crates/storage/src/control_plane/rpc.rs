@@ -5461,6 +5461,23 @@ fn verify_control_plane_request(
                 None => (payload, None),
             }
         }
+        ControlPlaneRpcKind::PeeringPrimarySelection
+        | ControlPlaneRpcKind::PeeringRetirementAcknowledgement => {
+            let verifier = auth_verifier.ok_or_else(|| {
+                ControlPlaneError::rpc_protocol(
+                    "Peering storage reads require configured storage-node authentication",
+                )
+            })?;
+            let verified = verifier.verify_peering_storage_read_request(kind, &payload, authority_now_ms)?;
+            (
+                verified.payload,
+                Some(ControlPlaneUnixResponseAuth {
+                    credential: verified.response_credential,
+                    target: verified.response_target,
+                    operation: ControlPlaneAuthOperation::RuntimeMapResponse,
+                }),
+            )
+        }
         _ => {
             let auth_payload_operation = if control_plane_auth_payload_has_magic(&payload) {
                 ControlPlaneAuthEnvelope::decode_frame(&payload, CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN)
@@ -5621,6 +5638,16 @@ where
         response_auth,
     } = request;
     let response = match kind {
+        ControlPlaneRpcKind::PeeringPrimarySelection => {
+            return build_peering_selection_response(control_plane, &payload,
+                response_auth.ok_or_else(|| ControlPlaneError::rpc_protocol("missing Peering selection authentication".to_owned()))?,
+                authority_now_ms, response_authority_now_ms);
+        }
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement => {
+            return build_peering_retirement_acknowledgement_response(control_plane, &payload,
+                response_auth.ok_or_else(|| ControlPlaneError::rpc_protocol("missing Peering retirement acknowledgement authentication"))?,
+                authority_now_ms, response_authority_now_ms);
+        }
         ControlPlaneRpcKind::RuntimeMapSnapshot => {
             let reader = PayloadReader::new(&payload);
             reader.finish()?;
@@ -6149,6 +6176,8 @@ enum ControlPlaneRpcKind {
     ServingPgRuntimeMapSnapshot = 17,
     FenceUnavailablePgTransitionRuntimeMap = 18,
     InstallUnavailablePgTransitionRuntimeMap = 19,
+    PeeringPrimarySelection = 20,
+    PeeringRetirementAcknowledgement = 21,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6231,7 +6260,7 @@ fn control_plane_rpc_frame_format_error(
 
 impl ControlPlaneRpcKind {
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::RuntimeMapSnapshot,
         Self::RefreshNodeHeartbeat,
         Self::SetPgActingSet,
@@ -6250,6 +6279,8 @@ impl ControlPlaneRpcKind {
         Self::ServingPgRuntimeMapSnapshot,
         Self::FenceUnavailablePgTransitionRuntimeMap,
         Self::InstallUnavailablePgTransitionRuntimeMap,
+        Self::PeeringPrimarySelection,
+        Self::PeeringRetirementAcknowledgement,
     ];
 
     fn as_u16(self) -> u16 {
@@ -6276,6 +6307,8 @@ impl ControlPlaneRpcKind {
             17 => Ok(Self::ServingPgRuntimeMapSnapshot),
             18 => Ok(Self::FenceUnavailablePgTransitionRuntimeMap),
             19 => Ok(Self::InstallUnavailablePgTransitionRuntimeMap),
+            20 => Ok(Self::PeeringPrimarySelection),
+            21 => Ok(Self::PeeringRetirementAcknowledgement),
             _ => Err(ControlPlaneError::rpc_protocol(format!(
                 "unknown control-plane RPC kind {value}"
             ))),
@@ -6292,7 +6325,9 @@ impl ControlPlaneRpcKind {
             | Self::PendingMetadataCommandRecoveries => {
                 ControlPlaneAuthOperation::FrontendRuntimeMapRead
             }
-            Self::RefreshNodeHeartbeat => ControlPlaneAuthOperation::StorageRuntimeMapRefresh,
+            Self::RefreshNodeHeartbeat
+            | Self::PeeringPrimarySelection
+            | Self::PeeringRetirementAcknowledgement => ControlPlaneAuthOperation::StorageRuntimeMapRefresh,
             Self::SetPgActingSet
             | Self::SetPgActingSetWithMetadataTransfer
             | Self::SetPgActingSetWithMetadataTransferRuntimeMap
@@ -6335,6 +6370,8 @@ impl ControlPlaneRpcKind {
             }
             Self::RuntimeMapSnapshot
             | Self::RefreshNodeHeartbeat
+            | Self::PeeringPrimarySelection
+            | Self::PeeringRetirementAcknowledgement
             | Self::PgRuntimeMapSnapshot
             | Self::RuntimeMapStatus
             | Self::PendingMetadataCommandRecoveries
@@ -6350,6 +6387,8 @@ impl ControlPlaneRpcKind {
         match self {
             Self::RuntimeMapSnapshot => MetricKind::RuntimeMapSnapshot,
             Self::RefreshNodeHeartbeat => MetricKind::RefreshNodeHeartbeat,
+            Self::PeeringPrimarySelection => MetricKind::PeeringPrimarySelection,
+            Self::PeeringRetirementAcknowledgement => MetricKind::PeeringRetirementAcknowledgement,
             Self::SetPgActingSet => MetricKind::SetPgActingSet,
             Self::SetPgActingSetWithMetadataTransfer => {
                 MetricKind::SetPgActingSetWithMetadataTransfer
@@ -7363,7 +7402,11 @@ fn read_control_plane_rpc_frame_with_reservation<R>(
     })?;
     let expected_checksum = reader.read_u64()?;
     reader.finish()?;
-    if payload_len > CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN {
+    let max_payload_len = match kind {
+        ControlPlaneRpcKind::PeeringPrimarySelection | ControlPlaneRpcKind::PeeringRetirementAcknowledgement => PEERING_STORAGE_READ_RPC_ENVELOPE_LIMIT,
+        _ => CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN,
+    };
+    if payload_len > max_payload_len {
         return Err(ControlPlaneError::rpc_protocol(format!(
             "control-plane RPC payload too large: {payload_len}"
         )));
@@ -8844,6 +8887,8 @@ fn control_plane_rpc_metric_kind_code(kind: observability::ControlPlaneRpcMetric
         Kind::RuntimeMapDiagnostics => 15,
         Kind::Unknown => 16,
         Kind::ServingPgRuntimeMapSnapshot => 17,
+        Kind::PeeringPrimarySelection => 18,
+        Kind::PeeringRetirementAcknowledgement => 19,
     }
 }
 
@@ -8869,6 +8914,8 @@ fn read_control_plane_rpc_metric_kind(
         15 => Ok(Kind::RuntimeMapDiagnostics),
         16 => Ok(Kind::Unknown),
         17 => Ok(Kind::ServingPgRuntimeMapSnapshot),
+        18 => Ok(Kind::PeeringPrimarySelection),
+        19 => Ok(Kind::PeeringRetirementAcknowledgement),
         _ => Err(ControlPlaneError::rpc_protocol(format!(
             "invalid control-plane RPC metric kind {code}"
         ))),
@@ -9889,6 +9936,13 @@ fn read_pg_metadata_proof(
         applied_log_hash,
         state_digest,
     })
+}
+
+fn read_exact_pg_metadata_proof(bytes: &[u8]) -> Result<PgMetadataProof, ControlPlaneError> {
+    let mut reader = PayloadReader::new(bytes);
+    let proof = read_pg_metadata_proof(&mut reader)?;
+    reader.finish()?;
+    Ok(proof)
 }
 
 fn write_pg_state(out: &mut Vec<u8>, state: PgState) {

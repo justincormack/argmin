@@ -131,7 +131,15 @@ impl StorageNodeConnectionHandler {
         // Borrow in place: neither an error nor panic can lose prior uncertainty.
         parked
             .install_in_store(&authority, &pg)
-            .map_err(|e| capture_error(e.into()))
+            .map_err(|error| match error {
+                crate::node_runtime::pg_store::StagingWindowConfirmationError::Store(error) => {
+                    store_error_response(error)
+                }
+                error => StorageRpcErrorResponse {
+                    code: StorageRpcErrorCode::MetadataCommandIntegrity,
+                    message: error.to_string(),
+                },
+            })
     }
     pub(in crate::node_runtime::server) fn staging_stream_introduction_install_dispatch(
         &self,
@@ -139,16 +147,19 @@ impl StorageNodeConnectionHandler {
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             let ticket = install_wire::decode(bytes)?;
             let confirmation = install_wire::confirmation(ticket);
             let run = || self.install_parked_stream_introduction(session, admission, ticket);
+            #[cfg(test)]
             let result = if LOSE_COMMIT_CONFIRMATION.with(|s| s.replace(false)) {
                 PgStore::test_with_lost_complete_install_confirmation(run)
             } else {
                 run()
             };
+            #[cfg(not(test))]
+            let result = run();
             return match result {
                 Ok(()) => Ok(encode_storage_rpc_success_response(&confirmation)),
                 Err(error) => encode_storage_rpc_error_response(&error),

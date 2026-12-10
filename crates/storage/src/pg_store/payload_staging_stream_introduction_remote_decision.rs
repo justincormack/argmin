@@ -24,7 +24,7 @@ impl<'a> CompleteFanoutRoute<'a> {
             client,
             session,
             inputs,
-            proof,
+            (proof, None),
             (
                 deadline,
                 StorageRpcOperationDeadline::from_instant(deadline),
@@ -41,7 +41,10 @@ impl<'a> CompleteFanoutRoute<'a> {
         client: &'a UnixStorageNodeClient,
         session: &'a UnixStorageNodeMetadataCommandSession,
         inputs: (&CreateStreamUploadReq, Option<u64>),
-        proof: &BucketWriteReservationProof,
+        (proof, authorized_upload): (
+            &BucketWriteReservationProof,
+            Option<&crate::MultipartUploadRecord>,
+        ),
         (deadline, cutoff): (Instant, StorageRpcOperationDeadline),
         decide: impl FnOnce(StreamIntroductionRequestSnapshot<'_>) -> Result<T, E>,
     ) -> Result<Result<(RemoteStreamIntroductionPreparation<'a>, T), E>, StreamIntroductionError>
@@ -85,6 +88,13 @@ impl<'a> CompleteFanoutRoute<'a> {
         let decoded = encoded
             .decode_response(reply.bytes())
             .map_err(|e| invalid(e.to_string()))?;
+        crate::cluster::StreamIntroductionScope::require_authorized_upload(
+            authorized_upload,
+            match &decoded.snapshot {
+                decision_wire::Snapshot::UploadPart(upload) => Some(upload),
+                decision_wire::Snapshot::PutObject(_) => None,
+            },
+        )?;
         let request = wire::Request {
             route: input.route,
             logical: input.logical,
@@ -98,9 +108,9 @@ impl<'a> CompleteFanoutRoute<'a> {
             self.topology(),
         )
         .map_err(|e| invalid(e.to_string()))?;
-        context
-            .require_remote_stream_introduction(
-                &request,
+        let first_append = context
+            .capture_remote_first_append(
+                request,
                 decoded.prepared.cutoff.portable_wall_valid_until_ms,
             )
             .map_err(|e| invalid(e.to_string()))?;
@@ -112,6 +122,11 @@ impl<'a> CompleteFanoutRoute<'a> {
         {
             return Err(invalid("noncanonical stream introduction decision reply".into()).into());
         }
+        let recovery = RemoteIntroductionRecoveryIdentity {
+            id: context.id(),
+            sha256: decoded.prepared.command_sha256,
+            proof: proof.clone(),
+        };
         drop(canonical);
         let cutoff = decoded.prepared.cutoff;
         let deadline = deadline.min(cutoff.local_deadline());
@@ -161,6 +176,8 @@ impl<'a> CompleteFanoutRoute<'a> {
                     response,
                     deadline,
                     cutoff,
+                    first_append,
+                    recovery,
                 },
             },
             value,

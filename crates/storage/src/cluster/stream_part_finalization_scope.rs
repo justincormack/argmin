@@ -18,12 +18,103 @@ pub(crate) struct StreamPartFinalizationScope<'route, 'admission> {
     custody: crate::node_runtime::StreamPartRequestCustody,
 }
 
+pub(crate) enum StreamPartScopeExit<T> {
+    Finished(T),
+    ReleaseUnconfirmed(T, Box<UnconfirmedStreamPartRelease>),
+}
+
+/// The outer error always precedes the object-PG action. It does not always
+/// precede an effect on the bucket PG.
+pub(crate) enum StreamPartScopeEntryFailure {
+    NotAttempted(BucketSnapshotLoadError),
+    Acquire(
+        BucketSnapshotLoadError,
+        Box<BucketReservationAcquireAttempt>,
+    ),
+    AfterAcquire(
+        BucketSnapshotLoadError,
+        Box<BucketReservationAcquireAttempt>,
+    ),
+}
+
+pub(crate) enum StreamPartAcquisitionOutcome {
+    NotAcquired(BucketSnapshotLoadError),
+    Unconfirmed {
+        attempt: Box<BucketReservationAcquireAttempt>,
+        error: BucketSnapshotLoadError,
+    },
+}
+
+impl StreamPartScopeEntryFailure {
+    fn into_error(self) -> BucketSnapshotLoadError {
+        match self {
+            Self::NotAttempted(error) | Self::Acquire(error, _) | Self::AfterAcquire(error, _) => {
+                error
+            }
+        }
+    }
+
+    pub(crate) fn into_acquisition_outcome(self) -> StreamPartAcquisitionOutcome {
+        use StreamPartAcquisitionOutcome as Outcome;
+        match self {
+            Self::NotAttempted(error) => Outcome::NotAcquired(error),
+            // These are explicit acquire outcomes, not inferred from wire
+            // error codes. A transport or decode error could hide a commit.
+            Self::Acquire(
+                error @ BucketSnapshotLoadError::Metadata(
+                    MetadataError::BucketWriteDraining | MetadataError::BucketNotFound { .. },
+                ),
+                _,
+            ) => Outcome::NotAcquired(error),
+            Self::Acquire(error, attempt) | Self::AfterAcquire(error, attempt) => {
+                Outcome::Unconfirmed { attempt, error }
+            }
+        }
+    }
+}
+
+/// The only effect is retrying the exact, authoritatively unaccepted proof
+/// release. A transport error does not establish whether the row is present.
+#[must_use = "an unconfirmed release can only reconcile the original proof"]
+pub(crate) struct UnconfirmedStreamPartRelease {
+    cluster: Arc<StorageCluster>,
+    proof: BucketWriteReservationProof,
+    error: BucketSnapshotLoadError,
+}
+
+impl UnconfirmedStreamPartRelease {
+    pub(crate) fn into_error(self: Box<Self>) -> BucketSnapshotLoadError {
+        self.error
+    }
+
+    pub(crate) fn error(&self) -> &BucketSnapshotLoadError {
+        &self.error
+    }
+
+    pub(crate) fn reconcile(mut self: Box<Self>) -> Result<(), Box<Self>> {
+        match self.cluster.release_bucket_write_reservation_proof_until(
+            &self.proof,
+            Instant::now() + BUCKET_WRITE_DRAIN_RETRY_BUDGET,
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.error = error;
+                Err(self)
+            }
+        }
+    }
+}
+
 /// Exclusive borrow, not an independently releasable reservation. A prepared
 /// command cannot outlive the callback's reservation owner.
 pub(crate) struct StreamPartFinalizationBinding<'scope> {
     proof: &'scope mut BucketWriteReservationProof,
     fence: AdmittedRouteEffectFence,
     custody: &'scope crate::node_runtime::StreamPartRequestCustody,
+    admission: &'scope StorageClusterRouteAdmission,
+    upload: &'scope UploadId,
+    session: &'scope SessionId,
+    part: u32,
 }
 
 impl StreamPartFinalizationBinding<'_> {
@@ -32,6 +123,36 @@ impl StreamPartFinalizationBinding<'_> {
     }
     pub(crate) fn require_valid(&self) -> Result<(), StoreError> {
         self.fence.require_valid_for(self.proof.cluster_epoch)
+    }
+    pub(crate) fn require_remote_subject(
+        &self,
+        route: &CompleteFanoutRoute<'_>,
+        session: &StreamUploadRecord,
+    ) -> Result<(), StoreError> {
+        if self.proof.bucket != session.bucket
+            || self.proof.target_context.as_deref() != Some(session.key.as_str())
+            || self.proof.bucket_incarnation_generation != session.bucket_incarnation_generation
+            || self.session != &session.session_id
+            || !matches!(&session.target, StreamUploadTarget::UploadPart { upload_id, part_number }
+                if upload_id == self.upload && *part_number == self.part)
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "UploadPart finalization reservation target",
+            });
+        }
+        let epoch = self.proof.cluster_epoch;
+        let pg = self
+            .admission
+            .cluster
+            .object_metadata_pg(&session.bucket, &session.key)
+            .pg_id();
+        let primary = self
+            .admission
+            .cluster
+            .local_map
+            .metadata_pg_primary_node(epoch, pg)?
+            .node_id();
+        route.require_current_admission(self.admission, pg, epoch, primary)
     }
     pub(crate) fn custody(&self) -> &crate::node_runtime::StreamPartRequestCustody {
         self.custody
@@ -47,16 +168,52 @@ impl ActiveMultipartObjectRoute<'_> {
         input: &crate::StreamPartFinalizeInput<'_>,
         action: impl FnOnce(&mut StreamPartFinalizationScope<'_, '_>) -> Result<T, E>,
     ) -> Result<Result<T, E>, BucketSnapshotLoadError> {
-        self.admission.require_valid_now_raw()?;
-        let fence = self.effect_route().effect_fence;
+        match self
+            .with_stream_part_finalization_scope_under(
+                input,
+                self.effect_route().effect_fence,
+                action,
+            )
+            .map_err(StreamPartScopeEntryFailure::into_error)?
+        {
+            StreamPartScopeExit::Finished(result) => Ok(result),
+            StreamPartScopeExit::ReleaseUnconfirmed(_, release) => Err(release.into_error()),
+        }
+    }
+
+    pub(crate) fn with_stream_part_finalization_scope_under<T>(
+        &self,
+        input: &crate::StreamPartFinalizeInput<'_>,
+        cutoff: AdmittedRouteEffectFence,
+        action: impl FnOnce(&mut StreamPartFinalizationScope<'_, '_>) -> T,
+    ) -> Result<StreamPartScopeExit<T>, StreamPartScopeEntryFailure> {
+        let not_attempted =
+            |error: StoreError| StreamPartScopeEntryFailure::NotAttempted(error.into());
+        self.admission
+            .require_valid_now_raw()
+            .map_err(not_attempted)?;
+        let fence = self
+            .effect_route()
+            .effect_fence
+            .intersect(cutoff)
+            .map_err(not_attempted)?;
+        fence
+            .require_valid_for(self.admission.cluster.operation_epoch())
+            .map_err(not_attempted)?;
         let reservation = self
             .admission
             .cluster
-            .acquire_durable_bucket_write_reservation_with_effect_fence(
+            .acquire_bucket_write_reservation_observed(
                 &self.bucket,
                 UPLOAD_PART_STREAM_FINALIZE_BUCKET_WRITE_OPERATION_KIND,
                 Some(self.key.as_str()),
                 Some(fence),
+            )
+            .map_err(
+                |BucketReservationAcquireFailure { error, attempt }| match attempt {
+                    Some(attempt) => StreamPartScopeEntryFailure::Acquire(error, attempt),
+                    None => StreamPartScopeEntryFailure::NotAttempted(error),
+                },
             )?;
         let mut scope = StreamPartFinalizationScope {
             route: self,
@@ -68,14 +225,30 @@ impl ActiveMultipartObjectRoute<'_> {
             release_attempted: false,
             custody: Default::default(),
         };
-        let result = (|| {
-            scope.require_valid()?;
-            Ok(action(&mut scope))
-        })();
-        // Cleanup failure takes precedence. Do not hide it behind a preparation
-        // rejection, and do not retry invisibly from Drop after a failed release.
-        scope.release()?;
-        result
+        let result = scope
+            .require_valid()
+            .map(|()| action(&mut scope))
+            .map_err(BucketSnapshotLoadError::from);
+        let after_acquire = |error| {
+            StreamPartScopeEntryFailure::AfterAcquire(
+                error,
+                Box::new(reservation.acquisition_attempt()),
+            )
+        };
+        match (scope.release(), result) {
+            (Ok(()), result) => result
+                .map(StreamPartScopeExit::Finished)
+                .map_err(after_acquire),
+            (Err(error), Err(_)) => Err(after_acquire(error)),
+            (Err(error), Ok(result)) => Ok(StreamPartScopeExit::ReleaseUnconfirmed(
+                result,
+                Box::new(UnconfirmedStreamPartRelease {
+                    cluster: Arc::clone(&self.admission.cluster),
+                    proof: scope.proof.clone(),
+                    error,
+                }),
+            )),
+        }
     }
 }
 
@@ -99,6 +272,10 @@ impl StreamPartFinalizationScope<'_, '_> {
             proof: &mut self.proof,
             fence: self.fence,
             custody: &self.custody,
+            admission,
+            upload: &self.upload,
+            session: &self.session,
+            part: self.part,
         })
     }
 
@@ -127,6 +304,10 @@ impl StreamPartFinalizationScope<'_, '_> {
             proof: &mut self.proof,
             fence: self.fence,
             custody: &self.custody,
+            admission,
+            upload: &self.upload,
+            session: &self.session,
+            part: self.part,
         })
     }
 

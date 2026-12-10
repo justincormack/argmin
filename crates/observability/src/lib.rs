@@ -392,10 +392,12 @@ pub enum ControlPlaneRpcMetricKind {
     ServingPgRuntimeMapSnapshot,
     #[default]
     Unknown,
+    PeeringPrimarySelection,
+    PeeringRetirementAcknowledgement,
 }
 
 impl ControlPlaneRpcMetricKind {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::RuntimeMapSnapshot,
         Self::RefreshNodeHeartbeat,
         Self::SetPgActingSet,
@@ -413,6 +415,8 @@ impl ControlPlaneRpcMetricKind {
         Self::RuntimeMapDiagnostics,
         Self::ServingPgRuntimeMapSnapshot,
         Self::Unknown,
+        Self::PeeringPrimarySelection,
+        Self::PeeringRetirementAcknowledgement,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -441,6 +445,8 @@ impl ControlPlaneRpcMetricKind {
             Self::RuntimeMapDiagnostics => "runtime_map_diagnostics",
             Self::ServingPgRuntimeMapSnapshot => "serving_pg_runtime_map_snapshot",
             Self::Unknown => "unknown",
+            Self::PeeringPrimarySelection => "peering_primary_selection",
+            Self::PeeringRetirementAcknowledgement => "peering_retirement_acknowledgement",
         }
     }
 

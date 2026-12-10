@@ -2680,6 +2680,16 @@ impl<S: ControlPlaneStore> SingleAuthorityControlPlane<S> {
         &mut self,
         mut command: ControlPlaneCommand,
     ) -> Result<AppliedControlPlaneCommand, ControlPlaneError> {
+        if matches!(command, ControlPlaneCommand::RetirePeeringMarkerAuthorization(_)) {
+            return Err(ControlPlaneError::PeeringRetirementRejected {
+                reason: "Peering marker authorization retirement requires admitted Raft submission".into(),
+            });
+        }
+        if matches!(command, ControlPlaneCommand::PrunePeeringRetirement(_)) {
+            return Err(ControlPlaneError::PeeringRetirementRejected {
+                reason: "Peering receipt prune requires admitted Raft submission".into(),
+            });
+        }
         self.store.ensure_healthy()?;
         self.promote_volatile_heartbeat_leases_if_needed()?;
         command = self
@@ -3565,6 +3575,14 @@ impl<S: ControlPlaneStore> ControlPlaneHeartbeatRuntimeMapSource
 }
 
 impl<S: ControlPlaneStore> ControlPlaneRuntimeMapSource for SingleAuthorityControlPlane<S> {
+    fn prepare_peering_primary_selection(
+        &self,
+        request: PeeringPrimarySelectionIssue,
+    ) -> Result<PreparedPeeringPrimarySelection, ControlPlaneError> {
+        self.store.ensure_healthy()?;
+        request.prepare(&self.snapshot)
+    }
+
     fn runtime_map_snapshot(
         &self,
         authority_now_ms: u64,

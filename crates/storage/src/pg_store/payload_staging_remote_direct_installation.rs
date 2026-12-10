@@ -17,6 +17,7 @@ pub(in crate::node_runtime::pg_store) enum DirectInstallationCheck<'a, 'b> {
     StreamPart(&'a crate::node_runtime::pg_store::StreamPartTerminalInstallationProof<'a, 'b>),
     RemoteStreamPut(&'a super::super::RemoteStreamPutInstallation<'a, 'b>),
     RemoteStreamPart(&'a super::super::RemoteStreamPartInstallation<'a, 'b>),
+    ParkedStreamAbort(&'a super::super::ParkedStreamAbortInstallation<'a, 'b>),
 }
 
 pub(in crate::node_runtime::pg_store) struct RemoteDirectInstallation<'a, 'wire> {

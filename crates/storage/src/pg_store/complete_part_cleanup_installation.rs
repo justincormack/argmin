@@ -180,12 +180,7 @@ impl Replacement<'_, '_> {
                 require_effect()?;
             } else {
                 if current.bytes() != source.bytes()
-                    || pending.observation.publication_started
-                    || !matches!(
-                        pending.observation.terminal,
-                        MetadataCommandStartupDisposition::Abandoned { .. }
-                    )
-                    || pg.metadata_command_replica_state()? != self.prefix
+                    || pending.require_abandoned_source_tip(pg, node)? != self.prefix
                     || cleanup.inspect_terminal_in_open_transaction(pg, node)?
                         != MetadataCommandStartupDisposition::Absent
                 {
@@ -222,6 +217,7 @@ impl Replacement<'_, '_> {
                 ).map_err(|e| database("prepare abandoned part pending replacement", e))?;
                 #[cfg(test)]
                 hook("before-effect")?;
+                pg.require_unpinned_peering_retirement_history()?;
                 require_effect()?;
                 let changed = update
                     .execute(params![

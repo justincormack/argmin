@@ -11,9 +11,10 @@ thread_local! {
     static LIMITS: std::cell::Cell<Option<(usize, usize, usize)>> = const { std::cell::Cell::new(None) };
     static BEFORE_ENTRY: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     static EXPIRE_DEADLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_HISTORICAL_LINK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(super) struct PrefixValidationWork {
+pub(in crate::node_runtime::pg_store) struct PrefixValidationWork {
     deadline: Instant,
     fence: AdmittedRouteEffectFence,
     entries: usize,
@@ -89,10 +90,38 @@ impl PrefixValidationWork {
                 })?;
         self.row(bytes)
     }
+    pub(super) fn historical_link(&self) -> Result<(), StoreError> {
+        #[cfg(test)]
+        BEFORE_HISTORICAL_LINK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        // The sizing pass already charged this evidence. Recheck its
+        // deadline before reading and verifying each link.
+        self.check()
+    }
 }
 
 #[cfg(test)]
 impl PgStore {
+    pub(in crate::node_runtime::pg_store) fn test_before_historical_validation_link<R>(
+        hook: impl FnMut() + 'static,
+        action: impl FnOnce() -> R,
+    ) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BEFORE_HISTORICAL_LINK.with(|slot| slot.borrow_mut().take());
+                EXPIRE_DEADLINE.with(|slot| slot.set(false));
+            }
+        }
+        BEFORE_HISTORICAL_LINK
+            .with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
+        let _reset = Reset;
+        action()
+    }
+
     pub(in crate::node_runtime::pg_store) fn test_expire_prefix_validation_deadline() {
         EXPIRE_DEADLINE.with(|slot| slot.set(true));
     }

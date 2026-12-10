@@ -471,6 +471,18 @@ enum StorageNodeRouteAdmissionClass {
 }
 
 impl StorageNodeRouteAdmissionGate {
+    fn try_acquire_active(&self) -> Option<StorageNodeRouteAdmissionPermit> {
+        let mut state = self.inner.state.try_lock().ok()?;
+        if state.transition != StorageNodeRouteTransitionState::Open {
+            return None;
+        }
+        state.active_frames += 1;
+        Some(StorageNodeRouteAdmissionPermit {
+            gate: self.clone(),
+            class: StorageNodeRouteAdmissionClass::Active,
+        })
+    }
+
     fn acquire(&self, class: StorageNodeRouteAdmissionClass) -> StorageNodeRouteAdmissionPermit {
         let mut state = self
             .inner

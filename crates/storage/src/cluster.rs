@@ -146,7 +146,9 @@ pub(crate) use complete_publication_route::{
 
 #[allow(dead_code)] // Candidate fanout; live publisher selection remains gated.
 mod complete_fanout_route;
-pub(crate) use complete_fanout_route::{CompleteFanoutRoute, DirectPutTerminalWork};
+pub(crate) use complete_fanout_route::{
+    CompleteFanoutRoute, DirectPutTerminalWork, ParkedAppendRouteIdentity,
+};
 
 include!("cluster/core.rs");
 
@@ -157,12 +159,14 @@ include!("cluster/operation_routes.rs");
 #[allow(dead_code)] // Candidate UploadPart preparation; no live publisher switch.
 mod stream_part_finalization_scope;
 pub(crate) use stream_part_finalization_scope::{
-    StreamPartFinalizationBinding, StreamPartFinalizationScope,
+    StreamPartAcquisitionOutcome, StreamPartFinalizationBinding, StreamPartFinalizationScope,
+    StreamPartScopeExit, UnconfirmedStreamPartRelease,
 };
 
 #[allow(dead_code)] // Candidate creation custody; no live publisher switch.
 mod stream_introduction_scope;
 pub(crate) use stream_introduction_scope::StreamIntroductionScope;
+pub(crate) use stream_introduction_scope::StreamIntroductionScopeExit;
 
 include!("cluster/runtime_map.rs");
 

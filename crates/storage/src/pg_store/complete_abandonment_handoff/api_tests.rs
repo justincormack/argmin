@@ -10,6 +10,9 @@ fn staging_abandonment_handoff_api_is_consuming_opaque_and_not_cleanup_authority
         .join("src/pg_store/complete_abandonment_handoff.rs");
     let fixture = include_str!("api_fixture.rs").replace("OWNER_PATH", owner.to_str().unwrap());
     for (name, probe, diagnostic) in [
+        ("peering-preflight", "let mut preflight = complete.nominate_part_preflight(nomination).unwrap_or_else(|_| panic!()); let _ = preflight.inspect_all(current);", None),
+        ("peering-preflight-detach", "let preflight = complete.nominate_part_preflight(nomination).unwrap_or_else(|_| panic!()); let _ = preflight.source;", Some("E0616")),
+        ("peering-preflight-install", "let preflight = complete.nominate_part_preflight(nomination).unwrap_or_else(|_| panic!()); let _ = preflight.install();", Some("E0599")),
         ("remote-terminal-effects", "let mut terminal = remote.into_terminal().unwrap_or_else(|_| panic!()); let _ = terminal.release_retained_finalizer_reservation(); let _ = terminal.retire(); let _ = (terminal.retained_finalizer_reservation_observation(), terminal.slot_retirement_observation());", None),
         ("remote-terminal-release-renew", "let mut terminal = remote.into_terminal().unwrap_or_else(|_| panic!()); let _ = terminal.release_retained_finalizer_reservation(Instant::now());", Some("E0061")),
         ("remote-terminal-retire-reconnect", "let mut terminal = remote.into_terminal().unwrap_or_else(|_| panic!()); let _ = terminal.retire(session);", Some("E0061")),

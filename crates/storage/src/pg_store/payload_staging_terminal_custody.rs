@@ -67,6 +67,7 @@ impl ContextualCommand {
                 pg,
                 node_id,
                 candidate.bind(&self.topology)?,
+                None,
             )?;
         snapshot.finish()?;
         Ok(AbandonedPartCustodyObservation {

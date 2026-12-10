@@ -266,6 +266,8 @@ impl fmt::Debug for PreparedControlPlaneRaftAuthority<'_> {
 /// cannot replace any member of its durability/publication lifecycle.
 #[must_use = "dropping the service detaches its authority worker threads"]
 pub struct ControlPlaneRaftAuthorityService {
+    peering_retirement_worker:
+        Option<crate::control_plane_raft_host::PeeringRetirementAuthorityWorker>,
     host: ControlPlaneRaftAuthorityHost,
     _checkpoint_monitor: ControlPlaneRaftCheckpointMonitor,
     _peer_server_loops: Option<ControlPlaneRaftPeerServerLoops>,
@@ -311,6 +313,16 @@ impl fmt::Debug for ControlPlaneRaftAuthorityService {
 }
 
 impl ControlPlaneRaftAuthorityService {
+    /// Start retirement and advisory restart discovery only if the
+    /// authority's dedicated reader was provisioned.
+    /// Call after publishing the ordinary control-plane service listeners.
+    pub fn start_peering_retirement_worker(&mut self) -> Result<(), ControlPlaneError> {
+        if self.peering_retirement_worker.is_none() {
+            self.peering_retirement_worker = self.host.spawn_peering_retirement_worker()?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn host(&self) -> &ControlPlaneRaftAuthorityHost {
         &self.host
@@ -670,6 +682,7 @@ impl PreparedControlPlaneRaftAuthority<'_> {
         let host = prepared_host.finish_startup()?;
         startup_failure_guard.disarm();
         Ok(ControlPlaneRaftAuthorityService {
+            peering_retirement_worker: None,
             host,
             _checkpoint_monitor: checkpoint_monitor,
             _peer_server_loops: peer_server_loops,

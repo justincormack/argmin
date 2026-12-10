@@ -14,7 +14,7 @@ thread_local! {
     static BEFORE_FINISH: RefCell<Option<FinishHook>> = const { RefCell::new(None) };
 }
 
-pub(super) fn before_finish(pg: &PgStore) -> Result<(), StoreError> {
+pub(in crate::node_runtime::pg_store) fn before_finish(pg: &PgStore) -> Result<(), StoreError> {
     let hook = BEFORE_FINISH.with(|slot| slot.borrow_mut().take());
     hook.map_or(Ok(()), |hook| hook(pg))
 }

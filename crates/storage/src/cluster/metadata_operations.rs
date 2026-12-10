@@ -6562,6 +6562,19 @@ impl StorageCluster {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn test_install_stream_put_creation_reply_loss(
+        &self,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> StreamPutCreationReplyTestHookGuard {
+        let mut hooks = self.test_hooks.lock().unwrap();
+        assert!(hooks.lose_stream_put_creation_reply.is_none());
+        hooks.lose_stream_put_creation_reply = Some(hits);
+        StreamPutCreationReplyTestHookGuard {
+            hooks: Arc::clone(&self.test_hooks),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn test_install_before_retained_stream_abort_hook(
         &self,
         hook: RetainedStreamAbortHook,

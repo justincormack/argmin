@@ -15,6 +15,10 @@ mod remote;
 #[path = "complete_stream_part_terminal.rs"]
 mod terminal;
 pub(crate) use terminal::StreamPartRequestCustody;
+pub(in crate::node_runtime::pg_store) use terminal::{
+    RemoteStreamPartFinishError, RemoteStreamPartFinishFailure, RemoteStreamPartPreparationFailure,
+    RequestStreamPartTerminal,
+};
 pub(in crate::node_runtime) use terminal::{
     RemoteStreamPartPreparation, StreamPartTerminalPreparation,
 };
@@ -44,6 +48,9 @@ pub(in crate::node_runtime) struct StreamPartSnapshotFailure<'route> {
 }
 
 impl<'route> StreamPartSnapshotFailure<'route> {
+    pub(super) fn into_parts(self) -> (ConfirmedStagingWindow<'route>, Error) {
+        (*self.custody, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error
     }
@@ -94,6 +101,13 @@ impl PreparedStreamPartSnapshot<'_> {
     pub(in crate::node_runtime) fn logical(&self) -> &crate::StreamPartFinalizeSnapshot {
         &self.captured.logical
     }
+    pub(in crate::node_runtime::pg_store) fn has_empty_manifest(&self) -> bool {
+        self.captured
+            .snapshot
+            .auth_snapshot
+            .staging_segments
+            .is_empty()
+    }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_snapshot(
         &self,
@@ -108,6 +122,15 @@ impl PreparedStreamPartSnapshot<'_> {
             self.custody.read.deadline(),
             self.custody.installation_observation(),
         )
+    }
+}
+
+impl<'route> PreparedStreamPartSnapshot<'route> {
+    pub(super) fn park_declined(
+        self,
+        park: super::allocation::DeclinedPartSnapshotPark<'route>,
+    ) -> super::allocation::DeclinedPartParkResult {
+        park.park_window(self.custody)
     }
 }
 

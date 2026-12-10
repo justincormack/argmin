@@ -26,6 +26,53 @@ impl CompleteLogRead {
 }
 
 impl UnixStorageNodeClient {
+    /// Independent, one-shot read of the exact designated witness range.
+    /// The receiver validates the role and takes its own bounded PG section.
+    pub(in crate::node_runtime) fn inspect_window_witness_log(
+        &self,
+        mut request: crate::storage_rpc::complete_held_log::Request,
+        deadline: Instant,
+    ) -> Result<CompleteLogPage, StoreError> {
+        use crate::storage_rpc::{
+            complete_held_log as wire, complete_settled_prefix as route_wire,
+        };
+        const OPERATION: &str = "inspect witness retained log";
+        let topology =
+            self.complete_log_read_topology(request.route.pg, request.route.epoch, OPERATION)?;
+        if request.route.node != self.node_id
+            || request.route.epoch != self.cluster_epoch
+            || request.route.topology != route_wire::topology_digest(topology)
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: OPERATION,
+            });
+        }
+        let invalid = |error: crate::storage_rpc::StorageRpcPayloadError| {
+            self.rpc_payload_error(OPERATION, error.to_string())
+        };
+        let scope = CompleteLogRangeRequest::new(
+            request.route.pg,
+            request.route.epoch,
+            request.first,
+            request.last,
+            topology,
+        )
+        .map_err(invalid)?;
+        let deadline = request.bind_deadline(deadline);
+        require_metadata_command_operation_deadline(deadline)?;
+        let response = self.rpc_request_until(
+            StorageRpcMessageKind::MetadataCommandReplicaState,
+            wire::encode_request_for(wire::Reader::Witness, request),
+            deadline,
+        )?;
+        require_metadata_command_operation_deadline(deadline)?;
+        let body = wire::decode_response_for(wire::Reader::Witness, request, &response)
+            .map_err(invalid)?;
+        let page = scope.decode_exact_page(body).map_err(invalid)?;
+        require_metadata_command_operation_deadline(deadline)?;
+        Ok(page)
+    }
+
     pub(in crate::node_runtime) fn complete_metadata_log_page_until(
         &self,
         pg_id: PgId,

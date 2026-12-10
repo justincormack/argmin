@@ -14,9 +14,49 @@ use crate::metadata_command::{
 };
 use crate::types::{BucketName, ObjectKey, PgId, SessionId};
 
+pub(crate) use clients::AuthenticatedPeeringAbandonmentRestart;
+pub(crate) use clients::AuthenticatedPeeringReceiptRemoval;
+pub(crate) use clients::AuthenticatedPeeringRetirement;
+pub(crate) use clients::PeeringReceiptRemovalReader;
 pub(crate) use pg_store::DirectPutRequestCustody;
+pub(crate) use pg_store::PeeringReceiptRemovalProof;
+#[cfg(test)]
+pub(crate) use pg_store::PeeringRetirementReport;
 pub(crate) use pg_store::StreamIntroductionRequestCustody;
 pub(crate) use pg_store::StreamPartRequestCustody;
+pub(crate) use pg_store::{
+    PeeringAbandonmentRestart, PeeringAbandonmentSuccessorReport, PeeringSuccessorPhase,
+};
+
+/// Runtime-map recovery does not receive raw complete command or replay APIs.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct ReportedUploadPartRecoveryError(Box<dyn std::error::Error + Send + Sync>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReportedUploadPartProgress {
+    Retired(crate::metadata_command::MetadataCommandId),
+    CleanupInstalled(crate::metadata_command::MetadataCommandId),
+}
+
+pub(crate) fn recover_reported_upload_part(
+    route: crate::cluster::CompleteFanoutRoute<'_>,
+    primary: &clients::UnixStorageNodeClient,
+    replicas: &[&clients::UnixStorageNodeClient],
+    deadline: std::time::Instant,
+) -> Result<
+    (ReportedUploadPartProgress, Option<crate::error::StoreError>),
+    ReportedUploadPartRecoveryError,
+> {
+    pg_store::CompletePendingEvidence::recover_reported_upload_part(
+        route, primary, replicas, deadline,
+    )
+    .map_err(|error| ReportedUploadPartRecoveryError(Box::new(error)))
+}
+#[cfg(any(test, feature = "test-hooks"))]
+pub use server::retained_upload_part_fixture::{
+    TestRetainedUploadPartCohort, TestRetainedUploadPartCohortError,
+};
 
 /// PG containing payload shard data for an object segment or multipart part.
 ///
@@ -448,6 +488,8 @@ mod server;
 #[allow(dead_code)]
 #[path = "pg_store.rs"]
 mod pg_store;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use pg_store::TestRetainedUploadPartBody;
 
 #[allow(dead_code)]
 #[path = "traits.rs"]

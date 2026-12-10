@@ -728,7 +728,7 @@ impl PgStore {
         self.finish_immediate_txn(transaction, result, commit_context)
     }
 
-    fn begin_immediate_txn(
+    pub(super) fn begin_immediate_txn(
         &self,
         context: &'static str,
     ) -> Result<super::metadata_transaction::MetadataTransaction<'_>, MetadataError> {
@@ -736,7 +736,7 @@ impl PgStore {
             .map_err(|error| Self::store_error_as_metadata_db(context, error))
     }
 
-    fn finish_immediate_txn<T>(
+    pub(super) fn finish_immediate_txn<T>(
         &self,
         transaction: super::metadata_transaction::MetadataTransaction<'_>,
         result: Result<T, MetadataError>,

@@ -16,8 +16,8 @@ fn complete_stream_put_prepare_framed_admission() {
     // Complete RPC V37/kind 190 specimens: independent literal headers and
     // checksums plus the preceding slice's unchanged version-vector bodies.
     let headers = [
-        "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000be000a0400007ccfe7f7eaf0789b",
-        "180000006172676d696e2d73746f726167652d7270632d6672616d6525001100000000000000be00560000008186144b8bad490b",
+        "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000be000a040000edab3b9561d9e51c",
+        "180000006172676d696e2d73746f726167652d7270632d6672616d6526001100000000000000be005600000079f101697e141466",
     ];
     let bodies = [
         crate::tests::frozen_hex_fixture(include_str!("testdata/stream_put_prepare_v1_snapshot_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex")),

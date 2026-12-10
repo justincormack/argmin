@@ -54,6 +54,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["loggin
 [dev-dependencies]
 ring = "0.17"
 test-util = { path = "../test-util" }
-server-core = { path = "../server-core", default-features = false, features = ["test-utils"] }
+tls-provider = { path = "../tls-provider", default-features = false }
+server-core = { path = "../server-core", default-features = false, features = ["test-utils", "retained-upload-part-test"] }
 tokio = { version = "1", features = ["test-util"] }
 storage = { path = "../storage", default-features = false, features = ["test-hooks"] }

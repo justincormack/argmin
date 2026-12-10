@@ -104,7 +104,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn complete_publication_frames_pin_v37_composites_and_exact_admission_cap() {
+    fn complete_publication_frames_pin_v38_composites_and_exact_admission_cap() {
         use std::io::Cursor;
         let kind = StorageRpcMessageKind::MetadataCommandPublicationStart;
         let request = crate::tests::frozen_hex_fixture(include_str!(
@@ -115,8 +115,8 @@ mod tests {
         ));
         let response = encode_storage_rpc_success_response(&confirmation);
         for (payload, literal) in [
-            (request, include_str!("testdata/complete_publication_rpc_v37_payload_v1_command_v14_context_v1_request.hex")),
-            (response, include_str!("testdata/complete_publication_rpc_v37_payload_v1_command_v14_context_v1_response.hex")),
+            (request, include_str!("testdata/complete_publication_rpc_v38_payload_v1_command_v14_context_v1_request.hex")),
+            (response, include_str!("testdata/complete_publication_rpc_v38_payload_v1_command_v14_context_v1_response.hex")),
         ] {
             let frozen = crate::tests::frozen_hex_fixture(literal);
             let frame = encode_storage_rpc_frame(17, kind, &payload).unwrap();
@@ -125,7 +125,7 @@ mod tests {
             assert_eq!(decoded.request_id, 17);
             assert_eq!(decoded.kind, kind);
             assert_eq!(decoded.payload, payload);
-            for version in [36, 38] {
+            for version in [36, 37, 39] {
                 let bytes =
                     encode_storage_rpc_frame_with_version_for_test(17, kind, &payload, version);
                 assert!(matches!(

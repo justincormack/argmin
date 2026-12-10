@@ -5,6 +5,18 @@
 //! history together. Neither a failed attempt nor Drop returns a fresh builder.
 use super::*;
 
+#[path = "owned_remote_append.rs"]
+mod owned_remote;
+pub(in crate::node_runtime::pg_store) use owned_remote::ParkedEmptyUploadPart;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use owned_remote::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use owned_remote::TestRetainedUploadPartBody;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use owned_remote::{BufferedAppendRecovery, RemotePartEofStopped};
+pub(in crate::node_runtime::pg_store) use owned_remote::{
+    DeclinedPartParkResult, DeclinedPartSnapshotPark,
+};
 #[path = "publish.rs"]
 mod publication;
 
@@ -29,6 +41,10 @@ impl<'route> PreparedAcknowledgedStreamAppend<'route> {
 }
 
 impl AcknowledgedStreamAppendSubmission<'_> {
+    fn recovery_digest(&self) -> Result<[u8; 32], Error> {
+        self.prepared.captured.digest()
+    }
+
     pub(in crate::node_runtime) fn install_remote(
         &mut self,
         client: &UnixStorageNodeClient,

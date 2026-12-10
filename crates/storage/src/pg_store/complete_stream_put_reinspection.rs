@@ -7,6 +7,9 @@ use super::*;
 
 #[path = "complete_stream_put_contender.rs"]
 mod contender;
+pub(in crate::node_runtime::pg_store) use contender::{
+    RemoteStreamPutRequest, RemoteStreamPutRequestFailure, RemoteStreamPutRequestStep,
+};
 
 #[must_use]
 pub(in crate::node_runtime) struct StreamPutReinspection<'route> {

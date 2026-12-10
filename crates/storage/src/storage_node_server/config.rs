@@ -457,6 +457,16 @@ impl StorageNodeProcessConfig {
         node_incarnation: u64,
         requested_lease_duration_ms: u64,
     ) -> Result<NodeHeartbeat, StorageNodeServerError> {
+        self.control_plane_heartbeat_projected(node, node_incarnation, requested_lease_duration_ms, None)
+    }
+
+    pub(super) fn control_plane_heartbeat_projected(
+        &self,
+        node: &SharedStorageNode,
+        node_incarnation: u64,
+        requested_lease_duration_ms: u64,
+        projection: Option<&PeeringRestartHeartbeatProjection<'_>>,
+    ) -> Result<NodeHeartbeat, StorageNodeServerError> {
         for route in &self.pg_routes {
             if route.cluster_epoch != self.cluster_epoch {
                 return Err(StorageNodeServerError::RouteEpochMismatch {
@@ -472,7 +482,7 @@ impl StorageNodeProcessConfig {
                 .ok_or_else(|| StorageNodeServerError::SocketPathNotUtf8 {
                     path: self.socket_path.clone(),
                 })?;
-        node.control_plane_heartbeat(
+        node.control_plane_heartbeat_projected(
             self.node_id,
             node_incarnation,
             endpoint,
@@ -482,6 +492,7 @@ impl StorageNodeProcessConfig {
                 .iter()
                 .filter(|route| route.acting_set.contains(&self.node_id))
                 .map(|route| (PgId::new(route.pg_id), route.state)),
+            projection,
         )
         .map_err(StorageNodeServerError::from)
     }
@@ -1622,6 +1633,10 @@ impl std::fmt::Debug for StorageNodeStateDiagnostic {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageNodeServerError {
+    #[error("Peering progress signer is not accepted for the current storage process")]
+    PeeringProgressSignerIdentityMismatch,
+    #[error("Peering retirement reader must match the authenticated storage cluster, node, and process incarnation")]
+    PeeringRetirementReaderIdentityMismatch,
     #[error("storage-node PG set must not be empty")]
     EmptyPgSet,
     #[error("duplicate storage-node PG id {pg_id}")]

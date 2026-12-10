@@ -59,7 +59,13 @@ pub(in crate::node_runtime) use abandonment::{
 
 #[path = "complete_terminal_handoff.rs"]
 mod terminal;
+pub(in crate::node_runtime::pg_store) use terminal::ParkedEmptyUploadPart;
+pub(in crate::node_runtime::pg_store) use terminal::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use terminal::RemoteDirectStagingFileWriter;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use terminal::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use terminal::TestRetainedUploadPartBody;
 pub(in crate::node_runtime) use terminal::{
     AllocatedStreamWindow, CompleteRetirementAttempt, CompleteRetirementSendError,
     CompleteTerminalHandoff, ConfirmedStagingWindow, RemoteStreamAllocationAttempt,
@@ -67,6 +73,8 @@ pub(in crate::node_runtime) use terminal::{
     TerminalHandoffFailure, TerminalReservationAuthority, TerminalReservationObservation,
     TerminalSlotRetirementAuthority, TerminalSlotRetirementObservation,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use terminal::{BufferedAppendRecovery, RemotePartEofStopped};
 pub(in crate::node_runtime) use terminal::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,
@@ -106,7 +114,45 @@ pub(in crate::node_runtime) enum FanoutError {
     Incomplete { confirmed: usize, required: usize },
 }
 
+impl FanoutError {
+    /// Only typed, exact remote send failures can supply a transport cause to
+    /// a request retry policy. Preparation, ordering and local integrity
+    /// failures are not remote delivery failures.
+    pub(in crate::node_runtime::pg_store) fn remote_send_error(&self) -> Option<&StoreError> {
+        use super::application::CompleteApplicationSendError as Apply;
+        match self {
+            Self::Publication(PublicationAttemptError::Remote(
+                CompletePublicationSendError::NotSent(error)
+                | CompletePublicationSendError::Unconfirmed(error),
+            ))
+            | Self::Application(ApplicationAttemptError::Remote(
+                Apply::NotSent(error) | Apply::Unconfirmed(error),
+            )) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl CompletePublicationSender {
+    pub(in crate::node_runtime::pg_store) fn operation_bounds(
+        &self,
+    ) -> (Instant, crate::storage_rpc::StorageRpcOperationDeadline) {
+        let bounds = self.captured_deadline();
+        (bounds.local, bounds.portable)
+    }
+
+    fn captured_deadline(&self) -> CapturedPublicationDeadline {
+        let deadline = match &self.source {
+            PublicationSource::Inspected(evidence) => &evidence.publication_deadline,
+            PublicationSource::Submitted { deadline, .. } => deadline,
+        };
+        deadline
+            .0
+            .get()
+            .copied()
+            .expect("bound sender retains deadline")
+    }
+
     pub(in crate::node_runtime::pg_store) fn require_cohort_application(
         &self,
         route: &CompleteFanoutRoute<'_>,
@@ -189,9 +235,20 @@ impl CompletePublicationSender {
     }
 
     pub(in crate::node_runtime) fn into_fanout(
-        mut self,
+        self,
         route: CompleteFanoutRoute<'_>,
     ) -> Result<CompleteFanoutSender<'_>, (Box<Self>, StoreError)> {
+        self.try_bind_fanout(route).map_err(|failure| {
+            let (sender, _, error) = *failure;
+            (Box::new(sender), error)
+        })
+    }
+
+    pub(in crate::node_runtime::pg_store) fn try_bind_fanout<'route>(
+        mut self,
+        route: CompleteFanoutRoute<'route>,
+    ) -> Result<CompleteFanoutSender<'route>, Box<(Self, CompleteFanoutRoute<'route>, StoreError)>>
+    {
         // Binding failure returns the original owner, including uncertain
         // installation history. No fresh submission or silent Drop is created.
         let result = (|| {
@@ -221,7 +278,7 @@ impl CompletePublicationSender {
             Ok(())
         })();
         if let Err(error) = result {
-            return Err((Box::new(self), error));
+            return Err(Box::new((self, route, error)));
         }
         let deadline = match &mut self.source {
             PublicationSource::Inspected(evidence) => &mut evidence.publication_deadline,
@@ -396,15 +453,7 @@ impl CompleteFanoutSender<'_> {
     }
 
     fn captured_deadline(&self) -> CapturedPublicationDeadline {
-        let deadline = match &self.sender.source {
-            PublicationSource::Inspected(evidence) => &evidence.publication_deadline,
-            PublicationSource::Submitted { deadline, .. } => deadline,
-        };
-        deadline
-            .0
-            .get()
-            .copied()
-            .expect("bound sender retains deadline")
+        self.sender.captured_deadline()
     }
 
     fn require_authority(&self) -> Result<(), StoreError> {
@@ -416,7 +465,6 @@ impl CompleteFanoutSender<'_> {
         }
         Ok(())
     }
-
     fn require_primary(
         &self,
         client: &UnixStorageNodeClient,

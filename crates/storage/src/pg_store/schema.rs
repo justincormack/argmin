@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 13;
+pub(super) const CURRENT_PG_SCHEMA_VERSION: u32 = 17;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -728,6 +728,43 @@ CREATE TABLE metadata_command_terminal_receipts (
     PRIMARY KEY (cluster_epoch, pg_id, log_index)
 ) STRICT";
 
+/// Node-local completion of a nominated Peering bridge. Unlike a log
+/// receipt, this proves terminal release and exact slot retirement.
+const CREATE_METADATA_COMMAND_PEERING_RETIREMENTS_TABLE: &str = "\
+CREATE TABLE metadata_command_peering_retirements (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
+    pg_id INTEGER NOT NULL CHECK (pg_id >= 0),
+    source_node INTEGER NOT NULL CHECK (source_node BETWEEN 0 AND 4294967295),
+    source_epoch INTEGER NOT NULL CHECK (source_epoch > 0),
+    source_index INTEGER NOT NULL CHECK (source_index > 0),
+    source_checksum INTEGER NOT NULL,
+    source_sha256 BLOB NOT NULL CHECK (length(source_sha256) = 32),
+    destination_epoch INTEGER NOT NULL CHECK (destination_epoch > source_epoch),
+    successor_checksum INTEGER NOT NULL,
+    successor_sha256 BLOB NOT NULL CHECK (length(successor_sha256) = 32),
+    applied_proof BLOB NOT NULL CHECK (length(applied_proof) = 34),
+    retirement_request_sha256 BLOB CHECK (retirement_request_sha256 IS NULL OR length(retirement_request_sha256) = 32)
+) STRICT";
+
+/// Local, bounded evidence of the atomic removal of an acknowledged receipt.
+/// It carries the same subject, survives log compaction and does not pin it.
+/// A prune digest turns the active marker into an exact deletion receipt.
+const CREATE_METADATA_COMMAND_PEERING_RETIREMENT_REMOVALS_TABLE: &str = "\
+CREATE TABLE metadata_command_peering_retirement_removals (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
+    pg_id INTEGER NOT NULL CHECK (pg_id >= 0),
+    source_node INTEGER NOT NULL CHECK (source_node BETWEEN 0 AND 4294967295),
+    source_epoch INTEGER NOT NULL CHECK (source_epoch > 0),
+    source_index INTEGER NOT NULL CHECK (source_index > 0),
+    source_checksum INTEGER NOT NULL,
+    source_sha256 BLOB NOT NULL CHECK (length(source_sha256) = 32),
+    destination_epoch INTEGER NOT NULL CHECK (destination_epoch > source_epoch),
+    successor_checksum INTEGER NOT NULL,
+    successor_sha256 BLOB NOT NULL CHECK (length(successor_sha256) = 32),
+    applied_proof BLOB NOT NULL CHECK (length(applied_proof) = 34),
+    prune_command_sha256 BLOB CHECK (prune_command_sha256 IS NULL OR length(prune_command_sha256) = 32)
+) STRICT";
+
 /// Per-PG unresolved metadata command slot.
 ///
 /// Each PG database owns at most one slot. The command bytes are the canonical
@@ -1045,6 +1082,11 @@ fn create_current_pg_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute(CREATE_PG_DURABLE_IDENTITY_TABLE, [])?;
     conn.execute(CREATE_METADATA_COMMAND_LOG_TABLE, [])?;
     conn.execute(CREATE_METADATA_COMMAND_TERMINAL_RECEIPTS_TABLE, [])?;
+    conn.execute(CREATE_METADATA_COMMAND_PEERING_RETIREMENTS_TABLE, [])?;
+    conn.execute(
+        CREATE_METADATA_COMMAND_PEERING_RETIREMENT_REMOVALS_TABLE,
+        [],
+    )?;
     conn.execute(CREATE_METADATA_COMMAND_PENDING_SLOT_TABLE, [])?;
     conn.execute(
         CREATE_METADATA_COMMAND_PENDING_PLACED_REFERENCE_PAGES_TABLE,
@@ -1334,6 +1376,22 @@ mod tests {
             version: 13,
             catalogue: include_str!("schema_manifests/pg_schema_v13.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 14,
+            catalogue: include_str!("schema_manifests/pg_schema_v14.catalogue"),
+        },
+        FrozenPgSchemaManifest {
+            version: 15,
+            catalogue: include_str!("schema_manifests/pg_schema_v15.catalogue"),
+        },
+        FrozenPgSchemaManifest {
+            version: 16,
+            catalogue: include_str!("schema_manifests/pg_schema_v16.catalogue"),
+        },
+        FrozenPgSchemaManifest {
+            version: 17,
+            catalogue: include_str!("schema_manifests/pg_schema_v17.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1467,7 +1525,10 @@ mod tests {
             .iter()
             .map(|manifest| manifest.version)
             .collect::<Vec<_>>();
-        assert_eq!(frozen_versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(
+            frozen_versions,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
         }
@@ -1599,7 +1660,7 @@ mod tests {
 
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
-        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18] {
             let pg = memory_store();
             let conn = &pg.conn;
             conn.pragma_update(None, "user_version", version).unwrap();

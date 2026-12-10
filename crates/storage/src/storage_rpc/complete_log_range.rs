@@ -10,7 +10,7 @@ use super::*;
 pub(crate) const MAX_COMMAND_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = STORAGE_RPC_MAX_METADATA_COMMAND_LOG_ENTRY_RANGE_ENTRIES as usize;
 // Count plus 31 maximal fixed headers; command bodies have a separate budget.
-const MAX_RESPONSE_BYTES: usize =
+pub(super) const MAX_RESPONSE_BYTES: usize =
     4 + MAX_ENTRIES * (8 + 2 * 9 + 2 * 10 + 1 + 40) + MAX_COMMAND_BYTES;
 const _: () = assert!(MAX_RESPONSE_BYTES + 6 <= STORAGE_RPC_MAX_PAYLOAD_LEN);
 

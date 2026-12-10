@@ -18,6 +18,7 @@ pub(crate) use terminal_work::DirectPutTerminalWork;
 
 enum FanoutSubject<'a> {
     Current,
+    ReportedCurrent(PendingMetadataCommandObservation),
     Historical(HistoricalFanoutSubject<'a>),
 }
 
@@ -31,6 +32,42 @@ pub(crate) struct CompleteFanoutRoute<'a> {
     subject: FanoutSubject<'a>,
 }
 
+/// Identity only: neither weak reference keeps a runtime map or admission
+/// permit alive while the request waits.
+pub(crate) struct ParkedAppendRouteIdentity {
+    cluster: std::sync::Weak<StorageCluster>,
+    gate: std::sync::Weak<StorageClusterRouteAdmissionGateInner>,
+    publication_generation: u64,
+}
+
+impl ParkedAppendRouteIdentity {
+    pub(crate) fn require_admission(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+    ) -> Result<(), StoreError> {
+        let gate = &admission._permit.gate;
+        if self.cluster.as_ptr() != Arc::as_ptr(&admission.cluster)
+            || self.gate.as_ptr() != Arc::as_ptr(&gate.inner)
+            || self.publication_generation != gate.publication_generation()
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation:
+                    "parked append requires the original route admission domain and generation",
+            });
+        }
+        admission.require_valid_now_raw()
+    }
+}
+
+#[cfg(test)]
+impl StorageClusterRouteHandle {
+    /// Exercise the real drain barrier without changing the fixture's cluster
+    /// pointer or epoch. This isolates the publication-generation check.
+    pub(crate) fn test_run_parked_append_admission_barrier(&self) {
+        drop(self.route_admission.begin_publication());
+    }
+}
+
 impl StorageClusterRouteAdmission {
     pub(crate) fn complete_fanout_route(
         &self,
@@ -42,6 +79,55 @@ impl StorageClusterRouteAdmission {
         let primary = map.metadata_pg_primary_node(epoch, pg_id)?.node_id();
         let peers = map.metadata_pg_acting_nodes(epoch, pg_id)?;
         self.bind_fanout_route(pg_id, primary, peers, FanoutSubject::Current)
+    }
+
+    pub(super) fn complete_reported_fanout_route(
+        &self,
+        map: &ClusterRuntimeMapSnapshot,
+        pg_id: PgId,
+    ) -> Result<CompleteFanoutRoute<'_>, StoreError> {
+        self.require_valid_now_raw()?;
+        let mismatch = || StoreError::RouteCapabilitySubjectMismatch {
+            operation: "reported fanout requires the exact admitted recovery map and primary",
+        };
+        let StorageClusterRouteAuthority::Dynamic(proof) = self.cluster.route_authority else {
+            return Err(mismatch());
+        };
+        if map.cluster_epoch() != self.cluster_epoch()
+            || map.content_digest() != proof.content_digest
+        {
+            return Err(mismatch());
+        }
+        let pg = map
+            .pg_routes()
+            .iter()
+            .find(|route| route.pg_id() == pg_id)
+            .ok_or_else(mismatch)?;
+        if pg.state() == PgState::Peering {
+            return self.complete_historical_fanout_route(map, pg_id);
+        }
+        let recovery = pg
+            .pending_metadata_command_recovery()
+            .ok_or_else(mismatch)?;
+        let pending = recovery.pending();
+        if pg.state() != PgState::Active || pending.cluster_epoch() != self.cluster_epoch() {
+            return Err(mismatch());
+        }
+        let local = &self.cluster.local_map;
+        let primary = local
+            .metadata_pg_primary_node(self.cluster_epoch(), pg_id)?
+            .node_id();
+        let peers = local.metadata_pg_acting_nodes(self.cluster_epoch(), pg_id)?;
+        let route = self.bind_fanout_route(
+            pg_id,
+            primary,
+            peers,
+            FanoutSubject::ReportedCurrent(pending),
+        )?;
+        if route.primary != recovery.reporting_node_id() || route.cutoff.is_none() {
+            return Err(mismatch());
+        }
+        Ok(route)
     }
 
     pub(crate) fn complete_historical_fanout_route(
@@ -123,6 +209,42 @@ impl StagingPayloadEncoder<'_> {
 }
 
 impl<'a> CompleteFanoutRoute<'a> {
+    #[allow(dead_code)] // Candidate nominated abandonment sender; startup is unchanged.
+    pub(crate) fn peering_abandonment_clients(
+        &self,
+        nomination: &crate::control_plane::PeeringAbandonmentDestination<'_>,
+    ) -> Result<impl Iterator<Item = &'a UnixStorageNodeClient>, StoreError> {
+        let mismatch = || StoreError::RouteCapabilitySubjectMismatch {
+            operation: "Peering abandonment nomination must match the admitted historical route",
+        };
+        self.require_valid()?;
+        let StorageClusterRouteAuthority::Dynamic(proof) = self.admission.cluster.route_authority
+        else {
+            return Err(mismatch());
+        };
+        if !self.is_historical() {
+            return Err(mismatch());
+        }
+        nomination
+            .require_map(
+                self.admission.cluster_epoch(),
+                proof.freshness_proof,
+                proof.content_digest,
+            )
+            .map_err(|_| mismatch())?;
+        let (primary, mut replicas) = self.reported_remote_clients()?;
+        replicas.sort_unstable_by_key(|client| client.node_id());
+        Ok(std::iter::once(primary).chain(replicas))
+    }
+
+    pub(crate) fn parked_append_identity(&self) -> ParkedAppendRouteIdentity {
+        let gate = &self.admission._permit.gate;
+        ParkedAppendRouteIdentity {
+            cluster: Arc::downgrade(&self.admission.cluster),
+            gate: Arc::downgrade(&gate.inner),
+            publication_generation: gate.publication_generation(),
+        }
+    }
     /// An owning fanout view of the same current route, without refreshing
     /// admission or recomputing its captured cutoff.
     pub(crate) fn current_contender_cohort(&self) -> Result<Self, StoreError> {
@@ -196,6 +318,99 @@ impl<'a> CompleteFanoutRoute<'a> {
             cutoff: self.cutoff,
             subject: FanoutSubject::Current,
         })
+    }
+
+    fn staging_remote_client(&self, node: NodeId) -> Result<&'a UnixStorageNodeClient, StoreError> {
+        self.require_valid()?;
+        self.admission
+            .cluster
+            .local_map
+            .node(node)
+            .and_then(local::LocalNodeStore::remote_complete_fanout_client)
+            .ok_or(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "staging requires an admitted remote data participant",
+            })
+    }
+
+    pub(crate) fn remote_append_primary_client(
+        &self,
+    ) -> Result<&'a UnixStorageNodeClient, StoreError> {
+        let client = self.remote_append_member_client(self.primary)?;
+        for node in self.nodes().filter(|&node| node != self.primary) {
+            self.remote_append_member_client(node)?;
+        }
+        Ok(client)
+    }
+
+    /// Select clients from the exact reported cohort without using local shadow stores.
+    pub(super) fn reported_remote_clients(
+        &self,
+    ) -> Result<(&'a UnixStorageNodeClient, Vec<&'a UnixStorageNodeClient>), StoreError> {
+        self.require_valid()?;
+        let mismatch = || StoreError::RouteCapabilitySubjectMismatch {
+            operation: "retained UploadPart recovery requires the complete remote reported cohort",
+        };
+        if self.reported_command_id().is_none() {
+            return Err(mismatch());
+        }
+        let mut primary = None;
+        let mut replicas = Vec::new();
+        for peer in &self.peers {
+            if peer.confirmation_embedded_runtime()?.is_some() {
+                return Err(mismatch());
+            }
+            let client = peer.remote_complete_fanout_client().ok_or_else(mismatch)?;
+            self.require_client(client)?;
+            if peer.node_id() == self.primary {
+                primary = Some(client);
+            } else {
+                replicas.push(client);
+            }
+        }
+        Ok((primary.ok_or_else(mismatch)?, replicas))
+    }
+
+    /// The owned remote append driver currently requires an all-remote
+    /// object-PG cohort. Never fall back to an embedded or shadow store.
+    pub(crate) fn remote_append_member_client(
+        &self,
+        node: NodeId,
+    ) -> Result<&'a UnixStorageNodeClient, StoreError> {
+        self.staging_file_placement()?;
+        let peer = self
+            .peers
+            .iter()
+            .find(|peer| peer.node_id() == node)
+            .ok_or(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "append requires an admitted object PG member",
+            })?;
+        if peer.confirmation_embedded_runtime()?.is_some() {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "owned remote append requires a remote object PG cohort",
+            });
+        }
+        let client = self.staging_remote_client(node)?;
+        self.require_client(client)?;
+        Ok(client)
+    }
+
+    pub(crate) fn staging_remote_ack_client(
+        &self,
+        pg: PgId,
+        primary: NodeId,
+    ) -> Result<&'a UnixStorageNodeClient, StoreError> {
+        let client = self.staging_remote_client(primary)?;
+        self.require_staging_ack_client(pg, primary, client)?;
+        Ok(client)
+    }
+
+    pub(crate) fn staging_remote_file_client(
+        &self,
+        location: &ShardLocation,
+    ) -> Result<&'a UnixStorageNodeClient, StoreError> {
+        let client = self.staging_remote_client(location.node_id())?;
+        self.require_staging_file_client(location, client)?;
+        Ok(client)
     }
 
     pub(crate) fn require_staging_ack_client(
@@ -303,7 +518,7 @@ impl<'a> CompleteFanoutRoute<'a> {
         StoreError,
     > {
         self.require_valid()?;
-        if self.is_historical() {
+        if !matches!(self.subject, FanoutSubject::Current) {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "staging files require current admission",
             });
@@ -363,6 +578,9 @@ impl<'a> CompleteFanoutRoute<'a> {
                 self.primary,
             ),
             FanoutSubject::Historical(subject) => subject.require_section(section),
+            FanoutSubject::ReportedCurrent(_) => Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "reported current fanout requires a remote primary section",
+            }),
         }
     }
 
@@ -375,19 +593,50 @@ impl<'a> CompleteFanoutRoute<'a> {
         self.require_valid()?;
         match &self.subject {
             FanoutSubject::Historical(subject) => subject.require_command(id, crc, sha),
+            FanoutSubject::ReportedCurrent(pending)
+                if self.reported_command_id() == Some(id)
+                    && pending.command_checksum() == crc
+                    && pending.command_sha256() == sha =>
+            {
+                Ok(())
+            }
             FanoutSubject::Current
                 if id.pg_id() == self.pg_id && id.cluster_epoch() == self.epoch() =>
             {
                 Ok(())
             }
-            FanoutSubject::Current => Err(StoreError::RouteCapabilitySubjectMismatch {
-                operation: "complete fanout command differs from admitted route",
-            }),
+            FanoutSubject::Current | FanoutSubject::ReportedCurrent(_) => {
+                Err(StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "complete fanout command differs from admitted route",
+                })
+            }
         }
     }
 
     pub(crate) fn is_historical(&self) -> bool {
         matches!(self.subject, FanoutSubject::Historical(_))
+    }
+
+    pub(crate) fn is_request_current(&self) -> bool {
+        matches!(self.subject, FanoutSubject::Current)
+    }
+
+    pub(crate) fn is_reported_current(&self) -> bool {
+        matches!(self.subject, FanoutSubject::ReportedCurrent(_))
+    }
+
+    /// Position to inspect, not authority for any bytes returned at it.
+    pub(crate) fn reported_command_id(&self) -> Option<MetadataCommandId> {
+        match &self.subject {
+            FanoutSubject::Current => None,
+            FanoutSubject::ReportedCurrent(pending) => Some(MetadataCommandId::new(
+                pending.cluster_epoch(),
+                self.pg_id,
+                MetadataCommandLogIndex::new(pending.log_index())
+                    .expect("recovery report index is nonzero"),
+            )),
+            FanoutSubject::Historical(subject) => Some(subject.reported_command_id()),
+        }
     }
 
     /// Only the complete terminal owner can produce this borrowed operation.
@@ -433,7 +682,9 @@ impl<'a> CompleteFanoutRoute<'a> {
     }
     pub(crate) fn epoch(&self) -> ClusterEpoch {
         match &self.subject {
-            FanoutSubject::Current => self.fence.cluster_epoch(),
+            FanoutSubject::Current | FanoutSubject::ReportedCurrent(_) => {
+                self.fence.cluster_epoch()
+            }
             FanoutSubject::Historical(subject) => subject.epoch(),
         }
     }

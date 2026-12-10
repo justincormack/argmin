@@ -91,9 +91,10 @@ fn pending_index_route_v1_frozen_checksum_and_retired_schema_rejection() {
         let before = conn.total_changes();
         let error = super::super::schema::test_initialize(&pg).unwrap_err();
         assert!(matches!(error, StoreError::PgSchemaInvalid { .. }));
-        assert!(error
-            .to_string()
-            .contains("unsupported version 11; expected 13"));
+        assert!(error.to_string().contains(&format!(
+            "unsupported version 11; expected {}",
+            super::super::schema::CURRENT_PG_SCHEMA_VERSION
+        )));
         assert_eq!(conn.total_changes(), before);
         let persisted: i64 = conn.query_row(
             "SELECT dependency_checksum FROM metadata_command_pending_route_dependencies WHERE singleton = 0",

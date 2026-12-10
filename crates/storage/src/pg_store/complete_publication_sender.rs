@@ -59,7 +59,13 @@ mod fanout;
 pub(in crate::node_runtime) use application::{
     ApplicationObservation, CompleteApplicationAttempt, CompleteApplicationSendError,
 };
+pub(in crate::node_runtime::pg_store) use fanout::ParkedEmptyUploadPart;
+pub(in crate::node_runtime::pg_store) use fanout::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use fanout::RemoteDirectStagingFileWriter;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use fanout::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use fanout::TestRetainedUploadPartBody;
 pub(in crate::node_runtime) use fanout::{
     AllocatedStreamWindow, CompleteFanoutCompletion, CompleteFanoutSender,
     CompleteRetirementAttempt, CompleteRetirementSendError, CompleteTerminalHandoff,
@@ -70,6 +76,8 @@ pub(in crate::node_runtime) use fanout::{
     TerminalSlotRetirementAuthority, TerminalSlotRetirementObservation,
     UnstartedAbandonmentAuthority, UnstartedAbandonmentObservation,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use fanout::{BufferedAppendRecovery, RemotePartEofStopped};
 pub(in crate::node_runtime) use fanout::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter,

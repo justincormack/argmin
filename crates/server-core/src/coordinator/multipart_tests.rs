@@ -9248,7 +9248,16 @@ fn stream_part_happy_path() {
     // Append segments.
     let data = b"hello streaming part";
     coord
-        .append_plaintext_stream_segment_for_test("bucket", "key", &session_id, 0, data)
+        .append_stream_part_data(&AppendStreamPartRequest {
+            bucket: trusted_bucket_name("bucket"),
+            key: trusted_object_key("key"),
+            upload_id: &mpu.upload_id,
+            session_id: &session_id,
+            part_number: 1,
+            segment_index: 0,
+            data,
+            sse_customer: None,
+        })
         .unwrap();
 
     // Finalize.

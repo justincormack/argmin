@@ -179,7 +179,7 @@ crates/storage/src/cluster/request_ops/multipart_operations.rs:abort_multipart_u
 crates/storage/src/cluster/request_ops/multipart_operations.rs:abort_multipart_upload_if_due_raw:metadata_command_recovery_authority_drain
 crates/storage/src/cluster/request_ops/multipart_operations.rs:lookup_multipart_upload_management_with_route_validation:metadata_command_recovery_authority_constructor
 crates/storage/src/cluster/request_ops/multipart_operations.rs:lookup_multipart_upload_management_with_route_validation:metadata_command_recovery_authority_drain
-crates/storage/src/cluster/runtime_map.rs:recover_reported_pending_metadata_command:metadata_command_historical_recovery_drain
+crates/storage/src/cluster/runtime_map.rs:recover_reported_pending_with_protocol:metadata_command_historical_recovery_drain
 EOF
 )
 if [[ "$recovery_drain_authority_uses" != "$expected_recovery_drain_authority_uses" ]]; then

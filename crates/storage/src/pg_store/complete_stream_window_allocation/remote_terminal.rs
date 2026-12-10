@@ -18,6 +18,11 @@ pub(in crate::node_runtime) struct RemoteStreamAppendWindowFailure<'route> {
 }
 
 impl<'route> RemoteStreamAppendWindowFailure<'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (Box<RemoteStreamAppendTerminal<'route>>, Error) {
+        (self.owner, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &Error {
         &self.error
     }
@@ -27,6 +32,17 @@ impl<'route> RemoteStreamAppendWindowFailure<'route> {
 }
 
 impl<'route> RemoteStreamAppendTerminal<'route> {
+    pub(in crate::node_runtime::pg_store) fn recovery_command(
+        &self,
+    ) -> Result<(MetadataCommandId, [u8; 32]), Error> {
+        let sender = &self.terminal.owner.sender;
+        let request = sender
+            .source
+            .request(sender.node_id)
+            .map_err(|error| Error::Window(error.to_string()))?;
+        Ok((request.id(), request.command_sha256()))
+    }
+
     // Only the consuming, all-member-checked publication handoff can mint this.
     pub(super) fn new(
         terminal: CompleteTerminalHandoff<'route>,

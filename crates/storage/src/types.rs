@@ -166,6 +166,30 @@ impl AdmittedRouteEffectFence {
         })
     }
 
+    /// Restrict a fence with an already conservative wall cutoff that may
+    /// be sent through the effect-deadline codec again. The codec subtracts
+    /// the skew allowance from the authority field. Keep that allowance in
+    /// the synthetic ceiling, then intersect the real authority and both
+    /// local cutoffs so no effective deadline can move later.
+    pub(crate) fn constrain_forwarded_cutoff(
+        self,
+        portable_wall_valid_until_ms: u64,
+        local_valid_until_monotonic_ms: u64,
+    ) -> Result<Self, StoreError> {
+        let authority_ceiling = portable_wall_valid_until_ms
+            .saturating_add(crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS);
+        self.intersect(Self::bind_portable(
+            self.cluster_epoch,
+            authority_ceiling,
+            portable_wall_valid_until_ms,
+        ))?
+        .intersect(Self::bounded(
+            self.cluster_epoch,
+            authority_ceiling,
+            local_valid_until_monotonic_ms,
+        ))
+    }
+
     pub(crate) fn deadline(self) -> Option<AdmittedRouteEffectDeadline> {
         self.deadline
     }
@@ -205,6 +229,10 @@ impl AdmittedRouteEffectFence {
 }
 
 impl AdmittedRouteEffectDeadline {
+    pub(crate) fn local_valid_until_monotonic_ms(self) -> u64 {
+        self.local_valid_until_monotonic_ms
+    }
+
     pub(crate) fn authority_valid_until_ms(self) -> u64 {
         self.authority_valid_until_ms
     }
@@ -8778,6 +8806,140 @@ pub(crate) enum ExpectedStreamAppendState {
     },
 }
 
+impl ExpectedStreamAppendState {
+    pub(crate) fn session(&self) -> &StreamUploadRecord {
+        match self {
+            Self::PutObject { session, .. } | Self::UploadPart { session, .. } => session,
+        }
+    }
+
+    pub(crate) fn with_segment_encryption_context<R>(
+        &self,
+        index: u32,
+        size: u64,
+        prepare: impl FnOnce(StreamSegmentEncryptionContext<'_>) -> R,
+    ) -> Option<R> {
+        let session = self.session();
+        let (generation, part) = match (self, &session.target) {
+            (Self::PutObject { generation_id, .. }, StreamUploadTarget::PutObject) => {
+                (*generation_id, None)
+            }
+            (
+                Self::UploadPart {
+                    upload,
+                    part_generation_id,
+                    ..
+                },
+                StreamUploadTarget::UploadPart {
+                    upload_id,
+                    part_number,
+                },
+            ) if upload.upload_id == *upload_id => (
+                upload.object_generation_id,
+                Some((upload_id, *part_number, *part_generation_id)),
+            ),
+            _ => return None,
+        };
+        let object = ObjectEncryptionSubject::standard_object(
+            session.bucket_incarnation_generation,
+            &session.bucket,
+            &session.key,
+            generation,
+            &session.encryption,
+        );
+        let subject = match part {
+            None => SegmentEncryptionSubject::standard_object(object, index, size),
+            Some((id, number, generation)) => SegmentEncryptionSubject::multipart_part(
+                object, id, number, generation, index, size,
+            ),
+        };
+        let context = match part {
+            None => StreamSegmentEncryptionContext::standard(&session.encryption, &subject, index),
+            Some(part) => StreamSegmentEncryptionContext::multipart(
+                &session.encryption,
+                &subject,
+                index,
+                part,
+            ),
+        };
+        Some(prepare(context))
+    }
+}
+
+/// Borrowed, storage-minted inputs for encrypting one stream segment. This is
+/// not permission to allocate or write a segment.
+pub struct StreamSegmentEncryptionContext<'a> {
+    encryption: &'a ObjectEncryption,
+    subject: &'a SegmentEncryptionSubject,
+    segment_index: u32,
+    part: Option<(&'a UploadId, u32, GenerationId)>,
+}
+
+impl<'a> StreamSegmentEncryptionContext<'a> {
+    pub(crate) fn standard(
+        encryption: &'a ObjectEncryption,
+        subject: &'a SegmentEncryptionSubject,
+        segment_index: u32,
+    ) -> Self {
+        Self {
+            encryption,
+            subject,
+            segment_index,
+            part: None,
+        }
+    }
+
+    pub(crate) fn multipart(
+        encryption: &'a ObjectEncryption,
+        subject: &'a SegmentEncryptionSubject,
+        segment_index: u32,
+        part: (&'a UploadId, u32, GenerationId),
+    ) -> Self {
+        Self {
+            encryption,
+            subject,
+            segment_index,
+            part: Some(part),
+        }
+    }
+
+    pub fn encryption(&self) -> &ObjectEncryption {
+        self.encryption
+    }
+
+    pub fn subject(&self) -> &SegmentEncryptionSubject {
+        self.subject
+    }
+
+    pub fn segment_index(&self) -> u32 {
+        self.segment_index
+    }
+
+    pub fn matches_encryption_and_length(
+        &self,
+        encryption: &ObjectEncryption,
+        logical_size: u64,
+    ) -> bool {
+        match self.part {
+            None => self.subject.matches_standard_object_segment(
+                encryption,
+                self.segment_index,
+                logical_size,
+            ),
+            Some((upload_id, part_number, generation)) => {
+                self.subject.matches_multipart_part_segment(
+                    encryption,
+                    upload_id,
+                    part_number,
+                    generation,
+                    self.segment_index,
+                    logical_size,
+                )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamUploadRecordPage {
     pub uploads: Vec<StreamUploadRecord>,
@@ -9726,6 +9888,36 @@ mod tests {
                 now_ms: 11_000,
             } if cluster_epoch == epoch
         ));
+    }
+
+    #[test]
+    fn forwarded_effect_deadline_preserves_portable_cutoff_and_shorter_fences() {
+        let epoch = ClusterEpoch::new(7).unwrap();
+        let cutoff = 10_850;
+        crate::clock::with_time_and_monotonic_override(10_000, 50_000, || {
+            let forwarded = AdmittedRouteEffectFence::unbounded(epoch)
+                .constrain_forwarded_cutoff(cutoff, 51_500)
+                .unwrap()
+                .deadline()
+                .unwrap();
+            assert_eq!(forwarded.portable_wall_valid_until_ms(), cutoff);
+
+            let route = AdmittedRouteEffectFence::bounded(epoch, 11_500, 50_500);
+            let forwarded = route
+                .constrain_forwarded_cutoff(cutoff, 51_500)
+                .unwrap()
+                .deadline()
+                .unwrap();
+            assert_eq!(forwarded.authority_valid_until_ms(), 11_500);
+            assert_eq!(forwarded.portable_wall_valid_until_ms(), 10_500);
+
+            let forwarded = AdmittedRouteEffectFence::unbounded(epoch)
+                .constrain_forwarded_cutoff(cutoff, 50_300)
+                .unwrap()
+                .deadline()
+                .unwrap();
+            assert_eq!(forwarded.portable_wall_valid_until_ms(), 10_300);
+        });
     }
 
     #[test]

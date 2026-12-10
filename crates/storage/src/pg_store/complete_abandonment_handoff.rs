@@ -8,6 +8,9 @@
 
 use super::*;
 
+#[path = "complete_peering_abandonment_sender.rs"]
+mod peering_sender;
+
 #[path = "complete_abandonment_preparation.rs"]
 mod preparation;
 pub(in crate::node_runtime) use preparation::AbandonedPartFinalizerRelease;
@@ -74,6 +77,10 @@ impl<'route> CompleteUnstartedAbandonment<'route> {
 }
 
 impl<'route> AbandonmentHandoffFailure<'route> {
+    pub(super) fn into_error(self) -> AbandonmentHandoffError {
+        self.error
+    }
+
     pub(in crate::node_runtime) fn error(&self) -> &AbandonmentHandoffError {
         &self.error
     }

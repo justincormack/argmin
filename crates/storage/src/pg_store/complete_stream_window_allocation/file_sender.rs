@@ -17,7 +17,116 @@ pub(in crate::node_runtime) struct RemoteStreamFileAttempt<'a, 'route> {
     request: wire::EncodedRequest,
 }
 
+#[must_use = "keeps the bound ciphertext and exact file/acknowledgement attempt history"]
+pub(in crate::node_runtime) struct RemoteBoundStreamFileDispatch<'route> {
+    writer: RemoteStreamStagingFileWriter<'route>,
+    ciphertext: Vec<u8>,
+}
+
+impl<'route> RemoteBoundStreamFileDispatch<'route> {
+    pub(super) fn into_staging_recovery(
+        self,
+    ) -> (
+        MetadataCommandId,
+        (crate::BucketName, crate::ObjectKey),
+        StreamUploadSegmentRecord,
+        Vec<u8>,
+    ) {
+        let allocated = self.writer.writer.allocated;
+        let session = allocated.expected.session();
+        (
+            allocated.id(),
+            (session.bucket.clone(), session.key.clone()),
+            allocated.segment,
+            self.ciphertext,
+        )
+    }
+
+    pub(super) fn retry_bounds(&self) -> (Instant, u64) {
+        (
+            self.writer.writer.deadline,
+            self.writer.cutoff.portable_wall_valid_until_ms,
+        )
+    }
+
+    /// Join the ciphertext retained by the consuming allocation owner to its
+    /// writer. Both segment-zero and successor handoffs release the original
+    /// primary section before calling this.
+    pub(in crate::node_runtime::pg_store) fn from_bound_allocation(
+        writer: RemoteStreamStagingFileWriter<'route>,
+        ciphertext: Vec<u8>,
+    ) -> Self {
+        Self { writer, ciphertext }
+    }
+
+    pub(in crate::node_runtime) fn stage(
+        mut self,
+    ) -> Result<AcknowledgedStreamStagingSegment<'route>, StagingFileHandoffFailure<Self>> {
+        if let Err(error) = self.writer.stage_bound_ciphertext(&self.ciphertext) {
+            return Err(StagingFileHandoffFailure::new(self, error));
+        }
+        let Self { writer, ciphertext } = self;
+        writer.into_acknowledged().map_err(|failure| {
+            let (writer, error) = failure.into_parts();
+            StagingFileHandoffFailure::new(
+                Self {
+                    writer: *writer,
+                    ciphertext,
+                },
+                error,
+            )
+        })
+    }
+}
+
 impl RemoteStreamStagingFileWriter<'_> {
+    /// Resolve the retained data placement against the original admitted map.
+    /// Every physical endpoint must be remote and valid before any file is sent.
+    fn stage_bound_ciphertext(&mut self, ciphertext: &[u8]) -> Result<(), Error> {
+        let segment = &self.writer.allocated.segment;
+        let window = &self.writer.allocated.window;
+        let route = &window.terminal.owner.route;
+        let hash = segment.segment_okh;
+        let vid = segment.segment_vid;
+        let ec = crate::EcShape {
+            k: segment.ec_k,
+            m: segment.ec_m,
+        };
+        let (ack_pg, primary) = window
+            .read
+            .stream_acknowledgement_route(route.topology(), segment)?;
+        let ack_client = route.staging_remote_ack_client(ack_pg, primary)?;
+        let encoder = route.staging_payload_encoder()?;
+        encoder.encode(&hash, vid, ciphertext, ec, |batch| {
+            let targets = {
+                let window = &self.writer.allocated.window;
+                let route = &window.terminal.owner.route;
+                let (placement, _) = route.staging_file_placement()?;
+                batch
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, shard))| {
+                        let (location, _) = window.read.stream_file_location(
+                            route.topology(),
+                            placement,
+                            &self.writer.allocated.segment,
+                            index as u8,
+                            shard.len(),
+                        )?;
+                        Ok(route.staging_remote_file_client(&location)?)
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?
+            };
+            let mut written = Vec::with_capacity(batch.len());
+            for (index, ((key, shard), client)) in batch.iter().zip(targets).enumerate() {
+                let ack = self.write_remote(client, index as u8, shard)?;
+                written.push((key.clone(), ack));
+            }
+            Ok::<_, Error>(written)
+        })?;
+        self.persist_acknowledgements_remote(ack_client)
+    }
+
     pub(in crate::node_runtime) fn persist_acknowledgements_remote(
         &mut self,
         client: &UnixStorageNodeClient,

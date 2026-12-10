@@ -74,7 +74,16 @@ pub(super) fn load(pg: &PgStore, owner: &StagingOwnerRecord) -> StagingOwnerReco
 }
 
 pub(super) fn next(pg: &PgStore, owner: &StagingOwnerRecord) -> StagingWindow {
-    let config = capture::config(owner);
+    next_with_config(pg, owner, |_| {})
+}
+
+pub(super) fn next_with_config(
+    pg: &PgStore,
+    owner: &StagingOwnerRecord,
+    configure: impl FnOnce(&mut crate::storage_node_server::StorageNodeProcessConfig),
+) -> StagingWindow {
+    let mut config = capture::config(owner);
+    configure(&mut config);
     with_time_and_monotonic_override(2_000, 71_000, || {
         StagingCapture {
             topology: &topology(),

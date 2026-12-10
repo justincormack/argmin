@@ -271,6 +271,16 @@ impl SseS3SegmentTestFixture {
         self.encrypt_subject_bytes(subject, plaintext);
     }
 
+    pub(super) fn encrypt_part_from_ingress(
+        &mut self,
+        context: crate::StreamSegmentEncryptionContext<'_>,
+        plaintext: &[u8],
+    ) -> (Vec<u8>, u64) {
+        assert!(context.matches_encryption_and_length(&self.encryption, plaintext.len() as u64));
+        self.encrypt_subject_bytes(context.subject(), plaintext);
+        (self.storage_bytes.clone(), self.payload_crc64)
+    }
+
     fn encrypt_subject_bytes(
         &mut self,
         subject: &crate::SegmentEncryptionSubject,

@@ -41,7 +41,7 @@ impl StorageNodeActiveSessions {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<StorageNodeActiveSessionGuard> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.try_acquire(limit) {
@@ -403,6 +403,9 @@ struct StorageNodeSessionMetadataCommandGuard {
     _guard: StorageNodeMetadataCommandGuard,
     direct_preparation: std::cell::Cell<Option<complete_direct_snapshot::DirectPreparationIdentity>>,
     stream_put_preparation: std::cell::Cell<Option<complete_stream_put_snapshot::StreamPutPreparationIdentity>>,
+    parked_put_abort: std::cell::Cell<Option<complete_stream_put_snapshot::StreamPutPreparationIdentity>>,
+    #[cfg(test)]
+    parked_part_abort: std::cell::Cell<Option<complete_stream_part_snapshot::StreamPartPreparationIdentity>>,
     stream_part_preparation: std::cell::Cell<Option<complete_stream_part_snapshot::StreamPartPreparationIdentity>>,
     introduction_preparation: std::cell::Cell<complete_direct_introduction::IntroductionPreparationState>,
     stream_introduction: std::cell::RefCell<Option<Box<crate::node_runtime::pg_store::ParkedStreamIntroduction>>>,
@@ -501,6 +504,9 @@ impl StorageNodeSession {
                 _guard: guard,
                 direct_preparation: std::cell::Cell::new(None),
                 stream_put_preparation: std::cell::Cell::new(None),
+                parked_put_abort: std::cell::Cell::new(None),
+                #[cfg(test)]
+                parked_part_abort: std::cell::Cell::new(None),
                 stream_part_preparation: std::cell::Cell::new(None),
                 introduction_preparation: std::cell::Cell::new(complete_direct_introduction::IntroductionPreparationState::Vacant),
                 stream_introduction: std::cell::RefCell::new(None),

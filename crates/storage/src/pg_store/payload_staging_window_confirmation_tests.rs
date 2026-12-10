@@ -22,6 +22,8 @@ mod stream_part_scope;
 mod stream_part_snapshot;
 #[path = "payload_staging_stream_part_terminal_tests.rs"]
 mod stream_part_terminal;
+#[path = "payload_staging_stream_put_abort_command_tests.rs"]
+mod stream_put_abort_command;
 #[path = "payload_staging_stream_put_snapshot_tests.rs"]
 mod stream_put_snapshot;
 #[path = "payload_staging_stream_put_terminal_tests.rs"]

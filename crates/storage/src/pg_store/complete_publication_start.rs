@@ -209,6 +209,33 @@ impl CompletePublicationRequest<'_> {
         self.command.checksum_crc64()
     }
 
+    pub(in crate::node_runtime::pg_store) fn encode_peering_abandonment_read(
+        &self,
+        destination: ClusterEpoch,
+        prefix: MetadataCommandReplicaState,
+        cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
+    ) -> Result<Vec<u8>, StorageRpcPayloadError> {
+        use crate::storage_rpc::{
+            complete_abandoned_part_prepare, complete_peering_abandonment, complete_settled_prefix,
+        };
+        complete_peering_abandonment::Request {
+            prefix,
+            source: complete_abandoned_part_prepare::Request {
+                route: complete_settled_prefix::Request {
+                    node: self.node_id,
+                    epoch: destination,
+                    pg: self.id().pg_id(),
+                    deadline: cutoff,
+                    topology: complete_settled_prefix::topology_digest(self.topology()),
+                },
+                source_index: self.id().log_index(),
+                source_checksum: self.checksum_crc64(),
+                source: self.command.bytes(),
+            },
+        }
+        .encode()
+    }
+
     pub(in crate::node_runtime::pg_store) fn encode_part_preparation(
         &self,
         cutoff: crate::storage_rpc::StorageRpcOperationDeadline,
@@ -308,6 +335,7 @@ impl CompletePublicationRequest<'_> {
             hook("before-trial")?;
             authority.require_effect(pg, self)?;
             prefix.before_effect()?;
+            pg.require_unpinned_peering_retirement_history()?;
             match pg.metadata_command_identity_acceptance(node, &identity)? {
                 MetadataCommandAcceptance::Apply => {
                     let trial = MetadataTransaction::begin(pg, "complete publication savepoint")?;
@@ -335,6 +363,7 @@ impl CompletePublicationRequest<'_> {
                     {
                         return Err(identity.conflict(node, pg.pg_id).into());
                     }
+                    command.require_applied_publication_custody(pg, node)?;
                 }
             }
             #[cfg(test)]

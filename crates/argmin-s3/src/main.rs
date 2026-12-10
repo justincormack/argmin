@@ -2164,6 +2164,24 @@ fn run_raft_control_plane_process(config: &ServerConfig) -> ! {
         std::process::exit(1);
     });
     let multi_node_raft_peer_mode = authority_service.is_multi_node();
+    if let Some(reader) = config.peering_receipt_reader.clone() {
+        authority_service
+            .host_mut()
+            .install_peering_receipt_reader(reader)
+            .unwrap_or_else(|error| {
+                eprintln!("failed to provision Peering receipt reader: {error}");
+                std::process::exit(1);
+            });
+    }
+    if let Some(connectors) = config.peering_finalizer_connectors.clone() {
+        authority_service
+            .host_mut()
+            .install_peering_finalizer_connectors(connectors)
+            .unwrap_or_else(|error| {
+                eprintln!("failed to provision Peering finalizer connectors: {error}");
+                std::process::exit(1);
+            });
+    }
     if config.static_initial_cluster_map.is_none() {
         bootstrap_empty_raft_control_plane(authority_service.host(), config).unwrap_or_else(
             |error| {
@@ -2236,6 +2254,12 @@ fn run_raft_control_plane_process(config: &ServerConfig) -> ! {
         .serve_rpc(rpc_server, fatal_error_handler)
         .unwrap_or_else(|error| {
             eprintln!("failed to start OpenRaft RPC server: {error}");
+            std::process::exit(1);
+        });
+    authority_service
+        .start_peering_retirement_worker()
+        .unwrap_or_else(|error| {
+            eprintln!("failed to start Peering retirement worker: {error}");
             std::process::exit(1);
         });
     let mut unavailable_pg_reconciler = config.static_initial_cluster_map.as_ref().map(|_| {
@@ -3333,7 +3357,7 @@ where
         .map_err(|_| "ARGMIN_CONTROL_PLANE_HEARTBEAT_LEASE_MS is too large".to_string())?;
     let retry_delay = storage_node_control_plane_startup_retry_delay(config);
     let mut attempts = 0_u32;
-    let refresh = loop {
+    let (refresh, bootstrap_client) = loop {
         attempts = attempts.saturating_add(1);
         let heartbeat = bootstrap
             .control_plane_heartbeat(lease_ms)
@@ -3353,7 +3377,7 @@ where
                         attempts
                     );
                 }
-                break refresh;
+                break (refresh, control_plane);
             }
             Err(error) if error.is_retryable_heartbeat_startup_error() => {
                 let elapsed = monotonic_elapsed();
@@ -3376,7 +3400,12 @@ where
         .prepare(&runtime_map)
         .map_err(|error| error.to_string())?;
     match config.storage_rpc_server_auth.clone() {
-        Some(rpc_auth) => prepared_server = prepared_server.with_rpc_auth(rpc_auth),
+        Some(rpc_auth) => {
+            prepared_server = prepared_server.with_rpc_auth(rpc_auth);
+            if bootstrap_client.is_authenticated() {
+                prepared_server = prepared_server.with_peering_retirement_reader(bootstrap_client);
+            }
+        }
         None if config.allow_unauthenticated_internal_rpc_for_tests => {}
         None => {
             return Err("storage-node listeners require authenticated storage RPC".to_string());

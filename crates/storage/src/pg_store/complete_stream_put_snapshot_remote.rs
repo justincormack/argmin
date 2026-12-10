@@ -8,6 +8,29 @@ use crate::node_client::CompletePrimarySessionBorrow;
 use crate::storage_rpc::complete_stream_put_snapshot as wire;
 
 impl<'route> ConfirmedStagingWindow<'route> {
+    pub(in crate::node_runtime::pg_store) fn bind_parked_put_abort_transport(
+        &self,
+        client: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+        expected: &ExpectedStreamAppendState,
+    ) -> Result<crate::node_runtime::client_facade::ParkedPutAbortTransport, Error> {
+        self.require_valid()?;
+        self.terminal.owner.require_primary(client, session)?;
+        let held = session.borrow_complete_primary(
+            client,
+            self.id().pg_id(),
+            self.id().cluster_epoch(),
+            self.read.deadline(),
+        )?;
+        held.bind_parked_put_abort(
+            client,
+            &StreamPutSnapshotPreparation {
+                custody: self,
+                expected,
+            },
+        )
+    }
+
     pub(in crate::node_runtime) fn prepare_stream_put_remote(
         self,
         client: &UnixStorageNodeClient,

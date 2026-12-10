@@ -661,6 +661,10 @@ pub struct HttpFrontend {
     test_storage_cluster: Arc<storage::StorageCluster>,
     #[cfg(test)]
     actual_cors_metadata_lookup_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    test_part_finalize_handoff: Option<serve::TestPartFinalizeHandoff>,
+    #[cfg(test)]
+    test_retained_upload_part_fixture: Option<Arc<TestRetainedPartFixture>>,
 }
 
 impl Clone for HttpFrontend {
@@ -676,6 +680,10 @@ impl Clone for HttpFrontend {
                 self.actual_cors_metadata_lookup_count
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
+            #[cfg(test)]
+            test_part_finalize_handoff: self.test_part_finalize_handoff.clone(),
+            #[cfg(test)]
+            test_retained_upload_part_fixture: self.test_retained_upload_part_fixture.clone(),
         }
     }
 }
@@ -4628,6 +4636,7 @@ impl HttpFrontend {
 
     /// Start a stream-backed `PutObject` session after the body has exceeded
     /// one internal segment.
+    #[cfg(test)]
     fn start_streaming_put_session(
         &self,
         ctx: &StreamingPutContext,
@@ -4647,6 +4656,23 @@ impl HttpFrontend {
                     authorized_write,
                     ctx.storage_route_admission.authority_valid_until_ms(),
                 )
+        })
+    }
+
+    fn promote_streaming_put(
+        &self,
+        ctx: &StreamingPutContext,
+        first_segment: &[u8],
+        on_created: impl FnOnce(&SessionId) -> bool,
+    ) -> Result<crate::coordinator::StreamPutPromotion, ServerError> {
+        ctx.with_authorized_write(|authorized_write| {
+            self.coordinator.promote_stream_put_with_storage_admission(
+                &ctx.storage_route_admission,
+                authorized_write,
+                first_segment,
+                ctx.sse_customer.as_ref(),
+                on_created,
+            )
         })
     }
 
@@ -4833,6 +4859,8 @@ impl HttpFrontend {
         Self::require_content_sha256_for_sigv4_header_auth(req)?;
         let auth = self.authenticate_with_payload_check(req, false, Some(bucket))?;
         let storage_route_admission = self.coordinator.admit_storage_route_for_request()?;
+        #[cfg(test)]
+        let storage_route_admission = Arc::new(storage_route_admission);
         self.enforce_bucket_region_raw(&storage_route_admission, bucket, &auth)?;
 
         let requester = self.requester_from_auth(&auth, req)?;
@@ -4866,32 +4894,67 @@ impl HttpFrontend {
         let binding_upload_id = upload.upload_id().clone();
         let binding_bucket = upload.object.bucket.name.clone();
         let binding_key = upload.object.key.clone();
-        let stream_cleanup = self.coordinator.retained_stream_upload_cleanup(
-            &storage_route_admission,
-            &binding_bucket,
-            &binding_key,
-        )?;
-        let begin = self.coordinator.begin_stream_part_on_admitted_route(
-            &storage_route_admission,
-            &BeginStreamPartRequest {
-                upload,
-                part_number,
-                policy_context: crate::coordinator::PutObjectPolicyContext::default()
-                    .with_sse_customer_algorithm(
-                        sse_customer_request
-                            .as_ref()
-                            .map(SseCustomerRequest::algorithm),
-                    )
-                    .with_object_creation_operation(false),
-                sse_customer: sse_customer_request.as_ref(),
-            },
-        )?;
+        let begin_request = BeginStreamPartRequest {
+            upload,
+            part_number,
+            policy_context: crate::coordinator::PutObjectPolicyContext::default()
+                .with_sse_customer_algorithm(
+                    sse_customer_request
+                        .as_ref()
+                        .map(SseCustomerRequest::algorithm),
+                )
+                .with_object_creation_operation(false),
+            sse_customer: sse_customer_request.as_ref(),
+        };
+        let open_legacy = || -> Result<_, ServerError> {
+            let cleanup = self.coordinator.retained_stream_upload_cleanup(
+                &storage_route_admission,
+                &binding_bucket,
+                &binding_key,
+            )?;
+            let begin = self
+                .coordinator
+                .begin_stream_part_on_admitted_route(&storage_route_admission, &begin_request)?;
+            Ok((
+                StreamingPartBackend::Legacy(cleanup),
+                begin.session_id,
+                begin.checksum_algorithm,
+                begin.sse_customer,
+            ))
+        };
+        #[cfg(not(test))]
+        let (backend, session_id, upload_checksum_algorithm, sse_customer) = open_legacy()?;
+        #[cfg(test)]
+        let (backend, session_id, upload_checksum_algorithm, sse_customer) =
+            if let Some(fixture) = &self.test_retained_upload_part_fixture {
+                let prepared = self.coordinator.prepare_test_retained_upload_part(
+                    Arc::clone(&storage_route_admission),
+                    &begin_request,
+                )?;
+                let session = prepared.session_id().clone();
+                let algorithm = prepared.checksum_algorithm();
+                let sse_customer_response = prepared.sse_customer_response_headers();
+                (
+                    StreamingPartBackend::Retained(Box::new(TestRetainedPartBackend {
+                        fixture: Arc::clone(fixture),
+                        sse_customer_response,
+                        phase: std::sync::Mutex::new(Some(TestRetainedPartPhase::Ready(Box::new(
+                            prepared,
+                        )))),
+                    })),
+                    session,
+                    algorithm,
+                    None,
+                )
+            } else {
+                open_legacy()?
+            };
         Ok(StreamingPartContext {
             trace: current_trace_context(),
             storage_route_admission,
-            stream_cleanup,
+            backend,
             binding: StreamPartBinding::new(
-                StreamObjectBinding::new(begin.session_id, binding_bucket, binding_key),
+                StreamObjectBinding::new(session_id, binding_bucket, binding_key),
                 binding_upload_id,
                 part_number,
             ),
@@ -4899,11 +4962,11 @@ impl HttpFrontend {
             expected_bucket_owner,
             checksum: StreamingPartChecksumContract {
                 content_md5,
-                upload_checksum_algorithm: begin.checksum_algorithm,
+                upload_checksum_algorithm,
                 claim: claimed_checksum,
                 response_headers: ChecksumResponseHeaders(checksum_response),
             },
-            sse_customer: begin.sse_customer,
+            sse_customer,
             auth_mode: auth.mode,
             streaming_signing: auth.streaming,
         })
@@ -4928,6 +4991,42 @@ impl HttpFrontend {
             segment_index,
             data.len()
         );
+        #[cfg(test)]
+        if let StreamingPartBackend::Retained(retained) = &ctx.backend {
+            let phase = retained
+                .phase
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one fixture append worker");
+            let next = match phase {
+                TestRetainedPartPhase::Ready(prepared) => {
+                    assert_eq!(segment_index, 0);
+                    assert_eq!(prepared.session_id(), ctx.session_id());
+                    let fixture = retained
+                        .fixture
+                        .cohort
+                        .upgrade()
+                        .expect("retained fixture must outlive its request");
+                    prepared.assert_start(&self.coordinator, &fixture, data)?
+                }
+                TestRetainedPartPhase::Parked(body) => {
+                    assert_eq!(body.next_segment(), (ctx.session_id(), segment_index));
+                    let fixture = retained
+                        .fixture
+                        .cohort
+                        .upgrade()
+                        .expect("retained fixture must outlive its request");
+                    body.assert_append(&self.coordinator, &fixture, data)
+                        .map_err(|failure| retained.fixture.record_worker_failure(failure))?
+                }
+            };
+            *retained.phase.lock().unwrap() = Some(TestRetainedPartPhase::Parked(Box::new(next)));
+            if segment_index == 0 {
+                retained.fixture.first_parked.notify_one();
+            }
+            return Ok(());
+        }
         self.coordinator.append_stream_part_data_on_admitted_route(
             &ctx.storage_route_admission,
             &crate::coordinator::AppendStreamPartRequest {
@@ -4984,31 +5083,75 @@ impl HttpFrontend {
         };
         let effective_claim = trailer_claim.as_ref().or(ctx.checksum.claim.as_ref());
 
-        let result = self
-            .coordinator
-            .finalize_stream_part_with_storage_admission(
-                &ctx.storage_route_admission,
-                FinalizeStreamPartRequest {
-                    upload: MultipartObjectRequest::new(
-                        ctx.bucket().clone(),
-                        ctx.key().clone(),
-                        ctx.upload_id().clone(),
-                        ctx.requester.clone(),
-                        ctx.expected_bucket_owner.as_deref(),
-                    ),
-                    session_id: ctx.session_id(),
-                    part_number: ctx.part_number(),
-                    crc64,
-                    total_size,
-                    claimed_checksum: effective_claim,
-                    computed_checksum,
-                },
-            )?;
+        let result = match &ctx.backend {
+            #[cfg(test)]
+            StreamingPartBackend::Retained(retained) => {
+                let phase = retained
+                    .phase
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one fixture EOF worker");
+                let fixture = retained
+                    .fixture
+                    .cohort
+                    .upgrade()
+                    .expect("retained fixture must outlive its EOF worker");
+                match phase {
+                    TestRetainedPartPhase::Ready(prepared) => {
+                        assert_eq!(prepared.session_id(), ctx.session_id());
+                        assert_eq!(total_size, 0, "nonempty part must have parked body custody");
+                        prepared.assert_finish_empty(
+                            &self.coordinator,
+                            &fixture,
+                            effective_claim,
+                            computed_checksum.as_ref(),
+                        )?
+                    }
+                    TestRetainedPartPhase::Parked(body) => {
+                        assert_eq!(body.next_segment().0, ctx.session_id());
+                        body.assert_finish(
+                            &self.coordinator,
+                            &fixture,
+                            total_size,
+                            crc64,
+                            effective_claim,
+                            computed_checksum.as_ref(),
+                        )
+                        .map_err(|failure| retained.fixture.record_worker_failure(failure))?
+                    }
+                }
+            }
+            StreamingPartBackend::Legacy(_) => self
+                .coordinator
+                .finalize_stream_part_with_storage_admission(
+                    &ctx.storage_route_admission,
+                    FinalizeStreamPartRequest {
+                        upload: MultipartObjectRequest::new(
+                            ctx.bucket().clone(),
+                            ctx.key().clone(),
+                            ctx.upload_id().clone(),
+                            ctx.requester.clone(),
+                            ctx.expected_bucket_owner.as_deref(),
+                        ),
+                        session_id: ctx.session_id(),
+                        part_number: ctx.part_number(),
+                        crc64,
+                        total_size,
+                        claimed_checksum: effective_claim,
+                        computed_checksum,
+                    },
+                )?,
+        };
 
-        let sse_customer_headers = ctx
-            .sse_customer
-            .as_ref()
-            .map(|sse_customer| sse_customer.request().response_headers());
+        let sse_customer_headers = match &ctx.backend {
+            StreamingPartBackend::Legacy(_) => ctx
+                .sse_customer
+                .as_ref()
+                .map(|sse_customer| sse_customer.request().response_headers()),
+            #[cfg(test)]
+            StreamingPartBackend::Retained(retained) => retained.sse_customer_response.clone(),
+        };
         let mut resp = S3Response::upload_part(
             &result.etag,
             result.checksum.as_ref(),
@@ -5051,6 +5194,9 @@ impl HttpFrontend {
 
     /// Abort a streaming `UploadPart` session (best-effort cleanup).
     fn abort_streaming_part(&self, ctx: &StreamingPartContext) {
+        let Some(cleanup) = ctx.backend.legacy_cleanup() else {
+            return;
+        };
         let _trace = observability::AttachedTrace::new(ctx.trace.clone());
         observability::trace_scope!(
             TRACE_TARGET,
@@ -5063,7 +5209,7 @@ impl HttpFrontend {
         );
         let _ = self
             .coordinator
-            .abort_stream_upload_with_retained_cleanup(&ctx.stream_cleanup, ctx.session_id());
+            .abort_stream_upload_with_retained_cleanup(cleanup, ctx.session_id());
         let _ = observability::emit_stream_upload_phase(
             &ctx.trace,
             TRACE_TARGET,
@@ -5159,8 +5305,11 @@ struct StreamingPostContext {
 /// Created by `prepare_streaming_part`, used across async/blocking boundaries.
 struct StreamingPartContext {
     trace: observability::TraceContext,
+    #[cfg(not(test))]
     storage_route_admission: storage::StorageClusterRouteAdmission,
-    stream_cleanup: storage::RetainedStreamUploadCleanup,
+    #[cfg(test)]
+    storage_route_admission: Arc<storage::StorageClusterRouteAdmission>,
+    backend: StreamingPartBackend,
     binding: StreamPartBinding,
     requester: crate::coordinator::Requester,
     expected_bucket_owner: Option<String>,
@@ -5171,6 +5320,99 @@ struct StreamingPartContext {
     auth_mode: auth::AuthMode,
     /// Signing context for aws-chunked modes, None for unsigned/plain.
     streaming_signing: Option<auth::StreamingSigningContext>,
+}
+
+enum StreamingPartBackend {
+    Legacy(storage::RetainedStreamUploadCleanup),
+    #[cfg(test)]
+    Retained(Box<TestRetainedPartBackend>),
+}
+
+impl StreamingPartBackend {
+    fn legacy_cleanup(&self) -> Option<&storage::RetainedStreamUploadCleanup> {
+        match self {
+            Self::Legacy(cleanup) => Some(cleanup),
+            #[cfg(test)]
+            Self::Retained(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+struct TestRetainedPartBackend {
+    fixture: Arc<TestRetainedPartFixture>,
+    sse_customer_response: Option<server_core::sse::SseCustomerResponseHeaders>,
+    phase: std::sync::Mutex<Option<TestRetainedPartPhase>>,
+}
+
+#[cfg(test)]
+struct TestRetainedPartFixture {
+    cohort: std::sync::Weak<storage::test_support::TestRetainedUploadPartCohort>,
+    stopped: std::sync::Mutex<Vec<server_core::coordinator::TestStoppedRetainedUploadPart>>,
+    first_parked: tokio::sync::Notify,
+    stopped_ready: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl TestRetainedPartFixture {
+    fn new(cohort: &Arc<storage::test_support::TestRetainedUploadPartCohort>) -> Self {
+        Self {
+            cohort: Arc::downgrade(cohort),
+            stopped: std::sync::Mutex::default(),
+            first_parked: tokio::sync::Notify::new(),
+            stopped_ready: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn retain_stopped(&self, owner: server_core::coordinator::TestStoppedRetainedUploadPart) {
+        self.stopped
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(owner);
+        self.stopped_ready.notify_one();
+    }
+
+    fn record_stop(
+        &self,
+        failure: server_core::coordinator::TestRetainedPartPreflightFailure,
+    ) -> ServerError {
+        let (error, stopped) = failure.into_parts();
+        self.retain_stopped(stopped);
+        error
+    }
+
+    fn record_worker_failure(
+        &self,
+        failure: server_core::coordinator::TestRetainedPartWorkerFailure,
+    ) -> ServerError {
+        use server_core::coordinator::TestRetainedPartWorkerFailure as Failure;
+        match failure {
+            Failure::Preflight(failure) => self.record_stop(*failure),
+            Failure::RecoveryRequired(error) => error,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRetainedPartBackend {
+    fn drop(&mut self) {
+        // Body validation and request cancellation may happen between worker
+        // calls. A parked owner is still meaningful even if EOF was never
+        // attempted. Ready alone has not created a session.
+        let phase = self
+            .phase
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(TestRetainedPartPhase::Parked(body)) = phase.take() {
+            self.fixture.retain_stopped(body.into_stopped());
+        }
+    }
+}
+
+#[cfg(test)]
+enum TestRetainedPartPhase {
+    Ready(Box<server_core::coordinator::TestPreparedRetainedUploadPart>),
+    Parked(Box<server_core::coordinator::TestRetainedStreamPartBody>),
 }
 
 impl StreamObjectBinding {

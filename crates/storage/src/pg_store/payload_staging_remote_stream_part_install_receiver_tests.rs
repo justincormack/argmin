@@ -3,7 +3,145 @@
 
 //! Authenticated receiver/SQL evidence, not sender custody or payload readback.
 use super::*;
+use crate::metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload};
+use crate::node_runtime::traits::PgMetadataStore;
 use crate::storage_rpc::complete_stream_part_install as install;
+
+#[test]
+fn staging_parked_upload_part_abort_rpc_requires_section_and_retries_exactly() {
+    use crate::storage_rpc::complete_parked_part_abort as abort_wire;
+    for tls in [false, true] {
+        for appended in [false, true] {
+            with_request(tls, appended, false, |f, session, original| {
+                let bytes = original.bytes();
+                let server = &f.remote(NodeId::new(4)).unwrap().server;
+                server.test_parked_part_abort_admission(bytes);
+                let before = f.observe();
+                let node = f.node(NodeId::new(4));
+                let id = f.context.id();
+                let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let hits = std::sync::Arc::clone(&attempts);
+                server.set_response_frame_test_hook(std::sync::Arc::new(move |kind, frame| {
+                    if kind == Kind::StagingParkedPartAbortInstall
+                        && hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                    {
+                        assert!(rpc::decode_storage_rpc_response_payload(&frame.payload)
+                            .unwrap()
+                            .is_ok());
+                        frame.payload =
+                            rpc::encode_storage_rpc_error_response(&rpc::StorageRpcErrorResponse {
+                                code: rpc::StorageRpcErrorCode::MetadataCommandMutationUncertain,
+                                message: "lost parked part abort acknowledgement".into(),
+                            })
+                            .unwrap();
+                        rpc::set_storage_rpc_response_connection_reusable(&mut frame.payload, true)
+                            .unwrap();
+                    }
+                }));
+                let error = session
+                    .test_parked_part_abort_install_request(bytes.to_vec())
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    rpc::StorageRpcErrorCode::MetadataCommandMutationUncertain
+                );
+                let installed = f.observe();
+                assert_eq!(installed[..4], before[..4]);
+                assert_ne!(installed[4], before[4]);
+                let reply = session
+                    .test_parked_part_abort_install_request(bytes.to_vec())
+                    .unwrap()
+                    .unwrap();
+                let reply = abort_wire::decode_response(bytes, &reply).unwrap();
+                {
+                    let pg = node.get_pg(id.pg_id().get()).unwrap();
+                    let pending = pg
+                        .inspect_complete_pending_command(4, &topology())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(pending.id.log_index().get(), id.log_index().get() + 1);
+                    assert!(!pending.publication_started);
+                    let (stored, crc): (Vec<u8>, i64) = pg.conn.query_row(
+                        "SELECT command_bytes, command_checksum FROM metadata_command_pending_slot",
+                        [], |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).unwrap();
+                    assert_eq!(stored, reply.command);
+                    assert_eq!(crc as u64, reply.checksum);
+                    let request = wire::decode_request(bytes).unwrap();
+                    let staged_segments = pg
+                        .list_stream_segments(&request.session.session_id)
+                        .unwrap();
+                    assert_eq!(staged_segments.len(), usize::from(appended));
+                    ContextualCommand::decode_command(reply.command, reply.checksum, &topology())
+                        .unwrap()
+                        .assert_command_for_test(&MetadataCommandEnvelope::new(
+                            pending.id,
+                            MetadataCommandPayload::AbortStreamUpload(Box::new(
+                                crate::metadata_command::AbortStreamUploadCommand {
+                                    bucket: request.session.bucket,
+                                    key: request.session.key,
+                                    session_id: request.session.session_id,
+                                    staged_segments,
+                                    stream_create_bucket_write_reservation: None,
+                                },
+                            )),
+                        ));
+                }
+                let mut crossed = wire::decode_request(bytes).unwrap();
+                crossed.window.route.deadline.portable_wall_valid_until_ms -= 1;
+                let crossed = wire::encode_request(&crossed).unwrap();
+                let error = session
+                    .test_parked_part_abort_install_request(crossed.bytes().to_vec())
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    error
+                        .message
+                        .contains("retry changed request or exact command"),
+                    "{error:?}"
+                );
+                assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+                assert_eq!(f.observe(), installed);
+                require_finished(f);
+            });
+        }
+    }
+}
+
+#[test]
+fn staging_parked_upload_part_abort_rpc_checks_cutoff_at_sql() {
+    for tls in [false, true] {
+        with_request(tls, true, false, |f, session, request| {
+            let mut query = wire::decode_request(request.bytes()).unwrap();
+            query.window.route.deadline.portable_wall_valid_until_ms =
+                crate::clock::current_time_millis() + 20_000;
+            let request = wire::encode_request(&query).unwrap();
+            let server = &f.remote(NodeId::new(4)).unwrap().server;
+            // Arm the owner-local hook on this authenticated connection.
+            server.set_response_frame_test_hook(Arc::new(move |kind, _| {
+                if kind == Kind::StagingStreamPartSnapshot {
+                    StorageNodeServer::test_expire_stream_part_at_install(false);
+                }
+            }));
+            session
+                .test_stream_part_snapshot_request(request.bytes().to_vec())
+                .unwrap()
+                .unwrap();
+            let before = f.observe();
+            let error = session
+                .test_parked_part_abort_install_request(request.bytes().to_vec())
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error.message.contains("expired") || error.message.contains("cutoff"),
+                "{error:?}"
+            );
+            assert_eq!(f.observe(), before);
+            require_finished(f);
+        });
+    }
+}
 
 fn prepared(
     f: &Mixed,

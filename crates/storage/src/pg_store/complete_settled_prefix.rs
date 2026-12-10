@@ -5,10 +5,10 @@
 //! Complete startup recovery or explicit read-only Direct PUT reinspection can
 //! seed the private validation entry. Closed
 //! same-epoch complete application can advance an already validated entry, and
-//! closed pending installation/publication/retirement and confirmed stream
-//! cursor allocation can preserve it. Other
-//! SQLite writes invalidate it, including noncanonical tables and rolled-back
-//! writes. Lookup never repairs caches, replays commands, scans
+//! closed pending installation/publication/retirement, confirmed stream cursor
+//! allocation, and exact reservation and shard-ack sidecar writes can preserve it.
+//! Other SQLite writes invalidate it, including noncanonical tables and
+//! rolled-back writes. Lookup never repairs caches, replays commands, scans
 //! materialized tables, generates checkpoints, or promotes a cold entry.
 //!
 //! The candidate embedded confirmation owner holds primary serialization and
@@ -28,6 +28,16 @@ use std::cell::RefCell;
 mod application;
 #[path = "complete_command_recovery.rs"]
 mod recovery;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use recovery::PeeringFinalizerReleasePermit;
+#[cfg(test)]
+pub(in crate::node_runtime) use recovery::{
+    PeeringReplicaDelivery, PeeringReplicaRemoteAttempt, PeeringRestartResumeError,
+};
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use recovery::{
+    PeeringReplicaFixtureInputs, PeeringReplicaRestartProgress,
+};
 #[path = "complete_prefix_transitions.rs"]
 mod transitions;
 pub(in crate::node_runtime) use application::{

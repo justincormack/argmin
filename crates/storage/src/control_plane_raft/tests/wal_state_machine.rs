@@ -132,7 +132,21 @@ fn control_plane_raft_wal_v2_full_file_layout_is_exact() {
         u64::try_from(bytes.len() - header_len).unwrap()
     );
     let frozen = raft_test_decode_hex(include_str!("wal_v2_command_v20_state_v32.hex"));
-    assert_eq!(bytes, crate::tests::frozen_hex_fixture(include_str!("wal_v2_command_v21_state_v33.hex")));
+    assert_eq!(bytes, crate::tests::frozen_hex_fixture(include_str!("wal_v2_command_v24.hex")));
+    let retired = raft_test_decode_hex(include_str!("wal_v2_command_v23.hex"));
+    let retired_path = tmp.path().join("v23.wal");
+    fs::write(&retired_path, &retired).unwrap();
+    let retired_wal = test_raft_wal_file(&retired_path, "test-cluster", 1);
+    let error = retired_wal.read_records_from(0).unwrap_err();
+    assert!(error.to_string().contains("unsupported control-plane command version 23"), "{error}");
+    assert_eq!(fs::read(retired_path).unwrap(), retired);
+    let retired = raft_test_decode_hex(include_str!("wal_v2_command_v22.hex"));
+    let retired_path = tmp.path().join("v22.wal");
+    fs::write(&retired_path, &retired).unwrap();
+    let retired_wal = test_raft_wal_file(&retired_path, "test-cluster", 1);
+    let error = retired_wal.read_records_from(0).unwrap_err();
+    assert!(error.to_string().contains("unsupported control-plane command version 22"), "{error}");
+    assert_eq!(fs::read(retired_path).unwrap(), retired);
     assert_eq!(
         (
             frozen.len(),
@@ -632,7 +646,16 @@ fn control_plane_raft_wal_compaction_preserves_checkpoint_suffix() {
         .unwrap();
     assert_eq!(compacted_base, checkpoint_offset);
     let frozen = raft_test_decode_hex(include_str!("compaction_v6_state_v32.hex"));
-    assert_eq!(checkpoint_artifact_bytes, crate::tests::frozen_hex_fixture(include_str!("compaction_v6_state_v33.hex")));
+    let predecessor = raft_test_decode_hex(include_str!("compaction_v6_state_v33.hex"));
+    let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(&predecessor).unwrap_err();
+    assert!(error.to_string().contains("unsupported control-plane state version 33"), "{error}");
+    let predecessor = raft_test_decode_hex(include_str!("compaction_v6_state_v34.hex"));
+    let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(&predecessor).unwrap_err();
+    assert!(error.to_string().contains("unsupported control-plane state version 34"), "{error}");
+    let predecessor = raft_test_decode_hex(include_str!("compaction_v6_state_v35.hex"));
+    let error = ControlPlaneRaftRestartArtifact::decode_durable_artifact(&predecessor).unwrap_err();
+    assert!(error.to_string().contains("unsupported control-plane state version 35"), "{error}");
+    assert_eq!(checkpoint_artifact_bytes, crate::tests::frozen_hex_fixture(include_str!("compaction_v6_state_v36.hex")));
     assert_eq!(
         (
             checkpoint_offset,

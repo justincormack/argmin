@@ -8,6 +8,7 @@ use super::*;
 
 #[path = "terminal.rs"]
 mod terminal;
+pub(super) use terminal::RemoteStreamAppendTerminal;
 
 #[must_use]
 pub(in crate::node_runtime) struct AcknowledgedStreamAppendPublication<'route> {
@@ -30,6 +31,10 @@ impl<'route> StreamAppendPublicationFailure<'route> {
         self,
     ) -> AcknowledgedStreamAppendSubmission<'route> {
         *self.owner
+    }
+
+    pub(super) fn into_parts(self) -> (Box<AcknowledgedStreamAppendSubmission<'route>>, Error) {
+        (self.owner, self.error)
     }
 }
 
@@ -84,6 +89,45 @@ impl<'route> AcknowledgedStreamAppendSubmission<'route> {
 }
 
 impl AcknowledgedStreamAppendPublication<'_> {
+    pub(super) fn recovery_command(&self) -> Result<(MetadataCommandId, [u8; 32]), Error> {
+        let request = self
+            .sender
+            .source
+            .request(self.sender.node_id)
+            .map_err(|error| Error::Window(error.to_string()))?;
+        Ok((request.id(), request.command_sha256()))
+    }
+
+    pub(super) fn recovery_applications(
+        &self,
+    ) -> std::collections::BTreeMap<NodeId, ApplicationObservation> {
+        self.sender.applications.clone()
+    }
+
+    pub(super) fn apply_remaining_remote_cohort(
+        &mut self,
+        primary: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+    ) -> Result<(), FanoutError> {
+        let route = &self.custody.writer().allocated.window.terminal.owner.route;
+        let primary_node = route.primary();
+        let mut replicas: Vec<_> = route.nodes().filter(|&node| node != primary_node).collect();
+        replicas.sort_unstable();
+        let mut replicas = replicas.into_iter();
+        let witness = replicas.next();
+        let ordered = witness
+            .into_iter()
+            .chain(std::iter::once(primary_node))
+            .chain(replicas);
+        let targets = ordered
+            .filter(|&node| self.application(node) != ApplicationObservation::Applied)
+            .map(|node| route.remote_append_member_client(node))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        for remote in targets {
+            self.apply_remote(primary, session, remote)?;
+        }
+        Ok(())
+    }
     pub(in crate::node_runtime) fn id(&self) -> MetadataCommandId {
         self.sender
             .id()

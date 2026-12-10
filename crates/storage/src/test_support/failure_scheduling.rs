@@ -33,6 +33,10 @@ impl TestStorageFailureGuard {
 /// storage errors, route coordinates, hook callbacks, and hook registries stay
 /// inside the storage crate.
 pub trait StorageClusterFailureTestSupport {
+    /// Suppress the next successful streamed PUT creation reply after the
+    /// session and its reservation have durably taken effect.
+    fn test_lose_next_stream_put_creation_reply(&self) -> TestStorageFailureGuard;
+
     /// Fail every retained stream abort with retryable metadata contention.
     fn test_fail_retained_stream_abort_with_contention(&self) -> TestStorageFailureGuard;
 
@@ -105,6 +109,12 @@ fn require_expected_cleanup_error(
 }
 
 impl StorageClusterFailureTestSupport for StorageCluster {
+    fn test_lose_next_stream_put_creation_reply(&self) -> TestStorageFailureGuard {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let guard = self.test_install_stream_put_creation_reply_loss(Arc::clone(&hits));
+        TestStorageFailureGuard::new(guard, hits)
+    }
+
     fn test_fail_retained_stream_abort_with_contention(&self) -> TestStorageFailureGuard {
         let invocations = Arc::new(AtomicUsize::new(0));
         let hook_invocations = Arc::clone(&invocations);

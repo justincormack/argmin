@@ -208,7 +208,7 @@ impl StorageNodeConnectionHandler {
         route: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_stream_allocation_response(session, route, bytes);
         }

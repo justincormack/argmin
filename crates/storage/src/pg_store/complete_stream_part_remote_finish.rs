@@ -20,6 +20,62 @@ pub(in crate::node_runtime) enum RemoteStreamPartFinishError {
     Result(StoreError),
 }
 
+impl RemoteStreamPartFinishError {
+    pub(in crate::node_runtime::pg_store) fn permits_exact_retry(&self) -> bool {
+        let cause = match self {
+            Self::Installation(Error::Store(error))
+            | Self::Release(crate::BucketSnapshotLoadError::Store(error))
+            | Self::Retirement(
+                CompleteRetirementSendError::NotSent(error)
+                | CompleteRetirementSendError::Unconfirmed(error),
+            ) => Some(error),
+            Self::Publication(error) => error.remote_send_error(),
+            // No terminal effect remains to retry while projecting a result.
+            _ => None,
+        };
+        cause.is_some_and(StoreError::permits_exact_metadata_command_retry)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn staging_remote_stream_part_terminal_retry_classifies_each_phase() {
+    use crate::node_runtime::pg_store::{
+        CompleteApplicationSendError, CompletePublicationSendError,
+    };
+    use crate::storage_rpc::StorageRpcErrorCode as Code;
+    use RemoteStreamPartFinishError as FinishError;
+
+    let cause = |failure| StoreError::StorageRpc {
+        node_id: 4,
+        operation: "test exact UploadPart retry",
+        failure,
+        detail: crate::StorageNodeFailureDetail::new("test"),
+    };
+    for (code, retryable) in [
+        (Code::MetadataCommandMutationUncertain, true),
+        (Code::MetadataCommandIntegrity, false),
+    ] {
+        let cases = [
+            FinishError::Installation(cause(code).into()),
+            FinishError::Publication(FanoutError::Publication(
+                CompletePublicationSendError::Unconfirmed(cause(code)).into(),
+            )),
+            FinishError::Publication(FanoutError::Application(
+                CompleteApplicationSendError::Unconfirmed(cause(code)).into(),
+            )),
+            FinishError::Release(crate::BucketSnapshotLoadError::Store(cause(code))),
+            FinishError::Retirement(CompleteRetirementSendError::Unconfirmed(cause(code))),
+        ];
+        for error in cases {
+            assert_eq!(error.permits_exact_retry(), retryable, "{error:?}");
+        }
+    }
+    let transient = Code::MetadataCommandMutationUncertain;
+    assert!(!FinishError::Result(cause(transient)).permits_exact_retry());
+    assert!(!FinishError::Publication(FanoutError::Scope(cause(transient))).permits_exact_retry());
+}
+
 impl std::fmt::Display for RemoteStreamPartFinishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -81,14 +137,74 @@ impl<'request, 'route> RemoteStreamPartTerminal<'request, 'route> {
 }
 
 impl<'request, 'route, T> RemoteStreamPartFinishFailure<'request, 'route, T> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime::pg_store) fn fixture_terminal_progress(
+        &self,
+    ) -> Option<(
+        TerminalReservationObservation,
+        TerminalSlotRetirementObservation,
+    )> {
+        match &self.phase {
+            Phase::Terminal(owner) => Some((owner.reservation(), owner.retirement())),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime::pg_store) fn fixture_publication(
+        &self,
+    ) -> Option<PublicationObservation> {
+        match &self.phase {
+            Phase::Publication(owner) => Some(owner.publication()),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime::pg_store) fn fixture_application(
+        &self,
+        node: NodeId,
+    ) -> ApplicationObservation {
+        match &self.phase {
+            Phase::Publication(owner) => owner.application(node),
+            _ => ApplicationObservation::NoAttemptObserved,
+        }
+    }
+
+    pub(in crate::node_runtime::pg_store) fn retry_bounds(
+        &self,
+        primary: &UnixStorageNodeClient,
+        session: &UnixStorageNodeMetadataCommandSession,
+        replicas: &[&UnixStorageNodeClient],
+    ) -> Result<(Instant, u64), RemoteStreamPartFinishError> {
+        self.phase.require_connections(primary, session, replicas)?;
+        Ok(self.cutoff())
+    }
+
     /// Only definitive non-acceptance permits discarding this decision. A lost
     /// reply or later phase retains the exact command, value and finalizer.
     pub(in crate::node_runtime) fn into_reinspection(
         self,
     ) -> Result<StreamPartReinspection<'request, 'route>, Self> {
+        self.into_reinspection_with_error().map(|(owner, _)| owner)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn into_error(self) -> Box<RemoteStreamPartFinishError> {
+        self.error
+    }
+
+    pub(in crate::node_runtime::pg_store) fn into_reinspection_with_error(
+        self,
+    ) -> Result<
+        (
+            StreamPartReinspection<'request, 'route>,
+            Box<RemoteStreamPartFinishError>,
+        ),
+        Self,
+    > {
         match self.phase {
             Phase::Installation(owner) => match owner.into_reinspection() {
-                Ok(owner) => Ok(owner),
+                Ok(owner) => Ok((owner, self.error)),
                 Err(owner) => Err(Self {
                     phase: Phase::Installation(owner),
                     value: self.value,
@@ -149,17 +265,22 @@ impl<'request, 'route, T> RemoteStreamPartFinishFailure<'request, 'route, T> {
     }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_cutoff(&self) -> (Instant, u64) {
-        match &self.phase {
-            Phase::Installation(owner) => {
-                let read = &owner.terminal.custody.custody.read;
-                (
-                    read.deadline(),
-                    read.publication_cutoff().portable_wall_valid_until_ms,
-                )
+        self.cutoff()
+    }
+
+    fn cutoff(&self) -> (Instant, u64) {
+        let read = match &self.phase {
+            Phase::Installation(owner) => &owner.terminal.custody.custody.read,
+            Phase::Publication(owner) => &owner.custody.custody.read,
+            Phase::Terminal(owner) => {
+                let cutoff = owner.terminal.owner.captured_deadline();
+                return (cutoff.local, cutoff.portable.portable_wall_valid_until_ms);
             }
-            Phase::Publication(owner) => owner.test_cutoff(),
-            Phase::Terminal(owner) => owner.test_cutoff(),
-        }
+        };
+        (
+            read.deadline(),
+            read.publication_cutoff().portable_wall_valid_until_ms,
+        )
     }
 }
 

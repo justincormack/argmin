@@ -33,8 +33,8 @@ use storage::control_plane::{
     CONTROL_PLANE_RPC_MAX_FRAME_BYTES, CONTROL_PLANE_RPC_MAX_SERVER_OPERATION_TIMEOUT,
 };
 use storage::control_plane_auth::{
-    ControlPlaneAuthPrincipal, ControlPlaneScopedCredential, ControlPlaneScopedCredentialInput,
-    ControlPlaneScopedCredentialStore,
+    ControlPlaneAuthPrincipal, ControlPlaneAuthService, ControlPlaneScopedCredential,
+    ControlPlaneScopedCredentialInput, ControlPlaneScopedCredentialStore,
 };
 use storage::control_plane_raft::{
     ControlPlaneRaftPeerClientEndpoint, ControlPlaneRaftPeerTransportLimits,
@@ -181,6 +181,8 @@ enum AuthPrincipal {
     Frontend,
     Admin,
     Maintenance,
+    PeeringReceiptReader,
+    PeeringFinalizerRelease,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq)]
@@ -1097,6 +1099,24 @@ impl ValidatedStaticClusterManifest {
                 id: CredentialPrincipalId::Instance(instance_id.clone()),
             });
         }
+        if selected_process.kind == ProcessKind::ControlPlane {
+            for principal in [
+                AuthPrincipal::PeeringReceiptReader,
+                AuthPrincipal::PeeringFinalizerRelease,
+            ] {
+                if self
+                    .manifest
+                    .auth_credentials
+                    .iter()
+                    .any(|credential| credential.principal == principal)
+                {
+                    required.insert(CredentialPrincipalKey {
+                        principal,
+                        id: CredentialPrincipalId::Service,
+                    });
+                }
+            }
+        }
 
         for endpoint in self
             .manifest
@@ -1117,6 +1137,8 @@ impl ValidatedStaticClusterManifest {
                     AuthPrincipal::Frontend,
                     AuthPrincipal::Admin,
                     AuthPrincipal::Maintenance,
+                    AuthPrincipal::PeeringReceiptReader,
+                    AuthPrincipal::PeeringFinalizerRelease,
                 ][..],
             };
             for credential in &self.manifest.auth_credentials {
@@ -1956,6 +1978,10 @@ impl ValidatedStaticClusterManifest {
         let mut admin_auth_credentials = Vec::new();
         let mut raft_signer = None;
         let mut live_pg_metadata_transfer_storage_signer = None;
+        let mut receipt_credentials = Vec::new();
+        let mut receipt_signer = None;
+        let mut finalizer_credentials = Vec::new();
+        let mut finalizer_signer = None;
         for credential in &material.auth_credentials {
             let secret = BinarySecretConfigValue::from_bytes(credential.secret.clone());
             let signer = (
@@ -2024,6 +2050,20 @@ impl ValidatedStaticClusterManifest {
                     return Err(
                         "maintenance-principal runtime activation is not implemented".to_string(),
                     );
+                }
+                (AuthPrincipal::PeeringReceiptReader, CredentialPrincipalId::Service) => {
+                    let scoped = scoped_peering_credential(&self.manifest.cluster.id, credential)?;
+                    if credential.use_for_signing {
+                        receipt_signer = Some(scoped.clone());
+                    }
+                    receipt_credentials.push(scoped);
+                }
+                (AuthPrincipal::PeeringFinalizerRelease, CredentialPrincipalId::Service) => {
+                    let scoped = scoped_peering_credential(&self.manifest.cluster.id, credential)?;
+                    if credential.use_for_signing {
+                        finalizer_signer = Some(scoped.clone());
+                    }
+                    finalizer_credentials.push(scoped);
                 }
                 _ => {
                     return Err(
@@ -2156,6 +2196,53 @@ impl ValidatedStaticClusterManifest {
         config.storage_rpc_client_endpoints = storage_rpc_client_endpoints;
         config.storage_rpc_live_pg_metadata_transfer_client_auth =
             Some(storage_rpc_live_pg_metadata_transfer_client_auth);
+        if let Some(signer) = receipt_signer {
+            let verifier = StorageRpcServerAuthConfig::new(
+                &self.manifest.cluster.id,
+                ControlPlaneScopedCredentialStore::new(receipt_credentials)
+                    .map_err(|error| error.to_string())?,
+                self.manifest.cluster.topology_generation,
+                &self.topology_digest,
+            )
+            .map_err(|error| error.to_string())?;
+            let topology = storage::PgTopology::new(&(0..config.pg_count).collect::<Vec<_>>())
+                .map_err(|error| error.to_string())?;
+            config.peering_receipt_reader = Some(
+                storage::PeeringReceiptRemovalReader::prepare(
+                    signer,
+                    &verifier,
+                    storage::ClusterEpoch::new(config.storage_cluster_epoch)
+                        .ok_or_else(|| "invalid initial storage epoch".to_string())?,
+                    config.storage_rpc_client_endpoints.clone(),
+                    topology,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        }
+        if let Some(signer) = finalizer_signer {
+            let verifier = StorageRpcServerAuthConfig::new(
+                &self.manifest.cluster.id,
+                ControlPlaneScopedCredentialStore::new(finalizer_credentials)
+                    .map_err(|error| error.to_string())?,
+                self.manifest.cluster.topology_generation,
+                &self.topology_digest,
+            )
+            .map_err(|error| error.to_string())?
+            .with_transport_limits(storage_transport_limits);
+            let topology = storage::PgTopology::new(&(0..config.pg_count).collect::<Vec<_>>())
+                .map_err(|error| error.to_string())?;
+            config.peering_finalizer_connectors = Some(
+                storage::PeeringFinalizerConnectors::prepare(
+                    signer,
+                    &verifier,
+                    storage::ClusterEpoch::new(config.storage_cluster_epoch)
+                        .ok_or_else(|| "invalid initial storage epoch".to_string())?,
+                    config.storage_rpc_client_endpoints.clone(),
+                    topology,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        }
         config.static_cluster_identity = Some(self.configured_static_identity());
         config.static_initial_cluster_map = Some(static_initial_cluster_map);
         Ok(config)
@@ -2501,6 +2588,12 @@ impl ValidatedStaticClusterManifest {
                         Some(Ok(ControlPlaneAuthPrincipal::LocalMaintenance {
                             process_id: process_id.clone(),
                         }))
+                    }
+                    (AuthPrincipal::PeeringReceiptReader, CredentialPrincipalId::Service) => {
+                        Some(peering_service_principal(AuthPrincipal::PeeringReceiptReader))
+                    }
+                    (AuthPrincipal::PeeringFinalizerRelease, CredentialPrincipalId::Service) => {
+                        Some(peering_service_principal(AuthPrincipal::PeeringFinalizerRelease))
                     }
                     (AuthPrincipal::RaftPeer, CredentialPrincipalId::Node(_)) => None,
                     _ => Some(Err(
@@ -3144,6 +3237,7 @@ impl fmt::Debug for ValidatedStaticClusterManifest {
 enum CredentialPrincipalId {
     Node(u64),
     Instance(String),
+    Service,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -3693,6 +3787,7 @@ fn encode_principal_identity(principal: &CredentialPrincipalKey) -> Vec<u8> {
             encoder.u8(2, 2);
             encoder.string(3, instance_id);
         }
+        CredentialPrincipalId::Service => encoder.u8(2, 3),
     }
     encoder.finish()
 }
@@ -3806,6 +3901,8 @@ const fn auth_principal_tag(value: AuthPrincipal) -> u8 {
         AuthPrincipal::Frontend => 3,
         AuthPrincipal::Admin => 4,
         AuthPrincipal::Maintenance => 5,
+        AuthPrincipal::PeeringReceiptReader => 6,
+        AuthPrincipal::PeeringFinalizerRelease => 7,
     }
 }
 
@@ -5712,6 +5809,10 @@ fn validate_auth_credentials(
                 if admin_ids.contains(instance_id.as_str()) => {}
             (AuthPrincipal::Maintenance, CredentialPrincipalId::Instance(instance_id))
                 if maintenance_ids.contains(instance_id.as_str()) => {}
+            (
+                AuthPrincipal::PeeringReceiptReader | AuthPrincipal::PeeringFinalizerRelease,
+                CredentialPrincipalId::Service,
+            ) if deployment_mode == DeploymentMode::Replicated => {}
             _ => {
                 return Err(format!(
                     "credential {} references an unknown or wrong-kind principal",
@@ -6095,11 +6196,45 @@ fn credential_principal_key(
             }
             CredentialPrincipalId::Instance(instance_id.to_string())
         }
+        AuthPrincipal::PeeringReceiptReader | AuthPrincipal::PeeringFinalizerRelease => {
+            if credential.node_id.is_some() || credential.instance_id.is_some() {
+                return Err(format!(
+                    "credential {} must omit node_id and instance_id",
+                    credential.credential_id
+                ));
+            }
+            CredentialPrincipalId::Service
+        }
     };
     Ok(CredentialPrincipalKey {
         principal: credential.principal,
         id,
     })
+}
+
+fn peering_service_principal(
+    principal: AuthPrincipal,
+) -> Result<ControlPlaneAuthPrincipal, String> {
+    let service = match principal {
+        AuthPrincipal::PeeringReceiptReader => ControlPlaneAuthService::ControlPlane,
+        AuthPrincipal::PeeringFinalizerRelease => ControlPlaneAuthService::PeeringFinalizerRelease,
+        _ => return Err("expected a Peering service credential".to_string()),
+    };
+    Ok(ControlPlaneAuthPrincipal::Service { service })
+}
+
+fn scoped_peering_credential(
+    cluster_id: &str,
+    credential: &ResolvedStaticAuthCredential,
+) -> Result<ControlPlaneScopedCredential, String> {
+    ControlPlaneScopedCredential::new(ControlPlaneScopedCredentialInput {
+        cluster_id: cluster_id.into(),
+        credential_id: credential.credential_id.clone(),
+        credential_version: credential.credential_version,
+        principal: peering_service_principal(credential.principal.principal)?,
+        secret: credential.secret.clone(),
+    })
+    .map_err(|error| error.to_string())
 }
 
 fn credential_sort_key(
@@ -6954,6 +7089,10 @@ mod tests {
             }
         }
         write_credential_file(&material_dir.join("frontend-1.key"), "frontend-1");
+        write_credential_file(
+            &material_dir.join("peering-finalizer.key"),
+            "peering-finalizer",
+        );
         write_credential_file(
             &material_dir.join("frontend-1-admin.key"),
             "frontend-1-admin",
@@ -10404,6 +10543,155 @@ secret_ref = "file:/run/argmin-secrets/duplicate.key"
         manifest
             .replicated_unix_control_plane_server_config(&material)
             .unwrap();
+    }
+
+    #[test]
+    fn replicated_peering_receipt_reader_is_provisioned_only_for_authority_and_storage() {
+        let input = replicated_unix_data_manifest()
+            + r#"
+[[auth_credentials]]
+principal = "peering-receipt-reader"
+credential_id = "peering-receipts"
+credential_version = 1
+use_for_signing = true
+accept_from_ms = 1
+secret_ref = "file:/run/argmin-secrets/raft-1.key"
+"#;
+        let has_service_credential = |material: &ResolvedStaticClusterMaterial| {
+            material
+                .auth_credentials
+                .iter()
+                .any(|entry| entry.principal.principal == AuthPrincipal::PeeringReceiptReader)
+        };
+        let (_authority_root, authority) =
+            materialized_replicated_manifest_from("control-1", input.clone());
+        assert!(authority
+            .resolve_selected_process_material_at(0)
+            .unwrap_err()
+            .contains("PeeringReceiptReader"));
+        let authority_material = authority.resolve_selected_process_material_at(1).unwrap();
+        let authority_config = authority
+            .selected_process_server_config(&authority_material)
+            .unwrap();
+        assert!(authority_config.peering_receipt_reader.is_some());
+        assert!(authority_config.storage_rpc_server_auth.is_none());
+        let (_storage_root, node) =
+            materialized_replicated_manifest_from("storage-1", input.clone());
+        let node_material = node.resolve_selected_process_material_at(1).unwrap();
+        let node_config = node.selected_process_server_config(&node_material).unwrap();
+        assert!(node_config.peering_receipt_reader.is_none());
+        assert!(has_service_credential(&node_material));
+        let signer = scoped_peering_credential(
+            &authority.manifest.cluster.id,
+            authority_material
+                .auth_credentials
+                .iter()
+                .find(|entry| entry.principal.principal == AuthPrincipal::PeeringReceiptReader)
+                .unwrap(),
+        )
+        .unwrap();
+        // The actual storage listener verifier accepts the authority's signer,
+        // not just the authority-side projection used to validate the config.
+        storage::PeeringReceiptRemovalReader::prepare(
+            signer,
+            node_config.storage_rpc_server_auth.as_ref().unwrap(),
+            storage::ClusterEpoch::new(authority_config.storage_cluster_epoch).unwrap(),
+            authority_config.storage_rpc_client_endpoints.clone(),
+            storage::PgTopology::new(&(0..authority_config.pg_count).collect::<Vec<_>>()).unwrap(),
+        )
+        .unwrap();
+        let (_frontend_root, frontend) =
+            materialized_replicated_manifest_from("frontend-1", input.clone());
+        let frontend_material = frontend.resolve_selected_process_material_at(1).unwrap();
+        assert!(!has_service_credential(&frontend_material));
+        let invalid = input.replace(
+            "principal = \"peering-receipt-reader\"",
+            "principal = \"peering-receipt-reader\"\nnode_id = 1",
+        );
+        assert!(parse_static_cluster_manifest(&invalid, "control-1")
+            .unwrap_err()
+            .contains("must omit node_id and instance_id"));
+    }
+
+    #[test]
+    fn replicated_peering_finalizer_provisions_only_authority_signer_and_storage_verifier() {
+        let baseline = replicated_unix_data_manifest();
+        let input = baseline.clone()
+            + r#"
+[[auth_credentials]]
+principal = "peering-finalizer-release"
+credential_id = "peering-finalizer"
+credential_version = 1
+use_for_signing = true
+accept_from_ms = 1
+secret_ref = "file:/run/argmin-secrets/peering-finalizer.key"
+"#;
+        let (_authority_root, authority) =
+            materialized_replicated_manifest_from("control-1", input.clone());
+        let (_, baseline) = materialized_replicated_manifest_from("control-1", baseline);
+        assert_eq!(authority.topology_digest, baseline.topology_digest);
+        assert_eq!(
+            authority.process_identity_digest,
+            baseline.process_identity_digest
+        );
+        assert!(authority
+            .resolve_selected_process_material_at(0)
+            .unwrap_err()
+            .contains("PeeringFinalizerRelease"));
+        let authority_material = authority.resolve_selected_process_material_at(1).unwrap();
+        let authority_config = authority
+            .selected_process_server_config(&authority_material)
+            .unwrap();
+        assert!(authority_config.peering_finalizer_connectors.is_some());
+        assert!(
+            authority_config.peering_receipt_reader.is_none(),
+            "the two service credentials are independent"
+        );
+        assert!(authority_config.storage_rpc_server_auth.is_none());
+        let finalizer = |entry: &&ResolvedStaticAuthCredential| {
+            entry.principal.principal == AuthPrincipal::PeeringFinalizerRelease
+        };
+        let signer = scoped_peering_credential(
+            &authority.manifest.cluster.id,
+            authority_material
+                .auth_credentials
+                .iter()
+                .find(finalizer)
+                .unwrap(),
+        )
+        .unwrap();
+        let (_storage_root, node) =
+            materialized_replicated_manifest_from("storage-1", input.clone());
+        let node_material = node.resolve_selected_process_material_at(1).unwrap();
+        assert!(node_material
+            .auth_credentials
+            .iter()
+            .any(|entry| finalizer(&entry)));
+        let node_config = node.selected_process_server_config(&node_material).unwrap();
+        assert!(node_config.peering_finalizer_connectors.is_none());
+        // Use the actual managed listener verifier, not the authority's local projection.
+        storage::PeeringFinalizerConnectors::prepare(
+            signer,
+            node_config.storage_rpc_server_auth.as_ref().unwrap(),
+            storage::ClusterEpoch::new(authority_config.storage_cluster_epoch).unwrap(),
+            authority_config.storage_rpc_client_endpoints.clone(),
+            storage::PgTopology::new(&(0..authority_config.pg_count).collect::<Vec<_>>()).unwrap(),
+        )
+        .unwrap();
+        let (_frontend_root, frontend) =
+            materialized_replicated_manifest_from("frontend-1", input.clone());
+        let frontend_material = frontend.resolve_selected_process_material_at(1).unwrap();
+        assert!(!frontend_material
+            .auth_credentials
+            .iter()
+            .any(|entry| finalizer(&entry)));
+        let crossed = input.replace(
+            "principal = \"peering-finalizer-release\"",
+            "principal = \"peering-finalizer-release\"\nnode_id = 1",
+        );
+        assert!(parse_static_cluster_manifest(&crossed, "control-1")
+            .unwrap_err()
+            .contains("must omit node_id and instance_id"));
     }
 
     #[test]

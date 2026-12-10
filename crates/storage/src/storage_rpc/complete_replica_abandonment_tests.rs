@@ -40,8 +40,8 @@ fn complete_replica_abandonment_frozen_composites_and_exact_frame_cap() {
     decode_confirmation_for(&response, NodeId::new(4), NodeId::new(0), id, sha).unwrap();
     let kind = StorageRpcMessageKind::MetadataCommandRecordAbandoned;
     for (payload, frozen) in [
-        (request, include_str!("testdata/complete_replica_abandonment_rpc_v37_payload_v1_command_v14_context_v1_request.hex")),
-        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_replica_abandonment_rpc_v37_payload_v1_command_v14_context_v1_response.hex")),
+        (request, include_str!("testdata/complete_replica_abandonment_rpc_v38_payload_v1_command_v14_context_v1_request.hex")),
+        (encode_storage_rpc_success_response(&response), include_str!("testdata/complete_replica_abandonment_rpc_v38_payload_v1_command_v14_context_v1_response.hex")),
     ] {
         let frame = crate::tests::frozen_hex_fixture(frozen);
         assert_eq!(encode_storage_rpc_frame(17, kind, &payload).unwrap(), frame);

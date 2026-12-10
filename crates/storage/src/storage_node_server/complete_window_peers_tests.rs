@@ -57,6 +57,35 @@ fn auth_with_binding(
     )
 }
 
+fn peering_signer(
+    incarnation: u64,
+    wrong_key: bool,
+) -> (
+    StorageRpcServerAuthConfig,
+    StorageNodeStorageRpcClientCapability,
+) {
+    let mut input = credential_input(3, "receiver-test");
+    input.principal = ControlPlaneAuthPrincipal::StorageNode {
+        node_id: NodeId::new(3),
+        incarnation,
+    };
+    let accepted = ControlPlaneScopedCredential::new(input.clone()).unwrap();
+    if wrong_key {
+        input.secret[0] ^= 1;
+    }
+    let outbound = ControlPlaneScopedCredential::new(input).unwrap();
+    (
+        StorageRpcServerAuthConfig::new(
+            "receiver-test",
+            ControlPlaneScopedCredentialStore::new(vec![accepted]).unwrap(),
+            1,
+            DIGEST,
+        )
+        .unwrap(),
+        StorageNodeStorageRpcClientCapability::new(outbound, 1, DIGEST).unwrap(),
+    )
+}
+
 struct Fixture {
     _dir: test_util::TempDir,
     config: StorageNodeProcessConfig,
@@ -168,6 +197,109 @@ impl Fixture {
             .with_rpc_auth(server)
             .with_window_confirmation_peers(self.map.clone(), self.endpoints.clone(), client)
             .unwrap()
+    }
+
+    fn bootstrap_peering_progress(&self) -> (u64, PreparedStorageNodeServer) {
+        let bootstrap = StorageNodeBootstrap::open_control_plane_managed(
+            self.config.node_id,
+            &self.config.data_dir,
+            &self.config.pg_ids,
+            self.config.default_ec_shape,
+            &self.config.socket_path,
+        )
+        .unwrap();
+        let incarnation = bootstrap.node_incarnation();
+        (incarnation, bootstrap.prepare(&self.map).unwrap())
+    }
+}
+
+#[test]
+fn peering_progress_bootstrap_rejects_unmanaged_or_wrong_signer() {
+    for (managed, (verifier, signer)) in [
+        (false, peering_signer(1, false)),
+        (true, auth(3, "receiver-test")),
+        (true, peering_signer(2, false)),
+        (true, peering_signer(1, true)),
+    ] {
+        let f = Fixture::new();
+        let prepared = if managed {
+            let (incarnation, prepared) = f.bootstrap_peering_progress();
+            assert_eq!(incarnation, 1);
+            prepared
+        } else {
+            PreparedStorageNodeServer::new(f.config.clone())
+        };
+        assert!(matches!(
+            prepared
+                .with_rpc_auth(verifier)
+                .with_peering_progress_transport(f.endpoints.clone(), signer),
+            Err(StorageNodeServerError::PeeringProgressSignerIdentityMismatch)
+        ));
+        assert!(!f.config.socket_path.exists());
+    }
+}
+
+#[test]
+fn peering_progress_bootstrap_rechecks_verifier_and_drops_on_incarnation_advance() {
+    for replace_verifier in [true, false] {
+        let f = Fixture::new();
+        let (incarnation, prepared) = f.bootstrap_peering_progress();
+        assert_eq!(incarnation, 1);
+        let (verifier, signer) = peering_signer(incarnation, false);
+        let prepared = prepared
+            .with_rpc_auth(verifier)
+            .with_peering_progress_transport(f.endpoints.clone(), signer.clone())
+            .unwrap();
+        if replace_verifier {
+            assert!(matches!(
+                prepared.with_rpc_auth(auth(3, "receiver-test").0).bind(),
+                Err(StorageNodeServerError::PeeringProgressSignerIdentityMismatch)
+            ));
+            assert!(!f.config.socket_path.exists());
+            continue;
+        }
+        let server = prepared.bind().unwrap();
+        let published = server.runtime_route_snapshot();
+        assert_eq!(published.process_incarnation, Some(incarnation));
+        let transport = published.peering_progress_transport.unwrap();
+        server
+            .install_control_plane_runtime_config(server.config_snapshot())
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &transport,
+            server
+                .runtime_route_snapshot()
+                .peering_progress_transport
+                .as_ref()
+                .unwrap(),
+        ));
+        let blocked_incarnation_save = f.config.data_dir.join(STORAGE_NODE_INCARNATION_TMP_FILE);
+        fs::create_dir(&blocked_incarnation_save).unwrap();
+        assert!(matches!(
+            server.advance_control_plane_node_incarnation(),
+            Err(StorageNodeServerError::Io {
+                context: "create storage-node incarnation",
+                ..
+            })
+        ));
+        let invalidated = server.runtime_route_snapshot();
+        assert!(invalidated.process_incarnation.is_none());
+        assert!(invalidated.peering_progress_transport.is_none());
+        fs::remove_dir(&blocked_incarnation_save).unwrap();
+        assert_eq!(server.advance_control_plane_node_incarnation().unwrap(), 2);
+        let replaced = server.runtime_route_snapshot();
+        assert_eq!(replaced.process_incarnation, Some(2));
+        assert!(replaced.peering_progress_transport.is_none());
+        drop(server);
+
+        let (incarnation, prepared) = f.bootstrap_peering_progress();
+        assert_eq!(incarnation, 3);
+        assert!(matches!(
+            prepared
+                .with_rpc_auth(peering_signer(1, false).0)
+                .with_peering_progress_transport(f.endpoints.clone(), signer),
+            Err(StorageNodeServerError::PeeringProgressSignerIdentityMismatch)
+        ));
     }
 }
 

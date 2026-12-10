@@ -3761,6 +3761,45 @@
     }
 
     #[test]
+    fn retained_upload_part_fixture_listener_drains_accepted_handlers() {
+        use std::sync::mpsc;
+
+        let tmp = test_util::tempdir();
+        let config = test_config(&tmp);
+        private_socket_dir(config.socket_path.parent().unwrap());
+        let server = StorageNodeServer::bind(config.clone()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        server.set_response_frame_test_hook(Arc::new(move |_, _| {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let (draining_tx, draining_rx) = mpsc::channel();
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let worker_stop = Arc::clone(&stop);
+        let listener = thread::spawn(move || {
+            server.serve_candidate_fixture(&worker_stop, true, || draining_tx.send(()).unwrap()).unwrap();
+            drop(server);
+            stopped_tx.send(()).unwrap();
+        });
+        let mut client = UnixStream::connect(&config.socket_path).unwrap();
+        client.write_all(&encode_storage_rpc_frame(
+            17, StorageRpcMessageKind::StagingStreamIntroductionDecision, b"",
+        ).unwrap()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.store(true, Ordering::Release);
+        draining_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stopped_while_handler_held = stopped_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        drop(client);
+        release_tx.send(()).unwrap();
+        listener.join().unwrap();
+        assert!(!stopped_while_handler_held, "fixture released the root before its handler exited");
+        assert!(!config.socket_path.exists());
+    }
+
+    #[test]
     fn storage_node_server_direct_snapshot_requires_candidate_selector() {
         for candidate in [false, true] {
             let tmp = test_util::tempdir();

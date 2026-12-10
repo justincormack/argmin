@@ -17,6 +17,9 @@ use publication::StreamPutFinishFailure;
 #[path = "complete_stream_put_reinspection.rs"]
 mod reinspection;
 use reinspection::StreamPutReinspection;
+pub(in crate::node_runtime::pg_store) use reinspection::{
+    RemoteStreamPutRequest, RemoteStreamPutRequestFailure, RemoteStreamPutRequestStep,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::node_runtime) enum StreamPutTerminalInstallationObservation {

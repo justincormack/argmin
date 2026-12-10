@@ -6684,6 +6684,36 @@ impl StorageCluster {
                     }
                 }
             };
+            // Simulate losing the result only after fresh creation has applied
+            // and the session has taken custody of its reservation.
+            #[cfg(any(test, feature = "test-hooks"))]
+            if matches!(result, Ok(BucketWriteReservationDisposition::TransferredToCommand))
+                && release_result.is_ok()
+                && self
+                    .test_hooks
+                    .lock()
+                    .unwrap()
+                    .lose_stream_put_creation_reply
+                    .as_ref()
+                    .is_some_and(|hits| {
+                        hits.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    })
+            {
+                let node_id = self
+                    .local_map
+                    .metadata_pg_primary_node(self.operation_epoch(), pg_id)?
+                    .node_id()
+                    .as_u32();
+                return Err(ObjectPgActionError::Store(StoreError::StorageRpc {
+                    node_id,
+                    operation: "create stream session",
+                    failure: crate::storage_rpc::StorageRpcErrorCode::TransportClosed,
+                    detail: crate::StorageNodeFailureDetail::new(
+                        "test lost committed stream creation reply",
+                    ),
+                }));
+            }
             return match (result, release_result) {
                 (Ok(_), Ok(())) => Ok(()),
                 (Ok(_), Err(error)) => Err(error),

@@ -29,7 +29,7 @@ pub(in crate::node_runtime) struct StagingFileHandoffFailure<W> {
 }
 
 impl<W> StagingFileHandoffFailure<W> {
-    pub(super) fn new(writer: W, error: Error) -> Self {
+    pub(in crate::node_runtime::pg_store) fn new(writer: W, error: Error) -> Self {
         Self {
             writer: Box::new(writer),
             error,
@@ -41,7 +41,7 @@ impl<W> StagingFileHandoffFailure<W> {
     pub(in crate::node_runtime) fn into_writer(self) -> W {
         *self.writer
     }
-    pub(super) fn into_parts(self) -> (Box<W>, Error) {
+    pub(in crate::node_runtime::pg_store) fn into_parts(self) -> (Box<W>, Error) {
         (self.writer, self.error)
     }
 }

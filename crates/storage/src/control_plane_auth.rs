@@ -7,7 +7,7 @@ use placement::NodeId;
 use std::fmt;
 
 const CONTROL_PLANE_AUTH_MAGIC: &[u8; 8] = b"ARGCPAUT";
-const CONTROL_PLANE_AUTH_VERSION: u16 = 1;
+const CONTROL_PLANE_AUTH_VERSION: u16 = 2;
 const CONTROL_PLANE_AUTH_MAX_CLUSTER_ID_LEN: usize = 256;
 const CONTROL_PLANE_AUTH_MAX_CREDENTIAL_ID_LEN: usize = 128;
 const CONTROL_PLANE_AUTH_MAX_INSTANCE_ID_LEN: usize = 128;
@@ -169,6 +169,7 @@ pub enum ControlPlaneAuthService {
     RuntimeMap,
     Admin,
     StorageRpc,
+    PeeringFinalizerRelease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -376,14 +377,24 @@ impl ControlPlaneScopedCredential {
 
     #[allow(dead_code)]
     pub(crate) fn storage_rpc_response_credential(&self) -> Result<Self, ControlPlaneError> {
-        if !matches!(
+        let internal = matches!(
             self.principal,
             ControlPlaneAuthPrincipal::Frontend { .. }
                 | ControlPlaneAuthPrincipal::StorageNode { .. }
                 | ControlPlaneAuthPrincipal::StorageNodeProcess { .. }
                 | ControlPlaneAuthPrincipal::Admin { .. }
                 | ControlPlaneAuthPrincipal::LocalMaintenance { .. }
-        ) {
+        );
+        #[cfg(test)]
+        let internal = internal
+            || matches!(
+                self.principal,
+                ControlPlaneAuthPrincipal::Service {
+                    service: ControlPlaneAuthService::ControlPlane
+                        | ControlPlaneAuthService::PeeringFinalizerRelease
+                }
+            );
+        if !internal {
             return Err(auth_protocol_error(
                 "storage RPC response credential requires an internal caller credential",
             ));
@@ -1231,15 +1242,17 @@ enum ControlPlaneAuthServiceTag {
     RuntimeMap = 3,
     Admin = 5,
     StorageRpc = 6,
+    PeeringFinalizerRelease = 7,
 }
 
 impl ControlPlaneAuthServiceTag {
     #[cfg(test)]
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::ControlPlane,
         Self::RuntimeMap,
         Self::Admin,
         Self::StorageRpc,
+        Self::PeeringFinalizerRelease,
     ];
 
     fn from_u8(tag: u8) -> Result<Self, ControlPlaneError> {
@@ -1248,6 +1261,7 @@ impl ControlPlaneAuthServiceTag {
             3 => Ok(Self::RuntimeMap),
             5 => Ok(Self::Admin),
             6 => Ok(Self::StorageRpc),
+            7 => Ok(Self::PeeringFinalizerRelease),
             _ => Err(auth_protocol_error(format!(
                 "unknown control-plane auth service tag {tag}"
             ))),
@@ -1261,6 +1275,9 @@ fn control_plane_auth_service_tag(service: ControlPlaneAuthService) -> ControlPl
         ControlPlaneAuthService::RuntimeMap => ControlPlaneAuthServiceTag::RuntimeMap,
         ControlPlaneAuthService::Admin => ControlPlaneAuthServiceTag::Admin,
         ControlPlaneAuthService::StorageRpc => ControlPlaneAuthServiceTag::StorageRpc,
+        ControlPlaneAuthService::PeeringFinalizerRelease => {
+            ControlPlaneAuthServiceTag::PeeringFinalizerRelease
+        }
     }
 }
 
@@ -1276,6 +1293,9 @@ fn read_service(
         ControlPlaneAuthServiceTag::RuntimeMap => Ok(ControlPlaneAuthService::RuntimeMap),
         ControlPlaneAuthServiceTag::Admin => Ok(ControlPlaneAuthService::Admin),
         ControlPlaneAuthServiceTag::StorageRpc => Ok(ControlPlaneAuthService::StorageRpc),
+        ControlPlaneAuthServiceTag::PeeringFinalizerRelease => {
+            Ok(ControlPlaneAuthService::PeeringFinalizerRelease)
+        }
     }
 }
 
@@ -1662,12 +1682,13 @@ mod tests {
             .unwrap()
     }
 
-    fn auth_catalogue_services() -> [ControlPlaneAuthService; 4] {
+    fn auth_catalogue_services() -> [ControlPlaneAuthService; 5] {
         [
             ControlPlaneAuthService::ControlPlane,
             ControlPlaneAuthService::RuntimeMap,
             ControlPlaneAuthService::Admin,
             ControlPlaneAuthService::StorageRpc,
+            ControlPlaneAuthService::PeeringFinalizerRelease,
         ]
     }
 
@@ -1879,8 +1900,22 @@ mod tests {
     }
 
     #[test]
-    fn control_plane_auth_envelope_v1_catalogue_is_exact() {
-        assert_eq!(CONTROL_PLANE_AUTH_VERSION, 1);
+    fn control_plane_auth_v2_freezes_finalizer_release_principal() {
+        let principal = ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::PeeringFinalizerRelease,
+        };
+        let mut bytes = Vec::new();
+        write_principal(&mut bytes, &principal).unwrap();
+        assert_eq!(bytes, [6, 7]);
+        assert_eq!(
+            read_principal(&mut AuthPayloadReader::new(&[6, 7])).unwrap(),
+            principal
+        );
+    }
+
+    #[test]
+    fn control_plane_auth_envelope_v2_catalogue_is_exact() {
+        assert_eq!(CONTROL_PLANE_AUTH_VERSION, 2);
         assert_eq!(
             (0..=u8::MAX)
                 .filter_map(|tag| ControlPlaneAuthPrincipalTag::from_u8(tag).ok())
@@ -1992,7 +2027,20 @@ mod tests {
             );
             case_index += 1;
         }
-        assert_eq!(case_index, 27);
+        assert_eq!(case_index, 29);
+        assert_eq!(
+            aggregate,
+            crate::tests::frozen_hex_fixture(include_str!(
+                "control_plane/testdata/auth_envelope_v2_catalogue.hex"
+            ))
+        );
+    }
+
+    #[test]
+    fn control_plane_auth_envelope_rejects_exact_v1_catalogue() {
+        let aggregate = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/auth_envelope_v1_catalogue.hex"
+        ));
         assert_eq!(
             (
                 aggregate.len(),
@@ -2003,6 +2051,21 @@ mod tests {
                 "d98b0d064e3d8c3544b338ab0dda0c6967b4353d5df9ab6eaefe484001c5c975".to_owned()
             )
         );
+        let mut remaining = aggregate.as_slice();
+        for index in 0_u32..27 {
+            let (header, rest) = remaining.split_at(8);
+            assert_eq!(u32::from_be_bytes(header[..4].try_into().unwrap()), index);
+            let len = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+            let (frame, rest) = rest.split_at(len);
+            assert!(matches!(
+                ControlPlaneAuthEnvelope::decode_frame_classified(frame, 1024),
+                Err(ControlPlaneAuthEnvelopeDecodeError::Format(
+                    ControlPlaneAuthEnvelopeFormatError::UnsupportedVersion(1)
+                ))
+            ));
+            remaining = rest;
+        }
+        assert!(remaining.is_empty());
     }
 
     #[test]
@@ -2024,7 +2087,7 @@ mod tests {
             ))
         ));
 
-        for version in [0_u16, 2] {
+        for version in [0_u16, 1, 3] {
             let mut unsupported = encoded.clone();
             unsupported[CONTROL_PLANE_AUTH_MAGIC.len()
                 ..CONTROL_PLANE_AUTH_MAGIC.len() + std::mem::size_of::<u16>()]
@@ -2105,7 +2168,7 @@ mod tests {
         assert!(ControlPlaneAuthEnvelope::decode_frame(&bad_magic, 1024).is_err());
 
         let mut bad_version = encoded.clone();
-        bad_version[9] = 2;
+        bad_version[9] = 1;
         assert!(ControlPlaneAuthEnvelope::decode_frame(&bad_version, 1024).is_err());
 
         let mut trailing = encoded;

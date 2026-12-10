@@ -132,6 +132,13 @@ impl<'route> EmbeddedPublicationSection<'route> {
             let (request, _, _) = scope.introduction_subject(self)?;
             self.inspect_stream_introduction_request(request)?.0
         };
+        crate::cluster::StreamIntroductionScope::require_authorized_upload(
+            scope.authorized_upload(),
+            match &facts {
+                Facts::Part(upload, _) => Some(upload),
+                Facts::Object(_) => None,
+            },
+        )?;
         self.require_effect()?;
         let value = match decide(facts.view()) {
             Ok(value) => value,

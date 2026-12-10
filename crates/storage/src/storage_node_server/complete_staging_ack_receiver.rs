@@ -37,7 +37,7 @@ impl StorageNodeConnectionHandler {
         _admission: &StorageNodeRouteAdmissionPermit,
         _payload: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             let result = self.record_staging_acknowledgements(_session, _admission, _payload);
             return match result {

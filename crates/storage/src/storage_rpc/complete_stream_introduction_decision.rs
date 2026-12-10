@@ -219,5 +219,17 @@ pub(crate) fn encode_response(
 }
 
 #[cfg(test)]
+pub(crate) fn test_prepared_command(bytes: &[u8]) -> super::complete_applied::BorrowedRequest<'_> {
+    let mut input = StorageRpcDecoder::new(bytes);
+    assert_eq!(input.read_exact(4).unwrap(), REPLY);
+    assert_eq!(input.read_u16().unwrap(), VERSION);
+    input.read_exact(32).unwrap();
+    read_bounded(&mut input, MAX_SNAPSHOT_BYTES).unwrap();
+    let prepared = read_bounded(&mut input, prepare::MAX_RESPONSE_BYTES).unwrap();
+    input.finish().unwrap();
+    super::complete_applied::decode(&prepared[prepare::RESPONSE_HEADER_BYTES..]).unwrap()
+}
+
+#[cfg(test)]
 #[path = "complete_stream_introduction_decision_tests.rs"]
 mod tests;

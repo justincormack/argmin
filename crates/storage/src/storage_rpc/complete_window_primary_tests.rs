@@ -40,12 +40,12 @@ fn complete_direct_file_primary_frozen_purpose_and_bindings() {
     for (payload, literal) in [
         (
             &encoded,
-            include_str!("testdata/direct_file_primary_rpc_v37_descriptor_v1_request.hex"),
+            include_str!("testdata/direct_file_primary_rpc_v38_descriptor_v1_request.hex"),
         ),
         (
             &encode_storage_rpc_success_response(&response),
             include_str!(
-                "testdata/direct_file_primary_rpc_v37_descriptor_v1_state_v10_response.hex"
+                "testdata/direct_file_primary_rpc_v38_descriptor_v1_state_v10_response.hex"
             ),
         ),
     ] {
@@ -145,11 +145,11 @@ fn complete_window_primary_frozen_composites_and_exact_framed_cap() {
     for (payload, literal) in [
         (
             encoded.clone(),
-            include_str!("testdata/primary_window_rpc_v37_descriptor_v1_request.hex"),
+            include_str!("testdata/primary_window_rpc_v38_descriptor_v1_request.hex"),
         ),
         (
             encode_storage_rpc_success_response(&response),
-            include_str!("testdata/primary_window_rpc_v37_descriptor_v1_state_v10_response.hex"),
+            include_str!("testdata/primary_window_rpc_v38_descriptor_v1_state_v10_response.hex"),
         ),
     ] {
         let frame = crate::tests::frozen_hex_fixture(literal);

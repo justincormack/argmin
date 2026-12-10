@@ -1,7 +1,9 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-use checksum::{ChecksumAlgorithm, ChecksumBytes, ChecksumType, MultipartChecksumConfig};
+use checksum::{
+    ChecksumAlgorithm, ChecksumBytes, ChecksumType, MultipartChecksumConfig, RawChecksum,
+};
 use std::time::Duration;
 #[cfg(not(test))]
 use std::time::Instant;
@@ -40,7 +42,7 @@ fn multipart_completion_fingerprint(
 }
 
 use super::authz_results::{
-    AuthorizedAbortMultipartUpload, AuthorizedCompleteMultipartUpload,
+    AuthorizedAbortMultipartUpload, AuthorizedBeginStreamPart, AuthorizedCompleteMultipartUpload,
     AuthorizedCreateMultipartUpload, AuthorizedListMultipartUploads, AuthorizedListParts,
 };
 use super::bucket_handles::{BucketHandleLoader, BucketHandleRequest};
@@ -73,6 +75,15 @@ use crate::system_metadata::SystemMetadata;
 
 const COMPLETE_MULTIPART_TERMINAL_RACE_RETRIES: usize = 1;
 pub(super) const COMPLETE_MULTIPART_STALE_SNAPSHOT_RETRY_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(any(test, feature = "retained-upload-part-test"))]
+#[path = "retained_upload_part_test.rs"]
+mod retained_upload_part_test;
+#[cfg(any(test, feature = "retained-upload-part-test"))]
+pub use retained_upload_part_test::{
+    TestPreparedRetainedUploadPart, TestRetainedPartPreflightFailure,
+    TestRetainedPartWorkerFailure, TestRetainedStreamPartBody, TestStoppedRetainedUploadPart,
+};
 
 #[cfg(not(test))]
 fn multipart_complete_stale_snapshot_retry_now(_bucket: &str, _key: &str) -> Instant {
@@ -320,14 +331,9 @@ impl Coordinator {
                 req.data.len() as u64,
             )
             .map_err(|error| Self::map_upload_part_stream_error(req.upload_id, error))?;
-        let write_encryption = self.load_stream_part_write_encryption_on_admitted_multipart_route(
-            &authorization,
+        let (storage_data, payload_crc64) = self.prepare_stream_segment_payload(
+            authorization.encryption_context(),
             req.sse_customer,
-        )?;
-        let payload_crc64 = checksum::crc64::checksum(req.data);
-        let storage_data = write_encryption.encrypt_multipart_part_segment(
-            &authorization,
-            req.segment_index,
             req.data,
         )?;
         self.append_stream_segment_on_admitted_multipart_route(
@@ -372,22 +378,7 @@ impl Coordinator {
         let route = admission
             .active_multipart_object_route(req.upload.bucket_name_typed(), req.upload.key_typed())
             .map_err(super::map_store_failure)?;
-        let request = BucketHandleRequest::new()
-            .requiring_policy_view()
-            .requiring_bucket_tags_if_abac_enabled();
-        let authorized = self.with_bucket_write_handle_on_admitted_route(
-            admission,
-            &req.upload,
-            request,
-            |bucket_handle| {
-                let upload = route
-                    .load_multipart_upload_for_part(req.upload.upload_id())
-                    .map_err(|error| {
-                        Self::map_multipart_management_failure(req.upload.upload_id(), error)
-                    })?;
-                self.authorize_begin_stream_part_with_upload(req, &bucket_handle, upload)
-            },
-        )?;
+        let authorized = self.authorize_stream_part_ingress(admission, &route, req)?;
         #[cfg(test)]
         if self.should_probe_begin_stream_part_session(req.upload.bucket_name()) {
             let object_pg_ready = route.try_probe_object_pg_available().map_err(|error| {
@@ -410,6 +401,32 @@ impl Coordinator {
             checksum_algorithm,
             sse_customer: authorized.sse_customer,
         })
+    }
+
+    /// Request authorization, independent of session publication. A caller
+    /// must consume the exact authorized upload with the selected ingress.
+    fn authorize_stream_part_ingress(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        route: &storage::ActiveMultipartObjectRoute<'_>,
+        req: &BeginStreamPartRequest<'_>,
+    ) -> Result<AuthorizedBeginStreamPart, ServerError> {
+        let request = BucketHandleRequest::new()
+            .requiring_policy_view()
+            .requiring_bucket_tags_if_abac_enabled();
+        self.with_bucket_write_handle_on_admitted_route(
+            admission,
+            &req.upload,
+            request,
+            |bucket_handle| {
+                let upload = route
+                    .load_multipart_upload_for_part(req.upload.upload_id())
+                    .map_err(|error| {
+                        Self::map_multipart_management_failure(req.upload.upload_id(), error)
+                    })?;
+                self.authorize_begin_stream_part_with_upload(req, &bucket_handle, upload)
+            },
+        )
     }
 
     pub(super) fn validate_upload_part_number(part_number: u32) -> Result<(), ServerError> {
@@ -1390,6 +1407,114 @@ impl Coordinator {
         self.finalize_stream_part_with_storage_admission(&admission, req)
     }
 
+    // Shared logical decision for legacy and retained UploadPart finalization.
+    // Storage still owns the published timestamp and all cleanup decisions.
+    fn prepare_stream_part_commit(
+        total_size: u64,
+        crc64: u64,
+        claimed_checksum: Option<&ChecksumClaim>,
+        computed_checksum: Option<&RawChecksum>,
+        snapshot: StreamPartFinalizeSnapshot,
+    ) -> Result<PreparedStreamPartCommit<UploadPartResult>, ServerError> {
+        let StreamPartFinalizeSnapshot {
+            upload_checksum,
+            managed_encryption,
+            staged_size,
+            staged_payload_crc64,
+        } = snapshot;
+
+        let claimed_algo = claimed_checksum.map(ChecksumClaim::algorithm);
+        let upload_checksum_algo = upload_checksum.map(MultipartChecksumConfig::algorithm);
+        let effective_algo = match (upload_checksum_algo, claimed_algo) {
+            (Some(upload_algo), Some(part_algo)) if upload_algo != part_algo => {
+                return Err(ServerError::InvalidRequest {
+                    reason: format!(
+                        "checksum algorithm mismatch: upload configured with {} but part sent {}",
+                        upload_algo.as_str(),
+                        part_algo.as_str()
+                    ),
+                });
+            }
+            (Some(algo), Some(_)) => Some(algo),
+            (Some(upload_algo), None) => Some(upload_algo),
+            (None, Some(part_algo)) => Some(part_algo),
+            (None, None) => None,
+        };
+
+        let checksum = if let Some(cksum) = computed_checksum.cloned() {
+            let algo = cksum.algorithm();
+            let bytes = cksum.bytes();
+            if let Some(ea) = effective_algo {
+                if ea != algo {
+                    return Err(ServerError::InvalidRequest {
+                        reason: format!(
+                            "computed checksum algorithm {} doesn't match effective {}",
+                            algo.as_str(),
+                            ea.as_str()
+                        ),
+                    });
+                }
+            }
+            if let Some(claim) = claimed_checksum {
+                if claim.algorithm() != algo {
+                    return Err(ServerError::InvalidRequest {
+                        reason: format!(
+                            "claimed checksum algorithm {} doesn't match computed {}",
+                            claim.algorithm().as_str(),
+                            algo.as_str()
+                        ),
+                    });
+                }
+                if claim.expected_bytes() != bytes {
+                    return Err(ServerError::BadDigest);
+                }
+            }
+            Some(cksum)
+        } else if effective_algo.is_some() || claimed_checksum.is_some() {
+            return Err(ServerError::InvalidRequest {
+                reason: "missing computed checksum for streaming upload part".to_string(),
+            });
+        } else {
+            None
+        };
+
+        if staged_size != total_size {
+            return Err(ServerError::InvalidRequest {
+                reason: format!(
+                    "total_size mismatch: caller passed {total_size} but staged segments sum to {staged_size}"
+                ),
+            });
+        }
+        if staged_payload_crc64 != crc64 {
+            return Err(ServerError::InvalidRequest {
+                reason: format!(
+                    "stream UploadPart etag CRC64 mismatch: caller passed {crc64} but staged payload segments combine to {staged_payload_crc64}"
+                ),
+            });
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let stored_checksum = if upload_checksum_algo.is_some() {
+            checksum.as_ref().map(ChecksumBytes::from)
+        } else {
+            None
+        };
+
+        Ok::<_, ServerError>(PreparedStreamPartCommit {
+            value: UploadPartResult {
+                etag: format_etag(crc64),
+                last_modified: now,
+                checksum,
+                managed_encryption,
+            },
+            last_modified: now,
+            checksum: stored_checksum,
+        })
+    }
+
     fn finalize_stream_part_on_route(
         &self,
         route: &storage::ActiveMultipartObjectRoute<'_>,
@@ -1411,8 +1536,6 @@ impl Coordinator {
         let part_number = req.part_number;
         let crc64 = req.crc64;
         let total_size = req.total_size;
-        let claimed_checksum = req.claimed_checksum;
-        let computed_checksum = req.computed_checksum;
         #[cfg(test)]
         if self.should_probe_finalize_stream_part_commit(req.upload.bucket_name()) {
             let object_pg_ready = route.try_probe_object_pg_available().map_err(|error| {
@@ -1437,105 +1560,14 @@ impl Coordinator {
                     total_size,
                     payload_crc64: crc64,
                 },
-                |snapshot: StreamPartFinalizeSnapshot| {
-                    let StreamPartFinalizeSnapshot {
-                        upload_checksum,
-                        managed_encryption,
-                        staged_size,
-                        staged_payload_crc64,
-                    } = snapshot;
-
-                    let claimed_algo = claimed_checksum.map(ChecksumClaim::algorithm);
-                    let upload_checksum_algo =
-                        upload_checksum.map(MultipartChecksumConfig::algorithm);
-                    let effective_algo = match (upload_checksum_algo, claimed_algo) {
-                        (Some(upload_algo), Some(part_algo)) if upload_algo != part_algo => {
-                            return Err(ServerError::InvalidRequest {
-                                reason: format!(
-                                    "checksum algorithm mismatch: upload configured with {} but part sent {}",
-                                    upload_algo.as_str(),
-                                    part_algo.as_str()
-                                ),
-                            });
-                        }
-                        (Some(algo), Some(_)) => Some(algo),
-                        (Some(upload_algo), None) => Some(upload_algo),
-                        (None, Some(part_algo)) => Some(part_algo),
-                        (None, None) => None,
-                    };
-
-                    let checksum = if let Some(cksum) = computed_checksum.clone() {
-                        let algo = cksum.algorithm();
-                        let bytes = cksum.bytes();
-                        if let Some(ea) = effective_algo {
-                            if ea != algo {
-                                return Err(ServerError::InvalidRequest {
-                                    reason: format!(
-                                        "computed checksum algorithm {} doesn't match effective {}",
-                                        algo.as_str(),
-                                        ea.as_str()
-                                    ),
-                                });
-                            }
-                        }
-                        if let Some(claim) = &claimed_checksum {
-                            if claim.algorithm() != algo {
-                                return Err(ServerError::InvalidRequest {
-                                    reason: format!(
-                                        "claimed checksum algorithm {} doesn't match computed {}",
-                                        claim.algorithm().as_str(),
-                                        algo.as_str()
-                                    ),
-                                });
-                            }
-                            if claim.expected_bytes() != bytes {
-                                return Err(ServerError::BadDigest);
-                            }
-                        }
-                        Some(cksum)
-                    } else if effective_algo.is_some() || claimed_checksum.is_some() {
-                        return Err(ServerError::InvalidRequest {
-                            reason: "missing computed checksum for streaming upload part".to_string(),
-                        });
-                    } else {
-                        None
-                    };
-
-                    if staged_size != total_size {
-                        return Err(ServerError::InvalidRequest {
-                            reason: format!(
-                                "total_size mismatch: caller passed {total_size} but staged segments sum to {staged_size}"
-                            ),
-                        });
-                    }
-                    if staged_payload_crc64 != crc64 {
-                        return Err(ServerError::InvalidRequest {
-                            reason: format!(
-                                "stream UploadPart etag CRC64 mismatch: caller passed {crc64} but staged payload segments combine to {staged_payload_crc64}"
-                            ),
-                        });
-                    }
-
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let stored_checksum = if upload_checksum_algo.is_some() {
-                        checksum.as_ref().map(ChecksumBytes::from)
-                    } else {
-                        None
-                    };
-
-                    Ok::<_, ServerError>(PreparedStreamPartCommit {
-                        value: UploadPartResult {
-                            etag: format_etag(crc64),
-                            last_modified: now,
-                            checksum,
-                            managed_encryption,
-                        },
-                        last_modified: now,
-                        checksum: stored_checksum,
-                    })
+                |snapshot| {
+                    Self::prepare_stream_part_commit(
+                        total_size,
+                        crc64,
+                        req.claimed_checksum,
+                        req.computed_checksum.as_ref(),
+                        snapshot,
+                    )
                 },
             )
             .map_err(|error| Self::map_upload_part_stream_error(upload_id, error))??;

@@ -329,6 +329,7 @@ impl PgStore {
                 MetadataCommandAcceptance::Apply => {
                     #[cfg(test)]
                     hook("before-effect")?;
+                    self.require_unpinned_peering_retirement_history()?;
                     let validated = take_apply_prefix(self, command)?;
                     admission.require_effect(self)?;
                     application.apply_in_open_transaction(self, node_id)?;

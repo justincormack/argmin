@@ -12,6 +12,87 @@ fn write_file(store: &PgStore, key: &ShardKey, bytes: &[u8]) -> WriteAck {
 }
 
 #[test]
+fn shard_ack_fenced_exact_batch_preserves_only_valid_unchanged_prefix() {
+    use crate::node_runtime::pg_store::CompleteSettledPrefixError;
+
+    let _time = crate::clock::test_time_override_guard(1_000);
+    for case in ["warm", "cold", "rollback", "extra write"] {
+        let dir = test_util::tempdir();
+        let store = PgStore::open(dir.path(), 0).unwrap();
+        let topology = crate::PgTopology::new(&[0]).unwrap();
+        let first = ShardKey::new(&[0x61; 16], 1, 0);
+        let second = ShardKey::new(&[0x62; 16], 1, 0);
+        let batch = [
+            (&first, write_file(&store, &first, b"first")),
+            (&second, write_file(&store, &second, b"second")),
+        ];
+        if case == "extra write" {
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER extra_ack_write AFTER INSERT ON shards
+                 BEGIN UPDATE shards SET created_at = created_at + 1
+                       WHERE shard_key = NEW.shard_key; END",
+                )
+                .unwrap();
+        }
+        let inspect = || {
+            store
+                .inspect_complete_settled_prefix(0, ClusterEpoch::INITIAL, &topology)
+                .and_then(|read| {
+                    let state = *read.prefix();
+                    read.finish()?;
+                    Ok(state)
+                })
+        };
+        let state = if case == "cold" {
+            None
+        } else {
+            let state = store
+                .recover_complete_command_state(
+                    crate::node_runtime::pg_store::PgStoreRecoveryContext::for_node(
+                        crate::NodeId::new(0),
+                    ),
+                    &topology,
+                )
+                .unwrap();
+            assert_eq!(inspect().unwrap(), state);
+            Some(state)
+        };
+        if case == "rollback" {
+            store
+                .fail_next_metadata_txn_commit
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let changes = store.conn.total_changes();
+        let register =
+            || store.register_written_shards_batch_exact_with_effect_fence(&batch, fence(5_000));
+        assert_eq!(register().is_err(), case == "rollback", "{case}");
+        if case == "warm" {
+            assert_eq!(inspect().unwrap(), state.unwrap());
+            register().unwrap();
+            assert_eq!(inspect().unwrap(), state.unwrap());
+            assert_eq!(store.conn.total_changes(), changes + 2);
+        } else {
+            assert!(
+                matches!(
+                    inspect(),
+                    Err(CompleteSettledPrefixError::ValidationRequired)
+                ),
+                "{case}"
+            );
+        }
+        for (key, ack) in batch {
+            if case == "rollback" {
+                assert!(matches!(store.stat_shard(key), Err(StoreError::NotFound)));
+            } else {
+                store.validate_written_shard_ack(key, ack).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn shard_ack_expiry_after_lookup_rejects_without_any_sql_change() {
     for occupied in [false, true] {
         let time = crate::clock::test_time_override_guard(1_000);

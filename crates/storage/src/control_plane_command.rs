@@ -4,14 +4,15 @@
 use crate::control_plane::{
     format_snapshot, initial_cluster_bootstrap_map_digest, parse_snapshot,
     parse_snapshot_without_publication_validation, validate_control_plane_snapshot,
-    validate_peering_metadata_proof_state, CanonicalStateDigest, CertifiedStorageFailureDomain,
-    CertifiedStorageNodeDomain, CertifiedStoragePlacementPolicy, ClusterControlSnapshot,
-    ClusterRuntimeMapSnapshot, ControlPlaneError, HistoricalPgRouteRecord,
+    validate_peering_metadata_proof_state, AcknowledgePeeringRetirement, CanonicalStateDigest,
+    CertifiedStorageFailureDomain, CertifiedStorageNodeDomain, CertifiedStoragePlacementPolicy,
+    ClusterControlSnapshot, ClusterRuntimeMapSnapshot, ControlPlaneError, HistoricalPgRouteRecord,
     InitialClusterTopologyCertificate, MetadataCommandLogHash, NodeAvailabilityState,
     NodeHeartbeat, NodeMembershipState, NodePgHeartbeatObservation,
     PendingMetadataCommandObservation, PgMetadataProof, PgMetadataTransferProof,
-    RuntimeMapFreshnessProof, UnavailablePgPayloadDestinationReadiness,
-    UnavailablePgTransitionBeginAuthorization, UnavailablePgTransitionMutationBinding,
+    PrunePeeringRetirement, RetirePeeringMarkerAuthorization, RuntimeMapFreshnessProof,
+    UnavailablePgPayloadDestinationReadiness, UnavailablePgTransitionBeginAuthorization,
+    UnavailablePgTransitionMutationBinding,
 };
 pub use crate::control_plane_lease::LeaseHorizonAuthorityBinding;
 use crate::types::{PgId, PgState};
@@ -24,7 +25,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 const CONTROL_PLANE_COMMAND_MAGIC: &[u8; 8] = b"ARGCPCMD";
-const CONTROL_PLANE_COMMAND_VERSION: u16 = 21;
+const CONTROL_PLANE_COMMAND_VERSION: u16 = 24;
 const CONTROL_PLANE_COMMAND_CHECKSUM_LEN: usize = 8;
 const CONTROL_PLANE_SNAPSHOT_MAGIC: &[u8; 8] = b"ARGCPSNP";
 const CONTROL_PLANE_SNAPSHOT_VERSION: u16 = 1;
@@ -155,6 +156,9 @@ pub struct PromotedNodeHeartbeatLease {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlPlaneCommand {
+    AcknowledgePeeringRetirement(AcknowledgePeeringRetirement),
+    PrunePeeringRetirement(PrunePeeringRetirement),
+    RetirePeeringMarkerAuthorization(RetirePeeringMarkerAuthorization),
     BootstrapInitialClusterMap {
         nodes: Vec<(NodeId, String)>,
         pg_ids: Vec<PgId>,
@@ -261,6 +265,11 @@ pub enum ControlPlaneCommand {
 impl std::fmt::Display for ControlPlaneCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ControlPlaneCommand::AcknowledgePeeringRetirement(_) => {
+                f.write_str("acknowledge-peering-retirement")
+            }
+            ControlPlaneCommand::PrunePeeringRetirement(_) => f.write_str("prune-peering-retirement"),
+            ControlPlaneCommand::RetirePeeringMarkerAuthorization(_) => f.write_str("retire-peering-marker-authorization"),
             ControlPlaneCommand::BootstrapInitialClusterMap { nodes, pg_ids } => write!(
                 f,
                 "bootstrap-initial-cluster-map(nodes={},pgs={})",
@@ -445,6 +454,18 @@ pub fn encode_control_plane_command(
     out.extend_from_slice(CONTROL_PLANE_COMMAND_MAGIC);
     write_u16(&mut out, CONTROL_PLANE_COMMAND_VERSION);
     match command {
+        ControlPlaneCommand::AcknowledgePeeringRetirement(command) => {
+            write_u16(&mut out, 18);
+            out.extend_from_slice(&command.encode_candidate_log_input());
+        }
+        ControlPlaneCommand::PrunePeeringRetirement(command) => {
+            write_u16(&mut out, 19);
+            out.extend_from_slice(&command.encode());
+        }
+        ControlPlaneCommand::RetirePeeringMarkerAuthorization(command) => {
+            write_u16(&mut out, 20);
+            out.extend_from_slice(&command.encode());
+        }
         ControlPlaneCommand::BootstrapInitialClusterMap { nodes, pg_ids } => {
             write_u16(&mut out, 1);
             write_u32(&mut out, len_as_u32(nodes.len(), "bootstrap nodes")?);
@@ -1232,6 +1253,20 @@ pub fn decode_control_plane_command(
                 topology,
             }
         }
+        18 => ControlPlaneCommand::AcknowledgePeeringRetirement(
+            AcknowledgePeeringRetirement::decode_log_input(
+                reader.read_exact(reader.remaining_len())?,
+            )
+            .map_err(|error| command_protocol_error(error.to_string()))?,
+        ),
+        19 => ControlPlaneCommand::PrunePeeringRetirement(
+            PrunePeeringRetirement::decode(reader.read_exact(reader.remaining_len())?)
+                .map_err(|error| command_protocol_error(error.to_string()))?,
+        ),
+        20 => ControlPlaneCommand::RetirePeeringMarkerAuthorization(
+            RetirePeeringMarkerAuthorization::decode(reader.read_exact(reader.remaining_len())?)
+                .map_err(|error| command_protocol_error(error.to_string()))?,
+        ),
         tag => {
             return Err(command_protocol_error(format!(
                 "unknown control-plane command tag {tag}"
@@ -1285,10 +1320,14 @@ fn validate_certified_bootstrap_encoding(
 pub fn encode_control_plane_snapshot(
     snapshot: &ClusterControlSnapshot,
 ) -> Result<Vec<u8>, ControlPlaneError> {
+    encode_control_plane_snapshot_contents(&format_snapshot(snapshot))
+}
+
+fn encode_control_plane_snapshot_contents(contents: &str) -> Result<Vec<u8>, ControlPlaneError> {
     let mut out = Vec::new();
     out.extend_from_slice(CONTROL_PLANE_SNAPSHOT_MAGIC);
     write_u16(&mut out, CONTROL_PLANE_SNAPSHOT_VERSION);
-    write_string(&mut out, &format_snapshot(snapshot))?;
+    write_string(&mut out, contents)?;
     append_control_plane_snapshot_checksum(&mut out);
     Ok(out)
 }
@@ -1297,6 +1336,24 @@ pub fn decode_control_plane_snapshot(
     bytes: &[u8],
 ) -> Result<ClusterControlSnapshot, ControlPlaneError> {
     parse_snapshot(decode_control_plane_snapshot_contents(bytes)?)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_cptx_historical_snapshot(
+    snapshot: &ClusterControlSnapshot,
+) -> Result<Vec<u8>, ControlPlaneError> {
+    encode_control_plane_snapshot_contents(&crate::control_plane::format_cptx_historical_snapshot(
+        snapshot,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_cptx_historical_snapshot(
+    bytes: &[u8],
+) -> Result<ClusterControlSnapshot, ControlPlaneError> {
+    crate::control_plane::parse_cptx_historical_snapshot(decode_control_plane_snapshot_contents(
+        bytes,
+    )?)
 }
 
 pub(crate) fn validate_control_plane_snapshot_for_install(
@@ -1411,6 +1468,9 @@ fn decode_control_plane_snapshot_contents(bytes: &[u8]) -> Result<&str, ControlP
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlPlaneCommandResponse {
+    AcknowledgePeeringRetirement,
+    PrunePeeringRetirement,
+    RetirePeeringMarkerAuthorization,
     BootstrapInitialClusterMap,
     SetNodeMembership,
     MarkNodeAvailability,
@@ -2447,6 +2507,19 @@ fn read_node_availability(
     }
 }
 
+pub(crate) fn append_candidate_peering_metadata_proof(out: &mut Vec<u8>, proof: PgMetadataProof) {
+    write_pg_metadata_proof(out, proof);
+}
+
+pub(crate) fn decode_candidate_peering_metadata_proof(
+    bytes: &[u8],
+) -> Result<PgMetadataProof, ControlPlaneError> {
+    let mut reader = PayloadReader::new(bytes);
+    let proof = read_pg_metadata_proof(&mut reader)?;
+    reader.finish()?;
+    Ok(proof)
+}
+
 fn write_pg_metadata_proof(out: &mut Vec<u8>, proof: PgMetadataProof) {
     write_u64(out, proof.applied_log_index);
     write_u8(out, proof.applied_log_hash.encoding_version());
@@ -3473,7 +3546,7 @@ mod tests {
     }
 
     #[test]
-    fn control_plane_command_v21_aggregate_encoding_is_stable() {
+    fn control_plane_command_v24_aggregate_encoding_is_stable() {
         let historical_v9 = crate::tests::frozen_hex_fixture(include_str!(
             "control_plane_command_v20_canonical_v9_aggregate.hex"
         ));
@@ -3519,8 +3592,36 @@ mod tests {
             ]
         );
         let mut aggregate = Vec::new();
-        for command in sample_commands().into_iter().chain(degenerate_commands()) {
+        let cpta = crate::tests::frozen_hex_fixture(
+            include_str!(
+                "control_plane/testdata/peering_retirement_acknowledgement_carriers_v1.hex"
+            )
+            .lines()
+            .next()
+            .unwrap(),
+        );
+        let acknowledgement = ControlPlaneCommand::AcknowledgePeeringRetirement(
+            AcknowledgePeeringRetirement::decode_log_input(&cpta).unwrap(),
+        );
+        let cptp = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/peering_retirement_prune_input_v1.hex"
+        ));
+        let prune = ControlPlaneCommand::PrunePeeringRetirement(
+            PrunePeeringRetirement::decode(&cptp).unwrap(),
+        );
+        let cptc = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/peering_retirement_completion_input_v1.hex"
+        ));
+        let retirement = ControlPlaneCommand::RetirePeeringMarkerAuthorization(
+            RetirePeeringMarkerAuthorization::decode(&cptc).unwrap(),
+        );
+        for command in sample_commands()
+            .into_iter()
+            .chain(degenerate_commands())
+            .chain([acknowledgement, prune, retirement])
+        {
             let encoded = encode_control_plane_command(&command).unwrap();
+            assert_eq!(decode_control_plane_command(&encoded).unwrap(), command);
             write_u32(
                 &mut aggregate,
                 u32::try_from(encoded.len()).expect("test command length fits u32"),
@@ -3550,11 +3651,69 @@ mod tests {
             );
             remaining = tail;
         }
+        let predecessor = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/command_v21_canonical_v10_aggregate.hex"
+        ));
+        let mut remaining = predecessor.as_slice();
+        while !remaining.is_empty() {
+            let (length, tail) = remaining.split_at(4);
+            let (bytes, tail) =
+                tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+            assert_decode_error_contains(bytes, "unsupported control-plane command version 21");
+            remaining = tail;
+        }
+        let predecessor = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/command_v22_canonical_v10_aggregate.hex"
+        ));
+        let mut remaining = predecessor.as_slice();
+        while !remaining.is_empty() {
+            let (length, tail) = remaining.split_at(4);
+            let (bytes, tail) =
+                tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+            assert_decode_error_contains(bytes, "unsupported control-plane command version 22");
+            remaining = tail;
+        }
+        let predecessor = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/command_v23_canonical_v10_aggregate.hex"
+        ));
+        let mut remaining = predecessor.as_slice();
+        while !remaining.is_empty() {
+            let (length, tail) = remaining.split_at(4);
+            let (bytes, tail) =
+                tail.split_at(u32::from_be_bytes(length.try_into().unwrap()) as usize);
+            assert_decode_error_contains(bytes, "unsupported control-plane command version 23");
+            remaining = tail;
+        }
         assert_eq!(
             aggregate,
             crate::tests::frozen_hex_fixture(include_str!(
-                "control_plane/testdata/command_v21_canonical_v10_aggregate.hex"
+                "control_plane/testdata/command_v24_canonical_v10_aggregate.hex"
             ))
+        );
+        for body in [
+            &cptp[..cptp.len() - 1],
+            &[cptp.as_slice(), &[0]].concat()[..],
+        ] {
+            assert_decode_error_contains(
+                &command_frame(19, |out| out.extend_from_slice(body)),
+                "prune input length",
+            );
+        }
+
+        for (body, diagnostic) in [
+            (&cpta[..cpta.len() - 1], "command length"),
+            (&[cpta.as_slice(), &[0]].concat()[..], "command length"),
+        ] {
+            assert_decode_error_contains(
+                &command_frame(18, |out| out.extend_from_slice(body)),
+                diagnostic,
+            );
+        }
+        let mut crossed = cpta;
+        crossed[5] = 2;
+        assert_decode_error_contains(
+            &command_frame(18, |out| out.extend_from_slice(&crossed)),
+            "retirement carrier: version",
         );
     }
 
@@ -3579,7 +3738,7 @@ mod tests {
             Err(ControlPlaneCommandFormatError::UnknownMagic)
         );
 
-        for version in [15_u16, 16, 17, 18, 19, 20, 22] {
+        for version in [15_u16, 16, 17, 18, 19, 20, 21, 22, 23, 25] {
             let mut unsupported = Vec::from(CONTROL_PLANE_COMMAND_MAGIC.as_slice());
             unsupported.extend_from_slice(&version.to_be_bytes());
             assert_eq!(
@@ -3612,7 +3771,7 @@ mod tests {
         append_control_plane_command_checksum(&mut bad_magic);
         assert_decode_error_contains(&bad_magic, "invalid control-plane command magic");
 
-        for version in [14, 15, 16, 17, 18, 19, 20, 22] {
+        for version in [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25] {
             let encoded = encode_control_plane_command_with_version_for_test(
                 &ControlPlaneCommand::ExpireHeartbeatLeases {
                     expire_at_ms: 1_000,
@@ -3645,8 +3804,8 @@ mod tests {
 
     #[test]
     fn control_plane_command_codec_rejects_semantic_decode_errors() {
-        let unknown_tag = command_frame(18, |_| {});
-        assert_decode_error_contains(&unknown_tag, "unknown control-plane command tag 18");
+        let unknown_tag = command_frame(u16::MAX, |_| {});
+        assert_decode_error_contains(&unknown_tag, "unknown control-plane command tag 65535");
 
         let reversed_certified_pgs = ControlPlaneCommand::BootstrapCertifiedInitialClusterMap {
             nodes: vec![(NodeId::new(1), "/tmp/node-1.sock".to_owned())],
@@ -4065,15 +4224,31 @@ mod tests {
         const PREVIOUS_V30: &[u8] = b"ARGCPSNP\0\x01\0\0\0yversion=30\nauthority_incarnation=1\ncluster_epoch=1\ninitial_topology=-\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\n\x35\x70\x48\x5b\xde\xd8\xcf\x9e";
         const PREVIOUS_V31: &[u8] = b"ARGCPSNP\0\x01\0\0\0yversion=31\nauthority_incarnation=1\ncluster_epoch=1\ninitial_topology=-\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\n\xe5\xf3\x95\x02\x93\x4e\xfe\x03";
         const PREVIOUS_V32: &[u8] = b"ARGCPSNP\0\x01\0\0\0yversion=32\nauthority_incarnation=1\ncluster_epoch=1\ninitial_topology=-\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\n\xa0\xae\xd4\xba\x1d\x63\x3f\xcf";
-        const EXPECTED: &[u8] = b"ARGCPSNP\0\x01\0\0\0yversion=33\nauthority_incarnation=1\ncluster_epoch=1\ninitial_topology=-\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\n\x70\x2d\x09\xe3\x50\xf5\x0e\x52";
+        const PREVIOUS_V33: &[u8] = b"ARGCPSNP\0\x01\0\0\0yversion=33\nauthority_incarnation=1\ncluster_epoch=1\ninitial_topology=-\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\n\x70\x2d\x09\xe3\x50\xf5\x0e\x52";
+        let previous_v34 = crate::tests::frozen_hex_fixture("4152474350534e5000010000007976657273696f6e3d33340a617574686f726974795f696e6361726e6174696f6e3d310a636c75737465725f65706f63683d310a696e697469616c5f746f706f6c6f67793d2d0a6d61785f636f6d6d69747465645f74696d657374616d705f6d733d2d0a6c656173655f6772616e745f686f72697a6f6e3d2d0a2a1457cb0138bc57");
+        assert!(matches!(
+            decode_control_plane_snapshot(&previous_v34),
+            Err(ControlPlaneError::Parse { message, .. }) if message == "unsupported control-plane state version 34"
+        ));
+        let expected = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/state_v35_snapshot_v1_empty.hex"
+        ));
+        assert!(matches!(decode_control_plane_snapshot(&expected),
+            Err(ControlPlaneError::Parse { message, .. }) if message == "unsupported control-plane state version 35"));
+        let expected = crate::tests::frozen_hex_fixture(include_str!(
+            "control_plane/testdata/state_v36_snapshot_v1_empty.hex"
+        ));
+        assert!(
+            matches!(decode_control_plane_snapshot(PREVIOUS_V33), Err(ControlPlaneError::Parse {message, ..}) if message == "unsupported control-plane state version 33")
+        );
         assert!(
             matches!(decode_control_plane_snapshot(PREVIOUS_V32), Err(ControlPlaneError::Parse {message, ..}) if message == "unsupported control-plane state version 32")
         );
         let encoded = encode_control_plane_snapshot(&ClusterControlSnapshot::empty()).unwrap();
 
-        assert_eq!(encoded, EXPECTED);
+        assert_eq!(encoded, expected);
         assert_eq!(
-            decode_control_plane_snapshot(EXPECTED).unwrap(),
+            decode_control_plane_snapshot(&expected).unwrap(),
             ClusterControlSnapshot::empty()
         );
         assert!(matches!(
@@ -4176,9 +4351,9 @@ mod tests {
     #[test]
     fn replicated_snapshot_install_rejects_noncurrent_state_versions_before_mutation() {
         let current_contents = format_snapshot(&sample_snapshot());
-        for version in [28, 29, 30, 31, 32, 34] {
+        for version in [28, 29, 30, 31, 32, 33, 34, 35, 37] {
             let unsupported_contents =
-                current_contents.replacen("version=33\n", &format!("version={version}\n"), 1);
+                current_contents.replacen("version=36\n", &format!("version={version}\n"), 1);
             let payload =
                 snapshot_frame_with_version(CONTROL_PLANE_SNAPSHOT_VERSION, &unsupported_contents);
             let mut installed = replay_sample_state_machine();

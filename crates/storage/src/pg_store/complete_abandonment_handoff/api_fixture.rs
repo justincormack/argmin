@@ -28,9 +28,46 @@ mod storage_rpc {
 }
 mod types {
     pub struct AdmittedRouteEffectFence;
+    pub struct Deadline;
+    impl Deadline { pub fn local_valid_until_monotonic_ms(self) -> u64 { 0 } }
     impl AdmittedRouteEffectFence {
         pub fn bind_portable(_: crate::ClusterEpoch, _: u64, _: u64) -> Self { Self }
-        pub fn require_valid_for(self, _: crate::ClusterEpoch) -> Result<(), crate::node_runtime::pg_store::StoreError> { Ok(()) }
+        pub fn require_valid_for(&self, _: crate::ClusterEpoch) -> Result<(), crate::node_runtime::pg_store::StoreError> { Ok(()) }
+        pub fn deadline(&self) -> Option<Deadline> { Some(Deadline) }
+        pub fn cluster_epoch(&self) -> crate::ClusterEpoch { crate::ClusterEpoch }
+    }
+}
+mod clock {
+    pub fn current_time_millis() -> u64 { 0 }
+    pub fn monotonic_time_millis() -> u64 { 0 }
+}
+mod control_plane_lease { pub const CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS: u64 = 0; }
+mod control_plane {
+    use super::*;
+    use crate::node_runtime::pg_store::NodeId;
+    pub struct ClusterControlSnapshot;
+    pub struct PeeringAbandonmentDestination<'a>(&'a ());
+    pub struct Report;
+    pub struct Pending;
+    pub struct Tip;
+    impl Report {
+        pub fn reporting_node_id(&self) -> NodeId { NodeId }
+        pub fn pending(&self) -> Pending { Pending }
+    }
+    impl Pending {
+        pub fn cluster_epoch(&self) -> ClusterEpoch { ClusterEpoch }
+        pub fn log_index(&self) -> u64 { 1 }
+        pub fn command_checksum(&self) -> u64 { 0 }
+        pub fn command_sha256(&self) -> [u8; 32] { [0; 32] }
+    }
+    impl Tip {
+        pub fn applied_log_index(&self) -> u64 { 1 }
+        pub fn applied_log_hash(&self) -> u64 { 0 }
+        pub fn state_digest(&self) -> u64 { 0 }
+    }
+    impl PeeringAbandonmentDestination<'_> {
+        pub fn require_source_member(&self, _: NodeId, _: PgId, _: u64) -> Result<(Report, Tip, ClusterEpoch, u64), ()> { unimplemented!() }
+        pub fn require_current(&self, _: &ClusterControlSnapshot, _: u64) -> Result<(), ()> { unimplemented!() }
     }
 }
 mod node_client {
@@ -43,6 +80,7 @@ mod node_client {
         pub fn finish_validation(self) -> Result<Vec<u8>, crate::node_runtime::pg_store::StoreError> { Ok(Vec::new()) }
     }
     impl CompletePrimarySessionBorrow<'_> {
+        pub fn release_until(self) -> Result<(), crate::node_runtime::pg_store::StoreError> { Ok(()) }
         pub fn require_identity(&self, _: &MetadataCommandSessionIdentity) -> Result<(), crate::node_runtime::pg_store::StoreError> { Ok(()) }
         pub fn prepare_abandoned_part(self, _: &crate::storage_rpc::complete_abandoned_part_prepare::EncodedRequest) -> Result<Reply, crate::node_runtime::pg_store::StoreError> { Ok(Reply) }
     }
@@ -54,13 +92,17 @@ pub mod metadata_command {
     use super::*;
     #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct MetadataCommandId;
     impl MetadataCommandId {
+        pub fn log_index(self) -> MetadataCommandLogIndex { MetadataCommandLogIndex }
         pub fn pg_id(self) -> PgId { PgId }
         pub fn cluster_epoch(self) -> ClusterEpoch { ClusterEpoch }
         pub fn new(_: ClusterEpoch, _: PgId, _: MetadataCommandLogIndex) -> Self { Self }
     }
     pub struct MetadataCommandLogIndex;
-    impl MetadataCommandLogIndex { pub fn new(_: u64) -> Option<Self> { Some(Self) } }
-    #[derive(Clone, Copy)] pub struct MetadataCommandReplicaState { pub cluster_epoch: ClusterEpoch, pub applied_log_index: u64 }
+    impl MetadataCommandLogIndex {
+        pub fn new(_: u64) -> Option<Self> { Some(Self) }
+        pub fn get(self) -> u64 { 1 }
+    }
+    #[derive(Clone, Copy)] pub struct MetadataCommandReplicaState { pub cluster_epoch: ClusterEpoch, pub applied_log_index: u64, pub applied_log_hash: u64, pub state_digest: u64 }
 }
 mod cluster {
     use super::*;
@@ -83,7 +125,10 @@ mod node_runtime {
             pub(in crate::node_runtime) fn install_abandoned_part(&mut self, _: crate::node_runtime::pg_store::RemotePartInstallationAttempt<'_>) -> Result<(), crate::node_runtime::pg_store::StoreError> { Ok(()) }
         }
         pub struct UnixStorageNodeClient;
-        impl UnixStorageNodeClient { pub fn node_id(&self) -> NodeId { NodeId } }
+        impl UnixStorageNodeClient {
+            pub fn node_id(&self) -> NodeId { NodeId }
+            pub fn inspect_peering_abandonment_until(&self, _: Vec<u8>, _: std::time::Instant) -> Result<(), super::pg_store::StoreError> { Ok(()) }
+        }
         pub struct UnixStorageNodeMetadataCommandSession;
         impl UnixStorageNodeMetadataCommandSession {
             pub fn require_origin(&self, _: &UnixStorageNodeClient) -> Result<(), super::pg_store::StoreError> { Ok(()) }
@@ -117,6 +162,10 @@ mod node_runtime {
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] pub struct NodeId;
         impl NodeId { pub fn as_u32(self) -> u32 { 0 } }
         #[derive(Debug)] pub enum StoreError { RouteCapabilitySubjectMismatch { operation: &'static str }, OperationDeadlineExceeded { context: &'static str } }
+        impl std::fmt::Display for StoreError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+        }
+        impl std::error::Error for StoreError {}
         pub struct CompletePublicationError;
         pub struct CompletePublicationSendError;
         pub struct PublicationAttemptError;
@@ -150,17 +199,22 @@ mod node_runtime {
         #[derive(PartialEq, Eq)] pub enum UnstartedAbandonmentObservation { PrimaryTombstoneConfirmed }
         #[derive(PartialEq, Eq)] pub enum ReplicaAbandonmentObservation { TombstoneConfirmed }
         pub struct Route<'a>(&'a ());
-        impl Route<'_> {
+        impl<'a> Route<'a> {
+            fn require_command(&self, _: MetadataCommandId, _: u64, _: [u8; 32]) -> Result<(), StoreError> { Ok(()) }
+            fn peering_abandonment_clients(&self, _: &crate::control_plane::PeeringAbandonmentDestination<'_>) -> Result<impl Iterator<Item = &'a crate::node_runtime::clients::UnixStorageNodeClient>, StoreError> { Ok(std::iter::empty()) }
             fn embedded_replica_target_in_session(&self, _: &crate::node_runtime::clients::UnixStorageNodeClient, _: &crate::node_runtime::clients::UnixStorageNodeMetadataCommandSession, _: &crate::node_client::MetadataCommandSessionIdentity, _: NodeId, _: Instant) -> Result<cluster::EmbeddedApplicationTarget, StoreError> { unimplemented!() }
             fn nodes(&self) -> impl Iterator<Item = NodeId> { [NodeId].into_iter() }
             fn primary(&self) -> NodeId { NodeId }
             fn is_historical(&self) -> bool { false }
+            fn is_request_current(&self) -> bool { true }
+            fn is_reported_current(&self) -> bool { false }
             fn require_embedded_section(&self, _: &cluster::EmbeddedPublicationSection<'_>) -> Result<(), StoreError> { Ok(()) }
             fn require_client(&self, _: &crate::node_runtime::clients::UnixStorageNodeClient) -> Result<(), StoreError> { Ok(()) }
         }
-        pub struct Source;
-        impl Source { fn request(&self, _: NodeId) -> Result<CompletePublicationRequest<'_>, StoreError> { unimplemented!() } }
-        pub struct Sender { source: Source }
+        pub struct InspectedEvidence { pending: Option<(ContextualCommand, bool)> }
+        pub enum PublicationSource { Inspected(InspectedEvidence), Other }
+        impl PublicationSource { fn request(&self, _: NodeId) -> Result<CompletePublicationRequest<'_>, StoreError> { unimplemented!() } }
+        pub struct Sender { source: PublicationSource }
         type CompleteFanoutRoute<'a> = Route<'a>;
         #[derive(Clone, Copy)] pub struct CapturedPublicationDeadline { local: std::time::Instant, portable: storage_rpc::StorageRpcOperationDeadline }
         #[derive(Clone, Copy, PartialEq, Eq)] pub enum TerminalReservationObservation { NoAttemptObserved, Unconfirmed, Released }
@@ -180,6 +234,7 @@ mod node_runtime {
         }
         pub struct CompleteUnstartedAbandonment<'a> { owner: Fanout<'a>, observation: UnstartedAbandonmentObservation }
         impl CompleteUnstartedAbandonment<'_> {
+            fn open_primary_session(&self, _: &crate::node_runtime::clients::UnixStorageNodeClient, _: Instant) -> Result<crate::node_runtime::clients::UnixStorageNodeMetadataCommandSession, StoreError> { unimplemented!() }
             fn replica_observation(&self, _: NodeId) -> ReplicaAbandonmentObservation { ReplicaAbandonmentObservation::TombstoneConfirmed }
         }
         #[path = "OWNER_PATH"] mod handoff;
@@ -201,6 +256,8 @@ mod node_runtime {
             pub fn from_publication_transport(_: &'a CompletePublicationTransport<'a>) -> Self { unimplemented!() }
         }
         impl CompletePublicationRequest<'_> {
+            pub fn checksum_crc64(&self) -> u64 { 0 }
+            pub fn encode_peering_abandonment_read(&self, _: ClusterEpoch, _: MetadataCommandReplicaState, _: storage_rpc::StorageRpcOperationDeadline) -> Result<Vec<u8>, StoreError> { unimplemented!() }
             pub fn prepare_transport_with_upper_bound(&self, _: Instant, _: storage_rpc::StorageRpcOperationDeadline) -> CompletePublicationTransport<'_> { unimplemented!() }
             pub fn encode_part_preparation(&self, _: storage_rpc::StorageRpcOperationDeadline) -> Result<storage_rpc::complete_abandoned_part_prepare::EncodedRequest, ()> { unimplemented!() }
             pub fn abandoned_part_cleanup_request<'a>(_: &'a AbandonedPartPublication<'_, '_>) -> Result<CompletePublicationRequest<'a>, StoreError> { unimplemented!() }
@@ -214,9 +271,10 @@ mod node_runtime {
             pub fn command_sha256(&self) -> [u8; 32] { [0; 32] }
             pub fn topology(&self) -> &PgTopology { &PgTopology }
         }
-        pub enum MetadataCommandStartupDisposition { Abandoned {} }
-        pub struct Observation { publication_started: bool, terminal: MetadataCommandStartupDisposition }
-        pub struct Retained { context: ContextualCommand, observation: Observation }
+        pub struct Retained { context: ContextualCommand }
+        impl Retained {
+            fn require_abandoned_source_tip(&self, _: &PgStore, _: u32) -> Result<MetadataCommandReplicaState, StoreError> { unimplemented!() }
+        }
         pub struct Snapshot;
         impl Snapshot { pub fn finish(self) -> Result<(), StoreError> { Ok(()) } }
         pub struct PgStore;
@@ -234,6 +292,7 @@ mod node_runtime {
             pub struct ContextualCommand;
             #[derive(Clone, Copy)] pub struct TerminalWorkObservation;
             impl ContextualCommand {
+                pub fn is_reported_upload_part_finalization(&self) -> bool { true }
                 pub fn decode_command(_: &[u8], _: u64, _: &PgTopology) -> Result<Self, ()> { Ok(Self) }
                 pub fn require_part_cleanup_source(&self, _: &[u8]) -> Result<(), ContextError> { Ok(()) }
                 pub fn inspect_abandoned_part_custody(&self, _: &PgStore, _: u32) -> Result<AbandonedPartCustodyObservation, AbandonedPartCustodyError> { unimplemented!() }
@@ -254,8 +313,11 @@ mod node_runtime {
         mod sibling {
             use super::*;
             fn probe<'a>(owner: CompleteUnstartedAbandonment<'a>, complete: CompleteAbandonmentHandoff<'a>, failure: AbandonmentHandoffFailure<'a>, mut prepared: PreparedAbandonedPart<'a>, failed: AbandonedPartPreparationFailure<'a>, mut terminal: AbandonedPartTerminalHandoff<'a>, terminal_failure: AbandonedPartTerminalFailure<'a>, section: &cluster::EmbeddedPublicationSection<'_>, replica: &crate::node_runtime::clients::UnixStorageNodeClient, session: &crate::node_runtime::clients::UnixStorageNodeMetadataCommandSession, mut remote: RemotePreparedAbandonedPart<'_, 'a>) {
+                let nomination: &'a crate::control_plane::PeeringAbandonmentDestination<'a> = stub();
+                let current: &crate::control_plane::ClusterControlSnapshot = stub();
                 PROBE
             }
+            fn stub<T>() -> T { unimplemented!() }
         }
     }
 }

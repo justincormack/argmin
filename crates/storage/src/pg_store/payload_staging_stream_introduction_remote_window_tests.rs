@@ -34,6 +34,95 @@ pub(super) fn allocation_inputs(
 }
 
 #[test]
+fn staging_stream_introduction_remote_window_prepare_failure_never_allocates() {
+    for (target, tls) in [
+        (StagingTarget::StreamPut, false),
+        (multipart_target(), true),
+    ] {
+        for mode in ["declined", "bad ciphertext length", "expired"] {
+            published!(
+                target.clone(),
+                tls,
+                |i, primary, route, session, p, before, held, proof| {
+                    apply_all(&i, &mut p);
+                    let mut terminal = p
+                        .into_terminal()
+                        .unwrap_or_else(|e| panic!("{}", e.error()));
+                    terminal.release_creation_proof().unwrap();
+                    terminal.retire().unwrap();
+                    let id = terminal.id();
+                    let (_, cutoff) = terminal.test_bounds();
+                    let window = terminal
+                        .into_confirmed_window()
+                        .unwrap_or_else(|e| panic!("{}", e.error()));
+                    let state = i.f.observe();
+                    let proofs = reservations(&i);
+                    let dispatches = Arc::new(AtomicUsize::new(0));
+                    let hit = Arc::clone(&dispatches);
+                    primary
+                        .server
+                        .set_response_frame_test_hook(Arc::new(move |kind, _| {
+                            if kind == Kind::ObjectStreamSegmentAppendPrepare {
+                                hit.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }));
+                    let mut clock = None;
+                    let mut calls = 0;
+                    let failed = window
+                        .prepare_and_allocate_first_segment(4, |context| {
+                            calls += 1;
+                            match mode {
+                                "declined" => Err("cannot prepare segment"),
+                                "bad ciphertext length" => Ok((vec![], 0)),
+                                "expired" => {
+                                    let size = context.encryption().segment_stored_size(4).unwrap();
+                                    clock = Some(crate::clock::test_time_override_guard(cutoff));
+                                    Ok((vec![0; size as usize], 0))
+                                }
+                                _ => unreachable!(),
+                            }
+                        })
+                        .err()
+                        .expect("first segment preparation failed");
+                    drop(clock);
+                    let (custody, error) = failed.into_parts();
+                    assert_eq!(
+                        error,
+                        (mode == "declined").then_some("cannot prepare segment")
+                    );
+                    if mode == "bad ciphertext length" {
+                        assert!(custody
+                            .error()
+                            .to_string()
+                            .contains("first segment ciphertext length"));
+                    }
+                    if mode == "expired" {
+                        assert!(
+                            custody.error().to_string().contains("deadline")
+                                || custody.error().to_string().contains("expired")
+                        );
+                    }
+                    assert_eq!(custody.id(), id);
+                    assert_eq!(
+                        custody.test_installation_observation(),
+                        Some(ContextSubmissionObservation {
+                            command_id: id,
+                            installation: InstallationObservation::Installed,
+                        })
+                    );
+                    drop(custody);
+                    assert_eq!(calls, 1);
+                    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+                    assert_eq!(i.f.observe(), state);
+                    assert_eq!(reservations(&i), proofs);
+                    assert_retained(&i, &proof);
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn staging_stream_introduction_remote_window_rejects_changed_primary_and_witness() {
     for target in [StagingTarget::StreamPut, multipart_target()] {
         for tls in [false, true] {
@@ -99,7 +188,6 @@ fn staging_stream_introduction_remote_window_allocation_lost_or_malformed_reply_
                         let window = terminal
                             .into_confirmed_window()
                             .unwrap_or_else(|e| panic!("{}", e.error()));
-                        let (request, expected) = allocation_inputs(&i);
                         let previous = with_pg(&i, |pg| {
                             pg.get_stream_upload(&i.request.session_id).unwrap()
                         });
@@ -118,7 +206,7 @@ fn staging_stream_introduction_remote_window_allocation_lost_or_malformed_reply_
                             }
                         }));
                         let failed = window
-                            .allocate_stream(&request, &expected)
+                            .allocate_first_segment(4, 0, 0)
                             .err()
                             .expect("unconfirmed allocation");
                         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -193,12 +281,11 @@ fn staging_stream_introduction_remote_window_requires_retirement_then_allocates_
                     );
                     window.require_valid().unwrap();
                     assert_eq!(i.f.observe(), retired, "confirmation mutated metadata");
-                    let (request, expected) = allocation_inputs(&i);
                     let previous = with_pg(&i, |pg| {
                         pg.get_stream_upload(&i.request.session_id).unwrap()
                     });
                     let allocated = window
-                        .allocate_stream(&request, &expected)
+                        .allocate_first_segment(4, 0, 0)
                         .unwrap_or_else(|e| panic!("{}", e.error()));
                     assert_eq!(allocated.id(), id);
                     assert_eq!(allocated.segment().session_id, i.request.session_id);
@@ -274,11 +361,10 @@ fn staging_stream_introduction_remote_window_expiry_retains_terminal_and_allocat
                         assert!(reached, "expiry hook {point} was not reached");
                         if point == "before allocation" {
                             let window = result.unwrap_or_else(|e| panic!("{}", e.error()));
-                            let (request, expected) = allocation_inputs(&i);
                             clock = Some(crate::clock::test_time_override_guard(bounds.1));
                             assert!(window.require_valid().is_err());
                             let failed = window
-                                .allocate_stream(&request, &expected)
+                                .allocate_first_segment(4, 0, 0)
                                 .err()
                                 .expect("expired allocation");
                             assert_eq!(failed.id(), id);
@@ -331,14 +417,13 @@ fn staging_stream_introduction_remote_window_cannot_reconnect_confirmation_or_al
                             let window = terminal
                                 .into_confirmed_window()
                                 .unwrap_or_else(|e| panic!("{}", e.error()));
-                            let (request, expected) = allocation_inputs(&i);
                             session.test_close_primary_section();
                             let _replacement = primary
                                 .client
                                 .open_complete_fanout_primary(&route, deadline())
                                 .unwrap();
                             let failed = window
-                                .allocate_stream(&request, &expected)
+                                .allocate_first_segment(4, 0, 0)
                                 .err()
                                 .expect("original session closed");
                             assert_eq!(failed.id(), id);

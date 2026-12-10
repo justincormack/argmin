@@ -8,7 +8,7 @@ use super::*;
 use crate::metadata_command::MetadataCommandReplicaState;
 use crate::node_client::CompletePrimarySessionBorrow;
 use crate::node_runtime::pg_store::{
-    ApplicationObservation, CompletePublicationSender, PublicationObservation,
+    ApplicationObservation, CompletePublicationSender, FanoutError, PublicationObservation,
     StagingWindowConfirmationError as Error,
 };
 
@@ -16,6 +16,8 @@ use crate::node_runtime::pg_store::{
 mod terminal;
 pub(in crate::node_runtime::pg_store) use terminal::RemoteStreamIntroductionTerminalTransfer;
 pub(in crate::node_runtime::pg_store) use terminal::{
+    ClosedFirstSegmentRejection, EmptyUploadPartParkFailure, ReleasedEmptyUploadPart,
+    RemoteFirstStreamFileHandoffFailure, RemoteFirstStreamSegmentFailure,
     RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
 };
 
@@ -67,11 +69,33 @@ impl<'a> RemoteStreamIntroductionSubmission<'a> {
     }
 }
 impl RemoteStreamIntroductionPublication<'_> {
+    pub(in crate::node_runtime::pg_store) fn into_recovery_identity(
+        self,
+    ) -> RemoteIntroductionRecoveryIdentity {
+        self.binding.recovery
+    }
+
+    pub(in crate::node_runtime::pg_store) fn recovery_applications(
+        &self,
+    ) -> Vec<(NodeId, ApplicationObservation)> {
+        self.binding
+            .route
+            .nodes()
+            .map(|node| (node, self.application(node)))
+            .collect()
+    }
+
+    pub(in crate::node_runtime::pg_store) fn retry_bounds(
+        &self,
+    ) -> Result<(Instant, StorageRpcOperationDeadline), StoreError> {
+        self.binding.retry_bounds()
+    }
+
     pub(in crate::node_runtime::pg_store) fn finish_application(
         &mut self,
         replicas: &[&UnixStorageNodeClient],
         #[cfg(test)] mut hook: impl FnMut(&'static str, &'static str) -> Result<(), StoreError>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), FanoutError> {
         self.binding.require_valid()?;
         self.binding
             .route
@@ -87,7 +111,7 @@ impl RemoteStreamIntroductionPublication<'_> {
         if self.publication() != PublicationObservation::MarkerConfirmed {
             #[cfg(test)]
             hook("marker", "before")?;
-            self.publish()?;
+            self.publish_exact()?;
             #[cfg(test)]
             hook("marker", "after")?;
         }
@@ -98,9 +122,9 @@ impl RemoteStreamIntroductionPublication<'_> {
             #[cfg(test)]
             hook("application", "before")?;
             if node == primary {
-                self.apply_remote(self.binding.client)?;
+                self.apply_remote_exact(self.binding.client)?;
             } else if let Some(client) = replicas.iter().find(|p| p.node_id() == node) {
-                self.apply_remote(client)?;
+                self.apply_remote_exact(client)?;
             } else {
                 self.apply_embedded_replica(node)?;
             }
@@ -133,6 +157,10 @@ impl RemoteStreamIntroductionPublication<'_> {
         self.sender.application_observation(node)
     }
     pub(in crate::node_runtime) fn publish(&mut self) -> Result<(), Error> {
+        self.publish_exact()
+            .map_err(|e| Error::Window(e.to_string()))
+    }
+    fn publish_exact(&mut self) -> Result<(), FanoutError> {
         // Borrow the binding, not the whole owner, while mutating sender history.
         let b = &self.binding;
         let mut held = b.session.borrow_complete_primary(
@@ -144,12 +172,19 @@ impl RemoteStreamIntroductionPublication<'_> {
         b.require_session(&held)?;
         self.sender
             .send_remote_held(&mut held, b.deadline)
-            .map_err(|e| Error::Window(e.to_string()))
+            .map_err(Into::into)
     }
     pub(in crate::node_runtime) fn apply_remote(
         &mut self,
         target: &UnixStorageNodeClient,
     ) -> Result<MetadataCommandReplicaState, Error> {
+        self.apply_remote_exact(target)
+            .map_err(|e| Error::Window(e.to_string()))
+    }
+    fn apply_remote_exact(
+        &mut self,
+        target: &UnixStorageNodeClient,
+    ) -> Result<MetadataCommandReplicaState, FanoutError> {
         let b = &self.binding;
         let mut held = b.session.borrow_complete_primary(
             b.client,
@@ -160,18 +195,16 @@ impl RemoteStreamIntroductionPublication<'_> {
         b.require_session(&held)?;
         b.route.require_client(target)?;
         self.sender
-            .require_cohort_application(b.route, target.node_id())
-            .map_err(|e| Error::Window(e.to_string()))?;
+            .require_cohort_application(b.route, target.node_id())?;
         if target.node_id() == b.route.primary() {
             b.session.require_origin(target)?;
             self.sender
                 .apply_remote_held(&mut held, b.deadline)
-                .map_err(|e| Error::Window(e.to_string()))
+                .map_err(Into::into)
         } else {
             // Keep the original primary mutex held across the replica response.
             self.sender
                 .apply_remote_replica_in_cohort(b.route, target, b.deadline)
-                .map_err(|e| Error::Window(e.to_string()))
         }
     }
     pub(in crate::node_runtime) fn apply_embedded_replica(

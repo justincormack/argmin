@@ -7,6 +7,78 @@ pub(super) struct DurableBucketWriteReservation {
     record: BucketWriteReservationRecord,
 }
 
+/// Comparison evidence for one issued acquire, not authority to send it
+/// again or release a reservation. No server-assigned generation is assumed.
+pub(crate) struct BucketReservationAcquireAttempt {
+    pg: PgId,
+    bucket: BucketName,
+    reservation_id: String,
+    owner_token: String,
+    cluster_epoch: ClusterEpoch,
+    operation_kind: String,
+    created_at: u64,
+    lease_deadline: u64,
+    target_context: Option<String>,
+}
+
+pub(super) struct BucketReservationAcquireFailure {
+    error: BucketSnapshotLoadError,
+    attempt: Option<Box<BucketReservationAcquireAttempt>>,
+}
+
+impl BucketReservationAcquireFailure {
+    fn not_attempted(error: impl Into<BucketSnapshotLoadError>) -> Self {
+        Self { error: error.into(), attempt: None }
+    }
+}
+
+impl BucketReservationAcquireAttempt {
+    fn capture(pg: PgId, request: crate::traits::DurableBucketWriteReservationAcquire<'_>) -> Self {
+        Self {
+            pg,
+            bucket: request.name.clone(),
+            reservation_id: request.reservation_id.into(),
+            owner_token: request.owner_token.into(),
+            cluster_epoch: request.cluster_epoch,
+            operation_kind: request.operation_kind.into(),
+            created_at: request.created_at,
+            lease_deadline: request.lease_deadline,
+            target_context: request.target_context.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn matches_record(&self, pg: PgId, record: &BucketWriteReservationRecord) -> bool {
+        self.pg == pg
+            && self.bucket == record.bucket
+            && self.reservation_id == record.reservation_id
+            && self.owner_token == record.owner_token
+            && self.cluster_epoch == record.cluster_epoch
+            && self.operation_kind == record.operation_kind
+            && self.created_at == record.created_at
+            && self.lease_deadline == record.lease_deadline
+            && self.target_context == record.target_context
+    }
+}
+
+impl DurableBucketWriteReservation {
+    fn acquisition_attempt(&self) -> BucketReservationAcquireAttempt {
+        let record = &self.record;
+        BucketReservationAcquireAttempt::capture(
+            PgId::new(self.pg_id),
+            crate::traits::DurableBucketWriteReservationAcquire {
+                name: &record.bucket,
+                reservation_id: &record.reservation_id,
+                owner_token: &record.owner_token,
+                cluster_epoch: record.cluster_epoch,
+                operation_kind: &record.operation_kind,
+                created_at: record.created_at,
+                lease_deadline: record.lease_deadline,
+                target_context: record.target_context.as_deref(),
+            },
+        )
+    }
+}
+
 pub(super) struct DurableBucketWriteDrain {
     pg_id: u32,
     record: BucketWriteDrainRecord,

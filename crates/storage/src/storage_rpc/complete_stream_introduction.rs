@@ -24,7 +24,7 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 6
     + 4
     + MAX_PRECONDITION_BYTES
     + STORAGE_RPC_BUCKET_WRITE_RECORD_MAX_LEN;
-const RESPONSE_HEADER_BYTES: usize = 6 + 32 + 32 + 8;
+pub(super) const RESPONSE_HEADER_BYTES: usize = 6 + 32 + 32 + 8;
 pub(crate) const MAX_RESPONSE_BYTES: usize = RESPONSE_HEADER_BYTES + command::MAX_REQUEST_BYTES;
 const _: () = assert!(MAX_REQUEST_BYTES + 6 <= STORAGE_RPC_MAX_PAYLOAD_LEN);
 const _: () = assert!(MAX_RESPONSE_BYTES + 6 <= STORAGE_RPC_MAX_PAYLOAD_LEN);

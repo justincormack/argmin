@@ -254,10 +254,29 @@ fn message_kind_request_max_payload_len(
         StorageRpcMessageKind::StagingStreamIntroductionInstall => complete_stream_introduction_install::REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamIntroductionDecision => complete_stream_introduction_decision::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamIntroductionContender => complete_settled_prefix::REQUEST_BYTES,
+        StorageRpcMessageKind::StagingReportedPartAbortInspect => complete_pending::REPORTED_PART_ABORT_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingPeeringAbandonmentInspect => complete_peering_abandonment::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect => complete_peering_abandonment_restart::REQUEST_BYTES,
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringRetirementInspect => complete_peering_retirement::REQUEST_BYTES,
+        StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect => complete_peering_receipt_removal::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingPeeringSuccessorHandoff => complete_peering_successor_handoff::REQUEST_BYTES,
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringAppliedCohort => complete_peering_successor_handoff::REQUEST_BYTES,
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringFinalizerPrepare => complete_peering_finalizer_preparation::REQUEST_BYTES,
+        StorageRpcMessageKind::StagingPeeringFinalizerRelease => complete_peering_finalizer_release::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingPeeringFinalizerRetire => complete_peering_finalizer_retirement::REQUEST_BYTES,
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringReplicaDelivery => complete_peering_replica_delivery::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingPeeringReplicaProgress => complete_peering_replica_delivery::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingDirectIntroductionInstall => complete_direct_introduction_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingAbandonedPartPrepare => complete_abandoned_part_prepare::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingAbandonedPartInstall => complete_abandoned_part_install::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPutSnapshot => complete_stream_put_snapshot::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::StagingParkedPutAbortInstall => complete_stream_put_snapshot::MAX_REQUEST_BYTES,
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingParkedPartAbortInstall => complete_stream_part_snapshot::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPartSnapshot => complete_stream_part_snapshot::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPartPrepare => complete_stream_part_prepare::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::StagingStreamPartInstall => complete_stream_part_install::MAX_REQUEST_BYTES,
@@ -387,7 +406,8 @@ fn message_kind_request_max_payload_len(
         | StorageRpcMessageKind::MetadataCommandBucketControlPendingSlotInsert => {
             STORAGE_RPC_MAX_METADATA_COMMAND_PENDING_SLOT_REQUEST_PAYLOAD_LEN
         }
-        StorageRpcMessageKind::MetadataCommandPendingSlotRemove => complete_retirement::MAX_REQUEST_BYTES,
+        StorageRpcMessageKind::MetadataCommandPendingSlotRemove
+        | StorageRpcMessageKind::StagingRetiredPartCleanupInspect => complete_retirement::MAX_REQUEST_BYTES,
         StorageRpcMessageKind::MetadataCommandPendingSlotReplace => {
             STORAGE_RPC_MAX_METADATA_COMMAND_PENDING_SLOT_REPLACE_REQUEST_PAYLOAD_LEN
         }

@@ -25,7 +25,7 @@ fn descriptor() -> Vec<u8> {
 
 fn inspection() -> Vec<u8> {
     let frame = crate::tests::frozen_hex_fixture(include_str!(
-        "testdata/stream_file_primary_rpc_v37_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"
+        "testdata/stream_file_primary_rpc_v38_payload_v1_descriptor_v1_state_v10_sse_s3_v5_request.hex"
     ));
     decode_storage_rpc_frame(&frame).unwrap().payload
 }
@@ -59,28 +59,11 @@ fn complete_staging_file_frozen_request_and_reply_composites() {
             inspection: &inspection,
         },
     ] {
-        // Preserve the original kind-3 composites as predecessor evidence.
-        // Candidate dispatch now uses kind 178; payload grammar is unchanged.
-        // Stream nests SFPI-v1 / SALL-v1 / descriptor-v1 / state-v10 / SSE-S3-v5.
-        let hashes = match provenance {
-            Provenance::Direct { .. } => [
-                "0a6410576a21a31f838dcbdba4fc201c4a3e58369d20dca8ec6bad1577e49bc6",
-                "51f3d10f4dd94baca153527f02e3d9c75aec38830276447b5a3e03c5e7edc71c",
-            ],
-            Provenance::Stream { .. } => [
-                "84d37aa469eea7346ae42f7df3f641bc5e40fc89a3731b340b8e9ab59b6f3247",
-                "85df9f75f9d5ab0bead242886ae65d85ab8ff1f12106e02f66d96d735d4a5e89",
-            ],
-        };
-        let current_hashes = match provenance {
-            Provenance::Direct { .. } => [
-                "95d937e81c31b6b81df270ad3cf90bcc347bdd27fd4f7f1b971c0e4e3420f275",
-                "4a95df34cc0c10cd91e4cc69d8df6ac800e6838153b8e7f38771bdffc1d73034",
-            ],
-            Provenance::Stream { .. } => [
-                "410ff6adeb5d86cda4a677460a9f424f040db3633c023db3a1f14a871727a1c9",
-                "17707320f70171bfea8490cd833b4bd473a44a2ba836b7272686cf562f7ab722",
-            ],
+        // Pin both kind-3 historical specimens and kind-178 candidate
+        // specimens without changing the underlying payload grammar.
+        let source = match provenance {
+            Provenance::Direct { .. } => "direct",
+            Provenance::Stream { .. } => "stream",
         };
         let request = request(provenance);
         let encoded = encode_request(request).unwrap();
@@ -91,38 +74,22 @@ fn complete_staging_file_frozen_request_and_reply_composites() {
         assert_eq!(decoded.shard_index, request.shard_index);
         assert_eq!(decoded.bytes, request.bytes);
         assert_eq!(encode_request(decoded).unwrap().bytes(), encoded.bytes());
-        for (payload, (expected, current_expected)) in [
-            encoded.bytes().to_vec(),
-            encode_storage_rpc_success_response(&reply),
-        ]
-        .into_iter()
-        .zip(hashes.into_iter().zip(current_hashes))
-        {
-            let frame =
-                encode_storage_rpc_frame(17, StorageRpcMessageKind::ShardWrite, &payload).unwrap();
-            assert_eq!(
-                checksum::compute_checksum(checksum::ChecksumAlgorithm::Sha256, &frame)
-                    .bytes()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>(),
-                expected,
-            );
-            assert_eq!(decode_storage_rpc_frame(&frame).unwrap().payload, payload);
-            let current =
-                encode_storage_rpc_frame(17, StorageRpcMessageKind::StagingShardWrite, &payload)
-                    .unwrap();
-            assert_eq!(
-                checksum::compute_checksum(checksum::ChecksumAlgorithm::Sha256, &current)
-                    .bytes()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>(),
-                current_expected,
-            );
-            let decoded = decode_storage_rpc_frame(&current).unwrap();
-            assert_eq!(decoded.kind, StorageRpcMessageKind::StagingShardWrite);
-            assert_eq!(decoded.payload, payload);
+        for (part, payload) in [
+            ("request", encoded.bytes().to_vec()),
+            ("reply", encode_storage_rpc_success_response(&reply)),
+        ] {
+            for (name, kind) in [
+                ("legacy", StorageRpcMessageKind::ShardWrite),
+                ("candidate", StorageRpcMessageKind::StagingShardWrite),
+            ] {
+                crate::storage_rpc::frame_predecessor_tests::assert_versioned_frame_pair(
+                    &format!("{source}-{part}-{name}"),
+                    include_str!("testdata/staging_file_rpc_v37_payload_v1.hex"),
+                    include_str!("testdata/staging_file_rpc_v38_payload_v1.hex"),
+                    kind,
+                    &payload,
+                );
+            }
         }
         assert!(
             decode_shard_write_request(encoded.bytes()).is_err(),

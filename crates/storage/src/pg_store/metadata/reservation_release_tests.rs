@@ -297,6 +297,105 @@ fn embedded_proof_release_expires_after_sqlite_inspection_without_mutation() {
 }
 
 #[test]
+fn bucket_reservation_proof_release_preserves_only_a_valid_unchanged_prefix() {
+    use crate::node_runtime::pg_store::CompleteSettledPrefixError;
+
+    for case in ["warm", "cold", "stale", "failed commit", "extra write"] {
+        let dir = test_util::tempdir();
+        let store = PgStore::open(dir.path(), 0).unwrap();
+        let record = seed(&store, Some("key"));
+        let proof = BucketWriteReservationProof::from(&record);
+        let topology = crate::PgTopology::new(&[0]).unwrap();
+        let inspect = || {
+            store
+                .inspect_complete_settled_prefix(0, ClusterEpoch::INITIAL, &topology)
+                .and_then(|read| {
+                    let state = *read.prefix();
+                    read.finish()?;
+                    Ok(state)
+                })
+        };
+        if case == "extra write" {
+            store.conn.execute_batch(
+                "CREATE TEMP TRIGGER extra_release_write AFTER DELETE ON bucket_write_reservations
+                 BEGIN UPDATE bucket_write_reservations SET lease_deadline = lease_deadline + 1
+                       WHERE reservation_id = 'canary'; END",
+            ).unwrap();
+        }
+        let state = if case == "cold" {
+            assert!(matches!(
+                inspect(),
+                Err(CompleteSettledPrefixError::ValidationRequired)
+            ));
+            None
+        } else {
+            store.refresh_metadata_command_state_digest().unwrap();
+            let state = store
+                .recover_complete_command_state(
+                    crate::node_runtime::pg_store::PgStoreRecoveryContext::for_node(
+                        crate::NodeId::new(0),
+                    ),
+                    &topology,
+                )
+                .unwrap();
+            assert_eq!(inspect().unwrap(), state);
+            Some(state)
+        };
+        if case == "stale" {
+            store
+                .conn
+                .execute(
+                    "UPDATE bucket_write_reservations SET lease_deadline = lease_deadline + 1
+                 WHERE reservation_id = 'canary'",
+                    [],
+                )
+                .unwrap();
+        }
+        if case == "failed commit" {
+            store
+                .fail_next_metadata_txn_commit
+                .store(true, Ordering::Relaxed);
+        }
+        let changes = store.conn.total_changes();
+        let result = store.release_metadata_command_bucket_write_reservation(&proof);
+        assert_eq!(
+            result.is_err(),
+            case == "failed commit",
+            "{case}: {result:?}"
+        );
+        assert_eq!(
+            store
+                .durable_bucket_write_reservation(&proof.bucket, &proof.reservation_id)
+                .unwrap()
+                .is_some(),
+            case == "failed commit",
+            "{case}",
+        );
+        if case == "warm" {
+            assert_eq!(inspect().unwrap(), state.unwrap());
+            assert_eq!(store.conn.total_changes(), changes + 1);
+            store
+                .release_metadata_command_bucket_write_reservation(&proof)
+                .unwrap();
+            assert_eq!(inspect().unwrap(), state.unwrap());
+            assert_eq!(
+                store.conn.total_changes(),
+                changes + 1,
+                "absent retry does not write"
+            );
+        } else {
+            assert!(
+                matches!(
+                    inspect(),
+                    Err(CompleteSettledPrefixError::ValidationRequired)
+                ),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bucket_reservation_proof_release_unwind_and_commit_failure_keep_retryable_state() {
     let dir = test_util::tempdir();
     let store = PgStore::open(dir.path(), 0).unwrap();

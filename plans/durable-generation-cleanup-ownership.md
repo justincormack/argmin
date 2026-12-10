@@ -22456,6 +22456,7783 @@ Full workspace Nextest with `--no-fail-fast` passed all **12,273 tests** in
 `71afb860-afa5-496d-9cbe-13abee78078b`). This closes validation for the
 remote-primary contender slice, not production request-loop activation.
 
+#### Bounded remote stream-introduction request iteration
+
+The first request-loop slice joins checked pending inspection, optional
+one-contender drain, and fresh decision preparation under one request scope.
+An authoritative empty slot goes straight to decision; a historical slot,
+unavailable authority, or an unsupported contender cannot be treated as
+empty. The exact replica set is checked before inspection. An interrupted
+drain returns an owning retry with the original callback, cleanup deadline
+input, session and cutoff; it cannot recapture another contender or replace
+the callback. Successful preparation hands the waiting command to the
+existing installation/publication driver. The iteration is bounded by the
+existing request work budget and adds no durable effects of its own.
+
+This is still test-gated. The live coordinator callback currently derives
+creation inputs from authoritative bucket/object or upload state; the
+production adapter must preserve that ordering and error mapping when it
+binds request and encryption inputs to this iteration. Compose the owning
+introduction continuation, exact retry/backoff policy, and first allocation
+before switching live dispatch with the command/recovery cutover. The
+empty-slot candidate path uses one checked pending read before decision;
+it adds no committing transaction or fsync.
+
+All ten focused tests passed in 19.276s (Nextest
+`d14e3ea0-a08f-44ed-b1d6-9b9fdac6efb7`). They cover clear-slot progress,
+missing-replica rejection before inspection, and Unix/TLS contender
+retirement retry followed by introduction and first allocation. The resumed
+case checks that inspection, marker and apply are not resent and that the
+original cleanup deadline reaches every replica. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not
+rerun.
+
+#### Owning remote stream-introduction continuation
+
+The successful decision now returns an owning continuation rather than a bare
+prepared command and detached decision value. It carries the exact replica
+clients validated by the iteration. Finishing resumes the existing
+installation, publication, replica application, creation-proof handling,
+slot retirement and window-confirmation driver. The decision value is
+returned with the confirmed window, or retained inside the typed finish
+failure for exact retry. Neither finish nor retry accepts a replacement
+client list, session, deadline or callback.
+
+This connects the candidate request iteration through confirmation; first
+allocation still consumes the existing window capability. The live adapter
+and bounded phase-aware retry/backoff policy remain separate, and production
+dispatch, durable formats and the number of commit/fsync effects are unchanged.
+
+All 20 focused tests passed in 29.042s (Nextest
+`f237e980-b09f-4d57-a7dc-32b5caf9e8af`). They include clear-slot retry
+with a non-cloneable decision value and Unix/TLS contender handoffs with a
+lost waiting-command apply reply, followed by confirmed first allocation.
+Formatting, strict Clippy, storage boundary and diff checks passed. The full
+workspace suite was not rerun.
+
+#### Bounded remote introduction contender retry policy
+
+The request-loop retry of a captured contender now permits at most two
+backoffs (2 and 4 ms) on typed exact-send contention or transient/uncertain
+delivery errors in publication, apply, release or retirement. It does not
+infer retryability from diagnostic text, broad convergence categories,
+malformed confirmations, route/identity failures or integrity errors. The
+original primary, monotonic deadline and portable cutoff are checked before
+and after waiting; the delay must fit both clocks. The client session mutex
+is not held during the delay, but the same primary section remains held.
+Stop keeps the interrupted owner, original callback and a typed reason.
+Calling retry again after a stop cannot sleep, send, or execute the callback.
+
+This first policy slice applied to the contender portion of the iteration.
+The follow-up below extends it to the waiting command. No production
+selector, wire grammar or durable effect changed.
+
+All eight focused tests passed in 21.787s (Nextest
+`fa6fa407-992d-40d5-bb7b-16e3b3a0f4d8`). Unix/TLS retirement schedules
+cover typed uncertain delivery followed by exact convergence, exhaustion
+without new sends, expiry during backoff, and immediate integrity rejection.
+The stopped owner preserves the original decision and cannot retry again;
+the proof and replica observations remain unchanged. The full workspace
+suite was not rerun.
+
+The phase-classification follow-up passed all seven focused tests in 13.023s
+(Nextest `4db43c1d-23aa-4250-9389-ef9d6913da9b`). Twelve Unix/TLS cases
+send typed uncertain-delivery and integrity failures at publication, witness
+apply and reservation release. Publication/apply faults replace authenticated
+replies; the local bucket fixture injects the release error after the real
+proof release. The tests pin the nested release error, exact resend counts,
+callback suppression before convergence, and unchanged state and dispatch
+counts after an integrity stop. No production retry behavior changed.
+
+#### Bounded retry of the waiting introduction
+
+The waiting command now uses the same exact-send allowlist and 2/4 ms
+backoff policy as the contender. Its retry owner retains the decision value,
+the cohort, the original primary section, and all phase observations.
+Confirmed installation, marker, replica application, release, and retirement
+are skipped. A stop retains the owner and is sticky: no new wait, dispatch,
+or decision callback. The final window check and local integrity/authority
+failures do not enter the transient mutation retry policy.
+
+Publication and replica application retain their nested typed fanout failures;
+retirement retains its typed send outcome. Installation and bucket-proof
+release use typed storage causes. The parked installation receiver no longer
+maps all storage/validation failures to contention: it preserves storage
+error classes and rejects invalid context as integrity failure. No new
+wire type, schema change, or persistence effect is needed.
+
+The candidate is still test-gated. The live adapter and consumption of the
+confirmed window by first allocation remain part of the production cutover.
+
+All 49 focused tests passed in 53.121s (Nextest
+`db359b6e-c90e-42c3-9a3a-f9bd9d839b53`). Waiting PUT and UploadPart cases
+over Unix/TLS pin exact resend counts and one decision for installation,
+publication, witness application, and retirement faults. The stop cases
+prove integrity rejection, the two-retry limit, and cutoff expiry during
+backoff without further dispatch or loss of custody. The receiver-side
+installation test also pins that a definitive SQLite failure is not reported
+as contention. Formatting, strict Clippy, storage boundary and diff checks
+passed; the full workspace suite was not rerun.
+
+The waiting UploadPart release follow-up injects a typed reply failure after
+the real creation-proof release, with Unix and TLS primaries. The exact
+pending slot and all five replicas' session and owner must remain intact.
+A transient failure retries only release before retirement; an integrity
+failure stops immediately, and repeated uncertainty stops after two retries.
+Both stops retain custody without redispatching confirmed work or retiring the
+slot, and the unrelated finalization reservation stays present.
+All 18 focused tests passed in 23.362s (Nextest
+`ca2fb163-17fc-4de0-a39b-7cc2e2ef1ec9`); formatting, strict Clippy,
+storage boundary and diff checks passed. No production behavior changed.
+
+#### Drive a complete remote request iteration
+
+The candidate now drives the contender and waiting-command retries itself,
+using only the existing owning continuations. It never repeats initial
+inspection or the logical decision, reconnects the primary section, or
+renews the cutoff. Rejected decisions return their original logical error;
+stops return the exact preparation or finish owner. Success hands off the
+decision value and confirmed window to the existing consuming allocator.
+
+The live path is still unchanged. This first driver slice used fixture rows
+for first-append comparison evidence; the follow-up below removes that input
+from the remote handoff. The coordinated format and dispatch gates remain closed.
+
+All 21 focused tests passed in 24.042s (Nextest
+`7d60f1fc-3c4c-4ff6-9156-6ed502e9096e`). Unix/TLS cases cover streamed PUT
+and UploadPart with both contender retirement and waiting witness reply
+loss before first allocation. Negative cases pin contender exhaustion,
+malformed waiting confirmation, and the original logical rejection.
+Formatting, strict Clippy, storage boundary and diff checks passed;
+the full workspace suite was not rerun.
+
+#### First append from the confirmed introduction
+
+The remote request loop now carries first-append comparison evidence in the
+same binding as the original primary session and cutoff. The validated
+creation command supplies the session fields, initial VID and reserved
+generation. Streamed PUT retains its creation proof in the session record;
+UploadPart uses the preparation-bound upload snapshot and the reserved part
+generation without copying the released creation proof into the session.
+
+The consuming first-allocation API accepts only size and checksums. It uses
+the introduced session and first segment index and sends the same
+receiver-validated allocation request as before. Neither the caller nor the
+test fixture selects the session, generation or upload evidence. An
+unconfirmed allocation still retains the exact command/window and cannot be
+turned into permission to retry or write shards. The original session must
+still be released before file dispatch.
+
+The request-loop handoff and the remote encrypted-file tests now use this
+path without a separate lookup for append evidence. Live coordinator
+selection, wire/storage formats, and durability costs are unchanged.
+
+All 179 selected tests passed in 286.042s (Nextest
+`9c44d31a-5992-4b8a-abe1-9e9b367b74a1`), including Unix/TLS allocation,
+encrypted append and successor, lost/malformed allocation replies, original
+session expiry, and confirmed release before file dispatch. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full workspace
+suite was not rerun.
+
+#### Coordinator segment preparation callback
+
+The live streamed PUT and UploadPart append handlers now share one
+coordinator callback for resuming encryption, matching the storage-owned
+encryption subject and computing the plaintext checksum. Both existing
+append authorities and the confirmed-introduction path supply the same
+borrowed encryption context; it grants neither allocation nor file access.
+
+The candidate consumes its confirmed window to run this callback shape
+once on an already-buffered segment. It derives the first object's or
+part's encryption subject from the retained introduction, validates
+ciphertext length, computes the stored CRC, and rechecks the original
+authority before allocation. Callback rejection retains its logical error
+and the same non-resumable allocation custody; malformed output or expiry
+cannot reach allocation. A successful allocation still requires confirmed
+primary-section release before it can grant file-write authority.
+
+This connects the live coordinator's segment-preparation code to the
+handoff contract, not to a live candidate selector. Current ingress can
+begin a stream before its first body segment arrives. A live selector must
+enter the candidate with data already buffered, preserve bucket/policy and
+winner reinspection ordering (including PUT encryption chosen by
+authorization), and must not hold a primary section over HTTP body I/O.
+The coordinated format, recovery and selector gates remain closed.
+
+All 13 final focused tests passed in 18.222s (Nextest
+`4787f3a5-3b54-4473-bbab-8b0f760e0b18`). They cover live multipart append,
+SSE-S3 and SSE-C streamed PUT readback, Unix/TLS encrypted first allocation
+through confirmed append, and preparation failure/expiry without an
+allocation dispatch. Formatting, strict Clippy, storage boundary and diff
+checks passed. The full workspace suite was not rerun.
+
+#### Buffered promotion boundary for live streamed PUT
+
+Promoted HTTP PUT now passes its already-decoded first segment to one blocking
+worker that creates the legacy session and appends the segment. The worker
+arms retained cleanup before first-append work and before checking whether the
+request was canceled during creation. Cancellation before creation skips it;
+cancellation during creation allows cleanup of the resulting session without
+starting a shard write. The heartbeat starts before an active first append,
+and subsequent segments retain their existing session. Exactly one segment
+at EOF still takes the one-shot path.
+
+This is the live request-loop boundary where the coordinated selector can
+later replace creation plus first append with the owner-based handoff. It
+still calls the legacy storage path; no carrier, recovery or custody selector
+has been enabled. POST and UploadPart still have their existing begin-before-
+body semantics, which must be handled separately without shifting validation
+precedence or holding a storage section while waiting for request bytes.
+
+All 28 focused HTTP tests passed in 4.114s (Nextest
+`653dad10-ca3d-413b-9f95-abc85f9d1bc6`). A signed socket test counts zero
+stream creations at exactly one segment and one creation at one segment
+plus one byte. A deterministic cancellation test stops the real awaiting
+task while storage creation is paused, then proves the worker starts no
+heartbeat or shard write and retained cleanup removes the session and its
+generation reservation. Authorization, expiry, signature, checksum and
+promoted readback cases also passed. Formatting, strict Clippy, storage
+boundary and diff checks passed; the full workspace suite was not rerun.
+
+#### Coordinator and storage own buffered PUT promotion
+
+The HTTP worker calls one coordinator promotion operation with the already-
+authorized write and its buffered first segment. The admitted PUT route now
+owns introduction, the frontend's once-only confirmed-creation callback,
+segment-zero authorization, encryption preparation and append. The callback
+arms cleanup and checks cancellation before any first-segment work. Both
+effects use the same admitted route and immutable cleanup deadline.
+
+The result separates introduction failure from post-creation preparation or
+append failure. HTTP maps creation failure without assuming a session exists;
+after confirmed creation it retains the exact session ID for normal error
+cleanup. The existing authorization, error mapping, and layout telemetry stay
+in the coordinator. Subsequent segments, one-shot PUT, POST and UploadPart
+do not change. The route operation is the selector boundary for the future
+owner-based path, but still uses the live legacy storage operations. No live
+carrier, recovery or durability switch is enabled.
+
+All 29 focused HTTP tests passed in 3.965s (Nextest
+`3942c09d-16ce-4b9b-ac1a-4724d0ee3d0f`). The new signed-socket failure
+case stages one shard, then faults the next dispatch. It requires the
+existing 503 SlowDown mapping, no visible object, and absence of the
+session, shard files, and acknowledgement rows. Cancellation, threshold,
+and promoted encrypted readback remained green. Formatting, strict Clippy,
+storage boundary and diff checks passed; the full workspace suite was not
+rerun.
+
+The complementary signed-socket case simulates a lost storage reply after
+fresh creation has applied and the session owns the reservation. HTTP receives
+503 SlowDown, does not dispatch first-append shards, and does not attempt a
+retained abort (including work queued by request Drop). The test reads back
+the durable session and generation reservation, then explicitly aborts the
+identified session as a positive canary for the abort observer. The injection
+is scoped and feature-gated; it neither changes production results nor
+requires an actual storage RPC disconnect.
+All 30 focused HTTP tests passed in 4.136s (Nextest
+`0ba7e100-58bb-4f10-9022-b7c6f1f5255f`); formatting, strict Clippy,
+storage boundary and diff checks passed.
+
+#### Bind the remote first segment to file and acknowledgement staging
+
+The candidate remote stream-introduction handoff now keeps encrypted segment
+zero and its exact allocation in one consuming owner. After confirming release
+of the original primary section, storage encodes that ciphertext and derives
+file destinations and the acknowledgement primary from the retained window.
+Storage resolves the exact configured clients from the original admitted map
+and validates every required client before the first file dispatch. The typed
+transport is installed with the full execution endpoint, not by a
+metadata-only client override. The caller supplies neither clients, shard
+slices, indices, nor acknowledgement routing. This step supports all-remote
+physical routing only; missing or embedded participants do not fall back to
+legacy staging.
+Raw segment-zero allocation from caller-supplied checksums remains a test
+seam; the candidate entry keeps encryption, allocation and staging together.
+
+Failure during file inspection or release of the original primary section
+returns an opaque owner retaining both the allocation and ciphertext, with no
+shard-write authority. After a successful handoff, file or acknowledgement
+dispatch failure returns the same dispatch owner with its cutoff and
+accumulated confirmations. Exact retry skips confirmed file sends before
+retrying acknowledgement persistence. No durable format or live selector
+changes.
+
+All 29 focused storage tests passed in 34.228s (Nextest
+`fc8cea41-7272-446d-a51f-a85dbdcea63d`). Both streamed PUT and UploadPart,
+over Unix and TLS, reject a missing file destination before dispatch and
+complete an exact acknowledgement retry without resending confirmed files.
+They also verify append publication and successor-window readback. Formatting,
+strict Clippy, storage boundary and diff checks passed; the full workspace
+suite was not rerun.
+
+The release-failure regression also checks exact ciphertext and allocation
+custody and the absence of shard files and acknowledgement rows after expired,
+closed, rejected-release and malformed-release handoffs. The 11 focused
+file/window tests passed (Nextest `c27a119b-75c0-40cb-8d0c-274c76d0f81e`).
+
+With admitted-map client selection, the Unix/TLS cases now replace a later
+shard participant with an embedded endpoint while keeping the preceding
+file target and acknowledgement primary remote. Preflight rejects the
+mixed physical route before any file or acknowledgement dispatch; the
+all-remote path still converges after a lost acknowledgement without
+resending files. All 29 focused tests passed in 37.233s (Nextest
+`bc55a12c-0b00-421c-ad9c-1c8a14855aa6`). Formatting, strict Clippy, storage
+boundary and diff checks passed. The full workspace suite was not rerun.
+
+#### Carry the acknowledged segment into remote append publication
+
+The acknowledged holder can now resolve the object primary and acquire a
+fresh primary section after physical staging has released the introduction
+section. A read-only preparation failure returns the original acknowledged
+holder without a command or reusable section. After preparation succeeds,
+the consuming submission and publication holders retain that exact section,
+the acknowledged payload and the append attempt history. Installation and
+marker publication take no independent client, section or cutoff. A premature
+publication handoff returns the same submission with its section intact.
+Production selection remains unchanged.
+
+All 48 focused tests passed in 68.263s (Nextest
+`d45ebb47-1346-41ae-95cd-715e03d5b297`). The Unix/TLS cases lose a successful
+preparation reply before any pending slot exists, retain the exact acknowledged
+payload, retry preparation and publish with the owned section. API-shape
+probes check substitution, extraction and reuse; the full suite was not rerun.
+
+#### Retain the append owner through successor confirmation
+
+The owner now preflights the exact all-remote object-PG cohort before
+preparation. Application uses the retained route and preparation section in
+witness, primary, then remaining-member order. On an unconfirmed reply it
+stops, and retry starts with the first unconfirmed member rather than sending
+again to confirmed members. Mixed object-PG cohorts stay gated here; there is
+no embedded or shadow fallback.
+
+Confirmed all-member apply is required before handing ownership to retirement,
+and confirmed retirement is required before successor inspection. A failed
+handoff retains the existing phase with its original section, history and
+cutoff. The confirmed successor keeps that live section private. The live
+selector is unchanged.
+
+All 48 append, file and API-shape tests passed in 68.490s (Nextest
+`7ada4499-0237-435e-a985-4f222c361d1e`). The final Unix/TLS end-to-end
+rerun also passed (Nextest `1bff83da-9716-4523-8343-8d56881adf9f`), adding
+a malformed successor inspection after confirmed retirement. Across streamed
+PUT and UploadPart, the tests pin the exact apply retry sequence, one
+retirement retry, and a successor-inspection retry without renewed retirement.
+Formatting, strict Clippy, storage boundary and diff checks passed; the full
+workspace suite was not rerun.
+
+#### Allocate the next stream segment on the confirmed successor
+
+The successor derives its segment index from the exact published append and
+uses the comparison evidence for the original stream session and upload.
+Both the first and successor segments share the storage-minted encryption
+context construction. The caller supplies only the buffered length and the
+encryption callback, not a request, generation, session or cutoff. Allocation
+uses the already-held append section and checks the exact window and current
+session under the existing mutation boundary. The carried comparison ignores
+the changing allocator cursor; the mutation checks that cursor independently
+against the exact successor window.
+
+Success retains the segment, ciphertext and original section together.
+An ambiguous allocation reply retains the ciphertext, section and original
+window as opaque custody, without a confirmed segment, retry or physical
+write grant. No production selector changes.
+
+All 34 focused allocation, file and API-shape tests passed in 38.247s
+(Nextest `77e26e11-9829-44fa-8ea7-948a6571b5de`). The end-to-end matrix
+observes one segment-one allocation and no lock reacquisition, including
+committed allocations with lost replies. It checks the exact cursor,
+unchanged append manifest, and retained ciphertext. Formatting, strict
+Clippy, storage boundary and diff checks passed; the full suite was not run.
+
+#### Bind and stage the allocated successor
+
+The successor consumes its allocated window and encrypted bytes on the exact
+section that confirmed allocation. It must positively confirm that section's
+release before returning a file dispatcher. A failed inspection or release
+keeps the allocation, original section and exact ciphertext in an opaque
+failure that grants no dispatch or reallocation.
+
+The first segment and successor now share the same owning file dispatcher.
+It derives destinations from the retained admitted map and carries the same
+ciphertext and per-file confirmations through acknowledgement retries. The
+successor's files and acknowledgement rows can be staged without yet changing
+the append manifest. Production selection is unchanged.
+
+All 22 focused tests passed in 33.616s (Nextest
+`5d8fca37-c2f5-491c-9ce0-b932be941c7a`). Streamed PUT and UploadPart
+over Unix and TLS reject a malformed successor release without dispatch,
+retain the exact ciphertext, and verify successful successor staging after
+a lost acknowledgement without resending confirmed files. Exact ciphertext
+and acknowledgement rows are checked against the successor placement;
+the append manifest still contains only the first segment. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full suite
+was not run.
+
+#### Publish the staged successor through a second append
+
+The remote acceptance matrix now continues the same owning handoff through
+two published segments for streamed PUT and UploadPart over Unix and TLS.
+The second append acquires one new primary section after physical staging
+and keeps it through witness-first apply, retirement and confirmation of
+the third window. This is a candidate-path acceptance test, not a live
+selector change.
+
+The matrix separates second-segment publication from lost allocation and
+malformed release cases. It checks both encrypted payloads and acknowledgement
+sets after publication, the exact two-segment manifest including the successor
+integrity witness, and the complete retained owner on every replica. The
+first two windows and original resource custody are preserved, the pending
+slot is gone, and the third window has no payload yet.
+
+All 48 focused tests passed in 70.976s (Nextest
+`2663634e-be2d-4c9f-93e5-f3948059ef92`). The end-to-end test covers each of
+the three second-segment outcomes for both upload types and both transports.
+Formatting, strict Clippy, storage boundary and diff checks passed. The full
+workspace suite was not run.
+
+#### Drive a remote append from its acknowledged segment
+
+The candidate now has a single storage-owned driver from acknowledged
+payload through preparation, installation, marker publication, cohort
+application, retirement and confirmed successor. It makes one pass through
+the outstanding phases and returns a typed failure with the exact resumable
+owner. There is no automatic retry, new retry budget or live request selector
+change. A failed read-only preparation may be tried again; after preparation
+succeeds, retries retain the original section and cutoff.
+
+Explicit resume skips a confirmed marker, confirmed replica applications,
+and confirmed retirement. A failed successor inspection resumes at inspection
+without sending another retirement. The second-append acceptance matrix uses
+this driver and pins the request sequence across confirmation failures.
+
+All 48 focused tests passed in 70.910s (Nextest
+`d3a55d87-2d1b-4c58-907b-1d6e3825a828`). The Unix/TLS matrix injects a
+confirmation failure in preparation, installation, publication, application,
+retirement and successor inspection. It checks the exact request prefix
+before every resume and one preparation section after installation begins.
+Compile-time probes verify that callers cannot replace the session, detach
+the retained phase, or reuse a consumed failure. Formatting, strict Clippy,
+storage boundary and diff checks passed; the full suite was not run.
+
+#### Park a confirmed successor without holding the primary section
+
+The candidate can now consume a confirmed successor and explicitly release
+its exact primary section before waiting for more data. Only a valid release
+acknowledgement returns parked custody. Exposure is observational: the parked
+owner retains the confirmed window, session comparison evidence and immutable
+cutoffs, but contains no live RPC section or callable allocation operation.
+A lost or malformed release reply closes the connection and returns opaque
+failure custody, not a parked owner; best-effort disconnect is not proof of
+release.
+
+This removes the object-PG lock from the parked phase. The candidate still
+borrows the original route admission, so this does not authorize an unbounded
+live HTTP body wait. A subsequent slice must define release/reacquisition of
+route authority and exact successor reinspection under a newly admitted
+section before wiring it into the request loop. Production selection remains
+unchanged.
+
+All 22 focused tests passed in 39.185s (Nextest
+`360fc708-591c-46f1-9ee9-210f7c2a50aa`). The Unix/TLS streamed PUT and UploadPart
+cases pause server release, verify that parking waits for the guard to drop,
+and acquire the same PG while successful parked custody remains live. A
+malformed release acknowledgement returns the original append identity and
+the exact typed diagnostic without changing durable state. Formatting,
+strict Clippy, storage boundary and diff checks passed; the full suite was
+not run.
+
+#### Detach parked custody from frontend route admission
+
+Parked success and unconfirmed release now own the original command, terminal
+observations and window read without borrowing a route, client, or RPC
+section. A weak identity records the original runtime map, frontend
+admission domain and publication generation; it cannot pin a map or
+occupy an admission permit. A fresh matching admission can validate this
+identity under the original read cutoff, but this observational check does
+not reopen a section or authorize allocation. Advancing the publication
+generation fails closed even if the map pointer and epoch are unchanged.
+
+Next, reopen a section under that checked admission and re-inspect the
+exact durable successor with the original immutable bounds before granting
+allocation. The live request loop remains unchanged.
+
+The 22 focused tests passed in 38.979s (Nextest
+`b90d1301-8f5e-49bf-8569-dd682c5c214a`). The Unix/TLS matrix keeps the parked
+value after the original admission scope exits, accepts a fresh admission on
+the same handle, and rejects another handle over the very same cluster.
+The final matrix rerun also passed in 28.832s (Nextest
+`ac87cff9-3b2e-4b74-a90c-b6e4d9e50d5c`): parking does not block the real
+publication drain, and the changed generation rejects the parked identity
+even with the original cluster pointer and epoch. Formatting, strict
+Clippy, storage boundary and diff checks passed; the full suite was not run.
+
+#### Reconfirm the parked successor under a fresh section
+
+Successful parking now keeps a receipt for the exact released section. A
+parked successor consumes itself under a fresh matching admission and opens
+the original object primary from that admission. Before returning allocation
+authority it verifies the release identity, then reinspects the retained
+descriptor through the designated witness and current primary. Both must
+agree with the exact prior settled prefix and frontier. This candidate
+rejects even a mutually agreeing changed prefix; handling unrelated
+intervening commands is a separate policy decision.
+
+Re-entry intersects the original terminal, read and current-route cutoffs
+before opening the section, and narrows the read again after inspection.
+It preserves the original descriptor, fence and terminal history. On read
+failure the new connection closes and the same detached owner is returned
+for an explicit retry. Only successful reinspection binds the read to the
+new session for later allocation. No live selector changes.
+
+All 22 focused tests passed in 45.057s (Nextest
+`ba20ec76-d179-4ff4-88e2-277c3cf6afd1`). Streamed PUT and UploadPart over
+Unix and TLS reject an expired parked cutoff before transport and reject
+mutually agreeing replies for a different prefix without mutation. The same
+parked owner then resumes on an exact read and allocates segment two on that
+section without another acquisition. API-shape probes reject session
+substitution, receipt extraction and resume after unconfirmed release.
+Formatting, strict Clippy, storage boundary and diff checks passed; the full
+suite was not run.
+
+#### Drive one buffered segment from parked custody to parked custody
+
+The candidate request boundary accepts an already-buffered segment under a
+fresh admission. It reopens and reinspects, allocates with the retained
+encryption context, releases the primary before physical staging, stages and
+publishes the append, and confirms release again before returning the
+parked successor. The driver has no body-read step and takes no caller-selected
+transport, deadline, placement or segment index.
+
+Failures before dispatch preserve their specific custody. An interrupted
+file or append stage returns an owning continuation whose explicit resume
+cannot repeat the encryption callback or allocator. A failed final release
+is distinct from a continuation and cannot authorize waiting. This remains
+a candidate single-segment boundary; live HTTP selection and the policy
+for intervening metadata-prefix changes are unchanged.
+
+A read-only reopen failure retains the uncalled callback and original
+segment length with the detached parked successor, including any body bytes
+moved into the callback. The caller can retry under a fresh admission
+without resupplying either. Only a successfully confirmed reopen consumes
+the callback; later allocation failure stays non-reissuable.
+
+All 22 focused tests passed in 54.050s (Nextest
+`610d43a0-00a5-4dad-8556-a32026370c51`). The Unix/TLS matrix uses the
+buffered call for segment three of streamed PUT and UploadPart and retries
+lost acknowledgement and retirement confirmations. It checks one physical
+allocation, no resending of confirmed files, all five replica applications,
+exact third payload readback, and release before returning a parked fourth
+window. API probes reject continuation extraction and admission
+substitution. Formatting, strict Clippy, storage boundary and diff checks
+passed; the full suite was not run.
+
+The buffered reopen regression moves the entire body into the callback
+and keeps it through both a crossed admission and a malformed primary
+inspection reply. Neither failed reopen invokes the callback or allocates.
+Retry runs the original callback exactly once and publishes its payload.
+All 18 focused tests passed in 46.779s (Nextest
+`4addfb46-9a8b-42ff-89b3-0f0bd1468f3f`), including probes for retry after
+the rejected admission goes out of scope.
+
+#### Check a candidate suffix between parked and fresh prefixes
+
+The read-only complete-log observation can check a bounded, contiguous
+same-epoch interval between the parked and fresh prefix. It requires the
+expected topology and object PG, exact interval coverage, and continuity of
+the log hash and state digest at both ends and between every entry. The
+only eligible command is an applied ordinary object-version reservation
+for a different bucket/key on the same object PG. A sparse or budget-reduced
+page cannot establish coverage, and a same-object reservation is not
+treated as unrelated just because it did not change the staged segments.
+
+This check does not broaden parked admission. The CRC-linked entries are
+not exact-byte authentication under the equal-CRC threat model. Before
+accepting a changed prefix, the reopen path must establish authoritative
+suffix identity under the same held section and original immutable cutoff
+and revalidate the exact retained owner, session, and frontier before
+allocation. No checkpoint-transfer changes are needed for this check;
+insufficient retained evidence fails closed.
+
+All 27 focused retained-log tests passed (Nextest
+`b721e01e-5ddc-4164-8a71-995beadd9277`). The new tests exercise real retained
+rows, including an unrelated append, same-object reservations, sparse and
+shortened intervals, crossed endpoint hashes and digests, and a broken
+interior digest link. Formatting, strict Clippy, storage boundary and diff
+checks passed. The full suite was not run.
+
+The candidate now also compares two inclusive retained-log pages, starting
+at the command that produced the parked prefix. Its anchor must match the
+parked state and the complete command SHA-256 supplied by the retained
+terminal command; agreement between the two readers alone cannot substitute
+for that digest. The pages must agree on scope, complete coverage, every
+entry's before/after state and hash links, and the SHA-256 of every
+canonical applied command. This uses the existing bounded complete-log
+format. Missing anchor evidence (including compaction), witness absence,
+or disagreement cannot establish a changed prefix.
+
+The proof remains observational. The generic complete-log RPC opens a
+separate connection; using it for the primary while holding the PG
+section would contend with that section. The next integration must read on
+the exact held primary session, obtain the independently admitted
+designated witness read within the same cutoff, and revalidate the retained
+owner, session and frontier. The current range request has no portable
+receiver cutoff; retain its entry/byte caps and carry the existing absolute
+cutoff through receiver admission and the validation loop so a sender
+timeout does not leave the primary section validating past its cutoff. The
+reconnect and exact-prefix paths remain unchanged.
+
+All 28 focused retained-log tests passed (Nextest
+`afd7a91a-517a-47d8-b7f3-11a8e83c9112`). The positive case starts at a
+durably applied streamed PUT append. The byte-identity regression retains
+the same CRC, hash links and state fields while substituting a different
+canonical command in one or both observations. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full suite was not run.
+
+The primary receiver now has an exact-range reader for an already-held
+current-primary section. It validates the Active admission domain, primary
+route, topology and lock domain; an unbound or historical session cannot
+acquire or stand in for that section. It binds the existing absolute wall
+cutoff once to the receiver's monotonic deadline, intersecting the route
+lease and server I/O cap. The same deadline covers the PG wait, per-row
+SQLite admission/validation, and response encoding. An expired or over-
+budget exact range returns no page and no shorter retry hint. Reads leave
+the original section held and do not mutate metadata.
+
+This slice adds no wire grammar or dispatch. Next is the authenticated
+held-session transport and the separately admitted witness read, followed
+by the candidate reopen integration. Generic retained-log RPCs and the
+production selection are unchanged.
+
+All 30 focused retained-log tests passed (Nextest
+`cc377e1a-3cb2-4b5f-a35a-20db055ea043`). The receiver regression rejects
+unbound, historical and foreign-lock-domain sessions, crossed topology or
+admission, and an expired cutoff. A SQLite trace makes the first row's
+length admission outlast the cutoff; no blob is loaded, no page is returned,
+and the same connection remains usable. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full suite was not run.
+
+The candidate primary read now runs on the authenticated held-session
+transport. The test selector recognizes only the exact-sized `PLRG`
+request on the existing replica-state opcode. The V1 route header and
+range are echoed before the complete-log page, binding the reply to the
+node, PG, epoch, topology, cutoff and both positions. The sender checks
+client/session identity and scope before dispatch, shortens but never
+extends the portable cutoff to match the borrow, and rejects sparse pages
+and crossed replies. There is no fallback, reconnect, range reduction or
+transport retry. The receiver keeps the original section held and checks
+the captured deadline again after response materialization. Literal V1
+request and response-prefix evidence is appended without changing any
+existing carrier or production dispatch.
+
+Changed-prefix admission still requires the separate designated-witness
+range read and an end-to-end parked-owner reinspection. The successful
+primary observation alone is not authority to allocate.
+
+All 33 focused retained-log tests passed (Nextest
+`96269975-bd9c-488a-ae27-ef7bba684dfc`). The Unix/TLS test verifies
+shortening a later supplied cutoff, zero dispatch after preflight expiry,
+rejection of crossed and sparse replies without retry, and successful use
+and release of the same section after read-only rejection. The default
+dispatcher rejects the request even on a valid primary session. Formatting,
+strict Clippy, storage boundary and diff checks passed. The full suite was
+not run.
+
+The candidate range transport now has a separate designated-witness role
+(`WLRG`), with literal evidence appended alongside the unchanged primary
+grammar. The admitted object-PG route selects the witness endpoint; the
+caller cannot choose another acting replica or fall back to a local
+shadow store. The receiver checks its own Active route and independently
+selects the same lowest non-primary acting member used by settled-prefix
+inspection. It takes a fresh, deadline-bounded PG section and releases it
+on return. The exact-range validation, byte limits and cutoff handling
+are shared with the primary, but reply roles are not interchangeable.
+
+Next, wire both reads into the held-primary parked-reopen decision. An
+exact-prefix reopen should still avoid all range I/O; a changed prefix
+must revalidate the exact retained upload and accept only the bounded,
+anchored suffix on which both participants agree. No live selector change.
+
+All 61 focused retained-log and window-confirmation tests passed (Nextest
+`07fa541c-def9-4b2c-b21a-44f221b0a2b7`). The Unix/TLS test keeps the
+primary section held across a witness read and checks zero dispatch after
+expiry, rejection of crossed roles without retry, and no metadata
+mutation. A separate same-PG test rejects a non-designated acting replica.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full suite was not run.
+
+The candidate parked owner now uses this proof on reopen. Equal prefixes
+still take only the existing witness/primary window reads. An advancing
+prefix in the same epoch and with the same designated witness requires
+both exact retained ranges. The original anchor comes from the parked
+terminal command, not the new replies. With the primary section still
+held, the owner validates both pages, then rechecks the original window
+against the verified fresh primary prefix. A failure returns unchanged
+parked custody; only success replaces the prefix observation and binds
+the newly held section. There is no deadline refresh or live selector
+change.
+
+The window read checks the exact durable owner and frontier. The allocator
+still compares the request's captured stream-session authority (and exact
+MPU record for UploadPart), generation reservation, issuer and current
+cursor in its existing write transaction before moving the cursor; the
+suffix proof does not replace these checks.
+
+All 50 focused tests passed (Nextest
+`8acd9b5c-559c-40b1-8f9e-8b758a76b9d1`). In the Unix/TLS matrix, both
+streamed PUT and UploadPart reject a made-up advance without retained
+coverage, preserve parked custody, and can reopen either on the original
+prefix without range I/O or after real same-PG work for another key. The
+changed-prefix cases confirm two exact range reads and a final primary
+reinspection before one allocation. Reopen itself is read-only.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full suite was not run.
+
+The named parked-reopen socket matrix now also applies a real, valid
+same-object version reservation to all five members. Even with complete,
+matching retained pages, this rejects at the suffix subject check, before
+the final reinspection or any allocation. The unrelated-reservation case
+also crosses the authenticated final primary prefix, after both range
+reads. That failure preserves the old parked prefix and leaves metadata
+unchanged; retrying the same custody with the real reply admits exactly
+one allocation. Both cases cover streamed PUT and UploadPart over Unix
+and TLS. No production selection changes.
+
+All 37 selected tests passed (Nextest
+`cbcded7f-3d6e-4449-ba1b-9eccca766e6a`). The parked-reopen matrix ran as
+a separate test in 22.475s. Formatting, strict Clippy, storage boundary
+and diff checks passed. The full suite was not run.
+
+#### Promote the first buffered PUT segment to parked custody
+
+The confirmed remote introduction now has a streamed-PUT-only first-segment
+operation. It takes already-buffered input and reports the exact created
+session to the cleanup callback before encryption, allocation, or file work.
+Cancellation skips append, confirms release of the original primary section,
+and returns opaque custody of the confirmed introduction. A bare callback
+decision does not prove cleanup was armed; the holder identifies the exact
+session but exposes no append or allocation path. A failed cancellation
+release also retains the original custody without a path to call the callback
+again. The live HTTP guard is tested separately until the candidate is wired
+to that request path.
+
+Successful promotion consumes the first window, stages its files and
+acknowledgements, and uses the same append-and-park driver as later buffered
+segments. A retryable stage or publication failure carries only the failed
+phase; an explicit retry cannot recreate or re-encrypt the segment. Only
+confirmed final release returns an admission-free parked successor.
+Introduction/decision retry remains upstream and does not announce
+creation unless it returned a confirmed window. This is candidate code:
+the live buffered promotion method, endpoint eligibility, and format
+selection do not change.
+
+The 17 focused tests passed (Nextest
+`fdaa2666-84ee-4db8-b362-0c2036e22b4a`), including the append/reopen
+matrices and ownership API probes. The final promotion matrix rerun
+(`26f99fb4-ca62-4891-8342-03e5c95e44df`) covers success, cancellation,
+and retry after a failed acknowledgement reply over Unix and TLS. It
+checks exact session notification, no canceled allocation or payload,
+all-member append and encrypted readback, confirmed release before shard
+dispatch and return, and no repeated file sends or callback on retry.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full suite was not run.
+
+Cancellation custody follow-up: all 16 focused tests passed (Nextest
+`d4c8af3c-f379-4950-abd8-313057d10c95`). The Unix/TLS matrix deliberately
+does not arm cleanup in its cancel callback and checks the returned
+introduction and live session while reacquiring the released primary
+section. API probes allow identity inspection but reject extraction and
+re-promotion. Separately, the existing live HTTP guard test proves the
+exact reservation is present before guard drop and that the guard removes
+both session and reservation without a shard write. This does not wire the
+live guard to the candidate selector.
+
+#### Carry promoted PUT into the next buffered request iteration
+
+The parked successor exposes its exact logical session and next segment
+ordinal for request-loop bookkeeping. This is observation only; neither
+identity nor ordinal substitutes for the custody consumed by the buffered
+append. The Unix/TLS promotion matrix now drives the same request from its
+first parked append through an independently admitted second append,
+including when the first acknowledgement reply was lost. A malformed
+second-segment reopen returns the original, uncalled callback with its
+moved buffer. Retry uses a new admission and publishes those exact bytes
+once, then parks again. The original admission is gone before the second
+append and the retry admission is gone before the next wait.
+
+This exposed a remote file-handoff deadline bug: the handoff projected a
+new wire cutoff from an already-bounded local deadline, then subtracted
+clock skew again when preparing the file request. An otherwise valid
+second append could fail before its first shard dispatch. The remote
+stream handoff now takes the minimum of the captured absolute window,
+publication, and admitted-route cutoffs, retaining a separately bounded
+local wait. It never renews the cutoff during reopen or dispatch. The
+embedded-to-remote and Direct PUT paths are unchanged in this slice.
+
+No HTTP selector changes here. The next request-loop boundary is EOF or
+abort from parked custody; a successful intermediate append is not
+publication of the object or cleanup convergence.
+
+All 44 focused tests passed (Nextest
+`f58117b6-2e25-4788-b595-34be8731e0d6`), including the promoted continuation,
+parked reopen, exact file-custody, receiver expiry, and ownership API
+regressions. The continuation verifies both segment identities on all five
+members and decrypts the original second buffer after retry. The file
+binding tests pin the separately retained local deadline. Formatting, strict
+Clippy, storage boundary and diff checks passed. The full suite was not run.
+
+#### Reopen parked streamed PUT at EOF
+
+EOF consumes the parked PUT into a finalization-only owner after fresh
+admission and ordinary parked reinspection. It rejects the UploadPart
+target without opening a section. The EOF owner preserves the original
+append session and generation evidence and updates only the expected
+cursor, deriving it from the confirmed successor window rather than from
+the caller. The existing finalizer receiver compares that evidence against
+the durable session, cursor, issuer, reservation, and manifest. No append
+or allocation API is exposed on either the EOF owner or its snapshot.
+
+A failed reopen keeps the parked state in an EOF-only retry holder; it does
+not expose the general parked append owner. A failed snapshot decode keeps
+the exact EOF owner and held section for explicit retry. A successful
+snapshot stays paired with that same section.
+This first connected read-only EOF preparation without changing the
+production selector or any format.
+
+All 20 focused tests passed (Nextest
+`b6a81c80-6511-4a5c-b0cc-75bf87465ee3`). The promoted Unix/TLS request
+reopens at EOF after two real buffered appends, rejects a malformed
+snapshot confirmation without mutation, and retries on the same held
+section. It checks the exact session, generation, next cursor, and both
+staged checksums. Compile probes reject allocation from EOF and snapshot
+extraction. Formatting, strict Clippy, storage boundary and diff checks
+passed; the full suite was not run.
+
+EOF reopen custody follow-up: all 20 focused tests passed (Nextest
+`2d41b7d2-12e7-45bb-a712-0d2b3b58f932`). The promotion matrix injects a
+malformed primary reply during EOF reopen, verifies no mutation, drops the
+failed admission, and retries EOF with a fresh admission. Compile probes
+permit that retry but reject extracting the wrapped failure or regaining
+the general parked owner through `into_parked()`. Formatting, strict
+Clippy, storage boundary and diff checks passed; the full suite was not run.
+
+#### Publish a prepared remote PUT at EOF
+
+The prepared remote PUT EOF owner feeds the existing terminal request
+driver without exposing the primary session or replica cohort. The caller
+supplies only the finalization decision. Advance, exact retry, and mandatory
+winner reinspection all retain the original held section. Confirmed
+publication yields a release-only owner: failure to confirm section release
+retains the known publication result and does not authorize another commit.
+This is still candidate-only; the live selector is unchanged.
+
+All 21 focused tests passed (Nextest
+`85d25a41-04ac-4e7a-a5d4-1f3c659cd2da`). The Unix/TLS promotion test
+publishes two encrypted buffered appends, retries a lost retirement
+confirmation without repeating the decision, and preserves confirmed
+publication after an invalid section-release acknowledgement. It checks
+the object and session retirement on all five members and decrypts both
+segments. Compile probes reject session substitution. Formatting, strict
+Clippy, storage boundary and diff checks passed; the full suite was not run.
+
+#### Reopen a parked streamed PUT for abort
+
+An abort consumes the parked successor and uses the same admission,
+immutable cutoff, and primary/witness window reinspection as append resume,
+but returns an abort-only owner. A failed reopen retains only abort retry,
+not the ability to append or finalize. Failed read-only EOF preparation can
+also hand its custody to abort: a reopen failure requires fresh admission;
+a snapshot failure retains the exact held section. No conversion from a
+started publication attempt is introduced.
+
+Reopen alone does not construct or install an abort command and does not
+release the creation proof, delete shards, or retire the retained owner.
+The next step is storage-owned ordinary abort preparation under that held
+section, reading the exact session, staged manifest, and creation proof
+without loading the object that PUT finalization would displace. Bind
+installation and retry to that exact command; the existing complete abort
+handoff handles proof release and pending-slot retirement after replica
+apply. Production selection remains unchanged.
+
+All 23 focused tests passed (Nextest
+`b57ab7d8-b5bb-4754-8906-d9a3d79c67e8`). The Unix/TLS test parks
+after two encrypted appends, rejects a malformed reopen reply, then
+reconfirms the original prefix on a fresh admission without changing any
+object-PG replica or its staged shard evidence. Compile probes verify
+abort-only retry and reject detaching or finalizing the reopened owner.
+Formatting, strict Clippy, storage boundary and diff checks passed; the
+full suite was not run.
+
+#### Derive the exact ordinary streamed PUT abort
+
+The storage-side builder uses the current retained window and a settled
+object-PG prefix in one transaction. It derives the next command position,
+requires the exact node issuer, session authority, generation and parked
+cursor, and obtains the manifest and creation proof from durable session
+state. The ordinary close validator checks the resulting command against
+the retained owner and selected references. Unlike finalization, this
+builder does not load or validate a current object at the same key.
+
+This is command construction, not acceptance or cleanup evidence. The
+remote preparation/install handoff must bind the exact command to the
+reopened primary section, rederive it at the pending-slot mutation
+boundary, and preserve custody on uncertain installation. No new RPC or
+production selector is enabled here.
+
+All 10 focused tests passed (Nextest
+`2e915906-4333-4b9c-a98c-d79f75bdafe7`). The command regression checks
+empty and populated manifests, unchanged construction with a corrupt
+current object, and non-mutation on crossed prefix/generation and an
+advanced allocator. Formatting, strict Clippy, storage boundary and diff
+checks passed; the full suite was not run.
+
+#### Bind parked PUT abort to pending-slot installation
+
+The receiver-side installer builds the ordinary abort itself; it does not
+accept independently supplied command bytes. Its private proof ties the
+captured context to the exact store, node, topology, and prefix and
+rederives the full command in the SQLite pending-slot transaction before
+the slot or its side indexes can change. This catches both stale cursors
+and immutable command-byte differences even when the session's stable
+identity still matches. The captured deadline and route fence reach the
+last pre-SQL check.
+
+A lost confirmation can reconfirm an exact still-pending slot with
+intact indexes and bucket scope. Inconsistent evidence is not a clean
+nonacceptance result. The local candidate does not apply the abort, release
+the reservation, or retire the slot. The abort admission branch is reserved
+separately from PUT publication authority; no wire dispatch mints that
+authority yet. The next slice needs the dedicated operation and an owning
+sender that keeps the same section, request bytes, and uncertainty across
+transport failures.
+
+All 12 focused tests passed (Nextest
+`34dfbce3-0a2f-4120-ae6a-2ba6733772c0`). The new cases reject both
+an advanced cursor and a proof renewal after capture; the latter still
+builds successfully at the same position but yields different command
+bytes. Lost SQLite confirmation reconfirms the identical unstarted slot;
+a missing bucket scope reports uncertain acceptance without mutation.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full suite was not run.
+
+#### Wire same-section parked PUT abort installation
+
+The candidate-only RPC uses a distinct message kind with the existing
+bounded streamed PUT snapshot request grammar, but never loads a
+finalization snapshot. The primary derives and pins the exact request
+and complete command SHA-256 on its held section before the pending
+transaction. A response binds the request to the installed command.
+The sender consumes the abort-only window into the original section and
+immutable encoded request. It conservatively retains uncertainty after
+a dispatched error or malformed confirmation; a locally unsent retry
+does not erase prior uncertainty. There is no reconnect, substitution,
+or implicit retry. An installed holder still owns the section and command;
+it does not apply, release, or retire anything.
+
+All 23 focused tests passed (Nextest
+`b2f9059a-6fe8-4081-906e-2e4b84ca623a`). Unix/TLS tests retry a lost
+confirmation against the same unstarted slot with no rewrite, and reject
+a changed but otherwise valid request on the same section. Compile probes
+reject supplying a replacement session or extracting the transport.
+The literal v37 frame composites and role/admission inventories passed,
+along with formatting, strict Clippy, storage boundary and diff checks.
+The full suite was not run.
+
+Parked abort confirmation now requires an exact readback of the validated,
+unstarted pending slot before the sender reports installation. It reuses
+the bounded pending inspection over the same held section and cutoff.
+The entire command and its checksum must agree, including the staged
+manifest; a subject match alone is insufficient. A failed read or mismatch
+leaves acceptance uncertain and the original request available for retry.
+All 20 focused tests passed (Nextest
+`4d263499-6744-41e1-9304-cf0a2f6c44b6`). The candidate rejects a
+request-bound, resealed confirmation with a missing segment over Unix or
+an altered segment over TLS, preserves the slot and retry custody, and
+accepts the next exact confirmation. Formatting, strict Clippy, storage
+boundary and diff checks passed; the full suite was not run.
+
+#### Finish the installed parked PUT abort
+
+The exact pending readback becomes the abort's publication owner. It keeps
+the reopened section, the original cutoff, and the admitted remote clients.
+Finish publishes the marker and applies witness, primary, then trailing
+replicas. Only complete application permits release of the exact creation
+proof through its retained bucket-PG primary, followed by exact slot
+retirement. Failures return the same owner and retry skips confirmed work.
+After retirement the caller can confirm release of the original section;
+that release cannot reissue publication.
+
+This closes candidate request-side abort, not physical reclamation:
+replicas retain their closed unpublished owners and outstanding cleanup
+responsibilities, and the files/acknowledgements remain intact. The live
+selector is unchanged.
+
+All 23 focused tests passed (Nextest
+`78f64519-1c67-4a38-9f1a-14a8d260b84d`). The Unix/TLS regression loses
+marker, trailing-replica, release, and retirement confirmations and checks
+the exact retry order and counts. It verifies closed custody on every
+replica, exact release without disturbing a second reservation, and
+unchanged staged files and acknowledgements. Formatting, strict Clippy,
+storage boundary and diff checks passed; the full suite was not run.
+
+#### Reopen parked UploadPart at EOF
+
+An UploadPart can now consume its parked successor into a part-finalization
+snapshot on a freshly admitted, revalidated primary section. It keeps the
+exact upload, part generation, and session captured by append; only the
+expected allocator cursor advances, from the retained successor window.
+The existing UploadPart snapshot receiver checks those identities and the
+staged manifest in one read transaction. A parked PUT cannot enter this path.
+
+A failed reopen retains EOF-only retry custody and requires a fresh
+admission. A failed snapshot retains the original held section for retry.
+Neither can restore append authority or detach the snapshot. This connects
+read-only candidate preparation; binding the part finalization reservation
+and publishing the terminal command remain separate. No production selector
+or format changes here.
+
+All 23 focused tests passed (Nextest
+`c5a8a5ed-4b1d-4b4d-8372-e2655309e5dc`). Unix/TLS cases use two real
+encrypted appends, retry a malformed reopen on fresh admission, and
+retry a malformed snapshot without reacquiring the section. They compare
+the exact upload, session, generation, cursor, and both segment rows
+without durable mutation, and reject a parked PUT before any RPC. API
+probes reject reopening append authority or detaching the snapshot.
+Formatting, strict Clippy, storage boundary and diff checks passed;
+the full suite was not run.
+
+#### Bind UploadPart’s finalization proof before reopening at EOF
+
+The parked UploadPart owner now binds the existing bucket finalization
+reservation before reopening the object-PG primary section. The binding
+checks the exact upload, part, session and admission. Before sending
+terminal preparation, the EOF snapshot checks the bucket incarnation
+against the binding, and the final plaintext length and CRC against the
+staged manifest. Reopen, snapshot, and terminal-preparation failures retain
+EOF-only custody. After a successful reopen, a reusable failure can retry
+on the same section and proof. A malformed successful terminal reply still
+invalidates the session; the owner cannot reconnect or renew its reservation.
+
+This preparation step stops at a prepared terminal owner with the original
+section and finalization proof. It does not itself install or publish a
+command.
+
+All 16 EOF and API-shape tests passed (Nextest
+`0fd7ef04-bad5-4b81-aa8e-39816e44ae3e`). Unix/TLS regressions reject a
+crossed part and admission before RPC, reject a crossed body CRC before
+terminal preparation, and retry a typed preparation failure on the same
+section without installing a command. They check that the original
+reservation remains present until the uninstalled holder exits its scope.
+All 130 existing remote UploadPart tests passed in the broader run. The full
+workspace suite was not run.
+
+#### Finish the prepared UploadPart on the original section
+
+The parked EOF owner captures the exact remote replica clients from its
+admitted object-PG route. It drives installation, marker publication,
+witness-first replica application, finalization-proof release, and slot
+retirement through the existing UploadPart terminal driver. A failed phase
+retains the same command, caller value, cohort, section, and deadline. Retry
+does not repeat confirmed phases or accept replacement connections.
+
+After terminal confirmation, section release is a separate consuming step.
+Failure to confirm that release does not reverse publication: the caller
+can recover the confirmed UploadPart outcome without replaying terminal
+effects. Production selection and wire formats are unchanged.
+
+All 29 selected parked-EOF, API-shape, and remote UploadPart terminal tests
+passed (Nextest `32658a4a-405b-4118-a0d6-20985c0a9570`). The Unix/TLS
+regression loses successful installation and retirement replies, compares
+the exact retry dispatch sequence, and preserves the confirmed result
+when the TLS section-release reply is malformed. It checks the exact
+retained owner, published part manifest, and absence of staging rows and
+pending slots on every replica, then decrypts both original segments
+using the persisted multipart upload state. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was
+not run.
+
+#### Bind the UploadPart EOF decision to the terminal owner
+
+Before invoking the frontend checksum decision, the parked EOF adapter
+checks the final body summary, exact reservation/admission, and held
+section against the snapshot. The callback receives logical upload
+settings and staged size/CRC only. It runs once; its checksum and response
+value move into the terminal owner and survive preparation and publication
+retries. Finish cannot accept a replacement value. A request rejection
+does not send preparation and stays distinct from a storage failure.
+Production routing and formats are unchanged.
+
+All 29 selected tests passed (Nextest
+`616787cd-ff87-4b2f-ba80-63b1e7d83bea`). The Unix/TLS regressions reject a
+crossed body before the decision, reject a declined decision before the
+preparation RPC, and prove one callback invocation across preparation,
+installation, and retirement retries. Each replica persists the
+decided CRC64NVME checksum for the part. Formatting, strict Clippy, storage
+boundary and diff checks passed. The full workspace suite was not run.
+
+#### Bound exact UploadPart EOF publication retries
+
+The parked UploadPart terminal owner admits at most two exact retries, with
+2 ms and 4 ms backoffs. A retry requires typed metadata contention, mutation
+uncertainty, or a transport interruption from a phase that can safely resume.
+Generic resource pressure, integrity failures, and result projection do not
+trigger a resend. Both the monotonic deadline and the original portable wall
+cutoff must allow the backoff. The owner revalidates the same primary section,
+reservation authority, and admitted replica cohort after waiting, before
+dispatch. It cannot reopen, rerun the checksum decision, or restart its budget
+after a stop. Unconfirmed installation still leaves the reservation in durable
+custody. Production selection and wire formats remain unchanged.
+
+All 34 selected tests passed (Nextest
+`0aecd094-450f-4655-ac3a-2cd784f8d5e5`). The phase classifier distinguishes
+mutation uncertainty from integrity errors at installation, marker publication,
+replica apply, proof release, and retirement. Unix/TLS cases exercise
+exact installation and retirement retry, non-retryable capacity pressure,
+cutoff during backoff, and budget exhaustion. They verify dispatch counts,
+unchanged pending state and the retained proof on stop, and no repeated
+decision. Formatting, strict Clippy, storage boundary and diff checks passed.
+The full workspace suite was not run.
+
+#### Drive the parked UploadPart EOF request in one scope
+
+The candidate driver consumes the parked successor inside the existing
+bucket finalization scope. It reopens the exact primary section, reads the
+finalization snapshot, invokes the checksum decision once, prepares the
+command, and drives only the existing bounded publication retries. The
+caller cannot supply replacement sessions or reset the retry budget.
+
+The result separates request rejection and pre-effect failures from a
+stopped terminal attempt. Remaining custody is derived from the monotonic
+installation observation: if acceptance is possible, the result retains the
+attempted command's ID and complete-command SHA-256, plus the stable identity
+of its finalization reservation. The evidence is captured before installation
+and remains usable if no slot was inserted or a different command reuses the
+index. It grants no mutation authority. The frontend scope does not release
+the possibly accepted command's reservation. Once publication is confirmed,
+a missing or malformed section-release reply is diagnostic and cannot remove
+the confirmed result.
+Production routing and wire formats are unchanged.
+
+All 32 selected tests passed (Nextest
+`ee7b4917-11f4-4ae1-8f8f-47d9dacf8e0a`). The Unix/TLS driver cases verify
+rejection before terminal preparation, publication after an exact install
+retry, confirmed success despite a malformed TLS section-release reply,
+and exhaustion with the exact unstarted slot and proof still retained.
+Formatting, strict Clippy, storage boundary and diff checks passed. The
+full workspace suite was not run.
+
+Exact-recovery follow-up: all 32 selected tests passed (Nextest
+`313d53d2-6ea8-4b36-be1e-465004d2ffd2`). Unix/TLS tests abort SQLite
+insertion, return ambiguous install replies, and verify the slot is absent
+after retry exhaustion. A different command then occupies the same index.
+The result matches the SHA-256 independently captured from the original
+preparation response and rejects the replacement. It matches only the
+original retained reservation, including rejection of a crossed owner
+token. Formatting, strict Clippy, storage boundary and diff checks passed.
+
+#### Acquire the UploadPart EOF scope from the parked session
+
+The candidate driver now derives the bucket and object key from the parked
+session instead of accepting a separately acquired finalization scope.
+It rejects a different upload, part, session, or admission before
+requesting a durable bucket reservation. Acquisition still precedes
+object-PG serialization. The bucket mutation uses the admission fence
+intersected with the parked work's original monotonic and portable cutoffs.
+No production selector or wire format changes.
+
+All 34 selected tests passed (Nextest
+`2bc4df63-b6d9-46b3-af11-f3278728f3de`). Unix/TLS cases verify crossed part
+and crossed admission fail without an object-PG RPC or even a transient
+bucket-reservation write. The API probe rejects an external scope argument;
+the existing embedded and Unix reservation tests check the fence at SQL
+insertion. Formatting, strict Clippy, storage boundary and diff checks passed.
+The full workspace suite was not run.
+
+#### Build the exact proof-free abort for a parked UploadPart
+
+The parked-window command builder now has an UploadPart-specific ordinary
+abort entry. It binds the captured upload and part generations, live session
+authority, exact unallocated cursor, settled prefix and complete retained
+manifest. Unlike the PUT abort, it carries no creation reservation proof.
+The enclosing MPU need not still exist: the existing abort apply validator
+checks the live session's own generation reservation and reference custody.
+
+This is read-only candidate construction. A future same-section install
+must rederive the command inside the pending-slot transaction; it must not
+be selectable after uncertain UploadPart finalization. Production routing
+and formats are unchanged.
+
+All 10 selected tests passed (Nextest
+`e438bdbd-d850-40bb-8d10-9fca0e6bc8ce`). The new test checks empty and
+populated manifests with and without a live parent MPU; wrong part,
+crossed upload/part generation, advanced allocation, and a missing staged
+row fail without changing state. Formatting, strict Clippy, storage
+boundary and diff checks passed. The full workspace suite was not run.
+
+#### Revalidate parked UploadPart abort inside pending-slot installation
+
+The parked-stream installer now shares its transaction boundary with
+UploadPart. A private capture binds the target, checked window, expected
+session, prefix, and generated command. The slot transaction rederives
+the complete command from those inputs before inserting the slot or its
+side indexes. An unchanged retry can confirm the existing slot; a changed
+cursor or manifest cannot install an earlier capture.
+
+The UploadPart branch is exercised through a test-only entry to that
+installer. Connecting it to an admitted same-section RPC, then driving
+publication and retirement, remains separate. No wire or production
+routing changes.
+
+All 20 selected tests passed (Nextest
+`ef10404c-3adf-4cf8-ab14-8745f7f036be`). The empty-part case advances the
+cursor after capture; the populated-part case changes the payload CRC
+while leaving the retained physical reference valid. Both fail without
+slot or index mutation. After a lost installation confirmation, retry
+returns the exact installed command with no writes or publication.
+Formatting, strict Clippy, storage boundary and diff checks passed.
+The full workspace suite was not run.
+
+#### Admit parked UploadPart abort installation on the original section
+
+Candidate RPC kind 202 uses the existing UploadPart snapshot request to
+describe the exact parked window. The receiver requires Active admission
+and the held current-primary section, builds the proof-free abort, and
+pins both request and complete-command digests in that section before
+pending-slot insertion. The slot transaction repeats the exact-command
+check. A changed retry cannot replace the pinned identity. The success
+reply is request-bound and confirms installation only.
+
+Kind 202 is registered only in the test build, which exercises it with
+v37 framing. The production registry and existing PUT-abort and UploadPart
+snapshot bytes are unchanged. Production registration requires a
+coordinated frame-version advance. The owning abort sender and
+publication/retirement handoff remain separate.
+
+All 12 selected tests passed (Nextest
+`8856e986-05c0-4ee1-9879-8f2d17a33a07`). Unix/TLS tests verify held-section
+and Active-admission gating, proof-free empty/populated installation,
+exact retry after lost acknowledgement, rejection of a changed request,
+and deadline expiry before the SQLite effect. Frozen frames, authorization
+and Progress admission inventories, formatting, strict Clippy, storage
+boundary and diff checks passed. The full workspace suite was not run.
+
+#### Own the parked UploadPart abort sender through exact slot confirmation
+
+The test-only sender consumes an UploadPart's parked successor into an
+abort-only owner. It reopens under the original admitted route generation
+and binds the immutable request, section identity, cutoff, and replica
+cohort. A malformed or uncertain reply retains the exact retry state.
+Before confirming installation, it compares the complete response bytes
+and checksum against the independently inspected unstarted slot on the
+same section, then checks the abort's session, command position, and
+absence of a creation proof.
+
+The installed holder cannot append, finalize, or reconnect. This slice
+stops before marker publication, replica apply, or pending-slot retirement.
+Production routing and wire formats are unchanged.
+
+All 24 selected tests passed (Nextest
+`c3ae45a5-680d-48fd-a01f-b349def72fd2`). The Unix/TLS sender regression
+rejects a parked PUT before RPC, keeps uncertainty after a malformed
+acknowledgement, and rejects request-bound replies with a missing or
+altered staged segment. Exact retry confirms the original slot without
+rewrites, with only one reopen and no publication or apply. Both staged
+payloads and their acknowledgements remain intact. Formatting, strict
+Clippy, storage boundary and diff checks passed. The full workspace suite
+was not run.
+
+#### Finish the confirmed parked UploadPart abort on its original section
+
+The installed UploadPart holder now consumes into the same ordered abort
+driver as parked streamed PUT. Marker publication, witness-first apply,
+primary apply, remaining replicas, and exact slot retirement retain the
+original section, command, cohort, and deadline. A failed confirmation
+returns the exact retry owner and skips work already confirmed. Ordinary
+UploadPart abort carries no creation proof to release; its owner retains
+generation and window cleanup responsibilities after the stream session and
+staged segment rows disappear. Only the completed holder can explicitly
+release the original primary section.
+
+The Unix/TLS acceptance test loses replies after marker publication, a
+trailing replica apply, and slot retirement. It checks the exact retry
+dispatch sequence, no reopen or proof-release dispatch, identical retiring
+owners on all five replicas, an unchanged multipart upload and unrelated
+reservations, and intact ciphertext and acknowledgements for both staged
+segments. This remains a test-only candidate; no live abort selector or
+production wire version changes.
+
+All 25 selected tests passed (Nextest
+`6b623db4-0101-4338-ace2-b954d55c2790`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+#### Bound exact finish retries for the installed parked UploadPart abort
+
+The candidate request-side finish now retries only typed transient failures
+from publication, replica apply or slot retirement. Two backoffs share one
+budget across the entire finish; neither backoff renews the command's captured
+local or portable cutoff. The owner revalidates the route and original held
+section around the wait without holding the session mutex across it.
+An integrity error, lost authority, expired cutoff or exhausted budget returns
+a stopped holder that retains the exact command and phase observations, but
+cannot reopen, retry, or release the section as a confirmed abort. A confirmed
+result still permits only explicit release of the original section.
+
+The Unix/TLS policy matrix covers successful exact retry in all three phases,
+integrity rejection, budget exhaustion, and expiry during backoff. It checks
+the dispatch sequence and that stopping or dropping the holder does not
+publish another command or clear the pending owner. Installation ambiguity
+and live request integration are separate; the selector and wire format
+remain unchanged.
+
+All 26 selected tests passed (Nextest
+`95c736f4-aef3-4203-a6cb-4340ad253bca`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+#### Drive parked UploadPart abort installation and finish under one budget
+
+Starting from the bound abort request, the candidate now shares one retry
+budget across installation, exact readback, and finish. A typed transient
+installation failure can resend only the original request on the original
+held section. The original cutoff bounds the backoff as well as dispatch.
+Only an exact unstarted-slot readback can advance to publication. An
+installation stop retains the request and its accumulated may-have-installed
+observation, without claiming an authenticated command identity from an
+unconfirmed reply. A finish stop instead retains the verified command and
+phase observations. Neither stopped holder authorizes reopening or retry.
+
+Unix/TLS coverage exercises a lost installation reply followed by exact
+convergence, installation retries consuming the budget before retirement,
+and integrity or expiry stopping before publication with unconfirmed
+installation custody. Production routing and wire formats are unchanged.
+
+All 27 selected tests passed (Nextest
+`9692a1ea-7bca-44a1-a85e-410c72a2ff95`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+#### Consume the parked UploadPart abort at the request boundary
+
+The candidate request handoff consumes the parked UploadPart directly.
+It reopens, binds, and runs the bounded abort driver using the original
+subject and admitted route. Preparation failures retain abort-only custody;
+an unconfirmed installation returns its stopped owner and never authorizes
+publication or release as a completed abort. Only exact retirement yields a
+confirmed abort result. Failure to acknowledge release of the original
+primary section is returned as a diagnostic on that confirmed result, with
+no restart or fallback abort.
+
+Unix/TLS coverage starts with two real encrypted appends. It checks crossed
+PUT rejection before RPC, exact convergence after a lost installation reply,
+an unconfirmed install that cannot advance, partial apply that cannot
+report confirmation, and malformed release
+acknowledgement after confirmed retirement. It also checks the retained
+cleanup owner, staged files, and acknowledgements. This adds a candidate
+request entry point, not a production selector or wire change.
+
+All 28 selected tests passed (Nextest
+`826dc6c0-d3e9-4230-96a8-9ca0fbc06d06`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+#### Hand failed read-only UploadPart EOF reopen to abort
+
+An UploadPart EOF reopen failure can consume its retained parked custody
+into the candidate abort request under fresh admission. The handoff cannot
+restore append authority. It exists only on the read-only reopen failure:
+no finalization reservation or terminal install has been attempted on this
+path. It does not authorize abort after uncertain terminal effects.
+
+The Unix/TLS regression rejects a malformed EOF reopen response without
+mutation, drops the original admission, and then drives one exact abort
+under fresh admission. It verifies no finalization RPC, ordered replica
+apply, confirmed section release, and unchanged staged files and
+acknowledgements under the durable retiring owner. The live selector
+and wire format are unchanged.
+
+All 33 selected tests passed (Nextest
+`f49da30e-5d66-4ad7-b643-1340e18ef859`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+#### Hand a failed read-only UploadPart EOF snapshot to same-section abort
+
+The read-only EOF snapshot failure can consume its original held primary
+section into the candidate abort request. The transition keeps the confirmed
+window, held-session identity, and original cutoff together. It neither
+reconnects nor exposes append authority. This applies only to the
+unreserved read-only snapshot failure; there is no conversion from a
+finalization reservation holder or an uncertain terminal command.
+
+The Unix/TLS regression returns a malformed snapshot reply after one
+successful reopen. It checks unchanged durable state and the held section
+before abort, then verifies one installation, all-member application and
+retirement, explicit section release, and intact payload and acknowledgements
+under the retiring owner. Production routing and formats are unchanged.
+
+All 34 selected tests passed (Nextest
+`35cbd7ec-b088-44e4-8c7e-602f4aff7aa4`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+#### Release the reserved UploadPart EOF proof before handing off a failed reopen
+
+The reserved EOF request now keeps parked custody on a pre-snapshot reopen
+failure. The inner reservation scope can return that state but cannot mint an
+abort handoff. Only after the scope successfully releases its exact
+finalization proof can the outer request expose abort-only custody. A release
+error does not establish whether the proof is still present. For this
+pre-snapshot failure, the request retains both the exact proof-release
+capability and parked custody, without exposing abort authority. An
+explicit reconciliation of the original proof must confirm deletion or
+absence on its retained bucket route before abort can open. The follow-ups
+below extend the gate to later definitive failures, never to uncertain
+installation.
+
+The Unix/TLS matrix observes the extra durable proof during the failed
+read-only reopen. It checks exact proof release before the abort reopens,
+preservation of unrelated reservations, and exact abort completion with
+retained shard custody. The SQL failure case leaves the exact proof present;
+the lost-reply case drops the connection after committed deletion and leaves
+it absent. Both preserve the parked owner and keep abort closed until an
+explicit, idempotent reconciliation succeeds. Production routing and wire
+formats are unchanged.
+
+All 35 selected tests passed (Nextest
+`5f8d7ea1-042e-4c0a-96cb-af7d18ae7c00`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+Unconfirmed release follow-up: all 31 selected tests passed (Nextest
+`1002492a-4bc5-4af0-9495-8027dfd19f86`). The Unix/TLS matrix now also
+retries the exact release after losing the post-delete reply, and preserves
+custody across a second failed SQL release attempt. Formatting, strict
+Clippy, storage boundary and diff checks passed. The full suite was not run.
+
+The same gate now covers a failed read-only snapshot. The request attempts to
+re-park the exact held object section before leaving the proof scope. A
+confirmed section release preserves parked abort custody through an
+unconfirmed proof release. If the section release is also unconfirmed,
+the request still retains exact proof reconciliation and section custody,
+but cannot reopen for abort, even after the proof release is confirmed.
+
+Snapshot follow-up: all 31 selected tests passed (Nextest
+`13afdd71-bc72-44d6-ab67-4ec5497c8219`). Unix/TLS cases cover a lost
+post-delete proof reply after confirmed section release and after a
+malformed section-release acknowledgement. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full suite was not run.
+
+A definitive EOF decision rejection now enters the same gate. The rejected
+snapshot is consumed by a narrow parking operation bound to its original
+section. The request error survives proof-release reconciliation without
+rerunning the decision. No terminal preparation or installation occurs
+on this path, and neither the snapshot nor the handoff can restore append.
+The Unix/TLS case loses the committed proof-release reply after a valid
+snapshot and one declined decision, then reconciles before exact abort.
+
+Decision follow-up: all 27 selected tests passed (Nextest
+`a14bfafa-71ac-4021-aa21-9702a2ba703e`). Formatting, strict Clippy, storage
+boundary and diff checks passed. The full workspace suite was not run.
+
+Read-only terminal preparation failures now use the same release gate.
+Preparation may have pinned command identity in the receiver's section, so
+abort requires confirmed release of that section as well as the exact proof.
+This conversion exists on the preparation failure owner, not on the
+installed/uncertain terminal owner. The Unix/TLS case withholds a successful
+preparation confirmation, loses the subsequent proof-release reply, and
+checks that reconciliation permits an exact abort without any install of
+the prepared part or repetition of the frontend decision.
+
+Preparation follow-up: all 27 selected tests passed (Nextest
+`b2f32efb-475e-4bdc-b602-ef863af9e1db`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+The stopped terminal driver now hands off only authoritatively unaccepted
+install attempts. It uses the same consuming check as terminal reinspection:
+an install with any uncertain acceptance or a later phase cannot enter
+cleanup. The unaccepted holder retains the exact failure and passes through
+both release gates before abort. An absent slot alone is not evidence of
+non-acceptance. The Unix/TLS case expires the per-attempt dispatch before it
+is sent, then loses the proof-release reply; the existing dispatched but
+absent-slot case remains recovery-only.
+
+Install-stop follow-up: all 27 selected tests passed (Nextest
+`453ed28b-aa30-443b-965d-87883d0f8406`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+The request-driver regression now distinguishes a wholly unsent install
+from an unsent retry after an earlier dispatched attempt. The first reply
+is withheld as uncertain and the second attempt expires locally before
+send. The request must retain the exact command and proof for recovery,
+whether the first dispatch inserted the slot or failed before SQL effect.
+Neither state permits proof-release reconciliation or a fallback abort;
+the final local deadline error does not erase the earlier uncertainty.
+
+Sticky-uncertainty follow-up: all 35 selected tests passed (Nextest
+`fbf5748f-f0eb-454a-bce4-c5dced4e19ec`), including request-level Unix/TLS
+cases and the lower-level install sender tests. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full suite was not run.
+
+#### Give HTTP UploadPart finalization one fallback cleanup owner
+
+Body, ingest, finalization-error, and request Drop paths now consume the
+same armed cleanup. A signed socket request that reaches a real coordinator decision
+rejection attempts retained abort exactly once; a confirmed legacy request
+publishes a visible part without aborting. A test-only handoff drives the
+real worker, error renderer, and guard with modeled recovery ownership,
+including unwind after transfer, and requires no legacy abort while the
+exact staged session survives. This last case tests the HTTP boundary,
+not a composed retained storage-provider request: the retained
+introduction, append, and terminal owners are not yet wired to HTTP.
+The production selector and RPC formats remain unchanged.
+
+All 17 selected HTTP and coordinator tests passed (Nextest
+`f4ef3da7-e842-423d-bf93-756c66897fe0`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+The early-error follow-up removes the direct UploadPart abort helper.
+Separate signed requests fail checksum validation and the full-segment
+ingest append, respectively. Both count exactly one abort after joining
+detached cleanup work and verify that the session is gone.
+All 18 selected tests passed (Nextest
+`00e3e2b1-490f-4bfb-9b4b-acb70093cf4d`), along with formatting, strict
+Clippy, storage boundary and diff checks. The full suite was not run.
+
+#### Match retained UploadPart EOF to the coordinator decision contract
+
+The legacy coordinator finalizer now calls one logical decision helper for
+checksum, body, ETag, and response facts. The retained parked finalizer
+accepts the same by-value logical snapshot and prepared-commit result, so a
+future request handoff can pass that decision without reimplementing S3
+rules. It consumes the stored checksum and caller response value while
+ignoring the legacy caller timestamp: the retained receiver still owns the
+published timestamp. Unix/TLS canaries supply a crossed caller timestamp,
+check the persisted timestamp, and retain existing decision rejection and
+uncertainty semantics. This does not connect the retained storage owner
+to HTTP or open the production selector.
+
+All 45 selected HTTP, coordinator, and storage tests passed (Nextest
+`f8f2cf60-4765-4299-bafe-780486202305`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+#### Connect buffered retained UploadPart introduction to parked EOF
+
+The UploadPart-specific first-buffer entry consumes confirmed introduction
+through the shared buffered append driver. It reports the exact durable
+session before encryption or shard effects. Cancellation returns only
+cleanup custody after confirmed release, and a crossed PUT introduction
+is rejected before either callback. The Unix/TLS scenario carries the
+parked part across admissions into the real retained EOF driver and
+checks all-member publication, exact proof release, and decryptable
+payload. HTTP selection and the coordinator ingress handoff remain separate.
+
+All 17 selected tests passed (Nextest
+`604e864f-7926-4477-9764-1831fea6500d`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full workspace suite was not run.
+
+Before-append rejections now retain a consuming cleanup handoff. A crossed
+introduction closes its original section once and returns its exact
+bucket, key, session, and introducing command as cleanup-only custody.
+If cancellation or that close lacks confirmation, the distinct recovery
+holder retains the same subject and release diagnostic; it exposes no
+second release, reopen, or append. Unix/TLS tests count release attempts
+and check that neither rejection allocates or writes payload.
+
+All 17 selected tests passed (Nextest
+`a457865e-0a56-4bb6-bdf7-92cb2ca59d76`), along with formatting, strict
+Clippy, storage boundary and diff checks. The full suite was not run.
+
+The zero-byte UploadPart candidate consumes confirmed introduction directly
+into an EOF-only owner. It confirms release of the original primary section
+before acquiring the finalization proof in a fresh admission. EOF binds the
+original session and part, the empty body CRC, and an empty staged manifest;
+it never allocates a segment or writes shard files or acknowledgements.
+A wrong target is rejected before transport. Its consuming cleanup handoff
+closes the original primary section once and returns the exact introduction
+for cleanup only after confirmed release. If the release reply is lost or
+invalid, whether during parking or the wrong-target cleanup handoff, only
+recovery identity is returned; it cannot release again, append, or return
+an EOF owner. This does not change the production request selector.
+
+All 18 focused Unix/TLS and API-shape tests passed (Nextest
+`3a5dd652-9274-4987-a7d0-078a865fcf10`), including the paused peer
+release and the unconfirmed reply on the wrong-target handoff. Formatting, strict Clippy,
+storage boundary and diff checks passed. The full suite was not run.
+
+#### Bind retained UploadPart ingress to the coordinator's authorization
+
+The storage candidate consumes the same exact UploadPart authorization
+capability as the current coordinator route. It derives bucket, key,
+upload ID, part number, and session encryption from that authority; crossed
+object routes fail before the bucket reservation. The record captured by
+authorization must equal the fresh storage decision, including after a
+contender drain. Rejection of a stale record does not invoke the decision
+callback, claim introduction custody, or install a command. The same binding
+is checked when preparing against an explicit record. The raw UploadPart
+scope remains available only to storage tests. This is the storage-side
+ingress boundary; no coordinator or HTTP selector changes yet.
+
+All 19 focused ingress, buffered handoff, and API-shape tests passed
+(Nextest `ca94ff06-6bf2-43cd-98e5-6db7353b75bd`), along with formatting,
+strict Clippy, storage boundary, and diff checks. The earlier 177-test
+selection had 175 passes: the new ingress fixture needed the remote
+primary's record instead of the local shadow's, and an existing
+buffered PUT replica RPC failure did not recur in isolation or in
+the focused set. The full workspace suite was not run.
+
+#### Own the authorized UploadPart ingress section
+
+The retained scope derives the current object PG and selects the exact
+all-remote cohort from its admitted route. The ingress driver opens one
+primary section under the original work and route cutoffs and carries the
+admission's existing session cleanup deadline. It calls the bounded
+introduction loop once. A confirmed window still borrows that section and
+must use a consuming handoff before the request can wait for another body
+buffer. An interrupted contender or installation retains its exact phase
+inside the scope; it cannot produce a confirmed session or restart the
+decision. No coordinator or HTTP selector changes in this slice.
+
+All 19 focused tests passed (Nextest
+`007f8a13-4876-445a-a41b-1125c3f23e32`). The Unix/TLS ingress cases count
+one primary open and one decision, and an unconfirmed install retains the
+exact pending command and creation proof without creating a session or
+allowing further dispatch. Formatting, strict Clippy, storage boundary,
+and diff checks passed. The full workspace suite was not run.
+
+#### Hand off the retained UploadPart first body from authorized ingress
+
+The scoped driver now accepts either an already-buffered nonempty first
+segment or explicit empty EOF. It keeps a declined introduction, an
+unconfirmed introduction, and a confirmed introduction whose body handoff
+failed distinct. Neither body callback runs before introduction confirmation.
+The driver borrows these callbacks so failed introduction cannot discard an
+already-buffered segment or its caller's cleanup state.
+Once confirmed, both body forms notify the caller of the exact durable
+session before attempting any body effects. A declined notification closes
+the original section and returns cleanup-only custody; a release without
+confirmation does not authorize cleanup. A nonempty segment uses the existing
+allocation, encrypted file, acknowledgement, and append path, returning the
+parked successor. Empty EOF bypasses encryption and allocation and returns
+an EOF-only owner. No request waits for body bytes with the primary section
+open, and no coordinator or HTTP selector changes in this slice.
+
+All 19 focused tests passed (Nextest
+`555d64cf-1ea7-44d0-bdac-c5ef2d7d2177`). The Unix/TLS matrix verifies exact
+session notification, decryptable staged payload for a nonempty first
+segment, no allocation for empty EOF or cancellation, and retained caller
+bytes on cancellation or unconfirmed install. Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Detach confirmed first-body custody before opening UploadPart EOF
+
+The successful first-body result no longer borrows the ingress section in
+any variant. The buffered successor and empty EOF keep their existing
+parked authority. Confirmed cancellation carries only the introducing
+command and exact bucket/key/session identity; it can neither reopen the
+released section nor append. An unconfirmed release still stays in the
+failure path and cannot produce that detached cleanup handoff.
+
+The Unix/TLS ingress matrix returns the result through the creation-proof
+scope, drops the original route admission, then opens a fresh one to
+finalize both the empty and buffered parts. It checks publication and
+retained ownership on every replica and exact release of the finalization
+proof. Both cancellation forms return their exact cleanup identity across
+the same scope boundary. Production selection stays unchanged.
+
+All 19 focused tests passed (Nextest
+`2cc78e38-d8bc-46dc-82d3-224789c2966c`), including Unix/TLS publication and
+an API check that confirmed cancellation carries no ingress lifetime.
+Formatting, strict Clippy, storage boundary, and diff checks passed.
+The full suite was not run.
+
+#### Detach recovery evidence for a stopped retained introduction install
+
+A policy-stopped introduction in the installation phase can leave the
+request scope with comparison-only recovery evidence if the scope observed
+possible or confirmed acceptance. The holder binds the exact command
+position, complete-command SHA-256, and stable creation reservation identity
+from the authenticated preparation. It carries the typed failure and retry
+stop, not a primary section, retry capability, or confirmed session.
+Definitively unsent installation still returns to scope-owned proof release.
+Publication and terminal failure owners stay scoped in this slice.
+
+The Unix/TLS ingress test matches the detached holder against independent
+wire evidence after scope exit. It covers both an installed slot and an
+absent slot after an ambiguous response, plus the definitively unsent
+negative. Neither ambiguous outcome invokes a body callback, exposes
+cleanup, or starts a second introduction. Production routing is unchanged.
+
+All 19 focused tests passed (Nextest
+`809f1676-218e-4e98-aaa9-ff4184089c38`). Formatting, strict Clippy, storage
+boundary, and diff checks passed. The full suite was not run.
+
+#### Retain recovery observations through introduction publication and terminal work
+
+Policy-stopped publication and terminal owners can now detach the same
+exact command and creation-reservation identity as installation. The
+handoff preserves the sender's publication-marker and per-member apply
+observations until full application is confirmed; terminal progress instead
+records proof release and slot retirement independently. In particular,
+proof absence after a lost reply and a retired slot after a lost reply
+remain unconfirmed in the holder. A failed final window confirmation can
+retain fully confirmed terminal progress without manufacturing a window.
+
+The Unix/TLS matrix compares the command digest from the preparation reply
+and uses the handoff after leaving the original admission. It covers
+lost publication, witness and primary application, release, retirement,
+and final window confirmation, including rejection of detachment before
+retry policy stops. The detached result grants no retry, cleanup, or
+session authority, and production routing is unchanged.
+
+All 28 focused tests passed (Nextest
+`97ca4cec-efbb-4342-bd71-1fde9fbdcac6`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Detach the stopped contender without transferring the waiting request
+
+Remote introduction retains the SHA-256 of the exact occupied command
+from its authenticated pending-slot reply. Only a policy-stopped drain can
+detach that command's ID, digest, typed failure, and retry-stop reason.
+The contender evidence excludes the waiting request's proof, decision
+callback, and session. Scope exit attempts to release the waiting creation
+proof because no waiting installation was attempted. Neither the absence of
+the retired slot nor an uncertain retirement reply establishes waiting session
+custody. Production routing stays unchanged.
+
+The Unix/TLS retirement-fault cases check the detached holder across
+admission exit against the previously installed contender bytes; a crossed
+digest or next command index cannot match. They also check that no waiting
+session was installed, including a waiting UploadPart on another part of
+the same upload.
+
+All 16 focused tests passed (Nextest
+`120ffb05-dac1-4819-971c-3605dc0d698e`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+The recoverable scope exit now returns the stopped contender together with
+exact waiting-proof reconciliation custody when release is unconfirmed.
+Only a scope that preserves that failure can detach a stopped contender.
+The scope makes no hidden retry, and reconciliation uses the same
+reservation and retained bucket route, including when a lost reply means
+the reservation is already absent. Unix/TLS faults cover rejection before
+deletion and a lost reply after deletion.
+
+All 17 focused tests passed (Nextest
+`3f45c2ff-60fc-4caa-aea8-880e2eef5bfd`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Classify introduction failures at the request handoff
+
+One consuming projection now separates preparation errors, a policy stop
+before installation was accepted, an older stopped contender, and an
+introduction that may have been accepted. Only a scope that preserves
+unconfirmed release can detach a stopped unaccepted installation. The
+projection returns the original owner when policy has not stopped it. It
+does not flatten the outer scope's waiting-proof release outcome or open
+any cleanup, append, or session authority. First-body failures after a
+confirmed introduction remain separate. Production routing is unchanged.
+
+All 17 focused tests passed (Nextest
+`ce119b28-feae-4c96-a981-fecccf6ff584`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Close the original section after first-segment preparation rejection
+
+A rejected first-segment encryption callback now retains the exact
+confirmed introduction and original section, rather than projecting to
+a generic allocation failure. Its consuming handoff preserves the
+frontend diagnostic and attempts one close. Only confirmed close returns
+cleanup identity; an unconfirmed reply returns recovery identity with
+the release diagnostic. Neither outcome reopens, retries preparation, or
+allocates a segment. Failures in other first-body phases keep their
+existing owners. Production routing is unchanged.
+
+The authorized Unix/TLS ingress test pauses peer teardown, checks that the
+handoff cannot return before release, and exercises a lost release reply.
+It verifies the original error, exact subject, and unchanged durable state
+with no allocation, shard, or acknowledgement dispatch.
+
+All 20 focused tests passed (Nextest
+`4d23bf38-d37d-4e9d-99f1-a07d9fe44b64`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Separate first-body rejection from attempted allocation
+
+The consuming cleanup handoff also accepts storage-side rejections before
+the allocator is called, including invalid ciphertext geometry and failed
+authority checks. It retains the exact diagnostic, distinguishing a
+caller preparation error from a storage error, and still requires
+confirmed release of the original primary section before yielding cleanup
+identity. Once allocation is attempted, its failure retains the allocation
+owner and cannot use this handoff.
+
+The authorized Unix/TLS ingress matrix exercises callback rejection and
+malformed ciphertext with both confirmed and unconfirmed section release.
+It also loses the reply to a successful allocation and verifies that the
+failure cannot take the pre-allocation cleanup path or dispatch a shard
+write or acknowledgement. Production routing and wire formats are unchanged.
+
+All 20 focused tests passed (Nextest
+`7a30294f-7a16-4d9b-9a0a-5856a0c77d29`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Resume the first UploadPart append through ingress
+
+The first-body ingress now exposes the existing consuming append retry
+only when staging or publication already owns the segment. Rejection and
+allocation failures return their original owners. This is not an automatic
+retry policy and does not grant a second introduction, section reopen, or
+body callback.
+
+The Unix/TLS ingress matrix loses the successful acknowledgement reply
+and then the retirement reply. It checks that retry confirms only
+outstanding work, without repeating encryption, allocation, shard
+writes, installation, or replica apply. The successful retry parks the
+same session at segment one and verifies segment zero on every replica
+and by encrypted payload readback. Production routing and wire formats
+are unchanged.
+
+All 20 focused tests passed (Nextest
+`3b9fd8f9-66cd-4dbc-93d2-14afbc7b43bf`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Preserve completed first append when parking cannot be confirmed
+
+An UploadPart first append can be applied and its slot retired before the
+peer's section release reply is confirmed. The first-body handoff can now
+detach that park failure across request admission exit. Its exact session
+and command evidence can be compared with the retained log, but it cannot
+reopen, retry the append, or provide a parked owner that authorizes waiting
+for another body segment. The same projection is available on a progress
+retry that reaches the park boundary.
+
+The Unix/TLS matrix corrupts only the final section release reply. It
+checks the durable append and retired slot, exact command ID and SHA-256,
+crossed ID and digest rejection, and one final release attempt without
+repeating the append. Production routing and wire formats are unchanged.
+
+All 20 focused tests passed (Nextest
+`82036985-f7ad-442d-836d-9c5ba4e5d98f`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Detach first UploadPart file-binding failure
+
+A confirmed allocation that fails file inspection or primary-section
+release can now leave the ingress scope with its exact allocation,
+ciphertext, subject, and diagnostic. This is recovery evidence only:
+it cannot mint a writer, assume the section was released, enter normal
+append retry, or use the pre-allocation cleanup path.
+
+The Unix/TLS matrix corrupts successful inspection and release replies
+independently. It compares the detached evidence with the allocation
+response and ciphertext, rejects substitutions, and checks that no
+shard, acknowledgement, pending append, or segment row was written.
+Production routing and wire formats are unchanged.
+
+All 36 focused tests passed (Nextest
+`8b36c463-b569-43a1-86d6-85580de54dbe`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Preserve an unconfirmed first UploadPart allocation attempt
+
+After entering the allocator, a failure can detach the exact introduction,
+session, ciphertext, and original diagnostic. When the allocator encoded a
+request, the handoff retains its SHA-256; the digest identifies the request
+but does not establish dispatch, allocation, or release. No handoff through
+this path can mint a writer, retry allocation, or authorize early cleanup.
+The allocator uses the same digest for normal response binding.
+
+The Unix/TLS ingress canary drops a successful allocation reply, compares
+the detached evidence against that reply after scope exit, and rejects a
+different digest or ciphertext. It checks one allocation request and no
+file, acknowledgement, or append effects. Production routing and wire
+formats are unchanged.
+
+The broad focused run passed 42 of 43 tests (Nextest
+`bacb3973-9a2b-41ce-84e5-8d63a12ca4a7`); its only failure was the
+compile-fail literal missing the new digest field. With the fixture
+corrected to test privacy again, all 15 API-shape and first-body tests
+passed on rerun. Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Detach an unconfirmed introduction release before the first append
+
+The UploadPart ingress now returns the same detached recovery evidence
+when the original section release cannot be confirmed after a canceled
+request or an empty EOF. It preserves the exact introduction, session
+subject, and release diagnostic without retaining the route or window.
+A target rejection before any release remains distinct; an unconfirmed
+release cannot retry, authorize cleanup, or masquerade as parked EOF.
+
+The Unix/TLS ingress canary covers empty EOF, empty cancellation, and
+cancellation with a buffered first segment. It checks one release
+attempt, no encryption or allocation, and unchanged durable state.
+Production routing and wire formats are unchanged.
+
+All 20 focused tests passed (Nextest
+`d3c14780-24f0-4911-a586-d863737c1e54`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Classify the first UploadPart body failure in one handoff
+
+The request loop can now consume a first-body failure once and match an
+exhaustive result. Only a pre-allocation rejection attempts a section
+close while classifying the failure. Only an existing append progress
+owner can resume. Unconfirmed releases, attempted allocation, and
+failed file binding retain their exact evidence without gaining any
+retry or cleanup authority. A target rejection retains its unused
+section for an explicit cleanup decision.
+
+The Unix/TLS ingress matrix now goes through the same classifier for
+each failure and asserts the exact outcome before checking its
+diagnostics, retained state, and RPC counts. Production routing is
+unchanged.
+
+All 20 focused tests passed (Nextest
+`324cb5e8-ff47-480f-ac71-8a0f86686bea`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Bound exact first-append retries across staging and publication
+
+The first-body retry owner can now run a bounded policy over the same
+append. Only typed exact-retry transport and contention failures may
+advance. Two backoffs are shared across stages; each must fit the
+original local deadline and portable cutoff, which are rechecked
+after the wait. Stopping preserves the exact phase owner and reason.
+A completed append with unconfirmed parking instead returns its
+existing release evidence. The policy does not restart the body,
+allocate again, or extend any deadline.
+
+The Unix/TLS cases cover a lost acknowledgement followed by transient
+retirement uncertainty, repeated retirement uncertainty, generic
+capacity rejection, and cutoff expiry during backoff. They count
+physical, acknowledgement, install, apply, and retirement attempts.
+Production routing and wire formats are unchanged.
+
+All 20 focused tests passed (Nextest
+`6d5c332c-ead9-4020-accf-91bd975775d0`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Detach evidence when the bounded append policy stops
+
+A stopped append can now hand its diagnostic evidence across admission
+exit. Before command preparation this identifies the exact allocated or
+acknowledged segment; a stop during staging also retains the original
+ciphertext. After preparation it retains the complete command ID and
+SHA-256, and the owning phase's installation, publication/application,
+or retirement observation. Failure to materialize the exact command
+identity returns the original scoped owner. The detached value grants
+no retry, dispatch, or cleanup authority.
+
+The Unix/TLS first-body matrix compares stopped staging against the
+allocation reply and ciphertext, and stopped retirement against the
+exact retained log entry after scope exit. It also checks that a removed
+slot does not upgrade an unconfirmed reply to confirmed retirement.
+Production routing and wire formats are unchanged.
+
+All 20 focused tests passed (Nextest
+`a09d5428-7b76-4b4c-a8db-8e447bd930a7`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+The intermediate-phase Unix/TLS matrix loses successful replies at
+append preparation, pending-slot installation, and application on a
+non-witness replica. An acknowledged segment with a lost preparation
+reply must not claim a command identity; an installed slot with a lost
+installation reply must retain the exact digest but remain unconfirmed.
+After the lost replica reply the marker and earlier members remain
+confirmed, that replica remains unconfirmed despite its matching
+durable log entry, and later members receive no command. Detaching the
+stopped state does not send any further append RPCs.
+
+All 21 focused tests passed (Nextest
+`31c7df66-46b6-4a08-a733-9e621840cf95`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Compose the bounded first-body request step
+
+The candidate UploadPart ingress can run introduction and handle the first
+buffered segment or empty EOF through one request step. It keeps the
+introduction decision and typed introduction failures separate. First-append
+progress uses the existing bounded policy; on stop it returns detached
+evidence or, if exact identity could not be materialized, the original
+stopped owner. Neither form can resume the append. Only confirmed parking
+returns a body-loop owner; unconfirmed release after a successful retry
+remains a separate outcome.
+
+The Unix/TLS ingress matrix exercises lost-ack recovery through this
+entry, alongside successful empty and buffered requests, cancellation,
+and introduction failure. The first-body matrix also checks policy
+stops and unconfirmed parking reached from within the bounded driver.
+Production routing and wire formats are unchanged.
+
+All 21 focused tests passed (Nextest
+`33815ce4-53f6-4c20-9a2a-4bed1bc78dca`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Compose the bounded successor append step
+
+A parked request can drive one later buffered segment through the same
+bounded policy. Reopen failure returns the original uncalled callback and
+buffer for an explicit retry; it is never treated as append progress.
+Allocation and file binding keep their exact failures. Only typed exact
+staging or publication progress is retried; policy stops return recovery
+evidence (or the unchanged stopped owner), and unconfirmed parking remains
+separate from a successful successor.
+
+The Unix/TLS successor cases reopen after crossed admission and a malformed
+inspection, then recover lost acknowledgement and retirement replies
+without consuming the buffer or repeating confirmed work. A separate
+UploadPart ingress case stops on generic capacity at the next segment's
+installation and compares the detached evidence with the exact pending
+slot after admission exit. Production routing is unchanged.
+
+All 22 focused tests passed (Nextest
+`a094e932-6b2f-4730-a93c-d78a1fc524bc`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Detach later-segment failures before append progress
+
+The bounded successor owner now detaches pre-progress failures without
+retaining admission. Before allocation it preserves the original cause
+and reports that the allocator was not entered. After entering allocation,
+it retains the original ciphertext and the encoded request digest when
+available; this is not confirmation of a segment. A file-binding failure
+instead preserves the exact confirmed allocation, original ciphertext,
+and failure diagnostic. None of these values grants cleanup, retry, or
+file dispatch.
+
+The Unix/TLS ingress tests independently fault preparation, the
+allocation reply, and file-binding release on a later UploadPart
+segment. They check exact subject and evidence after admission exit,
+including crossed evidence, and no shard, acknowledgement, or append
+effects on the new segment. Production routing stays unchanged.
+
+All 22 focused tests passed (Nextest
+`4fe4378c-038b-4e48-aaf3-6dbf072a0a50`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Keep the UploadPart body owner typed through EOF
+
+Confirmed buffered UploadPart ingress now yields an UploadPart-only
+parked owner. Later append and explicit reopen retry return the same
+type, never the generic stream facade. Declaring EOF consumes the body
+owner. Empty EOF can join the same finalization owner but cannot append.
+The finalizer derives upload, part, and session from parked storage
+custody; only buffered size and checksum come from the request.
+
+The Unix/TLS ingress matrix runs empty and one-segment requests through
+this EOF path. A two-segment request also rejects a crossed reopen without
+consuming the callback, reacquires through the typed retry, and verifies
+both segments' terminal publication and the combined payload checksum.
+Production routing is unchanged.
+
+The two-segment canary exposed EOF reservation forwarding subtracting
+the clock-skew allowance from an already conservative wall cutoff. The
+forwarding helper now preserves that cutoff through the reservation
+codec while intersecting the original route and local monotonic bounds.
+A frozen-clock test pins both exact forwarding and shorter-bound
+preservation. No cutoff is renewed, and the wire format is unchanged.
+
+All 38 focused tests passed (Nextest
+`0cf0af5b-8ba6-444d-8e07-5329e65f8d50`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+Early UploadPart EOF binding, route, cutoff, and reservation failures
+now retain the original EOF-only owner with its exact size and CRC.
+Ownership enters the reservation callback only when the scope actually
+invokes it; a pre-entry failure cannot discard the EOF through closure
+drop. Explicit retry uses new admission for the same EOF with no append
+entry point and does not claim that an ambiguous reservation reply proves
+the bucket-side operation had no effect. A binding failure after entry
+preserves abort-only custody behind the existing reservation-release gate.
+
+The two-segment Unix/TLS canary rejects a crossed admission and a
+reservation insertion before retrying the same EOF. It checks no decision,
+reservation, slot, or staged-state changes on those failures, and verifies
+the original two-segment size and combined CRC on completion. The API
+probe rejects append access through an early retry holder.
+
+All 31 focused tests passed (Nextest
+`6e428fd5-620e-496b-9c9f-75791d6ead1b`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+Pre-entry EOF retry now requires positive evidence that no bucket proof
+was acquired: either the request stopped before acquisition or the
+acquire returned an explicit no-row outcome (draining or bucket absent).
+A transport, decode, or otherwise unclassified acquisition error retains
+the EOF subject and body in a recovery-only owner. A failure after
+acquisition but before scope entry is also conservatively recovery-only.
+Neither path authorizes another acquire, an abort, or terminal work.
+
+The Unix/TLS canary loses the reply after the bucket PG commits an acquire.
+It verifies the exact proof remains, no second acquire or terminal command
+runs, and the returned recovery owner has no retry method. The retry
+positive now uses an explicit draining rejection before completing the
+same two-segment EOF.
+
+All 31 focused tests passed (Nextest
+`6a27d63a-c5a5-4320-ae25-ba3be820432d`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+The recovery-only EOF owner now retains comparison evidence for the
+actual bucket reservation acquire. It can match a durable row at the
+original bucket PG against the issued request, including the minted
+reservation ID and owner token, without exposing either value or
+assuming server-assigned generations. If failure occurred before
+invoking the acquire, no attempt is fabricated. This adds no reacquire
+or release authority. The Unix/TLS lost-reply canary compares the
+committed row and rejects crossed PG, reservation ID, owner token, and
+object target.
+
+All 31 focused tests passed (Nextest
+`156a9f5c-6226-416e-86ad-523bef02fe80`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+The Unix/TLS lost-acquisition-reply canary also drops the EOF holder and
+exercises the existing DeleteBucket reservation drain. After simulating
+expiry on the exact fixture row (without skewing RPC authentication clocks),
+the drain releases that row in addition to the fixture's already-expired
+reservations. It does not acquire another proof, advance the object-PG log,
+or change the multipart upload, its staged segments, or its retained owner.
+DeleteBucket still returns `BucketNotEmpty`. This pins on-demand bucket proof
+cleanup independently of the request holder; it is not a periodic sweep,
+does not dispose of the object-PG owner, and adds no RPC or activation change.
+
+All 17 focused tests passed (Nextest
+`ecd2935c-b480-43b7-aa0d-fcd2587aa2f1`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Scope the admitted remote UploadPart ingress for request use
+
+The candidate entry now consumes the coordinator's exact UploadPart
+authorization on the admitted multipart route. Storage opens the
+creation-proof scope and derives the corresponding fanout route and held
+remote ingress itself. The callback can return only detached, worker-safe
+values, while the scope exit separately carries any unconfirmed proof
+release. The coordinator's existing authorization is now separable from
+legacy session publication so the retained caller can reuse its policy,
+upload and encryption checks. The Unix/TLS ingress matrix uses this new
+entry; the HTTP request worker still uses the legacy session path.
+
+All five focused storage and coordinator tests passed (Nextest
+`44bc4d4d-38a6-44e9-8344-324656e16d43`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+The authorized UploadPart ingress now retains abort-only custody when the
+first-body notification is canceled, whether the request has buffered bytes
+or is already at empty EOF. Only a confirmed release of the introduction
+section can produce this holder. It carries the original retained owner and
+cannot append or finalize; an unconfirmed release remains recovery-only.
+The Unix/TLS matrix consumes the canceled holder through the candidate abort
+under fresh admission and verifies exact all-replica retirement, with no
+published part or first-segment effects. The abort driver remains test-only;
+this does not wire HTTP or select candidate commands in production.
+
+All 16 focused storage tests passed (Nextest
+`694eb693-8da1-4467-899d-96732b486863`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Compile the retained UploadPart receiver for downstream request fixtures
+
+The retained introduction, append, physical write/acknowledgement, EOF, and
+shared complete-command receiver branches needed by an UploadPart success
+fixture now compile with `test-hooks` as well as storage's `cfg(test)`.
+The private fixture bind requires storage RPC authentication before opening
+any PG or listener and selects the complete startup grammar before the store
+opens. Ordinary binds still select the current grammar even when test hooks
+are compiled. Separate authenticated listeners pin that selection does not
+leak between instances. The existing owner-test fault injectors and unrelated
+candidate handlers remain test-only. There is still no downstream fixture
+constructor, HTTP request adapter, production selector, or wire-format change.
+
+All 13 focused tests passed (Nextest `ec4ac674-1070-4bfa-b162-c1473e091155`).
+The non-unit-test `test-hooks` library build, formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Start an isolated retained UploadPart cohort from downstream tests
+
+The feature-gated `TestRetainedUploadPartCohort` owns a fresh three-node
+Unix fixture with 2+1 placement, authenticated frontend and per-node peer
+credentials, and one shared, bounded route map. All receivers derive their
+endpoint directories from that map and select complete startup before opening
+the fixture stores. The only frontend capability exposed is its ordinary
+admission handle. A caller cannot choose endpoints, raw PGs, credentials, or
+grammar. Shutdown joins the listener loops; the caller retains ownership of
+the enclosing temporary directory and must stop request workers first.
+
+An external integration test exercises the feature-gated API, an authenticated
+bucket lookup, root-reuse rejection, and socket teardown. A storage-owner
+test verifies candidate dispatch independently on every cohort member.
+The cohort starts empty: logical bucket/MPU provisioning and the signed HTTP
+request adapter are still separate. Do not seed legacy and complete commands
+into the same fixture log.
+
+All five focused tests passed with `test-hooks` (Nextest
+`caaaa247-d30e-4865-9619-3075327d2a90`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+The fixture uses its own bounded one-hour route lease, without changing
+the production heartbeat cap or adding a renewal worker. Virtual wall and
+monotonic clocks verify that frontend admission survives the old heartbeat
+cutoff. Fixture listeners also retain and join accepted handler threads on
+teardown, including when their accept loop fails or unwinds. The shutdown
+regression pauses a handler, observes the listener start draining, and
+requires the listener and its node to remain owned until the handler exits.
+
+All seven focused tests passed with `test-hooks` (Nextest
+`2417f32b-a493-485e-a666-26841444bb14`). The full suite was not run.
+
+The downstream fixture now has a seeded start for one bucket and one
+in-progress multipart upload. It mints the subject-bound upload ID once,
+preserves the caller's provisional SSE-S3 state, and installs the same
+materialized metadata on every pristine member before starting listeners.
+The storage-owned seed transaction uses the normal bucket and multipart
+mutators (including generation reservation), rejects an existing prefix,
+pending slot or checkpoint, and refreshes the canonical digest without
+appending any command. The downstream test checks the owner, upload ID
+binding, exact route and crossed key over RPC; the owner-local test checks
+identical replica genesis with no log or pending rows. HTTP wiring remains
+separate and must supply encryption from its actual key provider.
+
+All eight focused tests passed with `test-hooks` (Nextest
+`beeb5b28-49e3-40c0-8e7a-77f500750754`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Same-PG prefix preservation for the retained UploadPart worker path
+
+The first worker-path probe uses the seeded authenticated Unix cohort and the
+actual bounded UploadPart ingress, with the bucket and object on the same PG.
+Introduction applies on all three members and its creation proof and pending
+slot are retired. The proof release changes SQLite's local mutation stamp on
+the object primary, so the next primary window inspection finds its validation
+cold. Both other replicas retained their validated prefix. The RPC formerly
+described this as a witness failure; primary inspection now names the primary.
+Genesis seeding revalidates before listening, so starting with an invalid
+fixture cannot explain this failure.
+
+The original fail-closed canary pinned confirmed release and retirement,
+the retained introduction on every member, and no first-body callbacks.
+Its focused run passed 23 tests with `test-hooks` (Nextest
+`7d1ccd29-6a49-44ba-943e-83656f0619a1`, 88.083 s).
+After preserving the prefix through release, the same fixture reached
+append preparation and exposed co-located shard acknowledgement insertion;
+after preserving that batch, both appends succeeded and acquiring the EOF
+reservation exposed the final same-PG invalidation.
+
+The three exact sidecar operations now own preservation inside their
+existing SQLite transactions. They compare the original validated prefix
+and stamp before effects, check that the change count matches only the
+intended rows, and restore the entry only after confirmed outer commit if
+the stamp still matches. A cold or stale entry, extra trigger write, or
+failed transaction does not restore validation. Acquisition inside a
+caller-owned transaction does not preserve on savepoint release. Neither
+primary/witness confirmation nor route or deadline checks are relaxed.
+No new metadata transaction, fsync, checkpoint, or directory lock is needed.
+
+The worker canary uses the same single PG for bucket, object, and data on
+the seeded authenticated Unix cohort. It requires one introduction, two
+encrypted appends, and EOF on separate workers; verifies the staged size
+and CRC before terminal construction; and reopens all three replicas to
+check the published part, released reservations, removed staging/slot
+state, and four applied commands. This is storage worker-path coverage;
+the downstream signed HTTP request and production selection remain separate.
+
+The narrow validation passed all 40 tests (Nextest
+`b97b20d5-2261-46ed-a01e-10ba01d88d29`), including the same-PG worker
+canary and cold-prefix, extra-write, rollback, and exact-retry cases.
+Formatting, strict all-target/all-feature Clippy, storage boundary, and diff
+checks passed. The broader storage selection passed all 102 tests (Nextest
+`f5a70f1f-fee2-4299-9154-2e2e27577502`, 88.716 s), including the existing
+Unix/TLS ingress matrix. The full workspace suite was not run.
+
+#### Signed HTTP preflight on the seeded retained UploadPart cohort
+
+The real HTTP test server can now use the isolated cohort's exact admission
+handle. Test setup creates provisional SSE-S3 metadata with the production
+write-encryption helper and gives the same managed key provider to the
+coordinator; it does not provision a legacy command or synthetic wrap.
+A signed socket test verifies signature rejection, the upload ID's exact
+key binding on ListParts and streaming UploadPart preflight, and successful
+ListParts with the exact upload ID and an empty part list. On a matching
+upload, a signed UploadPart with part number zero reaches the normal
+part-number validation. After the invalid PUTs, the fixture joins its
+listeners and drains all accepted handlers, then checks the original
+stores on every member for no stream sessions, no pending command, and
+an unchanged genesis applied index. This catches both an unpublished
+session invisible to ListParts and a command that applied but left no
+session. Storage-owner negatives independently inject each kind of work
+on the last member.
+
+All 13 focused HTTP tests passed (Nextest
+`97363db3-529a-4fcc-b990-8b0014f17d63`). Formatting, strict
+all-target/all-feature Clippy, storage boundary, and diff checks passed.
+The follow-up state assertions passed all nine focused HTTP and storage
+fixture tests (Nextest `782b87d4-94c5-4e69-a9d8-133185637b81`). The full
+workspace suite was not run.
+
+This pins the HTTP admission and authentication setup, not the promoted
+write. The next slice must connect the existing authorized coordinator
+ingress to a test-only consuming worker handle, with no live primary section
+between body frames and no legacy abort for a retained or uncertain owner.
+Then send a signed body exceeding the internal segment size and require
+post-request publication evidence, including the exact retained command
+sequence, so the normal legacy worker cannot satisfy the test. Production
+selection remains unchanged.
+
+#### Feature-gated parked worker for the signed success canary
+
+The storage test fixture now exposes a consuming, non-cloneable,
+`Send + 'static` body handle for a **nonempty** UploadPart success canary.
+Before effects it requires the fixture's exact current admission domain,
+the exact seeded upload, and the existing authorized-part capability.
+Start drives the actual bounded introduction and first append. A handle
+exists only after confirmed release of the primary section. Append consumes
+it and returns another parked handle; EOF consumes it and returns only the
+confirmed semantic result. Reopen still checks the retained route and
+cutoff. This is an assertion adapter for an isolated fixture: unexpected
+protocol failures fail the test and grant no caller retry or legacy-abort
+authority. It is not a general production failure adapter.
+
+The same-PG storage worker canary now uses these entry points on separate
+threads. An integration test pins the downstream handle's thread
+transferability and linearity. Crossed-domain and same-key foreign-upload
+attempts call the actual start entry point and must reject before encryption, leaving both
+cohorts with no session, pending slot, or applied command. The remaining
+socket step is to feed this worker from the coordinator's real request
+authorization and encryption under a test-only HTTP selection, and prove
+the signed body uses the retained publication sequence.
+
+All nine focused storage fixture tests passed (Nextest
+`a1f081a8-7c85-4d8b-9fe1-527f41efe2f2`). Formatting, strict Clippy,
+storage boundary and diff checks passed. The full suite was not run.
+
+#### Signed socket canary reaches retained UploadPart publication
+
+The isolated HTTP fixture now selects the retained worker under unit-test
+configuration only. Coordinator preparation uses ordinary UploadPart
+authorization and retains the original route admission without creating a
+legacy session. The normal streaming body loop still owns signature,
+chunk, and checksum validation. Its blocking workers consume fixture
+preparation or parked custody, using the real segment encryption callback
+and the same logical EOF decision as the legacy path. The retained variant
+has no legacy cleanup capability and never arms the legacy abort guard.
+The test reference to the fixture is weak; the caller owns its shutdown.
+
+The socket sends distinct signed aws-chunked records for a full internal
+segment and a tail, plus a signed CRC32C claim. It checks the published
+ETag, checksum, and SSE-S3 header. After handler shutdown, storage inspects
+every replica's complete log: a described introduction, two described
+appends, and the ordinary complete terminal command, all naming the same
+session and seeded upload part. It compares the commands to the durable
+part and manifest, compares their complete SHA-256 identities across
+replicas, and checks that no session, pending slot, or bucket
+reservation remains. Matching HTTP response fields or a legacy four-entry
+log are not sufficient to pass.
+
+The physical assertion derives all shard locations and the acknowledgement
+primary from the captured fixture map. For both segments it reads every
+placed file (including parity) and compares its length and CRC, and its
+exact live acknowledgement row, with the durable integrity witness.
+Owner-local faults independently remove or corrupt a file and remove or
+cross an acknowledgement for each segment.
+
+Append/EOF preflight errors convert the parked owner into a stopped holder
+without retaining route admission or providing append, retry, or abort
+methods. The HTTP fixture retains that holder after request drop. A body
+drop between workers similarly transfers any still-parked owner. The
+crossed-coordinator canary checks both preflight stops, plus a body drop,
+with the exact original session and first append still present on
+every replica and no pending command. Later
+protocol failures remain covered by the storage state-machine tests;
+this does not enable production selection or recovery dispatch.
+
+All 35 focused storage, coordinator, and HTTP tests passed (Nextest
+`497073e5-5d8a-479a-a213-00af95b6b326`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+The physical and stopped-custody follow-up passed all 29 focused tests
+(Nextest `315cd857-8dbd-4b51-b279-161898062612`). Formatting, strict
+Clippy, storage boundary and diff checks passed.
+
+#### Signed socket stops after a confirmed first append
+
+The client sends only the first authenticated aws-chunked record, a full
+internal segment, and waits for the fixture's explicit parked notification.
+It then sends a bad terminal signature, completes the signed body with a
+mismatched CRC32C claim, or disconnects without sending the remainder. The
+first two return `SignatureDoesNotMatch` and `BadDigest`; all three wait
+for exactly one stopped holder for the same session and next segment.
+Network buffering cannot cause the first append to be skipped and still
+satisfy the canary.
+
+After shutdown storage checks every replica for the exact staged session,
+one matching first segment (including logical CRC), two applied commands,
+and no part publication, pending slot, or bucket reservation. The staged
+segment's files and acknowledgement rows are checked against its own
+witness at the captured placement, using the same read-only physical
+verification as the signed success case. This covers body validation and
+disconnect, not ambiguous storage RPC replies through HTTP. It does not
+enable production selection or cleanup dispatch.
+
+All 37 focused storage, coordinator, and HTTP tests passed (Nextest
+`dfd2f14d-31b2-4fe8-a31d-c5b82cc55fd7`). Formatting, strict Clippy,
+storage boundary, and diff checks passed. The full suite was not run.
+
+#### Signed socket loses the retained introduction installation reply
+
+The isolated cohort drops the Unix connection after the primary accepts
+the introduction but before writing the installation confirmation. The
+signed HTTP request stops with InternalError; neither the creation
+notification nor the first-segment encryption callback runs. That HTTP
+mapping belongs to the test adapter, not the production error contract.
+The fixture keeps the sender's exact unconfirmed installation evidence
+rather than handing HTTP a session to append to or abort.
+
+After shutdown the fixture checks that only the primary holds the original
+unpublished pending slot and exact creation proof. The slot's ID and
+SHA-256 must match the sender's evidence. No member may have applied a
+command, created a session, or published a part. Every member's shard-file
+scan must be clean and empty, and its acknowledgement table must contain
+no rows. Independent file-only and acknowledgement-only orphan injections
+on a non-primary pin both checks. This exercises lost
+installation confirmation, not loss during later publication, append,
+or EOF, and does not enable production dispatch.
+
+All 19 focused storage, coordinator, and HTTP tests passed (Nextest
+`10503c49-bc48-45db-bb76-958e6f78016c`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+The physical non-mutation follow-up passed all 18 retained UploadPart
+tests (Nextest `450c68da-d826-44c3-8a2c-33e8f946b3f1`), including the
+signed lost-reply canary and both orphan injections. Formatting, strict
+Clippy, storage boundary, and diff checks passed.
+
+#### Signed socket loses the retained introduction publication-marker reply
+
+The fixture now also cuts the original authenticated Unix connection after
+the primary durably marks publication started. Installation must already
+be confirmed by the sender, but the marker remains unconfirmed there.
+Every member's apply observation must still be unattempted. The signed
+request stops without a creation notification, first-body preparation or
+legacy abort authority; the HTTP error mapping is still fixture-only.
+
+This case requires the exact **marked** pending slot and matching creation
+proof on the primary, in contrast to the **unmarked** slot required after
+installation reply loss. Replica log prefixes, sessions, part publication,
+shard files and acknowledgements must remain untouched. Reply loss during
+replica apply, terminal cleanup, append and EOF is not covered by this
+socket case. No production selector changed.
+
+All 26 focused retained UploadPart and remote handoff tests passed
+(Nextest `a40fd845-3602-43b5-9559-13e39fe98a17`). Formatting, strict
+Clippy, storage boundary, feature-graph, and diff checks passed. The full
+suite was not run.
+
+#### Signed socket exhausts retries after losing introduction witness replies
+
+The isolated cohort drops only the witness's successful apply replies:
+the initial apply and both allowed exact retries. The signed request must
+stop on retry exhaustion with installation and the publication marker
+confirmed, witness apply unconfirmed, and every other member unattempted.
+Unlike a lost marker reply, one replica has now durably applied the command.
+
+The witness must retain exactly one applied introduction matching the
+sender's command ID and SHA-256, and the exact in-progress session with an
+empty segment manifest. The primary retains the marked slot and original
+creation proof without applying the command; the other replica remains
+untouched. No first-body callback, shard file, acknowledgement, or part
+publication is allowed. The HTTP error mapping is fixture-only. This does
+not cover losing a primary apply or a later terminal reply.
+
+All 27 focused retained UploadPart and remote handoff tests passed
+(Nextest `44a5495a-bac6-4c0d-bf00-a72d63941149`). Formatting, strict
+Clippy, storage boundary, feature-graph, and diff checks passed. The full
+suite was not run.
+
+#### Signed socket loses the introduction primary-apply reply
+
+The witness confirms apply normally. The fixture then cuts the original
+primary connection after apply commits, but before the primary replies.
+The sender must retain the confirmed witness and unconfirmed primary,
+without attempting the remaining replica or calling the first-body
+callbacks. The fault records any extra apply response from the primary
+after the loss, including one from a replacement connection.
+
+Both the witness and primary must retain the exact applied introduction
+and empty in-progress session. The primary must still hold the exact
+marked slot, now backed by applied evidence, and the original creation
+proof. The remaining replica stays untouched. No member may contain a
+published part, shard file, or acknowledgement. The HTTP status remains
+fixture-only; this does not yet cover creation-proof release or slot
+retirement reply loss.
+
+All 28 focused retained UploadPart and remote handoff tests passed
+(Nextest `13693d39-090b-42b3-8ce4-f76a5d6d2a1e`). Formatting, strict
+Clippy, storage boundary, feature-graph, and diff checks passed. The full
+suite was not run.
+
+#### Signed socket exhausts retries after losing creation-proof release replies
+
+All members apply the exact introduction. The fixture observes the original
+creation proof immediately before the first release, then drops that
+successful reply and both bounded retry replies. Both retries must carry
+the same proof, route and wire cutoff, and must observe that the first
+release already removed the reservation. The sender stops with release
+unconfirmed and retirement unattempted. Replaying the confirmed marker or
+apply, or dispatching retirement, fails the canary.
+
+The primary must retain the exact applied pending slot even though its
+creation proof is already gone. Every member must retain the same applied
+introduction and exact empty session, with no part, shard file, or
+acknowledgement. The first-body callbacks do not run. This is test-only
+coverage; losing a retirement reply is still a separate case.
+
+All 30 focused UploadPart, introduction handoff, and lost-release tests
+passed (Nextest `ca4a08d0-937d-4981-8c66-8743f33a0bd1`). Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+The full suite was not run.
+
+#### Signed socket loses the introduction slot-retirement reply
+
+The creation proof is released and its reply confirmed normally. The
+fixture checks that the exact marked, applied slot exists before
+retirement, then drops the primary connection after the retirement
+commits and before sending the exact successful reply. The sender
+retains confirmed creation release and unconfirmed retirement without
+replaying confirmed work or receiving another retirement reply.
+
+The slot and creation reservation must both be absent. Every member
+must still retain the exact applied introduction and empty session,
+with no part, shard file, or acknowledgement. Neither first-body
+callback may run. The signed HTTP error remains fixture-only; this
+covers the introduction's terminal retirement, not append or EOF.
+
+All 32 focused UploadPart, introduction handoff, and Unix/TLS reply-loss
+tests passed (Nextest `1c654e8d-b498-44dc-9293-f2acdfc1bb9a`). Formatting,
+strict Clippy, storage boundary, feature-graph, and diff checks passed.
+The full suite was not run.
+
+#### Signed socket loses the first append installation reply
+
+The signed request confirms introduction and prepares its first segment
+once. Shard writes and acknowledgement registration succeed. The primary
+installs the append, then the fixture cuts the original connection before
+the installation reply. The test adapter retains the detached append
+evidence with unconfirmed installation; HTTP gets neither a parked body
+nor legacy abort authority.
+
+Only the exact unmarked append may remain pending on the primary. Every
+member must retain the same applied introduction and an empty segment
+manifest, with the allocator advanced by exactly one VID on the primary
+only and no published part or residual creation reservation. The inspector
+checks the command-bound segment's logical size and CRC, all placed shard
+files and acknowledgements against its witness, and the cardinality of
+both physical inventories to reject extra effects. The HTTP error is
+fixture-only. Append publication and EOF reply loss are separate cases.
+
+All 25 focused retained UploadPart and Unix/TLS intermediate append
+recovery tests passed (Nextest `a12c78fe-995e-4729-b553-3c350fcdc1da`).
+Formatting, strict Clippy, storage boundary, feature-graph, and diff
+checks passed. The full suite was not run.
+
+#### Signed socket loses the first append publication-marker reply
+
+The test lets the introduction marker and first append installation
+confirm. It selects the append marker by its successful complete-command
+reply at position two and cuts the held primary connection before sending
+that reply. The dropped reply's ID and SHA-256 must match the sender's
+retained evidence. The sender remains unconfirmed about the marker and
+has no observed replica apply.
+
+The exact primary slot must now be **marked**, in contrast to the install
+reply-loss case. Both tests require the same single staged physical
+segment, unchanged replica segment manifests, the primary's one-VID
+allocation, and no published part or remaining creation proof. This
+does not enable production dispatch or change the fixture-only HTTP
+error mapping.
+
+All 26 focused retained UploadPart and Unix/TLS intermediate append
+recovery tests passed (Nextest `c6e6afa3-d6c7-46df-a108-07d58b099f7d`).
+Formatting, strict Clippy, storage boundary, feature-graph, and diff
+checks passed. The full suite was not run.
+
+#### Signed socket exhausts retries after first-append witness apply
+
+The fixture lets introduction and the first append's marker finish normally.
+It drops only the witness replies for complete-command position two: the
+initial apply and both exact retries. All three replies must identify
+the same applied command and replica state. The sender stops at retry
+exhaustion with the marker confirmed, witness apply unconfirmed, and
+every other member unattempted. Replaying the marker or dispatching
+further apply or retirement fails the canary.
+
+The witness retains exactly one appended segment and its exact applied
+log entry. The primary retains the matching marked pending command,
+without applying it; the third member remains at the introduction.
+Only the primary and witness may have advanced the session allocator.
+The shard and acknowledgement inventories still match the one staged
+segment. No part is published and no creation proof is left. This is
+test-only coverage, not production selection or error mapping.
+
+All 27 focused retained UploadPart and Unix/TLS intermediate append
+recovery tests passed (Nextest `9cede56d-a38f-4b80-979e-61a787226b03`).
+Formatting, strict Clippy, storage boundary, feature-graph, and diff
+checks passed. The full suite was not run.
+
+#### Signed socket loses the first append primary-apply reply
+
+The witness confirms the first append. The fault selects the successful
+primary reply for complete-command position two and closes the original
+primary connection before sending it. The sender must retain a confirmed
+marker and witness, an unconfirmed primary, and no attempt on the
+remaining member. An extra apply, marker, installation, or retirement
+response fails the fixture.
+
+The witness and primary must each retain the exact applied append and
+one matching segment; the remaining replica must still have only the
+introduction and an empty segment manifest. The primary's marked slot
+must match the stopped append and report it applied, not merely pending.
+Physical file and acknowledgement counts and the exact segment witness
+are unchanged. No part is published, and the HTTP error is fixture-only.
+
+All 28 focused retained UploadPart and Unix/TLS intermediate append
+recovery tests passed (Nextest `60d61e17-a185-45ec-9cbc-05629fd7f242`).
+Formatting, strict Clippy, storage boundary, feature-graph, and diff
+checks passed. The full suite was not run.
+
+#### Signed socket loses the first append retirement reply
+
+All replicas apply the exact first append. The fault lets introduction
+retire normally, then verifies that the exact marked, applied append
+slot exists at command position two before its retirement. It drops the
+matching successful reply after deletion. The sender must keep the
+retirement unconfirmed and must not return a parked body, start another
+append, or start EOF finalization.
+
+Every member must retain exactly the introduction and first append,
+with the same live session, advanced allocator, and single segment.
+The pending slot and its indexes must be gone, the original creation
+proof must remain released, and there must be no finalization proof or
+published part. The placed files and acknowledgement rows still match
+the captured segment witness. This closes this append retirement
+reply-loss case without selecting production behavior.
+
+All 30 focused retained UploadPart and Unix/TLS first-body custody and
+recovery tests passed (Nextest `e3fa94e0-25cb-4ce7-8037-d9cd27001405`).
+Nextest flagged the 32-case custody matrix as slow (60.491s).
+Formatting, strict Clippy, storage boundary, feature-graph, and diff
+checks passed. The full suite was not run.
+
+#### Signed socket loses terminal UploadPart installation at EOF
+
+The signed body stages and confirms one append. EOF prepares the real
+UploadPart terminal command and the fixture cuts the primary connection
+after installation commits, before the reply. The fixture adapter
+preserves the terminal recovery evidence separately from preflight
+failure with parked custody. Neither a new EOF attempt nor a legacy abort
+is authorized by the fixture-only HTTP error.
+
+Only the primary may hold the unmarked terminal slot and exact
+finalization reservation. The command identity must match the stopped
+sender, and its session, target, size, CRC and manifest must match the
+staged first segment. Every member must retain the live session and
+staged segment, with unchanged applied prefixes and no published part.
+The placed files and acknowledgement rows must still match the witness.
+This does not yet cover loss of terminal publication or later replies.
+
+All 29 focused retained UploadPart tests passed (Nextest
+`1b4e94e4-4000-4e9c-b4e9-911d8742bc05`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+suite was not run.
+
+#### Signed socket loses the terminal UploadPart publication-marker reply
+
+The fault leaves the introduction and first append untouched, then cuts
+the held primary connection after the terminal command at position three
+is durably marked. The discarded confirmation's ID and SHA-256 must match
+the retained EOF recovery evidence. The sender has crossed installation
+but still sees the marker as unconfirmed and every replica apply as
+unattempted. The fixture rejects any subsequent apply or restart traffic.
+
+The exact terminal slot must be **marked**, unlike the EOF installation
+loss case. The finalization reservation and the existing session and
+staged payload remain intact. No replica publishes the part or advances
+beyond the confirmed append. The HTTP error remains fixture-only.
+
+All 30 focused retained UploadPart tests passed (Nextest
+`ee222ad4-0e16-4a39-84ce-3713436a199d`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+suite was not run.
+
+#### Signed socket exhausts retries after terminal UploadPart witness apply
+
+The fault drops the witness's successful apply reply for command three
+and both exact retry replies, requiring identical command identity and
+applied state in all three. The stopped EOF evidence must record a
+confirmed marker, unconfirmed witness, unattempted remaining members,
+and retry exhaustion. The HTTP fixture returns its own error without
+publishing further, replaying confirmed work, or exposing abort custody.
+
+Only the witness has the exact applied terminal command and published
+part manifest, with no staging session or segment rows. The primary
+still holds the exact marked unapplied command and finalization proof.
+Both the primary and the remaining replica retain the staged segment.
+The command digest binds the witness's published manifest to that payload;
+the placed files and acknowledgement rows remain intact. This does not
+enable production dispatch or set a production HTTP error contract.
+
+All 31 focused retained UploadPart tests passed (Nextest
+`9cb5afd2-abc0-48a4-a3f7-9e3338d8af83`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+suite was not run.
+
+#### Signed socket loses terminal UploadPart primary apply reply
+
+The witness confirms the EOF command, then the fixture closes the held
+primary connection after the same command has applied but before its
+reply. The sender must keep the marker and witness confirmed, the primary
+unconfirmed, and the last replica unattempted. The test rejects further
+apply, marker, reservation release, or retirement responses.
+
+The primary and witness both retain the exact applied terminal command
+and identical published part manifests, with their staging sessions and
+segment rows removed. The primary retains its marked, applied pending
+slot and the exact finalization proof. The remaining replica has no
+published part and still owns the staged session and segment. The
+published and staged segment representations must agree with the same
+files and acknowledgement witness. This is fixture-only; no production
+dispatch or error mapping changed.
+
+All 32 focused retained UploadPart tests passed (Nextest
+`d608af34-be71-47ee-8341-f19fed4c7fea`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+suite was not run.
+
+#### Signed socket loses terminal UploadPart proof release replies
+
+After all three replicas apply EOF, drop the finalization reservation's
+successful release reply and both bounded exact retry replies. The first
+request must find the exact durable proof; the retries must reuse that
+proof, route and original wire cutoff and find it absent. Do not fault
+the earlier stream-creation proof release.
+
+The sender must stop with release unconfirmed and retirement unattempted,
+retaining the exact command and proof identity for recovery rather than
+handing the request to abort. Repeating confirmed marker or apply work is
+unexpected. Every replica must retain the exact published part and
+physical shard/acknowledgement evidence, without staged session rows or
+reservation rows. Only the primary retains the marked, applied terminal
+slot. This is fixture-only; production selection and error mapping are
+unchanged.
+
+All 33 focused retained UploadPart tests passed (Nextest
+`eea6b176-b74a-463d-ab29-a8f9d6b6635d`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed socket loses terminal UploadPart slot retirement reply
+
+Allow the exact finalization proof release to complete, then drop the
+successful retirement reply on the held primary section. Before deleting
+the slot, the fixture requires the finalization reservation to be gone
+and the exact marked, applied command to still be present. The dropped
+reply must confirm that command's ID and SHA-256.
+
+The stopped sender must retain that command and proof identity with release
+confirmed and retirement unconfirmed, without replaying the terminal
+operations or returning a parked owner for HTTP abort. After teardown all
+members retain the exact published part, manifest, and physical shard and
+acknowledgement evidence; no member retains the pending slot or its
+indexes, staging rows, or reservation. Production selection and error
+mapping remain unchanged.
+
+All 34 focused retained UploadPart tests passed (Nextest
+`e41b0e2f-a101-4110-8559-e2d6b8a40f7f`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed socket preserves UploadPart success after EOF section release reply loss
+
+Once finalization proof release and exact slot retirement have succeeded,
+drop the successful PG-lock release acknowledgement for the original EOF
+section. Earlier section releases are not faulted. The fixture requires
+the release RPC immediately after the exact retirement response, and the
+sender must observe a typed transport-close diagnostic without replaying
+the terminal work or handing the request to abort.
+
+The signed client still receives HTTP 200 with the committed ETag and
+SSE-S3 header. On every member the applied terminal digest must match the
+retired slot; the part manifest and physical shard/acknowledgement
+evidence survive without a session, pending slot/indexes, or reservation.
+Production request selection is unchanged.
+
+All 35 focused retained UploadPart tests passed (Nextest
+`3a2e058c-2901-47ad-b5e7-27d9e4b7ef23`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed socket covers retained UploadPart with authenticated empty EOF
+
+The test-only HTTP dispatcher now accepts a ready retained UploadPart at
+EOF only for a zero-byte body. It uses the existing empty introduction
+and parked EOF owner and the normal coordinator terminal decision. No
+legacy session or abort capability is constructed. Storage requires the
+first-body preparation callback to remain unused.
+
+A signed zero-length terminal chunk with a correct CRC32C claim on a
+CRC32C-configured upload returns the empty part's ETag, checksum and SSE-S3
+header. Independently of those headers, each replica must persist the
+CRC64 ETag kind and eight zero bytes, and the four zero CRC32C bytes.
+Each replica must also retain exactly the described introduction and matching terminal command,
+an empty part manifest, and no session, pending slot/indexes, reservation,
+shard file or acknowledgement. A crossed terminal signature instead
+returns SignatureDoesNotMatch with no applied command, session, pending
+slot, reservation or physical payload. A valid terminal signature over a
+request with a deliberately mismatched four-byte CRC32C claim instead
+returns `BadDigest` before retained introduction. For both rejection cases,
+the cohort also checks the seeded upload has no published part on any
+replica. Production request selection is unchanged.
+
+All 37 focused retained UploadPart tests passed (Nextest
+`066d2047-4a2d-4eb1-998d-26163b7dbbd9`, including the persisted checksum
+assertions). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+The signed empty-checksum rejection and replica part-absence follow-up
+passed all 38 focused retained UploadPart tests (Nextest
+`cdec7b7b-6137-4864-bff9-622a34f2aee5`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Retained UploadPart coordinator canaries cover SSE-C
+
+The isolated cohort can seed a real provisional SSE-C upload in an
+explicitly opted-in bucket, alongside the existing SSE-S3 fixture. The
+coordinator success canary uses the matching customer request to encrypt
+two segments on separate workers, then finalizes the part on another.
+It checks the listed part and corroborates the exact command sequence,
+part manifest, shard files and acknowledgement evidence on every
+replica. The result must not claim managed encryption for SSE-C.
+After verifying the retained part, the same test reads both ciphertexts
+from their placed systematic shards. It derives each AEAD subject from
+the persisted upload, part and segment, and runs the normal SSE-C decryptor.
+The right key must return each original plaintext independently; a
+different customer key must return `AccessDenied` without changing either
+ciphertext. This checks the in-progress part directly, independently of
+multipart completion and GET.
+
+Missing customer headers and a different customer key independently
+return their respective write-side `InvalidRequest` errors at
+authorization, leaving no session, command, part, shard, acknowledgement,
+or reservation. These tests cover the coordinator and authenticated
+storage cohort, not the HTTP TLS boundary. Production selection is
+unchanged.
+
+All 40 focused retained UploadPart tests passed (Nextest
+`5e65a043-db0f-4605-9608-391851b2fd57`, including both SSE-C readbacks).
+Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed SSE-C UploadPart over the TLS listener
+
+The retained HTTP fixture uses the real TLS listener and a client that
+verifies the localhost certificate against the repository test CA.
+It sends SigV4-authenticated aws-chunked requests with all three SSE-C
+headers signed. The matching key returns the part ETag and the SSE-C
+algorithm and key-MD5 headers, without returning the customer key or
+claiming SSE-S3. Each member must retain the exact published command
+history, part manifest and shard/acknowledgement evidence.
+The retained adapter carries the response-only projection of the
+authorized SSE-C context; the customer key remains in the owning worker
+state.
+
+A distinct, well-formed key with its own valid MD5 and request signature
+must return the UploadPart encryption mismatch as `InvalidRequest`.
+A signed TLS request that omits all customer headers must return the
+missing-headers `InvalidRequest`. The otherwise-valid signed request
+with the matching key, sent over a plain HTTP listener, must instead
+return the secure-transport `InvalidArgument`. Each rejection uses a
+separate cohort and verifies that no command, session, part, reservation,
+or physical payload was created. The fixture does not change production
+selection or cover multipart completion.
+
+All 44 focused retained UploadPart tests passed (Nextest
+`223a28cd-ebb2-414b-b86d-b1605818a27f`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed two-segment UploadPart retries a lost acknowledgement
+
+After the first segment's acknowledgement batch succeeds, the isolated
+storage server drops the reply on the authenticated connection. The signed
+HTTP request must complete with the correct ETag and CRC32C response.
+The acknowledgement response binds the exact request digest: the first
+and second replies must agree, and the tail's reply must be distinct.
+At the retry there must still be one allocation, exactly one set of
+shard writes, and no append installation. Across both segments the
+fixture requires two allocations, two sets of shard writes, and two
+append installations. All replicas must publish the exact retained
+history and manifest, with intact files and acknowledgements. Production
+selection is unchanged.
+
+An independent request loses the second segment's acknowledgement after
+reopening its parked UploadPart. The first reply must be distinct from
+the matching second and third replies. Both cases count successful
+publication markers, replica applications, and slot retirements before
+the retry, so repeating already confirmed metadata work cannot pass.
+The entire request must publish exactly the introduction, two appends,
+and EOF once across the original cohort.
+
+All 46 focused retained UploadPart tests passed (Nextest
+`5617e434-81de-4787-84fa-12eea2a96914`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed UploadPart stops after first acknowledgement retries exhaust
+
+The signed socket loses the first successful shard acknowledgement reply
+and both bounded exact retries. The fixture checks all three request-bound
+reply identities agree, with one allocation and one set of shard writes,
+and no append preparation, pending installation, or EOF command.
+The request returns the fixture-only error and retains exhausted staging
+evidence, not a parked or abortable body.
+
+Every replica retains only the exact introduction and live empty session;
+only the primary allocator has advanced. No part, pending slot or indexes,
+or reservation may remain. The isolated storage inspection derives the
+expected data and parity bytes from the ciphertext retained by the sender
+and compares every placed file and acknowledgement. Durable acknowledgements
+do not upgrade the sender's unconfirmed stage. Production selection is unchanged.
+
+All 47 focused retained UploadPart tests passed (Nextest
+`54a5c211-26b8-4bd6-96d5-e91d52e0472a`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed UploadPart preserves the confirmed first append on tail ACK exhaustion
+
+The signed socket now also drops all three successful acknowledgement
+replies for a later append. The first append has already applied and
+retired across the cohort; the tail stops in staging with its exact
+allocation and ciphertext. The worker returns the fixture-only recovery
+error without ever reconstituting a parked or abortable body.
+
+The cohort checks the identical retry digest and exact RPC counts, no
+tail append preparation or EOF, and the exact applied introduction and
+first append on all replicas. The first manifest and files remain
+intact, only the primary's allocator advances for the tail, and all
+tail files and acknowledgements match the detached ciphertext. There
+is no pending command, published part, or remaining reservation.
+Production selection is unchanged.
+
+All 48 focused retained UploadPart tests passed (Nextest
+`b906eb02-6d80-45ad-b7e8-79a5e22607d4`). The full suite was not run.
+
+#### Signed UploadPart stops after losing the tail installation reply
+
+After the first append is confirmed, drop the successful installation
+reply for the second append. The fixture distinguishes this from ACK
+exhaustion: both batches are acknowledged, and the recovery holder
+reports unconfirmed installation with an exact command identity.
+No further append, publication, apply, or EOF RPC may occur.
+
+The primary keeps the unmarked tail slot and its indexes; its ID and
+SHA-256 match the detached recovery evidence. All replicas retain only
+the applied introduction and first append. Both segments' placed files
+and acknowledgements match durable integrity evidence, with no part or
+reservation published. No parked body or abort authority is returned.
+Production selection and error mapping remain unchanged.
+
+All 49 focused retained UploadPart tests passed (Nextest
+`bd4319b4-e4e0-46f0-9758-df3a5cfe2a3a`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Signed UploadPart stops after losing the tail publication-marker reply
+
+The isolated primary installs the tail and durably marks publication
+started, then drops that marker's reply. The sender observes the marker
+as unconfirmed and application as unattempted on every member. The
+marker confirmation's ID and SHA-256 match the retained recovery
+evidence and the primary's marked slot. Replica prefixes stay at the
+first append, both segments' files and acknowledgement rows remain
+intact. No further append, apply, or EOF response is observed, and HTTP
+does not receive a parked session for abort. Production selection and
+error mapping are unchanged.
+
+All 50 focused retained UploadPart tests passed (Nextest
+`5f558fbf-860e-46a9-a98c-80aefacaa11c`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Signed UploadPart stops after losing all tail witness-apply replies
+
+The witness applies the second append, but the fixture drops its reply and
+both bounded retry replies. All three confirmations must match exactly.
+The sender retains the matching command digest and observes a confirmed
+publication marker, unconfirmed witness application, and no attempt on the
+other members. The witness alone has both staged segments and the exact
+applied tail log entry; the other members still have only the first segment.
+The primary keeps the matching marked tail slot. Both segments' files and
+acknowledgements remain intact, and no part is published or abort handed
+back to HTTP. Production selection and error mapping are unchanged.
+
+All 51 focused retained UploadPart tests passed (Nextest
+`17f90706-3c30-4e5a-b2f6-1d589b02aa52`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Signed UploadPart stops after losing the tail primary-apply reply
+
+The witness confirms application of the second append, then the primary
+applies the same command and loses its response. The sender retains that
+exact command with witness application confirmed, primary application
+unconfirmed, and no application attempt on the remaining member. The
+witness and primary both retain the second segment and its exact applied
+command; the remaining member stays at the first append. The primary's
+matching applied pending slot remains installed. Both segments' shard
+files and acknowledgements survive, with no part publication or HTTP
+abort handoff. Production selection and error mapping are unchanged.
+
+All 52 focused retained UploadPart tests passed (Nextest
+`8d764dbf-20fd-4b76-b2fe-dc67eb0abd93`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Signed UploadPart stops after losing the tail retirement reply
+
+All members apply the exact second append before retirement. The fixture
+checks that the retirement request targets the exact marked, applied slot,
+then drops the successful retirement reply. The sender retains the same
+command with retirement unconfirmed. Every member has both staged
+segments and the applied tail command, and the primary's slot is absent.
+Both segments' files and acknowledgements survive. The request does not
+start EOF or hand a session back to HTTP for abort. Production selection
+and error mapping are unchanged.
+
+All 53 focused retained UploadPart tests passed (Nextest
+`b0e0557f-c95e-417e-899c-fa3fd82290e0`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Signed UploadPart stops after losing the two-segment EOF installation reply
+
+Both appends finish before the terminal command is installed. The
+primary loses the successful installation reply. Only the primary
+holds the exact unmarked EOF slot and finalization reservation; its
+ordered manifest must match both staged segments and their combined
+size and CRC. Every member retains the same introduction and both
+append commands, the live session, and the exact staged manifest.
+Both segments' files and acknowledgements survive. No part is
+published and the request does not fall back to abort. Production
+selection and error mapping are unchanged.
+
+All 54 focused retained UploadPart tests passed (Nextest
+`ee756433-127a-4712-9b00-cd642241494c`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Signed UploadPart stops after losing the two-segment EOF publication-marker reply
+
+The fault leaves both append markers alone and drops only the successful
+terminal marker reply at command position four. Its exact command digest
+matches the retained recovery evidence and the primary's marked slot.
+The sender observes the marker as unconfirmed and application as unattempted
+on every member. The primary retains the finalization reservation and exact
+two-segment terminal manifest. Every replica still has both confirmed appends
+and neither segment's files or acknowledgements are lost. The request stops
+without publishing a part or falling back to abort. Production selection and
+error mapping are unchanged.
+
+All 55 focused retained UploadPart tests passed (Nextest
+`af347131-d05a-40a6-93ae-342e0494d604`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Signed UploadPart stops after losing all two-segment EOF witness-apply replies
+
+The witness applies the terminal command at position four and loses its
+successful reply and both exact retry replies. Each confirmation identifies
+the same command and applied state. The sender observes the marker as
+confirmed, witness apply as unconfirmed, and no apply attempt on the other
+members. The witness alone publishes the exact two-segment part and removes
+its staged session and rows. Its applied history shares the same three-command
+prefix as the other members, which still retain both staged segments.
+The primary keeps the exact marked terminal slot and finalization
+reservation. Both segments' files and acknowledgements survive; there
+is no successful HTTP response or abort handoff. Production selection and
+error mapping are unchanged.
+
+All 56 focused retained UploadPart tests passed (Nextest
+`d57f0d7c-1d9a-44f6-b495-9b996de07564`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Signed UploadPart covers the remaining two-segment EOF reply losses
+
+- **Primary apply:** the witness and primary publish the exact same part;
+  the third member keeps both staged segments. The sender confirms only
+  witness apply, while the primary keeps the applied slot and exact proof.
+- **Reservation release:** all members publish the exact terminal command.
+  The proof is durably gone, but the initial reply and two exact retries
+  are lost. The sender retains unconfirmed release, and the applied slot
+  remains on the primary.
+- **Slot retirement:** after confirmed proof release, the primary removes
+  the exact applied slot and loses the reply. All members retain the
+  published part without a slot or proof; the sender records retirement
+  as unconfirmed and retains the exact recovery identity.
+- **Section release:** the primary confirms retirement, then loses only
+  the acknowledgement that releases the held section. The sender observes
+  transport closure as a diagnostic; the signed client still receives
+  HTTP 200 with the expected ETag, CRC32C and SSE-S3 headers.
+
+All four cases preserve both segments' shard and acknowledgement evidence.
+The stopped cases do not hand off to a legacy abort. This completes the
+planned two-segment reply-loss matrix for the signed fixture, not production
+selection or recovery dispatch.
+
+All 60 focused retained UploadPart tests passed (Nextest
+`e700a1bd-3129-44ad-a7fa-47eda6b7c25c`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full
+workspace suite was not rerun for this test-only slice.
+
+#### Production UploadPart recovery wiring: first historical terminal case
+
+The internal driver reads the complete pending command from the admitted
+historical primary, binds its ID, CRC64 and SHA-256 to the admitted recovery
+report, and uses the existing complete publication and replica-apply
+protocol. This first slice accepts a non-replacing UploadPart finalizer on
+an all-remote cohort. It confirms the finalization reservation release
+before retiring the exact slot. It closes the object-primary section
+before the independent bucket-PG RPC, then reopens under the same cutoff
+and revalidates the exact slot and terminal custody. This also works when
+one node serves both PGs through a serial Unix listener. An
+observed section-release failure after confirmed retirement is a
+diagnostic, not a reason to replay.
+
+The attempt acquires no replacement reservation, never restages or deletes
+payload, and grants no abort authority. An absent pending slot is not taken
+as proof of completion. The follow-up below adds exact absent-slot
+reconciliation. Runtime-map dispatch of complete commands, live request
+selection, and recovery of introduction, append and replacing finalization
+remain separate pieces. Checkpoint transfer is not an activation prerequisite.
+
+The Unix/TLS recovery canary publishes the exact two-segment part, releases
+only the selected historical proof, and preserves the independent proof and
+the replacement primary's rows. A lost release reply leaves the applied
+slot available for the next bounded attempt. A mismatched report digest and
+a valid replacement command both stop without mutation. All 10 selected
+recovery and retirement tests passed (Nextest
+`c230d714-5eb7-4f9e-bb74-499219b70b93`). Formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks passed. The full suite was
+not run.
+
+#### Reconcile an absent reported UploadPart finalization slot
+
+Missing pending data is not completion evidence. Read exactly the reported
+position on the historical primary, require an applied non-replacing
+UploadPart finalizer matching the report's ID, CRC64 and SHA-256, and
+independently confirm the exact applied hash link on the whole admitted
+cohort. Do not issue a new marker or apply RPC. Reconfirm release of the
+command's exact reservation and replay only the existing exact retirement
+check; its primary transaction rejects a crossed slot, orphaned side
+indexes, or missing retained custody. A missing or compacted-away primary
+command, an abandoned entry, or missing replica evidence returns an error.
+The live dispatcher and production request selector remain unchanged.
+
+The regression loses the successful retirement reply, then reconfirms
+without a new marker, application or durable mutation. It rejects an
+unapplied absent slot and a replica without exact evidence, without
+dispatching terminal effects. All 11 selected recovery and retirement
+tests passed (Nextest `7a7bec00-fb22-443a-9e6f-7a04d5649351`).
+Formatting, strict Clippy, storage boundary, feature-graph, and diff
+checks passed. The full suite was not run.
+
+#### Route reported UploadPart recovery through the runtime-map worker
+
+The worker chooses its recovery grammar at startup, not in response to a
+decoder error or missing slot. The retained branch rechecks the exact
+control-plane task against a fresh full map. This initial slice required a
+historical Peering report from the original primary. It keeps that report in the
+admitted projection, selects only the exact remote historical cohort, and
+uses a bounded, PG-targeted recovery attempt. The map is not published as the
+frontend's current map. The retained branch never queues the legacy outage
+fallback or downgrades a failed complete-command inspection to legacy.
+The legacy reconstructed PG view has no issuance time, and the fresh
+single-PG view lacks the full placement topology and historical bucket
+route needed for reservation release. Retained recovery therefore fails
+closed if the authority cannot supply a fresh full map; more targeted
+discovery under an unrelated map failure remains a separate liveness concern.
+
+Existing production startup still chooses legacy recovery. The retained
+branch is an internal integration point for coordinated storage-node
+grammar and request selection; this does not enable retained UploadPart
+on a live request or infer grammar from storage contents.
+
+The runtime-map regression rejects a changed reporting node before
+mutation, converges an exact report, preserves the replacement bucket
+primary's reservations, and leaves the frontend map pointer unchanged.
+All 160 selected storage recovery and runtime-map tests passed (Nextest
+`529c60fb-ca1d-4d05-8667-49db9fc54ac0`). The full suite was not run.
+
+#### Recover retained UploadPart introduction and append through the worker
+
+Historical reported recovery also accepts a described UploadPart
+introduction or append whose descriptor binds to the exact command and
+topology. Retirement of introduction requires release of its exact
+creation proof. Append carries no command proof, so it releases no
+reservation. In both cases recovery retains the live session, generation
+and materialized windows; it neither resumes request-body intake nor
+grants abort authority. A lost retirement reply follows the existing
+all-member applied-evidence check and revalidates retained custody.
+Described streamed PUT, ordinary legacy appends, part replacement and
+source-bound cleanup did not enter that slice. The production
+grammar and request selector remain unchanged.
+
+The runtime-map regression loses each successful retirement reply,
+reconfirms the exact command, and compares the retained state across
+both members. It preserves the independent and replacement-route proofs.
+The crossed streamed-PUT introduction and append cases reject before
+publication. All 14 selected tests passed (Nextest
+`a60775cf-75dd-42a3-a6d2-2958a42e8e64`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Recover retained UploadPart replacement through the worker
+
+Reported historical recovery now also accepts the ordinary complete
+replacement finalizer classified by the existing terminal-work rules.
+Its successor generation and exact finalization proof must be valid
+before publication; the primary trials the command against the live
+and displaced owners before marking publication. The replica apply
+transaction publishes the new part and turns the old owner into
+`Retiring(PublishedUnreferenced)`, clearing its live references but
+preserving its exact windows and resource obligations. Retirement checks
+both owners again; this driver neither claims nor deletes displaced
+payload.
+
+The recovery canary covers nonempty and empty displaced parts and loses
+the successful retirement response in both cases. Reconciliation
+preserves both retained owners without further mutation. A malformed
+replacement with a non-advancing generation still fails before the
+marker. Production grammar and request selection remain unchanged.
+
+All 14 selected recovery and replacement-retirement tests passed
+(Nextest `458b6852-f213-4a2b-879c-311ad492842a`). Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+The full suite was not run.
+
+#### Recover reported UploadPart without an epoch transition
+
+The retained worker can now handle a same-epoch report on an Active object
+PG. It checks the report against the fresh full map, then captures the
+current all-remote acting set under that map's finite admission cutoff.
+The report must come from the Active primary and bind the command position,
+CRC64 and complete-command SHA-256. This distinct recovery route cannot
+be used to start fresh staging, and does not use the legacy current-map
+fallback. Historical Peering recovery keeps its existing admitted cohort.
+
+The Unix/TLS append canary checks a crossed SHA-256 before publication,
+then loses the reply after the exact command's retirement. A second pass
+must prove exact application on all three members and reconfirm retirement
+without another mutation or a frontend route publication. This does not
+change production startup selection or enable retained live requests.
+
+All 164 selected recovery tests passed (Nextest
+`da24a557-312a-498d-9508-de6bc00b6c91`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Confirm same-epoch UploadPart finalization and proof release
+
+The Active-PG worker regression also covers first publication and replacing a
+published part with the bucket and object PGs both Active in the reported
+epoch. Unix and TLS alternate as the primary transport. A lost proof-release
+reply leaves the applied slot installed although the exact bucket reservation
+is gone. The worker must retry release before retirement; a deliberately lost
+retirement reply then requires independent all-member applied evidence. The
+last attempt reconfirms retirement without issuing a new publication marker
+or apply request.
+
+All three replicas agree on the published part, its segments and retained
+owner. Replacement preserves the displaced owner's windows and resource
+obligations. Release leaves independent reservations and the non-primary bucket
+stores unchanged. No live selector, protocol, or durability boundary changed.
+Ordinary retained UploadPart abort recovery remains gated; a proof-free abort
+alone does not identify the retained target.
+
+All 173 selected recovery and release tests passed (Nextest
+`677ac428-4b2d-4759-bb71-35f3939f22a8`), including the TLS family
+matrix. Formatting, strict Clippy, storage boundary, feature-graph, and
+diff checks passed. The full workspace suite was not run.
+
+#### Bind ordinary-abort pending inspection to retained custody
+
+The owning PG now classifies an ordinary pending abort as streamed PUT or
+UploadPart in the same read snapshot that authenticates the complete command,
+indexes and terminal disposition. A not-yet-applied slot uses the live
+closure validator, including the exact session target, generation fence and
+selected manifest. An applied slot uses retirement validation, including
+absence of live responsibility and the exact closed windows. An abandoned
+slot does not qualify. Empty manifests still require the retained owner and
+its unused window.
+
+This replaces the weaker target/proof-shape check in local mixed and remote
+stream-introduction contender admission. Ordinary pending inspection still
+returns diagnostic evidence when custody cannot be established. It does not
+transport a target assertion or grant publication, slot removal or physical
+cleanup authority. Background reported UploadPart abort recovery remains
+gated until it can carry this exact receiver-derived validation and handle
+the already-retired slot case. No wire or startup selection changes.
+
+The existing 21 abort tests passed in the initial matrix. The corrected
+12-test selection passed (Nextest `e109e5f4-99b4-4099-b8f8-f6a65faf8ae3`),
+including an independent live-cursor fault and a resurrected generation
+reservation after apply. Both faults leave ordinary pending inspection
+readable but deny contender admission without mutation. The selection also
+pins proof-free PUT rejection and remote PUT abort custody. Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+The full suite was not run.
+
+#### Recover ordinary UploadPart aborts while the exact slot remains
+
+The candidate reported worker now asks the admitted primary to confirm
+ordinary UploadPart owner custody for the exact pending command SHA-256
+before publishing a proof-free abort. The bounded read checks the receiver's
+route, topology and primary role, with the exact report also required
+for historical admission. The response binds the whole request. The worker
+still needs the admitted report and full replica cohort; the read grants
+neither physical cleanup authority nor permission to retire without normal
+terminal checks.
+
+The same-epoch and historical canaries cover empty and populated UploadPart
+aborts, reject proof-free PUT aborts before mutation, and reject a crossed
+success confirmation. This initial slice did not reconcile an absent slot.
+Startup selection remains legacy. The format ledger records the new independently
+selected V1 RPC kind without replacing generic pending evidence.
+
+All 14 selected recovery, inspection, framing and authentication-role
+tests passed (Nextest `96f1b669-ac74-4e11-a8d4-07c70d8edc88`).
+Formatting, strict Clippy, storage boundary, feature-graph and diff checks
+passed. The full workspace suite was not run.
+
+#### Reconcile an ordinary UploadPart abort after slot retirement
+
+The reported worker's absent-slot path now accepts the exact applied ordinary
+abort as a candidate for terminal verification, not as proof of completion.
+It checks the report's command identity and requires independent matching
+applied hashes from every member before sending the existing retirement RPC.
+The admitted primary then rechecks the closed owner and selected windows in
+the retirement transaction. For a proof-free ordinary abort, that validator
+requires an UploadPart owner with its retained creation obligation and no
+remaining live session, segments or generation reservation. It also rejects
+orphaned slot indexes. No pending-only inspection, publication marker,
+replica apply, proof release or physical cleanup is sent on this path.
+
+The same-epoch and historical tests lose the retirement reply after the slot
+is removed, then prove reconciliation leaves the prefix and cleanup owner
+unchanged. A resurrected generation reservation denies retirement; missing
+applied evidence from the last replica denies even the retirement RPC.
+No wire, durable format or production startup selection changed.
+
+All 21 selected recovery, inspection and abort retirement tests passed
+(Nextest `1b5db60c-9adf-44d0-8bb8-284df22a7e76`). Formatting, strict
+Clippy, storage boundary, feature-graph and diff checks passed. The full
+workspace suite was not run.
+
+#### Recover the installed source-bound UploadPart cleanup
+
+The reported worker can finish a pending source-bound cleanup of an already
+abandoned UploadPart finalizer. The pending snapshot and publication trial
+still authenticate the exact abandoned source and cleanup. If the cleanup
+already applied, confirming its marker now revalidates the retained owner
+and exact finalizer obligation; an applied receipt alone cannot authorize
+another release attempt. Fresh apply transfers custody transactionally as
+before. The worker requires the complete cohort, closes the object-primary
+section before releasing the source proof on its bucket route, then reopens
+within the original cutoff to retire the cleanup slot.
+
+The recovery canaries cover empty and populated unpublished payloads on
+Unix/TLS, a lost finalizer-release reply, and rejection of damaged owner
+custody before the release retry. Only the source proof is released; the
+independent reservation, replacement bucket route and cleanup windows are
+preserved. This initial slice did not reconcile absent source-bound slots or
+initiate a new abandonment follow-up. No wire, durable
+format or production selection changes.
+
+All 21 selected recovery, source-bound publication and paired retirement
+tests passed (Nextest `46c9ceb2-b94a-4f8b-8dce-1d980a709fd9`).
+Formatting, strict Clippy, storage boundary, feature-graph and diff checks
+passed. The full workspace suite was not run.
+
+#### Reconcile retired source-bound UploadPart cleanup
+
+After recovering the exact applied cleanup bytes, the worker first requires
+matching applied hashes from every admitted member. The reporting primary
+then checks the exact Applied identity, absence of the slot and all its
+indexes, and authenticated source plus finalizer custody in a held-section
+read snapshot. The receiver checks the admission cutoff again before replying.
+The read has a separate authenticated message kind and reuses the retirement
+body encodings; it cannot run slot removal. The worker verifies the response
+identity and confirms that the primary section has ended before retrying the
+idempotent proof release and exact retirement. No new marker, apply, or
+physical deletion is issued.
+
+The Unix/TLS canary loses the retirement reply after the slot is removed,
+then rejects a damaged closed owner before release. It reconfirms with intact
+custody and no durable mutation. An applied cleanup whose slot is still
+installed cannot obtain the absent-slot confirmation. No durable format or
+production startup selection changed.
+
+All 18 selected recovery, retirement, framing and authentication-role tests
+passed (Nextest `b8952820-2ce4-47f9-bd7c-d191f77f64f9`). Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+The full workspace suite was not run.
+
+#### Reconstruct the reported abandoned finalizer handoff
+
+Before publishing an unstarted reported UploadPart finalizer, the candidate
+worker checks the complete admitted cohort for the exact command's tombstone.
+All-negative evidence allows the normal publication path; all-positive evidence
+transfers the original holder into the abandonment handoff. Mixed evidence
+fails closed, including a replica tombstone without a primary tombstone.
+Neither a missing tombstone nor an incomplete report grants permission to
+record abandonment. Publication-started slots do not enter this path.
+
+The source slot and reservation remain durable owners. This initial slice
+reported that installation was gated rather than falling back to
+publication, removing the source slot, or releasing the proof. This step
+does not authorize deriving a successor on the report-bound route; the
+same-epoch successor and cross-epoch transfer need their own admitted
+installation paths. The Unix/TLS test covers same-epoch and historical
+reports, a missing member tombstone, and read-only all-member handoff.
+No wire, format or startup selection changes.
+
+All 20 selected reported recovery, tombstone RPC and historical handoff
+tests passed (Nextest `7b3f73b3-ac0e-4bb3-bafa-1c411a23706c`). Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+The full workspace suite was not run.
+
+Review correction: the first version skipped replica inspection when the
+primary reported no tombstone. The same-epoch and historical canaries now
+start with a replica-only tombstone and require a probe on every member,
+zero publication markers, and unchanged durable state. They then verify
+incomplete and complete abandonment against the same cohort.
+All 20 selected tests passed again (Nextest
+`7be43296-90ed-4f7f-8806-89724e6b5aa5`); strict Clippy, formatting,
+storage boundary, feature-graph and diff checks passed.
+
+#### Install the reported same-epoch abandonment successor
+
+A confirmed all-member abandonment handoff from the reported Active primary
+can now use the existing paired remote preparation and installation protocol.
+The narrow reported path consumes the source holder and exposes no successor
+command or refreshed route. The receiver retains the preparation on the
+exact held session and atomically replaces the original source slot and
+indexes with its source-bearing cleanup successor under the captured cutoff.
+Historical report admission and other current-route staging operations do
+not enter this path.
+
+Installation is progress, not terminal recovery: the worker does not publish
+the successor, release the finalizer proof, or increment its retired count.
+Instead the successor's own fresh report is required to resume processing.
+The canaries cover confirmed installation and loss of its authenticated
+reply, verify the exact retained source and unchanged materialized state,
+and reject using the old report on the installed successor. No wire, durable
+format or production selection changes.
+
+All 16 selected recovery, remote installation and paired retirement tests
+passed (Nextest `3f9ca21d-05d9-4457-bae7-3e556207c461`). Formatting, strict
+Clippy, storage boundary, feature-graph and diff checks passed. The full
+workspace suite was not run.
+
+#### Close the same-epoch successor report handoff
+
+The lost-installation-reply canary now continues through the storage nodes'
+normal heartbeat construction and control-plane discovery. The new report
+must identify the exact installed cleanup, including its complete-command
+SHA-256, without changing the epoch. The old report is rejected both before
+and after that discovery change. Recovery using the new report publishes once,
+applies once on every admitted member, releases only the source finalizer's
+reservation, and retires the slot and indexes. It never prepares or installs
+another successor, writes a tombstone, or deletes shards.
+
+All members preserve the same closed owner and its physical windows; the
+unrelated bucket reservations are untouched. The lost-reply case stages a
+real provisionally encrypted part and records its EC shards and matching
+integrity witness. It compares every placed file byte-for-byte and every
+acknowledgement row field-for-field, both after installation and after
+successor recovery. A subsequent heartbeat stops advertising recovery work.
+This is end-to-end evidence for the same-epoch candidate path, not activation
+or a new historical installation path.
+
+The same real-payload canary first loses the authenticated preparation reply
+after the primary parks the preparation. That attempt must leave the original
+slot, indexes, owner, proof, files and acknowledgement rows unchanged, with no
+installation or publication. Recovery retries under the same report with a
+fresh section, rechecks every member's tombstone, and reaches exactly one
+installation. This separates lost preparation (the original report still owns
+recovery) from lost installation (only the successor's new report can resume).
+
+Historical-source recovery remains read-only at this handoff. The old report
+authorizes only the source and old acting set; it cannot authorize an
+installation on the destination route. Before opening that gate, the protocol
+must bind separately admitted destination authority and keep exact durable
+source/proof custody across an epoch change until acceptance is confirmed.
+Neither the same-epoch retry nor checkpoint transport supplies that authority.
+
+All 171 selected UploadPart recovery, command recovery, paired-retirement,
+and staging epoch-reset tests passed (Nextest
+`1b967e45-0d32-4f5d-bbc9-73f41efa9be3`). Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed. The
+full workspace suite was not run.
+
+After adding preparation-reply loss, all 169 selected recovery and
+paired-retirement tests passed (Nextest
+`aafd6329-7620-4c25-a3d2-cea99291d9a9`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed again.
+
+#### Cross-epoch abandonment: pin the source before moving custody
+
+The existing replica apply component can authenticate a historical source
+tombstone and apply a cleanup at a new epoch's first position. The missing
+step is admission and durable installation, not epoch-relative ordering.
+Normal Peering completion rejects an outstanding recovery report, and
+matching-state epoch initialization rejects an occupied pending slot. A
+handoff cannot wait for ordinary Active admission with the source still
+pending, nor clear the source to make ordinary initialization succeed.
+
+Start with the exact old tip: embedded and remote preparation, and fresh
+replacement under write serialization, require the authenticated unstarted
+source slot and its linked abandoned receipt to match the stored prefix's
+epoch, index and log hash. Merely finding the source somewhere in the
+retained history does not qualify. The sender also rejects a preparation
+whose reported prefix advances past the source. This evidence does not
+grant a destination effect. No format or production-selection changes.
+
+For the next integration, use a dedicated Peering transition, initially
+only for an unchanged, fully reachable cohort on matching old state.
+Bind the destination epoch, primary and cohort independently of the
+source report, with a finite admission cutoff. The historical report and
+all-member linked tombstones identify the source, not the new writer.
+Revalidate the source slot, old prefix (including the state digest), and
+current destination admission at the effect boundary. The primary's
+epoch reset and replacement of the slot and indexes must be a single
+transaction carrying the complete source and its proof, not an ordinary
+slot retirement followed by a fresh installation.
+
+Before enabling that mutation, extend recovery discovery to identify the
+exact bridge after restart or a lost reply. Partial cohort advancement
+must stay fenced in Peering and recover the same successor, without
+letting a generic epoch reset, a stale report, or an unrelated new command
+consume the source. Only after exact destination convergence may the
+worker release the historical proof and retire the successor. Different
+destination cohorts remain gated pending a separately certified custody
+transfer; checkpoint transport is not a dependency of this same-cohort
+slice. Do not renew the source's physical-write window. The bounded Peering
+attempt cannot outlive either its admitted route or its captured work cutoff.
+The first end-to-end canaries must interrupt the transition before commit,
+lose its success reply after commit, and restart with a partly advanced
+cohort. Assert exact old slot/proof preservation or exact successor custody
+at every stop, no second successor under stale authority, and no changes to
+shard bytes or acknowledgement rows. This adds no successful-write fsync.
+
+Embedded and receiver regressions keep the original tombstone readable while
+independently advancing the prefix or corrupting its stored hash. Both
+must reject preparation without writes. Fresh installation still reports
+a log conflict if the prefix changes after preparation. All 250 selected
+abandonment, handoff and UploadPart recovery tests passed (Nextest
+`81433384-aec0-4e72-8e0d-25d656fde718`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: nominate the Peering destination
+
+The read-only authority-side nomination now requires the exact outstanding
+historical report (including complete-command SHA-256), an unchanged Peering
+cohort, and the original slot owner independently selected by the control
+plane's Peering primary rule. It does not use the projected route's first
+member as a serving authorization. All members must have current leases and
+observations of the same old log epoch, index, hash and state digest, with the
+pending source reported only by the original primary. An outstanding transfer,
+placement change or previous-primary lease fence prevents nomination.
+
+The opaque view binds the authority snapshot and exact processes. A later
+check inside the owning authority rejects a changed authority incarnation,
+topology, epoch, member process, report or prefix; lease renewal does not
+extend the original earliest-member deadline. The view is not a transferable
+certificate. Heartbeats show matching advertised state, not durable tombstones
+or permission to reset any SQLite store. No new RPC,
+format, Peering state transition or production selection is enabled yet.
+The next receiver step must independently authenticate the matching durable
+tip and exact source tombstone, and bind that check to a recoverable
+Peering transition before the first mutation.
+
+The historical recovery canary nominates from real storage-node heartbeats
+after all members record the tombstone, and sees no store mutation. The
+authority tests independently pin exact-report binding, cohort and prefix
+agreement, previous-process fencing, non-first primary preference, and the
+earliest lease bound across renewal. All 171 selected admission and recovery
+tests passed (Nextest `c2166c1a-065b-49f8-b7ac-a10b672a184e`). Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed. The
+full workspace suite was not run.
+
+#### Cross-epoch abandonment: verify durable source state on each member
+
+Add the store-local preflight for the future Peering receiver. It checks
+the nominated member, PG, exact source SHA-256/CRC64 and finalizer kind,
+then verifies the historical prefix and recomputes the canonical state
+digest in a single read-only SQLite snapshot. The exact terminal row or
+compacted receipt must authenticate the original tombstone at the verified
+tip, including its predecessor hash when the checkpoint is already at the
+tip. A retained tombstone must also record the settled state digest in both
+its pre- and post-state fields: abandonment is a materialized-state no-op,
+and the log hash does not cover those fields. On the original primary the
+exact unstarted slot, its scope and side indexes must still exist; on
+replicas the slot and all side indexes must be absent.
+
+Prefix validation uses the existing entry, row, byte and deadline limits
+under the earlier of the nomination cutoff and the supplied work deadline.
+The exact tip check does not re-run an unbounded historical suffix scan.
+This path never seeds a prefix cache, changes a row, grants a mutation
+permit, or adds a new RPC. The next step is to carry this check through
+the authenticated Peering receiver and define restart discovery for a
+partially installed transition. The future installer must revalidate the
+exact source and state under its own serialized transaction; a previous
+successful preflight is not sufficient for mutation.
+
+The historical cohort canary confirms all three durable stores and checks
+rejection without effects for a started source slot, materialized-state
+drift, a broken predecessor link at the checkpoint tip, and a crossed
+compacted receipt digest. It independently corrupts or clears each retained
+tombstone digest under an intact checkpoint and matching local prefix.
+It also interrupts validation at an entry-budget limit and after the
+deadline. All 181 selected tests passed (Nextest
+`7eed36e4-f104-48b4-95bf-d0f5df37d32f`). Formatting, strict Clippy, storage
+boundary, feature-graph and diff checks passed. The full suite was not run.
+
+#### Cross-epoch abandonment: authenticate the read-only receiver
+
+The candidate Unix/TLS receiver admits a separate frontend-authenticated
+inspection kind. It matches the exact reported source against its installed
+historical Active route and requires the unchanged cohort to still be Peering
+at the requested current epoch, without a transfer destination. It checks
+member identity, topology, source position, CRC64 and complete-command SHA-256,
+then intersects the finite receiver route lease, original wire cutoff and
+receiver work deadline. It takes fresh local PG serialization and pins the
+closed read scope to that store and request; an unrelated held section is not
+reused.
+
+The store performs the same bounded durable validation as the owner-local
+preflight. After snapshot teardown, the receiver rechecks the cutoff before
+returning confirmation bound to the complete request. This proves only that
+this member's durable old state agrees with the requested prefix and exact
+source. It does not certify the sender's control-plane nomination, create an
+effect permit, reset any store or change background recovery selection. Next
+bind an owning nominated sender to these inspections, then define durable
+discovery and transaction admission for partially installed transitions.
+
+The historical cohort canary exercises the authenticated inspection on Unix
+and TLS across the real retained finalizer's three members. It rejects
+crossed source bytes and a crossed prefix state digest, with no durable
+changes. Frozen V37/V1 framing and the frontend-only role inventory are
+verified in the same selection. All 39 selected tests passed (Nextest
+`b60d72fb-2a4f-460e-b1c3-abbbcd99090c`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite was
+not run.
+
+#### Cross-epoch abandonment: own the nominated inspection attempt
+
+The sender consumes the all-member abandonment holder only after matching
+the exact inspected UploadPart finalizer to a separate authority nomination
+for the same authenticated runtime map. It captures the exact remote cohort
+from that route, not a caller-supplied set. The original route/work deadline
+and conservatively bound earliest nomination lease cap the attempt. Request
+bytes are generated one member at a time from the retained source, prefix
+and immutable cutoff.
+
+Each pass revalidates the nomination against the owning authority's current
+snapshot. It checks the exact authenticated reply per member, stops at the
+first error, and keeps earlier confirmations with the original source.
+Within the same bounded attempt a retry contacts only unconfirmed members.
+A successful pass is read evidence, not a new source holder or installation
+permit; it cannot release a reservation, retire a slot, or reset an epoch.
+Runtime startup and the production recovery worker do not select it yet.
+The next step is a durable Peering transition identity and restart discovery
+before either the original slot or a replica prefix can change.
+
+The real cohort canary rejects a foreign authority snapshot before any
+inspection RPC. It then loses the middle member's authenticated reply,
+stops before the third member, and on retry dispatches only the two
+unconfirmed reads. A completed pass does not dispatch again and every
+durable snapshot is unchanged. API probes exercise the consuming preflight
+but reject extracting the source or installing from it. All 173 selected
+tests passed (Nextest `4927dbc8-e0ea-4959-8328-bf4bcc6e28f4`), along with
+formatting, strict Clippy, storage boundary, feature-graph and diff checks.
+The full workspace suite was not run.
+
+#### Cross-epoch abandonment: discover retained primary custody after restart
+
+The complete pending carrier can represent the durable bridge without a
+second journal: its destination command identifies the successor and its
+mandatory source field retains the exact abandoned finalizer. Add a
+primary-local read-only classifier for that carrier. Given the original
+report and expected later epoch, it distinguishes the unstarted old source
+at its abandoned tip from an exact successor at destination index one.
+Successor observations distinguish installed, publication-started and
+applied. They require verified scope/indexes, the exact historical source
+identity, the matching destination prefix, and the appropriate retained
+manifest or closed owner and finalizer proof. The classifier validates the
+retained prefix and recomputes its canonical materialized-state digest in
+the same read snapshot; prior startup validation is not a substitute. An
+empty slot (without orphaned indexes) supplies no terminal evidence.
+
+This reads the existing complete carriers; no new durable format, restart
+write, heartbeat change or mutating dispatch is selected here. The fixtures
+construct the pre- and post-installation states separately and reopen the
+store through complete recovery, so they do not demonstrate atomic reset and
+replacement. Next connect these observations to a separately typed Peering
+recovery report/task. The historical identity must remain the recovery
+anchor, with the exact destination successor carried separately: an ordinary
+current-epoch pending report on a Peering PG does not authorize that
+successor. Bound any serving-time discovery before transport activation,
+and require independently authenticated evidence on the entire cohort before
+release or retirement. Do not clear the historical source as an
+intermediate state or infer completion from a missing slot.
+
+The reopen canary covers empty and two-segment UploadParts, an absent slot
+before and after a successor, an equal-CRC crossed source SHA-256, and an
+applied successor with its marker removed. Every classifier call is
+non-mutating. Independent prefix-digest and materialized-state faults must
+fail for installed, publication-started and applied successors without
+changing the stored log position or hash. All 173 selected recovery and
+Peering tests passed (Nextest
+`f112ffe8-0d9c-43fc-8ec8-ec78c99a62f0`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite was
+not run.
+
+#### Cross-epoch abandonment: qualify a separate Peering successor report
+
+The store now mints a read-only successor report from the validated restart
+snapshot. It carries the PG, the original reporting primary and historical
+command identity, the distinct destination command identity (both include
+CRC64 and SHA-256), the validated destination prefix, and the installed,
+publication-started, or applied phase. A missing slot or an original source
+slot does not produce a successor report.
+
+Control-plane discovery qualifies this report against the current Peering
+epoch, exact historical report, unchanged acting set, selected primary and
+its lease, transition fences, and the primary's observed destination prefix.
+Other members can still be at the historical prefix. This produces an
+advisory recovery task, not evidence of all-member convergence or authority to
+publish, release, retire, or reset an epoch. The ordinary pending recovery
+listing still names the historical source, never the Peering successor.
+
+The reopen canary checks both identities, the prefix and the phase in the
+minted report. The authority canary accepts a witness still at the source
+prefix but rejects a crossed source SHA-256, a changed cohort, an expired
+primary lease, a crossed destination prefix, and a successor substituted for
+the ordinary pending report. All 174 selected tests passed (Nextest
+`b3ed5865-d890-4a30-bbc7-b3c45893ce0e`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+No heartbeat field, wire or durable format, or live dispatcher changes here.
+The next integration must carry the two identities distinctly through the
+authenticated reporting path and bound serving-time restart inspection.
+Revalidate the primary and exact cohort evidence before enabling any recovery
+effects; do not infer release or retirement from an absent slot.
+
+#### Cross-epoch abandonment: bound restart inspection before transport
+
+Restart inspection now requires a destination-epoch fence and an absolute
+local work deadline. It uses the existing foreground prefix-validation
+allowance for the pending command, terminal evidence and current canonical
+state. Charge the possible source and destination terminal catalogues by
+indexed lengths before the pending validator can walk either history or
+materialize checkpoint bytes. Check the decoded successor's exact source
+before deriving indexes, so it cannot redirect the read to an uncharged
+epoch. The opened snapshot owns both the sizing pass and the validation
+passes. Expiry or exhaustion produces no report, no durable mutation and
+no cached success.
+
+The sizing pass does not stand in for deadline checks during verification.
+Pending-index rederivation, exact terminal disposition, and both unapplied
+and applied custody checks retain the same deadline. The historical verifier
+checks it before reading each chain link and between checkpoint candidates.
+An expired read stops before the next link and returns the deadline error,
+not a generic custody-integrity error. No budget is renewed between passes.
+
+This is a conservative candidate bound, not a new PG-size limit. It can
+decline an otherwise valid history when sizing the retained catalogue or
+reading the canonical state exhausts the allowance. Do not select it on
+the serving path until the read stages are carried under authenticated
+admission, including an explicit outcome for work that cannot finish inside
+the foreground budget. No checkpoint-transfer, heartbeat or durable-format
+change is required by this slice.
+
+The restart regression exercises pending-byte exhaustion, historical-entry
+exhaustion with an empty destination prefix, and both pre-expired and
+mid-scan deadlines. The same snapshot evidence is still readable on a
+subsequent normal attempt. All 174 focused tests passed (Nextest
+`91057ba1-9a0f-4c36-87f6-1b8e159c5d7f`); formatting, strict Clippy,
+boundary, feature-graph, and diff checks passed. The full suite was not run.
+
+The second-pass regression expires on a historical link after sizing,
+independently in pending index validation, destination terminal verification,
+and unpublished and applied custody. It requires precisely that many link
+attempts and no state changes. All 336 selected tests passed (Nextest
+`ff15d5ac-436c-4b3b-8967-f75ae111b627`); formatting, strict Clippy, storage
+boundary, feature-graph and diff checks passed.
+
+#### Cross-epoch abandonment: freeze the separate restart-report carrier
+
+Keep the existing kind 205 source preflight unchanged. The candidate
+`PBRQ/PBRR` V1 payloads give the primary restart query a separate grammar:
+the request selects the reporting primary, PG, destination epoch,
+configured topology and absolute cutoff, and includes the historical
+finalizer's epoch, index, CRC64 and SHA-256. The response binds the whole
+request by SHA-256. Only a successor reply carries a destination command
+and versioned destination prefix; its position must be index one, and the
+prefix must agree with its installed, publication-started, or applied phase.
+An applied prefix must also match the successor's derived index-one hash
+from the destination epoch and PG, genesis predecessor, and command CRC64.
+Absence and original-source replies are not retirement evidence.
+
+The receiver encoder checks a positive store report against the requested
+source, PG and destination epoch. The decoder yields observations, not a
+store-minted report or control-plane recovery task. No RPC kind, dispatch,
+heartbeat, durable format or checkpoint transfer changes here. Next wire
+the request into a standalone authenticated read, bind it to primary and
+route admission on the receiver, and consume only a reply to the exact
+sent request. A digest over the request is a binding, not authentication
+or evidence that the receiver is still admitted.
+
+The frozen payload fixture covers the request and all five successful
+observations. Negative cases cover truncation, trailing bytes, wrong
+versions, crossed identities (including the same CRC64 with a different
+source SHA-256), renewed cutoffs, and phase/prefix mismatches. All 177
+selected tests passed (Nextest `421ebebb-34b6-4f58-bc98-0d69327c20ad`).
+Formatting, strict Clippy, storage boundary, feature-graph and diff checks
+passed. The full workspace suite was not run.
+
+The original applied payload had an arbitrary hash. Preserve it as
+rejection evidence and append the corrected applied specimen; the
+request and other four replies are unchanged. Encoder and decoder
+regressions reject a crossed hash, and decoding also rejects a changed
+successor CRC64 with the original hash. All 178 selected tests passed
+(Nextest `10fd265f-1ef2-4b50-ab9a-15d30298867f`); formatting, strict Clippy,
+boundary, feature-graph and diff checks passed.
+
+#### Cross-epoch abandonment: authenticated standalone restart inspection
+
+V37 kind 206 carries the existing PBRQ/PBRR V1 payloads over the
+frontend-authenticated Unix/TLS path. The receiver requires active
+route admission, a current Peering config with unchanged acting set and
+no transfer, and an exact configured historical report. The original
+reporter must also be the projected destination primary. That projection
+is not proof of authority-side Peering primary selection; the read result
+is still advisory. A process-bound map lease and the absolute sender
+cutoff bound primary-section acquisition and inspection. Expiry stops the
+read, and exhausting its foreground allowance returns ResourceExhausted
+without reporting custody. No network call is made while holding the PG.
+
+The client validates its destination and installed topology before
+sending, then decodes only a reply to its exact request within its local
+deadline. The RPC has no mutation or recovery-worker selection, and the
+normal server rejects it while the candidate selector is off. No
+checkpoint-transfer, durable-format or heartbeat change is required.
+
+Authenticated Unix and TLS tests report all five phases from a real
+retained slot and prefix without writing. The receiver rejects a crossed
+source SHA with equal CRC, crossed topology, expired cutoff, and changed
+primary projection. The Unix tests also prove that neither an
+unauthenticated candidate listener nor a disabled authenticated listener
+returns a report. The V37 frame fixture and frontend-only role inventory
+cover kind 206. All 181 selected tests passed (Nextest
+`82b53997-344c-4be4-89b9-6fc998ee1d06`); formatting, strict Clippy, boundary,
+feature-graph and diff checks passed. The full suite was not run.
+
+#### Cross-epoch abandonment: qualify authenticated restart replies
+
+Prepare the read from a control-plane snapshot that still reports the
+exact historical source, admits the original reporter under actual
+Peering selection, and agrees with the conservative receiver projection.
+Bind the request topology to the authority's PG set. Keep the selected
+endpoint and incarnation, authority snapshot, and immutable wall and
+local deadlines with the probe. The Unix/TLS client sends it only to the
+selected endpoint and returns an opaque receipt after authenticated
+response validation; a raw decoded payload cannot be qualified.
+
+The caller supplies a current authority snapshot to consume that receipt.
+Recheck the epoch, authority incarnation, topology, source, placement,
+selection, lease, and the primary process recorded in the snapshots.
+For a successor, the current primary's heartbeat must also report its
+destination prefix while still retaining the historical pending identity.
+Other members do not need to be at the destination prefix for discovery.
+The result remains advisory: neither the receipt nor the task authorizes
+installation, application, release, or retirement, and neither proves
+cohort convergence. No new format or production selection is introduced.
+
+The transport canary supplies the destination-prefix heartbeat as fixture
+input. The production heartbeat projection must still keep the historical
+source in the ordinary pending field while reporting the destination
+prefix separately; it must not advertise the successor as a normal
+Peering pending command.
+
+The Unix and TLS canaries qualify an actual applied reply and reject a
+query for a different endpoint. The authority canary rejects changed
+selection, source, prefix, process, endpoint, shortened lease, and expired
+work. All 182 selected tests passed (Nextest
+`5a7e6eee-4600-41c2-9a3d-05dbf7de4ce5`); formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: project the historical anchor in heartbeats
+
+On the authenticated complete-command candidate server, a same-epoch
+Peering pending slot is eligible for reprojection only when the installed
+config still nominates a historical report from this node for the PG.
+Keep the verified destination prefix and replace the pending observation
+with the exact historical finalizer identity only when the configured
+cohort still agrees and bounded restart inspection authenticates that
+slot as its successor. The PG lock spans the baseline observation and
+the read-only reinspection. Unnominated PGs and ordinary historical
+slots keep the existing observation; the control plane still rejects
+ordinary pending reports whose source route is Peering. In the nominated
+successor path, missing or damaged evidence fails the scan instead of
+substituting the configured report or suppressing pending state.
+A nominated PG must not emit a no-pending heartbeat if its slot is
+missing: that would replace the historical recovery report without
+evidence of authorized retirement. This holds at the historical prefix
+before reset as well as at the empty or applied destination prefix.
+Before reset, a present slot may use the ordinary heartbeat path only
+if its complete identity equals the nominated historical finalizer.
+Matching the slot position alone is insufficient.
+
+The reinspection uses the captured process-bound route lease and one
+deadline per heartbeat construction. A projected heartbeat is not
+returned if that runtime configuration was replaced in the meantime.
+The control plane still receives the existing two fields (historical
+pending identity and destination replica proof); the standalone RPC
+still supplies the exact successor SHA-256 and phase. This does not
+add a heartbeat format or allow any new recovery effects. The
+unselected and bootstrap heartbeat paths remain unchanged.
+
+The Unix/TLS canary checks the actual heartbeat with the original slot
+and with installed, publication-started and applied successors. It feeds
+the projected applied observation to authority validation and rejects a
+damaged historical tombstone without any store mutation. The managed
+bootstrap test continues to report ordinary, unnominated complete slots.
+All 292 selected tests passed (Nextest
+`1bc43a4e-8ba5-457b-8b52-1e62655f4b9f`); formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+The missing-slot regressions independently verify that the read-only
+probe reports no evidence but the heartbeat fails at both destination
+prefixes, including after removing a previously applied slot and its
+indexes. Neither inspection changes durable state. All 292 selected
+tests passed (Nextest `1d3d0b0b-d7db-4981-bd5f-b9fcaa65fe2a`); formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+
+The pre-reset extension first observes the historical source normally,
+then removes its slot while leaving the old prefix unchanged. The
+candidate heartbeat fails with the same missing-nominated-slot
+diagnostic, rather than returning an ordinary no-pending heartbeat.
+The absent-slot RPC remains advisory. All 292 selected tests passed
+(Nextest `c393d576-a8f0-4647-85c5-da08dacb0c56`); formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed.
+
+The crossed-source regression installs a canonical finalizer with the
+same old-epoch position, subject, and reservation, but different bytes.
+Its pending indexes validate and the ordinary observer can read it; the
+candidate heartbeat rejects the identity change without mutation.
+All 292 selected tests passed (Nextest
+`35cd37b0-ec12-42a6-b14f-3fb668c0fe48`); formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed.
+
+#### Cross-epoch abandonment: atomic primary installation candidate
+
+Use the same bounded source validator inside the primary's SQLite write
+transaction. A successful earlier read does not substitute for checking
+the exact old source slot, settled prefix and linked tombstone. Derive
+the sole destination index-one cleanup and all of its indexes from that
+transaction's retained owner and source, not from a caller-supplied
+command. Under the captured deadline, reset the replica prefix to
+destination genesis with the same materialized digest and replace the
+original slot in place with its complete source-bearing successor.
+The route, staging and payload indexes land in the same commit; the
+historical log and materialized custody are unchanged. No separate
+slot-removal commit or journal is involved.
+
+This installer is compiled only for owner tests. No existing read permit
+or destination nomination can reach it in a running build. The next
+integration requires separately admitted primary mutation authority,
+then the replicas' same-cohort advancement and exact restart/reply-loss
+convergence before release or retirement. Checkpoint transfer remains
+out of scope.
+
+The owner regression uses empty and two-segment UploadParts. It rejects
+a crossed old digest, injects an index write failure after the reset
+and slot update, and reopens to check the original custody survived.
+After a successful commit it ignores the immediate result and discovers
+the successor from disk at destination index one. The old-install
+attempt cannot replace it; the materialized state and historical log
+remain unchanged. All 294 selected tests passed (Nextest
+`56c7d6ab-e14a-45dd-aa7f-ac01489cb2c6`); formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: in-process primary mutation admission
+
+Add a distinct, test-only server owner for primary installation. It
+requires the current authority to revalidate the actual Peering
+nomination, including the old reported prefix and reachable original
+cohort; the local route projection is only a consistency check. It
+then binds the exact historical identity and command bytes to active
+route admission, the installed finite route lease, a fresh exclusive
+PG section, and the held store. The nomination lease and supplied
+cutoffs can only shorten the attempt. Recheck the permit before the
+reset/slot transaction effects and again before commit. The old read
+permit and its RPC cannot mint this mutation authority.
+
+This path is only an in-process candidate. No frontend request can
+carry the nomination to the receiver or ask it to mutate; a future
+transport must obtain the selection from an authenticated authority
+channel, not trust a caller-supplied projection. The test fixture
+provides the coordinator snapshot directly and does not certify
+remote process incarnation or all-member durable verification.
+No production worker, mutation RPC, or format changes.
+
+The canary rejects a replaced authority snapshot, crossed prefix,
+expired attempt and a second store for the same PG, then installs and
+discovers the correct successor with the admitted permit. All 295
+selected tests passed (Nextest `b5b79571-949a-4c1a-b607-4e8c33150d0b`);
+formatting, strict Clippy, storage boundary, feature-graph and diff
+checks passed. The full suite was not run.
+
+#### Cross-epoch abandonment: authority-side primary selection
+
+The candidate issuer takes the requesting storage-node identity separately from
+the query. An eventual transport must obtain that identity from storage-node
+authentication, never the query body. It checks the process incarnation,
+destination PG/epoch and exact historical command identity (including SHA-256)
+against one qualified control-plane snapshot. The issued projection names the
+actually elected primary, the authority incarnation, historical tip and an
+ordered cohort digest covering member IDs, incarnations and endpoints. The
+ordinary Peering runtime-map route can name a different primary and is not a
+substitute for this selection.
+
+The absolute validity cutoff cannot exceed the query cutoff, the earliest
+cohort lease, a primary preference on which selection depends, or the start of
+replacement eligibility. The issuer's projection is read-only. Next, give it
+a bounded request/response grammar and a storage-node-to-authority authenticated
+reader, without changing the shared runtime-map or trusting a frontend claim.
+The authority must sample its own clock and reject expiry after response
+materialization. Receiver admission must bind the reply to the exact query
+and current local route/process, shorten the absolute cutoff for inter-host
+skew, and bind it to the receiver's monotonic clock. A retry must not widen a
+cutoff already accepted by that receiver, even if a fresh projection sees
+renewed leases. No network exchange, mutation RPC, production recovery
+selection, or existing format change lands in this slice.
+
+The compile-fail window-handoff fixture now models the existing route currency
+query so its probes reach their intended unavailable-method assertions. No
+production window-handoff behavior changes with that fixture correction.
+All 337 selected tests passed (Nextest
+`9cb12464-4baf-488b-866b-e898518f1ff3`); formatting, strict Clippy, storage
+boundary, feature-graph and diff checks passed. The full suite was not run.
+
+#### Cross-epoch abandonment: primary selection payload evidence
+
+The standalone selection request and reply now have bounded, independently
+versioned V1 payloads. A reply binds the entire canonical request, including
+a fresh per-dispatch attempt ID, immutable cutoff, process incarnation, and
+historical command SHA-256. The handler checks process incarnation against the
+transport-supplied identity and samples authority time again after encoding.
+The decoder returns observations only and cannot mint an issued selection or
+a mutation permit. Literal request and proof-composite fixtures are pinned in
+the [format ledger](../guides/storage-format-ledger.md#candidate-control-plane-peering-primary-selection-payloads--2026-12-06).
+
+Next, register the operation on the authenticated control-plane listener and
+the storage-node service client. Preserve the frozen RPC V19 catalogue;
+append the next catalogue, success/error and authentication composites.
+The server must derive the principal from the credential, use a current
+single-authority or linearized Raft snapshot, and recheck expiry at the
+response boundary. The client must verify the authority response and bind it
+to its held query, current local route and conservative monotonic cutoff.
+This slice changes no listener, runtime-map grammar or live selector.
+
+All 358 selected Peering, recovery, heartbeat and control-plane RPC tests
+passed (Nextest `a304f8a0-9a3c-42d8-b41d-aeb0a11af248`), including the
+existing V19 operation-catalogue fixture. Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: authenticated authority transport
+
+Control-plane RPC V20 adds a read-only Peering primary selection operation.
+The listener requires storage-node authentication even on otherwise
+unauthenticated Unix endpoints. It derives the node and incarnation from the
+verified principal and binds the request to the outer kind. The single
+authority reads its current healthy store; the Raft host uses its existing
+authority clock, ReadIndex snapshot, and read durability checks. No selection
+read submits a Raft command or grants a new lease. Successful replies have
+the same request/attempt binding and are discarded if the cutoff is reached
+while the response is built or signed.
+
+The storage-node client verifies both response authentication and exact
+request correspondence. It shortens the returned absolute cutoff for skew,
+binds the result to monotonic time, and caps it by the original attempt
+deadline. Failed leader routing uses a fresh attempt ID without changing the
+query cutoff. No runtime-map grammar, Peering install path, or live UploadPart
+selector changes. Next, consume the authenticated observation under the
+destination storage node's local route admission and make it the only remote
+entry to the primary reset/installation boundary; side effects remain gated
+until the subsequent same-cohort convergence and restart work.
+
+All 1,229 selected control-plane, Peering, heartbeat and recovery tests
+passed (Nextest `e27c67be-5691-4ddb-afaa-077ae2a1401c`), including the
+Unix authenticated exchange, post-signing expiry and the V19 rejection
+and V20 operation/authentication fixtures. Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: authenticate local primary admission
+
+A full-map refresh now publishes volatile authority and member process/endpoint
+evidence with the installed route when it nominates a local historical Peering
+source. Bare config installs, reconstructed maps and process incarnation
+rotation cannot supply or keep that evidence. No persistent runtime-config
+field or wire format changes. The actual local incarnation comes from the
+managed bootstrap or durable incarnation advance, not the authority reply.
+
+The candidate obtains selection through its storage credential without a
+route-publication lock, admission permit or PG section across the RPC. It
+checks the exact historical report and prefix, cluster, authority incarnation,
+process, PG, destination epoch and ordered cohort. It then takes active
+admission and an exclusive PG section under the original deadline, rechecks
+the exact installed snapshot, and pins that snapshot through the atomic
+reset/slot transaction. Even a validity-only publication that does not drain
+active frames cannot widen or replace this authority during the transaction.
+The local route must still project this node as primary; an authority-selected
+primary outside that intersection is not yet supported by this candidate.
+
+The authenticated path remains test-gated. There is no production mutation
+RPC or UploadPart selector change. Replica convergence, restart/lost-reply
+handoff and terminal proof release remain separate activation steps.
+
+The signed Unix canary republished the same full map before releasing
+the selection reply, observed rejection with unchanged SQLite state, and
+independently rejected an identical raw config install. With the full map
+reinstalled and a fresh authenticated selection, the candidate committed
+the exact successor and restart inspection found it. All 1,252 selected
+tests passed (Nextest `6ebfbd10-024f-4344-9688-3b4ddaee6712`), along with
+formatting, strict Clippy, storage boundary, feature-graph and diff checks.
+The full workspace suite was not run.
+
+#### Cross-epoch abandonment: atomic replica reset and apply
+
+The store-level replica candidate joins the epoch reset, source-bound
+cleanup application, and applied log record in one SQLite transaction.
+It requires the exact linked historical tombstone and settled old prefix,
+no replica pending slot or sidecars, and the same manifest independently
+reconstructed from local retained ownership. The first destination command
+must be index one. The historical source check inside application carries
+the same bounded validation work after reset. No replica pending slot is
+created and no file, acknowledgement, or bucket-proof release is dispatched.
+
+Exact replay requires the verified index-one destination prefix, the
+applied successor and its retained bridge row, agreeing old/new state
+digests, and retained cleanup custody. A genesis prefix, slot absence, or
+a receipt alone cannot establish the bridge. This candidate intentionally
+does not authorize replay from a later destination prefix or a compacted
+destination bridge without its linked row. Pre-effect rejection and
+confirmed replay do not rotate allocation authority; rollback after an
+attempted reset leaves the superseded allocation identity retired.
+
+This is test-gated store behavior, not replica admission or a transport
+selector. The next step must bind the receiver to the same installed
+cohort, its held replica section, and exact successor bytes authenticated
+as published by the admitted Peering primary. Partial-cohort restart
+recovery and release/retirement still follow.
+
+The empty- and two-segment canaries use the exact successor installed by
+the primary. They reject missing tombstones, a crossed prefix or manifest,
+and occupied or orphan replica pending state before mutations. They verify
+rollback after reset, rollback before commit, a deadline expiry inside
+post-reset historical validation, and write-free exact replay after losing
+the committed reply and reopening. All 518 selected tests passed (Nextest
+`c046f12d-9dd7-4e5d-b97a-b24ee8215c47`); strict Clippy, formatting,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: publish under the installing primary section
+
+Successful authenticated primary installation now retains the exact index-one
+successor bytes and identity under its original selected section. The
+publication candidate uses that holder, never a newly supplied command or
+whichever slot happens to be present. Under one bounded SQLite write
+transaction it pins destination genesis and the original tip digest,
+authenticates the historical tombstone and current custody, and compares
+the slot's position, checksum, bytes, bucket scope and pending indexes.
+
+The first marker runs the source-bound cleanup as a trial savepoint and
+rolls it back before updating only the marker. The held admission and
+work cutoff are rechecked before that update and before commit. An exact
+already-marked retry revalidates custody but neither reruns the trial nor
+rewrites the marker. The confirmation borrows the exact installed holder
+and does not authorize physical cleanup, release, replica application, or
+retirement by itself.
+
+This is still a test-gated same-section path. A restarted primary cannot
+request a new *old-prefix* installation nomination once its own prefix
+has advanced. Reacquisition needs distinct successor-phase admission;
+the read-only restart report alone is not a mutation permit. Next,
+carry exact publication evidence to admitted replicas and add the
+successor-phase restart/convergence path. No new wire or durable format.
+
+The signed Unix canary verifies exact slot rejection before and after
+marking, an actual trial closure followed by savepoint rollback, pre-commit
+expiry and rollback, and write-free confirmation after losing the committed
+marker reply. The durable prefix and materialized ownership stay unchanged
+by publication. All 518 selected tests passed (Nextest
+`f7469ecc-b43e-41d7-b784-658dac41728a`), along with formatting, strict Clippy,
+the storage boundary and feature-graph checks, and diff validation. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: bind same-section replica delivery to the marker
+
+The confirmed marker now borrows the installed primary owner, including the
+original section, source report/tip, and exact installed successor bytes. It
+can derive delivery evidence only for a distinct member of the captured
+acting set. The signed selection is constrained by the original route and
+work bounds. Verification keeps both the local monotonic deadline and the
+signed absolute cutoff shortened for clock skew. Installation carries that
+portable value unchanged; delivery never projects the local deadline onto
+wall time again or reapplies skew. This evidence cannot be constructed from
+a standalone envelope or a claimed publication flag.
+
+The signed-primary canaries deliver through a separate replica store fixture.
+They check wrong-recipient/primary-store rejection, the exact signed cutoff
+with and without a forward wall-clock change before installation, expiry
+while the original primary authority is still valid, and write-free replay
+after a lost replica commit reply. The primary remains at the marked pending
+successor throughout. This proves the sender-to-transaction binding, not
+remote replica admission: the fixture supplies the local store. There is no new RPC
+or format. The next slice must authenticate the reporting primary at the
+replica and bind this evidence to the receiver's own admitted Peering section
+before invoking the transaction. Successor-phase restart admission and
+primary terminal convergence remain gated, as does production selection.
+
+All 518 selected tests passed (Nextest
+`c34c913d-df30-468e-99a3-8cdded7e132f`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full workspace
+suite was not run.
+
+Signed-cutoff correction: all 518 selected tests passed (Nextest
+`b15d9a8e-44db-43ce-b1b2-cc45a6997f4f`), followed by both explicit clock
+canaries (`642b40ea-2ca5-4cd9-af35-50b9808701c0`). Formatting, strict
+Clippy, storage boundary, feature-graph and diff checks passed.
+
+#### Cross-epoch abandonment: admit same-process replica delivery
+
+The test-gated receiver now accepts delivery only through the primary's
+confirmed, signed-selection-backed marker holder. It requires its own
+fresh installed full map to agree on the report, topology, authority
+incarnation, and ordered cohort (including endpoint and process identity).
+The receiver must be the addressed distinct member of the unchanged
+historical Active and destination Peering cohorts. The primary-only
+restart predicate is unchanged in scope; a replica cannot use this
+admission to inspect or authorize the primary's restart.
+
+The receiver acquires its own Active admission and bounded metadata
+section, pins the same runtime projection through SQLite commit, and
+intersects the signed portable cutoff with both local route validity and
+the sender's monotonic cutoff. A changed projection or contended route
+publication fails closed. There is no longer a raw store adapter on the
+marked delivery. The two-server canaries check a crossed full map and
+bare local config, recipient and deadline rejection, and write-free
+replay of the exact command after losing the committed replica reply.
+
+This is an in-process handoff: it does not define or accept a remote
+replica RPC, and no production dispatch or format changed. Next wire an
+authenticated storage-node transport and bind its exact bytes to the
+receiver's admission. Successor-phase reacquisition and primary
+convergence remain open.
+
+All 519 selected tests passed (Nextest
+`dfbf6f95-5d4a-4fa6-a1cd-baba20fe96f1`), along with formatting, strict
+Clippy, the storage boundary and feature-graph checks, and diff validation.
+The full workspace suite was not run.
+
+#### Cross-epoch abandonment: freeze the replica delivery wire contract
+
+The test-gated marker holder can now prepare a bounded PDRQ V1 candidate
+carrying the exact index-one successor, original absolute cutoff, named
+replica, topology, signed authority/cohort identity and historical report
+and tip. The source is already embedded in the contextual successor; no
+second command body is sent. Preparation rechecks the held authority and
+cutoff before returning. Prepared bytes are a payload, not a sender or
+receiver permit.
+
+PDRR V1 binds the whole request by SHA-256 and verifies destination epoch,
+index one, and the expected applied log hash. Literal payload evidence,
+borrowed maximum-size decoding, malformed/crossed cases, and the
+signed-primary canaries pin the wire shape, the exact bytes after a lost
+replica reply, and unchanged custody. No message kind, RPC dispatch, or
+production behavior changed. The next slice must authenticate the storage
+process at ingress, recover the embedded source from the exact successor,
+and connect the payload to the replica's locally admitted write scope.
+
+All 521 selected tests passed (Nextest
+`e9361299-e310-4b68-bc40-5ad25a3d89ee`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: admit authenticated replica delivery over RPC
+
+Test-only V37 kind 207 carries the frozen payloads on a one-shot
+connection. The verifier admits only the storage role, and the receiver
+requires the authenticated primary's process-bound credential and exact
+incarnation from its installed cohort; a node-only credential is
+insufficient. It checks the addressed replica, epoch, topology, exact
+historical report, authority and cohort before taking a new bounded PG
+section. It will not borrow a section already held by that connection.
+The same runtime projection and Active admission stay held through commit.
+
+The store decodes the exact contextual successor, retains its embedded
+finalizer, and verifies it against the report before the existing atomic
+replica transaction. The reply binds the request and applied prefix; exact
+replay makes no new writes. The Unix canary rejects a node-only credential,
+another process incarnation, another node, a crossed historical digest,
+and an expired cutoff before mutation. The independent V37 header evidence
+includes the one-shot reply disposition. No production selection changed.
+
+This is receiver coverage, not an enabled publisher. Next bind storage
+peer dispatch to the marked primary owner and preserve remote application
+history across ambiguous replies, before starting primary convergence or
+successor-phase reacquisition.
+
+All 546 selected tests passed (Nextest
+`ea598637-8fe2-432b-998a-df55f78329c4`), including the auth inventory and
+the Unix replica canary. Formatting, strict Clippy, storage boundary,
+feature-graph and diff checks passed. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: send replicas from the marked primary owner
+
+The marked primary can now send the exact successor over the test-only
+Unix RPC. It requires the signed cohort's actual Unix socket, target node,
+epoch and topology, and the primary's process-incarnation credential in
+the same verifier domain. The request continues to use the original
+portable cutoff and the sender's already-bound monotonic deadline. A
+caller-supplied TCP label is not a peer binding; TCP sender selection is
+still gated.
+
+The installed owner keeps scalar progress per recipient. Starting a send
+records uncertainty before transport. A failure proven to precede
+dispatch restores only the prior observation; a lost or invalid reply
+leaves it unconfirmed. The exact authenticated confirmation marks the
+replica applied. Reinspecting the same marker does not recreate progress,
+and confirmed replicas skip further RPCs. No new on-disk observation is
+required by the same-section path: a restart still needs separate
+successor-phase admission and durable convergence.
+
+The Unix canary crosses sender incarnation and endpoint, shuts down a
+connection after a successful replica commit, then confirms the same
+bytes without a second mutation. It verifies uncertainty is shared
+across marker reinspection, one replica does not affect another's
+observation, and confirmed work does not dispatch. Production dispatch
+and storage formats remain unchanged. Primary application and terminal
+resource/slot convergence are next.
+
+All 546 selected tests passed (Nextest
+`0156c09a-7a99-4688-8421-095e1b679032`), and the sender canary passed
+again after the Unix-only endpoint check (`f20bb462-89c5-4c37-b9c3-3c21f89f3840`).
+Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: apply the primary after exact cohort confirmation
+
+The test-gated primary can now apply the successor in its original held
+section, and only after every other member of the signed cohort confirms
+the exact command and agrees on the resulting prefix. Missing or
+unconfirmed peers and divergent prefixes fail before primary mutation.
+The transaction revalidates the historical tombstone, exact marked slot,
+retained indexes, and unpublished custody. It compares its own computed
+result with the agreed prefix before committing. The slot and durable
+resource obligations stay in place; this step does not release or retire.
+
+Exact retry after a lost primary reply checks the applied command, its
+bridge digests and terminal custody without replaying effects. The Unix
+canaries exercise all four real replica confirmations, a lost replica
+reply, missing confirmations, a divergent authenticated digest, an absent
+marker, rollback at the primary commit boundary, and a lost primary
+commit reply. Neither production selection nor a storage format changed.
+Next consume the applied-primary holder to finish release and retirement
+without allowing either to run early. Successor-phase restart admission
+remains a separate gate.
+
+All 547 selected tests passed (Nextest
+`bf0f4688-8645-4441-a22b-eb3a8e847883`), including the divergent-digest
+and complete-cohort Unix canaries. Formatting, strict Clippy, storage
+boundary, feature-graph and diff checks passed. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: release the remote finalizer and retire the primary slot
+
+The same-section applied holder now verifies the exact applied bridge and
+retained custody before releasing the source finalizer's proof. The
+immutable full map supplies the historical bucket PG primary and Unix
+endpoint. The release client must use the existing frontend-scoped
+credential in the same verifier domain; the replica sender's storage
+credential does not gain permission to release proofs. The cutoff is
+unchanged. No SQLite transaction spans the retained-proof
+RPC, and the object-side durable cleanup owner remains in place.
+Co-located bucket primaries remain gated rather than making an RPC back
+into the node whose object PG section is already held.
+
+Only a confirmed release lets the applied holder retire its exact marked
+slot. Retirement revalidates the bridge, custody and indexes inside the
+transaction, removes the slot and its sidecars together, and requires exact
+applied evidence plus no orphan indexes before accepting absence after an
+uncertain commit. A confirmed rollback restores the previous observation.
+The Unix canary rejects the wrong endpoint, drops a committed proof reply,
+requires exact proof retry with the original cutoff, preserves an unrelated
+reservation, then covers rollback and lost-reply retirement. No format or
+production dispatch changed. Co-located release and successor-phase restart
+admission remain open.
+
+All 549 selected tests passed (Nextest
+`a2db6077-4c1e-4939-a3f2-470f833aaee3`), including the exact-slot
+change at the deletion boundary. Formatting, strict Clippy, storage
+boundary, feature-graph and diff checks passed. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: release a co-located historical bucket proof
+
+The applied holder now resolves the same historical bucket primary for
+both local and remote release. For a co-located bucket PG it uses the
+already-held object store when the PGs match. A higher bucket PG is acquired
+on demand under the original lease and work cutoffs. A lower bucket PG is
+derived from the authenticated finalizer and locked before either object
+lock, then kept for the bounded same-section candidate. Runtime projection
+validation follows the lock wait. This is an exact reservation sidecar
+write, not a second metadata command or a loopback RPC. The local branch
+neither accepts nor needs a client credential. The remote branch still
+requires its explicitly bound frontend client.
+
+The local canaries use real, fully confirmed replica cohorts. They
+verify that a crossed reservation token leaves the proof and pending slot
+intact, an exact retry preserves the independent reservation and applied
+prefix, and local release reaches bounded SQL without sending RPC. All
+three layouts then use the existing release-gated slot retirement and its
+lost-reply retry. No production selection or format changed. The remaining
+cross-epoch gate is successor-phase restart and durable convergence.
+
+The lock-order canary makes the lower bucket PG contended. Its holder then
+acquires the higher object PG before releasing the bucket PG, proving that
+the Peering primary has not acquired the object PG while waiting for the
+bucket PG. The uncontended canaries separately select a shared PG and a
+higher bucket PG.
+
+All 551 selected tests passed (Nextest
+`aa17c18a-3687-467d-a975-d5e490cab8db`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full workspace
+suite was not run.
+
+After the lock-order correction, all 552 selected tests passed (Nextest
+`f62bbe41-2dd8-46b1-b715-25d57e19830c`), including the contended
+lower bucket PG. Formatting, strict Clippy, storage boundary, feature-graph
+and diff checks passed.
+
+#### Cross-epoch abandonment: select an exact successor after restart
+
+The control-plane candidate consumes the authenticated, request-bound
+restart observation and rechecks it against the current authority snapshot.
+Only a destination successor can be selected: neither the old pending
+source nor missing evidence qualifies. The selection binds the exact
+source and successor identities (including SHA-256), destination prefix
+and phase, authority incarnation, and ordered cohort of node processes
+and endpoints. The primary heartbeat must agree with the authenticated
+destination prefix while retaining the historical source report. The
+selection is bounded by the original portable and monotonic probe cutoffs,
+the member leases before and after the probe, and any earlier replacement
+cutoff. Lease renewal does not extend the attempt.
+
+This is distinct from the pre-reset installation selection and does not
+grant mutation authority. A peer's last heartbeat can still show the
+historical prefix; selection does not infer replica progress from it.
+The receiver still needs to revalidate local durable evidence under an
+admitted section, then recover and verify exact per-replica, proof-release,
+and retirement state. Neither production dispatch nor any wire format
+changed. Checkpoint transport remains separate.
+
+All 553 selected tests passed (Nextest
+`1e08b819-8ad9-4e2e-b688-388795abbc16`). The selection canary covers all
+three phases, same-position/equal-CRC substitution, replaced witness
+processes or endpoints, and expiry. Formatting, strict Clippy, storage
+boundary, feature-graph and diff checks passed. The full suite was not run.
+
+#### Cross-epoch abandonment: revalidate the successor under the local Peering section
+
+The local test-gated receiver consumes the successor selection. A raw
+configuration, read receipt, or pre-reset installation selection cannot
+enter this path. The receiver compares the process and cohort against the
+installed full-map projection and intersects the original selection
+cutoffs with the local route and work deadlines. After obtaining the
+object-PG command serialization and PG store, it rechecks and pins the
+exact runtime projection, including validity-only publications, during
+the bounded durable inspection and scoped handoff.
+
+The held section must reproduce the exact authenticated source and
+successor identities, prefix and phase. A changed phase requires a new
+selection; an absent slot is not evidence of retirement. The callback
+receives scoped evidence, not the store or a mutation permit. This
+does not resume publication, acquire a bucket PG, grant any terminal
+effects, or change any wire formats or production selectors. Durable
+per-replica convergence and proof/retirement custody after restart
+remain open.
+
+All 553 selected tests passed (Nextest
+`ecb5b3cf-2f8f-4de4-a1cd-0973ef363035`). The Unix integration now
+admits all three exact local phases and rejects a crossed witness endpoint,
+an identical raw config without full-map authority, an expired work
+deadline, a phase change after selection, and a removed applied slot.
+Each admission check preserves durable state. The TLS discovery coverage
+remains unchanged. Formatting, strict Clippy, storage boundary,
+feature-graph and diff checks passed; the full suite was not run.
+
+#### Cross-epoch abandonment: classify replica progress from durable state
+
+Replica recovery now has a test-gated, read-only SQLite classifier for the
+exact source and successor. It shares its checks with the replica apply
+transaction and exact replay. A replica is either still at the exact
+historical tombstoned tip with the old owner, or it has applied the exact
+destination successor with the linked bridge row and new owner. The
+applied case checks the complete command bytes, both bridge state digests,
+the historical tombstone, and the retained custody. A matching prefix,
+absence of a pending slot, or an old heartbeat alone proves neither case.
+Conflicting evidence fails closed. Read-only discovery does not rotate the
+allocator or alter SQLite state, and it returns no result if snapshot
+teardown is unconfirmed.
+
+This is the local evidence check only. Binding it to authenticated
+replica requests and aggregating exact replies under the restarted
+primary's selection remain open. Neither the production selector nor
+the wire formats changed.
+
+All 553 selected tests passed (Nextest
+`4c58dace-0a7b-4e9b-bee7-ed063f6f6b5b`). The shared replica canary
+recognizes the exact old tip, recovers the committed destination after a
+lost reply and reopen, and rejects crossed or incomplete evidence without
+writing or changing allocator identity. Injected read-snapshot rollback
+failure yields no observation and retires the connection. Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+The full suite was not run.
+
+#### Cross-epoch abandonment: authenticate one replica progress reply
+
+The test-only storage RPC now carries the read-only classifier over a
+one-shot, storage-node-only connection. It requires the exact installed
+primary process and Peering cohort, acquires and rechecks the same
+bounded replica section as delivery, and mints an inspection token
+instead of apply authority. Distinct kind and payload tags keep probes
+and delivery separate. The two reply forms bind the full request digest
+and validate the exact old prefix or the destination log position and
+hash. Neither reply is a delivery acknowledgement, and the sender's
+same-section apply history does not change when diagnostics see an
+applied replica.
+
+The frozen V37 kind 208 payloads are recorded in the format ledger; kind
+207 is unchanged. The next integration step is an owning restarted
+primary sender that derives probe inputs from its admitted successor
+and verifies the full cohort before taking any effect. Production
+dispatch and durable formats are unchanged.
+
+All 554 selected tests passed (Nextest
+`23c68238-6cea-43fe-9db7-60509e37e152`). The Unix canary verifies the old
+tip, applied evidence after a lost delivery reply, wrong storage process
+rejection, and cross-dispatch rejection with no replica mutation.
+Formatting, strict Clippy, storage boundary, feature-graph and diff checks
+passed. The full suite was not run.
+
+#### Cross-epoch abandonment: collect the restarted primary's full replica cohort
+
+The held successor section now builds the progress probes itself. A
+bounded read snapshot revalidates the selected durable slot and obtains
+the exact successor bytes, historical tombstone, and old tip. For an
+applied primary it checks both state digests in the retained bridge row;
+when the historical log row has been pruned, its terminal receipt needs
+an exact-tip checkpoint to corroborate the old state digest. No caller
+supplies the successor, an assumed state digest, or a partial cohort.
+
+The sender checks the whole installed roster, endpoints and primary
+credential before dispatch. It requires a request-bound authenticated
+reply from every replica under the original cutoff and the shorter local
+route/work bounds. No SQLite transaction spans those peer RPCs. An
+installed-but-unpublished primary accepts only historical tips. A
+publication-started primary accepts a mixed cohort, but all applied
+prefixes must agree. An applied primary requires every peer to match its
+applied prefix, including the canonical state digest. A partial or
+divergent scan yields no cohort result, and the result cannot outlive the
+held section. It does not mark, apply, release a proof, or retire a slot.
+Production dispatch and wire/durable formats are unchanged.
+
+All 554 selected tests passed (Nextest
+`91bb8b53-f12c-4560-9e23-25b532532a5d`). The Unix canary exercises a full
+historical cohort, a missing roster member, applied evidence before the
+marker, mixed progress after the marker, an incomplete applied cohort,
+and a fully applied cohort with and without a divergent state digest.
+The primary and all four replicas are unchanged by each inspection.
+Formatting, strict Clippy, storage boundary, feature-graph and diff
+checks passed; the full suite was not run.
+
+#### Cross-epoch abandonment: resume publication and apply after restart
+
+The test-gated restart driver consumes the scoped, verified cohort and
+rechecks the exact endpoint roster before taking any effect. It uses the
+same primary marker transaction, trial application, exact replica delivery,
+and primary apply transaction as the original installation path. The
+restarted holder cannot reset an epoch or run the original installation.
+The marker must still agree with the selected phase before dispatch.
+Replicas already proved applied by exact probes are skipped; only the
+historical-tip replicas receive delivery. The primary applies only after
+all destination prefixes, including canonical state digests, agree.
+An already-applied primary revalidates the exact marked slot and terminal
+evidence without a write. After an unconfirmed delivery the driver stops;
+a fresh selection and probe pass recover the exact durable progress.
+
+This returns only the applied state. It does not issue restart authority
+for finalizer proof release or slot retirement, and there is no new wire
+or durable format. Production selection remains gated.
+
+All 554 selected tests passed (Nextest
+`8d0c7883-eb11-4217-be92-d8d472feaa16`). The Unix recovery case starts
+from the unmarked installed successor, loses exact confirmation after
+one replica commits, and then reselects and applies without dispatching
+to that replica again. A further replay after primary apply makes no
+durable changes and sends no delivery. Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: finish exact proof release and slot retirement after restart
+
+A distinct test-gated terminal admission requires an applied successor
+selection and a complete matching replica cohort. It peeks at the exact
+durable slot to derive the bucket and source epoch, drops that temporary
+object PG guard, and locks a lower co-located bucket PG before obtaining
+object serialization or the object store. It then rechecks the pinned
+runtime projection and exact successor under the held section. A shared
+PG reuses the held store; a higher local PG is acquired only when release
+needs it. A remote bucket primary uses the same historical route and
+frontend-only release as the original path. No SQLite transaction spans
+that RPC.
+
+Terminal retry revalidates the marked applied bridge and uses only the
+proof embedded in its authenticated source. An ambiguous release leaves
+the pending slot intact. A fresh applied selection retries the exact
+proof, including an idempotent confirmation when the previous release
+committed, before retiring the exact slot and its indexes. Slot absence
+on a new admission is still not retirement evidence; clearing the
+control-plane recovery anchor after terminal completion remains separate.
+No production selector, wire format, or durable format changed.
+
+All 556 selected tests passed (Nextest
+`9b42504a-825d-4ded-a50a-282576c596a1`). The restart tests cover shared,
+higher, lower and remote bucket PG placement, including lower-PG
+contention, a committed release with a lost reply, exact re-release,
+preservation of the unrelated reservation, and removal of the slot and
+all four index tables' entries. A stale selection cannot use the absent
+slot to enter terminal work again. Formatting, strict Clippy, storage
+boundary, feature-graph and diff checks passed; the full suite was not run.
+
+#### Cross-epoch abandonment: persist a positive terminal retirement receipt
+
+The test-gated retirement writer now inserts a singleton, node-local
+receipt atomically with exact marked-slot deletion and index removal,
+after confirming release of the historical finalizer proof. The receipt
+binds the PG, reporting node, exact historical source and destination
+successor (both CRC64 and SHA-256), and the applied destination prefix.
+The source identity already binds the exact released proof in the
+retained finalizer. An uncertain same-section retirement retry must
+find the exact receipt; an absent slot alone no longer confirms it.
+Inserting the receipt uses the existing commit. PG schema V14 appends
+its own immutable manifest; V13 and all earlier evidence remain frozen.
+
+The new table is node-local coordination state outside the canonical
+digest and checkpoint-transfer inventory. Before production activation,
+the retirement report must authenticate the exact receipt and prefix,
+keep the receipt and relevant history pinned until the authority
+durably acknowledges it, and remove it through an explicit acknowledged
+transition. A fresh observation of slot absence still does not clear
+the control-plane anchor. No heartbeat, RPC, checkpoint-format, or
+production selector was changed in this slice.
+
+All 716 selected tests passed (Nextest
+`b1996b63-627e-4be9-9ffd-d555afde715e`), including the schema and
+checkpoint checks. The terminal tests cover transaction rollback,
+crossed-receipt rejection on uncertain replay, and exact receipt
+readback through a new SQLite connection after slot and index removal.
+Formatting, strict Clippy, storage boundary, feature-graph and diff
+checks passed. The full suite was not run.
+
+#### Cross-epoch abandonment: authenticate a positive retirement read
+
+The test-only retirement RPC is separate from ordinary restart discovery.
+It has no successful missing-receipt branch. Under bounded, standalone
+Peering admission, the receiver pins its installed primary projection and
+validates the V14 row in a read snapshot: exact nominated source identity,
+no pending slot or orphaned indexes, exact settled destination prefix and
+materialized state, matching full index-one successor bytes and bridge
+links, and the authenticated historical tombstone with its old state
+digest. A receipt is insufficient if that Peering history disagrees.
+The request-bound reply is authenticated by the storage transport. The
+authority then rechecks the same source anchor, current primary process,
+cohort and applied heartbeat prefix before qualifying it. This step
+does not commit an acknowledgement, clear the anchor, or prune the receipt.
+
+The append-only V37 kind 209 payloads and frame headers are recorded in
+the format ledger. Existing restart discovery does not interpret
+retirement or slot absence differently. No production selector or
+durable format changed.
+
+All 717 selected tests passed (Nextest
+`f4705cd0-e8da-434d-ae2d-73e5ed3e842f`). The Unix terminal canaries
+qualify the exact persisted receipt and reject an applied-but-unretired
+command, a changed authority endpoint, and corrupted or missing receipt
+or historical state evidence without mutation. Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: qualify and apply the authority acknowledgement
+
+The test-gated authority transition consumes a qualified, authenticated
+retirement read to mint a candidate log input. It binds the PG, exact
+historical source and destination successor (including both SHA-256s),
+applied destination prefix, authority incarnation, and ordered cohort
+processes and endpoints. Before submission the original local deadline
+and the shorter portable lease/replacement cutoffs still apply. The
+candidate state machine uses the input's authority acceptance timestamp
+and the committed watermark, never a replica's local clock. It checks the
+current Peering source, primary and cohort, then clears only that exact
+report while recording one acknowledgement identity for the PG. Another
+report is not erased. Exact replay makes no change even if a later report
+exists; a different completion cannot overwrite the recorded identity.
+
+The candidate rejects a heartbeat that reports the exact acknowledged
+source. There is no freshness proof to distinguish a delayed heartbeat
+from a slot that has reappeared, so it must not turn either into a
+successful observation of absence. Different reporters, PGs, and command
+identities still need ordinary validation. Neither this transition nor
+that heartbeat rule is wired into live authority processing. Before enabling the
+handoff, give the log input and acknowledgement ledger versioned command
+and snapshot carriers, commit the change through Raft, retain local
+evidence until that committed acknowledgement is observed, and fence
+reintroduction before pruning the acknowledgement. This slice advances
+none of the control-plane or storage formats and cannot authorize pruning.
+
+All 719 selected tests passed (Nextest
+`adcd335d-2406-4b91-9b99-0aa9a9b37283`). The Unix integration feeds a
+qualified storage receipt into the candidate transition and exactly
+replays it. Unit tests reject crossed source or prefix, changes in the
+authority or cohort, and expired work; they also prove that replay
+preserves a later anchor. Formatting, strict Clippy, storage boundary, feature-graph and
+diff checks passed. The full suite was not run.
+
+The follow-up conflict regression rejects the exact acknowledged source
+at both the destination and historical prefixes without rewriting the
+observation. Genuine absence and crossed identities are left to ordinary
+validation. All 23 selected tests passed (Nextest
+`0eead1de-4bf0-4b86-8054-8d86184e8a04`), along with formatting,
+strict Clippy, storage boundary, feature-graph and diff checks.
+
+#### Cross-epoch abandonment: freeze the inner acknowledgement carriers
+
+The acknowledgement command input and the bounded, PG-ordered
+acknowledgement ledger now have distinct V1 encodings. The command decoder
+checks the historical/destination relationship, derived successor log
+hash, proof versions and authority time interval. Decoded log bytes
+enter deterministic candidate replay, not fresh proposal admission.
+The ledger reader rejects duplicate, unordered or unknown PGs,
+unknown reporters, future authority or destination epochs, and a
+snapshot that still carries the exact acknowledged anchor. A later,
+different anchor is not rewritten.
+
+The Unix canary now replays the encoded candidate command and restores
+the encoded ledger against the resulting authority snapshot. The
+standalone command and empty, one-row and two-row ledgers are frozen in
+the format ledger. Outer Raft command and snapshot integration, the
+committed acknowledgement, and evidence retention/pruning are still
+gated. This slice changes no live protocol or production storage format.
+
+All 66 focused tests passed on the final build (Nextest
+`5b1dd88e-d34b-4138-95f0-ee46df83bb20`). Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. An earlier
+overbroad snapshot selection was stopped under host contention after
+422 passes; it did not finish. The full suite was not run.
+
+#### Cross-epoch abandonment: persist the acknowledgement ledger in snapshots
+
+Control-plane logical state V34 now carries the nonempty PG-keyed CPTS V1
+ledger. The candidate state transition changes the exact historical anchor
+and the ledger together; snapshot restore rejects a ledger that still
+coexists with that acknowledged source. The ledger is bounded by configured
+PGs before hex decoding, and omission is the only canonical empty state.
+The outer snapshot envelope, restart, peer, and journal grammars are
+unchanged; their affected composites are appended without replacing V33
+evidence. No extra persistence operation is introduced.
+
+The signed Unix retirement canary restores the authority through the
+production snapshot codec before replaying the same candidate command.
+Raft acknowledgement command submission and committed evidence
+retention/pruning remain gated. Checkpoint transferability is still tracked
+separately and is not an activation prerequisite here.
+
+All 640 selected tests passed (Nextest
+`d060e8b9-c39a-45f0-9781-ce77d79923f3`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full suite was not run.
+
+#### Cross-epoch abandonment: apply the acknowledgement as a Raft command
+
+Control-plane command V22 carries CPTA V1 as tag 18. Replicated apply
+revalidates the recovery anchor, applied successor prefix, authority
+incarnation, cohort and immutable acceptance cutoff before changing the
+anchor and ledger together. Exact replay is read-only with respect to
+that state. Both current and historical-epoch heartbeats reject the
+acknowledged source rather than suppressing it or making it pending again.
+
+The Raft canary applies a decoded entry, installs its snapshot on a
+fresh state machine, then replays the acknowledgement and both crossed
+heartbeat cases. The V21 command and enclosing composites are preserved;
+V22 adds new command, journal, restart, peer, and WAL evidence without
+changing any outer durable framing or the current logical-state version.
+The live, authenticated proposal path and receipt pruning remain gated.
+
+All 899 selected tests passed (Nextest
+`a33cf1e0-af0c-49cc-9155-9af45741725d`). Formatting, strict Clippy,
+storage-boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: bound the authenticated Raft proposal
+
+The Raft host has a consuming entry for a locally authenticated
+retirement observation. A decoded log record alone cannot enter via
+generic command submission. Under the heartbeat-update serialization
+gate, the proposal owner confirms local leadership, rechecks both the
+durable state and any live heartbeat overlay, and requires the
+preflight's applied tip to match the proposal tip. It does not promote
+leases or append a known rejection. The host's own clock is bound to
+the exact authority; proposal admission checks the original monotonic
+and absolute cutoffs immediately before dispatch. After dispatch the
+host awaits the result without automatically resubmitting and
+checkpoints a returned committed outcome before confirming success.
+
+The signed Unix canary now sends the observation to a real single-node
+Raft host, tests detached and expired rejection without log or
+checkpoint changes, and reloads the resulting durable checkpoint. The
+receipt remains on storage. This slice does not enable the production
+collector or retirement RPC selector: the authority still needs a
+production-owned reader credential and receipt/history retention until
+the committed acknowledgement is observed. No format changes or
+pruning are introduced.
+
+All 899 selected tests passed (Nextest
+`2298e2e3-6dd3-4a53-8acb-048ffbd4e002`), along with formatting, strict
+Clippy, storage boundary, feature-graph, and diff checks. The full
+suite was not run.
+
+#### Cross-epoch abandonment: pin local history against maintenance
+
+The durable retirement singleton now blocks destructive metadata
+maintenance on its PG. Checkpoint recording (which also prunes old
+checkpoints and compacted receipts), log compaction, and transfer
+initialization, replacement or adoption check for the pin inside
+their existing SQLite transactions before mutation. This protects
+the exact destination successor bytes and the source-epoch proof
+chain as a whole. Read-only checkpoint capture and receipt inspection
+remain available. An absent pending slot is not permission to
+compact, and acknowledgement publication does not remove the pin.
+There is no new table, format, transaction, or sync.
+
+The Unix retirement canary tests each rejected maintenance operation,
+including log compaction with a covering checkpoint. It verifies zero
+SQLite row changes and a still-authenticatable receipt, then proves
+the seeded checkpoint allows compaction after fixture-only receipt
+removal. Production receipt removal remains disabled. This is the
+local maintenance gate, not the remaining fencing for prefix-changing
+command admission or the control plane's old-route retention.
+
+All 142 selected tests passed (Nextest
+`7f72df88-0126-4f47-ab80-e5fc2383e669`). Formatting, strict Clippy,
+storage-boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: freeze the retired successor prefix
+
+While the local retirement receipt exists, pending-slot insertion and
+replacement, publication, fresh application, abandonment, and Peering
+prefix replacement cannot mutate the retired PG. The gates run in the
+existing writer transactions before their first effect. Legacy apply is
+also closed on replay because it can perform staging cleanup; exact
+contextual application replay is still read-only and allowed. Startup
+does not advance a conflicting tombstone tail or remove conflicting
+slot evidence behind an extant receipt.
+
+The signed Unix canary checks generic, bucket-control and contextual
+slot admission and direct legacy/contextual apply at the next index
+and at index one of a newer epoch. It also checks publication,
+abandonment, exact successor replay and recovery against a conflicting
+tail, and checks that rejection does not touch SQLite rows. There are
+no new durability operations or format changes. Historical route
+retention and the acknowledgement-to-receipt retirement handshake
+remain separate activation gates.
+
+All 265 selected tests passed (Nextest
+`c9cb049b-886c-4049-b8c0-731b7ab27edd`). Formatting, strict Clippy,
+storage-boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+#### Cross-epoch abandonment: retain exact authority routes across acknowledgement
+
+Historical pending-command observations protect the exact source PG
+route without depending on a storage heartbeat continuing to report a
+pending-slot dependency after retirement. When replicated apply clears
+the report, the same state transition records the acknowledgement
+ledger row. Its source and successor PG routes then remain pruning
+roots, even if both epochs age past the ordinary history window.
+The existing reverse-delta and transfer-dependency closure limits what
+must be retained; this is not whole-epoch route retention.
+
+Live history pruning, canonical snapshot writing, and snapshot restore
+share the retention calculation. Restore loads the ledger before
+pruning. No route is synthesized from a ledger row, and its roots are
+not added to the explicit storage-node refresh route-reference set.
+The read/retire handshake must still validate the routes it uses.
+There is no new field, version, RPC, or sync.
+
+The regression ages the exact same PG past the history window before
+and after a real acknowledgement transition. The writer, reader and
+live pruner agree, unrelated same-epoch reverse deltas are pruned,
+and removing the ledger in a test-only negative control makes the old
+routes eligible for pruning again. Production collection, receipt
+removal, and ledger pruning remain gated.
+
+All 900 selected tests passed (Nextest
+`371ce3b5-5458-4c07-96dd-59d12d753a9d`). Formatting, strict Clippy,
+storage-boundary, feature-graph, and diff checks passed. The full suite
+was not run.
+
+Restore now rejects an acknowledgement that cannot reconstruct both
+routes after pruning, or whose retained routes disagree with the
+historical primary and Peering cohort. The formerly accepted byte
+fixture without the source route remains immutable rejection evidence;
+the valid V34 composite is appended. The aged-route test removes each
+epoch and each required PG delta independently, with valid snapshot
+checksums in all four cases. No encoding changed.
+
+All 900 selected tests passed with the restore check (Nextest
+`4de04431-9cf5-4991-b703-dc5a906fdf1d`). Formatting, strict Clippy,
+storage-boundary, feature-graph, and diff checks passed.
+
+The acknowledged destination is now stored as an explicit ordered PG
+route when its epoch ends, even if no route field changed. Restore
+requires that exact historical entry and does not reconstruct it from
+a newer route. In the three-member regression, deleting the entry
+leaves the same primary and member set but changes the order of the
+two non-primary members. Restore rejects that state; it accepts the
+intact entry and also preserves an unchanged successor at epoch exit.
+The existing history encoding and frozen carrier bytes are unchanged.
+
+All 901 selected tests passed (Nextest
+`1204ce39-aa3c-41f1-96b9-bfe744e34e3b`), along with formatting, strict
+Clippy, storage-boundary, feature-graph, and diff checks.
+
+The ledger now commits an independent digest of the successor's node
+order. Apply derives it only after matching the command's ordered
+process-cohort digest. Restore can therefore verify the historical
+route without using the current processes' identities or endpoints.
+The three-member regression also swaps two non-primary members in
+the retained row itself, reseals the snapshot, and requires rejection.
+The valid control still restores after the processes have changed.
+Only the self-versioned ledger advances (CPTS V2). The command and
+state envelope versions are unchanged; exact V1 ledger composites
+remain tested rejection evidence.
+
+All 901 selected tests passed (Nextest
+`e851c6d0-1da5-433c-9857-2cb81f2c3ecf`), along with formatting, strict
+Clippy, storage-boundary, feature-graph, and diff checks.
+
+Replicated acknowledgement checks the primary selected at the command's
+accepted timestamp, even if its still-leased previous-primary preference puts
+it later in the acting set. Restore checks reporter membership and the exact
+successor order digest, not a primary inferred from that order. The historical
+Active source must still name the reporter as primary. This does not broaden
+the separate candidate restart/inspection route admission gate or change any
+encoding. The regression rejects the same command without the live preference
+and restores the acknowledged state both at the destination epoch and after it
+has aged out of ordinary retention. All 902 selected tests passed (Nextest
+`523a7307-6eae-46ad-b6e5-8d6dbf9717d3`), as did formatting, strict Clippy, and
+the storage-boundary, feature-graph, and diff checks.
+
+#### Cross-epoch abandonment: observe the exact committed acknowledgement
+
+The authority host can now check a node-local retirement receipt against
+the committed Raft ledger through its existing linearized read and serving
+durability barriers. The lookup binds PG, reporter, full source and successor
+identities, and applied prefix. A missing recovery anchor is not confirmation,
+and matching only the positions or CRCs is insufficient. This is a read-only
+local result, not an authenticated storage reply or permission to remove the
+receipt. It proposes no log entry and changes no wire or durable format.
+
+The signed Unix retirement canary checks the lookup before and after the
+authority commits, checks the restored ledger, and crosses the PG, reporter,
+each SHA-256 independently, and the prefix. It checks the Raft tail and
+storage receipt remain unchanged by lookup. The next slice must bind an
+authenticated reply to an exact receipt request and retain the ledger until
+storage positively confirms an authorized retirement transition.
+
+All 902 selected tests passed (Nextest
+`f53e32ec-d6db-486a-8def-c0803c4b4dec`). The full suite was not run.
+
+#### Cross-epoch abandonment: bind the authenticated confirmation to one attempt
+
+The candidate exchange signs a fixed-size receipt query with the storage-node
+credential scoped to the reporter and process incarnation. The authority
+verifies it against the registered credential before the linearized lookup.
+Only a positive exact match is signed back to that storage principal. The
+reply binds the complete query, including both command digests, prefix, cutoff
+and fresh attempt ID. Client confirmation consumes the original attempt and
+checks its monotonic deadline as well as the signed exchange's wall cutoff.
+
+The real Raft fixture drives the candidate envelope handlers directly: an
+uncommitted receipt has no positive reply, an incorrect credential fails,
+and a positive reply does not satisfy another attempt for the same receipt.
+The candidate is not exposed over a new RPC kind. Neither side can use the
+confirmation to delete the local receipt, clear its pin, or prune the ledger.
+
+All 903 selected tests passed (Nextest
+`bfcdf9d6-6afa-4977-bebb-90e38b7832ab`), along with formatting, strict Clippy,
+the storage-boundary and feature-graph checks, and `git diff --check`. The
+full suite was not run.
+
+#### Cross-epoch abandonment: serve the acknowledgement read over RPC
+
+The dedicated control-plane RPC V21 kind 21 now carries the exact query and
+confirmation using the shared authenticated request/response path. It requires
+a storage-node principal, binds the reporter and incarnation to that principal,
+and checks the current reporter incarnation in the same linearized read as
+the ledger lookup. A stale process, missing match or expired read cannot
+receive a positive reply. Signed leader-routing rejections can retry under
+the original deadline, with a fresh request identity per attempt. The
+frame reader caps the operation before reserving or allocating bytes.
+
+The real Raft fixture uses the Unix socket client and verified dispatch
+before and after commit, and rejects a crossed incarnation after commit.
+No live storage worker consumes the reply. Receipt removal, evidence of that
+removal, and authority-ledger pruning are still gated.
+
+All 927 selected storage and observability tests passed (Nextest
+`934c8b39-61cd-46fb-9160-292ebcf0a0a0`), as did formatting, strict Clippy,
+the storage-boundary and feature-graph checks, and `git diff --check`. The
+full suite was not run.
+
+#### Cross-epoch abandonment: consume confirmation at the local receipt
+
+The client retains opaque, consuming evidence of the authenticated reply,
+bound to the exact receipt, cluster and process incarnation, and the
+original deadline. A test-gated storage owner accepts it only after the
+network read ends. The owner then obtains fresh active route admission and
+the destination PG section, checks the historical Active source and current
+Peering destination, and pins the local process incarnation through commit.
+The old pending report itself does not have to remain nominated.
+
+Under a standalone writer transaction, the consumer reuses the bounded
+receipt inspector to validate the exact local historical command, successor,
+settled prefix and empty pending slot/indexes. It rechecks admission and
+the cutoff beside DELETE and before COMMIT. Successful removal changes only
+the node-local receipt, releasing its maintenance pin. Absence is not an
+idempotent acknowledgement. There is no new schema or wire format and no
+extra write on the foreground path.
+
+This is not worker activation. Production must use a storage-process-owned
+trusted control-plane client rather than accept confirmations from arbitrary
+clients. It also needs positive durable evidence that survives an ambiguous
+removal before the authority can prune its ledger and history pins.
+
+The signed Unix/Raft regression rejects a corrupted historical state digest,
+rolls back a SQLite delete fault without dropping the receipt, then confirms
+exact removal through a second connection. It preserves materialized state,
+log and reservation rows, rejects a repeated removal of the absent receipt,
+and shows the covering checkpoint can compact only after removal. All 905
+selected tests passed (Nextest `b18c5c14-ed0b-4678-8043-a6fe0f72f579`).
+The full suite was not run.
+
+#### Cross-epoch abandonment: use the storage node's configured authority client
+
+Managed startup transfers the authenticated client that completed the startup
+heartbeat into the prepared storage server. Before opening the server it
+checks the local storage-auth cluster and exact node/process identity. Plain
+and standalone startup install no reader. There is no per-operation client
+or detached confirmation input on the candidate storage entry point.
+
+The candidate rechecks the configured reader's identity before dispatch, then
+requests the exact acknowledgement without a route permit, a PG lock or a
+SQLite transaction. It acquires fresh local authority only after verification;
+an intervening process rotation or route change cannot authorize deletion.
+The signed Raft/Unix test uses the configured client for the actual removal,
+rejects crossed cluster/node/incarnation and plain reader setup, and checks
+that the authority exchange leaves the PG lock available.
+
+This does not start the worker or change any format. A durable post-removal
+proof is still required before scheduling autonomous removal or pruning the
+Raft ledger. Production also needs a bounded route projection that can
+continue after the old pending report is no longer advertised.
+
+All 928 selected storage and server startup tests passed (Nextest
+`5106a87c-ba66-4960-bb8c-bc30c6c7d04e`). The full suite was not run.
+
+#### Cross-epoch abandonment: durable exact receipt-removal replay
+
+PG schema V15 adds one node-local singleton carrying the full removed
+receipt identity. The configured-reader path copies the validated receipt
+and deletes it in the same writer commit. A failed deletion rolls the
+marker back and leaves the history pin intact. The marker does not itself
+pin local history or change the canonical state/checkpoint. No second
+durability commit, command, or RPC is added. V14 remains frozen and rejected.
+
+After a lost result, fresh authority confirmation for the exact same
+receipt may return `ExactReplay` from the marker without re-reading the
+compacted log. Absence alone, a crossed marker, and coexistence with a live
+receipt all fail closed. The original receipt writer cannot open another
+retirement while this singleton is awaiting the authority handshake. The
+local result does not authorize Raft ledger pruning. Reporting the marker
+back to the authority, fencing its eventual deletion, and enabling the
+worker remain separate steps.
+
+The Unix/Raft canary verifies rollback after marker insertion, then reopens
+the PG and confirms that a fresh, request-bound replay still succeeds after
+local log compaction. It rejects bare absence, separately crossed source and
+successor digests, a changed applied proof, and a recreated live receipt.
+All 1,029 selected tests passed (Nextest
+`dae2cf1a-0417-4765-a79e-b997d83027d5`), along with strict Clippy,
+formatting, boundary, feature-graph and diff checks. The full suite was not run.
+
+#### Cross-epoch abandonment: authenticate the durable removal observation
+
+The test-gated storage read binds an exact ledger subject to the reporter,
+process incarnation, current Peering route, topology, absolute cutoff and a
+fresh attempt ID. It reads the marker and excludes a conflicting live
+receipt under one SQLite snapshot; neither a pending report nor a retained
+log is needed. The authenticated transport and request-bound positive reply
+are separate from the ordinary retirement-receipt inspection. The Raft host
+rechecks the reporter and exact acknowledgement through its linearized read;
+this is an observation only and never submits a command or prunes anything.
+
+This slice uses the existing signed test transport and only admits the
+current destination epoch. Production still needs a dedicated authority-
+owned reader credential and a bounded route projection when that epoch is
+no longer current. The worker, authority pruning and completion-marker
+deletion remain gated.
+
+The signed socket regression rejects a live receipt, crossed marker and
+recreated live receipt. It accepts the marker after compaction with the old
+report removed from local configuration, rejects a crossed authority
+endpoint, and confirms no storage or Raft log mutation. All 1,277 selected
+tests passed (Nextest `02837034-a77f-454f-970d-8a4dfdaaf19b`), along with
+strict Clippy, formatting, boundary and feature-graph checks. The full suite
+was not run.
+
+#### Cross-epoch abandonment: dedicate the authority's removal-reader credential
+
+The gated V37 marker read now admits only the control-plane service
+principal with a separately provisioned storage-RPC credential. No
+frontend, maintenance, storage, admin or Raft peer credential can request
+it; the reader cannot sign other storage operations. The candidate Raft
+host owns an opaque reader bound to its configured storage endpoint,
+topology and transport credentials. Callers supply only the exact query
+and deadline, not a client or an already-decoded observation.
+
+The host captures the request from a linearized snapshot, releases Raft
+serialization for the storage call, then revalidates the authenticated
+reply through another linearized read. An unconfigured reader or crossed
+endpoint fails closed. This uses existing envelope tags and carries no new
+grammar or durable state. Static deployment provisioning, historical-route
+admission, worker selection and pruning remain gated.
+
+The signed socket canary observes the durable marker through the retained
+authority reader, with missing-reader and crossed-endpoint negatives. The
+auth matrix tests every operation, including valid signatures from the wrong
+role reaching the receiver, and rejects an unprovisioned service credential.
+All 1,278 selected tests passed (Nextest
+`820a081f-c367-4e1c-bdb7-b8dd2cfbc853`). The full suite was not run.
+
+#### Cross-epoch abandonment: observe removal after the route advances
+
+The authority can request the same marker from the original reporting
+node after the successor epoch has aged out of ordinary route history.
+The committed acknowledgement must still bind the exact subject and
+retain the historical Active source route and ordered Peering successor
+route. Before sending and after receiving, the authority checks those
+routes, the current access epoch, and the reporter's current endpoint,
+process incarnation, and lease. A new PG primary does not inherit the
+old reporter's marker. If the original reporter is unavailable, this
+operation supplies no observation and does not resolve the custody.
+
+The dedicated read-only RPC retains its original V1 encoding for same-epoch
+Peering reads. V2 binds the strictly later access epoch without changing
+the original successor or proof. The receiver uses its current admission,
+config, and lease plus its local exact marker; it does not require the
+original reporter to still be the PG primary or to cache the historical
+map. Missing or crossed evidence is not a positive reply. No production
+credential provisioning, worker selection, or pruning is enabled.
+
+The signed Unix/Raft canary passes beyond the ordinary history window,
+after a different primary takes the Active route and the receiver drops
+the historical routes from its config. The read leaves SQLite and the Raft
+log unchanged. Negative coverage includes missing source or successor
+history, a changed reporter incarnation, invalid lease, and crossed wire
+versions or epochs; the original V1 frames remain frozen. All 1,279
+selected tests passed (Nextest `a3a6d5c6-5a71-4669-8a68-3b0a74c886a6`).
+The full workspace suite was not run.
+
+#### Cross-epoch abandonment: keep the qualified removal observation intact
+
+The Raft host no longer reduces the authenticated reply to a bare query.
+The test-gated handoff keeps the request-bound evidence and its original
+cutoff in an opaque, non-cloneable holder. The first linearized read
+binds the exact Raft process and serving term; the post-RPC read must
+still select that term before qualifying the reply. The query remains
+available for inspection but cannot reconstruct the holder. Read-only
+revalidation consumes the holder and checks the same term and the current
+acknowledgement and reporter through a fresh linearized read. Both the
+pre-RPC snapshot read and the post-RPC qualification are deadline-bounded.
+
+This does not authorize a proposal or a local deletion. The eventual
+prune submitter must consume the evidence and revalidate it inside its
+own mutation serialization, rather than treating a previous successful
+read as current authority. Production credential provisioning, worker
+selection and both prune transitions remain gated. No wire or durable
+format changes in this slice.
+
+The signed Unix/Raft test rejects a crossed authority process, an
+in-flight reply crossing an election, and reuse of an already-qualified
+observation after that election. A fresh read in the new term succeeds
+without changing the storage state. The held ReadIndex gate regression
+confirms deadline expiry without a Raft append. All 1,280 selected tests
+passed (Nextest `0f4d04b8-a02b-4cbc-ae8f-dabdd5012da1`), along with strict
+Clippy, formatting, storage boundary and feature-graph checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: consume the observation at prune admission
+
+The candidate now consumes the qualified marker read under the same Raft
+serialization used for command submissions and heartbeat publication. It
+confirms the serving term and exact applied tip, and rechecks the receipt,
+historical routes, reporter and immutable cutoff in the committed view.
+A matching volatile heartbeat view must also agree: lease extensions
+that exist only in that view cannot authorize a prune. Preparation checks
+that the writable proposal still has the same term and tip. Waiting for
+serialization, reading the committed state, and preparing the proposal
+all share the original observation cutoff.
+
+The admitted holder is private and retains both serialization and the
+checked proposal. The test-facing result exposes only the observed receipt
+and tip after releasing the guard. No Raft command is constructed or
+appended, and neither the acknowledgement nor the local marker is pruned.
+The durable transition still needs exact, restart-safe evidence for
+authorizing marker deletion after the acknowledgement is removed;
+absence of the acknowledgement alone is not that evidence. Credential
+provisioning and worker selection remain gated.
+
+The signed RPC/Raft regression admits the exact receipt and applied tip.
+It rejects a crossed authority, an old term, a later committed reporter
+change in the same term, and cutoff expiry during writable-proposal
+preparation. Admission leaves the Raft log, checkpoints, and local
+marker unchanged. All 1,280 selected tests passed (Nextest
+`e7f84461-7954-4860-aa65-bc8c17ee7135`); strict Clippy, formatting,
+storage boundary, feature-graph and diff checks passed. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: retain the exact marker-deletion authority
+
+The test-gated deterministic transition changes the one ledger row per PG
+from `Acknowledged` to `MarkerDeletionAuthorized` rather than deleting it.
+The old acknowledgement stops qualifying as live; the exact source,
+successor, applied prefix, recorded route order, and reporter still
+identify the authorized local marker. Both historical routes remain
+pinned. A late heartbeat cannot reintroduce the old command, a later
+acknowledgement cannot overwrite the row, and exact prune replay is a
+no-op. A crossed or missing receipt is never inferred from absence.
+
+CPTS V3 is a separate candidate ledger carrier with explicit phase tags
+and frozen fixtures. Its decoder validates the bounded row set and
+retained routes. The candidate restore installs that ledger before
+history pruning in the test. V34 continues to write and accept only
+CPTS V2; no production snapshot or command grammar is changed. The next
+slice must connect the transition to the qualified Raft submission,
+version the enclosing durable formats, and accept only a positive
+authority observation for local deletion. Final reclamation of the ledger
+row must also wait for evidence that the local marker is gone.
+
+The canaries restore the exact deletion authorization from bytes after the
+ordinary history window, reject either missing route and crossed receipt
+identities, and verify that replay does not reopen acknowledgement custody.
+All 1,282 selected tests passed (Nextest
+`f1661581-ba5e-43cb-8be7-9c1ab455bfbf`); strict Clippy, formatting,
+boundary, feature-graph and diff checks passed. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: bind prune replay to the admitted receipt
+
+The candidate Raft owner uses the admitted, authenticated marker read
+under the existing submission lock to build CPTP V1 replay input. It
+retains the committed snapshot used at admission, samples the same
+authority clock used by retirement proposals, and tries deterministic
+application against that base and any matching heartbeat overlay. The
+input includes the exact receipt, a domain-separated SHA-256 of the
+entire acknowledgement row, the current access epoch and authority,
+reporter incarnation and endpoint digest, and the accepted time and
+immutable portable cutoff. Replica replay uses the recorded time and
+committed reporter/lease data, not its local wall clock. Replay of an
+authorization must match the exact retained prune-command identity,
+without consulting later route leases or advancing the watermark.
+
+Only the resulting candidate bytes and trial snapshot escape the lock.
+The live command decoder rejects those bytes; Raft, its checkpoints,
+and the storage marker remain unchanged. The next durable slice must
+advance the enclosing command and snapshot versions in tandem with
+actual submission and replay. Marker deletion and worker selection
+remain disabled.
+
+The signed RPC/Raft canary produces replay bytes through the admission
+owner, validates their deterministic phase change and exact replay,
+and checks that the live command decoder rejects them. Independent
+fixtures pin the carrier bytes and reject crossed acknowledgement,
+authority, reporter, endpoint and time bindings. All 1,284 selected
+tests passed (Nextest `479926d9-956a-419d-814a-c9272a38f03c`), along with
+strict Clippy, formatting, boundary, feature-graph and diff checks. The
+full workspace suite was not run.
+
+#### Cross-epoch abandonment: require exact prune replay after authorization
+
+The authorization row now retains SHA-256 of the complete canonical CPTP
+command. Matching a receipt and acknowledgement row no longer suffices.
+Exact replay is a no-op even after the epoch, authority, endpoint,
+reporter incarnation, and committed time advance. A different command
+with the same receipt is rejected, including one whose timestamp would
+have been valid for fresh application. Replay still requires intact
+retained route evidence but does not re-admit against today's reporter.
+
+The test-gated phased ledger advances to CPTS V4 to persist this digest.
+V3 remains frozen as rejection evidence; it cannot prove which command
+authorized deletion. CPTP V1 and the live command and snapshot formats
+are unchanged.
+
+The regression rejects individually crossed bindings both immediately
+after apply and after V4 restore in a later epoch. The exact original
+command remains a no-op across that restore. All 1,284 selected tests
+passed (Nextest `aed9a7eb-4c0b-44d2-b1c6-8308bb15d259`), along with strict
+Clippy, formatting, storage boundary, feature-graph, and diff checks.
+The full workspace suite was not run.
+
+#### Cross-epoch abandonment: persist the phased ledger in state V35
+
+The current snapshot writer and restore parser now use CPTS V4 in
+control-plane state V35. The enclosing snapshot, restart, peer, and
+journal grammars retain their versions, with separate frozen V35
+composites and unchanged V34 evidence. Restore validates the ledger
+before pruning history and retains the exact command digest and both
+routes for an authorized marker. The signed RPC trial exercises exact
+replay through the current snapshot codec.
+
+This slice advances the snapshot carrier before the command carrier.
+V22 commands cannot create a deletion authorization; CPTP submission,
+the worker, and local marker deletion remain gated.
+
+The signed trial round-trips through V35, and the Raft durable restart
+regression accepts only the original prune input after reopening the
+authorized row. V34 rejection is pinned at the state, snapshot, peer
+frame, and restart readers. All 1,434 selected tests passed (Nextest
+`4e5d1909-bd36-459b-81cb-c380f2b018c3`), along with strict Clippy,
+formatting, storage boundary, feature-graph, and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: commit exact prune authorization through Raft
+
+Command V23 tag 19 carries the frozen CPTP V1 replay input. The
+authenticated test-gated owner builds and validates it under command
+serialization, checks the committed base and matching heartbeat overlay,
+then checks the exact writable tip, serving term and original cutoff
+before dispatch. It does not retry or cancel an uncertain write.
+Decoded commands cannot go through the generic proposal sink; the
+single-authority submitter also rejects them. Retained log replay
+deterministically moves the V35 ledger to deletion authorization and
+records the canonical command digest.
+
+V35 state and all outer composite versions stay fixed. V22 command
+bytes and enclosing composites remain frozen, with separate V23
+specimens. The worker, production credential provisioning, and local
+marker deletion remain gated. The next step is the authenticated
+positive query for exact committed marker-deletion authorization.
+
+The signed RPC/Raft canary rejects detached proposals through both
+generic submission paths, then commits exactly one authenticated
+prune and one checkpoint. It decodes the checkpoint, replays the
+retained exact V23 command without mutation, and confirms the storage
+marker was not deleted. All 1,434 selected tests passed (Nextest
+`3523b688-125c-45fb-8ae8-e5e54652bc59`). Strict Clippy, formatting,
+storage boundary, feature-graph and diff checks passed. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: authenticate the committed marker-deletion authorization
+
+The test-gated PTCQ/PTCR V2 lookup uses the existing signed storage-node
+retirement RPC. It is a distinct inner request and confirmation, not an
+acknowledgement fallback. The authority requires the exact receipt and
+retained routes, the reporter's current process incarnation and bounded
+lease, and unexpired request time. A positive result binds the
+committed prune-command digest to the exact request. Storage receives a
+separate opaque confirmation from the signed-response verifier.
+
+The Raft read does not append or checkpoint. For WAL-backed state it
+requires healthy durable WAL publication. For legacy checkpoint-backed
+state it requires a completed durable checkpoint covering the selected
+applied tip. Starting or reserving an artifact write is not completion;
+an unconfirmed or in-flight replacement cannot produce a positive read.
+The server rechecks the original cutoff through response signing.
+
+The V1 and V2 carriers have separate exact authenticated composites.
+The current production binary still only admits the V1 lookup. This
+step neither deletes the storage marker nor releases the authority row.
+The next step is a storage-owned exact marker deletion that consumes
+this confirmation inside its admitted mutation boundary.
+
+The signed Unix/Raft canary rejects a plain acknowledgement, crossed
+receipt and reporter, and an uncheckpointed legacy authority; it returns
+the digest of the exact committed prune after checkpoint without another
+write. Cutoff tests cover expiry before and after signing. All 1,436
+selected tests passed (Nextest `61af224d-59f2-48d0-8728-783836b872c3`),
+along with strict Clippy, formatting, storage boundary, feature-graph
+and diff checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: complete exact marker deletion locally
+
+The test-gated node calls its configured authority before acquiring any
+PG lock, then consumes the signed confirmation under current route
+admission, the reporter's authenticated process, and the serialized PG.
+The runtime publication stays pinned through commit. Access may use a
+newer epoch than the retired successor; the exact local marker and
+committed prune digest identify the effect, not current PG primacy. The
+store checks the same authority again at the SQLite effect and commit
+boundaries.
+
+PG schema V16 changes the existing singleton from a live marker to an
+exact deletion receipt by writing the prune SHA-256 in one transaction.
+The former marker is no longer visible to the removal read or old
+retry. Keeping the receipt in the same slot proves ambiguous-result
+replay without another write or a second durable owner. Absence, a
+crossed subject or digest, and coexistence with a live retirement
+receipt fail closed. The completion receipt is still node-local, is
+not checkpoint or transfer state, and cannot be displaced by a later
+retirement. The next step is the authenticated report that lets Raft
+retire its authorization row. No production worker is enabled.
+
+The signed storage/Raft test exercises an advanced active route, SQL
+abort, restart-visible digest, exact no-write replay, and rejection of
+crossed or missing evidence. The authority log and checkpoint counts
+stay unchanged. All 1,450 selected tests passed (Nextest
+`49084db5-56c4-4c5f-98f6-52efbd0312f5`), along with strict Clippy,
+formatting, storage boundary, feature-graph, and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: authenticate exact marker deletion completion
+
+The test-gated Raft host uses the existing dedicated storage reader to
+request proof that the original reporter durably completed the authorized
+marker deletion. Before dispatch, the linearized selection takes the
+exact prune SHA-256 from the authorization ledger and binds the current
+route, reporter process, endpoint, and immutable deadline. The storage
+node answers only after observing the exact receipt and prune digest in
+one SQLite snapshot, with no conflicting live retirement receipt. An
+active marker, a missing row, or a crossed digest is not completion.
+The V3 request and reply are distinct from the active-marker V1/V2
+exchange. The authority revalidates its term and the authorization after
+the authenticated response; the resulting holder is not accepted by
+the earlier prune path.
+
+This is a read-only handoff. It enables neither a production worker nor
+ledger-row retirement and adds no schema change, checkpoint, or fsync.
+The next slice must consume the exact qualified completion under the
+Raft proposal boundary and define replay across ledger retirement.
+
+The signed Unix/Raft regression rejects an active marker, a crossed
+digest, and an absent receipt; it accepts the exact receipt and proves
+that the same proof survives SQLite reopen. Reads do not advance the
+authority log or checkpoint count. All 1,450 selected tests passed
+(Nextest `218cadc6-2d9c-4b8a-9677-54167c89d62a`), along with strict
+Clippy, formatting, and storage boundary and feature-graph checks. The
+full workspace suite was not run.
+
+#### Cross-epoch abandonment: admit completion at the Raft proposal boundary
+
+The qualified V3 deletion report is now consumed under Raft command and
+heartbeat serialization. It must still belong to the same local authority
+and serving term, name the exact authorized receipt and prune digest in the
+committed and applicable volatile views, and have committed evidence
+covered by the authority's durability boundary. The authority prepares a
+writable proposal at that exact tip and samples its own clock for the
+final reporter/lease check. All waits share the captured cutoff. The
+candidate returns only the admitted tip; it cannot append a command or
+release an authorization. Neither phase can use the other phase's evidence.
+
+For the durable follow-up, distinguish the *live authorization* from the
+*terminal replay receipt*. Removing the live row can release its history
+pins, but a missing row cannot establish completion: retain the exact
+receipt subject, prune SHA-256 and completion command SHA-256 in the same
+Raft transition. Exact log replay against the terminal receipt is a no-op;
+a crossed replay must not match or touch newer work. The storage node
+must be able to reconcile a lost reply or restart before clearing its local
+singleton. Keep terminal evidence bounded: a proposed slot is one last
+receipt per (PG, enrolled reporter), replaceable only once a newer exact
+completion from that reporter demonstrates that its prior singleton was
+cleared. A different reporter's completion cannot evict it; lease expiry
+alone cannot garbage-collect it. Before publishing the carrier, prove
+non-resurrection after history release and define collection on permanent
+reporter decommission. No new command, state format or worker is enabled
+by this admission slice.
+
+The signed regression admits the expected committed tip, rejects a
+different authority and expiry during writable-proposal preparation,
+and leaves the Raft log, checkpoint count and on-disk receipt unchanged.
+All 1,450 selected tests passed (Nextest
+`e355def2-5957-4fb0-b70f-e5a5317e6178`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: trial exact authorization retirement and replay
+
+The serialized candidate now builds a deterministic completion from the
+authenticated V3 report and authority-sampled time. It checks the exact
+live authorization, prune digest, reporter process and endpoint, route
+history, lease cutoff, and committed timestamp watermark in both the
+committed view and any applicable heartbeat overlay. A reappeared
+historical source report prevents retirement.
+
+The trial removes the active authorization and records the exact receipt,
+prune SHA-256 and completion-input SHA-256 together. Only the active
+authorization contributed history pins. Exact replay is a no-op without
+rechecking the old lease or routes; a changed command cannot retire
+another authorization. Each (PG, reporter) has one terminal slot. A
+later exact completion from the same reporter advances both source and
+successor epochs; a different reporter gets its own slot. The trial
+retains the projected snapshot and receipt map together and cannot
+publish either as ordinary Raft state.
+
+`CPTC` V1 is the frozen inner candidate input. There is no new Raft
+command tag, snapshot version, storage mutation or production worker in
+this slice. Next: keep historical-source reintroduction fail-closed
+without relying on released route pins, then add the durable command
+and snapshot carriers. Permanent reporter decommission still needs an
+explicit receipt-collection rule; temporary unavailability cannot
+remove terminal evidence.
+
+The signed integration exercised the exact transition without changing
+the live Raft log, checkpoints, or node-local receipt. Focused tests
+also cover crossed or expired admission, exact replay without the old
+route or lease, same-reporter rotation, and independent reporter slots.
+All 1,453 selected tests passed (Nextest
+`8928e692-4f18-4c2a-a64c-312b5222c6e9`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: fence retired source epochs
+
+The completion trial now advances a monotonic source-epoch floor per PG
+in the same transition that retires the authorization. The fence does
+not depend on retaining a particular reporter's replay receipt, process
+incarnation, or historical route. A later heartbeat for that PG cannot
+report a pending command at or below the floor. Reject the report; do
+not convert it into absence or renew its lease. A command from a newer
+epoch, an unrelated PG, or a genuine report of absence still goes
+through ordinary validation.
+
+The floor is PG-wide, unlike the replay receipts. An unchanged sparse
+epoch marker may outlive its exact historical PG route, and ordinary
+route reconstruction can then use today's primary at the older epoch.
+Checking only the original reporter or command digest would not cover
+that case. Completion also refuses to install a floor if it already
+covers a retained pending report for that PG. Candidate recovery discovery checks
+retained reports against the fence before consulting reconstructed
+routes; corrupt or contradictory observations are errors, not empty
+recovery results.
+
+The trial exercises ordinary heartbeat apply and recovery discovery
+behind this fence, without exposing the projected snapshot. No live
+heartbeat or recovery dispatch is changed yet. The next carrier must
+persist the PG floor independently of per-reporter receipts and reject
+stale retained reports on restore. Reporter decommission must not
+lower or remove the floor.
+
+Regressions confirm that the unguarded path can act on a sparse-route
+report from a different primary, while the trial rejects both original
+and rebound reports without mutation, at current and historical
+heartbeat epochs. They also preserve recovery for newer work and an
+unrelated PG. All 1,455 selected tests passed (Nextest
+`3243cd9f-9c08-4901-a2c7-9b6d0ef6809d`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: restore terminal receipts and PG floors
+
+The candidate snapshot now keeps a framed V35 view and its terminal
+ledger together under one SHA-256 checksum. `CPTL` V1 stores sorted
+PG floors independently of sorted per-(PG, reporter) receipts. The
+decoder bounds the row counts by those scopes before building either
+map, requires canonical order and known topology, and rejects terminal
+receipts beyond their floor or in the future. Each source epoch can
+have at most one terminal receipt per PG.
+
+Restore rejects a canonical base snapshot with a pending report or
+active retirement authorization at or below the terminal floor.
+It does not reconstruct or pin routes for terminal evidence. Exact
+completion replay and floor-only state still restore without old
+history. The composite `CPTX` V1 fixture is append-only. This is not an
+installed Raft format: production V35 reads and writes are unchanged
+and ordinary Raft restore rejects the candidate. The next integration
+must consume the completion in a versioned Raft command and include the
+terminal ledger in the ordinary snapshot and recovery boundaries.
+
+The exact composite and signed integration round-trip the terminal
+state and replay the completion without mutation. Resealed malformed
+carriers and a stale report accepted by ordinary V35 restore are
+rejected by candidate restore. All 1,457 selected tests passed (Nextest
+`b47d0054-d2e6-4626-8fab-27a55bbaeeeb`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: integrate the terminal ledger in the ordinary snapshot model
+
+The ordinary control-plane snapshot now owns the terminal ledger. A
+test-gated V36 selection uses the existing snapshot V1 frame and
+canonical text parser, embedding CPTL V1 as
+`peering_terminal_retirements`. The parser bounds the hex field before
+decoding, checks it before route history pruning, and rejects stale
+pending reports and crossed live authorizations. The same fence is
+consulted by ordinary heartbeat apply, pending recovery discovery, and
+acknowledgement application. Existing V35 states have no terminal
+ledger; production still only accepts and writes V35.
+
+The frozen V36 fixture and signed integration use the ordinary envelope
+instead of the earlier CPTX experiment, whose bytes remain frozen.
+This does not install V36 or submit a command. Next, coordinate the
+normal V36 state-version selection and versioned retirement command,
+then admit submission only through the authenticated completion holder.
+
+The frozen candidate and signed integration round-trip and replay
+against the ordinary snapshot envelope. The ordinary heartbeat and
+pending recovery code reject a stale source when exercised with the
+restored candidate, and a resealed stale snapshot fails at restore.
+All 1,458 selected tests passed (Nextest
+`e65ec0ea-b6b0-4c47-9e9e-fbd08cb4dc7c`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: promote V36 state and V24 replay
+
+Ordinary snapshots now write and restore V36. The V24 command catalogue
+adds tag 20 for the existing CPTC V1 retirement input. Committed
+application and the authenticated trial share the same deterministic
+transition; the terminal receipt and PG floor remain in the same snapshot
+as the authorization removal. The serialized proof is not proposal
+authority: both generic Raft submission paths and the single-authority
+command sink reject it. No worker or storage-side receipt removal is
+enabled here.
+
+The state and command catalogues and their nested restart, peer, WAL,
+compaction and journal fixtures are append-only. Snapshot V1 and the
+other enclosing grammars do not advance. The earlier CPTX experiment
+retains its explicit nested V35 codec only for testing; ordinary restore
+rejects V35, and ordinary log decode rejects V23. The next step is the
+closed authenticated submission, including the final deadline/tip
+check, durable completion publication, and lost-reply reconciliation.
+
+The signed fixture compares committed V24 apply with the authenticated
+trial's V36 snapshot, replays the exact command without changing state,
+and confirms generic submission does not advance Raft. All 1,458
+selected tests passed (Nextest
+`62aec77d-0e10-479b-b730-170ba03a287c`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: submit completion only from qualified evidence
+
+The gated host now consumes the authenticated completion holder under
+Raft serialization. It validates deterministic application on the
+committed snapshot and any matching heartbeat overlay, rechecks the
+serving term and exact tip, samples its own clock, and checks the original
+cutoff immediately before one dispatch. It does not retry an accepted or
+ambiguous Raft submission. WAL-backed authorities use the existing
+durability path rather than adding a checkpoint; checkpoint-backed
+authorities establish coverage before acknowledging success.
+
+Internal reconciliation is a bounded linearized read for the exact
+receipt and prune digest. It only returns a positive result once durable
+coverage is established and neither appends nor checkpoints. A missing
+or crossed match is not evidence of completion. A previously qualified
+holder cannot append again after the authorization has been retired.
+The local completion receipt stays in SQLite. Exposing durable completion
+to the storage process and authorizing that last local cleanup, along
+with production credential/worker selection, remain separate steps.
+
+The signed fixture proves that a lost completion reply reconciles
+against the durable V36 receipt, an old qualified holder cannot append
+again, and a matched but uncheckpointed receipt does not return
+positive evidence. Exactly one completion entry and one covering
+checkpoint are added in the checkpoint-backed fixture. All 1,458
+selected tests passed (Nextest
+`d7497869-3649-480f-80fd-678aa35b42a8`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: return exact durable completion to storage
+
+The test-gated configured storage client now polls the authority for
+the exact completion receipt and prune digest. PTCQ/PTCR V3 uses the
+same authenticated retirement read operation but cannot be mistaken for
+V1 acknowledgement or V2 deletion authorization. It binds the process,
+subject, digest, cutoff and fresh attempt. The authority reuses the
+linearized durable read, verifies the current leased reporter, and
+rechecks the cutoff after signing. The terminal receipt does not need
+the old route history. A live authorization, crossed receipt or digest,
+and a completion not yet covered by durable state are not positive
+evidence.
+
+Storage obtains the confirmation from its configured authority without
+acquiring a PG lock. It rechecks that it still belongs to the current
+credentialed process. The holder is distinct from deletion authority
+and the SQLite receipt is unchanged. Next: consume it under the current
+local route and PG transaction to clear only the matching receipt.
+The production worker remains disabled.
+
+The signed integration returns the exact durable receipt only, rejects
+the crossed and uncovered cases, and leaves SQLite, the log and
+checkpoint counters unchanged. The V3 inner and signed composite
+fixtures and response-cutoff tests passed. All 1,460 selected tests
+passed (Nextest `18bbd4f6-c275-4738-a588-44f1c0abe1a2`), along with
+formatting, strict Clippy, storage boundary, feature-graph and diff
+checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: clear the exact local completion receipt
+
+The gated storage path reads V3 completion from the configured authority
+before acquiring a PG section. It then pins the current local route,
+reporter process, metadata section and PG store, intersecting the
+confirmation deadline with the route fence. Distinct opaque proofs
+authorize marker deletion and completion-receipt clearing; neither can
+substitute for the other.
+
+The local SQLite transaction requires the exact completed singleton
+subject and prune SHA-256, with no conflicting live retirement receipt.
+It rechecks authority beside DELETE and before COMMIT. If no singleton
+or live receipt is present, return `AlreadyAbsent` without committing a
+write. This is safe convergence after a lost reply only in the presence
+of the separately authenticated durable completion; it does not assert
+how the local row disappeared. Active markers and crossed receipts are
+not removed. Clearing adds no schema, wire or consensus change. It makes
+the bounded local singleton available for the next retirement, while the
+authority still keeps its replay receipt and PG floor.
+
+Production worker selection and credential provisioning remain gated.
+
+The signed regression rejects a live marker, crossed digest or source,
+and a conflicting live receipt, with no mutation. A fault after DELETE
+and expiry before commit both preserve the row. A lost successful reply
+reconciles to local absence without a second write; reopening confirms
+the absence while the replicated metadata and Raft receipt stay intact.
+All 1,460 selected tests passed (Nextest
+`831d0982-8148-44f3-9b5e-4926f47d747b`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: discover local retirement work after restart
+
+The gated storage node can now inspect one PG's retirement work in a
+single read-only SQLite snapshot. A retirement receipt selects the
+acknowledgement lookup; an active removal marker selects the
+marker-deletion authorization lookup; a completed deletion receipt
+selects the exact durable completion lookup, including the prune
+SHA-256. An empty store yields no local work, not successful
+completion. The successor prefix is validated from the retained row;
+discovery does not need the old command log or contact the authority.
+
+Selection requires the configured reporter credential, current route
+admission and bounded process lease. The inventory rejects coexisting
+rows and crossed PG, reporter, epoch or successor prefix. The result
+is only a work hint: the chosen path must obtain fresh signed authority
+and re-read the exact row at the effect boundary. This adds no write,
+durability operation, background loop or production selector. Next:
+wire one bounded resume attempt for each phase before adding periodic
+worker selection and credential provisioning.
+
+The signed regression observes every phase without a write, reopens the
+completed receipt, and rejects a missing credential, expired deadline,
+coexisting rows, crossed PG or reporter, malformed proof, and crossed
+prefix. After clearing, no local work remains. All 1,460 selected tests
+passed (Nextest `6152739b-031b-41ed-8550-2f849c6e4823`), along with
+formatting, strict Clippy, storage boundary, feature-graph and diff
+checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: resume one local retirement phase
+
+A gated node now discovers a PG's current receipt phase and attempts
+exactly one transition. It dispatches only the corresponding signed
+acknowledgement, deletion-authorization, or completion lookup; it does
+not follow on to the next phase in the same pass. The initial monotonic
+deadline and absolute cutoff are intersected with the discovery route's
+lease and carried into the request and effect. A later route refresh
+cannot extend that attempt. Discovery releases its route and SQLite
+guards before the authority RPC. The existing typed effect then
+reacquires current admission and rechecks the exact row before writing.
+
+Idle, not-ready and pre-effect expiry leave the phase unchanged.
+A dark or delayed authority does not turn a local receipt into
+completion. The next pass rediscovers durable state, including
+after an ambiguous result. This adds no schema, wire, foreground
+durability, or background worker change. Next: add a bounded periodic
+selection policy and provision the authenticated authority/storage
+readers without bypassing the existing process identity checks.
+
+The signed regression advances each phase in a separate pass, proves
+the PG is unlocked during the authority read, and rejects a crossed
+replacement installed while the reply is in flight. It also exercises
+missing authority, pre-effect expiry and idle rediscovery after a lost
+clear reply. All 1,460 selected tests passed (Nextest
+`a99fbb41-da57-4bcc-8160-6ab8a3b24d3a`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: remove an acknowledged receipt after map advance
+
+A live retirement receipt pins the local command history and settled
+successor prefix, even when the cluster publishes a newer map. The
+original reporter can now remove the receipt under the current route
+fence after that advance, without being the current primary or having
+the old routes configured locally. The signed authority lookup still
+requires the exact live acknowledgement, the current reporter
+incarnation, and both retained historical routes, including the ordered
+successor cohort. The local transaction still validates the full
+settled prefix and historical bridge and atomically exchanges the live
+receipt for the exact removal marker. The original Peering inspection
+that mints an acknowledgement retains its current-successor requirement.
+
+The signed regression advances the map before receipt removal, moves the
+primary to another node, removes local historical routes, and shows that
+a damaged historical state digest still blocks removal. After restoring
+the digest, it verifies the durable marker, unchanged replicated
+metadata, and no additional Raft entry. This adds no schema, wire, or
+foreground durability change. Periodic selection and production reader
+provisioning remain gated.
+
+All 1,461 selected tests passed (Nextest
+`d2a02300-910f-4834-8aec-4f1985a2d57f`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: bound and rotate retirement passes
+
+The candidate worker now has a one-pass policy, separate from the eventual
+timer. It walks the node's sorted local PG inventory from just past the
+last attempted PG, wraps once, and visits at most sixteen distinct PGs.
+An idle or failed inspection consumes its visit; a failure does not end
+the pass or reset the cursor. Each visit can advance only one existing
+retirement phase. The pass retains typed outcomes for the worker instead
+of treating an error or an empty inventory as completion.
+
+The pass intersects the caller's absolute and monotonic cutoffs with an
+eight-second budget; each visit gets at most two seconds of the remaining
+budget, shortened further by current route admission. Expiry stops before
+the next visit without advancing past it. The cursor is in memory only:
+restart resumes selection from durable PG rows and requires fresh signed
+authority again. The candidate tests cover rotation past a failing PG,
+wraparound, expiry on either clock, and a signed multi-PG pass advancing
+only the live receipt after a map change. No timer, production reader
+provisioning, new storage write or format change is introduced.
+
+All 1,463 selected tests passed (Nextest
+`9fcadf6f-8bf9-4793-b910-05ce10fe6cb2`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: configure the authority's reporter reader
+
+The managed storage node already carries its authenticated control-plane
+client from bootstrap. In the opposite direction, the authority-owned
+candidate reader now takes a configured node-to-endpoint directory rather
+than a single pinned target. It selects only the original reporter named
+by the qualified observation probe and checks its current advertised
+endpoint and PG topology against the configured client before dialing.
+It never dials a probe-provided address or falls back to another reporter.
+An empty directory or duplicate node is rejected.
+
+The dedicated signing capability requires the ControlPlane service role
+and the exact credential accepted by the storage RPC verifier, including
+cluster, ID, version, and secret. The verifier supplies the topology
+authentication domain; the capability still authorizes only receipt
+inspection. The signed tests exercise two configured storage targets,
+missing/crossed reporter entries, and the original reporter after map
+advance; credential tests reject wrong-role and mismatched verifier
+credentials. Production configuration must still supply the scoped reader
+credential and endpoint directory before enabling any periodic worker.
+No worker, format change, or new durable write is introduced here.
+
+All 1,463 selected tests passed (Nextest
+`c48ec1ee-130b-4f3f-a71c-1d0578cab773`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: provision the dormant authority reader
+
+The replicated static manifest can now opt into a dedicated
+`peering-receipt-reader` credential. It has no per-node or instance ID,
+requires one active signer when configured, and is loaded only on Raft
+authorities and storage RPC listeners. The authority builds its reader from
+the same canonical endpoint directory and topology used by its other
+storage RPCs; the storage listener includes the scoped service credential
+in its verifier without granting it frontend, admin, or storage-node
+permissions. Startup retains the reader before exposing the ordinary
+control-plane listeners, without sending any new RPCs.
+
+The configuration regression checks the actual storage listener verifier
+against the authority's signer, and checks absent, inactive, and invalid
+principal cases. The candidate receipt-inspection RPC, authority transitions,
+and periodic worker remain gated. This adds no command/storage wire or
+durable-format changes.
+
+All 1,664 selected tests passed (Nextest
+`98309319-736d-4820-b41f-4f25f9c874e3`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: expose only the receipt inspection receiver
+
+Ordinary authenticated storage dispatch now serves the reserved V37 kind
+210 independently of the candidate write selector. The dedicated
+receipt-reader service is its only authorized caller. The receiver still
+requires current route admission, a bounded lease, exact node, topology
+and process incarnation, and the matching durable marker or completed
+receipt. Absence does not yield positive evidence. The stable V1–V3 request
+and reply specimens and pre-authentication request-size cap are unchanged.
+
+The ordinary-dispatch regression runs with the candidate writer disabled,
+rejects absence and a crossed incarnation, and verifies a request-bound
+positive response and unchanged SQLite state. This does not install a
+retirement phase, enable the authority's observation driver, or run a
+periodic worker. Existing on-disk formats and inner wire bytes do not change.
+
+All 1,464 selected tests passed (Nextest
+`071ed0d4-6e9d-4d41-b4a7-e93ca566a75b`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: compile the authority's one-shot observation path
+
+The hosted Raft authority can now prepare and qualify the two read-only
+observations in ordinary builds: an exact removal marker and an exact
+completed deletion receipt. A first linearized read selects the exact
+reporter and term, then releases authority serialization for the
+authenticated storage RPC. A second linearized read rechecks the term,
+epoch, reporter process and endpoint, and exact ledger phase and digest.
+The host checks durability health before and after qualification. No
+wire or durable formats change.
+
+The original cutoff remains binding, and qualification rejects the reply
+if the reporter's new lease no longer covers it. Tests cover the
+shortened-lease case and an authenticated in-flight response whose
+reporter becomes unavailable in the same Raft term, alongside the
+existing term-change and crossed-response cases. Neither observation
+can submit a proposal in an ordinary build; scheduler selection and
+retirement mutations remain gated.
+
+All 1,464 selected tests passed (Nextest
+`9c39778c-4fe4-4fc8-a841-25e775f7e01e`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: enable one-shot authenticated prune submission
+
+Ordinary builds can now consume an opaque, qualified removal observation
+to submit one prune. The proposal owner checks the exact authority process,
+Raft term and applied tip under command serialization. It validates the
+receipt and reporter in both the committed view and any matching heartbeat
+overlay, and samples the authority clock before construction and just
+before dispatch under the original cutoff. Generic command submission
+still rejects detached prune bytes. The one-shot path never retries an
+uncertain dispatch.
+
+WAL-backed authorities use normal committed-apply durability without
+adding a checkpoint; checkpoint-backed hosts must establish coverage
+before returning success. The signed regression uses the ordinary host
+entry, rejects evidence on the wrong authority and a second already-qualified
+observation after the phase advances, then verifies exactly one prune and
+covering checkpoint. It does not delete the local marker. No wire or durable
+formats change; marker completion submission and both workers remain gated.
+
+All 1,464 selected tests passed (Nextest
+`28e054e9-f9c5-4d75-ae4e-49ec38fcf1a2`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: enable signed prune confirmation and one-shot marker deletion
+
+The ordinary Raft authority now answers the existing V2 signed lookup
+only for the exact durable prune and the current leased reporter. The
+lookup never appends or checkpoints. It requires healthy WAL durability
+or a confirmed covering checkpoint; an attempted replacement alone
+does not confer coverage.
+
+The storage process's configured authority client gets that confirmation
+before taking any PG lock. The private local effect then pins the current
+route and process incarnation through commit and changes only the exact
+matching live marker into a deletion receipt carrying the prune SHA-256.
+Exact replay performs no write. The signed regression checks a denied
+confirmation, an unlocked PG during the lookup, SQL rollback, exactly
+one successful row change, and restart-visible receipt evidence. Neither
+the candidate write selector nor the old primary assignment is required.
+There is no wire or format change; V3 completion, receipt clearing, and
+both periodic workers remain gated.
+
+All 1,464 selected tests passed (Nextest
+`b816c4fe-44cb-4626-bcca-a476738a47d6`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: enable one-shot completion and exact local receipt clearing
+
+The ordinary Raft host can consume the qualified deletion receipt under
+command serialization and submit the exact V24 completion. Detached
+commands remain inadmissible. The proposal rechecks the term, applied
+tip, reporter, digest, and original cutoff, and does not retry an
+uncertain dispatch. WAL-backed submission uses existing durability;
+a checkpoint-backed host publishes coverage before reporting success.
+
+The existing signed V3 lookup now serves the exact durably covered V36
+completion in ordinary builds. Storage calls it before acquiring any PG
+locks; current route and reporter admission plus the exact receipt and
+prune digest then gate the SQLite delete. Absence is only a no-write local
+outcome after signed completion, not positive evidence by itself. The
+signed regression exercises the actual one-shot host and storage entry
+points, with crossed-authority rejection, no locks during lookup, lost
+replies, uncovered-checkpoint rejection, and exactly one local deletion.
+No new format bytes or periodic worker selection are introduced.
+
+All 1,464 selected tests passed (Nextest
+`4659ab37-cef4-4ce4-8695-40782e4147db`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: schedule bounded storage-side retirement
+
+The managed storage-node refresh lifecycle starts one local retirement
+lane only when both the authenticated authority client and the dedicated
+receipt-reader verifier credential are configured. The lane has its own
+cursor and waits five seconds between passes. It holds neither heartbeat
+submission serialization nor a PG lock across the signed authority lookup.
+Heartbeat scans and lease-only renewals stay on their existing lanes.
+Shutdown joins retirement with the refresh service and stops starting PG
+attempts after observing the stop signal.
+
+The existing pass caps still apply: at most sixteen local PGs, eight
+seconds total and two seconds per PG, with a tighter route/lease cutoff.
+Each visit attempts at most one phase, and a failure does not block
+subsequent PGs. The signed worker regression removes an acknowledged
+receipt after map advance and leaves the marker for the next phase. The
+unprovisioned refresh test verifies no extra lane starts. Authority-side
+selection and the retained UploadPart startup selector remain gated. There
+are no new format bytes or foreground durability operations.
+
+All 1,465 selected tests passed (Nextest
+`c65d9610-53f6-4144-a743-6f1079379636`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+The provisioned lifecycle regression now enters through the actual refresh
+spawn API rather than invoking the retirement loop directly. It samples the
+renewal count after both the signed retirement reply and the next full scan
+have signalled entry to their gates, then observes a later successful
+cached heartbeat renewal before starting shutdown. Neither gate can open
+on a timeout; each releases on dropping its sender, including on test
+failure before joining the workers. After both heartbeat
+lanes exit, shutdown must still wait for retirement. Releasing the signed
+reply finishes the exact local phase and allows shutdown to join the last lane.
+All 1,465 selected tests passed again (Nextest
+`f70af70c-a1d4-4233-9fa2-3399f15ca936`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. After adding the
+explicit second-scan entry signal, all three focused lifecycle tests passed
+(Nextest `9d7147e2-a4ee-4bdd-a824-51a3fcf219f6`). The same three passed with
+explicit-release gates (Nextest `a1532723-a393-4142-88fd-7c7ce275b14c`).
+
+#### Cross-epoch abandonment: schedule bounded authority-side retirement
+
+A provisioned Raft service starts an independent retirement lane after
+publishing its ordinary listeners. A bounded linearized read selects up
+to sixteen live ledger entries in PG order, starting after the last
+attempted PG and wrapping once. The pass snapshots each selected phase:
+acknowledged entries can attempt prune; deletion-authorized entries can
+attempt completion only with the matching prune digest. Terminal entries
+are not selected. Errors consume a visit so one unready PG cannot starve
+later entries. No ledger hint confers submission authority.
+
+The lane waits five seconds between passes, with eight seconds of
+pre-dispatch work per pass and at most two seconds per attempt. It does
+not hold heartbeat serialization during storage observation. Submission
+uses the existing bounded revalidation and does not cancel or retry an
+already dispatched Raft command. Dropping the service stops further
+selection without waiting on such a command. No extra format or
+foreground durability operation is introduced.
+
+The signed regression exercises the spawned lane's prune, rejects completion
+while the storage marker is still live, and converges a deleted marker
+through the same authority pass. A selection test checks ordering, limits,
+wraparound, and the exact digest. The cross-epoch recovery handoff and
+retained UploadPart startup selection remain gated.
+
+All 1,466 selected tests passed (Nextest
+`660b145d-f805-4376-9a5d-e6c3449d4175`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: admit the authenticated restart read
+
+An opted-in storage node can now serve the existing V37 kind 206 restart
+inspection to an authenticated frontend without the test selector. The
+installed full-map projection must bind this process, the exact nominated
+historical source and the successor cohort. After acquiring the PG, the
+receiver rechecks the installed map and route lease and pins that projection
+through inspection. A raw configuration cannot stand in for a full-map
+projection, even when it names the same source. The receiver performs no
+durable mutation, and an absent slot never proves retirement.
+
+The regression disables the selector and uses signed Unix and TLS transport: the
+same source is rejected with raw config, observed under the matching full
+map, and rejected again after that projection is removed. The test checks
+both metadata state and the SQLite mutation count. No new wire format or
+fixture is needed. The production collector, selection and successor
+mutation handoff remain to be wired; live UploadPart selection is unchanged.
+
+All 1,466 selected tests passed on the final run (Nextest
+`4f7fb0e1-cc94-46d9-a06c-11dd155c1805`). An earlier run timed out in the
+existing retirement-worker lifecycle test after its first discovery attempt
+rejected the captured route; that test passed on an isolated rerun and in
+the final run. Formatting, strict Clippy, storage boundary, feature-graph
+and diff checks passed. The full workspace suite was not run.
+
+The lifecycle fixture must not require first-pass retirement discovery to
+win a race with first heartbeat publication. Discovery captures the route
+before acquiring the PG and fails closed if publication changes that
+route before the final check. The periodic retry waits five seconds, past
+the fixture's two-second arrival timeout. The fixture now holds the first
+heartbeat scan until the worker reaches its signed authority request, then
+lets the first scan publish and holds the second scan to measure cached
+renewal. Both the production stale-route check and retry cadence are
+unchanged.
+
+With the TLS case and ordered lifecycle fixture, both focused tests and
+all 1,466 selected tests passed (Nextest
+`9021da04-695a-458d-82fb-3c4e99cd0f68` for the broader run). Formatting,
+strict Clippy, storage boundary, feature-graph and diff checks passed.
+
+#### Cross-epoch abandonment: collect and qualify one authority observation
+
+The Raft host can now perform one bounded advisory restart observation. A
+linearized read binds the probe to the historical report, topology, current
+reporter process and cutoff. The configured read-only Peering receipt
+reader sends kind 206 to the exact advertised endpoint. This uses the
+startup directory's pinned credentials and topology but the probe's
+target epoch. No Raft or heartbeat serialization spans storage I/O.
+
+The host rereads the authority after the signed reply, within the same
+cutoff and serving term. Qualification rejects changes to the report,
+reporter lease or process, the ordered cohort or its process identities,
+and a successor whose prefix disagrees with the current heartbeat.
+Discovery is advisory, including when there is no pending evidence.
+This attempt emits no checkpoint, proposal or storage mutation. The
+periodic restart scheduler, successor mutation and live UploadPart
+selection are unchanged.
+
+The Unix/TLS regression uses the authority credential and checks unchanged
+SQLite state and mutation count, Raft log, and durable restart artifact.
+The qualification matrix also rejects replacement of a non-primary
+process. All 1,466 selected tests passed (Nextest
+`b9bcda04-d472-45b4-a517-e96f6a65ddde`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: schedule read-only authority restart discovery
+
+The provisioned Raft worker runs a restart pass after each retirement
+pass, with a separate eight-second budget and PG cursor. One linearized
+directory read walks up to 128 PGs in order, wrapping once. Only Peering
+PGs whose projected primary reports an older pending identity are hints.
+The report does not identify the command family; the exact signed storage
+read remains responsible for that check. At most four observations start
+per pass, each with up to two seconds. The cursor advances on attempted
+failures and on PGs without a candidate, but never skips unvisited work
+after expiry, stop, or the observation cap.
+
+An observation goes only to diagnostics, not to a mutation queue, a durable
+checkpoint, or a new authority. Shutdown stops new work at subsequent
+admission checks; an in-flight read is bounded by its original deadline.
+No change is made to successor selection or live UploadPart activation.
+
+The regression exercises the spawned production lane over signed Unix
+and TLS. It waits for the actual completed pass result and requires
+`OriginalSourcePending` for the requested PG, so a read starting without
+successful qualification cannot pass. Both the explicit and spawned passes
+leave the Raft log, restart artifact, and SQLite state unchanged. Candidate
+and cursor tests cover wraparound, historical-only hints, failure, stop,
+deadline and attempt
+limits. All 1,468 selected tests passed (Nextest
+`bc01380e-130e-44b8-afc6-a081c450ddaf`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run. After replacing the read-index polling with
+the completed-result check, all four targeted tests passed (Nextest
+`4c2b16b0-e24a-45e6-9f0f-3282c54de4af`).
+
+#### Cross-epoch abandonment: select an already-installed successor
+
+The periodic restart pass can now produce an opaque, term-bound successor
+selection from a signed reply and its second linearized read. The original
+source and missing evidence remain distinct observations, never selections.
+The selection carries the exact successor identity, prefix and phase,
+authority incarnation, primary process and ordered cohort. It requires
+live identified members and intersects the original probe cutoff with
+both snapshots' cohort leases and any replacement grace cutoff.
+
+The worker reports this selection in diagnostics and discards it. It
+does not create a successor, hand it to storage, publish a marker, apply a
+command, release a reservation, or retire a slot. Any future consumer must
+revalidate the serving term and match fresh durable evidence to the exact
+selection. No wire or durable format changes are needed. Live UploadPart
+selection is unchanged.
+
+The selector-off Unix/TLS fixture installs a successor explicitly and
+derives its source-preserving heartbeat through the test projection. In
+production that heartbeat projection is still gated, so the worker's
+successor-selection path does not by itself make cross-epoch recovery
+live. The read-only test checks the selected identity, phase, prefix and
+term, and checks that qualification leaves storage and Raft unchanged.
+
+All 1,468 selected tests passed (Nextest
+`caa61b26-d46d-4034-88e0-7997a810a661`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: fence the source-preserving heartbeat
+
+The complete-log heartbeat projection now requires an installed full-map
+projection matching the nominated report and ordered cohort, and the
+heartbeat incarnation must match the installed storage process. The
+server checks those bindings under the PG lock and verifies the captured
+config, route lease, process and projection again after the scan. It
+preserves the original source only for the exact old slot or a validated
+successor, and rejects a missing slot before or after reset.
+
+This is not enabled by provisioning the Peering receipt reader. Legacy
+and complete commands can share the historical report and tombstone
+grammar, so neither one alone identifies which recovery policy owns
+that report. The guarded projection stays behind the complete-log startup
+gate; raw-config test fixtures retain their explicit test-only path.
+The signed Unix/TLS canary uses the guarded path and checks raw-map,
+crossed-incarnation and missing-slot rejection without durable mutation.
+No production writer or successor apply path is enabled.
+
+The Unix/TLS regression also pauses after the heartbeat contains the
+historical report and successor prefix, then publishes a replacement full
+map with the same epoch and report but a changed peer endpoint. The final
+check must reject that completed scan and the shared submission boundary
+must not call the authority sink. The fixture verifies unchanged SQLite
+state before restoring the original map.
+All 23 focused tests passed with the race regression (Nextest
+`cab2e303-b8c3-4b63-96c8-3a6b6eba1185`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks.
+
+All 23 focused tests and all 1,468 selected tests passed (broader Nextest
+`9c03a6a2-a508-434d-a0a5-5f2ced7ce891`), along with formatting,
+strict Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: prepare a term-bound successor handoff
+
+A successor selection now retains the exact in-process Raft authority that
+issued it. A consuming preflight rejects a different authority instance
+even if it reports the same term and snapshot. On the originating host it
+performs another bounded linearized read, requires the original serving
+term, and revalidates topology, source report, primary process, ordered
+cohort, and the successor's observed prefix. A shorter cohort lease or
+replacement cutoff invalidates the selection; renewed leases cannot
+extend the captured cutoff.
+
+The resulting opaque holder is not a signed carrier and is not dispatched
+by the periodic worker. Heartbeat evidence cannot distinguish an
+installed slot from publication-started at the same prefix. A future
+receiver must still validate the exact durable identity and phase under
+its own admitted route and deadline. No storage mutation, Raft proposal,
+wire change or production UploadPart activation is introduced.
+
+The signed Unix/TLS fixtures prove that the original authority can
+prepare the exact selection while a separate authority with the same
+term cannot. The Unix fixture also forces a real term change while the
+selection is still live and checks rejection. The current-state matrix
+rejects a shortened member lease, replaced cohort member, changed
+prefix and expired selection. All 24 focused and all 1,468 selected
+tests passed (broader Nextest `4c0091f7-9185-498b-a08e-4f63d6567b99`),
+along with formatting, strict Clippy, boundary, feature-graph and diff
+checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: freeze the successor handoff payload
+
+The consuming preflight holder can now encode a fixed-size PSHQ V1
+payload for a future authenticated outer RPC. It preserves the captured
+local deadline and the original portable cutoff. The payload binds the
+source and destination, topology, authority incarnation, Raft term,
+recipient process, ordered cohort, exact successor identity, prefix and
+phase. PSHR V1 correlates the full request by SHA-256; producing it
+requires the exact durable report, not a matching position or CRC alone.
+
+The format ledger preserves literal request and confirmation specimens
+for Installed, PublicationStarted and Applied. The carrier rejects
+malformed lengths, crossed versions and noncanonical phase/prefix pairs.
+No outer message kind or signing/dispatch is registered, and decoding
+does not confer mutation authority. The next transport slice must bind
+the existing authenticated authority credential to the target and the
+whole payload, then verify receiver route and durable phase before
+admitting any effect. Production UploadPart remains unchanged.
+
+All 24 focused codec and recovery tests passed (Nextest
+`4dd5ed4c-3442-4b45-9833-5a8e3ea061e6`), including the prepared holder
+over the signed Unix/TLS discovery fixtures. Formatting, strict Clippy,
+storage boundary, feature-graph and diff checks passed. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: authenticate the successor handoff
+
+The authority host can send one read-only PSHQ/PSHR V1 exchange using
+storage RPC V37 kind 211. It prepares and revalidates the term-bound
+selection, sends through the provisioned authority credential to the
+exact selected endpoint, then revalidates again after the authenticated
+confirmation. It does not renew the original deadline. The receiver
+requires the same installed Raft read-index term, authority incarnation,
+cohort, and process; it re-reads the durable successor under the PG lock
+and confirms only the matching identity, prefix and phase.
+
+The Unix/TLS fixture verifies that a full map without term evidence cannot
+confirm the request, that a current Raft map can confirm it, and that a
+publication-started slot cannot confirm a previously selected installed
+phase even though its heartbeat prefix has not changed. The wire ledger
+adds exact frame composites for all three phases. No periodic handoff,
+mutation authority, publication, apply, or live UploadPart activation is
+enabled by this exchange.
+
+All 25 focused and all 1,471 selected tests passed (broader Nextest
+`6849d75a-4ab1-415e-8ec8-17844c33a28e`), along with formatting,
+strict Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: carry the Raft term through heartbeat refreshes
+
+When the Raft heartbeat refresh map nominates the refreshing node as the
+current Peering primary for its own historical pending report, rebuild
+the storage-specific map from an actual linearized Raft snapshot. The
+read-index proof and map contents come from the same snapshot; a term is
+not attached to the ordinary heartbeat snapshot after the fact. Retain
+the storage refresh's history and placement semantics. A read that
+exhausts the original refresh budget or crosses the lease horizon's
+term returns an error instead of replacing the installed map with
+non-Raft evidence. Other refreshes keep their existing path.
+
+The Unix/TLS fixture no longer installs a specially fetched read-index
+map to enable confirmation. It installs two consecutive normal Raft
+heartbeat refreshes and checks signed confirmation after each one. The
+test-only part is constructing the source-preserving heartbeat before
+complete-log activation. Periodic handoff dispatch and mutation remain
+disabled.
+
+Both focused tests and all 1,471 selected tests passed (broader Nextest
+`bef2b6ca-d9c2-49ba-8079-8b7391856c88`), along with formatting, strict
+Clippy, storage boundary, feature-graph and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: confirm successors in the periodic pass
+
+Only a successor selected by the existing authority pass can enter the
+read-only kind 211 handoff. The worker consumes the selection in the same
+visit and keeps its original attempt deadline. Missing evidence and the
+original source never dispatch a handoff. The worker checks for stop
+before preflight, before starting transport, and around the final
+qualification. An already-started read remains bounded by its cutoff.
+
+The pass reports a confirmed phase and term only after signed response
+correlation and a fresh authority check. It retains no selection or
+storage-effect capability, does not retry a failed exchange in the same
+visit, and does not alter the cursor or work budgets. Unix and TLS tests
+wait for the spawned worker's completed outcome after ordinary heartbeat
+refreshes, including missing-term rejection, a stop before dispatch, and
+a signed reply with a crossed request digest. Publication, apply,
+release, retirement of the successor, and live UploadPart activation are
+unchanged.
+
+All 26 focused and all 1,471 selected tests passed (broader Nextest
+`e1f7f2c1-e1c7-41ae-81e2-0cdbe83a2700`), along with formatting, strict
+Clippy, boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: bind confirmation to the admitted receiver section
+
+The signed successor read owns the pinned full-map guard and borrows the
+admitted Active route, held metadata command section, and exact PG store
+through durable inspection and response encoding. It rechecks that authority
+before inspection and immediately before returning the response. The report
+does not escape as an independent capability, and kind 211 remains read-only.
+
+The Unix and TLS regression replaces the full-map projection through a
+normal lease refresh while the receiver waits for the metadata section.
+The stale capture is rejected; another periodic pass confirms the same
+installed successor. Neither pass changes the PG state or advances the
+Raft log or restart checkpoint. Publication, apply, release, and retirement
+remain gated.
+
+All 26 focused and all 1,471 selected tests passed (broader Nextest
+`aeb1b4cf-ea71-4637-b306-5d33daefc07e`), along with formatting, strict
+Clippy, boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: carry the exact confirmed selection
+
+The authority now returns an owning, read-only confirmation instead of
+unit success. Only an authenticated response correlated to the exact
+primary request, followed by another successful authority check in the
+original term and a final cancellation check, can create this holder. It
+retains the original selection and deadline. The periodic pass consumes
+it into an advisory phase and term rather than reporting fields read
+from the unconfirmed selection. This holder confers no storage effects;
+a later transition still needs fresh receiver admission.
+
+The Unix and TLS fixtures check cancellation before and after the final
+authority read, even after a successful signed response. They also check
+that confirmation preserves the exact request and its local deadline.
+The Unix run forces the issuing Raft leader to step down after the signed
+response and before the final read, checking that no confirmation is
+minted and no SQLite, command-log, or restart-checkpoint effects occur.
+
+All 26 focused and all 1,471 selected tests passed (broader Nextest
+`915fa70d-dcfa-4f31-8c00-c3cf8e0d1cdf`), along with formatting, strict
+Clippy, boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: exercise applied successors through the signed worker
+
+The selector-off Unix and TLS canaries now apply the fixture's exact
+source-bearing successor locally with the test-only application seam.
+Before the authority learns the applied prefix, a signed handoff selected
+against the publication-started slot must reach the receiver and fail
+there. Then a normal term-bearing heartbeat refresh publishes the applied
+prefix while keeping the historical source report. Both authenticated
+qualification and the spawned periodic pass must confirm Applied. The
+canary pins the full successor identity and the committed prefix, checks
+that the read-only passes leave the PG, Raft log, and restart checkpoint
+unchanged, and exercises the post-reply Raft stepdown with the applied
+phase. No publication, apply, release, or retirement is enabled by this
+slice; a primary's Applied confirmation is not replica-cohort evidence.
+
+All 26 focused and all 1,471 selected tests passed (broader Nextest
+`9dfdca54-e258-403c-bf4c-cbb318cd0288`), along with formatting, strict
+Clippy, boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: serve read-only replica progress on ordinary nodes
+
+The previously frozen V37 kind 208 is now available on ordinary storage
+nodes. The receiver requires the nominated primary's authenticated storage
+process, an installed term-bearing full-map projection of the exact
+historical report and ordered cohort, and a standalone bounded PG section.
+It pins the projection through the read-only SQLite check and binds the
+reply to the complete request digest. The probe carries no issuing term of
+its own: the receiver checks installed Raft provenance, and a future owning
+collector must retain its own selection, term, and attempt cutoff. A
+replica's Applied reply is an observation, not an apply acknowledgement
+or evidence that the cohort has converged. Ordinary build and dispatch
+still exclude kind 207 and replica apply; no release or retirement is wired.
+This slice does not provision outbound credentials. A node-only credential
+without a bound process incarnation is deliberately insufficient.
+
+The selector-off Unix and TLS canary exercises raw-map and missing-term
+rejection, node-only and crossed primary credentials, a crossed cohort,
+and historical-tip and applied-prefix reads without changing SQLite.
+It also proves kind 207 is
+rejected with the selector off. The existing wire fixtures are unchanged.
+
+All 32 focused and all 1,472 selected tests passed (broader Nextest
+`16290587-d530-4d8a-887c-3c4436b5ae5d`), along with formatting, strict
+Clippy, boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: collect progress under one primary section
+
+The gated restarted-primary collector now prepares one owning read attempt
+before dispatch. It keeps the exact durable successor and old prefix, and
+prevalidates and borrows the complete ordered client roster for that same
+held primary section. Each signed probe uses the original portable cutoff
+and shared local deadline. The collector validates every reply against the
+exact probe and phase, and returns no partial result. The primary's applied
+state cannot stand in for a peer, and an applied replica must match the
+expected prefix including its state digest. Mixed historical/applied states
+remain valid only during publication, not once the primary is Applied.
+
+The Unix cohort canary now uses term-bearing projections on ordinary
+replica receivers with writes disabled. It exercises a crossed complete
+roster with zero dispatch, a signed reply with a crossed request digest
+after earlier valid replies, and a fresh successful full-cohort read. It
+checks exact dispatch order and unchanged local/replica storage state. Live
+primary selection, outbound credential provisioning, and release/retirement
+remain gated; this slice changes neither RPC bytes nor durable formats.
+
+All 32 focused and all 1,472 selected tests passed (broader Nextest
+`b0094d31-28ec-4154-9e6d-69c0c0e9317e`), along with formatting, strict
+Clippy, boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: bind provisioned outbound replica clients
+
+The restarted-primary candidate now derives its outbound probe clients
+from process-owned peer provisioning while it holds the admitted PG
+section and pinned full-map projection. The bind requires Raft ReadIndex
+provenance and the primary's exact installed process incarnation. The
+outbound signer must match an accepted credential in the local RPC
+verifier, including the authentication topology. A node-only credential
+cannot stand in for a process credential. Each non-primary member must
+resolve to its provisioned exact Unix socket and the current PG topology.
+The entire bind and roster preflight complete before any network work.
+
+The ordinary-replica cohort canary now tests missing and crossed endpoints,
+node-only and wrong-incarnation credentials, and a termless projection,
+requiring zero dispatch for each. The exact provisioning then collects
+all applied replies in acting-set order without changing any PG state.
+This is candidate wiring only: live startup does not yet provision the
+incarnation-bound signer or enable the collector, and the collector does
+not accept TCP clients based on an advertised label. No storage writer
+or format is changed.
+
+All 40 focused and all 1,480 selected tests passed (broader Nextest
+`b77f6444-b91c-465e-bf72-061c09c19c80`), along with formatting, strict
+Clippy, boundary, feature-graph and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: retain outbound provisioning at managed bootstrap
+
+Managed storage bootstrap now accepts explicit peer transport provisioning
+with a signer for the exact durable local process incarnation. The startup
+builder and final bind both check the configured verifier, so replacing
+the verifier after provisioning cannot leave an unusable signer installed.
+Unmanaged startup, node-only credentials, another incarnation and a wrong
+key for the correct identity fail closed. Provisioning performs no peer
+I/O and does not install a roster; that still requires an admitted full
+map selecting the exact cohort.
+
+The runtime retains provisioning through same-process configuration
+publication but withdraws it together with the Peering projection before
+attempting a durable incarnation advance, including an uncertain advance.
+A later boot must receive a separately provisioned credential for its new
+incarnation. This does not derive a new signer from a reusable node secret,
+configure credential issuance in the launcher, or start the cohort
+collector. No storage effects or formats are enabled or changed.
+
+The managed-bootstrap tests cover verifier replacement before bind, same-process
+configuration publication, withdrawal on a failed incarnation write, successful
+retry, and rejection of the previous signer on restart. All 42 focused and all
+1,491 selected tests passed (broader Nextest
+`9d67b45e-3c65-4515-80f1-53a67d4087e8`), along with formatting, strict Clippy,
+boundary, feature-graph and diff checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: consume startup provisioning from the pinned section
+
+The gated collector now has a read-only entry that takes only the selected
+successor and work deadline. It borrows the startup transport from the same
+pinned runtime state that provides the full-map projection; the caller
+cannot substitute sockets, credentials, or a roster. It returns advisory
+per-member observations only, not the section-bound owner accepted by the
+candidate write path.
+
+The Unix canary reopens an exact Applied primary image through managed
+bootstrap with explicitly provisioned transport. It selects that primary
+through authenticated discovery and confirms every ordinary replica against
+its committed prefix without changing durable state. A primary with no
+startup transport and a previously qualified selection after loss of the
+full-map projection both dispatch zero probes. Credential issuance, live
+dispatch, TLS cohort collection, and terminal effects remain gated.
+
+All 42 focused and all 1,491 selected tests passed (broader Nextest
+`dac2180b-f614-4a25-a298-71ea8f55d9bc`), along with formatting, strict Clippy,
+boundary, feature-graph and diff checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: collect provisioned replica progress over TLS
+
+The startup-provisioned read roster may bind a canonical `tcp://` map
+endpoint to its configured TLS connector. It uses the connector's resolved
+addresses, server name, and trust roots unchanged; it does not construct a
+connection or infer identity from the advertised label. The RPC still
+authenticates the storage operation, target, and request-correlated reply.
+Unix paths and TLS connectors cannot stand in for one another. A caller
+cannot supply a raw TLS client through the Unix-only candidate write path,
+and the provisioned read returns observations only, never a write owner.
+
+The managed-bootstrap canary now includes a replica whose TLS listener
+differs from its advertised address. It verifies the full mixed-transport
+cohort without mutation, rejects a Unix path in place of the TLS route and
+a raw TLS roster before dispatch, and requires a certificate-name failure
+when a provisioned connector uses the correct label but wrong TLS name.
+Live dispatch, issuance, release and retirement are unchanged. No wire
+or durable format changed.
+
+All 42 focused and all 1,491 selected tests passed (broader Nextest
+`1ee1dca6-ea5c-49d7-980a-cebc862139b3`), along with formatting, strict Clippy,
+boundary, feature-graph and diff checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: join signed Applied handoff with cohort inspection
+
+Test-only V37 kind 212 asks the admitted primary to match an exact Applied
+successor and inspect every provisioned replica before signing success.
+The operation is distinct from primary-only kind 211; the authenticated
+request and reply bind the kind even though the two kinds reuse Applied
+PSHQ/PSHR V1 payloads. Only the authority service may send it. The original
+source, successor, term, process and ordered cohort still must match.
+
+The receiver borrows the startup transport under the same pinned route
+and PG section as the signed request and derives probes from the exact
+durable successor. All probes share the bounded local deadline and cannot
+extend the portable cutoff. No confirmation escapes on missing provisioning,
+unapplied phase, mismatched peer evidence, or expiry. The signed Unix
+canary exercises a mixed cohort, rejects a non-Applied request before peer
+dispatch, rejects a signed crossed reply from the final TLS replica, then
+confirms the full cohort on a fresh attempt without changing storage.
+Live worker dispatch, issuance and terminal effects remain gated.
+
+The authorization test also verifies that a correctly signed kind 211 reply
+is rejected for a kind 212 request with identical payload bytes. All 1,493
+selected tests passed (Nextest `262458e8-c925-4527-ad30-53e3755151e0`), along
+with formatting, strict Clippy, boundary, feature-graph and diff checks.
+The full workspace suite was not run.
+
+#### Cross-epoch abandonment: requalify the signed cohort at the authority
+
+The test-gated authority sender consumes the exact term-bound Applied
+selection and uses only the configured reader at the selected endpoint.
+It verifies the signed kind 212 reply and rechecks the current selection
+and original term with ReadIndex. Cancellation and expiry are checked
+before transport and before returning an opaque applied-cohort observation.
+Kind 211 confirmation produces a different holder, and neither holder is
+authority to run terminal effects. No periodic worker behavior changed.
+The primary intersects the already-conservative signed cutoff with its
+local map lease without deducting the clock-skew allowance again when it
+forwards a replica read. Reapplying that allowance can exhaust the entire
+remaining budget on an otherwise valid worker-sized attempt.
+
+The mixed Unix/TLS canary now installs the map from the issuing Raft
+authority and uses its real signed sender. It rejects crossed replica
+evidence, preserves the original request and deadline on success, and
+rejects cancellation, expiry, and Raft stepdown after a successful signed
+reply. The reads do not change the Raft log, restart checkpoint, or PG
+state. The next integration can consume this qualified observation, but
+live dispatch and terminal effects remain gated.
+
+All 44 focused and all 1,493 selected tests passed (broader Nextest
+`f66553d1-fcc2-4cb4-947c-b4dca43ff7e4`), along with formatting, strict Clippy,
+boundary, feature-graph and diff checks. The full workspace suite was not run.
+
+#### Cross-epoch abandonment: run the Applied cohort check in a candidate periodic pass
+
+The test-only worker mode uses the normal restart scan, cursor, stop signal,
+and per-attempt budget, but never runs the retirement pass. A selected
+Installed or PublicationStarted successor is reported as awaiting apply
+without dispatching either handoff. An Applied successor gets one signed
+kind 212 attempt and the authority requalification; only that owning
+result can become an advisory `AppliedCohortConfirmed` outcome. Neither the
+holder nor a write capability leaves the pass. There is no retry or
+fallback to primary-only kind 211 on rejection. The live worker still runs
+its existing retirement and primary-only restart modes.
+
+The spawned-worker canary verifies both earlier phases send no handoff.
+In the mixed cohort it verifies that a crossed final replica reply yields
+one rejected attempt, and a fresh worker pass verifies the full cohort in
+order. Both passes leave the Raft log, restart checkpoint, and all PG
+state unchanged. No production dispatch, terminal effects, or format
+changes are introduced.
+
+All 44 focused tests and all 1,493 tests in the broader storage selection
+passed (broader Nextest `cc9d0b54-578a-4f5a-9889-b14f108f8762`), along with
+formatting, strict Clippy, boundary, feature-graph, and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: separate Applied terminal work from replay
+
+The test-gated storage terminal path now consumes the cohort observation
+from the same terminal-admitted primary section without taking a replica
+delivery roster. It compares the full cohort prefix with both the captured
+successor and the current primary. It cannot start publication or call
+primary apply, even to replay. Exact local tombstone, successor, pending
+indexes, and custody validation still precede release and retirement. A
+normal read/apply section cannot be upgraded to terminal admission, and
+terminal admission without the exact cohort cannot release anything.
+
+The local and remote release canaries use this path, including the committed
+release with a lost reply: retry revalidates the exact Applied cohort,
+reconciles the same proof and retires the slot. The signed read-only RPC and
+periodic candidate pass cannot invoke this path; live dispatch is unchanged.
+
+All 1,493 selected storage tests passed (Nextest
+`ae114a5e-ad81-40b5-84d8-d9e860669224`), along with formatting, strict
+Clippy, storage boundary, feature-graph, and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: use startup replica provisioning for terminal admission
+
+A test-only terminal entry binds the replica roster from the same
+pinned startup transport and installed full-map projection as the admitted
+Applied successor. It requires the existing terminal lock order and keeps
+cohort material inside that section through the terminal-only storage path.
+It accepts no replica connectors from the caller. The first version still
+accepted an optional fixture bucket client; the local-only boundary below
+removes that input. The signed cohort read and periodic advisory pass
+cannot invoke this entry.
+
+The mixed Unix/TLS canary loses its installed projection, then rejects a
+crossed final replica reply under a restored projection without releasing
+the proof or removing the slot. A fresh complete scan releases only the
+selected proof and writes the exact retirement receipt while preserving
+the applied prefix and replica state. No production dispatch or format
+changes are introduced.
+
+All 44 focused tests and all 1,493 tests in the broader storage selection
+passed (Nextest `85bf30a0-413b-4565-84ce-457f35b656b2`), along with formatting,
+strict Clippy, storage boundary, feature-graph, and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: distinguish local terminal custody from remote release
+
+The startup-provisioned terminal candidate takes no caller-supplied bucket
+client. It validates that the exact historical bucket PG names the local
+node as primary before starting cohort probes. A normal replica-progress
+connector and its storage-node signer are not authorization for the
+frontend/maintenance ProofRelease RPC. Even a reachable, provisioned TLS
+peer selected as historical bucket primary fails before dispatch and
+leaves the proof and slot untouched. The independently admitted fixture
+path for remote release and its lost-reply tests are unchanged.
+
+Before provisioning remote terminal work, choose a distinct release
+authority that binds the admitted object successor, exact proof and
+historical bucket route. The bucket side must validate that authorization
+and deadline before effect; transport identity alone is not sufficient.
+Do not share a frontend credential with this worker or broaden the
+replica-read signer's role. Local terminal lock order, signed read-only
+RPC, periodic worker dispatch, and production authorization are unchanged.
+
+All 1,493 selected storage tests passed (Nextest
+`9644438e-258b-4476-888b-fbbd9391bbc4`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: remote finalizer release protocol
+
+Use an **authority-mediated, exact release** for the remote historical bucket
+PG. Keep it separate from the local terminal candidate and from the existing
+fixture that calls the frontend release RPC. The authority owns the qualified
+object selection and resolves the receiver from the current full map. The
+release target is the bucket PG's historical primary at the source proof's
+epoch, not its current primary and not an arbitrary member of the object
+cohort. The recipient must still be reachable with the selected process
+identity and valid retained-route admission. No live fallback if that route
+or connector is missing.
+
+Do not forward the existing signed Applied reply as a bearer grant. It
+binds the successor and prefix, but neither the proof nor the bucket receiver.
+Having the bucket peer accept the object node's ordinary credential plus a
+proof would also let an authenticated sender choose which proof to release.
+Instead, the authority obtains a distinct request-correlated **release
+subject** from the selected primary and issues a separate operation to the
+historical bucket node using a narrowly scoped authority credential. This
+keeps the proof off new Raft state and avoids requiring the bucket receiver
+to call back into the object PG while holding its own lock. The existing
+primary-only and Applied-cohort read RPCs retain their advisory semantics.
+
+1. **Prepare on the object primary.** Under the exact terminal-admitted
+   object section, require the applied successor, verify every replica's
+   exact prefix, and derive the release-on-apply proof from the retained,
+   SHA-256-bound source. Return the canonical proof, its SHA-256, the source
+   and successor identities, the applied prefix, the topology identity,
+   ordered object cohort digest, and the fixed cutoff. A separate reply kind
+   binds this material to the authority's nonce/request digest, term and
+   selected primary process. Do not hold the section beyond materializing
+   this response. No proof deletion, slot retirement, or new durable state
+   occurs in preparation.
+2. **Authorize and release.** Requalify the preparation and the exact
+   historical bucket PG under ReadIndex in the issuing Raft term. Send one
+   authenticated operation binding the cluster, authority incarnation and
+   term, selected object process and evidence, exact proof digest and bytes,
+   target node/process/PG, destination epoch, proof epoch and fixed cutoff.
+   The bucket receiver checks that identity against its installed term-bearing
+   projection and retained route, derives the bucket PG from canonical
+   topology, and compares the proof against the existing reservation inside
+   the exact-release transaction. Check the bound deadline after contention
+   and immediately before the effect or exact-absence acknowledgement. Treat
+   the proof bytes as sensitive and omit them from logs and diagnostics. No
+   update to canonical metadata, separate release ledger, or new fsync
+   beyond the existing deletion transaction. The reply must bind this exact
+   request; a generic release success cannot advance terminal custody.
+3. **Reenter the object primary.** After a confirmed release, requalify the
+   original selection and carry that request-bound result to a new object
+   section. Revalidate the exact slot, source, applied prefix, proof and
+   custody before using the existing atomic slot deletion and retirement
+   receipt. No RPC holds both object and remote bucket guards. Never retire
+   from a timeout, from a primary-only reply, or from proof absence observed
+   outside the authorized exact-release operation.
+
+Use one attempt budget and immutable absolute cutoff across all three
+stages, intersecting with shorter receiver-local limits. Refresh, stepdown,
+expiry, or a lost release reply cannot renew the attempt or confer permission
+to retire. A Raft stepdown does not retract a dispatched release: it may
+still commit within the receiver's admitted bounds. The demoted sender may
+not advance to retirement. A subsequent attempt may requalify from the still-present exact
+Applied slot and repeat the exact release, including when deletion committed
+but the reply was lost. That retry relies on the release predicate rejecting
+a different reservation at the same key. If retirement committed but its
+reply was lost, reconcile only from the exact durable retirement receipt;
+missing slot alone is not evidence. Once a release has been sent, failure to
+finish is retained recovery work, not an authorization to abort the part.
+
+Implementation order: freeze the bounded preparation evidence encoding and
+its negative cross-bindings first; then add the dedicated authenticated
+release request and bucket-side admission with no live sender; finally join
+the authority relay and exact retirement over independent sections. Require
+negative tests for wrong role/kind, term/authority, both node incarnations,
+cohort, proof substitution, topology, historical-vs-current bucket primary,
+route change between phases and expiry at SQL. Add lost-reply schedules at
+release and retirement, restart with the slot retained, and an interleaving
+showing an independent operation can acquire the object section during the
+bucket RPC. This is a proposed test-gated protocol; no production dispatch,
+format allocation or credential provisioning changes in this design slice.
+
+#### Cross-epoch abandonment: freeze the remote release preparation payload
+
+Test-only PFRQ/PFRR V1 carries the exact Applied handoff and a request
+nonce. The reply correlates the complete request by SHA-256, carries the
+historical bucket node/process/PG and hashes the complete canonical proof.
+The nested Applied handoff retains the original cutoff, term, source,
+successor, cohort and prefix. There is no new cutoff in the reply. Encoding
+and decoding bound the payload and reject impossible proof fields, a
+crossed proof epoch or operation, and a bucket or object PG inconsistent
+with the bound topology. The expected bucket peer must be compared with
+independent route evidence; the payload's peer fields are not routing
+authority. Bucket and object may hash to the same PG while their admitted
+epochs name different primaries. Remote preparation therefore requires a
+different node, not a different PG; the regression checks this round trip
+and independently rejects the same-node encoding and decoding.
+
+Literal request and reply fixtures pin both encodings and the two digests.
+Cross-binding tests cover a coherent request from another term, process,
+authority, cohort, nonce, deadline, prefix, or equal-CRC/different-SHA
+source or successor. Separate cases cover recipient identity, proof
+substitution, wrong topology, impossible proof fields, and malformed
+framing. These are payload checks, not an authentication claim: an
+otherwise coherent reply still requires the future authenticated frame and
+local authority checks. No transport opcode, dispatch, proof release, or
+retirement changed.
+
+All 1,496 selected storage tests passed (Nextest
+`601c6e79-172a-41ad-bce6-15c64c3cf90b`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+With the same-PG regression, all 1,497 selected tests passed (Nextest
+`b9354d89-2751-45a0-9d21-b30037e2809b`), with the same static checks. The
+frozen V1 specimens and production dispatch are unchanged.
+
+#### Cross-epoch abandonment: mint preparation evidence under primary admission
+
+The test-only preparation receiver uses the normal successor admission:
+it pins the exact term-bearing projection and primary section, matches the
+Applied successor, and derives the exact finalizer proof from its
+SHA-256-bound durable source. The pinned map supplies the historical
+bucket primary and process. The response remains private until every
+startup-provisioned replica agrees and the receiver rechecks its deadline.
+No bucket-PG guard or connection is needed during preparation. Existing
+local proof release shares the proof derivation, not the new preparation
+entry point.
+
+The mixed Unix/TLS fixture drives receiver admission directly. It rejects
+a crossed term before probes and a signed crossed final replica reply
+after probing, then verifies the exact retained proof and historical
+target on a fresh pass. The reservation, pending slot, primary state and
+replica state remain unchanged. No authenticated preparation opcode or
+runtime dispatch was added; the fixture entry is not a signing API.
+
+All 1,497 selected storage tests passed (Nextest
+`3204eb59-8b8d-4b84-9aa5-a0b1720f4390`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: authenticate the preparation exchange
+
+Test-only V37 kind 213 is a bounded control-plane-service preparation
+operation. It replaces the local fixture entry with the same receiver
+admission behind authenticated transport and the complete-log test
+selector. The candidate sender uses its configured reader and original
+request cutoff. It correlates the authenticated reply and decodes the
+exact preparation evidence; it cannot authorize bucket release. The
+periodic worker does not call it.
+
+The mixed Unix/TLS primary fixture now exercises the signed preparation
+exchange, including crossed-term and crossed-last-replica rejection and
+successful preparation with unchanged custody. Authentication tests
+reject either existing advisory reply kind for a preparation request, even
+with identical payload bytes and request ID. The format ledger freezes the
+new test frames and the frame test verifies the request admission cap.
+No production format, role, or dispatch changes.
+
+All 1,499 selected storage tests passed (Nextest
+`1af13284-463f-4218-897b-7ab652524f1b`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: requalify signed preparation at the Raft authority
+
+The test-only host consumes a term-bound Applied selection and uses the
+authority-owned connector for the selected endpoint. It sends one
+nonce-bound kind 213 request with the original cutoff. After authenticating
+the reply, it uses ReadIndex in the original term to recheck the object
+selection and independently resolve the bucket PG from the proof and
+canonical topology. The historical route must have retained evidence;
+the target must be its primary with a current process, endpoint, and
+lease covering the fixed cutoff. The returned holder keeps the exact
+preparation joined to that selection and qualified target. It has no
+release or retirement operation.
+
+The signed mixed-transport test rejects a validly signed bucket-process
+substitution, succeeds on an exact fresh attempt, and rejects a real
+Raft stepdown after the signed reply. The attempts leave the Raft log,
+checkpoint, primary, reservation and replica state unchanged. Production
+dispatch, periodic selection and wire formats are unchanged.
+
+The copied fixture uses a full ReadIndex map for this exchange. A scoped
+storage refresh can omit the historical bucket route when there is no
+reported bucket retention reference. Missing that projection is a
+fail-closed condition, not permission to use the current bucket primary.
+
+All 1,499 selected storage tests passed (Nextest
+`15b9232b-a6fa-4f9c-8b5b-82b93e86e656`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: freeze the bucket release request and confirmation
+
+Test-only PFLQ/PFLR V1 wraps one canonical preparation request and its
+correlated reply. There is no independent proof, recipient, term or
+deadline field to choose after qualification. The receiver decodes the
+bounded nested pair against its canonical topology; confirmation binds
+the entire release request by SHA-256. The codec intentionally confers no
+authority: the future sender must consume qualified preparation, the
+future receiver must validate the authenticated issuer and its retained
+bucket route, and only a confirmed transaction may yield PFLR. The
+cluster and RPC kind will be bound by that authenticated transport.
+
+The format ledger pins both literal payloads. Tests reject spliced
+preparation evidence, a different topology, malformed framing and
+advisory responses. Internally consistent changes to nonce, term,
+authority, either process, cohort, deadline, bucket node, proof or
+successor cannot reuse the original confirmation. No opcode, receiver
+mutation, sender, or production dispatch changed.
+
+All 1,502 selected storage tests passed (Nextest
+`c64561de-b0dc-4fb1-9a85-1328ce53daca`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: preview retained bucket-side release admission
+
+The local test-only preview validates PFLQ against canonical topology and
+the node's retained-cleanup admission. It checks the installed term-bearing
+projection for the exact source report, object cohort and primary process,
+the destination epoch, and the historical bucket primary and its current
+process. The immutable portable cutoff is intersected with the local route
+lease before waiting for the bucket PG. After the wait it pins and rechecks
+the original projection and the cutoff. It takes no object PG guard and
+cannot inspect, delete, or confirm a reservation. No RPC is routed here.
+
+The canary admits an exact request on its historical bucket primary and
+rejects crossed term, cohort and process values, a different historical
+primary, a refreshed projection in the admission gap, and an expired
+cutoff. The selected and independent reservation rows and SQLite change
+count are unchanged.
+
+The initial preview uses the existing object-cohort projection. The
+bucket-only projection below removes that restriction without granting
+object-PG admission. The authenticated receiver and exact-release
+mutation remain separate slices.
+
+All 1,502 selected storage tests passed (Nextest
+`efef60c3-a7c4-4080-a759-3458e7131414`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: project release evidence outside the object cohort
+
+The test-only bucket admission reads a separate projection from the
+installed full ReadIndex map. It requires the exact historical source
+route, pending report, and unchanged Peering object cohort, plus a
+retained local historical primary at the source epoch. The exact bucket
+route and local process are still checked at admission. Ordinary object
+and replica admission read only their existing member projection; a
+bucket-only node cannot use the new evidence to acquire object authority.
+
+The canary removes the historical bucket receiver from both generations
+of the object acting set. The full map admits its exact bucket request
+without enabling its ordinary object projection. The old cohort and
+the same configuration installed without full-map evidence both fail
+before the bucket lock. No reservation row, SQLite mutation count,
+or applied object state changes. No RPC, mutation, or production
+projection changes are introduced.
+
+All 1,502 selected storage tests passed (Nextest
+`81b0d5cf-73e3-405b-b62b-13954017ca89`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: apply the admitted exact bucket release locally
+
+The test-only receiver now keeps the admitted PFLQ, bucket store and
+runtime-map guard in a single owner through the existing exact reservation
+transaction. It refuses a borrowed transaction. The store-side entry
+requires that owner, checks the bound store and rechecks the portable and
+monotonic cutoffs at the last SQL effect boundary, including the absent-row
+case. PFLR is returned only after the exact release transaction completes
+and the receiver rechecks the bound deadline. The legacy release path is
+unchanged.
+
+The outside-cohort canary rejects a crossed owner token at the same
+reservation key without disclosing it. It expires an otherwise live
+request inside the SQL transaction before deletion, discards a committed
+reply, and verifies that an exact retry confirms absence without a second
+write. An expired absence retry returns no confirmation. The independent
+reservation and object state remain unchanged. The lost reply is modeled
+locally; no RPC kind, network sender or production dispatch is enabled.
+
+All 1,502 selected storage tests passed (Nextest
+`7a3d7e40-1d80-4949-9c7c-7fc8c85feb4a`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: authenticate the bucket release receiver
+
+Test-only V37 kind 214 maps to retained-cleanup admission and requires a
+standalone session with the dedicated finalizer-release service credential.
+That credential can invoke only kind 214; the preparation reader, frontend,
+and storage peers cannot invoke it even with a valid MAC. The production
+decoder accepts neither this kind nor the test-only auth service tag.
+The handler uses the same deadline-checked, exact bucket transaction as
+the local effect fixture, and binds confirmation to the release request.
+
+The outside-cohort TLS canary now cuts the connection after committed
+deletion and verifies exact authenticated retry with no second write.
+The local SQL expiry and crossed-proof tests remain independent. The
+format ledger freezes the new candidate frames and service tag without
+rewriting predecessor evidence. The sender is a fixture; no Raft relay,
+object retirement, periodic worker, or production dispatch uses it.
+
+All seven focused tests and all 1,505 tests in the broader storage selection
+passed (Nextest `dd966ab6-c27b-47ad-b366-d20a6921fcd8`), along with formatting,
+strict Clippy, storage boundary, feature-graph, and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: relay the qualified release from Raft
+
+The test-only host now owns the release connector and the qualified
+preparation. Before dispatch it revalidates the issuing term, Applied
+selection and historical receiver, and compares the configured connector's
+node, epoch, endpoint and dedicated role. Only the host can mint the
+dispatch input. The exact preparation remains in the holder across errors;
+re-encoding it does not mint a new nonce or extend its cutoff. A signed,
+request-bound release confirmation is not recorded until a second
+authority read requalifies the same selection and receiver. A confirmed
+retry rechecks authority but sends no RPC. This slice grants no retirement
+operation.
+
+The TLS canary rejects a crossed connector before dispatch, loses a reply
+after the exact reservation is deleted, and observes the preparation stay
+unconfirmed. Retrying the same holder produces the identical PFLR payload
+and no second write. Confirmed replay dispatches nothing. The independent
+reservation and object state are unchanged; the local expiry-at-SQL
+regressions still cover both a present and absent proof. The relay is not
+called by production or the periodic worker.
+
+All 1,505 selected storage tests passed (Nextest
+`72c88313-ae30-41c6-a1fd-eae78d624366`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: bind retirement preparation to confirmed release
+
+The test-only authority retains the exact PFLQ digest only after signed
+release confirmation and post-reply requalification. Preparing retirement
+requires that confirmed state and a new ReadIndex check of the issuing
+term, object selection, and historical bucket receiver. It preserves the
+first attempt's deadline. A not-sent, unconfirmed, or demoted holder
+cannot produce a retirement payload.
+
+PFTQ carries the original preparation, exact bucket target, and confirmed
+PFLQ digest without retransmitting the reservation proof. The future
+object receiver must reconstruct the exact release from durable proof
+evidence and revalidate the original source, successor and prefix before
+touching the slot. For a lost retirement reply it must use the exact
+retirement receipt and retained applied history, never slot absence
+alone. PFTR correlates the entire retirement request. These are frozen
+payloads only; the next receiver still needs authentication and its own
+admission. There is no retirement opcode, mutation or dispatch.
+
+The codec cases reject a crossed proof or release digest and substitutions
+of nonce, term, receiver, cohort, cutoff and equal-CRC successor identity.
+The TLS canary prepares only after confirmed release, verifies the digest
+against that release reply, then rejects preparation after stepdown. Its
+pending slot remains untouched by the new handoff.
+
+All three focused tests and all 1,507 tests in the broader storage selection
+passed (Nextest `8f7f0f11-4248-4f96-8624-5b7d51f41f4b`), along with formatting,
+strict Clippy, storage boundary, feature-graph, and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: preview object-side retirement admission
+
+The test-only object preview admits PFTQ under the same term-bearing
+projection, primary section, and immutable cutoff as preparation. It
+reloads the exact Applied successor and its durable source proof,
+derives the historical bucket target from the pinned map, and reconstructs
+the canonical release digest. No bucket PG, replica probe, or reservation
+read is needed. It emits no PFTR, never deletes the slot, and still rejects
+an absent slot; exact receipt reconciliation remains separate.
+
+The canary successfully previews the exact request while holding the
+bucket PG lock elsewhere. A bad release digest, a coherently rebuilt
+release for a different bucket process, and one for a different proof
+all fail without effects. A later inspection of the now-absent slot
+does not reinterpret absence as retirement confirmation. No RPC kind,
+mutation or production dispatch is enabled.
+
+All three focused tests and all 1,507 tests in the broader storage selection
+passed (Nextest `584e2c23-36c7-4207-be8e-927dab06dc5c`), along with formatting,
+strict Clippy, storage boundary, feature-graph, and diff checks. The full
+workspace suite was not run.
+
+#### Cross-epoch abandonment: validate the retired subject without acknowledging replay
+
+In a read-only test seam, the exact retirement receipt and applied log are
+validated in one snapshot. The retained successor supplies the finalizer proof
+used to reconstruct the release digest; the request must also match the source,
+successor, PG and settled prefix. A crossed release digest fails. An independent
+nonce with a correctly reconstructed release still matches the same retired
+subject: a receipt written by the local path does not distinguish the two
+requests. Neither request gets a successful remote retirement preview after
+slot removal.
+
+Remote replay still needs an exact request identity persisted atomically with
+slot retirement, in addition to this durable subject validation. The current
+PG V14 receipt is local coordination state, outside canonical metadata and
+checkpoint transfer. The follow-up can bind the canonical PFTQ SHA-256 in the
+existing retirement transaction; local receipts must remain explicitly unbound
+and ineligible for a remote confirmation. No remote retirement effect,
+acknowledgement, new format or production dispatch is added in this slice.
+
+All 1,507 selected storage tests passed (Nextest
+`b9a03891-b442-4356-8257-8c826f00ba71`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: persist exact retirement request custody
+
+PG schema V17 adds a nullable request digest to the existing local retirement
+receipt. The applied-owner candidate writes SHA-256 of the complete canonical
+PFTQ in the same transaction as exact slot retirement, after proof release was
+confirmed. Local retirement writes NULL and local replay matches only NULL.
+The read-only receipt inspection distinguishes a matching request, a different
+request for the same retired subject, and a local receipt. It still first
+validates the exact applied history and derives the release digest from the
+durable finalizer proof. No signed reply or remote effect is dispatched here.
+
+Fault coverage checks crossed release before mutation, rollback before commit,
+and durable exact-request matching after loss of the commit reply. A different
+nonce and the local retry path cannot consume a bound receipt. The shared
+remote receiver still needs to join admitted PFTQ with this transaction and
+issue PFTR only for a committed fresh retirement or exact durable replay.
+
+The first selection found one positional fixture insert incompatible with the
+new column. Both receipt-recreation fixtures now name their columns and leave
+the request binding NULL. All 1,507 selected storage tests passed on rerun
+(Nextest `1764da51-6a6e-48cf-aa9e-950595f1c956`), along with formatting, strict
+Clippy, storage boundary, feature-graph, and diff checks. The full workspace
+suite was not run.
+
+#### Cross-epoch abandonment: receiver transaction and exact replay
+
+The test-only receiver can consume the issuer's prepared, release-confirmed
+retirement holder. Raw PFTQ remains preview-only: reconstructing the release
+digest is correlation, not evidence that the bucket committed the release.
+The receiver still pins the current term-bearing map, exact PG and source,
+object primary section, and bounded authority. Within one object transaction
+it reinspects the exact applied successor and its indexes, derives and checks
+the historical bucket target from the durable proof, removes the marked slot,
+and records the bound receipt. If the slot is absent, only exact retained
+history and a matching request-bound receipt can return the same PFTR. Local
+receipts and conflicting removal evidence are rejected. No bucket operation,
+replica dispatch, new fsync, RPC kind, or production activation is introduced.
+
+The existing signed preparation/release canary now exercises rollback on
+receipt insertion failure, local object retirement using the exact issuer
+holder, and replay in a new receiver scope after ignoring the first reply.
+It checks that the already released bucket state is unchanged and that an
+unbound receipt cannot confirm a remote retry. The signed retirement transport
+and issuer-side reply qualification remain separate follow-up work.
+
+The first run reached PFTR but found a test assertion still expecting the
+legacy local finisher's replica probes; the corrected assertion requires zero
+replica dispatches. All 1,507 selected storage tests passed on rerun (Nextest
+`69d84454-132b-4727-892f-b8dfaccdb435`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Cross-epoch abandonment: signed retirement relay and qualification
+
+A test-only V37 kind carries the existing PFTQ/PFTR payloads. It requires the
+dedicated finalizer service's authenticated context for the exact retirement
+body. The issuer is trusted to assert the earlier bucket release and can sign
+retirement through the relay only after retaining its verified release result.
+Raw payloads, the read-only recovery credential, and ordinary storage/client
+roles do not authorize this effect. The object receiver uses the existing
+pinned admission and bound-receipt transaction. No production dispatch is
+enabled.
+
+The relay checks the exact primary connector and keeps its original portable
+cutoff and local deadline. It marks the request unconfirmed before dispatch;
+only a signed exact PFTR followed by original-term and route requalification
+can confirm it. A confirmed holder does not dispatch again. Tests cover a signed
+crossed PFTR after commit, exact durable replay with no further effects, and
+step-down after a valid PFTR preventing confirmation. No additional schema,
+frame-version, or command changes are required.
+
+Cancellation is checked again when each blocking Raft read returns. A stopped
+retry does not report success or dispatch, even for an already-confirmed holder.
+A stopped post-reply revalidation leaves the exact request and cutoff
+unconfirmed. The signed-path regression pauses each read after ReadIndex,
+cancels while it is paused, then verifies both custody outcomes.
+
+The transport loss regression shuts down the signed RPC socket after the
+receiver commits retirement and constructs PFTR, before writing a reply. It
+checks the durable receipt and the sender's unchanged unconfirmed request and
+cutoff. A subsequent signed but crossed reply still cannot confirm. The exact
+retry finally confirms without rewriting the object receipt, changing the
+bucket reservation, or dispatching replica work.
+
+All 1,508 selected storage tests passed (Nextest
+`dd876973-faa7-43c7-8fe7-8b4c811dee8e`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite
+was not run.
+
+#### Cross-epoch abandonment: acknowledge the signed retirement's durable receipt
+
+The signed-path integration now feeds the object receiver's retirement receipt
+into the existing authenticated receipt inspection and Raft acknowledgement.
+An applied successor cannot answer the receipt inspection before retirement.
+After the retirement issuer steps down, a separate serving authority fixture
+with the same retained report reads the exact durable receipt and acknowledges
+it without using the former issuer's in-memory PFTR confirmation. This is a
+cross-authority handoff fixture, not an election or production scheduler test.
+
+The canary requires exactly one Raft append and checks the acknowledgement and
+removed recovery anchor in the durable checkpoint. A repeated signed read of
+the still-retained node receipt does not append another acknowledgement. Neither
+operation mutates the object PG, touches either bucket reservation set, or
+dispatches replica work. Production dispatch and receipt removal are unchanged.
+
+All 1,508 selected storage tests passed (Nextest
+`c04e3a70-71e0-47c0-8541-0a03b67c25a4`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Cross-epoch abandonment: remove the acknowledged signed receipt
+
+The signed-path canary provisions the existing storage-to-authority reader and
+advances one pass of the production receipt-cleanup worker at a time. A signed
+lookup before the Raft acknowledgement cannot remove the request-bound receipt.
+After acknowledgement, an injected receipt-delete failure rolls back the
+removal marker and preserves the exact remote request binding. The successful
+pass atomically exchanges the receipt for its exact removal marker, without
+holding the object PG lock across the authority call. A later pass cannot
+delete that marker without a separate committed authorization.
+
+The worker does not append another Raft command, rewrite the applied object
+prefix, release bucket reservations, or contact replicas in this slice. No
+production selection, storage format, or wire format has changed.
+
+All 1,508 selected storage tests passed (Nextest
+`da46bbf6-4ab0-4599-807c-44bf6642d9dd`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Cross-epoch abandonment: reconcile a lost reply after receipt removal
+
+An unconfirmed remote sender can reconcile from a bounded linearized read of
+the retained Raft acknowledgement. The read matches the original authority,
+ordered process cohort, PG, source and successor command identities, and
+applied prefix. It accepts the retained record in either acknowledgement or
+marker-deletion-authorized phase. The outcome is `Acknowledged`, distinct
+from verifying the exact PFTR. Reconciliation neither sends a storage request
+nor renews the original effect cutoff. Missing evidence, including after final
+ledger retirement, is not proof of completion.
+
+The transport-loss canary retains the original unconfirmed holder while an
+independent authority acknowledges the durable receipt and the storage worker
+replaces it with the removal marker. After that point object-side replay
+rejects, but the new Raft read reconciles the holder without any further
+storage or Raft write. It rejects crossed cohort and successor identities and
+finds no completion evidence before acknowledgement. No schema, wire format,
+or production dispatch has changed.
+
+All 1,508 selected storage tests passed (Nextest
+`0d7b3da0-5b4a-45b6-8deb-55ef224f8de0`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Cross-epoch abandonment: run the signed receipt through final cleanup
+
+The signed-path fixture drives the existing authority and storage worker passes
+in order: commit marker-deletion authorization from the exact removal marker,
+turn the local marker into a deletion receipt, commit terminal completion from
+that exact deletion receipt, then clear the local receipt. An active removal
+marker cannot qualify completion, and a local deletion receipt cannot be
+cleared before completion commits. The durable checkpoint retains the exact
+terminal completion evidence after the live acknowledgement ledger is retired.
+
+After the final clear both worker passes are idle. The fixture requires exactly
+two Raft appends after acknowledgement, one local row mutation per remaining
+storage transition, and no payload, bucket, or replica work. No production
+selector, scheduler, or format changes are introduced here.
+
+All 1,508 selected storage tests passed (Nextest
+`42116208-d26e-4641-9487-4d2e93086619`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Production enablement: own one Applied-successor recovery attempt
+
+The candidate driver owns the term-selected preparation and advances one
+stage at a time: release the exact historical proof, prepare the immutable
+object retirement, then dispatch retirement. It requires the exact object
+connector before a new effect. A failed call retains the same owner and its
+cutoff; an unconfirmed release cannot prepare retirement, and an unconfirmed
+retirement can instead reconcile against the serving Raft acknowledgement.
+Once confirmed or acknowledged, advancing that owner sends nothing.
+
+The signed integration drives the owner through lost release and retirement
+replies and acknowledgement after receipt removal. The worker does not yet
+retain these owners across scheduled passes or select this driver in
+production. Installed and publication-started successors, live credential
+provisioning, and reconciliation past final ledger retirement remain separate
+activation work. No formats or production selectors changed.
+
+All 1,508 selected storage tests passed (Nextest
+`4455861e-d4db-48bf-862a-15c2e206f410`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Production enablement: retain Applied-successor owners across passes
+
+The test-gated pass owns a bounded rotating queue of exact Applied recovery
+attempts, one per object PG. An already-occupied PG is rejected before a new
+preparation RPC, and success or failure rotates the same owner rather than
+reselecting from a newly observed report. Each pass visits a bounded number
+of owners at most once; it never extends or rewrites the original effect
+cutoff to fit a later visit. An unconfirmed retirement checks for a retained
+Raft acknowledgement before attempting remote replay, even without an object
+connector or current pending report.
+
+The signed integration exercises release and retirement response loss across
+separate passes, a stopped pass, a too-short effect budget, duplicate admission,
+and reconciliation after receipt cleanup. Expired or terminal entries are not
+automatically evicted in this slice; the periodic scheduler, connector directory,
+handoff/eviction policy, and restart reconstruction remain gated.
+
+All 1,508 selected storage tests passed (Nextest
+`63c76aba-38ab-4235-be42-4fa90fedd424`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Production enablement: release a pass slot only after durable handoff
+
+The retained pass now keeps even a PFTR-confirmed owner until a linearized read
+proves the exact Raft acknowledgement. A PFTR alone does not transfer custody.
+Once the owner records `Acknowledged`, a subsequent running pass reports the
+handoff and removes the entry without resolving a storage connector. Errors,
+expiry, missing evidence, and a stopped pass do not evict it. This keeps a
+stale pending report from minting another owner between object retirement and
+committed acknowledgement.
+
+The signed fixture verifies the negative handoff check after a valid PFTR,
+then proves that the original unconfirmed owner survives receipt removal and
+stop until its explicit acknowledged handoff. Later passes no longer visit
+it. Restart reconstruction for expired unfinished owners and production
+worker selection remain gated.
+
+All 1,508 selected storage tests passed (Nextest
+`224a2922-e4ac-4b31-910e-98ecbae2985c`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Production enablement: discard only an expired undispatched qualification
+
+The retained pass may relinquish an expired Applied qualification only when
+its release was never sent and no retirement holder was prepared. Both the
+original local and portable cutoffs can stop the attempt. A pass that is merely
+shorter than a live owner's effect cutoff cannot discard it. An uncertain or
+confirmed release still owns unfinished retirement and cannot be evicted on
+expiry; unconfirmed retirement still checks the acknowledgement first.
+
+The signed fixture expires the qualification before any send, observes no
+storage mutation, and then admits a fresh authority selection for that PG. It
+pins the opposite decisions after a lost release reply and after confirmed
+release. No production scheduler, format, or restart reconstruction changes
+are introduced here.
+
+All 1,508 selected storage tests passed (Nextest
+`89aa9af0-2008-449e-b611-0d07da23a11a`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Production enablement: reconstruct acknowledgement from a durable receipt
+
+The candidate authority entry starts with a PG and historical source report,
+not the old issuer's owner. It takes a fresh linearized snapshot, reconstructs
+an exact receipt probe, and reads it through the configured read-only Peering
+credential. Only an authenticated positive receipt reaches the existing Raft
+acknowledgement submission, which requalifies it against current committed
+state. Cancellation after the signed read does not submit; an applied slot
+without a retirement receipt is not evidence of retirement.
+
+The signed fixture drives this path from a separate serving authority after
+issuer step-down. It requires one acknowledgement append, and no second
+storage read after that commit clears the recovery anchor. This recovers
+already-retired work without any release, publication, or retirement RPC.
+Reconstructing an unfinished release/retirement, production worker selection,
+and final-ledger reconciliation are still separate. No format changes.
+
+The recovery cancellation signal reaches the Raft acknowledgement submission.
+Submission checks it again after waiting for serialization and at the final
+pre-dispatch boundary. Once dispatched, the command is still awaited and any
+successful append is made durable. Regressions cancel while submission is
+blocked on the actual serialization mutex and during the final authority-time
+sample; neither case appends or writes a checkpoint.
+
+All 1,508 selected storage tests passed (Nextest
+`48bfcfcd-12f2-44ac-9ac3-48f047976be3`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Production enablement: rebuild an unfinished release from an Applied slot
+
+A fresh candidate pass can recover from only the reported historical source.
+It uses the signed restart observation and exact Applied cohort preparation
+under a fresh bounded selection; preparation does not send any mutation.
+The bucket release still uses the same durable reservation proof and is
+idempotent if that proof was already released before the worker stopped.
+A missing slot cannot prepare another release and remains the responsibility
+of durable receipt recovery.
+
+The signed fixture loses the committed bucket reply twice (the original
+retry preserves identical correlation), then discards the in-memory queue.
+The rebuilt pass starts with no send observed, uses fresh correlation, and
+confirms the exact release without a second bucket mutation. Retirement
+binds that newly confirmed release. This models worker custody loss, not a
+real authority election; production selection is still closed.
+
+All 1,508 selected storage tests passed on rerun after restoring the TLS
+listener before the fresh cohort probe (Nextest
+`c68fe04c-34b2-4132-b0d4-61a6d4d3576c`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: distinguish Applied-slot and receipt restart work
+
+The test-gated reported restart entry now dispatches on the signed primary
+observation. It retains a fresh owner for an exact Applied successor. A positive
+observation of no pending evidence leads only to the exact durable receipt
+probe; that branch creates no release owner and acknowledges only after the
+authenticated receipt is validated and committed. Original-source observations
+and inspection errors do not enter the receipt path. Both branches use the
+same bounded attempt cutoff, and a PG with an existing owner cannot restart.
+
+The signed canary exercises both paths and removes the receipt temporarily
+while the slot is absent. That case reaches receipt inspection, then stops
+without an owner, a Raft append, or storage mutation. Production scheduling
+and formats are unchanged.
+
+All 1,508 selected storage tests passed (Nextest
+`2d6d03a0-b68b-4fdb-b599-1c0be87094ad`), along with formatting, strict Clippy,
+storage boundary, feature-graph, and diff checks. The full workspace suite was
+not run.
+
+#### Production enablement: discover retained work from the Raft scan
+
+The test-gated retained pass now discovers historical reports from the same
+bounded, linearized candidate scan as the ordinary restart observer. Its
+discovery cursor is independent of the retained-owner queue. An already owned
+PG advances the discovery cursor without spending an inspection attempt or
+dispatching a new probe. The separate resume pass continues those owners
+without requiring a new pending report.
+
+The signed fixture exercises discovery after volatile owner loss, with an
+existing owner, with an absent slot and missing receipt, and after the exact
+receipt is acknowledged. It verifies that re-discovery cannot replace the
+owner and that acknowledgement removes the candidate without another Raft
+append. The production worker still selects observations only; no wire or
+durable formats changed.
+
+All 1,508 selected storage tests passed (Nextest
+`dfb61b07-03e9-4798-bf28-f025ea36c700`). The full workspace suite was not run.
+
+#### Production enablement: schedule retained discovery and resume
+
+A spawned candidate worker owns the retained pass across iterations. Discovery
+uses the ordinary five-second scan cadence; retained owners can make progress
+between scans, one stage per visit, under their original deadlines. A failed
+scan cannot reset or evict an owner. The explicit test shutdown joins the
+worker and returns its remaining custody. The production worker and connector
+provisioning are unchanged.
+
+The signed fixture drives a receipt-only Raft acknowledgement through the new
+lane, with no retained owner or object connector. Once the report and receipt
+are gone, the same worker path resumes the original uncertain owner across
+two iterations: it reconciles the exact Raft acknowledgement, then hands off
+and removes the owner without another storage effect. The two branches run
+against the same durable state, but in separate workers.
+
+All 1,508 selected storage tests passed (Nextest
+`e324f812-4719-4092-bf0b-d71a5ece284b`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: exercise scheduled release and retirement
+
+The signed canary now gives the candidate scheduler an authenticated object
+connector for the exact PG and uses the configured TLS connector for the
+historical bucket primary. A fresh worker discovers an Applied successor and
+confirms release of the same proof after the previous sender lost its
+committed reply. The retry uses fresh qualification but performs no second
+bucket mutation.
+
+The canary takes back custody at a completed visit to inspect the prepared
+retirement, then resumes that owner in the scheduler. With the object node's
+bucket PG locked, the scheduled retirement commits its exact receipt and loses
+the reply. On shutdown the worker returns the original request and cutoff
+still unconfirmed, with no second release, replica dispatch, or change to the
+applied prefix. Existing reconciliation then proves durable handoff. The
+observer can stop the worker at a completed visit without racing the next
+scheduled attempt. Production connector provisioning and selection are
+unchanged.
+
+All 1,508 selected storage tests passed (Nextest
+`eab276e6-adc9-472e-8ba3-8f5489987baf`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: bind scheduled connectors to the authority host
+
+The candidate scheduler no longer accepts a caller-supplied PG-to-client
+map. The authority host owns a directory of dedicated finalizer clients
+keyed by the clients' own node and serving epoch. A retained selection names
+the object receiver and the qualified historical bucket receiver separately.
+Both lookups still require the exact endpoint and topology before dispatch;
+the bucket request retains its historical proof epoch independently of the
+connector's serving epoch. Acknowledgement-only reconciliation does not
+resolve either effect connector.
+
+The signed fixture rejects duplicate directory keys and runs a scheduler
+with the right object node and epoch but the wrong endpoint. It retains the
+qualification as unsent, with no release request or bucket/object mutation.
+The valid directory then drives the existing Unix/TLS release and retirement
+canary. Provisioning and selection remain test-gated.
+
+All 1,508 selected storage tests passed (Nextest
+`4f03d9fc-5241-40bc-a96d-7e8e8b60d9d0`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: prepare finalizer connectors without enabling dispatch
+
+The candidate now uses an opaque finalizer directory shaped for managed bootstrap.
+Preparation validates the dedicated service signer against the given storage
+RPC verifier and builds the node/epoch directory from configured endpoints
+and topology without opening connections. The authority host installs it once
+without starting a worker. Connector lookup, mutation dispatch, and receiver
+authorization remain test-gated. No manifest fields or format versions change
+in this slice.
+
+The signed Unix/TLS fixture now uses that prepare/install path for recovery.
+It rejects a non-finalizer credential and repeated installation and checks
+that provisioning itself does not contact a peer or mutate either PG.
+The dedicated principal's service tag 7 is itself only accepted in test
+builds. Do not promote it independently of the coordinated activation:
+adding it to the production tag catalogue requires an authentication-envelope
+version advance with the V1 catalogue retained, plus the production storage
+RPC kind activation and scoped manifest credential binding. Keep even the
+finalizer prepare/install API test-gated until that boundary is coordinated.
+
+All 1,508 selected storage tests passed (Nextest
+`274ad24b-e89c-4c95-847a-ca96ee44e6b4`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: freeze the V1 authentication predecessors
+
+Before changing the shared authentication reader, preserve its exact V1
+signed-envelope catalogue and the V1-signed control-plane RPC pairs for
+outer V14, V15, V16, V18, and V19. These were previously checked by hashes
+of output generated by the current writer. The already-literal V20/V21
+Peering composites stay unchanged.
+
+The format activation slice will append a V2 signed catalogue and new
+composites for the unchanged current outer grammars, reject correctly
+signed V1 evidence at the shared reader and three transport boundaries,
+and keep finalizer effect RPCs gated. Only the shared envelope needs a
+version advance to introduce the service tag itself. The effect RPC
+admission and manifest wiring remain separate.
+
+All 31 selected authentication and RPC tests passed (Nextest
+`b39b52ad-2c6f-4c63-884e-b07f7497641a`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: advance the shared authentication envelope to V2
+
+The production shared authentication writer and reader now use V2, including
+the dedicated finalizer principal and service target (tag 7). Production
+finalizer-effect operation authorization, RPC kinds, and managed credential
+provisioning remain gated. Other envelope fields and outer transports keep
+their existing formats; V1 peers cannot communicate with a V2 process.
+
+The exact V1 catalogue and all frozen control-plane composites reject at the
+authentication version boundary. The control-plane, Raft-peer, and storage
+listeners also reject correctly re-signed V1 inputs before dispatch. New
+literal V2 fixtures pin the signed catalogue and the RuntimeMapStatus and
+Peering control-plane composites, without altering V1 evidence.
+
+All 1,510 selected storage tests passed (Nextest
+`84e6073e-1c3a-43d1-a8f2-da9a40fe21b2`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: provision managed finalizer connectors
+
+The replicated manifest now accepts an optional `peering-finalizer-release`
+service credential with no node or instance selector. Raft authorities
+require one active signer when configured and install an opaque connector
+directory for the canonical node endpoints, initial storage epoch, and
+configured transport limits. Storage nodes load the credential into the
+listener verifier; frontends do not resolve this secret. Receipt-reader
+provisioning remains independent. The worker, client effects, and receiver
+effect authorization are still gated.
+
+The managed fixture checks active-window and malformed-selector rejection,
+proves the actual storage verifier accepts the authority's signer, and
+confirms adding this optional credential leaves the topology and process
+identities unchanged. Existing manifests retain their meaning. Runtime
+connector selection for later serving epochs and effect activation are
+separate steps.
+
+All 1,718 selected storage and managed-configuration tests passed (Nextest
+`0a718130-f11b-4686-8c57-3ec8b42ac976`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: bind provisioned connectors at the selected serving epoch
+
+The managed directory pins one endpoint, signer, topology, and admission
+budget per node. The candidate scheduler binds a short-lived client to the
+serving epoch of each retained selection, only for the selected node and
+exact configured endpoint. Binding shares admission and request IDs with
+the configured client and does not keep an epoch cache. It does not update
+endpoints, requalify a stale selection, or renew a cutoff; the existing
+Raft and receiver epoch, process, topology, and historical-proof checks
+still govern dispatch.
+
+The signed scheduler fixture now provisions the directory at the old epoch
+and executes exact release and retirement at the later serving epoch without
+reinstalling it. A crossed endpoint still fails before release or object
+mutation. Production worker and receiver-effect selection remain gated.
+
+All 1,718 selected storage and managed-configuration tests passed (Nextest
+`6714af4b-f13d-42ee-930f-366ee9fa183b`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: freeze the signed V37 finalizer boundary
+
+Before advancing the storage RPC kind catalogue, preserve the full V37
+release and retirement transports under auth V2: signed request, signed
+success, and signed rejection for each RPC. The existing V37/PFLQ/PFLR and
+V37/PFTQ/PFTR fixtures preserve inner frames only. The full composites also
+pin the outer auth record, identity and topology binding, response
+transcript, and transport error envelope.
+
+The next frame-version slice must preserve the other V37 frame specimens
+and append new version-vector evidence rather than overwriting it. The
+production frame registry and dispatch gates are unchanged in this baseline
+slice. Promote decoding and bounded admission before enabling the
+finalizer's production effect receivers or the authority worker.
+
+All 44 focused storage RPC and finalizer tests passed (Nextest
+`f960aa44-de45-4e87-af49-cb4b3e912625`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The full workspace suite was
+not run.
+
+#### Production enablement: advance storage RPC framing to V38
+
+The production storage frame reader and writer now use V38. The production
+catalogue recognizes kinds 214 and 215 and applies their respective request
+caps, but authentication admits neither effect and production handlers
+explicitly decline them. Candidate preparation, other candidate kinds, and
+the recovery worker stay gated.
+
+The evidence appends V38 counterparts to the prior outer-frame corpus and
+preserves the exact V37 inline headers and complete specimens. The shared
+readers reject the frozen V37 frames at the version boundary, including
+correctly authenticated requests on the storage listener. Finalizer
+release and retirement retain their existing inner V1 payloads and auth V2
+transport. This needs a coordinated storage protocol restart; no older
+reader is added.
+
+The three focused V38 predecessor and signed-transport tests passed (Nextest
+`ba8e4445-ed49-4196-8517-dda2f4a42d6b`). Formatting, strict Clippy, storage
+boundary, feature-graph, and diff checks passed. The broader 4,537-test
+selection (`c54c13e0-3764-452d-a022-995ce8463453`) was interrupted, so it
+does not establish a full validation result.
+
+Follow-up on the reported codec failures: shard file, shard acknowledgement,
+and stream append preparation still compared live frames to old V37 digests.
+The exact V37 bytes match those digests when framed at V37; the V38 writer
+only changes the outer version and CRC. All three suites now use separate
+literal V37 and V38 frames and require the live reader to reject the former.
+The codec and authenticated frame selection passed all 372 tests (Nextest
+`cec95b7b-815b-40a8-8f2f-e7c7ef62ff9e`); test execution took 1.270s after
+compilation. Formatting, strict Clippy, storage boundary, feature-graph, and
+diff checks passed. The broader selection was not restarted.
+
+#### Earlier contender validation
+
 Initial source-bound contender validation: all 27 selected finalizer,
 source-context and ordinary-abort tests passed in 53.610s (Nextest
 `50749419-43c3-4e3a-b961-1ab939307372`), including the new eight-case matrix.

@@ -33,6 +33,8 @@ mod stream_part_terminal;
 mod stream_put_terminal;
 pub(in crate::node_runtime) use stream_part_terminal::CapturedStreamPartTerminal;
 pub(in crate::node_runtime) use stream_put_terminal::CapturedStreamPutTerminal;
+#[path = "payload_staging_parked_put_abort_installation.rs"]
+mod parked_put_abort_installation;
 #[path = "payload_staging_remote_direct_preparation.rs"]
 mod remote_direct_preparation;
 #[path = "payload_staging_remote_stream_part_preparation.rs"]
@@ -40,6 +42,7 @@ mod remote_stream_part_preparation;
 #[path = "payload_staging_remote_stream_put_preparation.rs"]
 mod remote_stream_put_preparation;
 pub(in crate::node_runtime) use direct_terminal::CapturedDirectTerminal;
+pub(in crate::node_runtime::pg_store) use parked_put_abort_installation::ParkedStreamAbortInstallation;
 pub(in crate::node_runtime::pg_store) use remote_direct_preparation::DirectInstallationCheck;
 pub(in crate::node_runtime) use remote_direct_preparation::RemoteDirectPreparationQuery;
 pub(in crate::node_runtime::pg_store) use remote_stream_part_preparation::RemoteStreamPartInstallation;
@@ -79,6 +82,8 @@ mod terminal_work;
 #[path = "payload_staging_window_read.rs"]
 mod window_read;
 pub(crate) use finalization_source::CompleteTerminalReservationRelease;
+#[cfg(test)]
+pub(in crate::node_runtime) use finalization_source::PeeringFinalizerRelease;
 pub(in crate::node_runtime) use terminal_custody::{
     AbandonedPartCustodyError, AbandonedPartCustodyObservation,
 };
@@ -243,20 +248,172 @@ pub(in super::super) struct ContextualCommand {
 }
 
 impl ContextualCommand {
-    pub(super) fn require_remote_stream_introduction(
+    pub(in crate::node_runtime::pg_store) fn peering_replica_source(
         &self,
-        request: &crate::storage_rpc::complete_stream_introduction::Request,
-        cutoff: u64,
-    ) -> Result<(), ContextError> {
-        if self.id().pg_id() != request.route.pg
-            || self.id().cluster_epoch() != request.route.epoch
-            || !matches!(&self.input, Input::Described(candidate) if candidate.matches_remote_stream_request(request, cutoff))
-        {
+        expected: crate::control_plane::PendingMetadataCommandObservation,
+    ) -> Result<&Self, ContextError> {
+        let Input::AbandonedPart(cleanup) = &self.input else {
             return Err(ContextError::Encoding(
-                "stream introduction reply differs from request",
+                "Peering successor must retain its abandoned finalizer",
             ));
+        };
+        cleanup.require_restart_source(expected)?;
+        Ok(cleanup.restart_source())
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_peering_restart_source(
+        &self,
+        expected: crate::control_plane::PendingMetadataCommandObservation,
+    ) -> Result<(), ContextError> {
+        let Input::AbandonedPart(cleanup) = &self.input else {
+            return Err(ContextError::Encoding(
+                "Peering successor must retain its abandoned finalizer",
+            ));
+        };
+        cleanup.require_restart_source(expected)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn require_peering_restart_custody(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
+        applied: bool,
+        work: &crate::node_runtime::pg_store::command_log::PrefixValidationWork,
+    ) -> Result<(), ContextError> {
+        let Input::AbandonedPart(cleanup) = &self.input else {
+            return Err(ContextError::Encoding(
+                "Peering successor must retain its abandoned finalizer",
+            ));
+        };
+        if applied {
+            super::abandonment::inspect_terminal_custody_in_open_transaction(
+                pg,
+                node_id,
+                cleanup.bind(&self.topology)?,
+                Some(work),
+            )?;
+            Ok(())
+        } else {
+            cleanup.require_unapplied_restart_manifest(pg, node_id, work)
         }
-        Ok(())
+    }
+
+    /// Pending recovery only. The primary must still authenticate the exact
+    /// abandoned source and validate the follow-up before release is possible.
+    pub(in super::super) fn is_source_bound_upload_part_cleanup(&self) -> bool {
+        matches!(&self.input, Input::AbandonedPart(candidate)
+            if candidate.bind(&self.topology).is_ok())
+    }
+
+    pub(in super::super) fn is_ordinary_abort_without_creation_proof(&self) -> bool {
+        matches!(&self.input, Input::Ordinary(command)
+            if matches!(command.payload(), MetadataCommandPayload::AbortStreamUpload(abort)
+                if abort.stream_create_bucket_write_reservation.is_none()))
+    }
+
+    /// A family check only. Recovery must still prove exact application on
+    /// every member and rerun the admitted primary's retirement transaction.
+    /// For a proof-free abort that transaction accepts only a closed retained
+    /// UploadPart owner, not a streamed PUT owner with missing command proof.
+    pub(in super::super) fn supports_absent_reported_upload_part_retirement(&self) -> bool {
+        self.is_reported_upload_part_recovery_command()
+            || self.is_ordinary_abort_without_creation_proof()
+            || self.is_source_bound_upload_part_cleanup()
+    }
+
+    /// Only the covered request phases of a retained UploadPart may use
+    /// reported recovery. An unrelated stream, ordinary legacy append,
+    /// or source-bound cleanup cannot acquire this authority.
+    pub(in super::super) fn is_reported_upload_part_recovery_command(&self) -> bool {
+        use crate::StreamUploadTarget::UploadPart;
+        match &self.input {
+            Input::Described(candidate) => {
+                let command = candidate.command();
+                let upload_part = match command.payload() {
+                    MetadataCommandPayload::CreateStreamUpload(create) => {
+                        matches!(create.session.target, UploadPart { .. })
+                            && command.bucket_write_reservation_subject_matches(
+                                &create.bucket_write_reservation,
+                            )
+                    }
+                    MetadataCommandPayload::AppendStreamSegment(append) => {
+                        matches!(append.target, UploadPart { .. })
+                    }
+                    _ => false,
+                };
+                upload_part && candidate.bind(&self.topology).is_ok()
+            }
+            Input::Ordinary(_) => self.is_reported_upload_part_finalization(),
+            Input::AbandonedPart(_) => false,
+        }
+    }
+
+    pub(in super::super) fn is_reported_upload_part_finalization(&self) -> bool {
+        matches!(
+            self.terminal_slot_work(),
+            TerminalSlotWork::FirstPartPublication | TerminalSlotWork::PartReplacementPublication
+        )
+    }
+
+    /// Project comparison evidence only. Keep the command in its contextual
+    /// owner, and do not accept independent session or generation fields.
+    pub(super) fn capture_remote_first_append(
+        &self,
+        request: crate::storage_rpc::complete_stream_introduction::Request,
+        cutoff: u64,
+    ) -> Result<crate::types::ExpectedStreamAppendState, ContextError> {
+        use crate::storage_rpc::StorageRpcCreateStreamUploadPrecondition as Precondition;
+        use crate::types::ExpectedStreamAppendState;
+        let invalid = || ContextError::Encoding("stream introduction reply differs from request");
+        let Input::Described(candidate) = &self.input else {
+            return Err(invalid());
+        };
+        let envelope = candidate.command();
+        let MetadataCommandPayload::CreateStreamUpload(command) = envelope.payload() else {
+            return Err(invalid());
+        };
+        if envelope.id().pg_id() != request.route.pg
+            || envelope.id().cluster_epoch() != request.route.epoch
+            || !candidate.matches_remote_stream_request(&request, cutoff)
+        {
+            return Err(invalid());
+        }
+        let session = &command.session;
+        let record = crate::StreamUploadRecord {
+            session_id: session.session_id.clone(),
+            bucket: session.bucket.clone(),
+            key: session.key.clone(),
+            target: session.target.clone(),
+            state: session.state,
+            created_at: session.created_at,
+            bucket_incarnation_generation: session.bucket_incarnation_generation,
+            cleanup_after: command.cleanup_after,
+            encryption: session.encryption.clone(),
+            next_segment_vid: command.initial_next_segment_vid,
+            // Only PutObject keeps its creation reservation in the session row.
+            bucket_write_reservation: (session.target == crate::StreamUploadTarget::PutObject)
+                .then(|| command.bucket_write_reservation.clone()),
+        };
+        match (&session.target, request.precondition) {
+            (
+                crate::StreamUploadTarget::PutObject,
+                Precondition::PutObject { .. } | Precondition::PutObjectNoCurrentCheck {},
+            ) => Ok(ExpectedStreamAppendState::PutObject {
+                session: record,
+                generation_id: command.payload_generation,
+            }),
+            (
+                crate::StreamUploadTarget::UploadPart { .. },
+                Precondition::UploadPart { expected_upload },
+            ) => Ok(ExpectedStreamAppendState::UploadPart {
+                session: record,
+                upload: Box::new(expected_upload),
+                part_generation_id: command.payload_generation,
+            }),
+            _ => Err(ContextError::Encoding(
+                "stream introduction first append target",
+            )),
+        }
     }
     pub(super) fn require_remote_direct_introduction(
         &self,
@@ -366,6 +523,23 @@ impl ContextualCommand {
         }
     }
 
+    // Expose only the semantic observation, not a detachable command envelope.
+    pub(in super::super) fn is_version_reservation_for_other_object(
+        &self,
+        bucket: &crate::BucketName,
+        key: &crate::ObjectKey,
+    ) -> bool {
+        let Input::Ordinary(command) = &self.input else {
+            return false;
+        };
+        let MetadataCommandPayload::ReserveObjectVersion(reserved) = command.payload() else {
+            return false;
+        };
+        (&reserved.bucket != bucket || &reserved.key != key)
+            && self.topology.object_pg_for(&reserved.bucket, &reserved.key)
+                == command.id().pg_id().get()
+    }
+
     pub(in crate::node_runtime::pg_store) fn require_part_cleanup_source(
         &self,
         expected: &[u8],
@@ -440,6 +614,17 @@ impl ContextualCommand {
         topology: &PgTopology,
         id: MetadataCommandId,
     ) -> Result<Self, ContextError> {
+        self.capture_part_abandonment_with_work(pg, node_id, topology, id, None)
+    }
+
+    pub(in crate::node_runtime::pg_store) fn capture_part_abandonment_with_work(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
+        topology: &PgTopology,
+        id: MetadataCommandId,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
+    ) -> Result<Self, ContextError> {
         if topology != &self.topology {
             return Err(CandidateBindingError::Topology.into());
         }
@@ -455,7 +640,7 @@ impl ContextualCommand {
         let retained = finalization_source::PartFinalizationSource::capture(self)
             .map_err(AbandonmentError::from)?;
         let candidate = super::abandonment::capture_part_cleanup_in_open_transaction(
-            pg, node_id, topology, retained, id,
+            pg, node_id, topology, retained, id, work,
         )?;
         Self::abandoned_part(candidate, topology)
     }
@@ -621,6 +806,192 @@ impl ContextualCommand {
             Input::AbandonedPart(candidate) => candidate.command(),
         };
         assert_eq!(command, expected);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in super::super) fn fixture_matches_upload_part_introduction_session(
+        &self,
+        session: &crate::StreamUploadRecord,
+        allocated_vid: Option<crate::GenerationId>,
+    ) -> bool {
+        let Input::Described(candidate) = &self.input else {
+            return false;
+        };
+        let MetadataCommandPayload::CreateStreamUpload(create) = candidate.command().payload()
+        else {
+            return false;
+        };
+        matches!(session.target, crate::StreamUploadTarget::UploadPart { .. })
+            && session.state == crate::StreamUploadState::InProgress
+            && crate::types::StreamUploadCommandRecord::from(session) == create.session
+            && match allocated_vid {
+                None => session.next_segment_vid == create.initial_next_segment_vid,
+                Some(vid) => {
+                    vid == create.initial_next_segment_vid
+                        && vid.get().checked_add(1) == Some(session.next_segment_vid.get())
+                }
+            }
+            && session.cleanup_after == create.cleanup_after
+            && session.bucket_write_reservation.is_none()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in super::super) fn fixture_stream_part_segment(
+        &self,
+        session: &crate::StreamUploadRecord,
+        segment_index: u32,
+    ) -> Option<&crate::StreamUploadSegmentRecord> {
+        let Input::Described(candidate) = &self.input else {
+            return None;
+        };
+        let MetadataCommandPayload::AppendStreamSegment(append) = candidate.command().payload()
+        else {
+            return None;
+        };
+        (append.bucket == session.bucket
+            && append.key == session.key
+            && append.target == session.target
+            && append.segment.session_id == session.session_id
+            && append.segment.segment_index == segment_index)
+            .then_some(&append.segment)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in super::super) fn fixture_matches_part_eof_install(
+        &self,
+        session: &crate::StreamUploadRecord,
+        staged: &[crate::StreamUploadSegmentRecord],
+        proof: &crate::BucketWriteReservationRecord,
+    ) -> bool {
+        let Input::Ordinary(envelope) = &self.input else {
+            return false;
+        };
+        let MetadataCommandPayload::CommitStreamPart(commit) = envelope.payload() else {
+            return false;
+        };
+        let crate::StreamUploadTarget::UploadPart {
+            upload_id,
+            part_number,
+        } = &session.target
+        else {
+            return false;
+        };
+        let Some(size) = staged
+            .iter()
+            .try_fold(0_u64, |sum, segment| sum.checked_add(segment.size))
+        else {
+            return false;
+        };
+        let crc = staged.iter().fold(0, |crc, segment| {
+            checksum::crc64::combine(crc, segment.payload_crc64, segment.size)
+        });
+        commit.has_consistent_subject()
+            && commit.session_id == session.session_id
+            && commit.bucket == session.bucket
+            && commit.key == session.key
+            && commit.upload.upload_id == *upload_id
+            && commit.upload.encryption == session.encryption
+            && commit.part.part_number == *part_number
+            && commit.part.size == size
+            && commit.part.payload_crc64 == crc
+            && commit.existing_part.is_none()
+            && commit.displaced_segments.is_empty()
+            && commit.bucket_write_reservation.matches_record(proof)
+            && commit.segments.len() == staged.len()
+            && commit.segments.iter().zip(staged).all(|(segment, staged)| {
+                segment.version_id == crate::MULTIPART_PART_SEGMENT_STAGING_VERSION_ID.to_u64()
+                    && segment.segment_index == staged.segment_index
+                    && segment.size == staged.size
+                    && segment.segment_crc64 == staged.segment_crc64
+                    && segment.segment_okh == staged.segment_okh
+                    && segment.segment_vid == staged.segment_vid
+                    && segment.data_pg_id == staged.data_pg_id
+                    && segment.placement_cluster_epoch == staged.placement_cluster_epoch
+                    && segment.ec_k == staged.ec_k
+                    && segment.ec_m == staged.ec_m
+                    && segment.shard_integrity == staged.shard_integrity
+            })
+    }
+
+    /// Observe only the common session of one expected canary step; never
+    /// project an envelope or recover effect authority from the inspection.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in super::super) fn fixture_upload_part_step(
+        &self,
+        upload: &crate::types::MultipartUploadRecord,
+        part: &crate::types::MultipartPartRecord,
+        segments: &[crate::types::MultipartPartSegmentRecord],
+        position: usize,
+    ) -> Option<&crate::SessionId> {
+        use MetadataCommandPayload as Payload;
+        let target = crate::StreamUploadTarget::UploadPart {
+            upload_id: upload.upload_id.clone(),
+            part_number: part.part_number,
+        };
+        match (&self.input, position) {
+            (Input::Described(candidate), 0) => match candidate.command().payload() {
+                Payload::CreateStreamUpload(create)
+                    if create.session.bucket == upload.bucket
+                        && create.session.key == upload.key
+                        && create.session.target == target
+                        && create.session.encryption == upload.encryption
+                        && create.payload_generation == part.part_vid =>
+                {
+                    Some(&create.session.session_id)
+                }
+                _ => None,
+            },
+            (Input::Described(candidate), position) => {
+                let expected = segments.get(position - 1)?;
+                let Payload::AppendStreamSegment(append) = candidate.command().payload() else {
+                    return None;
+                };
+                (append.bucket == upload.bucket
+                    && append.key == upload.key
+                    && append.target == target
+                    && append.segment.segment_index == expected.segment_index
+                    && append.segment.segment_vid == expected.segment_vid
+                    && append.segment.segment_okh == expected.segment_okh
+                    && append.segment.size == expected.size
+                    && append.segment.segment_crc64 == expected.segment_crc64)
+                    .then_some(&append.segment.session_id)
+            }
+            (Input::Ordinary(envelope), position) if position == segments.len() + 1 => {
+                let Payload::CommitStreamPart(commit) = envelope.payload() else {
+                    return None;
+                };
+                (commit.bucket == upload.bucket
+                    && commit.key == upload.key
+                    && commit.upload == *upload
+                    && commit.part == *part
+                    && commit.segments == segments)
+                    .then_some(&commit.session_id)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn test_cross_parked_abort_manifest(self, alter: bool) -> Self {
+        let Input::Ordinary(command) = self.input else {
+            panic!("expected an ordinary abort");
+        };
+        let MetadataCommandPayload::AbortStreamUpload(mut abort) = command.payload().clone() else {
+            panic!("expected a stream abort");
+        };
+        assert_eq!(abort.staged_segments.len(), 2);
+        if alter {
+            abort.staged_segments[1].payload_crc64 ^= 1;
+        } else {
+            abort.staged_segments.pop().unwrap();
+        }
+        Self {
+            input: Input::Ordinary(MetadataCommandEnvelope::new(
+                command.id(),
+                MetadataCommandPayload::AbortStreamUpload(abort),
+            )),
+            topology: self.topology,
+        }
     }
 }
 

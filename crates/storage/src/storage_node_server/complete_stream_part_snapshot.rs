@@ -14,11 +14,15 @@ enum StreamPartReadQuery<'a> {
     Contender(Box<RemoteStreamPartSnapshotQuery<'a>>),
     Terminal(Box<RemoteStreamPartPreparationQuery<'a>>),
     Installation(Box<RemoteStreamPartPreparationQuery<'a>>, &'a [u8]),
+    #[cfg(test)]
+    ParkedAbort(Box<RemoteStreamPartSnapshotQuery<'a>>, &'a [u8]),
 }
 impl StreamPartReadQuery<'_> {
     fn snapshot(&self) -> &RemoteStreamPartSnapshotQuery<'_> {
         match self {
             Self::Snapshot(q) | Self::Contender(q) => q,
+            #[cfg(test)]
+            Self::ParkedAbort(q, _) => q,
             Self::Terminal(q) | Self::Installation(q, _) => q.snapshot_query(),
         }
     }
@@ -31,6 +35,25 @@ impl StreamPartReadQuery<'_> {
             Self::Snapshot(q) => q.capture_response(pg, authority),
             Self::Contender(q) => q.capture_contender_response(pg, authority),
             Self::Terminal(q) => q.capture_response(pg, authority),
+            #[cfg(test)]
+            Self::ParkedAbort(q, bytes) => {
+                let install = || q.install_parked_part_abort(pg, authority, bytes);
+                let (command, checksum) = authority.test_with_install_expiry(install)?;
+                let route = q.route();
+                let reply = crate::storage_rpc::complete_parked_part_abort::encode_response(
+                    bytes,
+                    crate::storage_rpc::complete_applied::BorrowedRequest {
+                        node_id: route.node,
+                        epoch: route.epoch,
+                        pg_id: route.pg,
+                        checksum,
+                        command: &command,
+                    },
+                )
+                .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))?;
+                authority.require_parked_abort_installation(pg, q, bytes)?;
+                Ok(reply)
+            }
             Self::Installation(q, bytes) => {
                 #[cfg(test)]
                 {
@@ -79,9 +102,54 @@ pub(in crate::node_runtime) struct RemoteStreamPartSnapshotAuthority<'a, 'wire> 
     binding: StorageNodeMetadataCommandLockBinding,
     preparation: Option<[u8; 32]>,
     installation: Option<[u8; 32]>,
+    #[cfg(test)]
+    parked_abort_installation: Option<[u8; 32]>,
 }
 
 impl RemoteStreamPartSnapshotAuthority<'_, '_> {
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn require_parked_abort_installation(
+        &self,
+        pg: &PgStore,
+        query: &RemoteStreamPartSnapshotQuery<'_>,
+        bytes: &[u8],
+    ) -> Result<(Instant, crate::types::AdmittedRouteEffectFence), StoreError> {
+        if self.parked_abort_installation != Some(checksum::sha256::digest(bytes)) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "parked UploadPart abort exact admitted installation request",
+            });
+        }
+        self.bounds(pg, query)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn bind_parked_abort_command(
+        &self,
+        pg: &PgStore,
+        query: &RemoteStreamPartSnapshotQuery<'_>,
+        bytes: &[u8],
+        command: [u8; 32],
+    ) -> Result<(), StoreError> {
+        self.require_parked_abort_installation(pg, query, bytes)?;
+        let retained = &self
+            .session
+            .metadata_command_guards
+            .get(&self.binding.pg_id)
+            .expect("validated held section")
+            .parked_part_abort;
+        let identity = StreamPartPreparationIdentity {
+            preparation: checksum::sha256::digest(bytes),
+            command,
+        };
+        if retained.get().is_some_and(|prior| prior != identity) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "parked UploadPart abort retry changed request or exact command",
+            });
+        }
+        retained.set(Some(identity));
+        Ok(())
+    }
+
     pub(in crate::node_runtime) fn matches_prepared_command(
         &self,
         preparation: &[u8],
@@ -271,13 +339,35 @@ impl RemoteStreamPartSnapshotAuthority<'_, '_> {
 }
 
 impl StorageNodeConnectionHandler {
+    #[cfg(test)]
+    pub(super) fn staging_parked_part_abort_install_dispatch(
+        &self,
+        session: &StorageNodeSession,
+        admission: &StorageNodeRouteAdmissionPermit,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
+        if self.complete_log_operations {
+            return self.complete_stream_part_read_response(
+                session,
+                admission,
+                bytes,
+                StorageRpcMessageKind::StagingParkedPartAbortInstall,
+            );
+        }
+        let _ = (session, admission, bytes);
+        encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::UnsupportedOperation,
+            message: "staging parked UploadPart abort installation is not activated".into(),
+        })
+    }
+
     pub(super) fn staging_stream_part_contender_dispatch(
         &self,
         session: &StorageNodeSession,
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_stream_part_read_response(
                 session,
@@ -299,7 +389,7 @@ impl StorageNodeConnectionHandler {
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_stream_part_read_response(
                 session,
@@ -320,7 +410,7 @@ impl StorageNodeConnectionHandler {
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_stream_part_read_response(
                 session,
@@ -341,7 +431,7 @@ impl StorageNodeConnectionHandler {
         admission: &StorageNodeRouteAdmissionPermit,
         bytes: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_stream_part_snapshot_response(session, admission, bytes);
         }
@@ -387,6 +477,11 @@ impl StorageNodeConnectionHandler {
                 StorageRpcMessageKind::StagingStreamPartSnapshot => {
                     RemoteStreamPartSnapshotQuery::decode(bytes, self.node.pg_topology())
                         .map(|q| StreamPartReadQuery::Snapshot(Box::new(q)))
+                }
+                #[cfg(test)]
+                StorageRpcMessageKind::StagingParkedPartAbortInstall => {
+                    RemoteStreamPartSnapshotQuery::decode(bytes, self.node.pg_topology())
+                        .map(|q| StreamPartReadQuery::ParkedAbort(Box::new(q), bytes))
                 }
                 StorageRpcMessageKind::StagingStreamPartPrepare => {
                     RemoteStreamPartPreparationQuery::decode(bytes, self.node.pg_topology())
@@ -452,6 +547,12 @@ impl StorageNodeConnectionHandler {
                 binding,
                 installation: matches!(request, StreamPartReadQuery::Installation(_, _))
                     .then(|| checksum::sha256::digest(bytes)),
+                #[cfg(test)]
+                parked_abort_installation: matches!(
+                    request,
+                    StreamPartReadQuery::ParkedAbort(_, _)
+                )
+                .then(|| checksum::sha256::digest(bytes)),
                 preparation: matches!(request, StreamPartReadQuery::Terminal(_))
                     .then(|| checksum::sha256::digest(bytes)),
             };
@@ -510,6 +611,12 @@ impl StorageNodeConnectionHandler {
 
 #[cfg(test)]
 impl StorageNodeServer {
+    pub(in crate::node_runtime) fn test_parked_part_abort_admission(&self, bytes: &[u8]) {
+        self.test_stream_part_read_admission(
+            bytes,
+            StorageRpcMessageKind::StagingParkedPartAbortInstall,
+        );
+    }
     pub(in crate::node_runtime) fn test_expire_stream_part_at_install(server: bool) {
         EXPIRE_AT_INSTALL.with(|s| s.set(Some(server)));
     }
@@ -592,6 +699,9 @@ impl StorageNodeServer {
             }
             StorageRpcMessageKind::StagingStreamPartInstall => {
                 handler.staging_stream_part_install_dispatch(&session, &permit, bytes)
+            }
+            StorageRpcMessageKind::StagingParkedPartAbortInstall => {
+                handler.staging_parked_part_abort_install_dispatch(&session, &permit, bytes)
             }
             _ => unreachable!(),
         }

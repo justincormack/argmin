@@ -12,6 +12,7 @@ use crate::node_client::{
 use crate::node_runtime::server::RemoteStreamIntroductionAuthority;
 use crate::storage_rpc::complete_stream_introduction_install as install_wire;
 use crate::storage_rpc::{complete_settled_prefix, complete_stream_introduction as wire};
+use crate::types::ExpectedStreamAppendState;
 pub(in crate::node_runtime::pg_store) use installation::RemoteStreamIntroductionTerminalTransfer;
 use std::sync::Arc;
 
@@ -20,11 +21,13 @@ mod decision;
 #[path = "payload_staging_stream_introduction_remote_installation.rs"]
 mod installation;
 pub(in crate::node_runtime) use installation::RemoteStreamIntroductionSubmission;
+pub(in crate::node_runtime::pg_store) use installation::{
+    ClosedFirstSegmentRejection, EmptyUploadPartParkFailure, ReleasedEmptyUploadPart,
+    RemoteFirstStreamFileHandoffFailure, RemoteFirstStreamSegmentFailure,
+    RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
+};
 pub(in crate::node_runtime) use installation::{
     RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
-};
-pub(in crate::node_runtime::pg_store) use installation::{
-    RemoteStreamIntroductionTerminal, RemoteStreamIntroductionWindow,
 };
 
 #[must_use]
@@ -148,7 +151,11 @@ impl ParkedStreamIntroduction {
                 fence,
                 Some(self.deadline),
             )
-            .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))
+            .map_err(|error| match error {
+                submission::SubmissionError::Rejected(error)
+                | submission::SubmissionError::Unconfirmed(error) => error.into(),
+                error => StagingWindowConfirmationError::Window(error.to_string()),
+            })
     }
     #[cfg(test)]
     pub(in crate::node_runtime) fn id(&self) -> MetadataCommandId {
@@ -170,6 +177,32 @@ pub(in crate::node_runtime::pg_store) struct RemoteStreamIntroductionBinding<'a>
     response: Vec<u8>,
     deadline: Instant,
     cutoff: StorageRpcOperationDeadline,
+    first_append: ExpectedStreamAppendState,
+    recovery: RemoteIntroductionRecoveryIdentity,
+}
+
+/// Stable evidence only: no command bytes, session handle, or effect authority.
+pub(in crate::node_runtime::pg_store) struct RemoteIntroductionRecoveryIdentity {
+    id: MetadataCommandId,
+    sha256: [u8; 32],
+    proof: BucketWriteReservationProof,
+}
+
+impl RemoteIntroductionRecoveryIdentity {
+    pub(in crate::node_runtime::pg_store) fn matches_command(
+        &self,
+        id: MetadataCommandId,
+        sha256: [u8; 32],
+    ) -> bool {
+        self.id == id && self.sha256 == sha256
+    }
+
+    pub(in crate::node_runtime::pg_store) fn matches_reservation(
+        &self,
+        record: &crate::BucketWriteReservationRecord,
+    ) -> bool {
+        self.proof.matches_record(record)
+    }
 }
 
 impl<'a> CompleteFanoutRoute<'a> {
@@ -225,11 +258,8 @@ impl<'a> CompleteFanoutRoute<'a> {
             self.topology(),
         )
         .map_err(|e| invalid(e.to_string()))?;
-        context
-            .require_remote_stream_introduction(
-                &logical,
-                decoded.cutoff.portable_wall_valid_until_ms,
-            )
+        let first_append = context
+            .capture_remote_first_append(logical, decoded.cutoff.portable_wall_valid_until_ms)
             .map_err(|e| invalid(e.to_string()))?;
         let canonical = context
             .encode_command()
@@ -239,6 +269,11 @@ impl<'a> CompleteFanoutRoute<'a> {
         {
             return Err(invalid("noncanonical stream introduction reply".into()));
         }
+        let recovery = RemoteIntroductionRecoveryIdentity {
+            id: context.id(),
+            sha256: decoded.command_sha256,
+            proof: proof.clone(),
+        };
         drop(canonical);
         let cutoff = decoded.cutoff;
         let deadline = deadline.min(cutoff.local_deadline());
@@ -264,6 +299,8 @@ impl<'a> CompleteFanoutRoute<'a> {
                 response,
                 deadline,
                 cutoff,
+                first_append,
+                recovery,
             },
         })
     }
@@ -288,6 +325,11 @@ impl RemoteStreamIntroductionPreparation<'_> {
     }
 }
 impl RemoteStreamIntroductionBinding<'_> {
+    fn retry_bounds(&self) -> Result<(Instant, StorageRpcOperationDeadline), StoreError> {
+        self.require_valid()?;
+        Ok((self.deadline, self.cutoff))
+    }
+
     fn require_valid(&self) -> Result<(), StoreError> {
         self.route
             .window_confirmation_deadline(self.client, self.deadline)?;

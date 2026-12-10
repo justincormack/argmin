@@ -5,7 +5,7 @@
 use super::*;
 use crate::metadata_command::MetadataCommandLogIndex;
 use crate::node_runtime::pg_store::payload_staging::ContextError;
-use crate::node_runtime::pg_store::{MetadataCommandStartupDisposition, PgStore};
+use crate::node_runtime::pg_store::PgStore;
 use crate::node_runtime::server::RemotePartPreparationAuthority;
 use crate::storage_rpc::{complete_abandoned_part_prepare as wire, complete_applied};
 
@@ -49,20 +49,7 @@ impl PgStore {
             source.checksum_crc64(),
             source.topology(),
         )?;
-        if retained.observation.publication_started
-            || !matches!(
-                retained.observation.terminal,
-                MetadataCommandStartupDisposition::Abandoned { .. }
-            )
-        {
-            return Err(ContextError::Encoding(
-                "abandoned part requires exact unstarted tombstone/slot",
-            ));
-        }
-        let prefix = self.metadata_command_replica_state()?;
-        if prefix.cluster_epoch != source.id().cluster_epoch() {
-            return Err(ContextError::ReissuePosition);
-        }
+        let prefix = retained.require_abandoned_source_tip(self, authority.node().as_u32())?;
         let index = prefix
             .applied_log_index
             .checked_add(1)

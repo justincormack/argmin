@@ -196,6 +196,28 @@ impl<'a> CommandApplication<'a> {
         pg: &PgStore,
         node_id: u32,
     ) -> Result<Applied, ApplicationError> {
+        self.apply_in_open_transaction_with_work(pg, node_id, None)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn apply_peering_abandonment_in_open_transaction(
+        self,
+        pg: &PgStore,
+        node_id: u32,
+        work: &crate::node_runtime::pg_store::command_log::PrefixValidationWork,
+    ) -> Result<Applied, ApplicationError> {
+        if !matches!(self.handler, Handler::AbandonedPart(_)) {
+            return Err(ApplicationError::Command);
+        }
+        self.apply_in_open_transaction_with_work(pg, node_id, Some(work))
+    }
+
+    fn apply_in_open_transaction_with_work(
+        self,
+        pg: &PgStore,
+        node_id: u32,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
+    ) -> Result<Applied, ApplicationError> {
         if pg.conn.is_autocommit() {
             return Err(ApplicationError::TransactionRequired);
         }
@@ -214,7 +236,7 @@ impl<'a> CommandApplication<'a> {
                 Ok(Applied::Described(bound.apply_in_open_transaction(pg)?))
             }
             Handler::AbandonedPart(bound) => Ok(Applied::Abandonment(
-                bound.apply_in_open_transaction(pg, node_id)?,
+                bound.apply_in_open_transaction_with_work(pg, node_id, work)?,
             )),
             Handler::Existing(handler) => {
                 match handler {

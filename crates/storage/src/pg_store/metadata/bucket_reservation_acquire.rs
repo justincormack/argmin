@@ -30,7 +30,16 @@ impl PgStore {
                 context: "acquire durable bucket write reservation lease_deadline",
                 source: crate::error::DatabaseError::to_sql_conversion_failure(Box::new(source)),
             })?;
-        self.with_immediate_txn(
+        let map_error = |source| MetadataError::RouteEffectRejected { source };
+        // A child savepoint does not get to carry validation across its
+        // caller's eventual commit. Keep preservation at the outer boundary.
+        let mut prefix = self.conn.is_autocommit().then(|| {
+            PrefixTransition::take(self, |entry| {
+                entry.state.cluster_epoch == acquire.cluster_epoch
+                    && entry.topology.bucket_pg_for(acquire.name) == self.pg_id
+            })
+        });
+        let record = self.with_immediate_txn(
             "acquire durable bucket write reservation (begin txn)",
             "acquire durable bucket write reservation (commit txn)",
             |store| {
@@ -54,6 +63,10 @@ impl PgStore {
                 if let Some(hook) = BEFORE_RESERVATION_EFFECT.with(|slot| slot.borrow_mut().take()) {
                     hook(!store.conn.is_autocommit());
                 }
+                if let Some(prefix) = &mut prefix {
+                    prefix.before_effect().map_err(map_error)?;
+                }
+                let changes_before = store.conn.total_changes();
                 effect_fence.require_valid_for(acquire.cluster_epoch)
                     .map_err(|source| MetadataError::RouteEffectRejected { source })?;
                 let inserted = insert.execute(params![
@@ -64,6 +77,9 @@ impl PgStore {
                     context: "acquire durable bucket write reservation",
                     source: source.into(),
                 })?;
+                if let Some(prefix) = &mut prefix {
+                    prefix.after_exact_sidecar_effect(changes_before, inserted as u64).map_err(map_error)?;
+                }
                 if inserted == 0 {
                     if let Some(existing) = store.durable_bucket_write_reservation(acquire.name, acquire.reservation_id)? {
                         if existing.owner_token == acquire.owner_token
@@ -90,7 +106,11 @@ impl PgStore {
                         reservation_id: acquire.reservation_id.to_owned(),
                     })
             },
-        )
+        )?;
+        if let Some(prefix) = prefix {
+            prefix.finish().map_err(map_error)?;
+        }
+        Ok(record)
     }
 
     #[cfg(test)]
@@ -144,6 +164,63 @@ mod tests {
             lease_deadline: 20_000,
             target_context: Some("key"),
         }
+    }
+
+    #[test]
+    fn bucket_reservation_acquire_preserves_warm_prefix_only_after_outer_commit() {
+        use crate::node_runtime::pg_store::CompleteSettledPrefixError;
+
+        let dir = test_util::tempdir();
+        let store = PgStore::open(dir.path(), 0).unwrap();
+        let bucket = seed(&store);
+        let topology = crate::PgTopology::new(&[0]).unwrap();
+        store.refresh_metadata_command_state_digest().unwrap();
+        let expected = store
+            .recover_complete_command_state(
+                crate::node_runtime::pg_store::PgStoreRecoveryContext::for_node(
+                    crate::NodeId::new(0),
+                ),
+                &topology,
+            )
+            .unwrap();
+        let inspect = || {
+            store
+                .inspect_complete_settled_prefix(0, ClusterEpoch::INITIAL, &topology)
+                .and_then(|read| {
+                    let state = *read.prefix();
+                    read.finish()?;
+                    Ok(state)
+                })
+        };
+        assert_eq!(inspect().unwrap(), expected);
+        let changes = store.conn.total_changes();
+        let record = store
+            .acquire_durable_bucket_write_reservation(acquire(&bucket, "outer"))
+            .unwrap();
+        assert_eq!(inspect().unwrap(), expected);
+        assert_eq!(
+            store
+                .acquire_durable_bucket_write_reservation(acquire(&bucket, "outer"))
+                .unwrap(),
+            record
+        );
+        assert_eq!(inspect().unwrap(), expected);
+        assert_eq!(store.conn.total_changes(), changes + 1);
+
+        let outer =
+            crate::node_runtime::pg_store::metadata_transaction::MetadataTransaction::begin_outer(
+                &store,
+                "acquire prefix test outer transaction",
+            )
+            .unwrap();
+        store
+            .acquire_durable_bucket_write_reservation(acquire(&bucket, "nested"))
+            .unwrap();
+        outer.commit("acquire prefix test outer commit").unwrap();
+        assert!(matches!(
+            inspect(),
+            Err(CompleteSettledPrefixError::ValidationRequired)
+        ));
     }
 
     #[test]

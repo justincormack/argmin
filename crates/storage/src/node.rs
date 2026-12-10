@@ -1926,6 +1926,30 @@ impl SharedStorageNode {
         requested_lease_duration_ms: u64,
         pg_states: impl IntoIterator<Item = (PgId, PgState)>,
     ) -> Result<NodeHeartbeat, StoreError> {
+        self.control_plane_heartbeat_projected(
+            node_id,
+            node_incarnation,
+            endpoint,
+            observed_epoch,
+            requested_lease_duration_ms,
+            pg_states,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // The public heartbeat inputs are unchanged.
+    pub(in crate::node_runtime) fn control_plane_heartbeat_projected(
+        &self,
+        node_id: NodeId,
+        node_incarnation: u64,
+        endpoint: impl Into<String>,
+        observed_epoch: ClusterEpoch,
+        requested_lease_duration_ms: u64,
+        pg_states: impl IntoIterator<Item = (PgId, PgState)>,
+        restart_projection: Option<
+            &crate::node_runtime::server::PeeringRestartHeartbeatProjection<'_>,
+        >,
+    ) -> Result<NodeHeartbeat, StoreError> {
         let requested_pg_states = pg_states.into_iter().collect::<BTreeMap<_, _>>();
         let mut pg_observations = Vec::new();
         for raw_pg_id in &self.pg_id_list {
@@ -1941,12 +1965,16 @@ impl SharedStorageNode {
             if requested_state.is_none() && !has_historical_pending_command {
                 continue;
             }
-            pg_observations.push(Self::pg_heartbeat_observation_from_pg(
+            let mut observation = Self::pg_heartbeat_observation_from_pg(
                 &pg,
                 node_id,
                 pg_id,
                 requested_state.unwrap_or(PgState::Peering),
-            )?);
+            )?;
+            if let Some(projection) = restart_projection {
+                projection.project(&pg, &mut observation)?;
+            }
+            pg_observations.push(observation);
         }
         let cluster_map_history_route_references = self.cluster_map_history_route_references()?;
         let cluster_map_history_route_scan_generation = self

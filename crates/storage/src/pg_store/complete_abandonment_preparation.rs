@@ -10,7 +10,7 @@ use crate::metadata_command::{MetadataCommandLogIndex, MetadataCommandReplicaSta
 use crate::node_runtime::engine::EmbeddedPublicationAuthority;
 use crate::node_runtime::pg_store::payload_staging::ContextError;
 use crate::node_runtime::pg_store::payload_staging::EncodedContextualCommand;
-use crate::node_runtime::pg_store::{MetadataCommandStartupDisposition, PgStore};
+use crate::node_runtime::pg_store::PgStore;
 
 #[path = "complete_abandoned_part_remote_sender.rs"]
 mod remote_sender;
@@ -187,9 +187,8 @@ impl AbandonedPartPreparation<'_, '_> {
     ) -> Result<(), StoreError> {
         self.owner.require_valid()?;
         let route = &self.owner.owner.owner.route;
-        // Historical source admission is NOT authority to mint a current-epoch
-        // successor. That separate admitted transfer remains an explicit gate.
-        if route.is_historical() {
+        // Reported recovery admission is not authority to mint a successor.
+        if !route.is_request_current() {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "abandoned part preparation requires current primary admission",
             });
@@ -264,20 +263,12 @@ impl AbandonedPartPreparation<'_, '_> {
         if request.id() != encoded.id()
             || request.command_sha256() != encoded.command_sha256()
             || request.topology() != encoded.topology()
-            || retained.observation.publication_started
-            || !matches!(
-                retained.observation.terminal,
-                MetadataCommandStartupDisposition::Abandoned { .. }
-            )
         {
             return Err(ContextError::Encoding(
                 "abandoned part requires exact unstarted tombstone/slot",
             ));
         }
-        let prefix = pg.metadata_command_replica_state()?;
-        if prefix.cluster_epoch != request.id().cluster_epoch() {
-            return Err(ContextError::ReissuePosition);
-        }
+        let prefix = retained.require_abandoned_source_tip(pg, request.node_id().as_u32())?;
         let next = prefix
             .applied_log_index
             .checked_add(1)

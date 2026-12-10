@@ -1925,7 +1925,7 @@ impl UnixStorageNodeClient {
             cluster_epoch,
             endpoint,
             pg_topology: None,
-            next_request_id: AtomicU64::new(1),
+            next_request_id: Arc::new(AtomicU64::new(1)),
             rpc_admission,
             rpc_auth,
         }
@@ -2264,6 +2264,145 @@ impl UnixStorageNodeClient {
             Ok(Err(error)) => Err(self.rpc_response_error(KIND, error).into()),
             Err(error) => Err(error.into_source().into()),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn matches_peering_finalizer_release(
+        &self,
+        recipient: NodeId,
+        epoch: ClusterEpoch,
+        endpoint: &str,
+        topology: &PgTopology,
+        server: &crate::StorageRpcServerAuthConfig,
+    ) -> bool {
+        self.node_id == recipient
+            && self.cluster_epoch == epoch
+            && self
+                .endpoint
+                .unix_socket_path()
+                .and_then(std::path::Path::to_str)
+                == Some(endpoint)
+            && self.pg_topology.as_deref() == Some(topology)
+            && matches!(self.rpc_auth.as_deref(), Some(StorageRpcClientAuthConfig::Frontend(auth))
+                if auth.matches_peering_release_domain(server))
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn matches_peering_replica_delivery(
+        &self,
+        recipient: NodeId,
+        epoch: ClusterEpoch,
+        endpoint: &str,
+        topology: &PgTopology,
+        primary_process: (NodeId, u64),
+        server: &crate::StorageRpcServerAuthConfig,
+    ) -> bool {
+        self.node_id == recipient
+            && self.cluster_epoch == epoch
+            // This candidate sends over Unix only. For TCP the advertised
+            // label alone does not bind the resolved address or TLS identity.
+            && self.endpoint.unix_socket_path().and_then(std::path::Path::to_str) == Some(endpoint)
+            && self.pg_topology.as_deref() == Some(topology)
+            && matches!(self.rpc_auth.as_deref(), Some(StorageRpcClientAuthConfig::StorageNode(auth))
+                if auth.matches_peering_primary_process(primary_process, server))
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn send_peering_replica_delivery(
+        &self,
+        attempt: crate::node_runtime::pg_store::PeeringReplicaRemoteAttempt<'_>,
+    ) -> Result<
+        MetadataCommandReplicaState,
+        crate::node_runtime::pg_store::CompleteApplicationSendError,
+    > {
+        use crate::node_runtime::pg_store::CompleteApplicationSendError;
+        const KIND: StorageRpcMessageKind = StorageRpcMessageKind::StagingPeeringReplicaDelivery;
+        let bytes = attempt.bytes().to_vec();
+        if let Err(error) = attempt.require_client(self) {
+            return Err(attempt.not_sent(error));
+        }
+        match self.rpc_request_result_until(KIND, bytes, attempt.deadline()) {
+            Ok(Ok(reply)) => attempt.confirm(&reply),
+            Ok(Err(error)) => Err(CompleteApplicationSendError::Unconfirmed(
+                self.rpc_response_error(KIND, error),
+            )),
+            Err(StorageRpcRequestDispatchFailure::NotSent(error)) => Err(attempt.not_sent(error)),
+            Err(StorageRpcRequestDispatchFailure::MayHaveApplied(error)) => {
+                Err(CompleteApplicationSendError::Unconfirmed(error))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_peering_replica_delivery_request_until(
+        &self,
+        payload: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result_until(
+            StorageRpcMessageKind::StagingPeeringReplicaDelivery,
+            payload,
+            deadline,
+        )
+        .map_err(StorageRpcRequestDispatchFailure::into_source)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_peering_replica_progress_request_until(
+        &self,
+        payload: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result_until(
+            StorageRpcMessageKind::StagingPeeringReplicaProgress,
+            payload,
+            deadline,
+        )
+        .map_err(StorageRpcRequestDispatchFailure::into_source)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn inspect_peering_replica_progress_until(
+        &self,
+        probe: &crate::storage_rpc::complete_peering_replica_delivery::PreparedProbe,
+        deadline: Instant,
+    ) -> Result<crate::storage_rpc::complete_peering_replica_delivery::Progress, StoreError> {
+        let reply = self.rpc_request_until(
+            StorageRpcMessageKind::StagingPeeringReplicaProgress,
+            probe.bytes().to_vec(),
+            deadline,
+        )?;
+        probe.decode_progress(&reply).map_err(|error| {
+            self.rpc_payload_error("inspect exact Peering replica progress", error.to_string())
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_peering_restart_request_until(
+        &self,
+        payload: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result_until(
+            StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect,
+            payload,
+            deadline,
+        )
+        .map_err(StorageRpcRequestDispatchFailure::into_source)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_peering_abandonment_request_until(
+        &self,
+        payload: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result_until(
+            StorageRpcMessageKind::StagingPeeringAbandonmentInspect,
+            payload,
+            deadline,
+        )
+        .map_err(StorageRpcRequestDispatchFailure::into_source)
     }
 
     #[cfg(test)]

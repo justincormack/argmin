@@ -33,6 +33,75 @@ use std::time::{Duration, Instant};
 const KIND: StorageRpcMessageKind = StorageRpcMessageKind::MetadataCommandRetainedLogEntries;
 
 #[test]
+fn staging_complete_log_held_primary_transport_is_not_live_selected() {
+    use rpc::{complete_held_log as wire, complete_settled_prefix as route};
+    let dir = test_util::tempdir();
+    let (server, client, config) = installed(&dir, PgState::Active, false, false);
+    let _server = Running::start(server, config.socket_path);
+    let index = index(1);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let request = wire::Request {
+        route: route::Request {
+            node: config.node_id,
+            pg: fixture(StagingTarget::StreamPut).subject.object_pg,
+            epoch: config.cluster_epoch,
+            topology: route::topology_digest(&topology()),
+            deadline: rpc::StorageRpcOperationDeadline::from_instant(deadline),
+        },
+        first: index,
+        last: index,
+    };
+    let session = client
+        .open_metadata_command_critical_section_until(request.route.pg, deadline)
+        .unwrap();
+    let failure = session
+        .test_window_primary_request(wire::encode_request(request))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.code, StorageRpcErrorCode::PayloadDecode);
+}
+
+#[test]
+fn staging_complete_log_held_primary_requires_exact_active_section_and_deadline() {
+    let dir = test_util::tempdir();
+    let (server, _, config) = installed(&dir, PgState::Active, false, true);
+    let node = server.test_storage_node();
+    let subject = fixture(StagingTarget::StreamPut).subject;
+    let id = MetadataCommandId::new(config.cluster_epoch, subject.object_pg, index(1));
+    let context = ContextualCommand::decode_field(ordinary(id), &[1, 0, 0], &topology()).unwrap();
+    let changes = {
+        let pg = node.get_pg(id.pg_id().get()).unwrap();
+        apply(&pg, &context);
+        pg.conn.total_changes()
+    };
+    let topology = topology();
+    let body = server.test_held_primary_log_admission(
+        rpc::complete_settled_prefix::Request {
+            node: config.node_id,
+            epoch: config.cluster_epoch,
+            pg: id.pg_id(),
+            topology: rpc::complete_settled_prefix::topology_digest(&topology),
+            deadline: rpc::StorageRpcOperationDeadline::from_instant(
+                Instant::now() + Duration::from_secs(30),
+            ),
+        },
+        id.log_index(),
+    );
+    let request = crate::node_runtime::pg_store::CompleteLogRangeRequest::new(
+        id.pg_id(),
+        id.cluster_epoch(),
+        id.log_index(),
+        id.log_index(),
+        &topology,
+    )
+    .unwrap();
+    let page = request.decode_page(&body).unwrap();
+    assert_eq!(page.entries()[0].id(), id);
+    let pg = node.get_pg(id.pg_id().get()).unwrap();
+    assert_eq!(pg.conn.total_changes(), changes);
+}
+
+#[test]
 fn staging_ack_transport_is_gated_and_rejects_unconfirmed_inputs() {
     for selected in [false, true] {
         let dir = test_util::tempdir();
@@ -265,6 +334,85 @@ pub(super) fn authenticated(
     (server, client)
 }
 
+const COMPLETE_LOG_TOPOLOGY_DIGEST: &str =
+    "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+
+fn peering_receipt_reader_credential() -> ControlPlaneScopedCredential {
+    ControlPlaneScopedCredential::new(ControlPlaneScopedCredentialInput {
+        cluster_id: "complete-log-rpc-test".into(),
+        credential_id: "authority-removal-reader".into(),
+        credential_version: 1,
+        principal: ControlPlaneAuthPrincipal::Service {
+            service: crate::control_plane_auth::ControlPlaneAuthService::ControlPlane,
+        },
+        secret: b"complete-log-distinct-authority-removal-reader-secret".to_vec(),
+    })
+    .unwrap()
+}
+
+pub(super) fn peering_finalizer_release_credential() -> ControlPlaneScopedCredential {
+    ControlPlaneScopedCredential::new(ControlPlaneScopedCredentialInput {
+        cluster_id: "complete-log-rpc-test".into(),
+        credential_id: "authority-finalizer-release".into(),
+        credential_version: 1,
+        principal: ControlPlaneAuthPrincipal::Service {
+            service: crate::control_plane_auth::ControlPlaneAuthService::PeeringFinalizerRelease,
+        },
+        secret: b"complete-log-distinct-authority-finalizer-release-secret".to_vec(),
+    })
+    .unwrap()
+}
+
+pub(super) fn peering_finalizer_release_client(
+    receiver: &UnixStorageNodeClient,
+    target: NodeId,
+    epoch: ClusterEpoch,
+) -> UnixStorageNodeClient {
+    use crate::storage_rpc_auth::{PeeringFinalizerReleaseCapability, StorageRpcClientAuthConfig};
+    let credential = peering_finalizer_release_credential();
+    let verifier = peering_finalizer_connector_verifier(epoch);
+    let capability =
+        PeeringFinalizerReleaseCapability::from_verifier(credential, &verifier).unwrap();
+    UnixStorageNodeClient::with_endpoint_rpc_admission_settings_and_auth(
+        target,
+        epoch,
+        receiver.test_execution_endpoint().clone(),
+        LocalUnixStorageNodeClientAdmissionSettings::DEFAULT,
+        Some(Arc::new(
+            StorageRpcClientAuthConfig::PeeringFinalizerRelease(capability),
+        )),
+    )
+    .with_pg_topology(Arc::new(topology()))
+}
+
+pub(super) fn peering_finalizer_connector_verifier(
+    epoch: ClusterEpoch,
+) -> crate::StorageRpcServerAuthConfig {
+    let credential = peering_finalizer_release_credential();
+    crate::StorageRpcServerAuthConfig::new(
+        credential.cluster_id(),
+        ControlPlaneScopedCredentialStore::new(vec![credential.clone()]).unwrap(),
+        epoch.get(),
+        COMPLETE_LOG_TOPOLOGY_DIGEST,
+    )
+    .unwrap()
+}
+
+pub(super) fn peering_receipt_reader_capability(
+    epoch: ClusterEpoch,
+) -> crate::storage_rpc_auth::PeeringReceiptReaderCapability {
+    let credential = peering_receipt_reader_credential();
+    let verifier = crate::StorageRpcServerAuthConfig::new(
+        credential.cluster_id(),
+        ControlPlaneScopedCredentialStore::new(vec![credential.clone()]).unwrap(),
+        epoch.get(),
+        COMPLETE_LOG_TOPOLOGY_DIGEST,
+    )
+    .unwrap();
+    crate::storage_rpc_auth::PeeringReceiptReaderCapability::from_verifier(credential, &verifier)
+        .unwrap()
+}
+
 pub(super) fn authenticated_server(
     server: PreparedStorageNodeServer,
 ) -> (
@@ -282,24 +430,29 @@ pub(super) fn authenticated_server(
         secret: b"complete-log-rpc-test-secret".to_vec(),
     })
     .unwrap();
-    const TOPOLOGY: &str = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
     let server_auth = crate::StorageRpcServerAuthConfig::new(
         credential.cluster_id(),
         ControlPlaneScopedCredentialStore::new(
             std::iter::once(credential.clone())
+                .chain(std::iter::once(peering_receipt_reader_credential()))
+                .chain(std::iter::once(peering_finalizer_release_credential()))
                 .chain((0..5).map(window_receiver_credential_for))
+                .chain(
+                    [(4, 1), (4, 2), (3, 1)]
+                        .map(|(node, incarnation)| peering_replica_credential(node, incarnation)),
+                )
                 .collect(),
         )
         .unwrap(),
         config.cluster_epoch.get(),
-        TOPOLOGY,
+        COMPLETE_LOG_TOPOLOGY_DIGEST,
     )
     .unwrap();
     let client_auth = Arc::new(
         crate::FrontendStorageRpcClientCapability::new(
             credential,
             config.cluster_epoch.get(),
-            TOPOLOGY,
+            COMPLETE_LOG_TOPOLOGY_DIGEST,
         )
         .unwrap()
         .into(),
@@ -309,6 +462,61 @@ pub(super) fn authenticated_server(
 
 pub(super) fn window_receiver_credential() -> ControlPlaneScopedCredential {
     window_receiver_credential_for(4)
+}
+
+fn peering_replica_credential(node: u32, incarnation: u64) -> ControlPlaneScopedCredential {
+    ControlPlaneScopedCredential::new(ControlPlaneScopedCredentialInput {
+        cluster_id: "complete-log-rpc-test".into(),
+        credential_id: format!("peering-replica-{node}-{incarnation}"),
+        credential_version: 1,
+        principal: ControlPlaneAuthPrincipal::StorageNode {
+            node_id: NodeId::new(node),
+            incarnation,
+        },
+        secret: format!("test-peering-delivery-secret-{node}-{incarnation}").into_bytes(),
+    })
+    .unwrap()
+}
+
+pub(super) fn peering_replica_client(
+    receiver: &UnixStorageNodeClient,
+    target: NodeId,
+    epoch: ClusterEpoch,
+    source: u32,
+    incarnation: u64,
+) -> UnixStorageNodeClient {
+    let auth = peering_replica_auth(epoch, source, incarnation);
+    UnixStorageNodeClient::with_endpoint_rpc_admission_settings_and_auth(
+        target,
+        epoch,
+        receiver
+            .test_execution_endpoint()
+            .unix_socket_path()
+            .map_or_else(
+                || receiver.test_execution_endpoint().clone(),
+                crate::storage_rpc_transport::StorageRpcClientEndpoint::unpooled_unix_for_test,
+            ),
+        LocalUnixStorageNodeClientAdmissionSettings::DEFAULT,
+        Some(Arc::new(auth.into())),
+    )
+    .with_pg_topology(Arc::new(topology()))
+}
+
+pub(super) fn peering_replica_auth(
+    epoch: ClusterEpoch,
+    source: u32,
+    incarnation: u64,
+) -> crate::StorageNodeStorageRpcClientCapability {
+    if incarnation == 0 {
+        window_receiver_auth_for(epoch, source)
+    } else {
+        crate::StorageNodeStorageRpcClientCapability::new(
+            peering_replica_credential(source, incarnation),
+            epoch.get(),
+            "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        )
+        .unwrap()
+    }
 }
 
 fn window_receiver_credential_for(node: u32) -> ControlPlaneScopedCredential {

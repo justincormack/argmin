@@ -3,6 +3,45 @@
 
 use super::*;
 
+/// Immutable abort request and its originating held section. Only the
+/// confirmed-window permit can mint this transport; no caller bytes enter it.
+pub(in crate::node_runtime) struct ParkedPutAbortTransport {
+    request: crate::storage_rpc::complete_stream_put_snapshot::EncodedRequest,
+    identity: MetadataCommandSessionIdentity,
+    deadline: Instant,
+}
+
+impl ParkedPutAbortTransport {
+    pub(in crate::node_runtime) fn decode_response<'a>(
+        &self,
+        bytes: &'a [u8],
+    ) -> Result<
+        crate::storage_rpc::complete_applied::BorrowedRequest<'a>,
+        crate::storage_rpc::StorageRpcPayloadError,
+    > {
+        crate::storage_rpc::complete_parked_put_abort::decode_response(self.request.bytes(), bytes)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::node_runtime) struct ParkedPartAbortTransport {
+    request: crate::storage_rpc::complete_stream_part_snapshot::EncodedRequest,
+    identity: MetadataCommandSessionIdentity,
+    deadline: Instant,
+}
+
+#[cfg(test)]
+impl ParkedPartAbortTransport {
+    pub(in crate::node_runtime) fn decode_response<'a>(
+        &self,
+        bytes: &'a [u8],
+    ) -> Result<
+        crate::storage_rpc::complete_applied::BorrowedRequest<'a>,
+        crate::storage_rpc::StorageRpcPayloadError,
+    > {
+        crate::storage_rpc::complete_parked_part_abort::decode_response(self.request.bytes(), bytes)
+    }
+}
 #[cfg(test)]
 thread_local! {
     static RETIREMENT_DEADLINES: std::cell::RefCell<Option<Vec<StorageRpcOperationDeadline>>> = const { std::cell::RefCell::new(None) };
@@ -12,7 +51,7 @@ thread_local! {
     static STREAM_INTRODUCTION_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static DIRECT_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static STREAM_PUT_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static STREAM_PART_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static STREAM_PART_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
     static APPEND_INSTALL_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static APPEND_PUBLISH_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static APPEND_APPLY_BEFORE_DISPATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -56,7 +95,13 @@ impl UnixStorageNodeMetadataCommandSession {
         STREAM_PUT_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
     }
     pub(in crate::node_runtime) fn test_stream_part_install_before_dispatch(&self, unwind: bool) {
-        STREAM_PART_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
+        STREAM_PART_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some((0, unwind))));
+    }
+    pub(in crate::node_runtime) fn test_skip_next_stream_part_install_dispatch() {
+        Self::test_skip_stream_part_install_after(0);
+    }
+    pub(in crate::node_runtime) fn test_skip_stream_part_install_after(prior_attempts: usize) {
+        STREAM_PART_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some((prior_attempts, false))));
     }
     pub(in crate::node_runtime) fn test_append_install_before_dispatch(&self, unwind: bool) {
         APPEND_INSTALL_BEFORE_DISPATCH.with(|slot| slot.set(Some(unwind)));
@@ -96,6 +141,23 @@ pub(crate) struct UnixStorageNodeMetadataCommandSession {
 /// Process-local identity of one acquired section, not its client or endpoint.
 /// Retaining the allocation prevents address reuse after the session closes.
 pub(crate) struct MetadataCommandSessionIdentity(Arc<()>);
+
+/// Proof of confirmed release of one exact acquired section.
+pub(crate) struct CompletePrimaryReleaseReceipt(MetadataCommandSessionIdentity);
+
+impl CompletePrimaryReleaseReceipt {
+    pub(crate) fn require_identity(
+        &self,
+        expected: &MetadataCommandSessionIdentity,
+    ) -> Result<(), StoreError> {
+        if !Arc::ptr_eq(&self.0 .0, &expected.0) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "parked append requires release of its exact confirmed section",
+            });
+        }
+        Ok(())
+    }
+}
 
 struct UnixStorageNodeMetadataCommandSessionInner {
     stream: BoxStorageRpcStream,
@@ -462,7 +524,15 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
         let kind = StorageRpcMessageKind::StagingStreamPartInstall;
         let deadline = self.deadline.min(attempt.deadline());
         #[cfg(test)]
-        let deadline = match STREAM_PART_INSTALL_BEFORE_DISPATCH.with(|slot| slot.replace(None)) {
+        let deadline = match STREAM_PART_INSTALL_BEFORE_DISPATCH.with(|slot| {
+            let (remaining, unwind) = slot.take()?;
+            if remaining == 0 {
+                Some(unwind)
+            } else {
+                slot.set(Some((remaining - 1, unwind)));
+                None
+            }
+        }) {
             Some(true) => panic!("injected stream UploadPart installation unwind before transport"),
             Some(false) => Instant::now(),
             None => deadline,
@@ -620,6 +690,96 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
             .into());
         }
         permit.capture_remote_reply(self, &request, &reply)
+    }
+
+    pub(in crate::node_runtime) fn bind_parked_put_abort(
+        &self,
+        client: &UnixStorageNodeClient,
+        permit: &crate::node_runtime::pg_store::StreamPutSnapshotPreparation<'_, '_>,
+    ) -> Result<
+        ParkedPutAbortTransport,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.session.require_origin(client)?;
+        permit.require_remote_session(self)?;
+        Ok(ParkedPutAbortTransport {
+            request: permit.remote_request()?,
+            identity: self.session.identity(),
+            deadline: self.deadline.min(permit.deadline()),
+        })
+    }
+
+    pub(in crate::node_runtime) fn install_parked_put_abort(
+        &mut self,
+        transport: &ParkedPutAbortTransport,
+    ) -> Result<Vec<u8>, crate::node_runtime::pg_store::PendingMetadataCommandSlotInsertError> {
+        self.install_parked_abort(
+            &transport.identity,
+            transport.deadline,
+            StorageRpcMessageKind::StagingParkedPutAbortInstall,
+            transport.request.bytes(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn bind_parked_part_abort(
+        &self,
+        client: &UnixStorageNodeClient,
+        permit: &crate::node_runtime::pg_store::StreamPartSnapshotPreparation<'_, '_>,
+    ) -> Result<
+        ParkedPartAbortTransport,
+        crate::node_runtime::pg_store::StagingWindowConfirmationError,
+    > {
+        self.session.require_origin(client)?;
+        permit.require_remote_session(self)?;
+        Ok(ParkedPartAbortTransport {
+            request: permit.remote_request()?,
+            identity: self.session.identity(),
+            deadline: self.deadline.min(permit.deadline()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn install_parked_part_abort(
+        &mut self,
+        transport: &ParkedPartAbortTransport,
+    ) -> Result<Vec<u8>, crate::node_runtime::pg_store::PendingMetadataCommandSlotInsertError> {
+        self.install_parked_abort(
+            &transport.identity,
+            transport.deadline,
+            StorageRpcMessageKind::StagingParkedPartAbortInstall,
+            transport.request.bytes(),
+        )
+    }
+
+    fn install_parked_abort(
+        &mut self,
+        identity: &MetadataCommandSessionIdentity,
+        deadline: Instant,
+        kind: StorageRpcMessageKind,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, crate::node_runtime::pg_store::PendingMetadataCommandSlotInsertError> {
+        use crate::node_runtime::pg_store::PendingMetadataCommandSlotInsertError as Failure;
+        self.require_identity(identity)
+            .map_err(Failure::definitive)?;
+        let deadline = self.deadline.min(deadline);
+        let reply = self
+            .session
+            .rpc_request_result_locked(&mut self.inner, kind, bytes.to_vec(), deadline)
+            .map_err(|e| match e {
+                StorageRpcRequestDispatchFailure::NotSent(e) => Failure::definitive(e),
+                StorageRpcRequestDispatchFailure::MayHaveApplied(e) => Failure::may_have_applied(e),
+            })?
+            .map_err(|e| Failure::may_have_applied(self.session.rpc_response_error(kind, e)))?;
+        require_metadata_command_operation_deadline(deadline).map_err(Failure::may_have_applied)?;
+        if self.inner.released {
+            return Err(Failure::may_have_applied(
+                StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "parked stream abort lost its held section",
+                },
+            ));
+        }
+        Ok(reply)
     }
 
     pub(in crate::node_runtime) fn prepare_stream_put_snapshot(
@@ -820,6 +980,40 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
         self.session
             .send_complete_retirement_locked(&mut self.inner, attempt, deadline)
     }
+
+    pub(in crate::node_runtime) fn inspect_retired_part_cleanup(
+        &mut self,
+        request: &crate::node_runtime::pg_store::CompletePublicationRequest<'_>,
+    ) -> Result<(), StoreError> {
+        const KIND: StorageRpcMessageKind = StorageRpcMessageKind::StagingRetiredPartCleanupInspect;
+        if request.node_id() != self.session.node_id
+            || request.id().cluster_epoch() != self.session.cluster_epoch
+            || request.id().pg_id() != self.session.metadata_command_pg_id()
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "retired cleanup inspection requires its held primary section",
+            });
+        }
+        let transport = request.prepare_transport(self.deadline);
+        let deadline = self.deadline.min(transport.deadline());
+        let payload = transport
+            .encode_retired_part_cleanup_inspection()
+            .map_err(|error| {
+                self.session
+                    .rpc_payload_error("encode retired part cleanup inspection", error.to_string())
+            })?;
+        let response = self
+            .session
+            .rpc_request_result_locked(&mut self.inner, KIND, payload, deadline)
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|error| self.session.rpc_response_error(KIND, error))?;
+        transport
+            .decode_retirement_confirmation(&response)
+            .map_err(|_| StoreError::RouteCapabilitySubjectMismatch {
+                operation: "crossed retired part cleanup inspection confirmation",
+            })?;
+        require_metadata_command_operation_deadline(deadline)
+    }
     pub(in crate::node_runtime) fn send_complete_application(
         &mut self,
         attempt: crate::node_runtime::pg_store::CompleteApplicationAttempt<'_>,
@@ -927,6 +1121,14 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
 
     /// Consume this exact held section and confirm remote guard removal. Socket
     /// shutdown alone is only best-effort teardown, never release evidence.
+    pub(in crate::node_runtime) fn release_with_receipt(
+        self,
+    ) -> Result<CompletePrimaryReleaseReceipt, StoreError> {
+        let identity = self.session.identity();
+        self.release_until()?;
+        Ok(CompletePrimaryReleaseReceipt(identity))
+    }
+
     pub(in crate::node_runtime) fn release_until(mut self) -> Result<(), StoreError> {
         let kind = StorageRpcMessageKind::MetadataCommandPgLockRelease;
         let payload = self
@@ -1008,6 +1210,73 @@ impl<'a> CompletePrimarySessionBorrow<'a> {
             request,
             witness,
         )
+    }
+
+    /// Read on this exact section. No reconnect, range reduction, or retry.
+    #[allow(dead_code)] // Candidate read; not yet selected by parked resume.
+    pub(in crate::node_runtime) fn inspect_held_primary_log(
+        &mut self,
+        client: &UnixStorageNodeClient,
+        mut request: crate::storage_rpc::complete_held_log::Request,
+    ) -> Result<crate::node_runtime::pg_store::CompleteLogPage, StoreError> {
+        use crate::node_runtime::pg_store::CompleteLogRangeRequest;
+        use crate::storage_rpc::{
+            complete_held_log as wire, complete_settled_prefix as route_wire,
+        };
+
+        const OPERATION: &str = "inspect held primary retained log";
+        let session = self.session;
+        session.require_origin(client)?;
+        let topology =
+            client
+                .pg_topology
+                .as_deref()
+                .ok_or(StoreError::RouteCapabilitySubjectMismatch {
+                    operation: OPERATION,
+                })?;
+        if request.route.node != session.node_id
+            || request.route.pg != session.pg_id
+            || request.route.epoch != session.cluster_epoch
+            || request.route.topology != route_wire::topology_digest(topology)
+        {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: OPERATION,
+            });
+        }
+        let invalid = |error: crate::storage_rpc::StorageRpcPayloadError| {
+            session.rpc_payload_error(OPERATION, error.to_string())
+        };
+        let scope = CompleteLogRangeRequest::new(
+            request.route.pg,
+            request.route.epoch,
+            request.first,
+            request.last,
+            topology,
+        )
+        .map_err(invalid)?;
+        let deadline = request.bind_deadline(self.deadline);
+        require_metadata_command_operation_deadline(deadline)?;
+        let kind = StorageRpcMessageKind::MetadataCommandReplicaState;
+        let reply = session
+            .rpc_request_result_locked(
+                &mut self.inner,
+                kind,
+                wire::encode_request(request),
+                deadline,
+            )
+            .map_err(StorageRpcRequestDispatchFailure::into_source)?
+            .map_err(|error| session.rpc_response_error(kind, error))?;
+        require_metadata_command_operation_deadline(deadline)?;
+        if self.inner.released {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "retained log inspection lost its held section",
+            });
+        }
+        let page = scope
+            .decode_exact_page(wire::decode_response(request, &reply).map_err(invalid)?)
+            .map_err(invalid)?;
+        require_metadata_command_operation_deadline(deadline)?;
+        Ok(page)
     }
 
     /// Read-only exact-request observation, never an allocation or file grant.
@@ -1789,6 +2058,25 @@ impl UnixStorageNodeMetadataCommandSession {
         payload: Vec<u8>,
     ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
         self.rpc_request_result(StorageRpcMessageKind::StagingStreamPutInstall, payload)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_parked_put_abort_install_request(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result(StorageRpcMessageKind::StagingParkedPutAbortInstall, payload)
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_parked_part_abort_install_request(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, StorageRpcErrorResponse>, StoreError> {
+        self.rpc_request_result(
+            StorageRpcMessageKind::StagingParkedPartAbortInstall,
+            payload,
+        )
     }
 
     #[cfg(test)]

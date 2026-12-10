@@ -227,6 +227,9 @@ pub enum ControlPlaneError {
     #[error("control-plane command decode error: {message}")]
     CommandDecode { message: String },
 
+    #[error("control-plane Peering retirement rejected: {reason}")]
+    PeeringRetirementRejected { reason: String },
+
     #[error("control-plane snapshot decode error: {message}")]
     SnapshotDecode { message: String },
 

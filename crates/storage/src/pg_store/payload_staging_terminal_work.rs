@@ -597,6 +597,7 @@ impl ContextualCommand {
                     pg,
                     node_id,
                     candidate.bind(&self.topology)?,
+                    None,
                 )?;
                 Ok(())
             }

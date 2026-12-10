@@ -156,6 +156,9 @@ impl EncodedContextualCommand<'_> {
             super::DirectInstallationCheck::RemoteStreamPart(remote) => {
                 return remote.require_context(transaction, node, topology, self.context);
             }
+            super::DirectInstallationCheck::ParkedStreamAbort(abort) => {
+                return abort.require_context(transaction, node, topology, self.context);
+            }
             super::DirectInstallationCheck::Embedded(proof) => proof,
         };
         proof
@@ -173,6 +176,24 @@ impl EncodedContextualCommand<'_> {
         node_id: u32,
     ) -> Result<(), ContextError> {
         self.context.require_slot_retirement_custody(pg, node_id)
+    }
+
+    /// An applied source-bound cleanup can still be pending while its
+    /// finalizer proof release is uncertain. Reconfirm the exact obligation
+    /// before letting a refreshed publisher proceed to that release.
+    pub(in super::super::super) fn require_applied_publication_custody(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
+    ) -> Result<(), ContextError> {
+        if matches!(&self.context.input, Input::AbandonedPart(_)) {
+            self.require_slot_retirement_custody(pg, node_id)?;
+        }
+        Ok(())
+    }
+
+    pub(in super::super::super) fn is_source_bound_upload_part_cleanup(&self) -> bool {
+        self.context.is_source_bound_upload_part_cleanup()
     }
 
     /// Closed admitted preparation only; the source-owning permit cannot be
@@ -227,6 +248,18 @@ impl EncodedContextualCommand<'_> {
         crate::StoreError,
     > {
         pg.complete_command_startup_disposition(node_id, self)
+    }
+
+    pub(in super::super::super) fn inspect_terminal_with_work(
+        &self,
+        pg: &crate::node_runtime::pg_store::PgStore,
+        node_id: u32,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
+    ) -> Result<
+        crate::node_runtime::pg_store::command_log::MetadataCommandStartupDisposition,
+        crate::StoreError,
+    > {
+        pg.complete_command_startup_disposition_with_work(node_id, self, work)
     }
 
     pub(in super::super::super) fn id(&self) -> MetadataCommandId {

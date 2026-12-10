@@ -76,6 +76,15 @@ const PENDING_METADATA_COMMAND_FALLBACK_RETRY_INTERVAL: Duration = Duration::fro
 const PENDING_METADATA_COMMAND_RECOVERY_MAX_IN_FLIGHT: usize = 4;
 const PENDING_METADATA_COMMAND_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Chosen by the runtime owner before the worker starts. Never inferred from
+/// a decoder error, missing slot, or a request's payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportedRecoveryProtocol {
+    Legacy,
+    #[allow(dead_code)] // Coordinated storage-node startup has not selected this grammar yet.
+    RetainedUploadPart,
+}
+
 #[derive(Default)]
 struct PendingMetadataCommandRecoveryRetrySchedule {
     attempted: BTreeMap<
@@ -908,7 +917,7 @@ impl StorageClusterRouteHandle {
             refresh_interval,
             authority_now_ms,
             None,
-            true,
+            Some(ReportedRecoveryProtocol::Legacy),
         )
     }
 
@@ -928,7 +937,7 @@ impl StorageClusterRouteHandle {
             refresh_interval,
             authority_now_ms,
             Some(admission_settings),
-            true,
+            Some(ReportedRecoveryProtocol::Legacy),
         )
     }
 
@@ -948,7 +957,7 @@ impl StorageClusterRouteHandle {
             refresh_interval,
             authority_now_ms,
             Some(admission_settings),
-            false,
+            None,
         )
     }
 
@@ -958,7 +967,7 @@ impl StorageClusterRouteHandle {
         refresh_interval: Duration,
         authority_now_ms: F,
         admission_settings: Option<LocalUnixStorageNodeClientAdmissionSettings>,
-        recover_pending_commands: bool,
+        recovery_protocol: Option<ReportedRecoveryProtocol>,
     ) -> Result<StorageClusterRuntimeMapRefreshLoop, StorageClusterRuntimeMapRefreshError>
     where
         S: ControlPlaneRuntimeMapSource + Send + Sync + 'static,
@@ -1003,7 +1012,7 @@ impl StorageClusterRouteHandle {
                     ),
                 };
                 if let Err(error) = &result {
-                    if recover_pending_commands
+                    if recovery_protocol == Some(ReportedRecoveryProtocol::Legacy)
                         && !worker_refresh_outage_active.swap(true, Ordering::AcqRel)
                     {
                         let _ = worker_recovery_request_generation.try_update(
@@ -1070,7 +1079,7 @@ impl StorageClusterRouteHandle {
             .map_err(|source| StorageClusterRuntimeMapRefreshError::RefreshLoopSpawn { source })?;
 
         let mut handles = vec![refresh_handle];
-        if recover_pending_commands {
+        if let Some(protocol) = recovery_protocol {
             let worker_stop = Arc::clone(&stop);
             let recovery_status = Arc::clone(&status);
             let worker_control_plane = Arc::clone(&control_plane);
@@ -1088,15 +1097,20 @@ impl StorageClusterRouteHandle {
                         |work| match work {
                             PendingMetadataCommandRecoveryWork::Target(task) => {
                                 let recovery = task.recovery();
-                                recovery_route_handle
-                                    .recover_reported_pending_metadata_command(
-                                        worker_control_plane.as_ref(),
-                                        worker_authority_now_ms(),
-                                        admission_settings,
-                                        task.pg_id(),
-                                        recovery.reporting_node_id(),
-                                        recovery.pending(),
-                                    )
+                                let now = worker_authority_now_ms();
+                                let recover = match protocol {
+                                    ReportedRecoveryProtocol::Legacy => recovery_route_handle
+                                        .recover_reported_pending_metadata_command(
+                                            worker_control_plane.as_ref(), now, admission_settings,
+                                            task.pg_id(), recovery.reporting_node_id(), recovery.pending(),
+                                        ),
+                                    ReportedRecoveryProtocol::RetainedUploadPart => recovery_route_handle
+                                        .recover_reported_pending_with_protocol(
+                                            worker_control_plane.as_ref(), now, admission_settings,
+                                            task.pg_id(), recovery, protocol,
+                                        ),
+                                };
+                                recover
                                     .map(|recovered| PendingMetadataCommandRecoveryOutcome {
                                         recovered,
                                         skipped_claimed_pgs: 0,
@@ -1161,8 +1175,10 @@ impl StorageClusterRouteHandle {
                                 }
                             }
 
-                            let generation = recovery_request_generation.load(Ordering::Acquire);
-                            dispatch.submit_fallback(generation, Instant::now(), sender);
+                            if protocol == ReportedRecoveryProtocol::Legacy {
+                                let generation = recovery_request_generation.load(Ordering::Acquire);
+                                dispatch.submit_fallback(generation, Instant::now(), sender);
+                            }
                             match worker_control_plane
                                 .pending_metadata_command_recoveries(worker_authority_now_ms())
                             {
@@ -1217,9 +1233,35 @@ impl StorageClusterRouteHandle {
         reporting_node: NodeId,
         pending: PendingMetadataCommandObservation,
     ) -> Result<usize, PendingMetadataCommandRefreshRecoveryError> {
-        let pg_runtime_map = control_plane.pg_runtime_map_snapshot(pg_id, authority_now_ms)?;
-        let expected_recovery =
-            crate::control_plane::PendingMetadataCommandRecovery::new(reporting_node, pending);
+        self.recover_reported_pending_with_protocol(
+            control_plane, authority_now_ms, admission_settings, pg_id,
+            crate::control_plane::PendingMetadataCommandRecovery::new(reporting_node, pending),
+            ReportedRecoveryProtocol::Legacy,
+        )
+    }
+
+    fn recover_reported_pending_with_protocol(
+        &self,
+        control_plane: &impl ControlPlaneRuntimeMapSource,
+        authority_now_ms: u64,
+        admission_settings: Option<LocalUnixStorageNodeClientAdmissionSettings>,
+        pg_id: PgId,
+        expected_recovery: crate::control_plane::PendingMetadataCommandRecovery,
+        protocol: ReportedRecoveryProtocol,
+    ) -> Result<usize, PendingMetadataCommandRefreshRecoveryError> {
+        let pg_runtime_map = match protocol {
+            ReportedRecoveryProtocol::Legacy =>
+                control_plane.pg_runtime_map_snapshot(pg_id, authority_now_ms)?,
+            // Reconstructed topology has no issuance time. A one-PG
+            // projection also cannot resolve the finalizer's historical
+            // bucket route or preserve the full object/bucket placement
+            // topology. Use the fresh full map for this targeted attempt
+            // without publishing it as the frontend's active map.
+            ReportedRecoveryProtocol::RetainedUploadPart =>
+                control_plane.runtime_map_snapshot(authority_now_ms)?,
+        };
+        let reporting_node = expected_recovery.reporting_node_id();
+        let pending = expected_recovery.pending();
         let current_route = pg_runtime_map
             .pg_routes()
             .iter()
@@ -1242,6 +1284,9 @@ impl StorageClusterRouteHandle {
                     actual: actual_recovery.map(Box::new),
                 },
             );
+        }
+        if protocol == ReportedRecoveryProtocol::RetainedUploadPart {
+            return self.recover_reported_retained_upload_part(&pg_runtime_map, pg_id, admission_settings);
         }
         let historical_runtime_map = if historical_peering_recovery {
             let historical_route =
@@ -1348,6 +1393,58 @@ impl StorageClusterRouteHandle {
                 &current,
             )?;
         Ok(usize::from(outcome.is_terminal()))
+    }
+
+    fn recover_reported_retained_upload_part(
+        &self,
+        map: &ClusterRuntimeMapSnapshot,
+        pg_id: PgId,
+        admission_settings: Option<LocalUnixStorageNodeClientAdmissionSettings>,
+    ) -> Result<usize, PendingMetadataCommandRefreshRecoveryError> {
+        let current = self.current();
+        // Keep the report and current placement in the admitted projection.
+        // Rolling back to an old Active map loses the recovery report.
+        let recovery_cluster = match admission_settings {
+            Some(settings) => current.historical_recovery_cluster_with_storage_rpc_clients(map, settings)?,
+            None => {
+                let local_map = LocalClusterMap::open_runtime_map_with_existing_local_nodes(&current.local_map, map)?;
+                StorageCluster::from_runtime_local_map(Arc::new(local_map), map)?
+            }
+        };
+        let handle = Self::from_authorized_cluster(recovery_cluster);
+        let admission = handle.admit_current_route_raw()?;
+        let route = admission.complete_reported_fanout_route(map, pg_id)?;
+        let (primary, replicas) = route.reported_remote_clients()?;
+        // The fanout route intersects this per-attempt budget with its
+        // authenticated map cutoff before the first remote read.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (progress, section_release_error) =
+            crate::node_runtime::recover_reported_upload_part(route, primary, &replicas, deadline)?;
+        let (id, retired) = match progress {
+            crate::node_runtime::ReportedUploadPartProgress::Retired(id) => (id, true),
+            crate::node_runtime::ReportedUploadPartProgress::CleanupInstalled(id) => (id, false),
+        };
+        if let Some(error) = section_release_error {
+            let _ = observability::event(
+                "storage", "retained_upload_part_recovery_section_release_failed",
+                Some(format_args!("pg={} epoch={} index={} error={error}",
+                    id.pg_id().get(), id.cluster_epoch().get(), id.log_index().get())),
+            );
+        }
+        Ok(usize::from(retired))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_recover_reported_retained_upload_part(
+        &self,
+        control_plane: &impl ControlPlaneRuntimeMapSource,
+        now_ms: u64,
+        pg_id: PgId,
+        report: crate::control_plane::PendingMetadataCommandRecovery,
+    ) -> Result<usize, String> {
+        self.recover_reported_pending_with_protocol(
+            control_plane, now_ms, None, pg_id, report, ReportedRecoveryProtocol::RetainedUploadPart,
+        ).map_err(|error| error.to_string())
     }
 
 }

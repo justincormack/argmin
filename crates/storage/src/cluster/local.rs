@@ -663,6 +663,8 @@ pub struct LocalNodeStore {
     node_id: NodeId,
     data_dir: PathBuf,
     route_execution_endpoint: LocalRouteExecutionEndpoint,
+    // Set with the full execution endpoint, not by metadata-only overrides.
+    remote_execution_client: Option<Arc<UnixStorageNodeClient>>,
     route_authority_advertised_endpoint: Option<String>,
     route_authority_node_incarnation: Option<u64>,
     runtime: LocalNodeRuntime,
@@ -731,6 +733,7 @@ impl LocalNodeStore {
             node_id,
             data_dir,
             route_execution_endpoint,
+            remote_execution_client: None,
             route_authority_advertised_endpoint: None,
             route_authority_node_incarnation: None,
             runtime,
@@ -819,6 +822,10 @@ impl LocalNodeStore {
                 Arc::as_ptr(&self.metadata_command_client).cast::<()>(),
                 std::ptr::from_ref(client).cast::<()>(),
             )
+    }
+
+    pub(super) fn remote_complete_fanout_client(&self) -> Option<&UnixStorageNodeClient> {
+        self.remote_execution_client.as_deref()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -4489,6 +4496,7 @@ impl LocalClusterMap {
         // Otherwise a mixed cohort could silently apply to a shadow local store.
         node.route_execution_endpoint =
             LocalRouteExecutionEndpoint::for_rpc(client.test_execution_endpoint());
+        node.remote_execution_client = Some(client.clone());
         node.bucket_metadata_client = client.clone();
         node.bucket_write_reservation_client = client.clone();
         node.retained_bucket_write_reservation_client = client.clone();
@@ -4638,10 +4646,11 @@ impl LocalClusterMap {
             let shard_read_handle_client: Arc<dyn ShardReadHandleNodeClient> = client.clone();
             let shard_scavenger_client: Arc<dyn ShardScavengerNodeClient> = client.clone();
             let shard_scavenger_observation_client: Arc<dyn ShardScavengerObservationNodeClient> =
-                client;
+                client.clone();
 
             node.bucket_metadata_client = bucket_metadata_client;
             node.route_execution_endpoint = route_execution_endpoint;
+            node.remote_execution_client = Some(client);
             node.bucket_metadata_unix_socket_path = unix_socket_path.clone();
             node.bucket_write_reservation_client = bucket_write_reservation_client;
             node.retained_bucket_write_reservation_client =

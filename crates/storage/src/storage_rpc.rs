@@ -116,12 +116,29 @@ pub(crate) mod complete_direct_introduction_install;
 pub(crate) mod complete_direct_prepare;
 #[allow(dead_code)] // Candidate sender/receiver; live dispatch remains gated.
 pub(crate) mod complete_direct_snapshot;
+pub(crate) mod complete_held_log;
 #[allow(dead_code)] // Selected at coordinated complete-command activation.
 #[path = "storage_rpc/complete_log_budget.rs"]
 pub(crate) mod complete_log_budget;
 #[allow(dead_code)]
 #[path = "storage_rpc/complete_log_range.rs"]
 pub(crate) mod complete_log_range;
+#[cfg(test)]
+pub(crate) mod complete_parked_part_abort;
+pub(crate) mod complete_parked_put_abort;
+pub(crate) mod complete_peering_abandonment;
+pub(crate) mod complete_peering_abandonment_restart;
+#[cfg_attr(not(test), allow(dead_code))] // Frame caps are live; effect dispatch is not.
+pub(crate) mod complete_peering_finalizer_preparation;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod complete_peering_finalizer_release;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod complete_peering_finalizer_retirement;
+pub(crate) mod complete_peering_receipt_removal;
+pub(crate) mod complete_peering_replica_delivery;
+#[cfg_attr(not(test), allow(dead_code))] // The collector/receiver is still gated.
+pub(crate) mod complete_peering_retirement;
+pub(crate) mod complete_peering_successor_handoff;
 #[allow(dead_code)]
 #[path = "storage_rpc/complete_pending.rs"]
 pub(crate) mod complete_pending;
@@ -200,3 +217,6 @@ mod staging_scavenger_format_tests;
 
 #[cfg(test)]
 mod retained_log_budget_format_tests;
+
+#[cfg(test)]
+mod frame_predecessor_tests;

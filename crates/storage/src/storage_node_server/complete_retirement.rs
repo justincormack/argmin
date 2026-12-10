@@ -92,6 +92,45 @@ pub(in crate::node_runtime) fn test_retirement_before_delete(
 }
 
 impl StorageNodeConnectionHandler {
+    pub(super) fn staging_retired_part_cleanup_inspect(
+        &self,
+        _session: &StorageNodeSession,
+        _route: &StorageNodeRouteAdmissionPermit,
+        _payload: &[u8],
+    ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.complete_log_operations {
+            let query = match CompleteRetirementQuery::decode(_payload, self.node.pg_topology()) {
+                Ok(query) => query,
+                Err(error) => {
+                    return encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+                        code: StorageRpcErrorCode::PayloadDecode,
+                        message: error.to_string(),
+                    })
+                }
+            };
+            let request = query.request()?;
+            let now = Instant::now();
+            let budget = now
+                .checked_add(storage_node_rpc_io_timeout(self.rpc_auth.as_deref()))
+                .unwrap_or(now);
+            return match self.with_retirement(
+                _session,
+                _route,
+                &request,
+                budget,
+                |pg, authority| request.inspect_retired_part_cleanup_response(pg, authority),
+            ) {
+                Ok(result) => super::complete_pending::complete_pending_response(result),
+                Err(error) => encode_storage_rpc_error_response(&error),
+            };
+        }
+        encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::PayloadDecode,
+            message: "retired UploadPart cleanup inspection is not enabled".into(),
+        })
+    }
+
     fn validate_retirement_section(
         &self,
         session: &StorageNodeSession,
@@ -138,7 +177,7 @@ impl StorageNodeConnectionHandler {
         _route: &StorageNodeRouteAdmissionPermit,
         payload: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_retirement_response(session, _route, payload);
         }
@@ -176,6 +215,10 @@ impl StorageNodeConnectionHandler {
         let request = query.request()?;
         let result = self
             .with_retirement(session, route, &request, budget, |pg, authority| {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if let Some(fault) = &self.retained_part_intro_reply_fault {
+                    fault.observe_retirement(pg, &request);
+                }
                 request.retire_response(pg, authority).map_err(|error| {
                     match error.into_store_error() {
                         Ok(error) => store_error_response(error),

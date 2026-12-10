@@ -68,8 +68,8 @@ fn staging_direct_introduction_transport_frozen_complete_composite() {
     )
     .unwrap();
     for (literal, payload) in [
-        (include_str!("../storage_rpc/testdata/direct_introduction_rpc_v37_payload_v1_command_v14_context_v1_request.hex"), input.bytes().to_vec()),
-        (include_str!("../storage_rpc/testdata/direct_introduction_rpc_v37_payload_v1_command_v14_context_v1_reply.hex"), rpc::encode_storage_rpc_success_response(&reply)),
+        (include_str!("../storage_rpc/testdata/direct_introduction_rpc_v38_payload_v1_command_v14_context_v1_request.hex"), input.bytes().to_vec()),
+        (include_str!("../storage_rpc/testdata/direct_introduction_rpc_v38_payload_v1_command_v14_context_v1_reply.hex"), rpc::encode_storage_rpc_success_response(&reply)),
     ] {
         let frame = rpc::encode_storage_rpc_frame(17, KIND, &payload).unwrap();
         let frozen = crate::tests::frozen_hex_fixture(literal);

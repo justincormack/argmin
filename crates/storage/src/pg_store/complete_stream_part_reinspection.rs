@@ -49,6 +49,13 @@ impl<'request, 'route> RequestStreamPartTerminal<'request, 'route> {
 }
 
 impl<'request, 'route> StreamPartReinspection<'request, 'route> {
+    pub(in crate::node_runtime::pg_store) fn park_unaccepted(
+        self,
+        park: super::super::super::allocation::DeclinedPartSnapshotPark<'route>,
+    ) -> super::super::super::allocation::DeclinedPartParkResult {
+        self.snapshot.park_declined(park)
+    }
+
     fn require_section(&self, section: &EmbeddedPublicationSection<'_>) -> Result<(), Error> {
         self.binding.require_valid()?;
         installation::require_section(&self.snapshot, section)

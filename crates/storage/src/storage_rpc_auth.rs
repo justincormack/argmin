@@ -160,6 +160,20 @@ struct StorageRpcClientSigner {
 }
 
 impl StorageNodeStorageRpcClientCapability {
+    pub(crate) fn matches_peering_primary_process(
+        &self,
+        process: (NodeId, u64),
+        server: &StorageRpcServerAuthConfig,
+    ) -> bool {
+        let (node, incarnation) = process;
+        self.0.credential.principal()
+            == &(ControlPlaneAuthPrincipal::StorageNode {
+                node_id: node,
+                incarnation,
+            })
+            && self.matches_server(node, server)
+    }
+
     /// Outbound receiver lookups must belong to the serving node and the same
     /// authentication domain, not merely possess some storage-node credential.
     pub(crate) fn matches_server(&self, node: NodeId, server: &StorageRpcServerAuthConfig) -> bool {
@@ -167,6 +181,19 @@ impl StorageNodeStorageRpcClientCapability {
             ControlPlaneAuthPrincipal::StorageNode { node_id, .. }
             | ControlPlaneAuthPrincipal::StorageNodeProcess { node_id } if *node_id == node)
             && self.0.credential.cluster_id() == server.cluster_id
+            && self.0.topology_generation == server.topology_generation
+            && self.0.topology_digest == server.topology_digest
+            && server.credentials.accepts_credential(&self.0.credential)
+    }
+}
+
+#[cfg(test)]
+impl FrontendStorageRpcClientCapability {
+    pub(crate) fn matches_peering_release_domain(
+        &self,
+        server: &StorageRpcServerAuthConfig,
+    ) -> bool {
+        self.0.credential.cluster_id() == server.cluster_id
             && self.0.topology_generation == server.topology_generation
             && self.0.topology_digest == server.topology_digest
             && server.credentials.accepts_credential(&self.0.credential)
@@ -366,6 +393,66 @@ define_storage_rpc_client_capability!(
     ControlPlaneAuthPrincipal::Admin { .. },
     "live PG metadata transfer"
 );
+#[derive(Clone, Debug)]
+pub(crate) struct PeeringReceiptReaderCapability(StorageRpcClientSigner);
+
+#[derive(Clone, Debug)]
+pub(crate) struct PeeringFinalizerReleaseCapability(StorageRpcClientSigner);
+
+impl PeeringFinalizerReleaseCapability {
+    pub(crate) fn from_verifier(
+        credential: ControlPlaneScopedCredential,
+        verifier: &StorageRpcServerAuthConfig,
+    ) -> Result<Self, ControlPlaneError> {
+        if !matches!(
+            credential.principal(),
+            ControlPlaneAuthPrincipal::Service {
+                service: ControlPlaneAuthService::PeeringFinalizerRelease,
+            }
+        ) || !verifier.credentials.accepts_credential(&credential)
+        {
+            return Err(storage_rpc_auth_protocol_error(
+                "finalizer release requires the configured dedicated service credential",
+            ));
+        }
+        StorageRpcClientSigner::new_with_transport_limits(
+            credential,
+            verifier.topology_generation,
+            verifier.topology_digest.clone(),
+            verifier.transport_limits,
+        )
+        .map(Self)
+    }
+}
+
+impl PeeringReceiptReaderCapability {
+    pub(crate) fn from_verifier(
+        credential: ControlPlaneScopedCredential,
+        verifier: &StorageRpcServerAuthConfig,
+    ) -> Result<Self, ControlPlaneError> {
+        if !matches!(
+            credential.principal(),
+            ControlPlaneAuthPrincipal::Service {
+                service: ControlPlaneAuthService::ControlPlane
+            }
+        ) {
+            return Err(storage_rpc_auth_protocol_error(
+                "receipt reader requires a control-plane service credential",
+            ));
+        }
+        if !verifier.credentials.accepts_credential(&credential) {
+            return Err(storage_rpc_auth_protocol_error(
+                "receipt reader credential does not match the storage RPC verifier",
+            ));
+        }
+        StorageRpcClientSigner::new(
+            credential,
+            verifier.topology_generation,
+            verifier.topology_digest.clone(),
+        )
+        .map(Self)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum StorageRpcClientAuthConfig {
@@ -373,6 +460,8 @@ pub(crate) enum StorageRpcClientAuthConfig {
     Maintenance(MaintenanceStorageRpcClientCapability),
     StorageNode(StorageNodeStorageRpcClientCapability),
     LivePgMetadataTransfer(LivePgMetadataTransferStorageRpcClientCapability),
+    PeeringReceiptReader(PeeringReceiptReaderCapability),
+    PeeringFinalizerRelease(PeeringFinalizerReleaseCapability),
 }
 
 impl StorageRpcClientAuthConfig {
@@ -382,6 +471,8 @@ impl StorageRpcClientAuthConfig {
             Self::Maintenance(capability) => &capability.0,
             Self::StorageNode(capability) => &capability.0,
             Self::LivePgMetadataTransfer(capability) => &capability.0,
+            Self::PeeringReceiptReader(capability) => &capability.0,
+            Self::PeeringFinalizerRelease(capability) => &capability.0,
         }
     }
 
@@ -460,6 +551,21 @@ impl fmt::Debug for StorageRpcServerAuthConfig {
 }
 
 impl StorageRpcServerAuthConfig {
+    pub(crate) fn has_peering_receipt_reader_credential(&self) -> bool {
+        self.credentials.credentials().iter().any(|credential| {
+            matches!(
+                credential.principal(),
+                ControlPlaneAuthPrincipal::Service {
+                    service: ControlPlaneAuthService::ControlPlane
+                }
+            )
+        })
+    }
+
+    pub(crate) fn cluster_id(&self) -> &str {
+        &self.cluster_id
+    }
+
     pub fn new(
         cluster_id: impl Into<String>,
         credentials: ControlPlaneScopedCredentialStore,
@@ -624,11 +730,17 @@ impl VerifiedStorageRpcFrame {
     pub(crate) fn into_frame_and_response_signing_context(
         self,
     ) -> (StorageRpcFrame, StorageRpcResponseSigningContext) {
+        #[cfg(test)]
+        let finalizer_retirement = (self.frame.kind
+            == StorageRpcMessageKind::StagingPeeringFinalizerRetire)
+            .then(|| checksum::sha256::digest(&self.frame.payload));
         (
             self.frame,
             StorageRpcResponseSigningContext {
                 credential: self.credential,
                 request_transcript: self.request_transcript,
+                #[cfg(test)]
+                finalizer_retirement,
             },
         )
     }
@@ -637,6 +749,31 @@ impl VerifiedStorageRpcFrame {
 pub(crate) struct StorageRpcResponseSigningContext {
     credential: ControlPlaneScopedCredential,
     request_transcript: StorageRpcRequestTranscript,
+    #[cfg(test)]
+    finalizer_retirement: Option<[u8; 32]>,
+}
+
+impl StorageRpcResponseSigningContext {
+    #[cfg(test)]
+    pub(crate) fn authorizes_finalizer_retirement(&self, payload: &[u8]) -> bool {
+        matches!(
+            self.credential.principal(),
+            ControlPlaneAuthPrincipal::Service {
+                service: ControlPlaneAuthService::PeeringFinalizerRelease
+            }
+        ) && self
+            .finalizer_retirement
+            .is_some_and(|sha| sha == checksum::sha256::digest(payload))
+    }
+    pub(crate) fn storage_node_incarnation(&self) -> Option<(NodeId, u64)> {
+        match self.credential.principal() {
+            ControlPlaneAuthPrincipal::StorageNode {
+                node_id,
+                incarnation,
+            } => Some((*node_id, *incarnation)),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct SignedStorageRpcRequest {
@@ -1343,9 +1480,54 @@ fn principal_allows_operation(
         ControlPlaneAuthPrincipal::LocalMaintenance { .. } => {
             roles.allows(StorageRpcCallerRole::Maintenance)
         }
+        ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::ControlPlane,
+        } => match kind {
+            StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect
+            | StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect
+            | StorageRpcMessageKind::StagingPeeringSuccessorHandoff => true,
+            #[cfg(test)]
+            StorageRpcMessageKind::StagingPeeringAppliedCohort
+            | StorageRpcMessageKind::StagingPeeringFinalizerPrepare
+            | StorageRpcMessageKind::StagingPeeringRetirementInspect => true,
+            _ => false,
+        },
+        #[cfg(test)]
+        ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::PeeringFinalizerRelease,
+        } => matches!(
+            kind,
+            StorageRpcMessageKind::StagingPeeringFinalizerRelease
+                | StorageRpcMessageKind::StagingPeeringFinalizerRetire
+        ),
         ControlPlaneAuthPrincipal::RaftPeer { .. } | ControlPlaneAuthPrincipal::Service { .. } => {
             false
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn peering_replica_delivery_and_progress_roles_are_storage_only() {
+    for kind in [
+        StorageRpcMessageKind::StagingPeeringReplicaDelivery,
+        StorageRpcMessageKind::StagingPeeringReplicaProgress,
+    ] {
+        assert!(principal_allows_operation(
+            &ControlPlaneAuthPrincipal::StorageNode {
+                node_id: NodeId::new(4),
+                incarnation: 1
+            },
+            kind,
+        ));
+        assert!(!principal_allows_operation(
+            &ControlPlaneAuthPrincipal::Frontend {
+                instance_id: "frontend".into()
+            },
+            kind,
+        ));
+        assert!(!authorized_roles(kind).allows(StorageRpcCallerRole::Maintenance));
+        assert!(!authorized_roles(kind).allows(StorageRpcCallerRole::Admin));
     }
 }
 
@@ -1369,6 +1551,7 @@ impl StorageRpcAuthorizedRoles {
     const ALL_INTERNAL: Self =
         Self(Self::FRONTEND | Self::STORAGE_NODE | Self::ADMIN | Self::MAINTENANCE);
     const FRONTEND_ONLY: Self = Self(Self::FRONTEND);
+    const STORAGE_ONLY: Self = Self(Self::STORAGE_NODE);
     const FRONTEND_MAINTENANCE: Self = Self(Self::FRONTEND | Self::MAINTENANCE);
     const FRONTEND_STORAGE: Self = Self(Self::FRONTEND | Self::STORAGE_NODE);
     const FRONTEND_STORAGE_MAINTENANCE: Self =
@@ -1393,6 +1576,28 @@ impl StorageRpcAuthorizedRoles {
 fn authorized_roles(kind: StorageRpcMessageKind) -> StorageRpcAuthorizedRoles {
     match kind {
         StorageRpcMessageKind::Health => StorageRpcAuthorizedRoles::ALL_INTERNAL,
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringReplicaDelivery => {
+            StorageRpcAuthorizedRoles::STORAGE_ONLY
+        }
+        StorageRpcMessageKind::StagingPeeringReplicaProgress => {
+            StorageRpcAuthorizedRoles::STORAGE_ONLY
+        }
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringRetirementInspect => {
+            StorageRpcAuthorizedRoles::FRONTEND_ONLY
+        }
+        StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect
+        | StorageRpcMessageKind::StagingPeeringSuccessorHandoff => StorageRpcAuthorizedRoles(0),
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingPeeringAppliedCohort
+        | StorageRpcMessageKind::StagingPeeringFinalizerPrepare => StorageRpcAuthorizedRoles(0),
+        StorageRpcMessageKind::StagingPeeringFinalizerRelease
+        | StorageRpcMessageKind::StagingPeeringFinalizerRetire => StorageRpcAuthorizedRoles(0),
+        #[cfg(test)]
+        StorageRpcMessageKind::StagingParkedPartAbortInstall => {
+            StorageRpcAuthorizedRoles::FRONTEND_ONLY
+        }
 
         StorageRpcMessageKind::MetadataCommandReplicaState
         | StorageRpcMessageKind::MetadataCommandPendingEnvelope
@@ -1574,10 +1779,15 @@ fn authorized_roles(kind: StorageRpcMessageKind) -> StorageRpcAuthorizedRoles {
         | StorageRpcMessageKind::StagingStreamIntroductionInstall
         | StorageRpcMessageKind::StagingStreamIntroductionDecision
         | StorageRpcMessageKind::StagingStreamIntroductionContender
+        | StorageRpcMessageKind::StagingReportedPartAbortInspect
+        | StorageRpcMessageKind::StagingRetiredPartCleanupInspect
+        | StorageRpcMessageKind::StagingPeeringAbandonmentInspect
+        | StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect
         | StorageRpcMessageKind::StagingDirectIntroductionInstall
         | StorageRpcMessageKind::StagingAbandonedPartPrepare
         | StorageRpcMessageKind::StagingAbandonedPartInstall
         | StorageRpcMessageKind::StagingStreamPutSnapshot
+        | StorageRpcMessageKind::StagingParkedPutAbortInstall
         | StorageRpcMessageKind::StagingStreamPartSnapshot
         | StorageRpcMessageKind::StagingStreamPartPrepare
         | StorageRpcMessageKind::StagingStreamPartInstall
@@ -2343,7 +2553,12 @@ mod tests {
             decode_binding(&historical_v36),
             Err(StorageRpcAuthBindingError::Malformed)
         );
-        assert_eq!(hex_bytes(&request), "4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d6525000807060504030201030003000000c48f5795c358d711616263");
+        let v37 = crate::tests::frozen_hex_fixture("4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d6525000807060504030201030003000000c48f5795c358d711616263");
+        assert_eq!(
+            decode_binding(&v37),
+            Err(StorageRpcAuthBindingError::Malformed)
+        );
+        assert_eq!(hex_bytes(&request), "4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d65260008070605040302010300030000009c098071dcae843c616263");
 
         let transcript = storage_rpc_request_transcript(b"fixed authenticated request envelope");
         assert_eq!(
@@ -2443,7 +2658,12 @@ mod tests {
             decode_binding(&historical_v36),
             Err(StorageRpcAuthBindingError::Malformed)
         );
-        assert_eq!(hex_bytes(&response), "41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d6525000807060504030201030003000000c48f5795c358d711616263");
+        let v37 = crate::tests::frozen_hex_fixture("41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d6525000807060504030201030003000000c48f5795c358d711616263");
+        assert_eq!(
+            decode_binding(&v37),
+            Err(StorageRpcAuthBindingError::Malformed)
+        );
+        assert_eq!(hex_bytes(&response), "41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d65260008070605040302010300030000009c098071dcae843c616263");
 
         let decoded_request = decode_binding(&request).unwrap();
         assert!(decoded_request.request_transcript.is_none());
@@ -2646,6 +2866,117 @@ mod tests {
         let error =
             MaintenanceStorageRpcClientCapability::new(credential, 9, TOPOLOGY_DIGEST).unwrap_err();
         assert!(error.retained_diagnostic_contains("maintenance capability"));
+    }
+
+    #[test]
+    fn storage_rpc_auth_peering_receipt_reader_is_exclusive() {
+        let authority = credential_with_id(
+            ControlPlaneAuthPrincipal::Service {
+                service: ControlPlaneAuthService::ControlPlane,
+            },
+            "dedicated-receipt-reader",
+        );
+        let frontend = credential_with_id(
+            ControlPlaneAuthPrincipal::Frontend {
+                instance_id: "frontend-1".into(),
+            },
+            "frontend-key",
+        );
+        let kind = StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect;
+        let target = NodeId::new(7);
+        let configure = |keys| {
+            StorageRpcServerAuthConfig::new(
+                "storage-auth-cluster",
+                ControlPlaneScopedCredentialStore::new(keys).unwrap(),
+                9,
+                TOPOLOGY_DIGEST,
+            )
+            .unwrap()
+        };
+        let verifier = configure(vec![authority.clone(), frontend.clone()]);
+        let reader = StorageRpcClientAuthConfig::PeeringReceiptReader(
+            PeeringReceiptReaderCapability::from_verifier(authority.clone(), &verifier).unwrap(),
+        );
+        let signed = reader.sign_request(target, 1_000, &frame(kind)).unwrap();
+        assert!(verifier
+            .verify_request(target, 1_000, signed.envelope())
+            .is_ok());
+        assert!(configure(vec![frontend.clone()])
+            .verify_request(target, 1_000, signed.envelope())
+            .is_err());
+        assert!(
+            PeeringReceiptReaderCapability::from_verifier(frontend.clone(), &verifier).is_err()
+        );
+        for (cluster, id, version, secret) in [
+            (
+                "another-cluster",
+                "dedicated-receipt-reader",
+                1,
+                "storage-auth-secret",
+            ),
+            (
+                "storage-auth-cluster",
+                "unknown-reader",
+                1,
+                "storage-auth-secret",
+            ),
+            (
+                "storage-auth-cluster",
+                "dedicated-receipt-reader",
+                2,
+                "storage-auth-secret",
+            ),
+            (
+                "storage-auth-cluster",
+                "dedicated-receipt-reader",
+                1,
+                "wrong-secret",
+            ),
+        ] {
+            let crossed = ControlPlaneScopedCredential::new(ControlPlaneScopedCredentialInput {
+                cluster_id: cluster.into(),
+                credential_id: id.into(),
+                credential_version: version,
+                principal: authority.principal().clone(),
+                secret: secret.as_bytes().to_vec(),
+            })
+            .unwrap();
+            assert!(
+                PeeringReceiptReaderCapability::from_verifier(crossed, &verifier)
+                    .unwrap_err()
+                    .retained_diagnostic_message()
+                    .contains("does not match the storage RPC verifier")
+            );
+        }
+        assert!(reader
+            .sign_request(target, 1_000, &frame(StorageRpcMessageKind::Health))
+            .is_err());
+        // Bypass the client role gate to exercise receiver authorization with
+        // valid signatures from provisioned, but wrong-role, credentials.
+        for (credential, kind) in [
+            (&frontend, kind),
+            (&authority, StorageRpcMessageKind::Health),
+        ] {
+            let frame = frame(kind);
+            let exact = encode_binding(9, TOPOLOGY_DIGEST, target, None, &frame).unwrap();
+            let crossed = sign_storage_rpc_request_binding(
+                StorageRpcAuthRequestInput {
+                    credential,
+                    target_node_id: target,
+                    topology_generation: 9,
+                    topology_digest: TOPOLOGY_DIGEST,
+                    issued_at_ms: 1_000,
+                    expires_at_ms: 2_000,
+                    frame: &frame,
+                },
+                exact,
+            )
+            .unwrap();
+            assert!(matches!(
+                verifier.verify_request(target, 1_000, &crossed),
+                Err(StorageRpcAuthRejectionReason::UnauthorizedRole)
+            ));
+        }
     }
 
     fn sign_request(
@@ -2854,9 +3185,15 @@ mod tests {
         let service = ControlPlaneAuthPrincipal::Service {
             service: ControlPlaneAuthService::StorageRpc,
         };
+        let receipt_authority = ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::ControlPlane,
+        };
         let kinds = recognized_storage_rpc_message_kinds();
 
-        assert_eq!(kinds.len(), 197, "every wire kind must be classified");
+        let release_authority = ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::PeeringFinalizerRelease,
+        };
+        assert_eq!(kinds.len(), 212, "every wire kind must be classified");
         for kind in [
             StorageRpcMessageKind::StagingShardWrite,
             StorageRpcMessageKind::StagingShardAckRecord,
@@ -2870,10 +3207,17 @@ mod tests {
             StorageRpcMessageKind::StagingStreamIntroductionInstall,
             StorageRpcMessageKind::StagingStreamIntroductionDecision,
             StorageRpcMessageKind::StagingStreamIntroductionContender,
+            StorageRpcMessageKind::StagingReportedPartAbortInspect,
+            StorageRpcMessageKind::StagingRetiredPartCleanupInspect,
+            StorageRpcMessageKind::StagingPeeringAbandonmentInspect,
+            StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect,
+            StorageRpcMessageKind::StagingPeeringRetirementInspect,
             StorageRpcMessageKind::StagingDirectIntroductionInstall,
             StorageRpcMessageKind::StagingAbandonedPartPrepare,
             StorageRpcMessageKind::StagingAbandonedPartInstall,
             StorageRpcMessageKind::StagingStreamPutSnapshot,
+            StorageRpcMessageKind::StagingParkedPutAbortInstall,
+            StorageRpcMessageKind::StagingParkedPartAbortInstall,
             StorageRpcMessageKind::StagingStreamPartSnapshot,
             StorageRpcMessageKind::StagingStreamPartPrepare,
             StorageRpcMessageKind::StagingStreamPartInstall,
@@ -2889,9 +3233,16 @@ mod tests {
         }
         for kind in kinds {
             assert!(
-                [&frontend, &storage, &admin, &maintenance,]
-                    .into_iter()
-                    .any(|principal| principal_allows_operation(principal, kind)),
+                [
+                    &frontend,
+                    &storage,
+                    &admin,
+                    &maintenance,
+                    &receipt_authority,
+                    &release_authority,
+                ]
+                .into_iter()
+                .any(|principal| principal_allows_operation(principal, kind)),
                 "wire kind {kind:?} has no authorized internal caller"
             );
             assert_eq!(
@@ -2902,6 +3253,52 @@ mod tests {
             );
             assert!(!principal_allows_operation(&raft, kind));
             assert!(!principal_allows_operation(&service, kind));
+            assert_eq!(
+                principal_allows_operation(&release_authority, kind),
+                matches!(
+                    kind,
+                    StorageRpcMessageKind::StagingPeeringFinalizerRelease
+                        | StorageRpcMessageKind::StagingPeeringFinalizerRetire
+                ),
+            );
+            if matches!(
+                kind,
+                StorageRpcMessageKind::StagingPeeringFinalizerRelease
+                    | StorageRpcMessageKind::StagingPeeringFinalizerRetire
+            ) {
+                for principal in [
+                    &frontend,
+                    &storage,
+                    &admin,
+                    &maintenance,
+                    &receipt_authority,
+                ] {
+                    assert!(!principal_allows_operation(principal, kind));
+                }
+            }
+            assert_eq!(
+                principal_allows_operation(&receipt_authority, kind),
+                matches!(
+                    kind,
+                    StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect
+                        | StorageRpcMessageKind::StagingPeeringAbandonmentRestartInspect
+                        | StorageRpcMessageKind::StagingPeeringSuccessorHandoff
+                        | StorageRpcMessageKind::StagingPeeringRetirementInspect
+                        | StorageRpcMessageKind::StagingPeeringAppliedCohort
+                        | StorageRpcMessageKind::StagingPeeringFinalizerPrepare
+                )
+            );
+            if matches!(
+                kind,
+                StorageRpcMessageKind::StagingPeeringReceiptRemovalInspect
+                    | StorageRpcMessageKind::StagingPeeringSuccessorHandoff
+                    | StorageRpcMessageKind::StagingPeeringAppliedCohort
+                    | StorageRpcMessageKind::StagingPeeringFinalizerPrepare
+            ) {
+                for principal in [&frontend, &storage, &admin, &maintenance, &raft, &service] {
+                    assert!(!principal_allows_operation(principal, kind));
+                }
+            }
         }
 
         assert!(principal_allows_operation(
@@ -3167,6 +3564,335 @@ mod tests {
             client_auth.verify_response(NodeId::new(7), 2_000, &different_request_proof, &signed),
             Err(StorageRpcAuthRejectionReason::WrongRequest)
         );
+    }
+
+    #[test]
+    fn peering_applied_cohort_rejects_a_signed_primary_only_reply() {
+        let credential = credential(ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::ControlPlane,
+        });
+        let server = StorageRpcServerAuthConfig::new(
+            credential.cluster_id(),
+            ControlPlaneScopedCredentialStore::new(vec![credential.clone()]).unwrap(),
+            9,
+            TOPOLOGY_DIGEST,
+        )
+        .unwrap();
+        let reader = StorageRpcClientAuthConfig::PeeringReceiptReader(
+            PeeringReceiptReaderCapability::from_verifier(credential, &server).unwrap(),
+        );
+        let node = NodeId::new(7);
+        let primary_request = frame(StorageRpcMessageKind::StagingPeeringSuccessorHandoff);
+        let cohort_request = StorageRpcFrame {
+            kind: StorageRpcMessageKind::StagingPeeringAppliedCohort,
+            ..primary_request.clone()
+        };
+        let (envelope, primary_proof) = reader
+            .sign_request(node, 1_000, &primary_request)
+            .unwrap()
+            .into_parts();
+        let (_, cohort_proof) = reader
+            .sign_request(node, 1_000, &cohort_request)
+            .unwrap()
+            .into_parts();
+        let (_, context) = server
+            .verify_request(node, 1_500, &envelope)
+            .unwrap()
+            .into_frame_and_response_signing_context();
+        let signed = server
+            .sign_response(&context, node, 1_500, &primary_request)
+            .unwrap();
+        reader
+            .verify_response(node, 2_000, &primary_proof, &signed)
+            .unwrap();
+        assert_eq!(
+            reader.verify_response(node, 2_000, &cohort_proof, &signed),
+            Err(StorageRpcAuthRejectionReason::Envelope(
+                ControlPlaneAuthRejectionReason::WrongRole,
+            ))
+        );
+    }
+
+    #[test]
+    fn peering_finalizer_preparation_rejects_signed_advisory_replies() {
+        use StorageRpcMessageKind as Kind;
+        let credential = credential(ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::ControlPlane,
+        });
+        let server = StorageRpcServerAuthConfig::new(
+            credential.cluster_id(),
+            ControlPlaneScopedCredentialStore::new(vec![credential.clone()]).unwrap(),
+            9,
+            TOPOLOGY_DIGEST,
+        )
+        .unwrap();
+        let reader = StorageRpcClientAuthConfig::PeeringReceiptReader(
+            PeeringReceiptReaderCapability::from_verifier(credential, &server).unwrap(),
+        );
+        let node = NodeId::new(7);
+        // Same payload and request ID deliberately isolate authenticated kind binding.
+        let prepare = frame(Kind::StagingPeeringFinalizerPrepare);
+        let (_, prepare_proof) = reader
+            .sign_request(node, 1_000, &prepare)
+            .unwrap()
+            .into_parts();
+        for kind in [
+            Kind::StagingPeeringSuccessorHandoff,
+            Kind::StagingPeeringAppliedCohort,
+            Kind::StagingPeeringFinalizerPrepare,
+        ] {
+            let frame = StorageRpcFrame {
+                kind,
+                ..prepare.clone()
+            };
+            let (envelope, proof) = reader
+                .sign_request(node, 1_000, &frame)
+                .unwrap()
+                .into_parts();
+            let (_, context) = server
+                .verify_request(node, 1_500, &envelope)
+                .unwrap()
+                .into_frame_and_response_signing_context();
+            let signed = server.sign_response(&context, node, 1_500, &frame).unwrap();
+            reader
+                .verify_response(node, 2_000, &proof, &signed)
+                .unwrap();
+            if kind == Kind::StagingPeeringFinalizerPrepare {
+                reader
+                    .verify_response(node, 2_000, &prepare_proof, &signed)
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    reader.verify_response(node, 2_000, &prepare_proof, &signed),
+                    Err(StorageRpcAuthRejectionReason::Envelope(
+                        ControlPlaneAuthRejectionReason::WrongRole
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn peering_finalizer_v38_auth_v2_composites_match_the_signed_transport() {
+        use crate::storage_rpc::{
+            complete_peering_finalizer_release, complete_peering_finalizer_retirement,
+            encode_storage_rpc_error_response, StorageRpcErrorCode, StorageRpcErrorResponse,
+        };
+        let credential = credential(ControlPlaneAuthPrincipal::Service {
+            service: ControlPlaneAuthService::PeeringFinalizerRelease,
+        });
+        let verifier = StorageRpcServerAuthConfig::new(
+            credential.cluster_id(),
+            ControlPlaneScopedCredentialStore::new(vec![credential.clone()]).unwrap(),
+            9,
+            TOPOLOGY_DIGEST,
+        )
+        .unwrap();
+        let client = StorageRpcClientAuthConfig::PeeringFinalizerRelease(
+            PeeringFinalizerReleaseCapability::from_verifier(credential, &verifier).unwrap(),
+        );
+        let old = crate::tests::frozen_hex_fixture(include_str!(
+            "storage_rpc/testdata/peering_finalizer_rpc_v37_auth_v2_transport_v1.hex"
+        ));
+        let mut old = old.as_slice();
+        let mut aggregate = Vec::new();
+        for fixture in [
+            include_str!("storage_rpc/testdata/peering_finalizer_release_rpc_v38_v1.hex"),
+            include_str!("storage_rpc/testdata/peering_finalizer_retirement_rpc_v38_v1.hex"),
+        ] {
+            let mut frames = fixture.lines().map(|line| {
+                decode_storage_rpc_frame(&crate::tests::frozen_hex_fixture(line)).unwrap()
+            });
+            let request = frames.next().unwrap();
+            let success = frames.next().unwrap();
+            assert!(frames.next().is_none());
+            let node = match request.kind {
+                StorageRpcMessageKind::StagingPeeringFinalizerRelease => {
+                    let topology = crate::PgTopology::new(&[0, 1, 2, 3]).unwrap();
+                    complete_peering_finalizer_release::Request::decode(&request.payload, &topology)
+                        .unwrap()
+                        .subject()
+                        .1
+                        .node
+                }
+                StorageRpcMessageKind::StagingPeeringFinalizerRetire => {
+                    complete_peering_finalizer_retirement::Request::decode(&request.payload)
+                        .unwrap()
+                        .preparation
+                        .applied
+                        .restart
+                        .route()
+                        .node
+                }
+                _ => panic!("unexpected finalizer frame kind"),
+            };
+            let (signed, proof) = client
+                .sign_request(node, 1_000, &request)
+                .unwrap()
+                .into_parts();
+            let old_request = read_storage_rpc_auth_transport_frame(&mut old).unwrap();
+            assert_eq!(
+                verifier.verify_request(node, 1_001, &old_request),
+                Err(StorageRpcAuthRejectionReason::Malformed)
+            );
+            for predecessor in std::iter::once(old_request)
+                .chain((0..2).map(|_| read_storage_rpc_auth_transport_frame(&mut old).unwrap()))
+            {
+                // Transport and envelope are current; only the embedded
+                // frame version is retired.
+                let envelope = ControlPlaneAuthEnvelope::decode_frame(
+                    &predecessor,
+                    STORAGE_RPC_AUTH_MAX_BINDING_LEN,
+                )
+                .unwrap();
+                let binding = envelope.payload();
+                let transcript_offset = STORAGE_RPC_AUTH_BINDING_MAGIC.len()
+                    + 2
+                    + 8
+                    + 4
+                    + STORAGE_RPC_AUTH_TOPOLOGY_DIGEST_LEN
+                    + 4;
+                let transcript_len = match binding[transcript_offset] {
+                    0 => 0,
+                    1 => STORAGE_RPC_AUTH_REQUEST_TRANSCRIPT_LEN,
+                    _ => panic!("invalid frozen transcript tag"),
+                };
+                let inner = &binding[transcript_offset + 1 + transcript_len + 4..];
+                assert_eq!(
+                    decode_storage_rpc_frame(inner),
+                    Err(crate::storage_rpc::StorageRpcFrameError::UnsupportedVersion(37))
+                );
+            }
+            write_storage_rpc_auth_transport_frame(&mut aggregate, &signed).unwrap();
+            let (verified, response_context) = verifier
+                .verify_request(node, 1_001, &signed)
+                .unwrap()
+                .into_frame_and_response_signing_context();
+            assert_eq!(verified, request);
+            let rejected = StorageRpcFrame {
+                payload: encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+                    code: StorageRpcErrorCode::StaleShardLocation,
+                    message: "finalizer route changed".into(),
+                })
+                .unwrap(),
+                ..success.clone()
+            };
+            for frame in [success, rejected] {
+                let signed = verifier
+                    .sign_response(&response_context, node, 1_002, &frame)
+                    .unwrap();
+                write_storage_rpc_auth_transport_frame(&mut aggregate, &signed).unwrap();
+                assert_eq!(
+                    client
+                        .verify_response(node, 1_003, &proof, &signed)
+                        .unwrap()
+                        .into_frame(),
+                    frame
+                );
+            }
+        }
+        assert!(old.is_empty());
+        assert_eq!(
+            aggregate,
+            crate::tests::frozen_hex_fixture(include_str!(
+                "storage_rpc/testdata/peering_finalizer_rpc_v38_auth_v2_transport_v1.hex"
+            ))
+        );
+    }
+
+    #[test]
+    fn peering_finalizer_effects_require_the_dedicated_authenticated_principal() {
+        use StorageRpcMessageKind as Kind;
+        let node = NodeId::new(7);
+        let sign_raw = |credential: &ControlPlaneScopedCredential, kind| {
+            let frame = frame(kind);
+            let payload = encode_binding(9, TOPOLOGY_DIGEST, node, None, &frame).unwrap();
+            sign_storage_rpc_request_binding(
+                StorageRpcAuthRequestInput {
+                    credential,
+                    target_node_id: node,
+                    topology_generation: 9,
+                    topology_digest: TOPOLOGY_DIGEST,
+                    issued_at_ms: 1_000,
+                    expires_at_ms: 2_000,
+                    frame: &frame,
+                },
+                payload,
+            )
+            .unwrap()
+        };
+        for principal in [
+            ControlPlaneAuthPrincipal::Service {
+                service: ControlPlaneAuthService::ControlPlane,
+            },
+            ControlPlaneAuthPrincipal::Frontend {
+                instance_id: "frontend-1".into(),
+            },
+            ControlPlaneAuthPrincipal::StorageNode {
+                node_id: NodeId::new(4),
+                incarnation: 1,
+            },
+            ControlPlaneAuthPrincipal::Service {
+                service: ControlPlaneAuthService::PeeringFinalizerRelease,
+            },
+        ] {
+            let release = matches!(
+                principal,
+                ControlPlaneAuthPrincipal::Service {
+                    service: ControlPlaneAuthService::PeeringFinalizerRelease,
+                }
+            );
+            let credential = credential(principal);
+            let verifier = StorageRpcServerAuthConfig::new(
+                credential.cluster_id(),
+                ControlPlaneScopedCredentialStore::new(vec![credential.clone()]).unwrap(),
+                9,
+                TOPOLOGY_DIGEST,
+            )
+            .unwrap();
+            // Sign directly to bypass the client-side operation check.
+            for kind in [
+                Kind::StagingPeeringFinalizerRelease,
+                Kind::StagingPeeringFinalizerRetire,
+            ] {
+                let envelope = sign_raw(&credential, kind);
+                let received = verifier.verify_request(node, 1_500, &envelope);
+                if release {
+                    let (frame, context) =
+                        received.unwrap().into_frame_and_response_signing_context();
+                    assert_eq!(
+                        context.authorizes_finalizer_retirement(&frame.payload),
+                        kind == Kind::StagingPeeringFinalizerRetire
+                    );
+                    let mut crossed = frame.payload;
+                    crossed.push(0);
+                    assert!(!context.authorizes_finalizer_retirement(&crossed));
+                } else {
+                    assert_eq!(
+                        received,
+                        Err(StorageRpcAuthRejectionReason::UnauthorizedRole)
+                    );
+                }
+            }
+            if release {
+                let client = StorageRpcClientAuthConfig::PeeringFinalizerRelease(
+                    PeeringFinalizerReleaseCapability::from_verifier(credential.clone(), &verifier)
+                        .unwrap(),
+                );
+                for forbidden in [Kind::ProofRelease, Kind::StagingPeeringFinalizerPrepare] {
+                    assert!(client.sign_request(node, 1_000, &frame(forbidden)).is_err());
+                    assert_eq!(
+                        verifier.verify_request(node, 1_500, &sign_raw(&credential, forbidden)),
+                        Err(StorageRpcAuthRejectionReason::UnauthorizedRole)
+                    );
+                }
+            } else {
+                assert!(
+                    PeeringFinalizerReleaseCapability::from_verifier(credential, &verifier)
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[test]

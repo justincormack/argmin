@@ -57,7 +57,9 @@ fn staging_stream_introduction_remote_install_sql_deadline_and_unwind_preserve_r
                     assert!(result.is_err());
                     assert_eq!(observe(), Observed::Unconfirmed);
                     with_pg(&i, |pg| { pg.conn.execute_batch("CREATE TEMP TRIGGER reject_stream_install BEFORE INSERT ON metadata_command_pending_slot BEGIN SELECT RAISE(ABORT, 'definitive retry rejection'); END;").unwrap(); });
-                    assert!(install().unwrap_err().message.contains("definitive retry rejection"));
+                    let error = install().unwrap_err();
+                    assert_eq!(error.code, rpc::StorageRpcErrorCode::Internal);
+                    assert!(error.message.contains("definitive retry rejection"));
                     assert_eq!(observe(), Observed::Unconfirmed);
                     with_pg(&i, |pg| { pg.conn.execute_batch("DROP TRIGGER reject_stream_install").unwrap(); });
                     install().unwrap();

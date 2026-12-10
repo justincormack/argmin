@@ -3,6 +3,7 @@
 
 use super::authz_types::AuthorizedPutObjectWrite;
 use super::read_core::ReadHandle;
+use crate::error::ServerError;
 use crate::metadata_blob::MetadataBlob;
 use crate::sse::{SseCustomerResponseHeaders, SseCustomerWriteContext};
 use crate::system_metadata::SystemMetadata;
@@ -146,6 +147,17 @@ pub struct BeginStreamPartResult {
 pub struct PreparedStreamPut {
     pub authorized_write: AuthorizedPutObjectWrite,
     pub session_id: SessionId,
+}
+
+/// A confirmed streaming PUT creation either stopped before the first append
+/// or has an independently reportable first-append result.
+#[must_use]
+pub enum StreamPutPromotion {
+    Canceled,
+    Started {
+        session_id: SessionId,
+        first_append: Result<(), ServerError>,
+    },
 }
 
 /// Result of a GetObject operation.

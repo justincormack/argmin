@@ -102,6 +102,7 @@ pub type ControlPlaneRaftPayload =
 pub type ControlPlaneRaftEntry = Entry<ControlPlaneRaftLeaderId, ControlPlaneRaftPayload>;
 mod peer_server;
 mod peer_transport;
+mod peering_receipt_removal;
 mod state_machine;
 
 #[cfg(test)]
@@ -126,6 +127,9 @@ pub use peer_server::{
 pub use peer_server::{ControlPlaneRaftPeerServerCheckpoint, ControlPlaneRaftPeerServerDurability};
 pub(crate) use peer_server::{
     ControlPlaneRaftPeerServerListener, ControlPlaneRaftPeerServerPolicy,
+};
+pub(crate) use peering_receipt_removal::{
+    QualifiedPeeringMarkerDeletion, QualifiedPeeringReceiptRemoval,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -414,6 +418,12 @@ impl ControlPlaneRaftAuthorityInstanceId {
     }
 }
 
+#[cfg(test)]
+struct LinearizedReadSnapshotGate {
+    resume: Arc<tokio::sync::Barrier>,
+    reached: Option<Arc<tokio::sync::Notify>>,
+}
+
 pub struct ControlPlaneRaftAuthority {
     cluster_name: String,
     node_id: ControlPlaneRaftNodeId,
@@ -441,7 +451,7 @@ pub struct ControlPlaneRaftAuthority {
     authority_host_lifecycle:
         OnceLock<Arc<crate::control_plane_raft_host::DurableAuthorityHostLifecycle>>,
     uncertified_initial_topology_checkpoint_published: OnceLock<()>,
-    checkpoint_publication: Arc<Mutex<Option<ControlPlaneRaftCheckpointPosition>>>,
+    checkpoint_publication: Arc<Mutex<ControlPlaneRaftCheckpointPublication>>,
     durable_artifact_path: Option<Arc<PathBuf>>,
     checkpoint_metrics: Arc<ControlPlaneRaftCheckpointMetrics>,
     command_metrics: Arc<ControlPlaneRaftCommandMetrics>,
@@ -454,7 +464,7 @@ pub struct ControlPlaneRaftAuthority {
     #[cfg(test)]
     membership_initialization_after_check_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
-    linearized_read_after_snapshot_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    linearized_read_after_snapshot_gate: Mutex<Option<LinearizedReadSnapshotGate>>,
     #[cfg(test)]
     linearized_read_after_raft_state_capture_gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
@@ -2626,6 +2636,70 @@ impl ControlPlaneRaftAuthority {
         Ok(Self::new_with_log_store(raft, log_store, cluster_name))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn test_seeded_peering_retirement_authority(
+        snapshot: ClusterControlSnapshot,
+        artifact_path: &Path,
+    ) -> Result<Self, ControlPlaneError> {
+        let cluster_name = "peering-retirement".to_owned();
+        let config = single_node_raft_config(cluster_name.clone())?;
+        let log_store = ControlPlaneRaftLogStore::empty();
+        let state = ControlPlaneRaftStateMachine::new(
+            ReplicatedControlPlaneStateMachine::new(snapshot, None)?,
+            None,
+            StoredMembership::default(),
+        )?;
+        let raft = Raft::<ControlPlaneRaftTypeConfig, ControlPlaneRaftStateMachine>::new(
+            1,
+            config,
+            SingleNodeRaftNetworkFactory,
+            log_store.clone(),
+            state,
+        )
+        .await
+        .map_err(|error| openraft_remote_error("seed retirement authority", error))?;
+        let authority = Self::new_with_log_store(raft, log_store, cluster_name)
+            .with_durable_artifact_path(artifact_path);
+        authority.initialize_single_node_membership(1).await?;
+        Ok(authority)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_read_checkpoint_snapshot(artifact_path: &Path) -> ClusterControlSnapshot {
+        ControlPlaneRaftRestartArtifact::decode_durable_artifact(
+            &std::fs::read(artifact_path).unwrap(),
+        )
+        .unwrap()
+        .state_machine
+        .inner
+        .snapshot()
+        .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_read_checkpoint_prune_command(artifact_path: &Path) -> ControlPlaneCommand {
+        let artifact = ControlPlaneRaftRestartArtifact::decode_durable_artifact(
+            &std::fs::read(artifact_path).unwrap(),
+        )
+        .unwrap();
+        let mut commands =
+            artifact
+                .log_store
+                .entries
+                .into_iter()
+                .filter_map(|entry| match entry.payload {
+                    EntryPayload::Normal(
+                        command @ ControlPlaneCommand::PrunePeeringRetirement(_),
+                    ) => Some(command),
+                    _ => None,
+                });
+        let command = commands
+            .next()
+            .expect("checkpoint retains the committed prune");
+        assert!(commands.next().is_none(), "exactly one prune committed");
+        command
+    }
+
     /// Construct an in-memory Raft authority whose explicit checkpoint
     /// publication is durable, for cross-crate behavioral tests.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2888,7 +2962,9 @@ impl ControlPlaneRaftAuthority {
             durability_lifecycle: OnceLock::new(),
             authority_host_lifecycle: OnceLock::new(),
             uncertified_initial_topology_checkpoint_published: OnceLock::new(),
-            checkpoint_publication: Arc::new(Mutex::new(None)),
+            checkpoint_publication: Arc::new(Mutex::new(
+                ControlPlaneRaftCheckpointPublication::default(),
+            )),
             durable_artifact_path: None,
             checkpoint_metrics: Arc::new(ControlPlaneRaftCheckpointMetrics::default()),
             command_metrics: Arc::new(ControlPlaneRaftCommandMetrics::default()),
@@ -2940,7 +3016,9 @@ impl ControlPlaneRaftAuthority {
             durability_lifecycle: OnceLock::new(),
             authority_host_lifecycle: OnceLock::new(),
             uncertified_initial_topology_checkpoint_published: OnceLock::new(),
-            checkpoint_publication: Arc::new(Mutex::new(None)),
+            checkpoint_publication: Arc::new(Mutex::new(
+                ControlPlaneRaftCheckpointPublication::default(),
+            )),
             durable_artifact_path: None,
             checkpoint_metrics: Arc::new(ControlPlaneRaftCheckpointMetrics::default()),
             command_metrics: Arc::new(ControlPlaneRaftCommandMetrics::default()),
@@ -3243,11 +3321,20 @@ impl ControlPlaneRaftAuthority {
 
     #[cfg(test)]
     fn set_linearized_read_after_snapshot_gate_for_test(&self, gate: Arc<tokio::sync::Barrier>) {
+        self.set_observed_linearized_read_gate_for_test(gate, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_observed_linearized_read_gate_for_test(
+        &self,
+        resume: Arc<tokio::sync::Barrier>,
+        reached: Option<Arc<tokio::sync::Notify>>,
+    ) {
         let previous = self
             .linearized_read_after_snapshot_gate
             .lock()
             .expect("linearized read test gate should not be poisoned")
-            .replace(gate);
+            .replace(LinearizedReadSnapshotGate { resume, reached });
         assert!(previous.is_none(), "linearized read test gate already set");
     }
 
@@ -3259,7 +3346,10 @@ impl ControlPlaneRaftAuthority {
             .expect("linearized read test gate should not be poisoned")
             .take();
         if let Some(gate) = gate {
-            gate.wait().await;
+            if let Some(reached) = gate.reached {
+                reached.notify_one();
+            }
+            gate.resume.wait().await;
         }
     }
 
@@ -3868,8 +3958,144 @@ impl ControlPlaneRaftAuthority {
         &self,
         command: ControlPlaneCommand,
     ) -> Result<SubmittedControlPlaneRaftCommand, ControlPlaneError> {
+        reject_unqualified_retirement_proposal(&command)?;
         self.submit_control_plane_command_derived(move |_| Ok(command))
             .await
+    }
+
+    /// Submit once from a locally authenticated storage observation. Unlike
+    /// replay decoding, this entry keeps the original receive deadline through
+    /// serialization, preflight, and the last check before dispatch.
+    pub(crate) async fn submit_authenticated_peering_retirement(
+        &self,
+        observation: crate::node_runtime::AuthenticatedPeeringRetirement<'_>,
+        clock: crate::control_plane_raft_host::PeeringRetirementProposalClock<'_>,
+        running: impl Fn() -> bool,
+    ) -> Result<SubmittedControlPlaneRaftCommand, ControlPlaneError> {
+        clock.require_authority(self)?;
+        self.submit_peering_retirement_with_clock(
+            observation,
+            |term, watermark| clock.sample(term, watermark),
+            running,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_submit_peering_retirement_with_clock(
+        &self,
+        observation: crate::node_runtime::AuthenticatedPeeringRetirement<'_>,
+        clock: impl FnMut(ControlPlaneRaftTerm, Option<u64>) -> Result<u64, ControlPlaneError>,
+        running: impl Fn() -> bool,
+    ) -> Result<SubmittedControlPlaneRaftCommand, ControlPlaneError> {
+        self.submit_peering_retirement_with_clock(observation, clock, running)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_hold_peering_retirement_serialization(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        self.volatile_heartbeat_update_gate.lock().await
+    }
+
+    async fn submit_peering_retirement_with_clock(
+        &self,
+        observation: crate::node_runtime::AuthenticatedPeeringRetirement<'_>,
+        mut authority_now: impl FnMut(
+            ControlPlaneRaftTerm,
+            Option<u64>,
+        ) -> Result<u64, ControlPlaneError>,
+        running: impl Fn() -> bool,
+    ) -> Result<SubmittedControlPlaneRaftCommand, ControlPlaneError> {
+        let expired = || ControlPlaneError::PeeringRetirementRejected {
+            reason: "retirement proposal deadline expired".into(),
+        };
+        let require_running = || {
+            if running() {
+                Ok(())
+            } else {
+                Err(ControlPlaneError::PeeringRetirementRejected {
+                    reason: "retirement proposal stopped before dispatch".into(),
+                })
+            }
+        };
+        require_running()?;
+        let deadline = observation.deadline();
+        let _guard =
+            tokio::time::timeout_at(deadline.into(), self.volatile_heartbeat_update_gate.lock())
+                .await
+                .map_err(|_| expired())?;
+        require_running()?;
+        let (status, (durable, applied)) = tokio::time::timeout_at(deadline.into(), async {
+            let status = self.confirmed_linearized_authority_status().await?;
+            let durable = self.durable_snapshot_and_applied().await?;
+            Ok::<_, ControlPlaneError>((status, durable))
+        })
+        .await
+        .map_err(|_| expired())??;
+        let term = status
+            .current_term()
+            .ok_or(ControlPlaneError::AuthorityNotServing)?;
+        let base = applied
+            .filter(|log| Some(*log) == status.applied())
+            .ok_or(ControlPlaneError::AuthorityNotServing)?;
+        let overlay = self.volatile_heartbeat_overlay_snapshot(term, base)?;
+        let watermark = durable.max_committed_timestamp_ms();
+        let sampled_at = Instant::now();
+        let now = authority_now(term, watermark)?;
+        // A volatile lease extension must not extend the committed cohort's
+        // authority to acknowledge. The overlay is only checked for rebase.
+        let verified = durable
+            .qualify_peering_retirement_at(observation, now)
+            .and_then(|qualified| qualified.into_acknowledgement_at(now))
+            .map_err(|error| ControlPlaneError::PeeringRetirementRejected {
+                reason: error.to_string(),
+            })?;
+        let deadline = deadline.min(
+            sampled_at
+                .checked_add(Duration::from_millis(
+                    verified.proposal_cutoff_ms().saturating_sub(now),
+                ))
+                .unwrap_or(deadline),
+        );
+        let command = ControlPlaneCommand::AcknowledgePeeringRetirement(verified);
+        // Do not append a known rejection or promote unrelated leases. The
+        // committed view and any acknowledged live overlay must both accept.
+        durable.apply_control_plane_command(command.clone())?;
+        let rebase = overlay
+            .map(|snapshot| {
+                snapshot
+                    .apply_control_plane_command(command.clone())
+                    .map(|applied| applied.into_snapshot())
+            })
+            .transpose()?;
+        validate_control_plane_command_replication_size_detailed(&command)?;
+        let proposal = self.prepare_writable_proposal(deadline).await?;
+        if proposal.leader_id.term != term || proposal.last_log_id != Some(base) {
+            return Err(ControlPlaneError::AuthorityNotServing);
+        }
+        verified.require_proposal_time(authority_now(term, watermark)?)?;
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        require_running()?;
+        // Once dispatched, do not cancel or resubmit a possibly accepted
+        // command because the caller stopped or the original deadline elapsed.
+        let response = self.raft.client_write(command).await.map_err(|error| {
+            openraft_client_write_error("Peering retirement client-write", error)
+        })?;
+        let submitted = submitted_control_plane_command(response)?;
+        if let Some(snapshot) = rebase {
+            if matches!(
+                submitted.outcome(),
+                ControlPlaneRaftCommandOutcome::Applied(_)
+            ) {
+                self.publish_rebased_volatile_heartbeat_overlay(term, submitted.log_id(), snapshot)
+                    .await?;
+            }
+        }
+        Ok(submitted)
     }
 
     pub(crate) async fn submit_control_plane_command_derived<F>(
@@ -4448,7 +4674,7 @@ impl ControlPlaneRaftAuthority {
     }
 
     #[cfg(test)]
-    fn pause_next_proposal_after_lease_confirmation_for_test(&self, delay: Duration) {
+    pub(crate) fn pause_next_proposal_after_lease_confirmation_for_test(&self, delay: Duration) {
         *self
             .proposal_pause_after_confirmation
             .lock()
@@ -4524,6 +4750,7 @@ impl ControlPlaneRaftAuthority {
             .as_ref()
             .map_or(&durable_snapshot, |(_, snapshot)| snapshot);
         let command = derive_command(effective_snapshot)?;
+        reject_unqualified_retirement_proposal(&command)?;
         let command =
             effective_snapshot.bind_metadata_transfer_fence_command(&durable_snapshot, command)?;
         let overlay_rebase = overlay_snapshot
@@ -4756,6 +4983,211 @@ impl ControlPlaneRaftAuthority {
                 "control-plane {context} derivation worker failed: {error}"
             ))
         })?
+    }
+
+    pub(crate) async fn linearized_peering_retirement_acknowledged(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        incarnation: u64,
+    ) -> Result<bool, ControlPlaneError> {
+        let selected = self.linearized_control_plane_snapshot_selection().await?;
+        Self::derive_linearized_snapshot(
+            selected,
+            "Peering retirement acknowledgement",
+            move |snapshot, _| {
+                if snapshot
+                    .node(query.source.reporting_node_id())
+                    .is_none_or(|node| node.node_incarnation() != incarnation)
+                {
+                    return Err(ControlPlaneError::rpc_remote(
+                        "retirement acknowledgement reporter incarnation changed",
+                    ));
+                }
+                snapshot.validate_live_peering_retirement_acknowledgement(query)
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn linearized_peering_marker_deletion_authorization(
+        &self,
+        query: crate::control_plane::PeeringRetirementReceiptQuery,
+        incarnation: u64,
+        now_ms: u64,
+        not_after_ms: u64,
+    ) -> Result<Option<[u8; 32]>, ControlPlaneError> {
+        let budget = not_after_ms
+            .checked_sub(now_ms)
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| ControlPlaneError::rpc_remote("marker deletion query expired"))?;
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(budget))
+            .ok_or_else(|| {
+                ControlPlaneError::rpc_remote("invalid marker deletion query deadline")
+            })?;
+        tokio::time::timeout_at(deadline.into(), async {
+            let selected = self.linearized_control_plane_snapshot_selection().await?;
+            let applied = selected.applied;
+            let digest = Self::derive_linearized_snapshot(
+                selected,
+                "Peering marker deletion authorization",
+                move |snapshot, _| {
+                    snapshot.peering_marker_deletion_authorization_at(
+                        query,
+                        incarnation,
+                        now_ms,
+                        not_after_ms,
+                    )
+                },
+            )
+            .await?;
+            if digest.is_some() {
+                self.require_durable_marker_deletion_read(applied)?;
+            }
+            Ok(digest)
+        })
+        .await
+        .map_err(|_| ControlPlaneError::rpc_remote("marker deletion query expired"))?
+    }
+
+    fn require_durable_marker_deletion_read(
+        &self,
+        applied: LogIdOf<ControlPlaneRaftTypeConfig>,
+    ) -> Result<(), ControlPlaneError> {
+        self.durability_publication()?.ensure_available()?;
+        if self.durability_metric_snapshots().wal.is_some() {
+            if let Some(reason) = self.durable_wal_monitor_snapshot()?.poisoned() {
+                return Err(ControlPlaneError::durability_failure(format!(
+                    "marker deletion read observed poisoned Raft WAL state: {reason}",
+                )));
+            }
+            return Ok(());
+        }
+        // Do not wait for fsync or publish another checkpoint for a poll.
+        let pending = || {
+            ControlPlaneError::rpc_remote(
+                "marker deletion authorization is not yet covered by a durable checkpoint",
+            )
+        };
+        let publication = self
+            .checkpoint_publication
+            .try_lock()
+            .map_err(|_| pending())?;
+        if !publication
+            .confirmed
+            .and_then(|position| position.last_applied)
+            .is_some_and(|last| {
+                last == applied
+                    || (last.index() > applied.index()
+                        && last.committed_leader_id().term >= applied.committed_leader_id().term)
+            })
+        {
+            return Err(pending());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn linearized_peering_primary_selection(
+        &self,
+        request: crate::control_plane::PeeringPrimarySelectionIssue,
+    ) -> Result<crate::control_plane::PreparedPeeringPrimarySelection, ControlPlaneError> {
+        let selected = self.linearized_control_plane_snapshot_selection().await?;
+        Self::derive_linearized_snapshot(selected, "Peering primary selection", |snapshot, _| {
+            request.prepare(snapshot)
+        })
+        .await
+    }
+    /// Internal snapshot for a read-only Peering restart attempt. The
+    /// caller runs on the host's blocking lane and owns the wall-clock work.
+    pub(crate) async fn linearized_peering_restart_snapshot(
+        &self,
+        deadline: Instant,
+    ) -> Result<(ControlPlaneRaftTerm, Arc<ClusterControlSnapshot>), ControlPlaneError> {
+        if Instant::now() >= deadline {
+            return Err(ControlPlaneError::rpc_remote(
+                "Peering restart observation expired",
+            ));
+        }
+        let selected = tokio::time::timeout_at(
+            deadline.into(),
+            self.linearized_control_plane_snapshot_selection(),
+        )
+        .await
+        .map_err(|_| ControlPlaneError::rpc_remote("Peering restart observation expired"))??;
+        let term = selected.applied.committed_leader_id().term;
+        Ok((term, selected.snapshot.into_blocking_lane_arc()))
+    }
+
+    pub(crate) async fn select_peering_restart_candidates(
+        &self,
+        after: Option<crate::PgId>,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<
+        Vec<(
+            crate::PgId,
+            Option<crate::control_plane::PendingMetadataCommandRecovery>,
+        )>,
+        ControlPlaneError,
+    > {
+        tokio::time::timeout_at(deadline.into(), async {
+            let selected = self.linearized_control_plane_snapshot_selection().await?;
+            Self::derive_linearized_snapshot(
+                selected,
+                "Peering restart candidate listing",
+                move |snapshot, _| Ok(snapshot.peering_restart_candidates(after, limit)),
+            )
+            .await
+        })
+        .await
+        .map_err(|_| ControlPlaneError::rpc_remote("Peering restart candidate listing expired"))?
+    }
+
+    pub(crate) async fn linearized_peering_storage_node_refresh_map(
+        &self,
+        now_ms: u64,
+        node: placement::NodeId,
+        observed_epoch: ClusterEpoch,
+        lease_term: Option<ControlPlaneRaftTerm>,
+        deadline: Instant,
+    ) -> Result<ClusterRuntimeMapSnapshot, ControlPlaneError> {
+        let expired =
+            || ControlPlaneError::rpc_remote("Peering heartbeat runtime-map read expired");
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        let result = tokio::time::timeout_at(deadline.into(), async {
+            let selected = self.linearized_control_plane_snapshot_selection().await?;
+            Self::derive_linearized_snapshot(
+                selected,
+                "Peering storage-node refresh",
+                move |snapshot, read_index| {
+                    if lease_term.is_some_and(|term| term != read_index.term()) {
+                        return Err(ControlPlaneError::LeaseGrantHorizonAuthorityTermMismatch {
+                            authority_term: lease_term,
+                            committed_term: Some(read_index.term()),
+                        });
+                    }
+                    snapshot.runtime_map_for_storage_node_refresh_with_freshness_proof(
+                        now_ms,
+                        node,
+                        observed_epoch,
+                        RuntimeMapFreshnessProof::ReadIndex {
+                            authority_incarnation: snapshot.authority_incarnation(),
+                            read_index,
+                            issued_at_ms: now_ms,
+                        },
+                    )
+                },
+            )
+            .await
+        })
+        .await
+        .map_err(|_| expired())??;
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        Ok(result)
     }
 
     pub async fn linearized_runtime_map_snapshot(
@@ -5176,7 +5608,7 @@ impl ControlPlaneRaftAuthority {
 
     fn persist_durable_restart_checkpoint_inner(
         authority_instance_id: ControlPlaneRaftAuthorityInstanceId,
-        checkpoint_publication: &Mutex<Option<ControlPlaneRaftCheckpointPosition>>,
+        checkpoint_publication: &Mutex<ControlPlaneRaftCheckpointPublication>,
         checkpoint_metrics: &ControlPlaneRaftCheckpointMetrics,
         log_store: Option<&ControlPlaneRaftLogStore>,
         checkpoint: ControlPlaneRaftCapturedRestartCheckpoint,
@@ -5194,7 +5626,7 @@ impl ControlPlaneRaftAuthority {
                 "OpenRaft checkpoint publication mutex poisoned".to_string(),
             )
         })?;
-        if let Some(previous) = *last_publication {
+        if let Some(previous) = last_publication.attempted {
             position.validate_at_or_after(previous)?;
         }
         if let Some(wal_status) = log_store
@@ -5227,7 +5659,10 @@ impl ControlPlaneRaftAuthority {
         // Reserve the monotonic publication position before filesystem mutation.
         // A failed or ambiguous write may have replaced the artifact, so allowing
         // an older captured token afterward would reintroduce rollback.
-        *last_publication = Some(position);
+        last_publication.attempted = Some(position);
+        // An ambiguous replacement cannot stand in for an earlier
+        // confirmed checkpoint, even if it used the same log tip.
+        last_publication.confirmed = None;
         checkpoint
             .artifact
             .store_durable_artifact_with_metrics(path, Some(checkpoint_metrics))?;
@@ -5247,6 +5682,7 @@ impl ControlPlaneRaftAuthority {
                 )
             })?;
         }
+        last_publication.confirmed = Some(position);
         Ok(committed_timestamp_high_water_ms)
     }
 
@@ -5644,6 +6080,36 @@ impl ControlPlaneRaftAuthority {
             .shutdown()
             .await
             .map_err(|error| openraft_remote_error("shutdown", error))
+    }
+}
+
+fn reject_unqualified_retirement_proposal(
+    command: &ControlPlaneCommand,
+) -> Result<(), ControlPlaneError> {
+    if matches!(
+        command,
+        ControlPlaneCommand::RetirePeeringMarkerAuthorization(_)
+    ) {
+        return Err(ControlPlaneError::PeeringRetirementRejected {
+            reason: "retirement proposal requires locally authenticated marker completion".into(),
+        });
+    }
+    if matches!(command, ControlPlaneCommand::PrunePeeringRetirement(_)) {
+        return Err(ControlPlaneError::PeeringRetirementRejected {
+            reason: "prune proposal requires a locally authenticated storage removal observation"
+                .into(),
+        });
+    }
+    if matches!(
+        command,
+        ControlPlaneCommand::AcknowledgePeeringRetirement(_)
+    ) {
+        Err(ControlPlaneError::PeeringRetirementRejected {
+            reason: "proposal requires a locally authenticated storage retirement observation"
+                .into(),
+        })
+    } else {
+        Ok(())
     }
 }
 
@@ -6308,6 +6774,12 @@ fn validate_captured_static_initial_topology(
 struct ControlPlaneRaftCheckpointPosition {
     wal_replay_offset: u64,
     last_applied: Option<LogIdOf<ControlPlaneRaftTypeConfig>>,
+}
+
+#[derive(Default)]
+struct ControlPlaneRaftCheckpointPublication {
+    attempted: Option<ControlPlaneRaftCheckpointPosition>,
+    confirmed: Option<ControlPlaneRaftCheckpointPosition>,
 }
 
 impl ControlPlaneRaftCheckpointPosition {

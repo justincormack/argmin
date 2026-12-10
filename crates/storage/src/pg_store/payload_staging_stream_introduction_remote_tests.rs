@@ -82,7 +82,7 @@ fn staging_stream_introduction_remote_frozen_complete_composites() {
         let bytes = crate::tests::frozen_hex_fixture(fields[3]);
         let context = ContextualCommand::decode_command(&bytes, checksum, &topology()).unwrap();
         context
-            .require_remote_stream_introduction(&logical, 8_000)
+            .capture_remote_first_append(logical.clone(), 8_000)
             .unwrap();
         let reply = wire::encode_response(
             &input,
@@ -160,14 +160,14 @@ fn staging_stream_introduction_remote_frozen_complete_composites() {
         }
     }
     let frozen = include_str!(
-        "../storage_rpc/testdata/stream_introduction_rpc_v37_payload_v1_command_v14_context_v1.hex"
+        "../storage_rpc/testdata/stream_introduction_rpc_v38_payload_v1_command_v14_context_v1.hex"
     )
     .lines()
     .filter(|line| !line.starts_with('#') && !line.is_empty())
     .collect::<Vec<_>>()
     .join("\n");
     assert_eq!(corpus.trim_end(), frozen);
-    assert_eq!(decision_corpus, include_str!("../storage_rpc/testdata/stream_introduction_decision_rpc_v37_payload_v1_command_v14_context_v1.hex"));
+    assert_eq!(decision_corpus, include_str!("../storage_rpc/testdata/stream_introduction_decision_rpc_v38_payload_v1_command_v14_context_v1.hex"));
 }
 
 struct RemoteInputs {
@@ -301,10 +301,7 @@ fn staging_stream_introduction_remote_unix_tls_parks_once_and_retains_exact_sess
             )
             .unwrap();
             context
-                .require_remote_stream_introduction(
-                    &logical,
-                    decoded.cutoff.portable_wall_valid_until_ms,
-                )
+                .capture_remote_first_append(logical, decoded.cutoff.portable_wall_valid_until_ms)
                 .unwrap();
             assert_eq!(
                 prepared.test_bounds().1,

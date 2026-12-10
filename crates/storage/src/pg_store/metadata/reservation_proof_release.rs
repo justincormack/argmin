@@ -38,11 +38,62 @@ impl PgStore {
         proof: &BucketWriteReservationProof,
         deadline: Option<Instant>,
     ) -> Result<(), MetadataError> {
+        self.release_exact_bucket_reservation(
+            proof,
+            deadline,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn apply_admitted_peering_finalizer_release(
+        &self,
+        admission: &crate::node_runtime::server::AdmittedPeeringFinalizerRelease<'_>,
+    ) -> Result<(), MetadataError> {
+        let (proof, deadline) = admission
+            .sql_subject(self)
+            .map_err(|source| MetadataError::RouteEffectRejected { source })?;
+        // A confirmation must follow our own durable commit, never a
+        // borrowed transaction which can still be rolled back by its owner.
+        if !self.conn.is_autocommit() {
+            return Err(MetadataError::RouteEffectRejected {
+                source: StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "release Peering finalizer in an existing transaction",
+                },
+            });
+        }
+        self.release_exact_bucket_reservation(proof, Some(deadline), Some(admission))
+    }
+
+    fn release_exact_bucket_reservation(
+        &self,
+        proof: &BucketWriteReservationProof,
+        deadline: Option<Instant>,
+        #[cfg(test)] admission: Option<
+            &crate::node_runtime::server::AdmittedPeeringFinalizerRelease<'_>,
+        >,
+    ) -> Result<(), MetadataError> {
+        let require_effect = || {
+            require_deadline(deadline)?;
+            #[cfg(test)]
+            if let Some(admission) = admission {
+                admission
+                    .sql_subject(self)
+                    .map_err(|source| MetadataError::RouteEffectRejected { source })?;
+            }
+            Ok::<(), MetadataError>(())
+        };
         self.require_usable_connection()
             .map_err(|source| MetadataError::RouteEffectRejected { source })?;
-        require_deadline(deadline)?;
+        require_effect()?;
         let transaction =
             self.begin_immediate_txn("begin release metadata command bucket write reservation")?;
+        let mut prefix = PrefixTransition::take(self, |entry| {
+            entry.state.cluster_epoch == proof.cluster_epoch
+                && entry.topology.bucket_pg_for(&proof.bucket) == self.pg_id
+        });
+        let map_error = |source| MetadataError::RouteEffectRejected { source };
         let result = (|| {
             let existing =
                 self.durable_bucket_write_reservation(&proof.bucket, &proof.reservation_id)?;
@@ -71,11 +122,16 @@ impl PgStore {
             if let Some(hook) = BEFORE_PROOF_RELEASE_EFFECT.with(|slot| slot.borrow_mut().take()) {
                 hook(!self.conn.is_autocommit(), deadline);
             }
+            // Only this exact noncanonical sidecar mutation preserves an
+            // already validated prefix. Pin the pre-effect stamp in the
+            // existing writer transaction.
+            prefix.before_effect().map_err(map_error)?;
+            let changes_before = self.conn.total_changes();
             // Do not acknowledge even an absent proof from an expired operation.
             // In the present-row case this is immediately beside the first write,
             // after writer admission, reads and statement preparation.
-            require_deadline(deadline)?;
-            match existing {
+            require_effect()?;
+            let expected_changes = match existing {
                 Some(record) => {
                     let deleted = delete
                         .execute(params![
@@ -96,16 +152,20 @@ impl PgStore {
                             reservation_id: proof.reservation_id.clone(),
                         });
                     }
-                    Ok(())
+                    1
                 }
-                None => Ok(()),
-            }
+                None => 0,
+            };
+            prefix
+                .after_exact_sidecar_effect(changes_before, expected_changes)
+                .map_err(map_error)
         })();
         self.finish_immediate_txn(
             transaction,
             result,
             "commit release metadata command bucket write reservation",
-        )
+        )?;
+        prefix.finish().map_err(map_error)
     }
 
     #[cfg(test)]

@@ -776,6 +776,24 @@ pub(crate) enum StoreError {
 }
 
 impl StoreError {
+    /// Only typed failures for which the exact held command may be resent.
+    /// Generic capacity pressure, integrity failures and stale authority do
+    /// not justify immediate retries under metadata serialization.
+    pub(crate) fn permits_exact_metadata_command_retry(&self) -> bool {
+        use crate::storage_rpc::StorageRpcWireErrorCode as Wire;
+        match self {
+            Self::MetadataCommandContention { .. } => true,
+            Self::StorageRpc { failure, .. } => matches!(
+                failure.wire_code(),
+                Wire::MetadataCommandContention
+                    | Wire::MetadataCommandMutationUncertain
+                    | Wire::TransportTimeout
+                    | Wire::TransportClosed
+            ),
+            _ => false,
+        }
+    }
+
     #[must_use]
     pub(crate) fn is_operation_deadline_exhaustion(&self) -> bool {
         match self {

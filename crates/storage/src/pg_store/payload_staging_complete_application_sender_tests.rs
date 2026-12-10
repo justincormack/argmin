@@ -4,6 +4,7 @@
 use super::*;
 use crate::node_runtime::pg_store::{ApplicationObservation as Applied, PublicationObservation};
 use crate::storage_rpc::{self as wire, StorageRpcMessageKind as Kind};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -91,7 +92,44 @@ pub(super) fn replica_from_pg(
     crate::storage_node_server::StorageNodeServer,
     crate::node_runtime::clients::UnixStorageNodeClient,
 ) {
-    use std::os::unix::fs::PermissionsExt;
+    let config = replica_config_from_pg(primary, primary_config, dir, node_id);
+    if tls {
+        super::tls::tls_server_at(config.clone(), true, config.cluster_epoch)
+    } else {
+        std::fs::create_dir_all(config.socket_path.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            config.socket_path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let (prepared, client) = prepared(&config);
+        (prepared.bind_complete_for_test().unwrap(), client)
+    }
+}
+
+pub(super) fn replica_config_from_pg(
+    primary: &PgStore,
+    primary_config: &crate::storage_node_server::StorageNodeProcessConfig,
+    dir: &test_util::TempDir,
+    node_id: NodeId,
+) -> crate::storage_node_server::StorageNodeProcessConfig {
+    let config = primary_config_from_pg(primary, primary_config, dir, node_id);
+    let path = config
+        .data_dir
+        .join(format!("pg-{:04}/metadata.db", primary.pg_id()));
+    let copy = rusqlite::Connection::open(path).unwrap();
+    copy.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM metadata_command_pending_slot;")
+        .unwrap();
+    drop(copy); // The replica has the same prefix/materialized state, no primary slot.
+    config
+}
+
+pub(super) fn primary_config_from_pg(
+    primary: &PgStore,
+    primary_config: &crate::storage_node_server::StorageNodeProcessConfig,
+    dir: &test_util::TempDir,
+    node_id: NodeId,
+) -> crate::storage_node_server::StorageNodeProcessConfig {
     let mut config = primary_config.clone();
     config.node_id = node_id;
     config.data_dir = dir.path().join("node");
@@ -108,22 +146,7 @@ pub(super) fn replica_from_pg(
         .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
         .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let copy = rusqlite::Connection::open(&path).unwrap();
-    copy.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM metadata_command_pending_slot;")
-        .unwrap();
-    drop(copy); // The replica has the same prefix/materialized state, no primary slot.
-    if tls {
-        super::tls::tls_server_at(config.clone(), true, config.cluster_epoch)
-    } else {
-        std::fs::create_dir_all(config.socket_path.parent().unwrap()).unwrap();
-        std::fs::set_permissions(
-            config.socket_path.parent().unwrap(),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        let (prepared, client) = prepared(&config);
-        (prepared.bind_complete_for_test().unwrap(), client)
-    }
+    config
 }
 
 #[test]

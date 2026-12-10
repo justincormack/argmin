@@ -39,7 +39,78 @@ fn mismatch(operation: &'static str) -> StoreError {
     StoreError::RouteCapabilitySubjectMismatch { operation }
 }
 
+#[derive(Debug)]
+pub(in crate::node_runtime::pg_store) enum ReportedPartCleanupInstallError {
+    Primary(StoreError),
+    Prepare(AbandonedPartPreparationError),
+    Install(StoreError),
+}
+
+impl std::fmt::Display for ReportedPartCleanupInstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Primary(e) => write!(f, "open reported abandoned part cleanup section: {e}"),
+            Self::Prepare(e) => write!(f, "prepare reported abandoned part cleanup: {e}"),
+            Self::Install(e) => write!(f, "install reported abandoned part cleanup: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReportedPartCleanupInstallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Primary(e) | Self::Install(e) => Some(e),
+            Self::Prepare(e) => Some(e),
+        }
+    }
+}
+
+enum PreparationOrigin {
+    Request,
+    ReportedRecovery,
+}
+
 impl<'route> CompleteAbandonmentHandoff<'route> {
+    pub(in crate::node_runtime::pg_store) fn can_install_reported_part_cleanup(&self) -> bool {
+        self.owner.owner.route.is_reported_current()
+    }
+
+    /// Consume the exact confirmed report-bound source. Only the existing
+    /// paired installer is reachable; no successor or wider route escapes.
+    pub(in crate::node_runtime::pg_store) fn install_reported_part_cleanup(
+        self,
+        client: &UnixStorageNodeClient,
+    ) -> Result<(MetadataCommandId, Option<StoreError>), ReportedPartCleanupInstallError> {
+        use ReportedPartCleanupInstallError as Error;
+        let deadline = self.owner.owner.work_deadline();
+        if !self.can_install_reported_part_cleanup() {
+            return Err(Error::Primary(mismatch(
+                "reported cleanup requires same-epoch primary admission",
+            )));
+        }
+        let session = self
+            .owner
+            .open_primary_session(client, deadline)
+            .map_err(Error::Primary)?;
+        let mut prepared = self
+            .prepare_part_cleanup_remote_inner(
+                client,
+                &session,
+                PreparationOrigin::ReportedRecovery,
+            )
+            .map_err(|failure| Error::Prepare(failure.error))?;
+        prepared.install().map_err(Error::Install)?;
+        let cleanup = prepared.cleanup_id();
+        // Installation is already confirmed. A failed section close does not
+        // roll it back or permit another attempt to replace the old source.
+        let release_error = prepared
+            .binding
+            .borrow_primary(&prepared.prepared.owner)
+            .and_then(|held| held.release_until())
+            .err();
+        Ok((cleanup, release_error))
+    }
+
     pub(in crate::node_runtime) fn prepare_part_cleanup_remote<'session>(
         self,
         client: &'session UnixStorageNodeClient,
@@ -48,10 +119,26 @@ impl<'route> CompleteAbandonmentHandoff<'route> {
         RemotePreparedAbandonedPart<'session, 'route>,
         AbandonedPartPreparationFailure<'route>,
     > {
+        self.prepare_part_cleanup_remote_inner(client, session, PreparationOrigin::Request)
+    }
+
+    fn prepare_part_cleanup_remote_inner<'session>(
+        self,
+        client: &'session UnixStorageNodeClient,
+        session: &'session UnixStorageNodeMetadataCommandSession,
+        origin: PreparationOrigin,
+    ) -> Result<
+        RemotePreparedAbandonedPart<'session, 'route>,
+        AbandonedPartPreparationFailure<'route>,
+    > {
         let capture = || -> Result<_, AbandonedPartPreparationError> {
             let fanout = &self.owner.owner;
             fanout.require_primary(client, session)?;
-            if fanout.route.is_historical() {
+            let admitted = match origin {
+                PreparationOrigin::Request => fanout.route.is_request_current(),
+                PreparationOrigin::ReportedRecovery => fanout.route.is_reported_current(),
+            };
+            if !admitted {
                 return Err(mismatch(
                     "abandoned part preparation requires current primary admission",
                 )
@@ -88,6 +175,11 @@ impl<'route> CompleteAbandonmentHandoff<'route> {
             let expected = wire::decode_request(request.bytes())
                 .map_err(|_| mismatch("abandoned part retained request encoding"))?;
             cleanup.require_part_cleanup_source(expected.source)?;
+            if decoded.prefix.applied_log_index != original.id().log_index().get() {
+                return Err(
+                    mismatch("abandoned part source is not the prepared prefix tip").into(),
+                );
+            }
             let next = decoded
                 .prefix
                 .applied_log_index

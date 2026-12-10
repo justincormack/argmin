@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload};
+use crate::node_runtime::pg_store::command_log::PrefixValidationWork;
 use crate::node_runtime::pg_store::{MetadataCommandStartupDisposition, PgStore};
 use crate::node_runtime::traits::PgMetadataStore;
 use crate::{MetadataError, StoreError};
@@ -214,6 +215,15 @@ pub(super) fn require_abandoned_source_in_open_transaction(
     node_id: u32,
     bound: &source::BoundPartCleanup<'_>,
 ) -> Result<(), AbandonmentError> {
+    require_abandoned_source_with_work(pg, node_id, bound, None)
+}
+
+pub(super) fn require_abandoned_source_with_work(
+    pg: &PgStore,
+    node_id: u32,
+    bound: &source::BoundPartCleanup<'_>,
+    work: Option<&PrefixValidationWork>,
+) -> Result<(), AbandonmentError> {
     pg.require_usable_connection()?;
     if pg.conn.is_autocommit() {
         return Err(AbandonmentError::TransactionRequired);
@@ -225,7 +235,7 @@ pub(super) fn require_abandoned_source_in_open_transaction(
     // A raw tombstone row, pending slot, expired lease or missing command is
     // insufficient. Reuse the historical terminal-chain/receipt validator.
     if !matches!(
-        bound.inspect_source_terminal(pg, node_id)?,
+        bound.inspect_source_terminal(pg, node_id, work)?,
         MetadataCommandStartupDisposition::Abandoned { .. }
     ) {
         return Err(AbandonmentError::NotAbandoned);
@@ -242,8 +252,9 @@ pub(super) fn apply_part_closure_in_open_transaction(
     pg: &PgStore,
     node_id: u32,
     bound: source::BoundPartCleanup<'_>,
+    work: Option<&PrefixValidationWork>,
 ) -> Result<AbandonmentOutcome, AbandonmentError> {
-    require_abandoned_source_in_open_transaction(pg, node_id, &bound)?;
+    require_abandoned_source_with_work(pg, node_id, &bound, work)?;
     let (topology, abandoned, cleanup) = bound.inputs();
     let (
         MetadataCommandPayload::CommitStreamPart(source),
@@ -345,8 +356,9 @@ pub(super) fn inspect_terminal_custody_in_open_transaction(
     pg: &PgStore,
     node_id: u32,
     bound: source::BoundPartCleanup<'_>,
+    work: Option<&PrefixValidationWork>,
 ) -> Result<(usize, usize, usize), AbandonmentError> {
-    require_abandoned_source_in_open_transaction(pg, node_id, &bound)?;
+    require_abandoned_source_with_work(pg, node_id, &bound, work)?;
     let (topology, source, cleanup) = bound.inputs();
     let owner = load_source_owner(pg, topology, source)?;
     let MetadataCommandPayload::CommitStreamPart(source) = source.payload() else {
@@ -409,6 +421,7 @@ pub(super) fn capture_part_cleanup_in_open_transaction(
     topology: &PgTopology,
     source: source::PartFinalizationSource,
     id: MetadataCommandId,
+    work: Option<&PrefixValidationWork>,
 ) -> Result<source::AbandonedPartCleanupCommand, AbandonmentError> {
     use crate::metadata_command::AbortStreamUploadCommand;
     let abandoned = source.draft();
@@ -431,9 +444,7 @@ pub(super) fn capture_part_cleanup_in_open_transaction(
     let candidate = source
         .clone()
         .bind_cleanup(envelope(abort.clone()), topology)?;
-    candidate
-        .bind(topology)?
-        .require_abandoned_source_in_open_transaction(pg, node_id)?;
+    require_abandoned_source_with_work(pg, node_id, &candidate.bind(topology)?, work)?;
     let owner = load_source_owner(pg, topology, abandoned)?;
     let finalization = StagingBucketResource::capture(
         &part.bucket_write_reservation,

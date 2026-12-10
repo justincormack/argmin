@@ -579,6 +579,60 @@ impl Coordinator {
         Ok(session_id)
     }
 
+    /// Promote an already-buffered segment. A creation error is kept outside
+    /// the confirmed-session result so callers cannot abort uncertain creation
+    /// based only on a failed response.
+    pub fn promote_stream_put_with_storage_admission(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        authorized: &AuthorizedPutObjectWrite,
+        data: &[u8],
+        sse_customer: Option<&crate::sse::SseCustomerRequest>,
+        on_created: impl FnOnce(&SessionId) -> bool,
+    ) -> Result<super::StreamPutPromotion, ServerError> {
+        use storage::StreamPutPromotionOutcome as Outcome;
+        self.require_storage_route_admission(admission)?;
+        let bucket = authorized.bucket_typed();
+        let key = authorized.key_typed();
+        let route = admission
+            .active_put_object_route(bucket, key)
+            .map_err(super::map_store_failure)?;
+        let session_id = Self::random_session_id("failed to generate stream session ID")?;
+        let logical_len = u64::try_from(data.len()).map_err(|_| ServerError::InternalError {
+            reason: "stream segment length does not fit the encryption subject".to_string(),
+        })?;
+        let outcome = route
+            .promote_stream_session_with_first_segment(
+                &session_id,
+                authorized.write_encryption.object_encryption(),
+                admission.authority_valid_until_ms(),
+                logical_len,
+                || on_created(&session_id),
+                |context| self.prepare_stream_segment_payload(context, sse_customer, data),
+            )
+            .map_err(Self::map_stream_upload_failure)?;
+        let first_append = match outcome {
+            Outcome::Canceled => return Ok(super::StreamPutPromotion::Canceled),
+            Outcome::PreparationRejected(error) => Err(error),
+            Outcome::AppendFailed(error) => Err(Self::map_stream_upload_failure(error)),
+            Outcome::Appended(outcome) => {
+                Self::emit_stream_segment_layout(
+                    &outcome.target,
+                    bucket.as_str(),
+                    key.as_str(),
+                    &session_id,
+                    0,
+                    outcome.logical_size as usize,
+                );
+                Ok(())
+            }
+        };
+        Ok(super::StreamPutPromotion::Started {
+            session_id,
+            first_append,
+        })
+    }
+
     #[cfg(test)]
     pub fn append_stream_put_data(
         &self,
@@ -606,15 +660,9 @@ impl Coordinator {
                 })?,
             )
             .map_err(Self::map_stream_upload_failure)?;
-        let write_encryption = self.resume_write_encryption(
-            segment_authorization.encryption(),
+        let (storage_data, payload_crc64) = self.prepare_stream_segment_payload(
+            segment_authorization.encryption_context(),
             req.sse_customer,
-            false,
-        )?;
-        let payload_crc64 = checksum::crc64::checksum(req.data);
-        let storage_data = write_encryption.encrypt_standard_object_segment(
-            segment_authorization.encryption_subject(),
-            req.segment_index,
             req.data,
         )?;
         self.append_stream_segment_on_admitted_put_route(

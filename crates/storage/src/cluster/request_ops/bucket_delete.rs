@@ -795,36 +795,63 @@ impl super::StorageCluster {
         target_context: Option<&str>,
         effect_fence: Option<AdmittedRouteEffectFence>,
     ) -> Result<super::DurableBucketWriteReservation, BucketSnapshotLoadError> {
+        self.acquire_bucket_write_reservation_observed(
+            bucket, operation_kind, target_context, effect_fence,
+        )
+        .map_err(|failure| failure.error)
+    }
+
+    pub(super) fn acquire_bucket_write_reservation_observed(
+        &self,
+        bucket: &BucketName,
+        operation_kind: &'static str,
+        target_context: Option<&str>,
+        effect_fence: Option<AdmittedRouteEffectFence>,
+    ) -> Result<super::DurableBucketWriteReservation, super::BucketReservationAcquireFailure> {
+        use super::BucketReservationAcquireFailure as Failure;
         let pg_id = self.bucket_metadata_pg_id(bucket);
         let node = self
             .local_map
-            .metadata_pg_primary_node(self.operation_epoch(), PgId::new(pg_id))?;
-        let reservation_id = self.next_bucket_write_reservation_id()?;
+            .metadata_pg_primary_node(self.operation_epoch(), PgId::new(pg_id))
+            .map_err(Failure::not_attempted)?;
+        let reservation_id = self
+            .next_bucket_write_reservation_id()
+            .map_err(Failure::not_attempted)?;
         let owner_token = self.bucket_write_owner_token();
         let client = node.bucket_write_reservation_client();
         let route = self.open_bucket_write_reservation_route(
             client.as_ref(),
             self.validated_bucket_metadata_pg(PgId::new(pg_id)),
             bucket,
-        )?;
-        let acquire = DurableBucketWriteReservationAcquire {
+        )
+        .map_err(Failure::not_attempted)?;
+        let created_at = crate::clock::current_time_millis();
+        let lease_deadline = self.bucket_write_reservation_lease_deadline();
+        let acquire = || DurableBucketWriteReservationAcquire {
             name: bucket,
             reservation_id: &reservation_id,
             owner_token: &owner_token,
             cluster_epoch: self.operation_epoch(),
             operation_kind,
-            created_at: crate::clock::current_time_millis(),
-            lease_deadline: self.bucket_write_reservation_lease_deadline(),
+            created_at,
+            lease_deadline,
             target_context,
         };
         let record = match effect_fence {
             Some(effect_fence) => route
                 .acquire_durable_bucket_write_reservation_with_effect_fence(
-                    acquire,
+                    acquire(),
                     effect_fence,
-                )?,
-            None => route.acquire_durable_bucket_write_reservation(acquire)?,
-        };
+                ),
+            None => route.acquire_durable_bucket_write_reservation(acquire()),
+        }
+        .map_err(|error| Failure {
+            error,
+            attempt: Some(Box::new(super::BucketReservationAcquireAttempt::capture(
+                PgId::new(pg_id),
+                acquire(),
+            ))),
+        })?;
         Ok(super::DurableBucketWriteReservation {
             node: Arc::clone(node.bucket_metadata_client()),
             pg_id,

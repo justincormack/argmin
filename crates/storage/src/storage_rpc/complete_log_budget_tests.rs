@@ -4,8 +4,8 @@
 use super::*;
 
 #[test]
-fn complete_log_budget_v37_pins_request_bound_outcomes() {
-    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 37);
+fn complete_log_budget_v38_pins_request_bound_outcomes() {
+    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 38);
     for (kind, last, literal) in [
         (
             StorageRpcMessageKind::MetadataCommandRetainedLogHashes,

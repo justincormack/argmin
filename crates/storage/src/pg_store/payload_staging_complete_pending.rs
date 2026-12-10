@@ -105,11 +105,21 @@ impl EncodedContextualCommand<'_> {
         node_id: u32,
         topology: &'a PgTopology,
     ) -> Result<CompletePendingProjection<'a>, StoreError> {
+        self.prepare_pending_with_work(transaction, node_id, topology, None)
+    }
+
+    pub(in super::super::super::super) fn prepare_pending_with_work<'a>(
+        &'a self,
+        transaction: &'a PendingInstallationTransaction<'_>,
+        node_id: u32,
+        topology: &'a PgTopology,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
+    ) -> Result<CompletePendingProjection<'a>, StoreError> {
         let pg = transaction.store();
         transaction.require_store(pg)?;
         Ok(CompletePendingProjection {
             transaction,
-            indexes: self.derive_indexes(pg, node_id, topology, false)?,
+            indexes: self.derive_indexes(pg, node_id, topology, false, work)?,
         })
     }
 
@@ -122,7 +132,17 @@ impl EncodedContextualCommand<'_> {
         node_id: u32,
         topology: &PgTopology,
     ) -> Result<(), StoreError> {
-        let indexes = self.derive_indexes(pg, node_id, topology, true)?;
+        self.require_retained_pending_indexes_with_work(pg, node_id, topology, None)
+    }
+
+    pub(in super::super::super::super) fn require_retained_pending_indexes_with_work(
+        &self,
+        pg: &PgStore,
+        node_id: u32,
+        topology: &PgTopology,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
+    ) -> Result<(), StoreError> {
+        let indexes = self.derive_indexes(pg, node_id, topology, true, work)?;
         pg.require_complete_pending_indexes(&indexes, node_id)
     }
 
@@ -132,6 +152,7 @@ impl EncodedContextualCommand<'_> {
         node_id: u32,
         topology: &'a PgTopology,
         retained: bool,
+        work: Option<&crate::node_runtime::pg_store::command_log::PrefixValidationWork>,
     ) -> Result<CompletePendingIndexes<'a>, StoreError> {
         let derive = || -> Result<_, ContextError> {
             // Includes the actual configured topology, PG and open-transaction
@@ -151,7 +172,7 @@ impl EncodedContextualCommand<'_> {
                 Input::AbandonedPart(candidate) => {
                     candidate
                         .bind(topology)?
-                        .require_abandoned_source_in_open_transaction(pg, node_id)?;
+                        .require_abandoned_source_with_work(pg, node_id, work)?;
                     None
                 }
                 Input::Ordinary(_) => None,
@@ -167,6 +188,9 @@ impl EncodedContextualCommand<'_> {
         };
         derive().map_err(|error| match error {
             ContextError::Retention(error) => error,
+            ContextError::Abandonment(
+                crate::node_runtime::pg_store::payload_staging::AbandonmentError::Store(error),
+            ) if work.is_some() => error,
             other => StoreError::ShardScavengerScanIncomplete {
                 context: "derive complete pending command indexes",
                 errors: other.to_string(),

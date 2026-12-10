@@ -72,6 +72,289 @@ pub(super) fn count(f: &Mixed, node: u32) -> Arc<AtomicUsize> {
 }
 
 #[test]
+fn staging_complete_log_witness_transport_uses_designated_endpoint_unix_tls() {
+    use rpc::{complete_held_log as wire, complete_settled_prefix as route_wire};
+    for tls in [false, true] {
+        let (_dir, f) = mixed(tls, true, StagingTarget::StreamPut, true);
+        let id = f.context.id();
+        let primary = f.remote(NodeId::new(4)).unwrap();
+        let witness = f.remote(NodeId::new(0)).unwrap();
+        let before = f.observe();
+        let _servers: Vec<_> = f.remote.iter().map(|peer| peer.run()).collect();
+        let cutoff = deadline();
+        let admission = f.handle.admit_current_route().unwrap();
+        let route = admission
+            .complete_fanout_route(id.pg_id(), id.cluster_epoch())
+            .unwrap();
+        let request = wire::Request {
+            route: route_wire::Request {
+                node: primary.node,
+                pg: id.pg_id(),
+                epoch: id.cluster_epoch(),
+                topology: route_wire::topology_digest(&topology()),
+                deadline: rpc::StorageRpcOperationDeadline::from_instant(cutoff),
+            },
+            first: id.log_index(),
+            last: id.log_index(),
+        };
+        let wrong_role = primary
+            .client
+            .rpc_request_result(
+                KIND,
+                wire::encode_request_for(wire::Reader::Witness, request),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            wrong_role.code,
+            rpc::StorageRpcErrorCode::StaleShardLocation
+        );
+        assert!(wrong_role
+            .message
+            .contains("designated publication witness"));
+        let mut crossed = request;
+        crossed.route.node = witness.node;
+        let wrong_role = witness
+            .client
+            .rpc_request_result(KIND, wire::encode_request(crossed))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            wrong_role.code,
+            rpc::StorageRpcErrorCode::NonActingSetAccess
+        );
+
+        let session = primary
+            .client
+            .open_metadata_command_critical_section_until(id.pg_id(), cutoff)
+            .unwrap();
+        let mut held = session
+            .borrow_complete_primary(&primary.client, id.pg_id(), id.cluster_epoch(), cutoff)
+            .unwrap();
+        let primary_page = held
+            .inspect_held_primary_log(&primary.client, request)
+            .unwrap();
+        let witness_calls = count(&f, 0);
+        let primary_calls = count(&f, 4);
+        let inspect = |portable| {
+            route.inspect_remote_append_witness_log(request.first, request.last, cutoff, portable)
+        };
+        assert!(matches!(
+            inspect(rpc::StorageRpcOperationDeadline {
+                portable_wall_valid_until_ms: 1
+            }),
+            Err(StoreError::OperationDeadlineExceeded { .. })
+        ));
+        assert_eq!(witness_calls.load(Ordering::SeqCst), 0);
+        let page = inspect(request.route.deadline).unwrap();
+        assert_eq!(page.entries()[0].id(), primary_page.entries()[0].id());
+        assert_eq!(witness_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+        primary.server.test_require_window_primary_held(id.pg_id());
+
+        let total = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&total);
+        witness
+            .server
+            .set_response_frame_test_hook(Arc::new(move |kind, frame| {
+                if kind != KIND {
+                    return;
+                }
+                observed.fetch_add(1, Ordering::SeqCst);
+                let decoded = rpc::decode_storage_rpc_response_payload_with_connection_disposition(
+                    &frame.payload,
+                )
+                .unwrap();
+                let mut bytes = decoded.response.unwrap();
+                bytes[..4].copy_from_slice(b"PLRG");
+                frame.payload = rpc::encode_storage_rpc_success_response(&bytes);
+                rpc::set_storage_rpc_response_connection_reusable(
+                    &mut frame.payload,
+                    decoded.connection_reusable,
+                )
+                .unwrap();
+            }));
+        let error = inspect(request.route.deadline).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StoreError::StorageRpc {
+                    failure: rpc::StorageRpcErrorCode::PayloadDecode,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(total.load(Ordering::SeqCst), 1);
+        witness
+            .server
+            .set_response_frame_test_hook(Arc::new(|_, _| {}));
+        inspect(request.route.deadline).unwrap();
+        held.release_with_receipt().unwrap();
+        assert_eq!(f.observe(), before);
+    }
+}
+
+#[test]
+fn staging_complete_log_witness_rejects_other_acting_replica() {
+    use rpc::{complete_held_log as wire, complete_settled_prefix as route_wire};
+    let (_dir, f) = mixed(false, false, StagingTarget::StreamPut, true);
+    let id = f.context.id();
+    let alternate = f.remote(NodeId::new(2)).unwrap();
+    let _server = alternate.run();
+    let request = wire::Request {
+        route: route_wire::Request {
+            node: alternate.node,
+            pg: id.pg_id(),
+            epoch: id.cluster_epoch(),
+            topology: route_wire::topology_digest(&topology()),
+            deadline: rpc::StorageRpcOperationDeadline::from_instant(deadline()),
+        },
+        first: id.log_index(),
+        last: id.log_index(),
+    };
+    let failure = alternate
+        .client
+        .rpc_request_result(
+            KIND,
+            wire::encode_request_for(wire::Reader::Witness, request),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.code, rpc::StorageRpcErrorCode::StaleShardLocation);
+    assert!(failure.message.contains("designated publication witness"));
+}
+
+#[test]
+fn staging_complete_log_held_primary_transport_binds_and_preserves_section_unix_tls() {
+    use rpc::{complete_held_log as wire, complete_settled_prefix as route_wire};
+
+    for tls in [false, true] {
+        let (_dir, f) = mixed(tls, false, StagingTarget::StreamPut, true);
+        let primary = f.remote(NodeId::new(4)).unwrap();
+        let id = f.context.id();
+        let cutoff = deadline();
+        let request = wire::Request {
+            route: route_wire::Request {
+                node: primary.node,
+                pg: id.pg_id(),
+                epoch: id.cluster_epoch(),
+                topology: route_wire::topology_digest(&topology()),
+                deadline: rpc::StorageRpcOperationDeadline::from_instant(cutoff),
+            },
+            first: id.log_index(),
+            last: id.log_index(),
+        };
+        let before = f.observe();
+        let _server = primary.run();
+        let failure = primary
+            .client
+            .rpc_request_result(KIND, wire::encode_request(request))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            failure.code,
+            rpc::StorageRpcErrorCode::MetadataCommandContention
+        );
+
+        let session = primary
+            .client
+            .open_metadata_command_critical_section_until(id.pg_id(), cutoff)
+            .unwrap();
+        let mut held = session
+            .borrow_complete_primary(&primary.client, id.pg_id(), id.cluster_epoch(), cutoff)
+            .unwrap();
+        let calls = count(&f, 4);
+        let mut expired = request;
+        expired.route.deadline.portable_wall_valid_until_ms = 1;
+        assert!(matches!(
+            held.inspect_held_primary_log(&primary.client, expired),
+            Err(StoreError::OperationDeadlineExceeded { .. })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let page = held
+            .inspect_held_primary_log(&primary.client, request)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page.entries()[0].id(), id);
+        primary.server.test_require_window_primary_held(id.pg_id());
+
+        let header = wire::encode_request(request).len();
+        let mut later = request;
+        later.route.deadline.portable_wall_valid_until_ms += 60_000;
+        let clipped_bound = request.route.deadline.portable_wall_valid_until_ms + 5_000;
+        primary
+            .server
+            .set_response_frame_test_hook(Arc::new(move |kind, frame| {
+                if kind != KIND {
+                    return;
+                }
+                let body = rpc::decode_storage_rpc_response_payload(&frame.payload)
+                    .unwrap()
+                    .unwrap();
+                let sent =
+                    wire::decode_request_for(wire::Reader::Primary, &body[..header]).unwrap();
+                assert!(sent.route.deadline.portable_wall_valid_until_ms < clipped_bound);
+            }));
+        held.inspect_held_primary_log(&primary.client, later)
+            .unwrap();
+        for change in ["range", "cutoff", "sparse"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            primary
+                .server
+                .set_response_frame_test_hook(Arc::new(move |kind, frame| {
+                    if kind != KIND {
+                        return;
+                    }
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    let decoded =
+                        rpc::decode_storage_rpc_response_payload_with_connection_disposition(
+                            &frame.payload,
+                        )
+                        .unwrap();
+                    assert!(decoded.connection_reusable);
+                    let mut bytes = decoded.response.unwrap();
+                    match change {
+                        "range" => bytes[header - 8] ^= 1,
+                        "cutoff" => bytes[6] ^= 1,
+                        "sparse" => {
+                            bytes.truncate(header);
+                            bytes.extend_from_slice(&0_u32.to_le_bytes());
+                        }
+                        _ => unreachable!(),
+                    }
+                    frame.payload = rpc::encode_storage_rpc_success_response(&bytes);
+                    rpc::set_storage_rpc_response_connection_reusable(&mut frame.payload, true)
+                        .unwrap();
+                }));
+            let error = held
+                .inspect_held_primary_log(&primary.client, request)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    StoreError::StorageRpc {
+                        failure: rpc::StorageRpcErrorCode::PayloadDecode,
+                        ..
+                    }
+                ),
+                "{change}: {error}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{change}");
+            primary.server.test_require_window_primary_held(id.pg_id());
+        }
+        primary
+            .server
+            .set_response_frame_test_hook(Arc::new(|_, _| {}));
+        held.inspect_held_primary_log(&primary.client, request)
+            .unwrap();
+        held.release_with_receipt().unwrap();
+        assert_eq!(f.observe(), before);
+    }
+}
+
+#[test]
 fn staging_window_confirmation_primary_all_targets_and_witness_transports_read_only() {
     for tls in [false, true] {
         for remote_witness in [false, true] {

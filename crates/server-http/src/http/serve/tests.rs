@@ -402,15 +402,35 @@ Connection: close\r\n\r\n",
     fn setup_frontend_with_storage_handle(
         storage_handle: storage::StorageClusterRouteHandle,
     ) -> Arc<HttpFrontend> {
-        let storage_handle = storage_handle;
-        let test_storage_cluster = storage_handle.current();
-        let sse_s3_provider = StaticManagedKeyProvider::single(
+        setup_frontend_with_storage_handle_and_key_provider(
+            storage_handle,
+            test_managed_key_provider(),
+        )
+    }
+
+    fn test_managed_key_provider() -> StaticManagedKeyProvider {
+        StaticManagedKeyProvider::single(
             ManagedWrappingKeyConfig::from_base64(1, TEST_SSE_S3_WRAPPING_KEY_B64).unwrap(),
-        );
+        )
+    }
+
+    fn setup_frontend_with_storage_handle_and_key_provider(
+        storage_handle: storage::StorageClusterRouteHandle,
+        sse_s3_provider: StaticManagedKeyProvider,
+    ) -> Arc<HttpFrontend> {
+        Arc::new(test_frontend_with_encryption(storage_handle, sse_s3_provider, None))
+    }
+
+    fn test_frontend_with_encryption(
+        storage_handle: storage::StorageClusterRouteHandle,
+        sse_s3_provider: StaticManagedKeyProvider,
+        validator: Option<server_core::sse::SseCustomerValidatorConfig>,
+    ) -> HttpFrontend {
+        let test_storage_cluster = storage_handle.current();
         let coordinator = server_core::coordinator::Coordinator::new_with_managed_key_provider_for_storage_cluster_route_handle_with_background_worker_mode(
                 storage_handle,
                 "us-east-1".to_string(),
-                None,
+                validator,
                 sse_s3_provider,
                 server_core::coordinator::BackgroundWorkerMode::none(),
             )
@@ -422,14 +442,16 @@ Connection: close\r\n\r\n",
                 auth::SecretKey::new(TEST_SECRET_KEY.to_string()),
             )
             .unwrap();
-        Arc::new(HttpFrontend {
+        HttpFrontend {
             coordinator: Arc::new(coordinator),
             identity_provider: auth::IdentityProvider::in_memory(credentials)
                 .expect("initialize session-token key ring"),
             host_id: Arc::<str>::from("host-id"),
             test_storage_cluster,
             actual_cors_metadata_lookup_count: std::sync::atomic::AtomicUsize::new(0),
-        })
+            test_part_finalize_handoff: None,
+            test_retained_upload_part_fixture: None,
+        }
     }
 
     fn create_test_bucket(frontend: &HttpFrontend, bucket: &str) {
@@ -483,6 +505,13 @@ Connection: close\r\n\r\n",
     }
 
     fn create_test_bucket_and_upload(frontend: &HttpFrontend, bucket: &str, key: &str) -> String {
+        create_test_bucket_and_upload_with_checksum(frontend, bucket, key, None)
+    }
+
+    fn create_test_bucket_and_upload_with_checksum(
+        frontend: &HttpFrontend, bucket: &str, key: &str,
+        checksum: Option<checksum::MultipartChecksumConfig>,
+    ) -> String {
         create_test_bucket(frontend, bucket);
         let requester = server_core::coordinator::test_helpers::requester(TEST_ACCESS_KEY);
         frontend
@@ -497,7 +526,7 @@ Connection: close\r\n\r\n",
                 metadata: &MetadataBlob::new(),
                 system_metadata: &server_core::system_metadata::SystemMetadata::EMPTY,
                 tags: None,
-                checksum: None,
+                checksum,
                 acl: crate::coordinator::PutObjectAcl::None.into(),
                 policy_context: crate::coordinator::PutObjectPolicyContext::default(),
                 object_lock: s3_types::ObjectLockState::default(),
@@ -3182,27 +3211,34 @@ Connection: close\r\n\r\n",
     }
 
     fn build_signed_chunked_body(sign: &SignedStreamingHeaders, data: &[u8]) -> Vec<u8> {
-        let chunk_sig = chunk_signature(
-            &sign.signing_key,
-            &sign.amz_date,
-            &sign.scope,
-            &sign.seed_signature,
-            data,
-        );
+        build_signed_chunked_chunks(sign, &[data])
+    }
+
+    fn build_signed_chunked_chunks(sign: &SignedStreamingHeaders, chunks: &[&[u8]]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let mut previous = sign.seed_signature.clone();
+        for data in chunks {
+            let sig = chunk_signature(
+                &sign.signing_key,
+                &sign.amz_date,
+                &sign.scope,
+                &previous,
+                data,
+            );
+            wire.extend_from_slice(
+                format!("{:x};chunk-signature={sig}\r\n", data.len()).as_bytes(),
+            );
+            wire.extend_from_slice(data);
+            wire.extend_from_slice(b"\r\n");
+            previous = sig;
+        }
         let terminal_sig = chunk_signature(
             &sign.signing_key,
             &sign.amz_date,
             &sign.scope,
-            &chunk_sig,
+            &previous,
             b"",
         );
-
-        let mut wire = Vec::new();
-        wire.extend_from_slice(
-            format!("{:x};chunk-signature={chunk_sig}\r\n", data.len()).as_bytes(),
-        );
-        wire.extend_from_slice(data);
-        wire.extend_from_slice(b"\r\n");
         wire.extend_from_slice(format!("0;chunk-signature={terminal_sig}\r\n\r\n").as_bytes());
         wire
     }
@@ -4370,11 +4406,15 @@ Connection: close\r\n\r\n",
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn streaming_upload_part_bad_checksum_aborts_session() {
+    #[test]
+    fn streaming_upload_part_bad_checksum_aborts_session() {
+        use storage::test_support::StorageClusterFailureTestSupport as _;
         let tmp = test_util::tempdir();
         let frontend = setup_frontend(tmp.path());
         let upload_id = create_test_bucket_and_upload(&frontend, "mybucket", "mykey");
+        let aborts = frontend.test_storage_cluster.test_fail_retained_stream_abort_with_contention_for_attempts(0);
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
         let (addr, _guard) = start_test_server(Arc::clone(&frontend)).await;
 
         let body = b"part-data";
@@ -4417,12 +4457,1229 @@ Connection: close\r\n\r\n",
             response.contains("<Code>BadDigest</Code>"),
             "expected BadDigest body, got: {response}"
         );
+        });
+        // Join Drop's blocking work before asserting no duplicate attempt.
+        drop(runtime);
+        assert_eq!(aborts.invocation_count(), 1);
         assert_eq!(
             storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster,)
                 .unwrap(),
             0,
             "streaming session leaked after UploadPart bad checksum"
         );
+    }
+
+    #[test]
+    fn streaming_upload_part_ingest_append_error_aborts_once() {
+        use storage::test_support::StorageClusterFailureTestSupport as _;
+        let tmp = test_util::tempdir();
+        let frontend = setup_frontend(tmp.path());
+        let upload_id = create_test_bucket_and_upload(&frontend, "mybucket", "mykey");
+        let cluster = &frontend.test_storage_cluster;
+        let aborts = cluster.test_fail_retained_stream_abort_with_contention_for_attempts(0);
+        let writes = storage::test_support::install_payload_shard_write_attempt_hook(
+            cluster,
+            Arc::new(|_| Err(storage::test_support::payload_shard_write_retryable_convergence_failure())),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (addr, _guard) = start_test_server(Arc::clone(&frontend)).await;
+            tokio::task::spawn_blocking(move || {
+                // Exactly one full segment takes the in-body ingest append,
+                // not the tail flush or terminal finalizer.
+                let body = vec![b'p'; crate::coordinator::INTERNAL_SEGMENT_SIZE];
+                let uri = format!("/mybucket/mykey?partNumber=1&uploadId={upload_id}");
+                let signed = sign_headers("PUT", &uri, &addr, &body, &[]);
+                let request = format!(
+                    "PUT {uri} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len(),
+                );
+                let response = send_raw_http_request(&addr, &request, &body);
+                assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                assert!(response.contains("<Code>SlowDown</Code>"), "{response}");
+            }).await.unwrap();
+        });
+        drop(runtime);
+        assert_eq!(writes.finish().count(), 1, "must reach the ingest shard write");
+        assert_eq!(aborts.invocation_count(), 1);
+        assert_eq!(storage::test_support::stream_upload_session_count(cluster).unwrap(), 0);
+    }
+
+    #[test]
+    fn streaming_upload_part_finalization_has_one_cleanup_owner() {
+        use base64::Engine as _;
+        use storage::test_support::StorageClusterFailureTestSupport as _;
+
+        for case in ["confirmed", "rejected", "recovery-owned", "owned-unwind"] {
+            let tmp = test_util::tempdir();
+            let mut frontend = setup_frontend(tmp.path());
+            let upload_id = create_test_bucket_and_upload_with_checksum(
+                &frontend, "mybucket", "mykey",
+                (case == "rejected").then(|| checksum::MultipartChecksumConfig::new(checksum::ChecksumAlgorithm::Crc32, None).unwrap()),
+            );
+            let cluster = Arc::clone(&frontend.test_storage_cluster);
+            let abort_calls = cluster.test_fail_retained_stream_abort_with_contention_for_attempts(0);
+            let invoked = Arc::new(std::sync::Mutex::new(None));
+            let observed = Arc::clone(&invoked);
+            let fail: TestPartFinalizeHandoff = Arc::new(move |ctx: &crate::http::StreamingPartContext| {
+                let mut observed = observed.lock().unwrap();
+                assert!(observed.replace(ctx.session_id().clone()).is_none());
+                drop(observed);
+                match case {
+                    "recovery-owned" => ServerError::SlowDown,
+                    "owned-unwind" => panic!("injected unwind after cleanup handoff"),
+                    _ => unreachable!(),
+                }
+            });
+            let (handoff, expected_status, expected_code, abort_count) = match case {
+                "confirmed" => (None, "200", None, 0),
+                "rejected" => (None, "400", Some("InvalidRequest"), 1),
+                "recovery-owned" => (
+                    Some(fail),
+                    "503",
+                    Some("SlowDown"),
+                    0,
+                ),
+                "owned-unwind" => (
+                    Some(fail),
+                    "500",
+                    Some("InternalError"),
+                    0,
+                ),
+                _ => unreachable!(),
+            };
+            Arc::get_mut(&mut frontend).unwrap().test_part_finalize_handoff = handoff;
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (addr, _guard) = start_test_server(Arc::clone(&frontend)).await;
+                tokio::task::spawn_blocking(move || {
+                    let body = b"staged UploadPart bytes";
+                    let uri = format!("/mybucket/mykey?partNumber=1&uploadId={upload_id}");
+                    // The body checksum is correct. The coordinator rejects the
+                    // mismatch with the algorithm selected for the MPU.
+                    let claim = base64::engine::general_purpose::STANDARD.encode(checksum::crc32c::checksum(body).to_be_bytes());
+                    let headers = [("x-amz-checksum-crc32c", claim.as_str())];
+                    let extra = if case == "rejected" { &headers[..] } else { &[] };
+                    let signed = sign_headers("PUT", &uri, &addr, body, extra);
+                    let checksum_header = if case == "rejected" { format!("x-amz-checksum-crc32c: {claim}\r\n") } else { String::new() };
+                    let request = format!(
+                        "PUT {uri} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{checksum_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len(),
+                    );
+                    let response = send_raw_http_request(&addr, &request, body);
+                    assert!(response.starts_with(&format!("HTTP/1.1 {expected_status}")), "{case}: {response}");
+                    if let Some(code) = expected_code {
+                        assert!(response.contains(&format!("<Code>{code}</Code>")), "{case}: {response}");
+                        if case == "rejected" {
+                            assert!(response.contains("checksum algorithm mismatch: upload configured with CRC32 but part sent CRC32C"), "{response}");
+                        }
+                    } else {
+                        assert!(response.to_ascii_lowercase().contains("\r\netag: "), "{response}");
+                        let uri = format!("/mybucket/mykey?uploadId={upload_id}");
+                        let signed = sign_headers("GET", &uri, &addr, b"", &[]);
+                        let request = format!(
+                            "GET {uri} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nConnection: close\r\n\r\n",
+                            signed.authorization, signed.amz_date, signed.amz_content_sha256,
+                        );
+                        let listed = send_raw_http_request(&addr, &request, b"");
+                        assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+                        assert!(listed.contains("<PartNumber>1</PartNumber>"), "{listed}");
+                    }
+                }).await.unwrap();
+            });
+            // Join detached blocking cleanup from request Drop before
+            // checking that it did not attempt the same cleanup again.
+            drop(runtime);
+            assert_eq!(abort_calls.invocation_count(), abort_count, "{case}");
+            let observed = invoked.lock().unwrap();
+            assert_eq!(observed.is_none(), matches!(case, "confirmed" | "rejected"));
+            let bucket = storage::BucketName::try_from("mybucket").unwrap();
+            let key = storage::ObjectKey::try_from("mykey").unwrap();
+            let sessions = storage::test_support::stream_upload_session_ids_for_object(&cluster, &bucket, &key).unwrap();
+            if matches!(case, "recovery-owned" | "owned-unwind") {
+                let session_id = observed.as_ref().unwrap();
+                assert_eq!(&sessions, std::slice::from_ref(session_id));
+                assert!(!cluster.test_capture_stream_upload_payload(&bucket, &key, session_id).unwrap().is_empty());
+            } else {
+                assert!(sessions.is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_preflight_stop_retains_parked_owner_after_request_drop() {
+        tokio::task::spawn_blocking(|| {
+            for stage in ["append", "eof", "body drop"] {
+                let tmp = test_util::tempdir();
+                let foreign_dir = test_util::tempdir();
+                let bucket = storage::BucketName::try_from("retained-stop-part").unwrap();
+                let key = storage::ObjectKey::try_from("key").unwrap();
+                let provider = test_managed_key_provider();
+                let encryption = server_core::sse::prepare_managed_encryption_write(&provider)
+                    .unwrap().encryption().clone();
+                let (cohort, upload) = storage::test_support::TestRetainedUploadPartCohort::start_with_upload(
+                    tmp.path(), &bucket, &key, storage::OwnerIdentity::from_principal(TEST_ACCESS_KEY), encryption,
+                ).unwrap();
+                let cohort = Arc::new(cohort);
+                let fixture = Arc::new(crate::http::TestRetainedPartFixture::new(&cohort));
+                let mut frontend = setup_frontend_with_storage_handle_and_key_provider(
+                    cohort.route_handle().clone(), provider,
+                );
+                Arc::get_mut(&mut frontend).unwrap().test_retained_upload_part_fixture =
+                    Some(Arc::clone(&fixture));
+                let foreign = setup_frontend(foreign_dir.path());
+                let uri = format!("/{bucket}/{key}?partNumber=1&uploadId={upload}");
+                let signed = sign_headers("PUT", &uri, "localhost", b"", &[]);
+                let request = make_s3req("PUT", &uri, &[
+                    ("host", "localhost"),
+                    ("authorization", &signed.authorization),
+                    ("x-amz-date", &signed.amz_date),
+                    ("x-amz-content-sha256", &signed.amz_content_sha256),
+                ]);
+                let ctx = frontend.prepare_streaming_part(
+                    &request, bucket.as_str(), key.as_str(), upload.as_str(), "1",
+                ).unwrap();
+                assert!(ctx.backend.legacy_cleanup().is_none());
+                let data = b"confirmed first segment";
+                frontend.streaming_append_part_segment(&ctx, 0, data).unwrap();
+                let session = ctx.session_id().clone();
+                let error = match stage {
+                    "append" => Some(foreign.streaming_append_part_segment(&ctx, 1, b"not staged").unwrap_err()),
+                    "eof" => Some(foreign.finalize_streaming_part(
+                        &ctx, checksum::crc64::checksum(data), data.len() as u64, &[], None,
+                    ).err().expect("crossed EOF admission must fail")),
+                    _ => None,
+                };
+                if let Some(error) = error {
+                    // A crossed route is a retryable-convergence failure at
+                    // the coordinator boundary, even though this stopped
+                    // fixture holder deliberately offers no retry authority.
+                    assert!(matches!(error, ServerError::SlowDown), "{stage}: {error:?}");
+                    assert_eq!(fixture.stopped.lock().unwrap().len(), 1, "{stage} must transfer before returning");
+                }
+                frontend.abort_streaming_part(&ctx);
+                drop(ctx);
+                let stopped = fixture.stopped.lock().unwrap();
+                let [owner] = stopped.as_slice() else { panic!("expected exactly one stopped owner"); };
+                assert_eq!(owner.next_segment(), (&session, 1));
+                drop(stopped);
+                drop(frontend);
+                Arc::try_unwrap(cohort).ok().expect("worker released fixture")
+                    .finish_with_stopped_part(&session, 1, data.len() as u64, checksum::crc64::checksum(data))
+                    .expect("exact stopped session must retain only its first append on every replica");
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stop_keeps_first_append() {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first = vec![b'a'; crate::coordinator::INTERNAL_SEGMENT_SIZE];
+        let tail = b"not published";
+        let first_crc = checksum::crc64::checksum(&first);
+        let mut total_crc = checksum::ChecksumHasher::new(checksum::ChecksumAlgorithm::Crc32c);
+        total_crc.update(&first);
+        total_crc.update(tail);
+        let raw = total_crc.finalize();
+
+        for fault in ["terminal signature", "checksum", "disconnect"] {
+            let tmp = test_util::tempdir();
+            let bucket = storage::BucketName::try_from("retained-signed-stop").unwrap();
+            let key = storage::ObjectKey::try_from("parked-segment").unwrap();
+            let provider = test_managed_key_provider();
+            let encryption = server_core::sse::prepare_managed_encryption_write(&provider)
+                .unwrap().encryption().clone();
+            let (cohort, upload) = storage::test_support::TestRetainedUploadPartCohort::start_with_upload(
+                tmp.path(), &bucket, &key, storage::OwnerIdentity::from_principal(TEST_ACCESS_KEY), encryption,
+            ).unwrap();
+            let cohort = Arc::new(cohort);
+            let fixture = Arc::new(crate::http::TestRetainedPartFixture::new(&cohort));
+            let mut frontend = setup_frontend_with_storage_handle_and_key_provider(
+                cohort.route_handle().clone(), provider,
+            );
+            Arc::get_mut(&mut frontend).unwrap().test_retained_upload_part_fixture =
+                Some(Arc::clone(&fixture));
+            let (addr, guard) = start_test_server(frontend).await;
+
+            let uri = format!("/{bucket}/{key}?partNumber=1&uploadId={upload}");
+            let length = first.len() + tail.len();
+            let mut claim = raw.bytes().to_vec();
+            if fault == "checksum" {
+                claim[0] ^= 1;
+            }
+            let checksum = base64::engine::general_purpose::STANDARD.encode(claim);
+            let signed = sign_streaming_headers(
+                "PUT", &uri, &addr, length, &[("x-amz-checksum-crc32c", &checksum)],
+            );
+            let mut wire = build_signed_chunked_chunks(&signed, &[&first, tail]);
+            if fault == "terminal signature" {
+                let end = wire.len() - 5;
+                assert!(wire[end].is_ascii_hexdigit());
+                wire[end] = if wire[end] == b'0' { b'1' } else { b'0' };
+            }
+            let first_line = wire.windows(2).position(|part| part == b"\r\n").unwrap();
+            let first_frame_end = first_line + 2 + first.len() + 2;
+            let request = format!(
+                "PUT {uri} HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: {}\r\n\
+                 x-amz-date: {}\r\n\
+                 x-amz-content-sha256: {}\r\n\
+                 content-encoding: aws-chunked\r\n\
+                 x-amz-decoded-content-length: {length}\r\n\
+                 x-amz-checksum-crc32c: {checksum}\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                signed.authorization, signed.amz_date, signed.amz_content_sha256, wire.len(),
+            );
+
+            let timeout = Duration::from_secs(15);
+            let mut socket = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            tokio::time::timeout(timeout, async {
+                socket.write_all(request.as_bytes()).await.unwrap();
+                socket.write_all(&wire[..first_frame_end]).await.unwrap();
+                // Do not send the failure until a worker has confirmed the
+                // first append and parked it. Network frame boundaries are
+                // unrelated to aws-chunked records and cannot prove this.
+                fixture.first_parked.notified().await;
+            }).await.unwrap_or_else(|_| panic!("{fault}: first append did not park"));
+            assert!(fixture.stopped.lock().unwrap().is_empty(), "{fault}");
+
+            if fault == "disconnect" {
+                drop(socket);
+            } else {
+                let mut response = Vec::new();
+                tokio::time::timeout(timeout, async {
+                    socket.write_all(&wire[first_frame_end..]).await.unwrap();
+                    socket.read_to_end(&mut response).await.unwrap();
+                }).await.unwrap_or_else(|_| panic!("{fault}: response did not complete"));
+                let response = std::str::from_utf8(&response).unwrap();
+                let (status, code) = if fault == "terminal signature" {
+                    ("HTTP/1.1 403", "<Code>SignatureDoesNotMatch</Code>")
+                } else {
+                    ("HTTP/1.1 400", "<Code>BadDigest</Code>")
+                };
+                assert!(response.starts_with(status), "{fault}: {response}");
+                assert!(response.contains(code), "{fault}: {response}");
+            }
+            tokio::time::timeout(timeout, fixture.stopped_ready.notified())
+                .await.unwrap_or_else(|_| panic!("{fault}: request did not stop with parked custody"));
+            let session = {
+                let stopped = fixture.stopped.lock().unwrap();
+                let [owner] = stopped.as_slice() else { panic!("{fault}: expected one stopped owner"); };
+                let (session, index) = owner.next_segment();
+                assert_eq!(index, 1, "{fault}: the tail must not append");
+                session.clone()
+            };
+            drop(guard);
+            let cohort = Arc::try_unwrap(cohort).ok().expect("body worker released the fixture");
+            let first_size = first.len() as u64;
+            tokio::task::spawn_blocking(move || {
+                cohort.finish_with_stopped_part(&session, 1, first_size, first_crc)
+            }).await.unwrap().unwrap_or_else(|error| panic!("{fault}: {error}"));
+        }
+    }
+
+    enum LostRetainedUploadPartReply {
+        Install,
+        Publication,
+        WitnessApply,
+        PrimaryApply,
+        CreationRelease,
+        Retirement,
+        FirstAppendAckExhausted,
+        FirstAppendInstall,
+        FirstAppendPublication,
+        FirstAppendWitnessApply,
+        FirstAppendPrimaryApply,
+        FirstAppendRetirement,
+        PartEofInstall,
+        PartEofPublication,
+        PartEofWitnessApply,
+        PartEofPrimaryApply,
+        PartEofRelease,
+        PartEofRetirement,
+        PartEofSectionRelease,
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_introduction_install_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(LostRetainedUploadPartReply::Install).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_introduction_publication_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(LostRetainedUploadPartReply::Publication).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_introduction_witness_apply_replies() {
+        assert_retained_upload_part_signed_socket_lost_reply(LostRetainedUploadPartReply::WitnessApply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_introduction_primary_apply_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::PrimaryApply,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_creation_release_replies() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::CreationRelease,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_introduction_retirement_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::Retirement,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_first_append_install_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::FirstAppendInstall,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_first_append_publication_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::FirstAppendPublication,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_first_append_witness_replies() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::FirstAppendWitnessApply,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_first_append_primary_apply_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::FirstAppendPrimaryApply,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_first_append_retirement_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::FirstAppendRetirement,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_eof_install_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::PartEofInstall,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_eof_publication_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::PartEofPublication,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_eof_witness_replies() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::PartEofWitnessApply,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_eof_primary_apply_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(
+            LostRetainedUploadPartReply::PartEofPrimaryApply,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_eof_release_replies() {
+        assert_retained_upload_part_signed_socket_lost_reply(LostRetainedUploadPartReply::PartEofRelease).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_eof_retirement_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(LostRetainedUploadPartReply::PartEofRetirement).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_succeeds_on_lost_eof_section_release_reply() {
+        assert_retained_upload_part_signed_socket_lost_reply(LostRetainedUploadPartReply::PartEofSectionRelease).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_when_first_append_ack_retries_exhaust() {
+        assert_retained_upload_part_signed_socket_lost_reply(LostRetainedUploadPartReply::FirstAppendAckExhausted).await;
+    }
+
+    async fn assert_retained_upload_part_signed_socket_lost_reply(
+        lost_reply: LostRetainedUploadPartReply,
+    ) {
+        const DATA: &[u8] = b"authenticated first segment";
+        let tmp = test_util::tempdir();
+        let bucket = storage::BucketName::try_from("retained-intro-reply-loss").unwrap();
+        let key = storage::ObjectKey::try_from("unconfirmed-session").unwrap();
+        let provider = test_managed_key_provider();
+        let encryption = server_core::sse::prepare_managed_encryption_write(&provider)
+            .unwrap()
+            .encryption()
+            .clone();
+        let (cohort, upload) = storage::test_support::TestRetainedUploadPartCohort::start_with_upload(
+            tmp.path(),
+            &bucket,
+            &key,
+            storage::OwnerIdentity::from_principal(TEST_ACCESS_KEY),
+            encryption,
+        )
+        .unwrap();
+        use LostRetainedUploadPartReply as Reply;
+        match lost_reply {
+            Reply::Install => cohort.lose_next_introduction_install_reply(),
+            Reply::Publication => cohort.lose_next_introduction_publication_marker_reply(),
+            Reply::WitnessApply => cohort.lose_introduction_witness_apply_replies(),
+            Reply::PrimaryApply => cohort.lose_introduction_primary_apply_reply(),
+            Reply::CreationRelease => cohort.lose_introduction_creation_release_replies(),
+            Reply::Retirement => cohort.lose_introduction_retirement_reply(),
+            Reply::FirstAppendAckExhausted => cohort.lose_first_append_ack_and_retry_replies(),
+            Reply::FirstAppendInstall => cohort.lose_first_append_install_reply(),
+            Reply::FirstAppendPublication => cohort.lose_first_append_publication_reply(),
+            Reply::FirstAppendWitnessApply => cohort.lose_first_append_witness_apply_replies(),
+            Reply::FirstAppendPrimaryApply => cohort.lose_first_append_primary_apply_reply(),
+            Reply::FirstAppendRetirement => cohort.lose_first_append_retirement_reply(),
+            Reply::PartEofInstall => cohort.lose_part_eof_install_reply(),
+            Reply::PartEofPublication => cohort.lose_part_eof_publication_reply(),
+            Reply::PartEofWitnessApply => cohort.lose_part_eof_witness_apply_replies(),
+            Reply::PartEofPrimaryApply => cohort.lose_part_eof_primary_apply_reply(),
+            Reply::PartEofRelease => cohort.lose_part_eof_release_replies(),
+            Reply::PartEofRetirement => cohort.lose_part_eof_retirement_reply(),
+            Reply::PartEofSectionRelease => cohort.lose_part_eof_section_release_reply(),
+        }
+        let cohort = Arc::new(cohort);
+        let fixture = Arc::new(crate::http::TestRetainedPartFixture::new(&cohort));
+        let mut frontend = setup_frontend_with_storage_handle_and_key_provider(
+            cohort.route_handle().clone(),
+            provider,
+        );
+        Arc::get_mut(&mut frontend).unwrap().test_retained_upload_part_fixture =
+            Some(Arc::clone(&fixture));
+        let (addr, guard) = start_test_server(frontend).await;
+
+        let expect_success = matches!(lost_reply, Reply::PartEofSectionRelease);
+        tokio::task::spawn_blocking(move || {
+            let uri = format!("/{bucket}/{key}?partNumber=1&uploadId={upload}");
+            let data = DATA;
+            let signed = sign_streaming_headers("PUT", &uri, &addr, data.len(), &[]);
+            let wire = build_signed_chunked_chunks(&signed, &[data]);
+            let request = format!(
+                "PUT {uri} HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: {}\r\n\
+                 x-amz-date: {}\r\n\
+                 x-amz-content-sha256: {}\r\n\
+                 content-encoding: aws-chunked\r\n\
+                 x-amz-decoded-content-length: {}\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                signed.authorization, signed.amz_date, signed.amz_content_sha256, data.len(), wire.len(),
+            );
+            let response = send_raw_http_request(&addr, &request, &wire);
+            if expect_success {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                let header = |name: &str| {
+                    response.lines().filter_map(|line| line.split_once(':'))
+                        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.trim()))
+                };
+                let crc = checksum::crc64::checksum(data);
+                assert_eq!(header("etag"), Some(server_core::etag::format_etag(crc).as_str()));
+                assert_eq!(header("x-amz-server-side-encryption"), Some("AES256"));
+            } else {
+                // The assertion adapter's error mapping is fixture-only.
+                assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+                assert!(response.contains("<Code>InternalError</Code>"), "{response}");
+            }
+        })
+        .await
+        .unwrap();
+        // No uncertain introduction or first append may reach the parked/abort path.
+        assert!(fixture.stopped.lock().unwrap().is_empty());
+        drop(guard);
+        let cohort = Arc::try_unwrap(cohort)
+            .ok()
+            .expect("body worker released the fixture");
+        tokio::task::spawn_blocking(move || match lost_reply {
+            Reply::Install => cohort.finish_with_unconfirmed_introduction(1),
+            Reply::Publication => cohort.finish_with_unconfirmed_introduction_publication(1),
+            Reply::WitnessApply => cohort.finish_with_unconfirmed_introduction_witness_apply(1),
+            Reply::PrimaryApply => cohort.finish_with_unconfirmed_introduction_primary_apply(1),
+            Reply::CreationRelease => cohort.finish_with_unconfirmed_introduction_creation_release(1),
+            Reply::Retirement => cohort.finish_with_unconfirmed_introduction_retirement(1),
+            Reply::FirstAppendAckExhausted => cohort.finish_with_exhausted_first_append_ack(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::FirstAppendInstall => cohort.finish_with_unconfirmed_first_append(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::FirstAppendPublication => cohort.finish_with_unconfirmed_first_append_publication(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::FirstAppendWitnessApply => cohort.finish_with_unconfirmed_first_append_witness_apply(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::FirstAppendPrimaryApply => cohort.finish_with_unconfirmed_first_append_primary_apply(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::FirstAppendRetirement => cohort.finish_with_unconfirmed_first_append_retirement(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::PartEofInstall => cohort.finish_with_unconfirmed_part_eof_install(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::PartEofPublication => cohort.finish_with_unconfirmed_part_eof_publication(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::PartEofWitnessApply => cohort.finish_with_unconfirmed_part_eof_witness_apply(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::PartEofPrimaryApply => cohort.finish_with_unconfirmed_part_eof_primary_apply(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::PartEofRelease => cohort.finish_with_unconfirmed_part_eof_release(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::PartEofRetirement => cohort.finish_with_unconfirmed_part_eof_retirement(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+            Reply::PartEofSectionRelease => cohort.finish_with_lost_part_eof_section_release_reply(
+                1, DATA.len() as u64, checksum::crc64::checksum(DATA),
+            ),
+        })
+        .await
+        .unwrap()
+        .expect("exact retained custody at the lost reply");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_publishes_two_segments() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_retries_first_append_ack_without_rewriting_shards() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::Recoverable(0)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_retries_tail_ack_without_replaying_first_append() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::Recoverable(1)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_when_tail_ack_retries_exhaust() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::ExhaustedTail).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_tail_install_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::TailInstallReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_tail_publication_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::TailPublicationReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_tail_witness_replies() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::TailWitnessReplies).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_tail_primary_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::TailPrimaryReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_tail_retirement_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::TailRetirementReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_two_segment_eof_install_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::EofInstallReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_two_segment_eof_publication_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::EofPublicationReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_two_segment_eof_witness_replies() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::EofWitnessReplies).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_two_segment_eof_primary_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::EofPrimaryReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_two_segment_eof_release_replies() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::EofReleaseReplies).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_stops_on_lost_two_segment_eof_retirement_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::EofRetirementReply).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_succeeds_on_lost_two_segment_eof_section_release_reply() {
+        assert_retained_upload_part_signed_two_segments(TwoSegmentAckFault::EofSectionReleaseReply).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum TwoSegmentAckFault {
+        None,
+        Recoverable(usize),
+        ExhaustedTail,
+        TailInstallReply,
+        TailPublicationReply,
+        TailWitnessReplies,
+        TailPrimaryReply,
+        TailRetirementReply,
+        EofInstallReply,
+        EofPublicationReply,
+        EofWitnessReplies,
+        EofPrimaryReply,
+        EofReleaseReplies,
+        EofRetirementReply,
+        EofSectionReleaseReply,
+    }
+
+    async fn assert_retained_upload_part_signed_two_segments(fault: TwoSegmentAckFault) {
+        use base64::Engine;
+
+        let tmp = test_util::tempdir();
+        let bucket = storage::BucketName::try_from("retained-signed-part").unwrap();
+        let key = storage::ObjectKey::try_from("two-segments").unwrap();
+        let provider = test_managed_key_provider();
+        let encryption = server_core::sse::prepare_managed_encryption_write(&provider)
+            .unwrap().encryption().clone();
+        let (cohort, upload) = storage::test_support::TestRetainedUploadPartCohort::start_with_upload(
+            tmp.path(), &bucket, &key, storage::OwnerIdentity::from_principal(TEST_ACCESS_KEY), encryption,
+        ).unwrap();
+        match fault {
+            TwoSegmentAckFault::None => {}
+            TwoSegmentAckFault::Recoverable(segment_index) => cohort.lose_append_ack_reply(segment_index),
+            TwoSegmentAckFault::ExhaustedTail => cohort.lose_tail_append_ack_and_retry_replies(),
+            TwoSegmentAckFault::TailInstallReply => cohort.lose_tail_append_install_reply(),
+            TwoSegmentAckFault::TailPublicationReply => cohort.lose_tail_append_publication_reply(),
+            TwoSegmentAckFault::TailWitnessReplies => cohort.lose_tail_append_witness_apply_replies(),
+            TwoSegmentAckFault::TailPrimaryReply => cohort.lose_tail_append_primary_apply_reply(),
+            TwoSegmentAckFault::TailRetirementReply => cohort.lose_tail_append_retirement_reply(),
+            TwoSegmentAckFault::EofInstallReply => cohort.lose_part_eof_install_reply(),
+            TwoSegmentAckFault::EofPublicationReply => cohort.lose_two_segment_eof_publication_reply(),
+            TwoSegmentAckFault::EofWitnessReplies => cohort.lose_two_segment_eof_witness_apply_replies(),
+            TwoSegmentAckFault::EofPrimaryReply => cohort.lose_two_segment_eof_primary_apply_reply(),
+            TwoSegmentAckFault::EofReleaseReplies => cohort.lose_part_eof_release_replies(),
+            TwoSegmentAckFault::EofRetirementReply => cohort.lose_two_segment_eof_retirement_reply(),
+            TwoSegmentAckFault::EofSectionReleaseReply => cohort.lose_two_segment_eof_section_release_reply(),
+        }
+        let cohort = Arc::new(cohort);
+        let mut frontend = setup_frontend_with_storage_handle_and_key_provider(
+            cohort.route_handle().clone(), provider,
+        );
+        let fixture = Arc::new(crate::http::TestRetainedPartFixture::new(&cohort));
+        Arc::get_mut(&mut frontend).unwrap().test_retained_upload_part_fixture =
+            Some(Arc::clone(&fixture));
+        let (addr, guard) = start_test_server(frontend).await;
+
+        let segment_size = crate::coordinator::INTERNAL_SEGMENT_SIZE;
+        let tail = b"second encrypted segment";
+        let mut data = vec![b'a'; segment_size];
+        let first_crc = checksum::crc64::checksum(&data);
+        data.extend_from_slice(tail);
+        let crc = checksum::crc64::checksum(&data);
+        tokio::task::spawn_blocking(move || {
+            let uri = format!("/{bucket}/{key}?partNumber=1&uploadId={upload}");
+            let raw = checksum::compute_checksum(checksum::ChecksumAlgorithm::Crc32c, &data);
+            let checksum = base64::engine::general_purpose::STANDARD.encode(raw.bytes());
+            let signed = sign_streaming_headers(
+                "PUT", &uri, &addr, data.len(), &[("x-amz-checksum-crc32c", &checksum)],
+            );
+            let (first, tail) = data.split_at(segment_size);
+            let wire = build_signed_chunked_chunks(&signed, &[first, tail]);
+            let request = format!(
+                "PUT {uri} HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: {}\r\n\
+                 x-amz-date: {}\r\n\
+                 x-amz-content-sha256: {}\r\n\
+                 content-encoding: aws-chunked\r\n\
+                 x-amz-decoded-content-length: {}\r\n\
+                 x-amz-checksum-crc32c: {checksum}\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                signed.authorization, signed.amz_date, signed.amz_content_sha256, data.len(), wire.len(),
+            );
+            let response = send_raw_http_request(&addr, &request, &wire);
+            if !matches!(fault, TwoSegmentAckFault::None | TwoSegmentAckFault::Recoverable(_) | TwoSegmentAckFault::EofSectionReleaseReply) {
+                assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+                assert!(response.contains("<Code>InternalError</Code>"), "{response}");
+                return;
+            }
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let header = |name: &str| {
+                response.lines().filter_map(|line| line.split_once(':'))
+                    .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.trim()))
+            };
+            assert_eq!(header("etag"), Some(server_core::etag::format_etag(crc).as_str()));
+            assert_eq!(header("x-amz-checksum-crc32c"), Some(checksum.as_str()));
+            assert_eq!(header("x-amz-server-side-encryption"), Some("AES256"));
+        }).await.unwrap();
+        assert!(fixture.stopped.lock().unwrap().is_empty());
+        drop(guard);
+        let cohort = Arc::try_unwrap(cohort).ok().expect("body worker released the fixture");
+        tokio::task::spawn_blocking(move || {
+            let sizes = [segment_size as u64, tail.len() as u64];
+            match fault {
+                TwoSegmentAckFault::None => cohort.finish_with_streamed_part(1, &sizes, crc),
+                TwoSegmentAckFault::Recoverable(segment_index) => cohort.finish_after_append_ack_retry(1, sizes, crc, segment_index),
+                TwoSegmentAckFault::ExhaustedTail => cohort.finish_with_exhausted_tail_ack(
+                    1, (sizes[0], first_crc),
+                    (sizes[1], checksum::crc64::checksum(tail)),
+                ),
+                TwoSegmentAckFault::TailInstallReply => cohort.finish_with_unconfirmed_tail_install(
+                    1, (sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail)),
+                ),
+                TwoSegmentAckFault::TailPublicationReply => cohort.finish_with_unconfirmed_tail_publication(
+                    1, (sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail)),
+                ),
+                TwoSegmentAckFault::TailWitnessReplies => cohort.finish_with_unconfirmed_tail_witness_apply(
+                    1, (sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail)),
+                ),
+                TwoSegmentAckFault::TailPrimaryReply => cohort.finish_with_unconfirmed_tail_primary_apply(
+                    1, (sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail)),
+                ),
+                TwoSegmentAckFault::TailRetirementReply => cohort.finish_with_unconfirmed_tail_retirement(
+                    1, (sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail)),
+                ),
+                TwoSegmentAckFault::EofInstallReply => cohort.finish_with_unconfirmed_two_segment_eof_install(
+                    1, [(sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail))],
+                ),
+                TwoSegmentAckFault::EofPublicationReply => cohort.finish_with_unconfirmed_two_segment_eof_publication(
+                    1, [(sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail))],
+                ),
+                TwoSegmentAckFault::EofWitnessReplies => cohort.finish_with_unconfirmed_two_segment_eof_witness_apply(
+                    1, [(sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail))],
+                ),
+                TwoSegmentAckFault::EofPrimaryReply => cohort.finish_with_unconfirmed_two_segment_eof_primary_apply(
+                    1, [(sizes[0], first_crc), (sizes[1], checksum::crc64::checksum(tail))],
+                ),
+                TwoSegmentAckFault::EofReleaseReplies => cohort.finish_with_unconfirmed_two_segment_eof_release(1, sizes, crc),
+                TwoSegmentAckFault::EofRetirementReply => cohort.finish_with_unconfirmed_two_segment_eof_retirement(1, sizes, crc),
+                TwoSegmentAckFault::EofSectionReleaseReply => cohort.finish_with_lost_eof_section_release_reply(1, &sizes, crc),
+            }
+        })
+        .await
+        .unwrap()
+        .expect("every replica retained the expected UploadPart state");
+    }
+
+    #[derive(Clone, Copy)]
+    enum RetainedSseCustomerCase {
+        Valid,
+        WrongKey,
+        MissingHeaders,
+        InsecureTransport,
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_tls_publishes_sse_c() {
+        assert_retained_upload_part_signed_sse_c(RetainedSseCustomerCase::Valid).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_tls_rejects_wrong_sse_c_before_introduction() {
+        assert_retained_upload_part_signed_sse_c(RetainedSseCustomerCase::WrongKey).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_tls_requires_sse_c_headers_before_introduction() {
+        assert_retained_upload_part_signed_sse_c(RetainedSseCustomerCase::MissingHeaders).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_plaintext_rejects_sse_c_before_introduction() {
+        assert_retained_upload_part_signed_sse_c(RetainedSseCustomerCase::InsecureTransport).await;
+    }
+
+    async fn assert_retained_upload_part_signed_sse_c(case: RetainedSseCustomerCase) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use server_core::sse::{
+            prepare_sse_customer_write, SseCustomerRequest, SseCustomerValidatorConfig,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::{
+            pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
+            ClientConfig, RootCertStore, ServerConfig,
+        };
+
+        // Use the repository's localhost CA on the client, with normal TLS peer verification.
+        let provider = tls_provider::configured_provider();
+        let cert = CertificateDer::from_pem_slice(include_bytes!(
+            "../../../../s3-tests/testdata/localhost-cert.pem"
+        )).unwrap();
+        let private_key = PrivateKeyDer::from_pem_slice(include_bytes!(
+            "../../../../s3-tests/testdata/localhost-key.pem"
+        )).unwrap();
+        let ca = CertificateDer::from_pem_slice(include_bytes!(
+            "../../../../s3-tests/testdata/ca-cert.pem"
+        )).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca).unwrap();
+        let client = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions().unwrap()
+            .with_root_certificates(roots).with_no_client_auth();
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth().with_single_cert(vec![cert], private_key).unwrap();
+
+        let tmp = test_util::tempdir();
+        let bucket = storage::BucketName::try_from("retained-tls-sse-c").unwrap();
+        let key = storage::ObjectKey::try_from("customer-key-part").unwrap();
+        let customer_key = [42; 32];
+        let validator = SseCustomerValidatorConfig::from_base64(1, &STANDARD.encode([9; 32])).unwrap();
+        let customer = SseCustomerRequest::new(
+            customer_key, STANDARD.encode(argmin_crypto::digest::md5(&customer_key).as_ref()),
+        );
+        let encryption = prepare_sse_customer_write(&validator, &customer).unwrap().encryption().clone();
+        let (cohort, upload) = storage::test_support::TestRetainedUploadPartCohort::start_with_upload(
+            tmp.path(), &bucket, &key, storage::OwnerIdentity::from_principal(TEST_ACCESS_KEY), encryption,
+        ).unwrap();
+        let cohort = Arc::new(cohort);
+        let fixture = Arc::new(crate::http::TestRetainedPartFixture::new(&cohort));
+        let mut frontend = test_frontend_with_encryption(
+            cohort.route_handle().clone(), test_managed_key_provider(), Some(validator),
+        );
+        frontend.test_retained_upload_part_fixture = Some(Arc::clone(&fixture));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("localhost:{}", addr.port());
+        let insecure = matches!(case, RetainedSseCustomerCase::InsecureTransport);
+        let guard = ServerGuard(if insecure {
+            tokio::spawn(serve(listener, vec![frontend], 8, 8, ServeConfig::default()))
+        } else {
+            tokio::spawn(serve_tls(
+                listener, TlsAcceptor::from(Arc::new(server)), vec![frontend],
+                8, 8, ServeConfig::default(),
+            ))
+        });
+
+        const DATA: &[u8] = b"retained customer-encrypted part";
+        let sent_key = if matches!(case, RetainedSseCustomerCase::WrongKey) { [43; 32] } else { customer_key };
+        let key_b64 = STANDARD.encode(sent_key);
+        let key_md5 = STANDARD.encode(argmin_crypto::digest::md5(&sent_key).as_ref());
+        let customer_headers = [
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key", key_b64.as_str()),
+            ("x-amz-server-side-encryption-customer-key-md5", key_md5.as_str()),
+        ];
+        let sent_headers = if matches!(case, RetainedSseCustomerCase::MissingHeaders) {
+            &[][..]
+        } else {
+            &customer_headers[..]
+        };
+        let uri = format!("/{bucket}/{key}?partNumber=1&uploadId={upload}");
+        let signed = sign_streaming_headers("PUT", &uri, &host, DATA.len(), sent_headers);
+        let wire = build_signed_chunked_chunks(&signed, &[DATA]);
+        let mut request = format!(
+            "PUT {uri} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {}\r\n\
+             x-amz-date: {}\r\nx-amz-content-sha256: {}\r\n\
+             content-encoding: aws-chunked\r\nx-amz-decoded-content-length: {}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256,
+            DATA.len(), wire.len(),
+        );
+        for (name, value) in sent_headers {
+            use std::fmt::Write as _;
+            write!(request, "{name}: {value}\r\n").unwrap();
+        }
+        request.push_str("\r\n");
+        async fn exchange(
+            stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+            request: &[u8],
+            wire: &[u8],
+        ) -> String {
+            stream.write_all(request).await.unwrap();
+            stream.write_all(wire).await.unwrap();
+            let mut received = Vec::new();
+            loop {
+                assert_ne!(stream.read_buf(&mut received).await.unwrap(), 0, "incomplete SSE-C response");
+                if let Some((headers, _)) = String::from_utf8_lossy(&received).split_once("\r\n\r\n") {
+                    if response_body_complete(&received, headers.len(), headers) {
+                        return String::from_utf8(received).unwrap();
+                    }
+                }
+            }
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            if insecure {
+                exchange(&mut socket, request.as_bytes(), &wire).await
+            } else {
+                let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+                    .connect(ServerName::try_from("localhost").unwrap(), socket).await.unwrap();
+                exchange(&mut tls, request.as_bytes(), &wire).await
+            }
+        }).await.expect("signed SSE-C UploadPart timed out");
+        let crc = checksum::crc64::checksum(DATA);
+        let published = matches!(case, RetainedSseCustomerCase::Valid);
+        if published {
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            let header = |name: &str| reply.lines().filter_map(|line| line.split_once(':'))
+                .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.trim()));
+            assert_eq!(header("etag"), Some(server_core::etag::format_etag(crc).as_str()));
+            assert_eq!(header(customer_headers[0].0), Some("AES256"));
+            assert_eq!(header(customer_headers[2].0), Some(key_md5.as_str()));
+            assert_eq!(header(customer_headers[1].0), None);
+            assert_eq!(header("x-amz-server-side-encryption"), None);
+        } else {
+            let (code, message) = match case {
+                RetainedSseCustomerCase::WrongKey => ("InvalidRequest", "encryption parameters did not match"),
+                RetainedSseCustomerCase::MissingHeaders => ("InvalidRequest", "SSE-C headers are required for this multipart upload"),
+                RetainedSseCustomerCase::InsecureTransport => ("InvalidArgument", "must be made over a secure connection"),
+                RetainedSseCustomerCase::Valid => unreachable!(),
+            };
+            assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+            assert!(reply.contains(&format!("<Code>{code}</Code>")), "{reply}");
+            assert!(reply.contains(message), "{reply}");
+        }
+        assert!(fixture.stopped.lock().unwrap().is_empty());
+        drop(guard);
+        let cohort = Arc::try_unwrap(cohort).ok().expect("SSE-C request finished using the cohort");
+        tokio::task::spawn_blocking(move || {
+            if published {
+                cohort.finish_with_streamed_part(1, &[DATA.len() as u64], crc)
+            } else {
+                cohort.finish_without_stream_work()
+            }
+        }).await.unwrap().unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum RetainedEmptyPartCase {
+        Valid,
+        BadSignature,
+        BadChecksum,
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_publishes_empty_part_without_shards() {
+        assert_retained_upload_part_signed_empty(RetainedEmptyPartCase::Valid).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_rejects_bad_empty_terminal_signature() {
+        assert_retained_upload_part_signed_empty(RetainedEmptyPartCase::BadSignature).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_signed_socket_rejects_bad_empty_checksum_before_introduction() {
+        assert_retained_upload_part_signed_empty(RetainedEmptyPartCase::BadChecksum).await;
+    }
+
+    async fn assert_retained_upload_part_signed_empty(case: RetainedEmptyPartCase) {
+        use base64::Engine;
+
+        let tmp = test_util::tempdir();
+        let bucket = storage::BucketName::try_from("retained-empty-part").unwrap();
+        let key = storage::ObjectKey::try_from("authenticated-empty-eof").unwrap();
+        let provider = test_managed_key_provider();
+        let encryption = server_core::sse::prepare_managed_encryption_write(&provider)
+            .unwrap().encryption().clone();
+        let checksum_config = checksum::MultipartChecksumConfig::new(checksum::ChecksumAlgorithm::Crc32c, None).unwrap();
+        let (cohort, upload) = storage::test_support::TestRetainedUploadPartCohort::start_with_checksummed_upload(
+            tmp.path(), &bucket, &key, storage::OwnerIdentity::from_principal(TEST_ACCESS_KEY), encryption, checksum_config,
+        ).unwrap();
+        let cohort = Arc::new(cohort);
+        let fixture = Arc::new(crate::http::TestRetainedPartFixture::new(&cohort));
+        let mut frontend = setup_frontend_with_storage_handle_and_key_provider(
+            cohort.route_handle().clone(), provider,
+        );
+        Arc::get_mut(&mut frontend).unwrap().test_retained_upload_part_fixture = Some(Arc::clone(&fixture));
+        let (addr, guard) = start_test_server(frontend).await;
+
+        tokio::task::spawn_blocking(move || {
+            let uri = format!("/{bucket}/{key}?partNumber=1&uploadId={upload}");
+            let raw = checksum::compute_checksum(checksum::ChecksumAlgorithm::Crc32c, &[]);
+            let checksum = if matches!(case, RetainedEmptyPartCase::BadChecksum) {
+                // A valid four-byte CRC32C claim, with one bit changed before signing.
+                base64::engine::general_purpose::STANDARD.encode(1_u32.to_be_bytes())
+            } else {
+                base64::engine::general_purpose::STANDARD.encode(raw.bytes())
+            };
+            let signed = sign_streaming_headers("PUT", &uri, &addr, 0, &[("x-amz-checksum-crc32c", &checksum)]);
+            let mut wire = build_signed_chunked_chunks(&signed, &[]);
+            if matches!(case, RetainedEmptyPartCase::BadSignature) {
+                let last_hex = wire.len() - 5;
+                wire[last_hex] = if wire[last_hex] == b'0' { b'1' } else { b'0' };
+            }
+            let request = format!(
+                "PUT {uri} HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: {}\r\n\
+                 x-amz-date: {}\r\n\
+                 x-amz-content-sha256: {}\r\n\
+                 content-encoding: aws-chunked\r\n\
+                 x-amz-decoded-content-length: 0\r\n\
+                 x-amz-checksum-crc32c: {checksum}\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                signed.authorization, signed.amz_date, signed.amz_content_sha256, wire.len(),
+            );
+            let response = send_raw_http_request(&addr, &request, &wire);
+            match case {
+                RetainedEmptyPartCase::Valid => {
+                    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                    let header = |name: &str| {
+                        response.lines().filter_map(|line| line.split_once(':'))
+                            .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.trim()))
+                    };
+                    let crc = checksum::crc64::checksum(&[]);
+                    assert_eq!(header("etag"), Some(server_core::etag::format_etag(crc).as_str()));
+                    assert_eq!(header("x-amz-checksum-crc32c"), Some(checksum.as_str()));
+                    assert_eq!(header("x-amz-server-side-encryption"), Some("AES256"));
+                }
+                RetainedEmptyPartCase::BadSignature => {
+                    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+                    assert!(response.contains("<Code>SignatureDoesNotMatch</Code>"), "{response}");
+                }
+                RetainedEmptyPartCase::BadChecksum => {
+                    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+                    assert!(response.contains("<Code>BadDigest</Code>"), "{response}");
+                    assert!(response.contains("CRC32C you specified did not match"), "{response}");
+                }
+            }
+        }).await.unwrap();
+        assert!(fixture.stopped.lock().unwrap().is_empty());
+        drop(guard);
+        let cohort = Arc::try_unwrap(cohort).ok().expect("body worker released the fixture");
+        tokio::task::spawn_blocking(move || {
+            if matches!(case, RetainedEmptyPartCase::Valid) {
+                cohort.finish_with_empty_crc32c_part(1)
+            } else {
+                cohort.finish_without_stream_work()
+            }
+        }).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_upload_part_fixture_enforces_signed_request_subject() {
+        let tmp = test_util::tempdir();
+        let bucket = storage::BucketName::try_from("retained-http-part").unwrap();
+        let key = storage::ObjectKey::try_from("seeded-key").unwrap();
+        let provider = test_managed_key_provider();
+        let encryption = server_core::sse::prepare_managed_encryption_write(&provider)
+            .unwrap()
+            .encryption()
+            .clone();
+        let (cohort, upload) = storage::test_support::TestRetainedUploadPartCohort::start_with_upload(
+            tmp.path(),
+            &bucket,
+            &key,
+            storage::OwnerIdentity::from_principal(TEST_ACCESS_KEY),
+            encryption,
+        )
+        .unwrap();
+        let frontend = setup_frontend_with_storage_handle_and_key_provider(
+            cohort.route_handle().clone(),
+            provider,
+        );
+        let (addr, guard) = start_test_server(frontend).await;
+
+        tokio::task::spawn_blocking(move || {
+            let send = |method: &str, uri: &str, signed_uri: &str| {
+                let signed = sign_headers(method, signed_uri, &addr, &[], &[]);
+                let request = format!(
+                    "{method} {uri} HTTP/1.1\r\n\
+                     Host: {addr}\r\n\
+                     Authorization: {}\r\n\
+                     x-amz-date: {}\r\n\
+                     x-amz-content-sha256: {}\r\n\
+                     Content-Length: 0\r\n\
+                     Connection: close\r\n\r\n",
+                    signed.authorization, signed.amz_date, signed.amz_content_sha256
+                );
+                send_raw_http_request(&addr, &request, &[])
+            };
+
+            let key = key.as_str();
+            let upload_xml = format!("<UploadId>{upload}</UploadId>");
+            let matching_list_uri = format!("/{bucket}/{key}?uploadId={upload}");
+            let crossed_list_uri = format!("/{bucket}/different-key?uploadId={upload}");
+            let bad_signature = send("GET", &matching_list_uri, &crossed_list_uri);
+            assert!(bad_signature.starts_with("HTTP/1.1 403"), "{bad_signature}");
+            assert!(bad_signature.contains("<Code>SignatureDoesNotMatch</Code>"), "{bad_signature}");
+
+            let crossed = send("GET", &crossed_list_uri, &crossed_list_uri);
+            assert!(crossed.starts_with("HTTP/1.1 404"), "{crossed}");
+            assert!(crossed.contains("<Code>NoSuchUpload</Code>"), "{crossed}");
+            assert!(crossed.contains(&upload_xml), "{crossed}");
+
+            // The routed streaming UploadPart preflight must also reach the
+            // exact subject before it parses partNumber or starts a session.
+            for (target, expected_status, expected_code, expected_subject) in [
+                (key, "HTTP/1.1 400", "<Code>InvalidArgument</Code>", "<ArgumentName>partNumber</ArgumentName>"),
+                ("different-key", "HTTP/1.1 404", "<Code>NoSuchUpload</Code>", upload_xml.as_str()),
+            ] {
+                let uri = format!("/{bucket}/{target}?uploadId={upload}&partNumber=0");
+                let response = send("PUT", &uri, &uri);
+                assert!(response.starts_with(expected_status), "{response}");
+                assert!(response.contains(expected_code), "{response}");
+                assert!(response.contains(expected_subject), "{response}");
+            }
+
+            let matching = send("GET", &matching_list_uri, &matching_list_uri);
+            assert!(matching.starts_with("HTTP/1.1 200"), "{matching}");
+            assert!(matching.contains("<ListPartsResult"), "{matching}");
+            assert!(matching.contains(&upload_xml), "{matching}");
+            assert!(matching.contains(&format!("<Key>{key}</Key>")), "{matching}");
+            assert!(!matching.contains("<Part>"), "{matching}");
+        })
+        .await
+        .unwrap();
+        // Requests and their blocking workers have finished; stop accepting
+        // HTTP work before joining the storage fixture's listeners.
+        drop(guard);
+        tokio::task::spawn_blocking(move || cohort.finish_without_stream_work())
+            .await
+            .unwrap()
+            .expect("invalid signed PUTs must leave no session or pending command on any member");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5058,7 +6315,70 @@ Connection: close\r\n\r\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn streaming_put_abort_guard_cleans_session_created_after_request_drop() {
+    async fn streaming_put_promotes_only_after_one_full_segment() {
+        use storage::test_support::StorageClusterSchedulingTestSupport as _;
+        let tmp = test_util::tempdir();
+        let frontend = setup_frontend(tmp.path());
+        create_test_bucket(&frontend, "mybucket");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&starts);
+        let _hook = frontend.test_storage_cluster.test_install_before_stream_put_create_pending_install_hook(
+            Arc::new(move || { observed.fetch_add(1, Ordering::SeqCst); }),
+        );
+        let (addr, _guard) = start_test_server(frontend).await;
+        tokio::task::spawn_blocking(move || {
+            for (key, extra) in [("one-shot", 0), ("promoted", 1)] {
+                let uri = format!("/mybucket/{key}");
+                let body = vec![b'x'; crate::coordinator::INTERNAL_SEGMENT_SIZE + extra];
+                let signed = sign_headers("PUT", &uri, &addr, &body, &[]);
+                let request = format!(
+                    "PUT {uri} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len(),
+                );
+                let response = send_raw_http_request(&addr, &request, &body);
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert_eq!(starts.load(Ordering::SeqCst), extra, "{key}");
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streaming_put_first_append_failure_cleans_confirmed_promotion() {
+        let tmp = test_util::tempdir();
+        let frontend = setup_frontend(tmp.path());
+        create_test_bucket(&frontend, "mybucket");
+        let cluster = Arc::clone(&frontend.test_storage_cluster);
+        let writes = storage::test_support::install_payload_shard_write_attempt_hook(
+            &cluster,
+            Arc::new(|attempt| {
+                if attempt == 1 {
+                    Ok(())
+                } else {
+                    Err(storage::test_support::payload_shard_write_retryable_convergence_failure())
+                }
+            }),
+        );
+        let (addr, _guard) = start_test_server(frontend).await;
+        tokio::task::spawn_blocking(move || {
+            let body = vec![b'x'; crate::coordinator::INTERNAL_SEGMENT_SIZE + 1];
+            let signed = sign_headers("PUT", "/mybucket/first-append", &addr, &body, &[]);
+            let request = format!(
+                "PUT /mybucket/first-append HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len(),
+            );
+            let response = send_raw_http_request(&addr, &request, &body);
+            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+            assert!(response.contains("<Code>SlowDown</Code>"), "{response}");
+            assert_signed_head_not_found(&addr, "mybucket", "first-append");
+        }).await.unwrap();
+        let writes = writes.finish();
+        assert_eq!(writes.count(), 2, "must fail after staging the first shard");
+        assert!(writes.all_absent().unwrap());
+        assert_eq!(storage::test_support::stream_upload_session_count(&cluster).unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streaming_put_promotion_cancellation_cleans_session_without_appending() {
         let tmp = test_util::tempdir();
         let frontend = setup_frontend(tmp.path());
         create_test_bucket(&frontend, "mybucket");
@@ -5092,27 +6412,155 @@ Connection: close\r\n\r\n",
             endpoint_kind: EndpointKind::S3Only,
         });
 
+        use storage::test_support::StorageClusterSchedulingTestSupport as _;
+        const PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
         let guard = StreamingAbortGuard::new(&state);
         let worker_guard = Arc::clone(&guard);
-        let worker_frontend = Arc::clone(&frontend);
+        let worker_state = Arc::clone(&state);
         let worker_ctx = Arc::clone(&ctx);
-        let join = tokio::task::spawn_blocking(move || {
-            let session_id = worker_frontend
-                .start_streaming_put_session(&worker_ctx)
-                .unwrap();
-            worker_guard.arm_put(&worker_ctx, &session_id);
-            session_id
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+        let paused = Mutex::new(Some((entered_tx, resume_rx)));
+        let pause = frontend.test_storage_cluster.test_install_before_stream_put_create_pending_install_hook(
+            Arc::new(move || {
+                if let Some((entered, resume)) = lock_mutex_unpoisoned(&paused).take() {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(PROGRESS_TIMEOUT).unwrap();
+                }
+            }),
+        );
+        let writes = storage::test_support::install_payload_shard_write_attempt_hook(
+            &frontend.test_storage_cluster,
+            Arc::new(|_| Ok(())),
+        );
+        let join = tokio::spawn(async move {
+            let mut flush_data = PooledSegmentBuffer::new(&worker_state);
+            flush_data.extend_from_slice(&body[..crate::coordinator::INTERNAL_SEGMENT_SIZE]);
+            append_streaming_put_buffer(
+                &worker_state,
+                &worker_ctx,
+                &mut StreamingPutAppendState {
+                    session_id: &mut None,
+                    segment_index: &mut 0,
+                    timing: &mut StreamingBodyTiming::default(),
+                    abort_guard: &worker_guard,
+                },
+                flush_data,
+                body.len() as u64,
+            ).await
         });
+        tokio::time::timeout(PROGRESS_TIMEOUT, entered_rx)
+            .await
+            .expect("promotion must reach durable creation")
+            .unwrap();
+        join.abort();
+        assert!(matches!(join.await, Err(error) if error.is_cancelled()));
+        resume_tx.send(()).unwrap();
+
+        // Keep the test's observer/abort owner until the detached worker has
+        // armed it and returned. Otherwise zero sessions could mean the worker
+        // has not installed its session yet, rather than that cleanup ran.
+        tokio::time::timeout(PROGRESS_TIMEOUT, async {
+            while Arc::strong_count(&guard) != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("canceled promotion worker must finish");
+        drop(pause);
+        let session_id = match &*lock_mutex_unpoisoned(&guard.cleanup) {
+            Some(StreamingAbortCleanup::Put { session_id, .. }) => session_id.clone(),
+            _ => panic!("promotion must arm cleanup even after its request is canceled"),
+        };
+        assert_eq!(
+            storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster)
+                .unwrap(),
+            1,
+        );
+        assert!(!guard.put_heartbeat_started.load(Ordering::Acquire));
+        assert_eq!(writes.finish().count(), 0, "a canceled promotion wrote shards");
+        assert!(
+            frontend.test_storage_cluster.test_stream_upload_reservation_exists(
+                ctx.bucket(), ctx.key(), &session_id,
+            ).unwrap(),
+            "the armed guard must own a real outstanding reservation before Drop",
+        );
         drop(guard);
 
-        let session_id = join.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster,)
-                .unwrap(),
-            0,
-            "streaming PUT abort guard left session {session_id:?} after request-side drop"
+        tokio::time::timeout(PROGRESS_TIMEOUT, async {
+            loop {
+                let absent = storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster)
+                    .unwrap() == 0;
+                let reserved = frontend.test_storage_cluster.test_stream_upload_reservation_exists(
+                    ctx.bucket(), ctx.key(), &session_id,
+                ).unwrap();
+                if absent && !reserved {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("abort guard must remove the canceled promotion's session and reservation");
+    }
+
+    #[test]
+    fn streaming_put_lost_creation_reply_does_not_append_or_abort() {
+        use storage::test_support::StorageClusterFailureTestSupport as _;
+
+        let tmp = test_util::tempdir();
+        let frontend = setup_frontend(tmp.path());
+        create_test_bucket(&frontend, "mybucket");
+        let cluster = &frontend.test_storage_cluster;
+        let lost_reply = cluster.test_lose_next_stream_put_creation_reply();
+        let aborts = cluster.test_fail_retained_stream_abort_with_contention_for_attempts(0);
+        let writes = storage::test_support::install_payload_shard_write_attempt_hook(
+            cluster,
+            Arc::new(|_| Ok(())),
         );
+
+        // Shutdown joins the runtime's blocking tasks before we check for
+        // abort attempts, including cleanup spawned by request Drop.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (addr, _guard) = start_test_server(Arc::clone(&frontend)).await;
+            tokio::task::spawn_blocking(move || {
+                let body = vec![b'x'; crate::coordinator::INTERNAL_SEGMENT_SIZE + 1];
+                let signed =
+                    sign_headers("PUT", "/mybucket/lost-creation", &addr, &body, &[]);
+                let request = format!(
+                    "PUT /mybucket/lost-creation HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len(),
+                );
+                let response = send_raw_http_request(&addr, &request, &body);
+                assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                assert!(response.contains("<Code>SlowDown</Code>"), "{response}");
+                assert_signed_head_not_found(&addr, "mybucket", "lost-creation");
+            }).await.unwrap();
+        });
+        drop(runtime);
+
+        assert_eq!(lost_reply.invocation_count(), 1, "the durable reply must be suppressed");
+        assert_eq!(writes.finish().count(), 0, "no first-append shard dispatch");
+        assert_eq!(aborts.invocation_count(), 0, "HTTP must not try retained abort");
+        let bucket = storage::BucketName::try_from("mybucket".to_string()).unwrap();
+        let key = storage::ObjectKey::try_from("lost-creation".to_string()).unwrap();
+        let sessions = storage::test_support::stream_upload_session_ids_for_object(
+            cluster, &bucket, &key,
+        ).unwrap();
+        let [session_id] = sessions.as_slice() else {
+            panic!("one durably created session must survive the lost reply");
+        };
+        assert!(cluster.test_stream_upload_reservation_exists(&bucket, &key, session_id).unwrap());
+        let staged = cluster.test_capture_stream_upload_payload(&bucket, &key, session_id).unwrap();
+        assert!(staged.is_empty(), "creation must not include a first append");
+
+        // Cleanup is safe now that the test has read the exact durable session
+        // identity; this also proves the abort observer covers this subject.
+        let admission = frontend.coordinator.admit_storage_route_for_request().unwrap();
+        let cleanup = frontend.coordinator.retained_stream_upload_cleanup(&admission, &bucket, &key).unwrap();
+        frontend.coordinator.abort_stream_upload_with_retained_cleanup(&cleanup, session_id).unwrap();
+        assert_eq!(aborts.invocation_count(), 1);
+        assert!(!cluster.test_stream_upload_reservation_exists(&bucket, &key, session_id).unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

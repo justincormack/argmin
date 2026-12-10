@@ -724,6 +724,11 @@ mod infra;
 mod lifecycle;
 mod listing;
 mod multipart;
+#[cfg(any(test, feature = "retained-upload-part-test"))]
+pub use multipart::{
+    TestPreparedRetainedUploadPart, TestRetainedPartPreflightFailure,
+    TestRetainedPartWorkerFailure, TestRetainedStreamPartBody, TestStoppedRetainedUploadPart,
+};
 #[cfg(test)]
 mod multipart_stateful_tests;
 #[cfg(test)]

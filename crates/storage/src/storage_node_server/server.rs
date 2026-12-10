@@ -6,7 +6,28 @@ struct StorageNodeRuntimeRouteState {
     config: Arc<StorageNodeProcessConfig>,
     route_map_lease: Option<BoundRouteMapLease>,
     window_confirmation_peers: Option<Arc<complete_window_peers::WindowPeers>>,
+    peering_progress_transport: Option<Arc<complete_window_peers::PeerTransport>>,
+    process_incarnation: Option<u64>,
+    peering_selection_route: Option<Arc<peering_selection_route::InstalledPeeringSelectionRoute>>,
 }
+
+fn require_peering_retirement_reader_identity(
+    client: &crate::ControlPlaneStorageNodeClient,
+    node: NodeId,
+    incarnation: Option<u64>,
+    auth: Option<&StorageRpcServerAuthConfig>,
+) -> Result<(), StorageNodeServerError> {
+    if !auth
+        .zip(incarnation)
+        .is_some_and(|(auth, incarnation)| {
+            client.matches_storage_process(auth.cluster_id(), node, incarnation)
+        })
+    {
+        return Err(StorageNodeServerError::PeeringRetirementReaderIdentityMismatch);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct StorageNodeRpcListenerConfig {
     inner: StorageNodeRpcListenerConfigInner,
@@ -141,6 +162,7 @@ impl StorageNodeRpcListener {
 
 pub struct StorageNodeServer {
     runtime_route_state: Arc<RwLock<StorageNodeRuntimeRouteState>>,
+    peering_retirement_reader: Option<crate::ControlPlaneStorageNodeClient>,
     window_confirmation_transport: Option<Arc<complete_window_peers::PeerTransport>>,
     runtime_config_install_lock: Mutex<()>,
     // A failed publication may have retired some local issuers. Even a later
@@ -157,8 +179,10 @@ pub struct StorageNodeServer {
     metadata_command_locks: StorageNodeMetadataCommandLocks,
     rpc_auth: Option<Arc<StorageRpcServerAuthConfig>>,
     // Explicit test selection until coordinated complete-command activation.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     complete_log_operations: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    retained_part_intro_reply_fault: Option<Arc<retained_upload_part_fixture::IntroductionReplyFault>>,
     #[cfg(test)]
     runtime_config_stage_test_hook: Mutex<Option<RuntimeConfigStageTestHook>>,
     #[cfg(test)]
@@ -225,11 +249,11 @@ impl StorageNodeDataDirGuard {
 }
 
 // No configuration/wire selector and no decoder fallback. The complete branch
-// is selected only by owner-local tests until coordinated protocol activation.
+// is selected only by explicit test fixtures until coordinated activation.
 #[derive(Clone, Copy)]
 enum StorageNodeStartupGrammar {
     Current,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     Complete,
 }
 
@@ -251,7 +275,7 @@ impl StorageNodeStartupGrammar {
                 node.recover_pg_metadata_command_state(node_id)?;
                 Ok(node)
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Self::Complete => SharedStorageNode::open_complete_for_startup(
                 guard,
                 pg_ids,
@@ -560,6 +584,7 @@ impl StorageNodeBootstrap {
             config,
             self.data_dir_guard,
             self.startup_grammar,
+            self.node_incarnation,
         ))
     }
 }
@@ -576,10 +601,13 @@ pub struct PreparedStorageNodeServer {
     rpc_auth: Option<Arc<StorageRpcServerAuthConfig>>,
     rpc_listeners: Option<Vec<StorageNodeRpcListenerConfig>>,
     startup_grammar: StorageNodeStartupGrammar,
+    process_incarnation: Option<u64>,
+    peering_retirement_reader: Option<crate::ControlPlaneStorageNodeClient>,
     window_confirmation: Option<(
         Arc<complete_window_peers::PeerTransport>,
         Arc<complete_window_peers::WindowPeers>,
     )>,
+    peering_progress_transport: Option<Arc<complete_window_peers::PeerTransport>>,
 }
 
 impl PreparedStorageNodeServer {
@@ -591,7 +619,10 @@ impl PreparedStorageNodeServer {
             rpc_auth: None,
             rpc_listeners: None,
             startup_grammar: StorageNodeStartupGrammar::Current,
+            process_incarnation: None,
+            peering_retirement_reader: None,
             window_confirmation: None,
+            peering_progress_transport: None,
         }
     }
 
@@ -599,6 +630,7 @@ impl PreparedStorageNodeServer {
         config: StorageNodeProcessConfig,
         data_dir_guard: StorageNodeDataDirGuard,
         startup_grammar: StorageNodeStartupGrammar,
+        process_incarnation: u64,
     ) -> Self {
         Self {
             config,
@@ -606,7 +638,10 @@ impl PreparedStorageNodeServer {
             rpc_auth: None,
             rpc_listeners: None,
             startup_grammar,
+            process_incarnation: Some(process_incarnation),
+            peering_retirement_reader: None,
             window_confirmation: None,
+            peering_progress_transport: None,
         }
     }
 
@@ -614,6 +649,35 @@ impl PreparedStorageNodeServer {
     pub fn with_rpc_auth(mut self, rpc_auth: StorageRpcServerAuthConfig) -> Self {
         self.rpc_auth = Some(Arc::new(rpc_auth));
         self
+    }
+
+    /// Retain the configured managed-bootstrap client. It can confirm receipt
+    /// retirement once a worker is enabled; installing it starts no work.
+    #[must_use]
+    pub fn with_peering_retirement_reader(
+        mut self,
+        client: crate::ControlPlaneStorageNodeClient,
+    ) -> Self {
+        self.peering_retirement_reader = Some(client);
+        self
+    }
+
+    /// Retain externally provisioned, incarnation-bound peer transport after
+    /// managed bootstrap has fixed the local process identity. This starts no
+    /// work and does not bind the roster until an admitted map selects a PG.
+    pub fn with_peering_progress_transport(
+        mut self,
+        endpoints: Vec<(NodeId, crate::storage_rpc_transport::StorageRpcClientEndpoint)>,
+        signer: crate::StorageNodeStorageRpcClientCapability,
+    ) -> Result<Self, StorageNodeServerError> {
+        let transport = complete_window_peers::PeerTransport::new(endpoints, signer)?;
+        transport.require_peering_progress_auth(
+            self.config.node_id,
+            self.process_incarnation,
+            self.rpc_auth.as_deref(),
+        )?;
+        self.peering_progress_transport = Some(Arc::new(transport));
+        Ok(self)
     }
 
     #[must_use]
@@ -639,6 +703,21 @@ impl PreparedStorageNodeServer {
         self.bind_with_startup_grammar(StorageNodeStartupGrammar::Complete)
     }
 
+    /// Downstream request fixtures must use authenticated storage transport.
+    /// Select the grammar before opening any PG, never on a running node.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn bind_authenticated_complete_fixture(
+        self,
+    ) -> Result<StorageNodeServer, StorageNodeServerError> {
+        if self.rpc_auth.is_none() {
+            return Err(StoreError::Io {
+                context: "bind complete request fixture",
+                source: io::Error::new(io::ErrorKind::InvalidInput, "fixture requires storage RPC authentication"),
+            }.into());
+        }
+        self.bind_with_startup_grammar(StorageNodeStartupGrammar::Complete)
+    }
+
     fn bind_with_startup_grammar(
         self,
         grammar: StorageNodeStartupGrammar,
@@ -646,6 +725,21 @@ impl PreparedStorageNodeServer {
         // Later builder options may replace auth. Reject before opening stores.
         if let Some((transport, _)) = &self.window_confirmation {
             transport.require_auth(&self.config, self.rpc_auth.as_deref())?;
+        }
+        if let Some(transport) = &self.peering_progress_transport {
+            transport.require_peering_progress_auth(
+                self.config.node_id,
+                self.process_incarnation,
+                self.rpc_auth.as_deref(),
+            )?;
+        }
+        if let Some(reader) = &self.peering_retirement_reader {
+            require_peering_retirement_reader_identity(
+                reader,
+                self.config.node_id,
+                self.process_incarnation,
+                self.rpc_auth.as_deref(),
+            )?;
         }
         let mut server = match self.data_dir_guard {
             Some(data_dir_guard) => StorageNodeServer::bind_with_data_dir_guard(
@@ -662,6 +756,12 @@ impl PreparedStorageNodeServer {
                 grammar,
             ),
         }?;
+        {
+            let mut route = server.runtime_route_state.write().unwrap_or_else(|e| e.into_inner());
+            route.process_incarnation = self.process_incarnation;
+            route.peering_progress_transport = self.peering_progress_transport;
+        }
+        server.peering_retirement_reader = self.peering_retirement_reader;
         if let Some((transport, peers)) = self.window_confirmation {
             server.window_confirmation_transport = Some(transport);
             server.runtime_route_state.write()
@@ -809,6 +909,11 @@ fn record_storage_node_control_plane_authority_renewal_result(
 }
 
 impl StorageNodeControlPlaneRefreshLoop {
+    #[cfg(test)]
+    pub(in crate::node_runtime) fn test_stop_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.stop)
+    }
+
     pub fn status(&self) -> StorageNodeControlPlaneRefreshLoopStatus {
         self.status
             .lock()
@@ -959,6 +1064,21 @@ fn bind_storage_node_rpc_listeners(
     Ok(listeners)
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Default)]
+struct FixtureConnectionHandlers(Vec<thread::JoinHandle<()>>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for FixtureConnectionHandlers {
+    fn drop(&mut self) {
+        // Drain on listener errors and unwinds too: accepted handlers may
+        // still own PG guards and node state after the accept loop has stopped.
+        for session in self.0.drain(..) {
+            let _ = session.join();
+        }
+    }
+}
+
 impl StorageNodeServer {
     pub fn bind(config: StorageNodeProcessConfig) -> Result<Self, StorageNodeServerError> {
         Self::bind_with_rpc_auth(config, None, None, StorageNodeStartupGrammar::Current)
@@ -1005,8 +1125,12 @@ impl StorageNodeServer {
                 config: Arc::new(config),
                 route_map_lease,
                 window_confirmation_peers: None,
+                peering_progress_transport: None,
+                process_incarnation: None,
+                peering_selection_route: None,
             })),
             window_confirmation_transport: None,
+            peering_retirement_reader: None,
             runtime_config_install_lock: Mutex::new(()),
             pending_allocation_lifetime_replacements: Mutex::new(BTreeSet::new()),
             route_admission: StorageNodeRouteAdmissionGate::default(),
@@ -1018,8 +1142,10 @@ impl StorageNodeServer {
             active_sessions: Arc::new(StorageNodeActiveSessions::default()),
             metadata_command_locks: StorageNodeMetadataCommandLocks::default(),
             rpc_auth,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             complete_log_operations: matches!(grammar, StorageNodeStartupGrammar::Complete),
+            #[cfg(any(test, feature = "test-hooks"))]
+            retained_part_intro_reply_fault: None,
             #[cfg(test)]
             runtime_config_stage_test_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1048,7 +1174,23 @@ impl StorageNodeServer {
             .control_plane_incarnation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        advance_storage_node_incarnation(&self.config_snapshot().data_dir)
+        let config = {
+            let mut state = self
+                .runtime_route_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            // An uncertain durable rotation must also invalidate old authority.
+            state.process_incarnation = None;
+            state.peering_selection_route = None;
+            state.peering_progress_transport = None;
+            Arc::clone(&state.config)
+        };
+        let incarnation = advance_storage_node_incarnation(&config.data_dir)?;
+        self.runtime_route_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_incarnation = Some(incarnation);
+        Ok(incarnation)
     }
 
     pub fn accept_one(&self) -> Result<(), StorageNodeServerError> {
@@ -1105,11 +1247,40 @@ impl StorageNodeServer {
 
     // Reusable owner-test listener. Shutdown must not enqueue a fake connection:
     // it can race completion of the previous session and poison the next start.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(in crate::node_runtime) fn test_serve_candidate_until_stop(
         &self,
         stop: &std::sync::atomic::AtomicBool,
         concurrent: bool,
+    ) -> Result<(), StorageNodeServerError> {
+        self.serve_candidate_fixture(
+            stop,
+            concurrent,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn serve_candidate_fixture(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        concurrent: bool,
+        #[cfg(test)] before_drain: impl FnOnce(),
+    ) -> Result<(), StorageNodeServerError> {
+        let mut sessions = FixtureConnectionHandlers::default();
+        let result = self.accept_candidate_fixture_sessions(stop, concurrent, &mut sessions.0);
+        #[cfg(test)]
+        before_drain();
+        result
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn accept_candidate_fixture_sessions(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        concurrent: bool,
+        sessions: &mut Vec<thread::JoinHandle<()>>,
     ) -> Result<(), StorageNodeServerError> {
         let mut fds: Vec<_> = self
             .listeners
@@ -1121,6 +1292,14 @@ impl StorageNodeServer {
             })
             .collect();
         while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            let mut index = 0;
+            while index < sessions.len() {
+                if sessions[index].is_finished() {
+                    let _ = sessions.swap_remove(index).join();
+                } else {
+                    index += 1;
+                }
+            }
             // SAFETY: fds owns the contiguous pollfd array, and the server keeps
             // every listener open throughout this bounded wait.
             let ready = unsafe {
@@ -1152,7 +1331,16 @@ impl StorageNodeServer {
                 });
             }
             if concurrent {
-                self.accept_and_spawn()?;
+                // Don't park the accepting thread inside session admission:
+                // stop must still be observed with all permits held.
+                let Some(guard) = self
+                    .active_sessions
+                    .try_acquire(self.active_session_limit())
+                else {
+                    thread::park_timeout(Duration::from_millis(10));
+                    continue;
+                };
+                sessions.push(self.spawn_accepted_session(guard)?);
             } else {
                 self.accept_one()?;
             }
@@ -1171,6 +1359,13 @@ impl StorageNodeServer {
         node_incarnation: u64,
         requested_lease_duration_ms: u64,
     ) -> Result<NodeHeartbeat, StorageNodeServerError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.complete_log_operations && self.rpc_auth.is_some() {
+            return self.control_plane_heartbeat_with_peering_restart_projection(
+                node_incarnation,
+                requested_lease_duration_ms,
+            );
+        }
         self.config_snapshot().control_plane_heartbeat(
             &self._node,
             node_incarnation,
@@ -1185,10 +1380,20 @@ impl StorageNodeServer {
         requested_lease_duration_ms: u64,
         authority_now_ms: u64,
     ) -> Result<HeartbeatLease, StorageNodeServerError> {
-        let heartbeat =
-            self.control_plane_heartbeat(node_incarnation, requested_lease_duration_ms)?;
+        Self::submit_built_heartbeat(
+            control_plane,
+            authority_now_ms,
+            self.control_plane_heartbeat(node_incarnation, requested_lease_duration_ms),
+        )
+    }
+
+    fn submit_built_heartbeat(
+        control_plane: &mut impl ControlPlaneHeartbeatSink,
+        authority_now_ms: u64,
+        heartbeat: Result<NodeHeartbeat, StorageNodeServerError>,
+    ) -> Result<HeartbeatLease, StorageNodeServerError> {
         control_plane
-            .submit_node_heartbeat(heartbeat, authority_now_ms)
+            .submit_node_heartbeat(heartbeat?, authority_now_ms)
             .map_err(StorageNodeServerError::from)
     }
 
@@ -1410,7 +1615,7 @@ impl StorageNodeServer {
         let scan_status = Arc::clone(&status);
         let scan_submission = Arc::clone(&submission);
         let scan_authority_now_ms = Arc::clone(&authority_now_ms);
-        let scan_server = self;
+        let scan_server = Arc::clone(&self);
         let scan_handle = thread::Builder::new()
             .name(format!(
                 "argmin-storage-node-{}-control-plane-heartbeat-scan",
@@ -1464,11 +1669,22 @@ impl StorageNodeServer {
             }
         };
 
-        Ok(StorageNodeControlPlaneRefreshLoop {
+        let mut refresh = StorageNodeControlPlaneRefreshLoop {
             stop,
             status,
             handles: vec![renewal_handle, scan_handle],
-        })
+        };
+        if self.has_peering_retirement_worker_credentials() {
+            let retirement_stop = Arc::clone(&refresh.stop);
+            // Do not hold heartbeat submission/renewal behind a receipt
+            // inspection or an unavailable retirement authority.
+            let handle = thread::Builder::new()
+                .name(format!("argmin-storage-node-{}-peering-retirement", node_id.as_u32()))
+                .spawn(move || self.run_peering_retirement_worker(node_id, &retirement_stop))
+                .map_err(|source| StorageNodeServerError::ControlPlaneRefreshLoopSpawn { source })?;
+            refresh.handles.push(handle);
+        }
+        Ok(refresh)
     }
 
     pub fn install_control_plane_refresh(
@@ -1541,9 +1757,18 @@ impl StorageNodeServer {
             validate_runtime_config_install(&current_state.config, &next_config)?;
             if next_config.only_extends_route_map_validity_from(&current_state.config) {
                 *current_state = StorageNodeRuntimeRouteState {
+                    peering_selection_route:
+                        peering_selection_route::InstalledPeeringSelectionRoute::capture(
+                            &next_config,
+                            current_state.process_incarnation,
+                            map,
+                        )
+                        .map(Arc::new),
+                    process_incarnation: current_state.process_incarnation,
                     config: Arc::new(next_config),
                     route_map_lease: next_route_map_lease,
                     window_confirmation_peers: next_peers,
+                    peering_progress_transport: current_state.peering_progress_transport.clone(),
                 };
                 return Ok(());
             }
@@ -1619,19 +1844,31 @@ impl StorageNodeServer {
         )?;
         pending_lifetimes.clear();
         *current_state = StorageNodeRuntimeRouteState {
+            peering_selection_route:
+                peering_selection_route::InstalledPeeringSelectionRoute::capture(
+                    &next_config,
+                    current_state.process_incarnation,
+                    map,
+                )
+                .map(Arc::new),
+            process_incarnation: current_state.process_incarnation,
             config: Arc::new(next_config),
             route_map_lease: next_route_map_lease,
             window_confirmation_peers: next_peers,
+            peering_progress_transport: current_state.peering_progress_transport.clone(),
         };
         Ok(())
     }
 
     fn accept_and_spawn(&self) -> Result<(), StorageNodeServerError> {
-        let session_guard = self.acquire_session();
+        self.spawn_accepted_session(self.acquire_session()).map(drop)
+    }
+
+    fn spawn_accepted_session(&self, session_guard: StorageNodeActiveSessionGuard) -> Result<thread::JoinHandle<()>, StorageNodeServerError> {
         let (accepted, endpoint) = self.accept_rpc_stream()?;
         let mut handler = self.connection_handler();
         let io_timeout = storage_node_rpc_io_timeout(self.rpc_auth.as_deref());
-        thread::spawn(move || {
+        Ok(thread::spawn(move || {
             let mut stream =
                 match Self::prepare_accepted_rpc_stream(accepted, &endpoint, io_timeout) {
                     Ok(stream) => stream,
@@ -1643,8 +1880,7 @@ impl StorageNodeServer {
             if let Err(error) = handler.handle_session(&mut stream, session_guard) {
                 report_storage_node_connection_failure(&error);
             }
-        });
-        Ok(())
+        }))
     }
 
     fn accept_rpc_stream(
@@ -1738,7 +1974,13 @@ impl StorageNodeServer {
     }
 
     fn connection_handler(&self) -> StorageNodeConnectionHandler {
-        let runtime_route = self.runtime_route_snapshot();
+        self.connection_handler_from_route(self.runtime_route_snapshot())
+    }
+
+    fn connection_handler_from_route(
+        &self,
+        runtime_route: StorageNodeRuntimeRouteState,
+    ) -> StorageNodeConnectionHandler {
         StorageNodeConnectionHandler {
             config: runtime_route.config,
             route_map_lease: runtime_route.route_map_lease,
@@ -1749,8 +1991,10 @@ impl StorageNodeServer {
             read_handles: Arc::clone(&self.read_handles),
             metadata_command_locks: self.metadata_command_locks.clone(),
             rpc_auth: self.rpc_auth.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             complete_log_operations: self.complete_log_operations,
+            #[cfg(any(test, feature = "test-hooks"))]
+            retained_part_intro_reply_fault: self.retained_part_intro_reply_fault.clone(),
             #[cfg(test)]
             runtime_route_capture_test_hook: Arc::clone(&self.runtime_route_capture_test_hook),
             #[cfg(test)]
@@ -1859,12 +2103,15 @@ impl StorageNodeServer {
     }
 
     fn acquire_session(&self) -> StorageNodeActiveSessionGuard {
-        let limit = self
+        self.active_sessions.acquire(self.active_session_limit())
+    }
+
+    fn active_session_limit(&self) -> usize {
+        self
             .rpc_auth
             .as_deref()
             .map(|auth| auth.transport_limits().max_connections())
-            .unwrap_or(STORAGE_NODE_MAX_ACTIVE_SESSIONS);
-        self.active_sessions.acquire(limit)
+            .unwrap_or(STORAGE_NODE_MAX_ACTIVE_SESSIONS)
     }
 
     #[cfg(test)]

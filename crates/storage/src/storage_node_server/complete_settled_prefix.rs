@@ -35,8 +35,11 @@ impl StorageNodeConnectionHandler {
         _route: &StorageNodeRouteAdmissionPermit,
         payload: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
+            if let Some(reader) = crate::storage_rpc::complete_held_log::reader(payload) {
+                return self.complete_window_log_response(session, _route, reader, payload);
+            }
             if payload.starts_with(crate::storage_rpc::complete_stream_file_primary::MAGIC) {
                 return self.complete_stream_file_inspection_response(session, _route, payload);
             }
@@ -86,25 +89,7 @@ impl StorageNodeConnectionHandler {
                     message: "settled witness topology differs from the admitted primary".into(),
                 });
             }
-            let placement = self
-                .config
-                .pg_routes
-                .iter()
-                .find(|r| r.pg_id == request.pg.get())
-                .expect("validated PG");
-            let witness = placement
-                .acting_set
-                .iter()
-                .copied()
-                .filter(|node| *node != placement.primary_node_id)
-                .min();
-            if witness != Some(self.config.node_id) {
-                return Err(StorageRpcErrorResponse {
-                    code: StorageRpcErrorCode::StaleShardLocation,
-                    message: "settled inspection requires the designated publication witness"
-                        .into(),
-                });
-            }
+            self.require_designated_publication_witness(request.pg)?;
             // Capture both cutoffs before waiting. Same-epoch renewal must not
             // extend this request's server-side admission or wire cutoff.
             let fence =
@@ -163,6 +148,32 @@ impl StorageNodeConnectionHandler {
             Ok(bytes) => Ok(encode_storage_rpc_success_response(&bytes)),
             Err(error) => encode_storage_rpc_error_response(&error),
         }
+    }
+
+    /// Only after validating the route for this PG.
+    pub(super) fn require_designated_publication_witness(
+        &self,
+        pg: PgId,
+    ) -> Result<(), StorageRpcErrorResponse> {
+        let placement = self
+            .config
+            .pg_routes
+            .iter()
+            .find(|r| r.pg_id == pg.get())
+            .expect("validated PG");
+        let witness = placement
+            .acting_set
+            .iter()
+            .copied()
+            .filter(|node| *node != placement.primary_node_id)
+            .min();
+        if witness != Some(self.config.node_id) {
+            return Err(StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::StaleShardLocation,
+                message: "settled inspection requires the designated publication witness".into(),
+            });
+        }
+        Ok(())
     }
 }
 

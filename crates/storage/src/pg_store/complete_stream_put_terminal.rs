@@ -11,6 +11,9 @@ mod remote;
 
 #[path = "complete_stream_put_installation.rs"]
 mod installation;
+pub(in crate::node_runtime::pg_store) use installation::{
+    RemoteStreamPutRequest, RemoteStreamPutRequestFailure, RemoteStreamPutRequestStep,
+};
 pub(in crate::node_runtime) use installation::{
     StreamPutTerminalInstallation, StreamPutTerminalInstallationObservation,
     StreamPutTerminalInstallationProof,

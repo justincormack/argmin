@@ -16,6 +16,14 @@ pub(in crate::node_runtime) struct StreamAppendTerminalFailure<'route> {
 }
 
 impl<'route> StreamAppendTerminalFailure<'route> {
+    pub(in crate::node_runtime::pg_store) fn into_parts(
+        self,
+    ) -> (
+        Box<AcknowledgedStreamAppendPublication<'route>>,
+        FanoutError,
+    ) {
+        (self.publication, self.error)
+    }
     pub(in crate::node_runtime) fn error(&self) -> &FanoutError {
         &self.error
     }

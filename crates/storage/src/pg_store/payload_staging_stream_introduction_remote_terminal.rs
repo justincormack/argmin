@@ -5,12 +5,17 @@
 //! command, original primary session, cutoffs and separately confirmed progress.
 use super::*;
 use crate::node_runtime::pg_store::{
-    CompleteTerminalHandoff, TerminalReservationObservation, TerminalSlotRetirementObservation,
+    CompleteRetirementSendError, CompleteTerminalHandoff, TerminalReservationObservation,
+    TerminalSlotRetirementObservation,
 };
 
 #[path = "payload_staging_stream_introduction_remote_window.rs"]
 mod window;
-pub(in crate::node_runtime::pg_store) use window::RemoteStreamIntroductionWindow;
+pub(in crate::node_runtime::pg_store) use window::{
+    ClosedFirstSegmentRejection, EmptyUploadPartParkFailure, ReleasedEmptyUploadPart,
+    RemoteFirstStreamFileHandoffFailure, RemoteFirstStreamSegmentFailure,
+    RemoteStreamIntroductionWindow,
+};
 
 #[must_use]
 pub(in crate::node_runtime) struct RemoteStreamIntroductionTerminal<'route> {
@@ -92,6 +97,18 @@ impl<'route> RemoteStreamIntroductionPublication<'route> {
 }
 
 impl RemoteStreamIntroductionTerminal<'_> {
+    pub(in crate::node_runtime::pg_store) fn into_recovery_identity(
+        self,
+    ) -> RemoteIntroductionRecoveryIdentity {
+        self.binding.recovery
+    }
+
+    pub(in crate::node_runtime::pg_store) fn retry_bounds(
+        &self,
+    ) -> Result<(Instant, StorageRpcOperationDeadline), StoreError> {
+        self.binding.retry_bounds()
+    }
+
     pub(in crate::node_runtime) fn id(&self) -> MetadataCommandId {
         self.terminal.id()
     }
@@ -117,17 +134,20 @@ impl RemoteStreamIntroductionTerminal<'_> {
         self.terminal.release_reservation()
     }
     pub(in crate::node_runtime) fn retire(&mut self) -> Result<(), Error> {
-        let b = &self.binding;
-        let mut held = b.session.borrow_complete_primary(
-            b.client,
-            b.route.pg_id(),
-            b.route.epoch(),
-            b.deadline,
-        )?;
-        b.require_session(&held)?;
-        self.terminal
-            .retire_remote_held(&mut held, b.deadline)
+        self.retire_exact()
             .map_err(|e| Error::Window(e.to_string()))
+    }
+    pub(in crate::node_runtime::pg_store) fn retire_exact(
+        &mut self,
+    ) -> Result<(), CompleteRetirementSendError> {
+        let b = &self.binding;
+        let mut held = b
+            .session
+            .borrow_complete_primary(b.client, b.route.pg_id(), b.route.epoch(), b.deadline)
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        b.require_session(&held)
+            .map_err(CompleteRetirementSendError::NotSent)?;
+        self.terminal.retire_remote_held(&mut held, b.deadline)
     }
     #[cfg(test)]
     pub(in crate::node_runtime::pg_store) fn test_release_fault(

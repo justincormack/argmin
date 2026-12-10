@@ -73,10 +73,16 @@ pub(in crate::node_runtime::pg_store) use direct_introduction::{
 pub(in crate::node_runtime) use direct_introduction::{
     RemoteIntroductionInstallation, RemoteIntroductionInstallationState,
 };
+pub(in crate::node_runtime::pg_store) use stream_introduction::AuthorizedRemoteUploadPartIngress;
 pub(in crate::node_runtime) use stream_introduction::ParkedStreamIntroduction;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime::pg_store) use stream_introduction::RemoteIntroductionRequestFailure;
+pub(in crate::node_runtime) use stream_introduction::RemoteIntroductionRunError;
 pub(in crate::node_runtime) use stream_introduction::RemoteStreamIntroductionSubmission;
 pub(in crate::node_runtime::pg_store) use stream_introduction::RemoteStreamIntroductionTerminalTransfer;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use stream_introduction::StoppedRemoteIntroduction;
+#[cfg(any(test, feature = "test-hooks"))]
 pub(in crate::node_runtime) use stream_introduction::StreamIntroductionInstallation;
 pub(in crate::node_runtime) use stream_introduction::StreamIntroductionPendingCapture;
 pub(crate) use stream_introduction::StreamIntroductionRequestCustody;
@@ -85,6 +91,11 @@ pub(in crate::node_runtime) use stream_introduction::StreamIntroductionRequestSn
 pub(in crate::node_runtime::pg_store) use stream_introduction::StreamIntroductionTerminalTransfer;
 pub(in crate::node_runtime) use stream_introduction::{
     CapturedStreamIntroduction, StreamIntroductionError,
+};
+pub(in crate::node_runtime::pg_store) use stream_introduction::{
+    ClosedFirstSegmentRejection, EmptyUploadPartParkFailure, ReleasedEmptyUploadPart,
+    RemoteFirstStreamFileHandoffFailure, RemoteFirstStreamSegmentFailure,
+    RemoteStreamIntroductionWindow,
 };
 pub(in crate::node_runtime) use stream_introduction::{
     RemoteStreamIntroductionPublication, RemoteStreamIntroductionPublicationFailure,
@@ -111,6 +122,7 @@ pub(in crate::node_runtime) use submission::RemoteStreamPutInstallationAttempt;
 
 #[path = "payload_staging_command_context.rs"]
 mod command_context;
+pub(super) use abandonment::AbandonmentError;
 pub(super) use command_context::ApplicationError;
 pub(in crate::node_runtime) use command_context::CapturedDirectTerminal;
 pub(in crate::node_runtime) use command_context::CapturedStreamPartTerminal;
@@ -122,6 +134,8 @@ pub(super) use command_context::ContextError;
 pub(super) use command_context::ContextualCommand;
 pub(in crate::node_runtime::pg_store) use command_context::DirectInstallationCheck;
 pub(super) use command_context::EncodedContextualCommand;
+#[cfg(test)]
+pub(in crate::node_runtime) use command_context::PeeringFinalizerRelease;
 pub(in crate::node_runtime) use command_context::RemoteDirectPreparationQuery;
 pub(in crate::node_runtime) use command_context::RemoteStreamPartPreparationQuery;
 pub(in crate::node_runtime) use command_context::RemoteStreamPutPreparationQuery;

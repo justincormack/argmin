@@ -223,8 +223,8 @@ fn staging_direct_introduction_install_rpc_lost_reply_keeps_exact_pending_state(
 
 #[test]
 fn staging_direct_introduction_install_rpc_frozen_complete_composite() {
-    let req = rpc::decode_storage_rpc_frame(&crate::tests::frozen_hex_fixture(include_str!("../storage_rpc/testdata/direct_introduction_rpc_v37_payload_v1_command_v14_context_v1_request.hex"))).unwrap();
-    let resp = rpc::decode_storage_rpc_frame(&crate::tests::frozen_hex_fixture(include_str!("../storage_rpc/testdata/direct_introduction_rpc_v37_payload_v1_command_v14_context_v1_reply.hex"))).unwrap();
+    let req = rpc::decode_storage_rpc_frame(&crate::tests::frozen_hex_fixture(include_str!("../storage_rpc/testdata/direct_introduction_rpc_v38_payload_v1_command_v14_context_v1_request.hex"))).unwrap();
+    let resp = rpc::decode_storage_rpc_frame(&crate::tests::frozen_hex_fixture(include_str!("../storage_rpc/testdata/direct_introduction_rpc_v38_payload_v1_command_v14_context_v1_reply.hex"))).unwrap();
     let response = rpc::decode_storage_rpc_response_payload(&resp.payload)
         .unwrap()
         .unwrap();

@@ -44,6 +44,15 @@ impl HistoricalFanoutSubject<'_> {
         self.subject.required_members.iter().copied()
     }
 
+    pub(in crate::cluster) fn reported_command_id(&self) -> MetadataCommandId {
+        MetadataCommandId::new(
+            self.epoch(),
+            self.subject.pg_id,
+            MetadataCommandLogIndex::new(self.subject.pending.log_index())
+                .expect("recovery report index is nonzero"),
+        )
+    }
+
     pub(in crate::cluster) fn require_command(
         &self,
         id: MetadataCommandId,

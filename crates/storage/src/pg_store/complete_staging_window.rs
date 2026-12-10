@@ -14,6 +14,10 @@ use crate::node_runtime::pg_store::{
 #[path = "complete_stream_part_snapshot.rs"]
 mod stream_part_snapshot;
 pub(crate) use stream_part_snapshot::StreamPartRequestCustody;
+use stream_part_snapshot::{
+    PreparedStreamPartSnapshot, RemoteStreamPartFinishError, RemoteStreamPartFinishFailure,
+    RemoteStreamPartPreparationFailure, RequestStreamPartTerminal,
+};
 pub(in crate::node_runtime) use stream_part_snapshot::{
     RemoteStreamPartPreparation, StreamPartSnapshotPreparation, StreamPartStagingSnapshot,
     StreamPartTerminalPreparation,
@@ -32,6 +36,10 @@ pub(in crate::node_runtime) use allocation::{
 pub(in crate::node_runtime) use files::{
     DirectIntroductionFilePreparation, DirectStagingFileFailure,
 };
+use stream_put_snapshot::{
+    PreparedStreamPutSnapshot, RemoteStreamPutRequest, RemoteStreamPutRequestFailure,
+    RemoteStreamPutRequestStep,
+};
 pub(in crate::node_runtime) use stream_put_snapshot::{
     StreamPutSnapshotPreparation, StreamPutStagingSnapshot, StreamPutTerminalInstallation,
     StreamPutTerminalInstallationObservation, StreamPutTerminalInstallationProof,
@@ -40,9 +48,8 @@ pub(in crate::node_runtime) use stream_put_snapshot::{
 
 #[path = "complete_staging_acknowledgements.rs"]
 mod acknowledgements;
-use acknowledgements::{
-    RecordedFileAcknowledgements, RemoteAcknowledgementScope, StagingFileHandoffFailure,
-};
+use acknowledgements::StagingFileHandoffFailure;
+use acknowledgements::{RecordedFileAcknowledgements, RemoteAcknowledgementScope};
 pub(in crate::node_runtime) use acknowledgements::{
     RemoteStagingAcknowledgementAttempt, StagingAcknowledgementBatch,
 };
@@ -59,10 +66,18 @@ pub(in crate::node_runtime) use files::{
 
 #[path = "complete_stream_window_allocation.rs"]
 mod allocation;
+pub(in crate::node_runtime::pg_store) use allocation::ParkedEmptyUploadPart;
+pub(in crate::node_runtime::pg_store) use allocation::RemoteBoundStreamFileDispatch;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use allocation::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use allocation::TestRetainedUploadPartBody;
 pub(in crate::node_runtime) use allocation::{
     AllocatedStreamWindow, RemoteStreamAllocationAttempt, RemoteStreamFileAttempt,
     StreamStagingFileWriter, StreamWindowAllocationFailure, StreamWindowAllocationPermit,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use allocation::{BufferedAppendRecovery, RemotePartEofStopped};
 pub(in crate::node_runtime) use allocation::{
     RemoteStreamStagingFileWriter, StreamStagingFileFailure,
 };
@@ -252,7 +267,7 @@ impl<'route> CompleteTerminalHandoff<'route> {
 
     fn require_window_handoff(&self) -> Result<(), Error> {
         self.require_valid()?;
-        if self.owner.route.is_historical() {
+        if !self.owner.route.is_request_current() {
             return Err(Error::Window(
                 "window handoff requires current admission".into(),
             ));
@@ -314,6 +329,15 @@ impl ConfirmedStagingWindow<'_> {
     pub(in crate::node_runtime) fn require_valid(&self) -> Result<(), Error> {
         self.terminal.require_window_handoff()?;
         self.read.require_valid()
+    }
+
+    pub(in crate::node_runtime::pg_store) fn release_confirmed_primary(
+        &self,
+        section: crate::node_client::CompletePrimarySessionBorrow<'_>,
+    ) -> Result<crate::node_client::CompletePrimaryReleaseReceipt, Error> {
+        self.require_valid()?;
+        self.read.require_remote_session(&section)?;
+        Ok(section.release_with_receipt()?)
     }
 
     #[cfg(test)]

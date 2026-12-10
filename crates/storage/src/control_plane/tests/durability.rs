@@ -494,7 +494,7 @@ fn historical_single_authority_journal_v2_state_v32_command_v20_vectors() {
 }
 
 #[test]
-fn current_single_authority_journal_v2_state_v33_command_v21_vectors() {
+fn current_single_authority_journal_v2_state_v36_command_v24_vectors() {
     let snapshot = ClusterControlSnapshot::empty();
     let seed = single_authority_snapshot_digest(&snapshot);
     let first = ControlPlaneCommand::SetNodeMembership {
@@ -517,17 +517,41 @@ fn current_single_authority_journal_v2_state_v33_command_v21_vectors() {
     };
     assert_eq!(
         (seed, da, db),
-        (0x712810a129ee6062, 0x1276146504238987, 0x5f3dc2398b95617b)
+        (0xbecfd268bb982236, 0x30fc84080feee32b, 0xccd6ad3b607c24bd)
     );
     assert_eq!(
         a,
-        crate::tests::frozen_hex_fixture("4152474350434d44001500020000000702529d9523ad906c69")
+        crate::tests::frozen_hex_fixture("4152474350434d44001800020000000702cf43ade76d88557e")
     );
     assert_eq!(
         b,
-        crate::tests::frozen_hex_fixture("4152474350434d44001500030000000903620a00ce4d2580eb")
+        crate::tests::frozen_hex_fixture("4152474350434d44001800030000000903ffd4380a8d3db9fc")
     );
-    let expected = crate::tests::frozen_hex_fixture("4152474350534a520002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f712810a129ee6062127614650423898702000000194152474350434d44001500020000000702529d9523ad906c69c71cbb50fc798244");
+    let predecessor = crate::tests::frozen_hex_fixture("4152474350534a520002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f712810a129ee6062127614650423898702000000194152474350434d44001500020000000702529d9523ad906c69c71cbb50fc798244");
+    let v34_command_v21 = crate::tests::frozen_hex_fixture("4152474350534a520002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2b114e897823d26786b81be5a0a7167602000000194152474350434d44001500020000000702529d9523ad906c695c20746e729d1efc");
+    for previous in [&predecessor, &v34_command_v21] {
+        assert!(matches!(
+            SingleAuthorityJournalRecord::decode(previous),
+            Err(ControlPlaneError::CommandDecode { message })
+                if message == "unsupported control-plane command version 21"
+        ));
+    }
+    let expected = crate::tests::frozen_hex_fixture("4152474350534a520002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2b114e897823d26730ace8bc9690feaf02000000194152474350434d4400160002000000070230a60f01c2fa0e9dfecda3b57b9d51ed");
+    let previous_v35 = crate::tests::frozen_hex_fixture(include_str!(
+        "../testdata/journal_record_v2_state_v35_command_v22.hex"
+    ));
+    for old in [&expected, &previous_v35] {
+        assert!(matches!(SingleAuthorityJournalRecord::decode(old),
+            Err(ControlPlaneError::CommandDecode { message }) if message == "unsupported control-plane command version 22"));
+    }
+    let expected = crate::tests::frozen_hex_fixture(include_str!(
+        "../testdata/journal_record_v2_state_v35_command_v23.hex"
+    ));
+    assert!(matches!(SingleAuthorityJournalRecord::decode(&expected),
+        Err(ControlPlaneError::CommandDecode { message }) if message == "unsupported control-plane command version 23"));
+    let expected = crate::tests::frozen_hex_fixture(include_str!(
+        "../testdata/journal_record_v2_state_v36_command_v24.hex"
+    ));
     assert_eq!(record.encode().unwrap(), expected);
     let decoded = SingleAuthorityJournalRecord::decode(&expected).unwrap();
     assert_eq!(decoded.command, record.command);
@@ -670,14 +694,24 @@ fn single_authority_journal_record_v2_format_failures_are_exact() {
 
 #[test]
 fn single_authority_journal_v2_full_file_layout_is_exact() {
-    for historical in [false, true] {
+    for (state_version, command_version) in [
+        (32, 20),
+        (33, 21),
+        (34, 21),
+        (34, 22),
+        (35, 22),
+        (35, 23),
+        (36, 24),
+    ] {
         let tmp = test_util::tempdir();
         let store = FileControlPlaneStore::new(tmp.path().join("control-plane.state"));
         let binding = ControlPlaneAuthorityClockCheckpointBinding([0x5a; 32]);
-        let snapshot_digest = if historical {
-            0xa1ab_cdf8_6478_51ff
-        } else {
-            single_authority_snapshot_digest(&ClusterControlSnapshot::empty())
+        let snapshot_digest = match state_version {
+            32 => 0xa1ab_cdf8_6478_51ff,
+            33 => 0x7128_10a1_29ee_6062,
+            34 => 0x2b11_4e89_7823_d267,
+            35 => 0xfb92_93d0_35b5_e3fa,
+            _ => single_authority_snapshot_digest(&ClusterControlSnapshot::empty()),
         };
         let checkpoint = SingleAuthorityJournalRecord {
             binding,
@@ -691,14 +725,18 @@ fn single_authority_journal_v2_full_file_layout_is_exact() {
             node_id: NodeId::new(7),
             membership: NodeMembershipState::Active,
         };
-        let encoded_command = if historical {
+        let encoded_command =
             crate::control_plane_command::encode_control_plane_command_with_version_for_test(
-                &command, 20,
+                &command,
+                command_version,
             )
-            .unwrap()
-        } else {
-            encode_control_plane_command(&command).unwrap()
-        };
+            .unwrap();
+        if command_version == 24 {
+            assert_eq!(
+                encoded_command,
+                encode_control_plane_command(&command).unwrap()
+            );
+        }
         let command_record = SingleAuthorityJournalRecord::encode_command_bytes_for_test(
             binding,
             snapshot_digest,
@@ -723,7 +761,7 @@ fn single_authority_journal_v2_full_file_layout_is_exact() {
         assert_eq!(frames.frames, vec![checkpoint, command_record]);
         assert!(!frames.truncated_tail);
         assert_eq!(frames.clean_len, (bytes.len() - header_len) as u64);
-        if historical {
+        if state_version == 32 {
             assert_eq!(
                 (bytes.len(), hex_encode(&checksum::sha256::digest(&bytes))),
                 (
@@ -731,8 +769,33 @@ fn single_authority_journal_v2_full_file_layout_is_exact() {
                     "040692eac2748d67e7766770492afa9203195c62aed25404dff39fdd482224fd".to_owned()
                 )
             );
-        } else {
+        } else if state_version == 33 {
             assert_eq!(bytes, crate::tests::frozen_hex_fixture("4152474350534a4c00020000000000000000d48029adfcecb08100000047ffffffb84152474350534a5200025a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a712810a129ee6062712810a129ee606201000000004a4216896615877800000060ffffff9f4152474350534a5200025a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a712810a129ee6062127614650423898702000000194152474350434d44001500020000000702529d9523ad906c69e5f35e63062aec94"));
+        } else if command_version == 21 {
+            assert_eq!(bytes, crate::tests::frozen_hex_fixture("4152474350534a4c00020000000000000000d48029adfcecb08100000047ffffffb84152474350534a5200025a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a2b114e897823d2672b114e897823d267010000000013b3cd3d8cfdd33800000060ffffff9f4152474350534a5200025a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a2b114e897823d26786b81be5a0a7167602000000194152474350434d44001500020000000702529d9523ad906c697ecf915d88ce702c"));
+        } else if state_version == 34 {
+            assert_eq!(bytes, crate::tests::frozen_hex_fixture("4152474350534a4c00020000000000000000d48029adfcecb08100000047ffffffb84152474350534a5200025a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a2b114e897823d2672b114e897823d267010000000013b3cd3d8cfdd33800000060ffffff9f4152474350534a5200025a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a2b114e897823d26730ace8bc9690feaf02000000194152474350434d4400160002000000070230a60f01c2fa0e9ddc22468681ce3f3d"));
+        } else if command_version == 22 {
+            assert_eq!(
+                bytes,
+                crate::tests::frozen_hex_fixture(include_str!(
+                    "../testdata/journal_file_v2_state_v35_command_v22.hex"
+                ))
+            );
+        } else if command_version == 23 {
+            assert_eq!(
+                bytes,
+                crate::tests::frozen_hex_fixture(include_str!(
+                    "../testdata/journal_file_v2_state_v35_command_v23.hex"
+                ))
+            );
+        } else {
+            assert_eq!(
+                bytes,
+                crate::tests::frozen_hex_fixture(include_str!(
+                    "../testdata/journal_file_v2_state_v36_command_v24.hex"
+                ))
+            );
         }
     }
 }
@@ -948,11 +1011,11 @@ fn file_backed_authority_rejects_pre_v7_state() {
 
 #[test]
 fn file_backed_authority_rejects_previous_and_future_state_versions() {
-    for version in [28, 29, 30, 31, 32, 34] {
+    for version in [28, 29, 30, 31, 32, 33, 34, 35, 37] {
         let tmp = test_util::tempdir();
         let path = tmp.path().join(format!("control-plane-v{version}.state"));
         let current = format_snapshot(&canonical_snapshot_with_node());
-        let unsupported = current.replacen("version=33\n", &format!("version={version}\n"), 1);
+        let unsupported = current.replacen("version=36\n", &format!("version={version}\n"), 1);
         std::fs::write(&path, &unsupported).unwrap();
 
         assert!(matches!(
@@ -1021,7 +1084,7 @@ fn file_backed_authority_rejects_current_state_missing_timestamp_high_water() {
     let path = tmp.path().join("control-plane.state");
     std::fs::write(
         &path,
-        "version=33\nauthority_incarnation=1\ncluster_epoch=1\ninitial_topology=-\n",
+        "version=36\nauthority_incarnation=1\ncluster_epoch=1\ninitial_topology=-\n",
     )
     .unwrap();
     let store = FileControlPlaneStore::new(path);
@@ -2607,7 +2670,7 @@ fn file_backed_authority_rejects_duplicate_pg_acting_set_nodes() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=1\n",
@@ -2630,7 +2693,7 @@ fn file_backed_authority_rejects_current_pg_nodes_absent_from_current_map() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",
@@ -2654,7 +2717,7 @@ fn file_backed_authority_rejects_current_pg_future_metadata_transfer_epoch() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",
@@ -2679,7 +2742,7 @@ fn file_backed_authority_rejects_active_imported_provenance_without_epoch() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",
@@ -2722,7 +2785,7 @@ fn file_backed_authority_rejects_current_or_future_history_epochs() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",
@@ -2745,7 +2808,7 @@ fn file_backed_authority_rejects_history_pg_nodes_absent_from_history_map() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=3\n",
@@ -2770,7 +2833,7 @@ fn file_backed_authority_rejects_reconstructible_observations_in_history() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=3\n",
@@ -2800,7 +2863,7 @@ fn file_backed_authority_rejects_history_pg_future_metadata_transfer_epoch() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=4\n",
@@ -2836,7 +2899,7 @@ fn file_backed_authority_rejects_incomplete_compact_history_routes() {
         let tmp = test_util::tempdir();
         let path = tmp.path().join(format!("control-plane-{index}.state"));
         let contents = format!(
-            "version=33\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\nauthority_incarnation=1\ncluster_epoch=3\ninitial_topology=-\nhistory=2,1\nhistory_node=2,1\n{history_pg}"
+            "version=36\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\nauthority_incarnation=1\ncluster_epoch=3\ninitial_topology=-\nhistory=2,1\nhistory_node=2,1\n{history_pg}"
         );
         std::fs::write(&path, contents).unwrap();
 
@@ -2904,7 +2967,7 @@ fn file_backed_authority_rejects_broken_compact_history_transfer_chains() {
         let tmp = test_util::tempdir();
         let path = tmp.path().join(format!("control-plane-{name}.state"));
         let contents = format!(
-            "version=33\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\nauthority_incarnation=1\ncluster_epoch=3\ninitial_topology=-\n{history}"
+            "version=36\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\nauthority_incarnation=1\ncluster_epoch=3\ninitial_topology=-\n{history}"
         );
         std::fs::write(&path, contents).unwrap();
 
@@ -2972,7 +3035,7 @@ fn file_backed_authority_rejects_invalid_pg_introduction_history() {
         std::fs::write(
             &path,
             format!(
-                "version=33\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\nauthority_incarnation=1\ncluster_epoch=3\ninitial_topology=-\n{history}{current_node}{current_pg}"
+                "version=36\nmax_committed_timestamp_ms=-\nlease_grant_horizon=-\nauthority_incarnation=1\ncluster_epoch=3\ninitial_topology=-\n{history}{current_node}{current_pg}"
             ),
         )
         .unwrap();
@@ -2996,7 +3059,7 @@ fn file_backed_authority_rejects_noncanonical_absent_pg_order() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",
@@ -3048,7 +3111,7 @@ fn file_backed_authority_rejects_current_pg_observation_outside_acting_set() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",
@@ -3074,7 +3137,7 @@ fn file_backed_authority_rejects_current_pg_observation_wrong_epoch() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=3\n",
@@ -3099,7 +3162,7 @@ fn file_backed_authority_rejects_active_pg_observation_with_mismatched_proof() {
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",
@@ -3125,7 +3188,7 @@ fn file_backed_authority_accepts_active_pg_observation_after_metadata_progress()
     let store = FileControlPlaneStore::new(&path);
     let initial = SingleAuthorityControlPlane::open(store.clone()).unwrap();
     let snapshot = parse_snapshot(concat!(
-        "version=33\n",
+        "version=36\n",
         "authority_incarnation=1\n",
         "cluster_epoch=2\n",
         "initial_topology=-\n",
@@ -3153,7 +3216,7 @@ fn file_backed_authority_accepts_active_pg_observation_after_metadata_progress()
 #[test]
 fn control_plane_state_rejects_each_unsupported_metadata_proof_carrier() {
     let current = concat!(
-        "version=33\n",
+        "version=36\n",
         "authority_incarnation=1\n",
         "cluster_epoch=2\n",
         "initial_topology=-\n",
@@ -4343,7 +4406,7 @@ fn file_backed_authority_rejects_active_pg_observation_with_non_current_pending_
     std::fs::write(
         &path,
         concat!(
-            "version=33\ninitial_topology=-\n",
+            "version=36\ninitial_topology=-\n",
             "max_committed_timestamp_ms=-\nlease_grant_horizon=-\n",
             "authority_incarnation=1\n",
             "cluster_epoch=2\n",

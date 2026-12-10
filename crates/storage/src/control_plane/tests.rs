@@ -289,8 +289,12 @@ fn control_plane_rpc_v18_frame_encoding_is_exact() {
 
 #[test]
 fn control_plane_rpc_v19_frame_encoding_is_exact() {
-    let frame =
-        encode_control_plane_rpc_frame(ControlPlaneRpcKind::RuntimeMapStatus, &[1, 2, 3]).unwrap();
+    let frame = encode_control_plane_rpc_frame_with_version(
+        ControlPlaneRpcKind::RuntimeMapStatus,
+        &[1, 2, 3],
+        19,
+    )
+    .unwrap();
     assert_eq!(
         frame,
         [
@@ -299,6 +303,10 @@ fn control_plane_rpc_v19_frame_encoding_is_exact() {
             9, 1, 2, 3
         ]
     );
+    assert!(matches!(
+        read_control_plane_rpc_frame(&mut std::io::Cursor::new(frame)),
+        Err(ControlPlaneError::RpcProtocol { diagnostic }) if diagnostic.as_str() == "unsupported control-plane RPC version 19"
+    ));
 }
 
 #[test]
@@ -1640,15 +1648,15 @@ fn control_plane_state_version_failures_are_typed_before_state_construction() {
         require_current_control_plane_state_version(None),
         Err(ControlPlaneStateVersionError::Missing)
     );
-    for version in [28, 29, 30, 31, 32, 34] {
+    for version in [28, 29, 30, 31, 32, 33, 34, 35, 37] {
         assert_eq!(
             require_current_control_plane_state_version(Some(version)),
             Err(ControlPlaneStateVersionError::Unsupported(version))
         );
     }
     assert_eq!(
-        require_current_control_plane_state_version(Some(33)),
-        Ok(33)
+        require_current_control_plane_state_version(Some(36)),
+        Ok(36)
     );
 
     assert!(matches!(
@@ -1809,11 +1817,11 @@ fn canonical_control_plane_state_v30_text_remains_rejected_evidence() {
 }
 
 #[test]
-fn canonical_control_plane_state_v33_text_is_exact() {
+fn canonical_control_plane_state_v36_text_is_exact() {
     assert_eq!(
         format_snapshot(&canonical_snapshot_with_node()),
         concat!(
-            "version=33\n",
+            "version=36\n",
             "authority_incarnation=1\n",
             "cluster_epoch=1\n",
             "initial_topology=-\n",
@@ -1887,7 +1895,7 @@ fn canonical_control_plane_state_v31_representative_aggregate_remains_rejected_e
 }
 
 #[test]
-fn canonical_control_plane_state_v33_representative_aggregate_is_stable() {
+fn canonical_control_plane_state_v36_representative_aggregate_is_stable() {
     let historical = crate::tests::frozen_hex_fixture(include_str!(
         "testdata/state_v32_canonical_v8_aggregate.hex"
     ));
@@ -2405,7 +2413,7 @@ fn canonical_control_plane_state_v33_representative_aggregate_is_stable() {
         aggregate_text.push_str(&formatted);
     }
     for required_record in [
-        "version=33\n",
+        "version=36\n",
         "initial_topology=9,",
         "lease_grant_horizon=7,11,2500\n",
         "history=",
@@ -2479,10 +2487,49 @@ fn canonical_control_plane_state_v33_representative_aggregate_is_stable() {
         );
         remaining = tail;
     }
+    let predecessor = crate::tests::frozen_hex_fixture(include_str!(
+        "testdata/state_v33_canonical_v10_aggregate.hex"
+    ));
+    let mut remaining = predecessor.as_slice();
+    while !remaining.is_empty() {
+        let (length, tail) = remaining.split_at(8);
+        let (bytes, tail) = tail.split_at(u64::from_be_bytes(length.try_into().unwrap()) as usize);
+        assert!(
+            matches!(parse_snapshot(std::str::from_utf8(bytes).unwrap()),
+            Err(ControlPlaneError::Parse { message, .. }) if message == "unsupported control-plane state version 33")
+        );
+        remaining = tail;
+    }
+    let predecessor = crate::tests::frozen_hex_fixture(include_str!(
+        "testdata/state_v34_canonical_v10_aggregate.hex"
+    ));
+    let mut remaining = predecessor.as_slice();
+    while !remaining.is_empty() {
+        let (length, tail) = remaining.split_at(8);
+        let (bytes, tail) = tail.split_at(u64::from_be_bytes(length.try_into().unwrap()) as usize);
+        assert!(matches!(
+            parse_snapshot(std::str::from_utf8(bytes).unwrap()),
+            Err(ControlPlaneError::Parse { message, .. }) if message == "unsupported control-plane state version 34"
+        ));
+        remaining = tail;
+    }
+    let predecessor = crate::tests::frozen_hex_fixture(include_str!(
+        "testdata/state_v35_canonical_v10_aggregate.hex"
+    ));
+    let mut remaining = predecessor.as_slice();
+    while !remaining.is_empty() {
+        let (length, tail) = remaining.split_at(8);
+        let (bytes, tail) = tail.split_at(u64::from_be_bytes(length.try_into().unwrap()) as usize);
+        assert!(matches!(
+            parse_snapshot(std::str::from_utf8(bytes).unwrap()),
+            Err(ControlPlaneError::Parse { message, .. }) if message == "unsupported control-plane state version 35"
+        ));
+        remaining = tail;
+    }
     assert_eq!(
         aggregate,
         crate::tests::frozen_hex_fixture(include_str!(
-            "testdata/state_v33_canonical_v10_aggregate.hex"
+            "testdata/state_v36_canonical_v10_aggregate.hex"
         ))
     );
 }
@@ -2676,7 +2723,7 @@ fn test_auth(cluster_id: &str) -> TestControlPlaneAuth {
     TestControlPlaneAuth::new(cluster_id)
 }
 
-fn storage_node_auth_credential(
+pub(super) fn storage_node_auth_credential(
     cluster_id: &str,
     node_id: u32,
     incarnation: u64,
@@ -2684,7 +2731,9 @@ fn storage_node_auth_credential(
     test_auth(cluster_id).storage_node_credential(node_id, incarnation)
 }
 
-fn storage_node_auth_node_credential(node_id: u32) -> ControlPlaneStorageNodeAuthCredential {
+pub(super) fn storage_node_auth_node_credential(
+    node_id: u32,
+) -> ControlPlaneStorageNodeAuthCredential {
     test_auth("auth-cluster").storage_node_config(node_id)
 }
 
@@ -2720,7 +2769,10 @@ fn frontend_auth_config_credential_with(
     )
 }
 
-fn frontend_auth_credential(cluster_id: &str, instance_id: &str) -> ControlPlaneScopedCredential {
+pub(super) fn frontend_auth_credential(
+    cluster_id: &str,
+    instance_id: &str,
+) -> ControlPlaneScopedCredential {
     test_auth(cluster_id).frontend_credential(instance_id)
 }
 
@@ -2742,7 +2794,7 @@ fn admin_auth_credential(cluster_id: &str, instance_id: &str) -> ControlPlaneSco
     test_auth(cluster_id).admin_credential(instance_id)
 }
 
-fn storage_node_auth_verifier(
+pub(super) fn storage_node_auth_verifier(
     cluster_id: &str,
     credentials: Vec<ControlPlaneStorageNodeAuthCredential>,
 ) -> ControlPlaneUnixAuthVerifier {

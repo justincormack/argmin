@@ -17,7 +17,7 @@ const CONTROL_PLANE_RPC_CATALOGUE_HISTORY_KINDS: [PgClusterMapHistoryRouteRefere
     PgClusterMapHistoryRouteReferenceKind::MetadataCommandResource,
     PgClusterMapHistoryRouteReferenceKind::ObjectPayloadReclaimClaim,
 ];
-const CONTROL_PLANE_RPC_CATALOGUE_METRIC_KINDS: [observability::ControlPlaneRpcMetricKind; 17] = {
+const CONTROL_PLANE_RPC_CATALOGUE_METRIC_KINDS: [observability::ControlPlaneRpcMetricKind; 19] = {
     use observability::ControlPlaneRpcMetricKind as Kind;
     [
         Kind::RuntimeMapSnapshot,
@@ -37,6 +37,8 @@ const CONTROL_PLANE_RPC_CATALOGUE_METRIC_KINDS: [observability::ControlPlaneRpcM
         Kind::RuntimeMapDiagnostics,
         Kind::Unknown,
         Kind::ServingPgRuntimeMapSnapshot,
+        Kind::PeeringPrimarySelection,
+        Kind::PeeringRetirementAcknowledgement,
     ]
 };
 const CONTROL_PLANE_RPC_CATALOGUE_RECOVERY_FAILURE_KINDS:
@@ -326,6 +328,12 @@ fn control_plane_rpc_catalogue_request(
 ) -> Result<Vec<u8>, ControlPlaneError> {
     let mut payload = Vec::new();
     match kind {
+        ControlPlaneRpcKind::PeeringPrimarySelection => {
+            return Ok(peering_selection_catalogue_request())
+        }
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement => {
+            return Ok(retirement_exchange::fixture_query())
+        }
         ControlPlaneRpcKind::RuntimeMapSnapshot
         | ControlPlaneRpcKind::TriggerRaftSnapshotAndPurge
         | ControlPlaneRpcKind::TriggerRaftElection
@@ -387,6 +395,14 @@ fn validate_control_plane_rpc_catalogue_request(
 ) -> Result<(), ControlPlaneError> {
     let mut reader = PayloadReader::new(payload);
     match kind {
+        ControlPlaneRpcKind::PeeringPrimarySelection => {
+            peering_selection_wire::Request::decode(payload).unwrap();
+            return Ok(());
+        }
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement => {
+            retirement_exchange::Query::decode(payload)?;
+            return Ok(());
+        }
         ControlPlaneRpcKind::RuntimeMapSnapshot
         | ControlPlaneRpcKind::TriggerRaftSnapshotAndPurge
         | ControlPlaneRpcKind::TriggerRaftElection
@@ -655,6 +671,14 @@ fn control_plane_rpc_catalogue_success(
 ) -> Result<Vec<u8>, ControlPlaneError> {
     let mut payload = Vec::new();
     match kind {
+        ControlPlaneRpcKind::PeeringPrimarySelection => {
+            return Ok(crate::tests::frozen_hex_fixture(include_str!(
+                "../testdata/peering_primary_selection_reply_v1_log_v1_state_v10.hex"
+            )))
+        }
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement => {
+            return Ok(retirement_exchange::fixture_reply())
+        }
         ControlPlaneRpcKind::RuntimeMapSnapshot
         | ControlPlaneRpcKind::SetPgActingSetWithMetadataTransferRuntimeMap
         | ControlPlaneRpcKind::InstallUnavailablePgTransitionRuntimeMap
@@ -723,6 +747,18 @@ fn validate_control_plane_rpc_catalogue_success(
 ) -> Result<(), ControlPlaneError> {
     let mut reader = PayloadReader::new(payload);
     match kind {
+        ControlPlaneRpcKind::PeeringPrimarySelection => {
+            peering_selection_wire::Request::decode(&peering_selection_catalogue_request())
+                .unwrap()
+                .decode_reply(payload, NodeId::new(4))
+                .unwrap();
+            return Ok(());
+        }
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement => {
+            retirement_exchange::Query::decode(&retirement_exchange::fixture_query())?
+                .require_reply(payload)?;
+            return Ok(());
+        }
         ControlPlaneRpcKind::RuntimeMapSnapshot
         | ControlPlaneRpcKind::SetPgActingSetWithMetadataTransferRuntimeMap
         | ControlPlaneRpcKind::InstallUnavailablePgTransitionRuntimeMap
@@ -1406,7 +1442,7 @@ fn control_plane_rpc_v17_operation_catalogue_remains_rejected_evidence() {
 }
 
 #[test]
-fn control_plane_rpc_v19_operation_catalogue_is_exact() {
+fn control_plane_rpc_v21_operation_catalogue_is_exact() {
     let historical = crate::tests::frozen_hex_fixture(include_str!(
         "../testdata/rpc_v18_canonical_v8_aggregate.hex"
     ));
@@ -1613,6 +1649,32 @@ fn control_plane_rpc_v19_operation_catalogue_is_exact() {
             &response,
         );
     }
+    let selection_error = encode_control_plane_rpc_response(Err(ControlPlaneError::rpc_remote(
+        "Peering primary selection expired before response".to_owned(),
+    )))
+    .unwrap();
+    append_control_plane_rpc_catalogue_frame(
+        &mut aggregate,
+        3,
+        ControlPlaneRpcKind::PeeringPrimarySelection,
+        &selection_error,
+    );
+    let retirement_error = encode_control_plane_rpc_response(Err(ControlPlaneError::rpc_remote(
+        "no exact committed retirement acknowledgement",
+    )))
+    .unwrap();
+    append_control_plane_rpc_catalogue_frame(
+        &mut aggregate,
+        3,
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement,
+        &retirement_error,
+    );
+    assert_eq!(
+        aggregate,
+        crate::tests::frozen_hex_fixture(include_str!(
+            "../testdata/rpc_v21_canonical_v10_aggregate.hex"
+        ))
+    );
     assert_eq!(
         response_statuses.into_iter().collect::<Vec<_>>(),
         ControlPlaneRpcResponseStatus::ALL
@@ -1655,17 +1717,437 @@ fn control_plane_rpc_v19_operation_catalogue_is_exact() {
         );
         remaining = tail;
     }
+    let take_frame = |bytes: &mut &[u8]| {
+        let section = bytes[0];
+        let length = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        let (frame, tail) = bytes[5..].split_at(length);
+        *bytes = tail;
+        (section, frame.to_vec())
+    };
+    for (version, frozen) in [
+        (
+            19,
+            include_str!("../testdata/rpc_v19_canonical_v10_aggregate.hex"),
+        ),
+        (
+            20,
+            include_str!("../testdata/rpc_v20_canonical_v10_aggregate.hex"),
+        ),
+    ] {
+        let predecessor = crate::tests::frozen_hex_fixture(frozen);
+        let mut predecessor = predecessor.as_slice();
+        let mut current = aggregate.as_slice();
+        let reason = format!("unsupported control-plane RPC version {version}");
+        while !current.is_empty() {
+            let (section, frame) = take_frame(&mut current);
+            let (kind, payload) =
+                read_control_plane_rpc_frame(&mut std::io::Cursor::new(&frame)).unwrap();
+            if kind.as_u16() > version {
+                continue;
+            }
+            let (old_section, old_frame) = take_frame(&mut predecessor);
+            assert_eq!(section, old_section);
+            if !(kind == ControlPlaneRpcKind::RuntimeMapDiagnostics && section == 2) {
+                assert_eq!(
+                    encode_control_plane_rpc_frame_with_version(kind, &payload, version).unwrap(),
+                    old_frame
+                );
+            }
+            assert!(matches!(
+                read_control_plane_rpc_frame(&mut std::io::Cursor::new(old_frame)),
+                Err(ControlPlaneError::RpcProtocol { diagnostic }) if diagnostic.as_str() == reason
+            ));
+        }
+        assert!(predecessor.is_empty());
+    }
+}
+
+fn peering_selection_catalogue_request() -> Vec<u8> {
+    crate::tests::frozen_hex_fixture(include_str!(
+        "../testdata/peering_primary_selection_request_v1.hex"
+    ))
+}
+
+#[test]
+fn control_plane_rpc_peering_storage_read_caps_precede_reservation() {
+    for kind in [
+        ControlPlaneRpcKind::PeeringPrimarySelection,
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement,
+    ] {
+        for (offset, accepted) in [(0, true), (1, false)] {
+            let payload = vec![1; PEERING_STORAGE_READ_RPC_ENVELOPE_LIMIT + offset];
+            let frame = encode_control_plane_rpc_frame(kind, &payload).unwrap();
+            let mut reserved = false;
+            let result = read_control_plane_rpc_frame_with_reservation(
+                &mut std::io::Cursor::new(frame),
+                |_| {
+                    reserved = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(reserved, accepted);
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
+}
+
+#[test]
+fn authenticated_control_plane_rpc_v20_peering_selection_composite() {
+    let kind = ControlPlaneRpcKind::PeeringPrimarySelection;
+    let client = AuthenticatedUnixControlPlaneClient::new(
+        UnixControlPlaneClient::new("unused"),
+        storage_node_auth_credential("auth-cluster", 4, 1),
+    );
+    let payload = peering_selection_catalogue_request();
+    let signed_request = client
+        .sign_read_only_request(kind, 10_000, payload.clone())
+        .unwrap();
+    let verifier =
+        storage_node_auth_verifier("auth-cluster", vec![storage_node_auth_node_credential(4)]);
+    let verified = verify_control_plane_authenticated_request(
+        ControlPlaneRpcRequest {
+            kind,
+            payload: signed_request.clone(),
+        },
+        Some(&verifier),
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(verified.payload, payload);
+    let reply = control_plane_rpc_catalogue_success(kind).unwrap();
+    let mut frame = encode_control_plane_rpc_frame_with_version(kind, &signed_request, 20).unwrap();
+    let response_credential = client
+        .credential
+        .runtime_map_response_credential_for_storage_node()
+        .unwrap();
+    for (status, response_body) in [
+        (
+            0,
+            encode_control_plane_rpc_response(Ok(reply.clone())).unwrap(),
+        ),
+        (
+            1,
+            encode_control_plane_rpc_response(Err(ControlPlaneError::rpc_remote(
+                "Peering primary selection expired before response".to_owned(),
+            )))
+            .unwrap(),
+        ),
+    ] {
+        let response = sign_control_plane_response_payload(
+            kind,
+            &response_credential,
+            client.credential.principal().clone(),
+            ControlPlaneAuthOperation::RuntimeMapResponse,
+            10_001,
+            response_body.clone(),
+        )
+        .unwrap();
+        let verified = client
+            .verify_runtime_map_response(kind, 10_001, &response)
+            .unwrap();
+        assert_eq!(verified, response_body);
+        if status == 0 {
+            assert_eq!(decode_control_plane_rpc_response(verified).unwrap(), reply);
+        } else {
+            assert!(decode_control_plane_rpc_response(verified)
+                .unwrap_err()
+                .retained_diagnostic_message()
+                .contains("expired before response"));
+        }
+        frame.extend_from_slice(
+            &encode_control_plane_rpc_frame_with_version(kind, &response, 20).unwrap(),
+        );
+    }
     assert_eq!(
-        aggregate,
+        frame,
         crate::tests::frozen_hex_fixture(include_str!(
-            "../testdata/rpc_v19_canonical_v10_aggregate.hex"
+            "../testdata/peering_primary_selection_cp_rpc_v20_auth_v2_payload_v1_state_v10.hex"
         ))
     );
 }
 
 #[test]
-fn authenticated_control_plane_rpc_v14_through_v19_auth_v1_payload_bindings_are_exact() {
-    assert_eq!(CONTROL_PLANE_RPC_VERSION, 19);
+fn authenticated_control_plane_rpc_v21_peering_retirement_acknowledgement_composite() {
+    let kind = ControlPlaneRpcKind::PeeringRetirementAcknowledgement;
+    let client = AuthenticatedUnixControlPlaneClient::new(
+        UnixControlPlaneClient::new("unused"),
+        storage_node_auth_credential("auth-cluster", 4, 1),
+    );
+    let verifier =
+        storage_node_auth_verifier("auth-cluster", vec![storage_node_auth_node_credential(4)]);
+    let request = retirement_exchange::fixture_query();
+    let signed_request = client
+        .sign_read_only_request(kind, 10_000, request.clone())
+        .unwrap();
+    let verify_request = |kind, payload| {
+        verify_control_plane_authenticated_request(
+            ControlPlaneRpcRequest { kind, payload },
+            Some(&verifier),
+            10_000,
+        )
+    };
+    let verified = verify_request(kind, signed_request.clone()).unwrap();
+    assert_eq!(verified.payload, request);
+    assert!(verify_control_plane_authenticated_request(
+        ControlPlaneRpcRequest {
+            kind,
+            payload: request.clone()
+        },
+        None,
+        10_000
+    )
+    .is_err());
+    assert!(verify_request(
+        ControlPlaneRpcKind::PeeringPrimarySelection,
+        signed_request.clone()
+    )
+    .is_err());
+    let mut tampered = signed_request.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(verify_request(kind, tampered).is_err());
+    let mut crossed = request.clone();
+    crossed[29] = 2; // principal incarnation differs from the signed envelope.
+    assert!(verify_request(
+        kind,
+        client
+            .sign_read_only_request(kind, 10_000, crossed)
+            .unwrap()
+    )
+    .is_err());
+    let query = retirement_exchange::Query::decode(&request).unwrap();
+    let mut other = request.clone();
+    other[6] ^= 1; // another attempt for the same receipt.
+    let other = retirement_exchange::Query::decode(&other).unwrap();
+    let mut frame = encode_control_plane_rpc_frame(kind, &signed_request).unwrap();
+    let auth = verified.response_auth.unwrap();
+    for payload in [
+        Ok(retirement_exchange::fixture_reply()),
+        Err(ControlPlaneError::rpc_remote(
+            "no exact committed retirement acknowledgement",
+        )),
+    ] {
+        let body = encode_control_plane_rpc_response(payload).unwrap();
+        let signed = sign_control_plane_response_payload(
+            kind,
+            &auth.credential,
+            auth.target.clone(),
+            auth.operation,
+            10_001,
+            body.clone(),
+        )
+        .unwrap();
+        let verified = client
+            .verify_runtime_map_response(kind, 10_001, &signed)
+            .unwrap();
+        assert_eq!(verified, body);
+        if let Ok(payload) = decode_control_plane_rpc_response(verified) {
+            query.require_reply(&payload).unwrap();
+            assert!(other.require_reply(&payload).is_err());
+        }
+        frame.extend_from_slice(&encode_control_plane_rpc_frame(kind, &signed).unwrap());
+    }
+    assert_eq!(
+        frame,
+        crate::tests::frozen_hex_fixture(include_str!(
+            "../testdata/peering_retirement_ack_cp_rpc_v21_auth_v2_payload_v1_state_v10.hex"
+        ))
+    );
+}
+
+#[test]
+fn authenticated_control_plane_rpc_v21_marker_deletion_composite() {
+    authenticated_control_plane_rpc_v21_marker_lookup_composite(false);
+}
+
+#[test]
+fn authenticated_control_plane_rpc_v21_marker_completion_composite() {
+    authenticated_control_plane_rpc_v21_marker_lookup_composite(true);
+}
+
+fn authenticated_control_plane_rpc_v21_marker_lookup_composite(completion: bool) {
+    let kind = ControlPlaneRpcKind::PeeringRetirementAcknowledgement;
+    let client = AuthenticatedUnixControlPlaneClient::new(
+        UnixControlPlaneClient::new("unused"),
+        storage_node_auth_credential("auth-cluster", 4, 1),
+    );
+    let verifier =
+        storage_node_auth_verifier("auth-cluster", vec![storage_node_auth_node_credential(4)]);
+    let (request, reply) = if completion {
+        retirement_exchange::marker_completion_fixture()
+    } else {
+        retirement_exchange::marker_deletion_fixture()
+    };
+    let signed = client
+        .sign_read_only_request(kind, 10_000, request.clone())
+        .unwrap();
+    let verify = |payload| {
+        verify_control_plane_authenticated_request(
+            ControlPlaneRpcRequest { kind, payload },
+            Some(&verifier),
+            10_000,
+        )
+    };
+    let verified = verify(signed.clone()).unwrap();
+    assert_eq!(verified.payload, request);
+    assert!(verify(request.clone()).is_err());
+    let mut crossed = request.clone();
+    crossed[29] = 2;
+    assert!(verify(
+        client
+            .sign_read_only_request(kind, 10_000, crossed)
+            .unwrap()
+    )
+    .is_err());
+    let mut overlong = request.clone();
+    overlong[30..38]
+        .copy_from_slice(&(10_001 + CONTROL_PLANE_RPC_READ_AUTH_REPLAY_WINDOW_MS).to_be_bytes());
+    assert!(verify(
+        client
+            .sign_read_only_request(kind, 10_000, overlong)
+            .unwrap()
+    )
+    .is_err());
+    let auth = verified.response_auth.unwrap();
+    let mut frame = encode_control_plane_rpc_frame(kind, &signed).unwrap();
+    let query = retirement_exchange::Query::decode(&request).unwrap();
+    for payload in [
+        Ok(reply),
+        Err(ControlPlaneError::rpc_remote(if completion {
+            "no exact durable marker completion"
+        } else {
+            "no exact committed marker deletion authorization"
+        })),
+    ] {
+        let body = encode_control_plane_rpc_response(payload).unwrap();
+        let signed = sign_control_plane_response_payload(
+            kind,
+            &auth.credential,
+            auth.target.clone(),
+            auth.operation,
+            10_001,
+            body,
+        )
+        .unwrap();
+        let verified = client
+            .verify_runtime_map_response(kind, 10_001, &signed)
+            .unwrap();
+        if let Ok(payload) = decode_control_plane_rpc_response(verified) {
+            if completion {
+                query.require_marker_completion_reply(&payload).unwrap();
+            } else {
+                assert!(query.require_marker_deletion_reply(&payload).is_ok());
+            }
+            let mut damaged = signed.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(client
+                .verify_runtime_map_response(kind, 10_001, &damaged)
+                .is_err());
+        }
+        frame.extend_from_slice(&encode_control_plane_rpc_frame(kind, &signed).unwrap());
+    }
+    assert_eq!(
+        frame,
+        crate::tests::frozen_hex_fixture(if completion {
+            include_str!(
+                "../testdata/peering_marker_completion_cp_rpc_v21_auth_v2_payload_v3_state_v10.hex"
+            )
+        } else {
+            include_str!(
+                "../testdata/peering_marker_deletion_cp_rpc_v21_auth_v2_payload_v2_state_v10.hex"
+            )
+        })
+    );
+}
+
+#[test]
+fn peering_retirement_acknowledgement_rpc_discards_positive_reply_at_cutoff() {
+    struct MatchingAuthority;
+    impl ControlPlaneRuntimeMapSource for MatchingAuthority {
+        fn read_peering_retirement_acknowledgement(
+            &self,
+            _query: PeeringRetirementReceiptQuery,
+            _incarnation: u64,
+        ) -> Result<bool, ControlPlaneError> {
+            Ok(true)
+        }
+
+        fn read_peering_marker_deletion_authorization(
+            &self,
+            _query: PeeringRetirementReceiptQuery,
+            _incarnation: u64,
+            _now_ms: u64,
+            _not_after_ms: u64,
+        ) -> Result<Option<[u8; 32]>, ControlPlaneError> {
+            Ok(Some([0xa4; 32]))
+        }
+
+        fn read_peering_marker_completion(
+            &self,
+            _query: PeeringRetirementReceiptQuery,
+            prune_sha256: [u8; 32],
+            _incarnation: u64,
+            _now_ms: u64,
+            _not_after_ms: u64,
+        ) -> Result<bool, ControlPlaneError> {
+            Ok(prune_sha256 == [0x5a; 32])
+        }
+
+        fn runtime_map_snapshot(
+            &self,
+            _now_ms: u64,
+        ) -> Result<ClusterRuntimeMapSnapshot, ControlPlaneError> {
+            unreachable!("the acknowledgement must use its own read")
+        }
+
+        fn serving_pg_runtime_map_snapshot(
+            &self,
+            _pg: PgId,
+            _now_ms: u64,
+        ) -> Result<ClusterRuntimeMapSnapshot, ControlPlaneError> {
+            unreachable!("the acknowledgement must use its own read")
+        }
+    }
+    let client = AuthenticatedUnixControlPlaneClient::new(
+        UnixControlPlaneClient::new("unused"),
+        storage_node_auth_credential("auth-cluster", 4, 1),
+    );
+    let kind = ControlPlaneRpcKind::PeeringRetirementAcknowledgement;
+    for request in [
+        retirement_exchange::fixture_query(),
+        retirement_exchange::marker_deletion_fixture().0,
+        retirement_exchange::marker_completion_fixture().0,
+    ] {
+        for samples in [&[10_500][..], &[10_499, 10_500], &[10_499, 10_498]] {
+            let mut clock = samples.iter().copied();
+            let response = build_peering_retirement_acknowledgement_response(
+                &MatchingAuthority,
+                &request,
+                ControlPlaneUnixResponseAuth {
+                    credential: client
+                        .credential
+                        .runtime_map_response_credential_for_storage_node()
+                        .unwrap(),
+                    target: client.credential.principal().clone(),
+                    operation: ControlPlaneAuthOperation::RuntimeMapResponse,
+                },
+                10_000,
+                || Ok(clock.next().expect("unexpected authority clock read")),
+            )
+            .unwrap();
+            assert!(clock.next().is_none());
+            let verified = client
+                .verify_runtime_map_response(kind, 10_500, &response.payload)
+                .unwrap();
+            let error = decode_control_plane_rpc_response(verified).unwrap_err();
+            assert!(error
+                .retained_diagnostic_message()
+                .contains("expired before response"));
+        }
+    }
+}
+
+#[test]
+fn authenticated_control_plane_rpc_v21_auth_v2_runtime_map_status_composite() {
     let kind = ControlPlaneRpcKind::RuntimeMapStatus;
     let credential = frontend_auth_credential("auth-cluster", "frontend-1");
     let verifier = frontend_auth_verifier("auth-cluster", "frontend-1");
@@ -1676,61 +2158,23 @@ fn authenticated_control_plane_rpc_v14_through_v19_auth_v1_payload_bindings_are_
         Some(1_000),
         Some(6_000),
     );
-    assert!(request.payload.starts_with(b"ARGCPAUT\x00\x01"));
+    assert_eq!(CONTROL_PLANE_RPC_VERSION, 21);
+    assert!(request.payload.starts_with(b"ARGCPAUT\x00\x02"));
     let request_envelope =
         ControlPlaneAuthEnvelope::decode_frame(&request.payload, CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN)
             .unwrap();
     assert_eq!(request_envelope.payload(), &[0x00, 0x0c]);
     let request_frame = encode_control_plane_rpc_frame(kind, &request.payload).unwrap();
-    assert!(request_frame.starts_with(b"argmin-control-plane-rpc\x00\x13"));
-    let v14_request_frame =
-        encode_control_plane_rpc_frame_with_version(kind, &request.payload, 14).unwrap();
-    assert_eq!(
-        (
-            v14_request_frame.len(),
-            hex_encode(&checksum::sha256::digest(&v14_request_frame))
-        ),
-        (
-            182,
-            "8e6ced7925437cef8aae609508634cdcd86e76088d8e4b5816654f77652f4419".to_owned()
-        )
-    );
-    let v15_request_frame =
-        encode_control_plane_rpc_frame_with_version(kind, &request.payload, 15).unwrap();
-    assert_eq!(
-        (
-            v15_request_frame.len(),
-            hex_encode(&checksum::sha256::digest(&v15_request_frame))
-        ),
-        (
-            182,
-            "37645109ed5bf0542da0101873aebdfffd5f2eae42bd51d2b4a7956cb31584da".to_owned()
-        )
-    );
-    let v16_request_frame =
-        encode_control_plane_rpc_frame_with_version(kind, &request.payload, 16).unwrap();
-    assert_eq!(
-        (
-            v16_request_frame.len(),
-            hex_encode(&checksum::sha256::digest(&v16_request_frame))
-        ),
-        (
-            182,
-            "7e3502c39d454c15a2fd8040e056422482506bb5dfb8c5c916fd5413e5e9b737".to_owned()
-        )
-    );
     let verified = verify_control_plane_unix_request(request, Some(&verifier), 1_000).unwrap();
     assert_eq!(verified.kind, kind);
     assert!(verified.payload.is_empty());
     assert!(verified.response_auth.is_some());
 
     let logical_response = vec![0xa5, 0x5a];
-    let encoded_response = encode_control_plane_rpc_response(Ok(logical_response.clone())).unwrap();
-    let response =
+    let signed =
         signed_runtime_map_response_payload(kind, &credential, logical_response.clone(), 1_001);
     let response_envelope =
-        ControlPlaneAuthEnvelope::decode_frame(&response, CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN)
-            .unwrap();
+        ControlPlaneAuthEnvelope::decode_frame(&signed, CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN).unwrap();
     assert_eq!(
         response_envelope.payload(),
         &[0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x02, 0xa5, 0x5a]
@@ -1741,91 +2185,87 @@ fn authenticated_control_plane_rpc_v14_through_v19_auth_v1_payload_bindings_are_
     );
     assert_eq!(
         client
-            .verify_runtime_map_response(kind, 1_001, &response)
+            .verify_runtime_map_response(kind, 1_001, &signed)
             .unwrap(),
-        encoded_response
+        encode_control_plane_rpc_response(Ok(logical_response)).unwrap()
     );
-    let response_frame = encode_control_plane_rpc_frame(kind, &response).unwrap();
-    let v14_response_frame =
-        encode_control_plane_rpc_frame_with_version(kind, &response, 14).unwrap();
+    let composite = [
+        request_frame,
+        encode_control_plane_rpc_frame(kind, &signed).unwrap(),
+    ]
+    .concat();
     assert_eq!(
-        (
-            v14_response_frame.len(),
-            hex_encode(&checksum::sha256::digest(&v14_response_frame))
-        ),
-        (
-            190,
-            "72f5e379703b62bcd438281d63ac0dcc9c937400004d8c75e4014bb43b1128b7".to_owned()
-        )
+        composite,
+        crate::tests::frozen_hex_fixture(include_str!(
+            "../testdata/runtime_map_status_cp_rpc_v21_auth_v2.hex"
+        ))
     );
-    let v15_response_frame =
-        encode_control_plane_rpc_frame_with_version(kind, &response, 15).unwrap();
-    assert_eq!(
-        (
-            v15_response_frame.len(),
-            hex_encode(&checksum::sha256::digest(&v15_response_frame))
-        ),
-        (
-            190,
-            "ae755056e5f6f4308f6e28c788cdfcd204f74e8d383bf0188cbb08b7873bce9d".to_owned()
-        )
-    );
-    let v16_response_frame =
-        encode_control_plane_rpc_frame_with_version(kind, &response, 16).unwrap();
-    assert_eq!(
-        (
-            v16_response_frame.len(),
-            hex_encode(&checksum::sha256::digest(&v16_response_frame))
-        ),
-        (
-            190,
-            "91cb6a680b0305c3c6e87404f0b2a77e1f94ee6634ff9c1207532d6e30292059".to_owned()
-        )
-    );
+}
 
-    let mut old_request = request_frame.clone();
-    let mut old_response = response_frame.clone();
-    // The auth-v1 signed payload is unchanged; only outer v18 framing differs.
-    old_request = encode_control_plane_rpc_frame_with_version(
-        kind,
-        &old_request[CONTROL_PLANE_RPC_MAGIC.len() + 16..],
-        18,
-    )
-    .unwrap();
-    old_response = encode_control_plane_rpc_frame_with_version(
-        kind,
-        &old_response[CONTROL_PLANE_RPC_MAGIC.len() + 16..],
-        18,
-    )
-    .unwrap();
-    assert_eq!(
+#[test]
+fn frozen_control_plane_rpc_auth_v1_composites_reject_at_the_authentication_boundary() {
+    use crate::control_plane_auth::{
+        ControlPlaneAuthEnvelopeDecodeError, ControlPlaneAuthEnvelopeFormatError,
+    };
+    // Split by the historical outer frame grammar; older outer versions
+    // may be rejected earlier by the current transport.
+    for (fixture, versions) in [
         (
-            old_request.len(),
-            hex_encode(&checksum::sha256::digest(&old_request))
+            include_str!("../testdata/runtime_map_status_cp_rpc_v14_v15_v16_v18_v19_auth_v1.hex"),
+            &[14_u16, 14, 15, 15, 16, 16, 18, 18, 19, 19][..],
         ),
         (
-            182,
-            "5261e9e25d892d569ab7a828ebd15c38995bcec3c618571c5022faab01c2573a".to_owned()
-        )
-    );
-    assert_eq!(
-        (
-            old_response.len(),
-            hex_encode(&checksum::sha256::digest(&old_response))
+            include_str!(
+                "../testdata/peering_primary_selection_cp_rpc_v20_auth_v1_payload_v1_state_v10.hex"
+            ),
+            &[20_u16; 3],
         ),
         (
-            190,
-            "4495d60d3e3b5cc2bd733ff0b9e92c28af038c505b61fd8718e68d5a8a908ad5".to_owned()
-        )
-    );
-    assert_eq!(
-        hex_encode(&checksum::sha256::digest(&request_frame)),
-        "395f801671ecd79703728ae2a796ce9fc14d0fcb658bbbdcc5e7302245e3a7b1"
-    );
-    assert_eq!(
-        hex_encode(&checksum::sha256::digest(&response_frame)),
-        "92aff4ad3f25ab335ae755722a6c5e17e8c309d40cc8062d24ec54839ad6d6c4"
-    );
+            include_str!(
+                "../testdata/peering_retirement_ack_cp_rpc_v21_auth_v1_payload_v1_state_v10.hex"
+            ),
+            &[21_u16; 3],
+        ),
+        (
+            include_str!(
+                "../testdata/peering_marker_completion_cp_rpc_v21_auth_v1_payload_v3_state_v10.hex"
+            ),
+            &[21_u16; 3],
+        ),
+        (
+            include_str!(
+                "../testdata/peering_marker_deletion_cp_rpc_v21_auth_v1_payload_v2_state_v10.hex"
+            ),
+            &[21_u16; 3],
+        ),
+    ] {
+        let frozen = crate::tests::frozen_hex_fixture(fixture);
+        let mut remaining = frozen.as_slice();
+        for &version in versions {
+            let (header, rest) = remaining.split_at(control_plane_rpc_frame_overhead());
+            assert!(header.starts_with(CONTROL_PLANE_RPC_MAGIC));
+            let mut header = PayloadReader::new(&header[CONTROL_PLANE_RPC_MAGIC.len()..]);
+            assert_eq!(header.read_u16().unwrap(), version);
+            let kind = ControlPlaneRpcKind::from_u16(header.read_u16().unwrap()).unwrap();
+            let len = header.read_u32().unwrap() as usize;
+            let (signed, rest) = rest.split_at(len);
+            assert_eq!(
+                encode_control_plane_rpc_frame_with_version(kind, signed, version).unwrap(),
+                &remaining[..control_plane_rpc_frame_overhead() + len]
+            );
+            assert!(matches!(
+                ControlPlaneAuthEnvelope::decode_frame_classified(
+                    signed,
+                    CONTROL_PLANE_RPC_MAX_PAYLOAD_LEN
+                ),
+                Err(ControlPlaneAuthEnvelopeDecodeError::Format(
+                    ControlPlaneAuthEnvelopeFormatError::UnsupportedVersion(1)
+                ))
+            ));
+            remaining = rest;
+        }
+        assert!(remaining.is_empty());
+    }
 }
 
 #[test]
@@ -3466,7 +3906,7 @@ fn authenticated_control_plane_rejects_resigned_admin_inner_kind_before_dispatch
 
 #[test]
 fn authenticated_control_plane_rejects_resigned_auth_versions_before_dispatch() {
-    for auth_version in [0_u16, 2] {
+    for auth_version in [0_u16, 1, 3] {
         let tmp = test_util::tempdir();
         let store = FileControlPlaneStore::new(tmp.path().join("control-plane.state"));
         let mut authority = SingleAuthorityControlPlane::open(store).unwrap();
@@ -9694,10 +10134,18 @@ fn control_plane_rpc_kinds_have_explicit_auth_operations() {
         );
     }
 
-    assert_eq!(
-        ControlPlaneRpcKind::RefreshNodeHeartbeat.auth_operation(),
-        ControlPlaneAuthOperation::StorageRuntimeMapRefresh
-    );
+    let storage_read_kinds = [
+        ControlPlaneRpcKind::RefreshNodeHeartbeat,
+        ControlPlaneRpcKind::PeeringPrimarySelection,
+        ControlPlaneRpcKind::PeeringRetirementAcknowledgement,
+    ];
+    for kind in storage_read_kinds {
+        assert_eq!(
+            kind.auth_operation(),
+            ControlPlaneAuthOperation::StorageRuntimeMapRefresh,
+            "{kind:?}"
+        );
+    }
 
     let admin_kinds = [
         ControlPlaneRpcKind::SetPgActingSet,
@@ -9722,7 +10170,7 @@ fn control_plane_rpc_kinds_have_explicit_auth_operations() {
 
     let mut classified_kinds = frontend_read_kinds
         .into_iter()
-        .chain([ControlPlaneRpcKind::RefreshNodeHeartbeat])
+        .chain(storage_read_kinds)
         .chain(admin_kinds)
         .collect::<Vec<_>>();
     classified_kinds.sort_by_key(|kind| kind.as_u16());

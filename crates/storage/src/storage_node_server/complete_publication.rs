@@ -108,7 +108,7 @@ impl StorageNodeConnectionHandler {
         _route: &StorageNodeRouteAdmissionPermit,
         payload: &[u8],
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.complete_log_operations {
             return self.complete_metadata_command_publication_response(session, _route, payload);
         }

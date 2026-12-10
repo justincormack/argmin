@@ -1204,6 +1204,7 @@ pub(crate) type PayloadCleanupErrorTestHook = Arc<dyn Fn(&'static str, &StoreErr
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
 struct StorageClusterTestHooks {
+    lose_stream_put_creation_reply: Option<Arc<std::sync::atomic::AtomicUsize>>,
     before_stream_abort_storage: Option<StreamAbortHook>,
     before_retained_stream_cleanup_capability: Option<StreamAbortHook>,
     after_retained_stream_cleanup_capability: Option<StreamAbortHook>,
@@ -1246,6 +1247,11 @@ struct StorageClusterTestHooks {
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) struct StreamAbortTestHookGuard {
+    hooks: Arc<Mutex<StorageClusterTestHooks>>,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) struct StreamPutCreationReplyTestHookGuard {
     hooks: Arc<Mutex<StorageClusterTestHooks>>,
 }
 
@@ -1387,6 +1393,13 @@ pub(crate) struct PayloadCleanupTestHookGuard {
 impl Drop for StreamAbortTestHookGuard {
     fn drop(&mut self) {
         self.hooks.lock().unwrap().before_stream_abort_storage = None;
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for StreamPutCreationReplyTestHookGuard {
+    fn drop(&mut self) {
+        self.hooks.lock().unwrap().lose_stream_put_creation_reply = None;
     }
 }
 
@@ -2721,6 +2734,8 @@ enum PendingMetadataCommandRefreshRecoveryError {
     Store(#[from] StoreError),
     #[error("recover pending metadata command: {0}")]
     Recover(#[from] ObjectPgActionError),
+    #[error("recover reported retained UploadPart: {0}")]
+    RetainedUploadPart(#[from] crate::node_runtime::ReportedUploadPartRecoveryError),
     #[error(
         "pending metadata command recovery discovery failed for PG {pg_id} ({kind:?}): {detail}"
     )]
@@ -2779,6 +2794,7 @@ impl PendingMetadataCommandRefreshRecoveryError {
             Self::Build(_) => "pending_recovery_build",
             Self::Store(_) => "pending_recovery_store",
             Self::Recover(_) => "pending_recovery_command",
+            Self::RetainedUploadPart(_) => "pending_recovery_retained_upload_part",
             Self::DiscoveryFailure { .. } => "pending_recovery_discovery",
             Self::AuthorizationChanged { .. } => "pending_recovery_authorization_changed",
             Self::ReportingNodeNotHistoricalPrimary { .. } => "pending_recovery_reporter_changed",

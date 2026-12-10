@@ -158,6 +158,8 @@ mod tests {
             host_id: Arc::<str>::from("host-id"),
             test_storage_cluster: storage_cluster,
             actual_cors_metadata_lookup_count: std::sync::atomic::AtomicUsize::new(0),
+            test_part_finalize_handoff: None,
+            test_retained_upload_part_fixture: None,
         }
     }
 

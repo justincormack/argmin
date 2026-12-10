@@ -9,9 +9,13 @@ use crate::node_runtime::pg_store::payload_staging::ContextualCommand;
 use crate::BucketSnapshotLoadError;
 
 #[cfg(test)]
+type AfterReleaseHook = Box<dyn FnMut(MetadataCommandId) -> Result<(), StoreError>>;
+
+#[cfg(test)]
 thread_local! {
     static INTERRUPT_BEFORE_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOSE_RELEASE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_RELEASE: std::cell::RefCell<Option<AfterReleaseHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,12 @@ impl CompleteTerminalHandoff<'_> {
             }
         }
         #[cfg(test)]
+        AFTER_RELEASE.with(|hook| {
+            hook.borrow_mut()
+                .as_mut()
+                .map_or(Ok(()), |hook| hook(request.id()))
+        })?;
+        #[cfg(test)]
         if LOSE_RELEASE_REPLY.with(|flag| flag.replace(false)) {
             return Err(StoreError::OperationDeadlineExceeded {
                 context: "terminal reservation release reply lost",
@@ -200,6 +210,21 @@ impl CompleteTerminalHandoff<'_> {
             }
         }
         let _reset = Reset(LOSE_RELEASE_REPLY.with(|flag| flag.replace(true)));
+        action()
+    }
+
+    #[cfg(test)]
+    pub(in crate::node_runtime::pg_store) fn test_with_after_reservation_release<T>(
+        hook: impl FnMut(MetadataCommandId) -> Result<(), StoreError> + 'static,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset(Option<AfterReleaseHook>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_RELEASE.with(|current| current.replace(self.0.take()));
+            }
+        }
+        let _reset = Reset(AFTER_RELEASE.with(|current| current.replace(Some(Box::new(hook)))));
         action()
     }
 

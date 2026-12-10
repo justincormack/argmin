@@ -4293,6 +4293,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             )
             .unwrap();
 
+        assert_eq!(refresh_loop.handles.len(), 2, "unprovisioned nodes do not start retirement");
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             if refresh_loop.status().scan_publication_successes > 0 {
@@ -5798,7 +5799,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
     #[test]
     fn storage_node_server_rejects_unsupported_outer_frames_before_mutation_dispatch() {
         for authenticated in [false, true] {
-            for unsupported_version in [21_u16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38] {
+            for unsupported_version in [21_u16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39] {
                 let tmp = test_util::tempdir();
                 let config = test_config(&tmp);
                 private_socket_dir(config.socket_path.parent().unwrap());
@@ -6025,7 +6026,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
 
     #[test]
     fn authenticated_storage_rpc_rejects_unsupported_auth_envelope_before_mutation_dispatch() {
-        for unsupported_version in [0_u16, 2] {
+        for unsupported_version in [0_u16, 1, 3] {
             assert_authenticated_transport_rejected_before_mutation_dispatch(
                 &format!("authenticator-valid auth envelope v{unsupported_version}"),
                 "storage RPC stream I/O error: storage RPC authentication rejected: Envelope(UnsupportedVersion)",

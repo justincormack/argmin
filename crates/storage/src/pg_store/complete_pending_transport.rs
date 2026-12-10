@@ -51,12 +51,22 @@ pub(in crate::node_runtime) use publication_sender::{
 };
 use std::{sync::OnceLock, time::Instant};
 
+#[path = "complete_upload_part_recovery.rs"]
+mod upload_part_recovery;
+pub(in crate::node_runtime::pg_store) use upload_part_recovery::UploadPartAppliedLogPermit;
+
 #[allow(dead_code)] // Candidate owning sender; live publication selection remains gated.
 #[path = "complete_publication_sender.rs"]
 mod publication_sender;
 pub(in crate::node_runtime) use publication_sender::ApplicationObservation;
+pub(in crate::node_runtime::pg_store) use publication_sender::ParkedEmptyUploadPart;
 pub(in crate::node_runtime) use publication_sender::PublicationObservation;
+pub(in crate::node_runtime::pg_store) use publication_sender::RemoteBoundStreamFileDispatch;
 pub(in crate::node_runtime) use publication_sender::RemoteDirectStagingFileWriter;
+#[cfg(test)]
+pub(in crate::node_runtime::pg_store) use publication_sender::RemoteUploadPartFirstBodyHandoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use publication_sender::TestRetainedUploadPartBody;
 pub(in crate::node_runtime) use publication_sender::{
     AllocatedStreamWindow, CompleteApplicationAttempt, CompleteApplicationSendError,
     CompleteFanoutCompletion, CompleteFanoutSender, CompletePublicationAttempt,
@@ -68,6 +78,10 @@ pub(in crate::node_runtime) use publication_sender::{
     TerminalReservationAuthority, TerminalReservationObservation, TerminalSlotRetirementAuthority,
     TerminalSlotRetirementObservation, UnstartedAbandonmentAuthority,
     UnstartedAbandonmentObservation,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in crate::node_runtime) use publication_sender::{
+    BufferedAppendRecovery, RemotePartEofStopped,
 };
 pub(in crate::node_runtime) use publication_sender::{
     DirectStagingFileWriter, RemoteDirectFileAttempt, RemoteStreamFileAttempt,
@@ -105,7 +119,7 @@ pub(in crate::node_runtime) struct CompletePendingEvidence {
     topology: PgTopology,
     pending: Option<(ContextualCommand, bool)>,
     mixed_subject: Option<payload_staging::RetainedMixedContenderSubject>,
-    remote_introduction_inspected: bool,
+    remote_introduction_digest: Option<[u8; 32]>,
     publication_deadline: PublicationDeadline,
 }
 
@@ -127,7 +141,7 @@ impl CompletePendingEvidence {
     ) -> Result<(), StoreError> {
         if !self.pending.as_ref().is_some_and(|(context, _)| {
             (!context.requires_stream_introduction_retained_subject()
-                || self.remote_introduction_inspected)
+                || self.remote_introduction_digest.is_some())
                 && context.permits_remote_stream_introduction_contender(proof)
         }) {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
@@ -148,13 +162,21 @@ impl CompletePendingEvidence {
                 operation: "mixed stream introduction contender requires a covered command family",
             });
         }
-        if self.mixed_subject.is_none() {
+        if !self.has_confirmed_contender_subject() {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation:
                     "mixed stream introduction contender requires validated retained subject",
             });
         }
         Ok(())
+    }
+
+    fn has_confirmed_contender_subject(&self) -> bool {
+        self.mixed_subject.as_ref().is_some_and(|subject| {
+            self.pending
+                .as_ref()
+                .is_some_and(|(context, _)| subject.confirms_context(context))
+        })
     }
 
     pub(in crate::node_runtime::pg_store) fn require_stream_introduction_contender(
@@ -220,6 +242,28 @@ impl PublicationDeadline {
 }
 
 impl CompletePendingEvidence {
+    pub(in crate::node_runtime::pg_store) fn require_exact_unstarted_command(
+        &self,
+        reply: &crate::storage_rpc::complete_applied::BorrowedRequest<'_>,
+    ) -> Result<(), StagingWindowConfirmationError> {
+        let invalid = || {
+            StagingWindowConfirmationError::Window(
+                "parked stream abort confirmation differs from the exact unstarted pending slot"
+                    .into(),
+            )
+        };
+        let Some((context, false)) = &self.pending else {
+            return Err(invalid());
+        };
+        let encoded = context
+            .encode_command()
+            .map_err(|e| StagingWindowConfirmationError::Window(e.to_string()))?;
+        if encoded.bytes() != reply.command || encoded.checksum_crc64() != reply.checksum {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub(in crate::node_runtime::pg_store) fn encode_contender_response(
         &self,
     ) -> Result<Vec<u8>, StagingWindowConfirmationError> {
@@ -237,6 +281,10 @@ impl CompletePendingEvidence {
     }
     pub(in crate::node_runtime) fn id(&self) -> Option<MetadataCommandId> {
         self.pending.as_ref().map(|(context, _)| context.id())
+    }
+
+    pub(in crate::node_runtime::pg_store) fn remote_introduction_digest(&self) -> Option<[u8; 32]> {
+        self.remote_introduction_digest
     }
 
     pub(in crate::node_runtime) fn publication_started(&self) -> bool {
@@ -328,18 +376,52 @@ impl<'a> CompletePendingRequest<'a> {
         }
         // Validate the actual slot even when it belongs to a different epoch.
         // Absence for this request is not permission to retire that slot.
-        let pending = pending
-            .filter(|pending| pending.observation.id.cluster_epoch() == self.epoch)
-            .map(|pending| (pending.context, pending.observation.publication_started));
+        let pending =
+            pending.filter(|pending| pending.observation.id.cluster_epoch() == self.epoch);
         // A failed target check must not turn inspection into permission. Keep
         // ordinary recovery inspection available, but refuse mixed admission.
-        let mixed_subject = pending
-            .as_ref()
-            .and_then(|(context, _)| context.inspect_mixed_contender_subject(pg).ok());
+        let mixed_subject = pending.as_ref().and_then(|pending| {
+            pending
+                .context
+                .inspect_pending_contender_subject(pg, pending.observation.terminal)
+                .ok()
+        });
+        let pending =
+            pending.map(|pending| (pending.context, pending.observation.publication_started));
         snapshot.finish()?;
         let mut evidence = self.evidence(pending);
         evidence.mixed_subject = mixed_subject;
         Ok(evidence)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(in crate::node_runtime) fn require_reported_part_abort(
+        &self,
+        pg: &PgStore,
+        node_id: u32,
+        command_sha256: [u8; 32],
+    ) -> Result<(), CompletePendingInspectionError> {
+        let evidence = self.read(pg, node_id)?;
+        let mismatch = || {
+            StoreError::RouteCapabilitySubjectMismatch {
+            operation: "reported UploadPart abort requires the exact pending command and retained part owner",
+        }
+        };
+        let (context, _) = evidence.pending.as_ref().ok_or_else(mismatch)?;
+        if !evidence
+            .mixed_subject
+            .as_ref()
+            .is_some_and(|subject| subject.is_upload_part_abort())
+            || !context.is_ordinary_abort_without_creation_proof()
+            || context
+                .encode_command()
+                .map_err(|_| mismatch())?
+                .command_sha256()
+                != command_sha256
+        {
+            return Err(mismatch().into());
+        }
+        Ok(())
     }
 
     pub(in crate::node_runtime) fn read_response(
@@ -361,7 +443,7 @@ impl<'a> CompletePendingRequest<'a> {
             .pending
             .as_ref()
             .is_some_and(|(context, _)| context.requires_stream_introduction_retained_subject())
-            && evidence.mixed_subject.is_none()
+            && !evidence.has_confirmed_contender_subject()
         {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "stream introduction contender requires validated retained subject",
@@ -392,14 +474,20 @@ impl<'a> CompletePendingRequest<'a> {
         &self,
         reply: crate::node_client::StreamIntroductionPendingReply,
     ) -> Result<CompletePendingEvidence, StorageRpcPayloadError> {
-        let mut evidence = self.decode_response(reply.bytes())?;
-        evidence.remote_introduction_inspected = true;
-        Ok(evidence)
+        self.decode_pending_response(reply.bytes(), true)
     }
 
     pub(in crate::node_runtime) fn decode_response(
         &self,
         bytes: &[u8],
+    ) -> Result<CompletePendingEvidence, StorageRpcPayloadError> {
+        self.decode_pending_response(bytes, false)
+    }
+
+    fn decode_pending_response(
+        &self,
+        bytes: &[u8],
+        remote_introduction: bool,
     ) -> Result<CompletePendingEvidence, StorageRpcPayloadError> {
         let wire::BorrowedPendingResponse {
             command,
@@ -416,7 +504,12 @@ impl<'a> CompletePendingRequest<'a> {
                 Ok((context, publication_started))
             })
             .transpose()?;
-        Ok(self.evidence(pending))
+        let mut evidence = self.evidence(pending);
+        if remote_introduction {
+            evidence.remote_introduction_digest =
+                command.map(|(_, bytes)| checksum::sha256::digest(bytes));
+        }
+        Ok(evidence)
     }
 
     fn evidence(&self, pending: Option<(ContextualCommand, bool)>) -> CompletePendingEvidence {
@@ -427,7 +520,7 @@ impl<'a> CompletePendingRequest<'a> {
             pending,
             // Wire command bytes alone do not authenticate a retained owner.
             mixed_subject: None,
-            remote_introduction_inspected: false,
+            remote_introduction_digest: None,
             publication_deadline: PublicationDeadline::default(),
         }
     }
