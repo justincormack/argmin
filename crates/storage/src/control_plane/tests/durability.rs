@@ -1718,7 +1718,8 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
     let key = crate::ObjectKey::new("object").unwrap();
     let command_path = tmp.path().join("command-pg");
     let reservation_path = tmp.path().join("reservation-pg");
-    let command_store = PgStore::open(&command_path, 1).unwrap();
+    let command_store =
+        PgStore::open_with_initial_cluster_epoch(&command_path, 1, protected_epoch).unwrap();
     let reservation_store = PgStore::open(&reservation_path, 2).unwrap();
     PgMetadataStore::create_bucket(
         &reservation_store,
@@ -1746,16 +1747,40 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
     )
     .unwrap();
     let proof = BucketWriteReservationProof::from(&reservation);
-    let command = MetadataCommandEnvelope::new(
+    let session_id = crate::tests::stream_session_id("route-history");
+    let creation = MetadataCommandEnvelope::new(
         MetadataCommandId::new(
             protected_epoch,
             PgId::new(1),
             MetadataCommandLogIndex::new(1).unwrap(),
         ),
+        MetadataCommandPayload::CreateStreamUpload(Box::new(
+            crate::metadata_command::CreateStreamUploadCommand::from_request_with_bucket_write_reservation(
+                crate::CreateStreamUploadReq {
+                    session_id: session_id.clone(),
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    target: crate::StreamUploadTarget::PutObject,
+                    encryption: crate::tests::metadata_only_test_encryption(),
+                },
+                1,
+                proof.clone(),
+            ),
+        )),
+    );
+    command_store
+        .apply_metadata_command_and_record(1, &creation)
+        .unwrap();
+    let command = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(
+            protected_epoch,
+            PgId::new(1),
+            MetadataCommandLogIndex::new(2).unwrap(),
+        ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
             bucket: bucket.clone(),
             key,
-            session_id: crate::SessionId::try_from("ab".repeat(16)).unwrap(),
+            session_id,
             staged_segments: Vec::new(),
             stream_create_bucket_write_reservation: Some(proof.clone()),
         })),
@@ -1764,7 +1789,7 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
         .try_insert_pending_metadata_command_slot(1, &command, Some(&bucket))
         .unwrap();
     command_store
-        .record_metadata_command_abandoned(1, &command)
+        .apply_metadata_command_and_record(1, &command)
         .unwrap();
     let protected_references = command_store
         .cluster_map_history_route_references(&topology)

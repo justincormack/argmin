@@ -965,7 +965,7 @@ impl StorageCluster {
         };
 
         #[cfg(any(test, feature = "test-hooks"))]
-        self.maybe_run_before_stream_abort_storage_hook();
+        let mut run_abort_hook = true;
 
         loop {
             require_valid_route().map_err(ObjectPgActionError::Store)?;
@@ -1000,6 +1000,12 @@ impl StorageCluster {
                 }
                 Err(error) => return Err(error),
             };
+            // Exercise the interval where the snapshot is already stale but a
+            // racing append has finished and the pending slot is empty again.
+            #[cfg(any(test, feature = "test-hooks"))]
+            if std::mem::take(&mut run_abort_hook) {
+                self.maybe_run_before_stream_abort_storage_hook();
+            }
             require_valid_route().map_err(ObjectPgActionError::Store)?;
             let command_id = match self.next_object_metadata_command_id(pg_id) {
                 Ok(command_id) => command_id,

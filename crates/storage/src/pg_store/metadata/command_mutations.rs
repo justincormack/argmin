@@ -519,6 +519,54 @@ impl PgStore {
         )
     }
 
+    /// Return a stale-snapshot diagnostic separately from a failed read, so a
+    /// fresh pending install can retry contention without hiding store errors.
+    pub(super) fn stream_abort_snapshot_conflict(
+        &self,
+        command: &AbortStreamUploadCommand,
+    ) -> Result<Option<MetadataError>, MetadataError> {
+        let session = match self.get_stream_upload(&command.session_id) {
+            Ok(session) => session,
+            Err(error @ MetadataError::StreamSessionNotFound { .. }) => return Ok(Some(error)),
+            Err(error) => return Err(error),
+        };
+        if session.bucket != command.bucket || session.key != command.key {
+            return Ok(Some(MetadataError::InvariantViolation {
+                context: "abort stream upload command session binding mismatch",
+                reason: "metadata state does not satisfy the operation invariant".into(),
+            }));
+        }
+        if session.state != StreamUploadState::InProgress {
+            return Ok(Some(MetadataError::StreamSessionNotInProgress {
+                state: session.state as u8,
+            }));
+        }
+        let reservation_matches = match (
+            session.bucket_write_reservation.as_ref(),
+            command.stream_create_bucket_write_reservation.as_ref(),
+        ) {
+            (None, None) => true,
+            (Some(session_proof), Some(command_proof)) => {
+                session_proof.has_same_stable_identity(command_proof)
+            }
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if !reservation_matches {
+            return Ok(Some(MetadataError::InvariantViolation {
+                context: "abort stream upload command reservation mismatch",
+                reason: "metadata state does not satisfy the operation invariant".into(),
+            }));
+        }
+        let staged_segments = self.list_stream_segments(&command.session_id)?;
+        if staged_segments != command.staged_segments {
+            return Ok(Some(MetadataError::InvariantViolation {
+                context: "abort stream upload command staged segment mismatch",
+                reason: "metadata state does not satisfy the operation invariant".into(),
+            }));
+        }
+        Ok(None)
+    }
+
     fn apply_abort_stream_upload_command(
         &self,
         command: &AbortStreamUploadCommand,
@@ -527,40 +575,8 @@ impl PgStore {
             "abort stream upload command (begin txn)",
             "abort stream upload command (commit txn)",
             |store| {
-                let session = store.get_stream_upload(&command.session_id)?;
-                if session.bucket != command.bucket || session.key != command.key {
-                    return Err(MetadataError::InvariantViolation {
-                        context: "abort stream upload command session binding mismatch",
-                        reason: "metadata state does not satisfy the operation invariant".into(),
-                    });
-                }
-                if session.state != StreamUploadState::InProgress {
-                    return Err(MetadataError::StreamSessionNotInProgress {
-                        state: session.state as u8,
-                    });
-                }
-                let reservation_matches = match (
-                    session.bucket_write_reservation.as_ref(),
-                    command.stream_create_bucket_write_reservation.as_ref(),
-                ) {
-                    (None, None) => true,
-                    (Some(session_proof), Some(command_proof)) => {
-                        session_proof.has_same_stable_identity(command_proof)
-                    }
-                    (None, Some(_)) | (Some(_), None) => false,
-                };
-                if !reservation_matches {
-                    return Err(MetadataError::InvariantViolation {
-                        context: "abort stream upload command reservation mismatch",
-                        reason: "metadata state does not satisfy the operation invariant".into(),
-                    });
-                }
-                let staged_segments = store.list_stream_segments(&command.session_id)?;
-                if staged_segments != command.staged_segments {
-                    return Err(MetadataError::InvariantViolation {
-                        context: "abort stream upload command staged segment mismatch",
-                        reason: "metadata state does not satisfy the operation invariant".into(),
-                    });
+                if let Some(conflict) = store.stream_abort_snapshot_conflict(command)? {
+                    return Err(conflict);
                 }
                 store.set_stream_upload_state_direct(
                     &command.session_id,

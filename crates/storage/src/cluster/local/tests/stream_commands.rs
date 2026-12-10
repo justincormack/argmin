@@ -3814,6 +3814,20 @@ fn partially_applied_older_stream_create_fails_closed_without_cleanup() {
 
 #[test]
 fn stream_abort_pending_install_race_rebuilds_staged_segments() {
+    assert_stream_abort_rebuilds_raced_snapshot(AppendRace::PendingAtInstall);
+}
+
+#[test]
+fn stream_abort_rebuilds_snapshot_after_append_applies_and_clears_slot() {
+    assert_stream_abort_rebuilds_raced_snapshot(AppendRace::AppliedBeforeInstall);
+}
+
+enum AppendRace {
+    PendingAtInstall,
+    AppliedBeforeInstall,
+}
+
+fn assert_stream_abort_rebuilds_raced_snapshot(race: AppendRace) {
     let _serial = lock_metadata_command_apply_hook_test();
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
@@ -3838,36 +3852,14 @@ fn stream_abort_pending_install_race_rebuilds_staged_segments() {
     let first_payload = b"first staged stream abort segment";
     let first_encrypted =
         create_encrypted_put_stream_session(&cluster, &bucket, &key, &session_id, first_payload);
-    let (_target, first_segment) = cluster
-        .prepare_stream_segment_append(
-            &bucket,
-            &key,
-            &crate::PrepareStreamUploadSegmentAppendReq {
-                session_id: session_id.clone(),
-                segment_index: 0,
-                size: first_encrypted.logical_size,
-                segment_crc64: first_encrypted.storage_crc64,
-                payload_crc64: first_encrypted.payload_crc64,
-            },
-        )
-        .unwrap();
-    let first_shards = cluster
-        .write_stream_segment_payload_shards(&first_segment, &first_encrypted.storage_bytes)
-        .unwrap();
-    let first_shard_batch = first_shards
-        .iter()
-        .map(|written| (&written.key, written.ack))
-        .collect::<Vec<_>>();
-    cluster
-        .commit_stream_segment_append(
-            &bucket,
-            &key,
-            &session_id,
-            first_segment.segment_index,
-            &first_segment,
-            &first_shard_batch,
-        )
-        .unwrap();
+    let first_segment = append_encrypted_test_multipart_stream_segment(
+        &cluster,
+        &bucket,
+        &key,
+        &session_id,
+        0,
+        &first_encrypted,
+    );
 
     let second_payload = b"raced stream append before abort install";
     let second_encrypted = crate::tests::sse_s3_segment_test_fixture(second_payload, 1);
@@ -3922,56 +3914,136 @@ fn stream_abort_pending_install_race_rebuilds_staged_segments() {
         assert_eq!(readback, encrypted.storage_bytes);
     }
 
+    let second_manifest = crate::StreamUploadSegmentRecord {
+        shard_integrity: Some(second_witness.durable_record()),
+        ..second_segment.clone()
+    };
+    let pg_id = PgId::new(object_pg);
     let hook_ran = Arc::new(AtomicBool::new(false));
     let hook_ran_for_closure = Arc::clone(&hook_ran);
     let hook_map = Arc::clone(&map);
     let hook_bucket = bucket.clone();
     let hook_key = key.clone();
-    let hook_segment = crate::StreamUploadSegmentRecord {
-        shard_integrity: Some(second_witness.durable_record()),
-        ..second_segment.clone()
-    };
-    let hook_target = second_target.clone();
-    let _hook_guard =
-        cluster.test_install_before_metadata_command_pending_install_hook(Arc::new(move || {
-            if hook_ran_for_closure.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            let pg_id = PgId::new(object_pg);
-            let primary = hook_map
-                .metadata_pg_primary_node(ClusterEpoch::INITIAL, pg_id)
-                .unwrap();
-            let pg = primary.storage_node().get_pg(pg_id.get()).unwrap();
-            let log_index = pg
-                .max_metadata_command_log_index(ClusterEpoch::INITIAL)
-                .unwrap()
-                + 1;
-            let command = MetadataCommandEnvelope::new(
-                MetadataCommandId::new(
-                    ClusterEpoch::INITIAL,
-                    pg_id,
-                    MetadataCommandLogIndex::new(log_index).unwrap(),
-                ),
-                MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
-                    bucket: hook_bucket.clone(),
-                    key: hook_key.clone(),
-                    target: hook_target.clone(),
-                    segment: hook_segment.clone(),
-                })),
+    let hook_segment = second_manifest.clone();
+    let abort = || cluster.abort_stream_upload_session(&bucket, &key, &session_id);
+    match race {
+        AppendRace::PendingAtInstall => {
+            let _hook = cluster.test_install_before_metadata_command_pending_install_hook(
+                Arc::new(move || {
+                    if hook_ran_for_closure.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let primary = hook_map
+                        .metadata_pg_primary_node(ClusterEpoch::INITIAL, pg_id)
+                        .unwrap();
+                    let pg = primary.storage_node().get_pg(pg_id.get()).unwrap();
+                    let log_index = pg
+                        .max_metadata_command_log_index(ClusterEpoch::INITIAL)
+                        .unwrap()
+                        + 1;
+                    let command = MetadataCommandEnvelope::new(
+                        MetadataCommandId::new(
+                            ClusterEpoch::INITIAL,
+                            pg_id,
+                            MetadataCommandLogIndex::new(log_index).unwrap(),
+                        ),
+                        MetadataCommandPayload::AppendStreamSegment(Box::new(
+                            AppendStreamSegmentCommand {
+                                bucket: hook_bucket.clone(),
+                                key: hook_key.clone(),
+                                target: second_target.clone(),
+                                segment: hook_segment.clone(),
+                            },
+                        )),
+                    );
+                    pg.try_insert_pending_metadata_command_slot(
+                        primary.node_id().as_u32(),
+                        &command,
+                        Some(&hook_bucket),
+                    )
+                    .unwrap();
+                }),
             );
-            pg.try_insert_pending_metadata_command_slot(
+            abort()
+        }
+        AppendRace::AppliedBeforeInstall => {
+            let hook_cluster = Arc::clone(&cluster);
+            let expected_prefix = [first_segment.clone(), hook_segment];
+            let _hook =
+                cluster.test_install_before_stream_abort_storage_hook(Arc::new(move || {
+                    assert!(!hook_ran_for_closure.swap(true, Ordering::SeqCst));
+                    let shard_batch = second_shards
+                        .iter()
+                        .map(|written| (&written.key, written.ack))
+                        .collect::<Vec<_>>();
+                    hook_cluster
+                        .commit_stream_segment_append(
+                            &hook_bucket,
+                            &hook_key,
+                            &expected_prefix[1].session_id,
+                            expected_prefix[1].segment_index,
+                            &expected_prefix[1],
+                            &shard_batch,
+                        )
+                        .unwrap();
+                    assert!(
+                        pending_metadata_command_for_test(&hook_map, pg_id, &hook_bucket).is_none(),
+                        "append must retire its slot before abort resumes"
+                    );
+                    let primary = hook_map
+                        .metadata_pg_primary_node(ClusterEpoch::INITIAL, pg_id)
+                        .unwrap();
+                    let pg = primary.storage_node().get_pg(pg_id.get()).unwrap();
+                    assert_eq!(
+                        crate::PgMetadataStore::list_stream_segments(
+                            &*pg,
+                            &expected_prefix[1].session_id
+                        )
+                        .unwrap(),
+                        expected_prefix
+                    );
+                }));
+            abort()
+        }
+    }
+    .unwrap();
+    assert!(hook_ran.load(Ordering::SeqCst));
+    assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_none());
+    let expected_manifest = [first_segment, second_manifest];
+
+    {
+        let primary = map
+            .metadata_pg_primary_node(ClusterEpoch::INITIAL, pg_id)
+            .unwrap();
+        let pg = primary.storage_node().get_pg(pg_id.get()).unwrap();
+        let last_index = MetadataCommandLogIndex::new(
+            pg.metadata_command_replica_state()
+                .unwrap()
+                .applied_log_index,
+        )
+        .unwrap();
+        let entries = pg
+            .retained_metadata_command_log_entries(
                 primary.node_id().as_u32(),
-                &command,
-                Some(&hook_bucket),
+                ClusterEpoch::INITIAL,
+                last_index,
+                last_index,
             )
             .unwrap();
-        }));
-
-    cluster
-        .abort_stream_upload_session(&bucket, &key, &session_id)
-        .unwrap();
-    assert!(hook_ran.load(Ordering::SeqCst));
-    assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
+        let [entry] = entries.as_slice() else {
+            panic!("expected the applied abort log entry");
+        };
+        let crate::metadata_command::MetadataCommandLogRangeEntryKind::Applied(command) =
+            &entry.kind
+        else {
+            panic!("abort must apply");
+        };
+        let MetadataCommandPayload::AbortStreamUpload(command) = command.payload() else {
+            panic!("the final command must be the stream abort");
+        };
+        assert!(command.matches_session(&bucket, &key, &session_id));
+        assert_eq!(command.staged_segments, expected_manifest);
+    }
 
     for node_id in node_ids {
         let node = map.node(node_id).unwrap().storage_node();
@@ -3987,21 +4059,26 @@ fn stream_abort_pending_install_race_rebuilds_staged_segments() {
         );
     }
 
-    for (segment, encrypted) in [
-        (&first_segment, &first_encrypted),
-        (&second_segment, &second_encrypted),
-    ] {
-        let mut readback = Vec::new();
-        let error = cluster
-            .read_segment_payload_stored_bytes_into(
-                encrypted_test_stream_segment_read_request(segment, encrypted),
-                &mut readback,
-            )
-            .unwrap_err();
-        assert!(
-            matches!(error, StoreError::NotFound),
-            "abort must clean the staged payload after rebuilding from the raced append: {error:?}"
-        );
+    for segment in &expected_manifest {
+        let ec = EcShape {
+            k: segment.ec_k,
+            m: segment.ec_m,
+        };
+        for index in 0..ec.k + ec.m {
+            let shard_key = ShardKey::new(&segment.segment_okh, segment.segment_vid.get(), index);
+            assert!(!cluster
+                .test_shard_exists(segment.data_pg_id, &shard_key)
+                .unwrap());
+            assert!(!cluster
+                .test_payload_shard_file_exists(
+                    segment.data_pg_id,
+                    ec,
+                    &segment.segment_okh,
+                    segment.segment_vid,
+                    index,
+                )
+                .unwrap());
+        }
     }
 }
 

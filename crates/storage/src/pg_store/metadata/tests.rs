@@ -8501,6 +8501,18 @@ fn abort_stream_upload_command_binds_stable_reservation_identity() {
         })),
     );
     assert!(matches!(
+        store.try_insert_pending_metadata_command_slot(0, &substituted, Some(&bucket)),
+        Err(StoreError::MetadataCommandPendingConflict {
+            existing_log_index: 0,
+            candidate_log_index: 1,
+            ..
+        })
+    ));
+    assert!(store
+        .pending_metadata_command_slot_any_epoch(0)
+        .unwrap()
+        .is_none());
+    assert!(matches!(
         store.apply_metadata_command(&substituted),
         Err(MetadataError::InvariantViolation {
             context: "abort stream upload command reservation mismatch",

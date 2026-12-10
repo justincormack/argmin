@@ -3917,6 +3917,7 @@ impl PgStore {
                 scope_bucket,
                 crate::clock::current_time_millis(),
             )?;
+            self.require_fresh_stream_abort_install_snapshot(node_id, command)?;
             let inserted = self.execute_pending_slot_insert_with_effect_fence(
                 "INSERT INTO metadata_command_pending_slot \
                  (singleton, cluster_epoch, pg_id, log_index, command_checksum, command_bytes, \
@@ -3968,6 +3969,44 @@ impl PgStore {
                 candidate_log_index: command.id().log_index().get(),
             })
         })
+    }
+
+    fn require_fresh_stream_abort_install_snapshot(
+        &self,
+        node_id: u32,
+        command: &MetadataCommandEnvelope,
+    ) -> Result<(), StoreError> {
+        let MetadataCommandPayload::AbortStreamUpload(abort) = command.payload() else {
+            return Ok(());
+        };
+        let id = command.id();
+        // Let the existing slot comparison decide retries. A fresh install
+        // must still match the stream after an intervening append can finish.
+        if self
+            .pending_metadata_command_slot(node_id, id.cluster_epoch())?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if self
+            .stream_abort_snapshot_conflict(abort)
+            .map_err(|error| match error {
+                MetadataError::Db { context, source } => StoreError::Db { context, source },
+                error => StoreError::Io {
+                    context: "read stream abort snapshot at pending install",
+                    source: std::io::Error::other(error),
+                },
+            })?
+            .is_some()
+        {
+            return Err(StoreError::MetadataCommandPendingConflict {
+                pg_id: self.pg_id,
+                cluster_epoch: id.cluster_epoch(),
+                existing_log_index: 0,
+                candidate_log_index: id.log_index().get(),
+            });
+        }
+        Ok(())
     }
 
     fn require_mark_bucket_deleting_install_authorization(

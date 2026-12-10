@@ -167,6 +167,32 @@ and test matrices are superseded by this section.
   Formatting and strict Clippy passed. Full Nextest passed 9,340 tests
   with six skips in 240.150 seconds of execution.
 
+### Validate the abort snapshot when closing allocation
+
+- An append can publish and clear its pending slot after abort reads the
+  session manifest. Abort can then obtain a fresh command ID for an older
+  manifest. Fresh abort installation now rechecks the session, reservation
+  identity and staged segments in the SQLite transaction that installs the
+  pending slot. A changed snapshot makes the caller reobserve the stream.
+- Retained abort takes its snapshot and installs the pending command under one
+  object PG lock. The previously added allocation check observes that slot in
+  its write transaction. This gives a common ordering boundary for closing
+  new allocation and capturing the manifest on the issuing primary.
+- This boundary covers recorded segments. Prepared slots still need durable
+  placement and cutoff evidence, and the original late-write regressions
+  remain open.
+- The storage tests exercise two schedules. In the pending-slot contention
+  case, the raced append occupies the slot when abort tries to install. In the
+  empty-slot case, abort pauses after reading its snapshot and the append
+  applies and retires its slot before abort resumes. Both check the applied
+  abort manifest and deletion of every recorded file and acknowledgement.
+  The coordinator test also exercises the empty-slot schedule through the
+  streamed PUT entry point.
+- With the install check disabled, the pending-contender storage test passed
+  and the empty-slot test failed. With the check restored, all 19 focused
+  storage tests passed in 0.742 seconds. Formatting and strict Clippy passed.
+  Full Nextest passed 9,341 tests with six skips in 239.005 seconds of execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

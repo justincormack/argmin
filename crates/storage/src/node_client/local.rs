@@ -3335,13 +3335,9 @@ impl RetainedObjectMutationMetadataRoute for LocalRetainedObjectMutationMetadata
         session_id: &SessionId,
     ) -> Result<Option<PreparedRetainedStreamUploadAbort>, ObjectPgActionError> {
         let raw_pg_id = self.pg_id.pg_id();
-        if let Some(pending) =
-            <LocalStorageNodeClient as MetadataCommandNodeClient>::pending_metadata_command_envelope(
-                self.client,
-                raw_pg_id,
-                self.cluster_epoch,
-            )?
-        {
+        let node_id = self.client.node_id.as_u32();
+        let pg = self.client.storage_node.get_pg(raw_pg_id.get())?;
+        if let Some(pending) = pg.pending_metadata_command_envelope(node_id, self.cluster_epoch)? {
             return PreparedRetainedStreamUploadAbort::new_if_matches(
                 self.pg_id,
                 self.cluster_epoch,
@@ -3358,31 +3354,17 @@ impl RetainedObjectMutationMetadataRoute for LocalRetainedObjectMutationMetadata
             ));
         }
 
-        let stream_session = match LocalStorageNodeClient::load_stream_upload_session(
-            self.client,
-            self.pg_id,
-            &self.bucket,
-            &self.key,
-            session_id,
-        ) {
+        let stream_session = match pg.get_stream_upload(session_id) {
             Ok(session) => session,
-            Err(ObjectPgActionError::Metadata(MetadataError::StreamSessionNotFound { .. })) => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+            Err(MetadataError::StreamSessionNotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
-        let staged_segments = LocalStorageNodeClient::load_stream_upload_segments(
-            self.client,
-            self.pg_id,
-            &self.bucket,
-            &self.key,
-            session_id,
-        )?;
-        let command_id = <LocalStorageNodeClient as MetadataCommandNodeClient>::next_metadata_command_id_at_least(
-            self.client,
+        validate_stream_upload_session_binding(&stream_session, &self.bucket, &self.key)?;
+        let staged_segments = pg.list_stream_segments(session_id)?;
+        let command_id = self.client.next_metadata_command_id_from_locked_pg(
             raw_pg_id,
             self.cluster_epoch,
-            MetadataCommandLogIndex::new(1).expect("metadata command log index starts at one"),
+            &pg,
         )?;
         let command = MetadataCommandEnvelope::new(
             command_id,
@@ -3409,9 +3391,8 @@ impl RetainedObjectMutationMetadataRoute for LocalRetainedObjectMutationMetadata
                 context: "retained stream abort preparation produced an invalid command",
             },
         ))?;
-        <LocalStorageNodeClient as MetadataCommandNodeClient>::try_insert_pending_metadata_command_slot(
-            self.client,
-            raw_pg_id,
+        pg.try_insert_pending_metadata_command_slot(
+            node_id,
             prepared.command(),
             Some(&self.bucket),
         )?;
