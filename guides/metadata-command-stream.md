@@ -218,9 +218,10 @@ rows on both the deterministic witness and the primary.
 Standalone restart must also treat a marked primary pending slot as
 irrevocable even when every actor row is still at the preceding log index. It
 must converge that exact command without revalidating an expired command-owned
-reservation, then perform terminal reservation release and pending-slot
-cleanup. An unmarked command with no applied actor row remains abortable and
-must pass ordinary admission validation before its first apply.
+reservation. After convergence, terminal cleanup finishes the reservation
+release and any required payload deletion before removing the pending slot.
+An unmarked command with no applied actor row remains abortable and must pass
+ordinary admission validation before its first apply.
 
 Post-budget publication classification must observe the exact primary pending
 slot while holding the command-bound primary section. If the section, marker,
@@ -467,9 +468,12 @@ primary's current replica state, and all advanced replicas agree on the full
 post-command replica state including the materialized-state digest. Any other
 prefix or digest disagreement remains a fail-closed divergence. When the
 in-flight exception is accepted, open-time recovery must converge that command
-and remove the primary pending slot before returning the cluster map; read-only
-paths must never serve stale primary materialized rows while relying on the
-advanced replicas' command log state.
+before returning the cluster map so reads see the converged primary state.
+For a standalone reopen in the same epoch, preserve a converged primary
+pending envelope that carries required payload cleanup. This includes stream
+abort, multipart abort, and displaced part segments. The static recovery
+sweep uses the envelope to finish reservation release, file deletion, and
+acknowledgement deletion before removing the slot.
 
 Normal and recovery convergence inspection treats a missing log entry or a
 `MetadataCommandLogConflict` from any acting-set member as “not applied on all

@@ -931,6 +931,20 @@ impl MetadataCommandPayload {
         )
     }
 
+    /// A terminal log entry proves metadata application. These commands
+    /// additionally need their pending envelope for exact physical cleanup.
+    pub(crate) fn has_applied_payload_cleanup(&self) -> bool {
+        match self {
+            Self::AbortStreamUpload(abort) => !abort.staged_segments.is_empty(),
+            Self::AbortMultipartUpload(abort) => {
+                !abort.cleanup.streaming_segments.is_empty()
+                    || !abort.cleanup.stream_upload_segments.is_empty()
+            }
+            Self::CommitStreamPart(commit) => !commit.displaced_segments.is_empty(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn primary_bucket_write_reservation_proof(
         &self,
     ) -> Option<&BucketWriteReservationProof> {

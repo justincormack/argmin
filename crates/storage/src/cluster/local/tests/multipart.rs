@@ -3183,7 +3183,7 @@ fn multipart_abort_partial_apply_reopens_and_converges() {
         .unwrap()
         .unwrap();
 
-    let (_shard_keys, _uploaded_part, _uploaded_segment, _encrypted) =
+    let (shard_keys, _uploaded_part, uploaded_segment, _encrypted) =
         upload_streamed_test_multipart_part(
             &cluster,
             &bucket,
@@ -3220,10 +3220,8 @@ fn multipart_abort_partial_apply_reopens_and_converges() {
         .abort_multipart_upload(&bucket, &key, &upload_id)
         .unwrap());
     drop(hook_guard);
-    assert!(
-        pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_some(),
-        "partial abort must leave a durable primary pending slot before reopen"
-    );
+    let pending = pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket)
+        .expect("partial abort must leave a durable primary pending slot before reopen");
     drop(cluster);
     drop(map);
 
@@ -3232,13 +3230,11 @@ fn multipart_abort_partial_apply_reopens_and_converges() {
     let reopened = Arc::new(reopened);
     let reopened_cluster =
         crate::StorageCluster::from_static_local_map(Arc::clone(&reopened)).unwrap();
-    assert!(
-        !reopened_cluster
-            .abort_multipart_upload(&bucket, &key, &upload_id)
-            .unwrap(),
-        "open-time recovery should have already converged the in-flight abort command"
+    assert_eq!(
+        pending_metadata_command_for_test(&reopened, PgId::new(object_pg), &bucket),
+        Some(pending),
+        "reopen must retain the exact cleanup envelope"
     );
-    assert!(pending_metadata_command_for_test(&reopened, PgId::new(object_pg), &bucket).is_none());
 
     for node_id in node_ids {
         let node = reopened.node(node_id).unwrap().storage_node();
@@ -3257,6 +3253,30 @@ fn multipart_abort_partial_apply_reopens_and_converges() {
                 .is_empty()
         );
     }
+    assert_eq!(
+        reopened_cluster
+            .drain_pending_metadata_commands_for_static_map()
+            .unwrap(),
+        1
+    );
+    for shard_key in shard_keys {
+        assert!(!reopened_cluster
+            .test_shard_exists(uploaded_segment.data_pg_id, &shard_key)
+            .unwrap());
+        assert!(!reopened_cluster
+            .test_payload_shard_file_exists(
+                uploaded_segment.data_pg_id,
+                ec_shape,
+                &uploaded_segment.segment_okh,
+                uploaded_segment.segment_vid,
+                shard_key.shard_index().get(),
+            )
+            .unwrap());
+    }
+    assert!(!reopened_cluster
+        .abort_multipart_upload(&bucket, &key, &upload_id)
+        .unwrap());
+    assert!(pending_metadata_command_for_test(&reopened, PgId::new(object_pg), &bucket).is_none());
     assert_terminal_multipart_upload_invariants(
         &reopened,
         &node_ids,

@@ -7295,6 +7295,21 @@ fn validate_metadata_command_replay_state(
                 .find_map(|(node_id, state)| (*node_id == primary_node_id).then_some(state))
                 .expect("validated route primary must be in local node set");
             if command.id().log_index().get() <= primary_state.applied_log_index {
+                if command.payload().has_applied_payload_cleanup()
+                    && matches!(
+                        nodes[&primary_node_id]
+                            .runtime()
+                            .metadata_command_startup_disposition(primary_node_id, command)
+                            .map_err(|source| {
+                                ClusterBuildError::open_local_node(primary_node_id.as_u32(), source)
+                            })?,
+                        MetadataCommandStartupDisposition::Applied { .. }
+                    )
+                {
+                    // The production recovery sweep needs the exact envelope
+                    // to finish shard cleanup and reservation release.
+                    continue;
+                }
                 release_open_applied_metadata_command_bucket_write_reservations(
                     nodes, pg_routes, command,
                 )?;
@@ -7423,7 +7438,10 @@ fn converge_in_flight_metadata_command_on_open(
         maybe_run_open_metadata_command_after_apply_hook(nodes, pg_routes, *node_id, command);
     }
 
-    release_open_applied_metadata_command_bucket_write_reservations(nodes, pg_routes, command)?;
+    let retain_for_cleanup = command.payload().has_applied_payload_cleanup();
+    if !retain_for_cleanup {
+        release_open_applied_metadata_command_bucket_write_reservations(nodes, pg_routes, command)?;
+    }
 
     let mut converged_states = Vec::new();
     for node in nodes.values() {
@@ -7432,9 +7450,12 @@ fn converge_in_flight_metadata_command_on_open(
             .metadata_command_peering_client()
             .open_metadata_command_peering_route(pg_id, cluster_epoch)
             .map_err(|source| ClusterBuildError::open_local_node(node_id.as_u32(), source))?;
-        let state = peering_route
-            .validate_metadata_command_replay_state()
-            .map_err(|source| ClusterBuildError::open_local_node(node_id.as_u32(), source))?;
+        let state = if retain_for_cleanup && node_id == primary_node_id {
+            peering_route.validate_metadata_command_replay_state_preserving_pending_slot()
+        } else {
+            peering_route.validate_metadata_command_replay_state()
+        }
+        .map_err(|source| ClusterBuildError::open_local_node(node_id.as_u32(), source))?;
         converged_states.push((node_id, state));
     }
     validate_metadata_command_replica_agreement_or_in_flight_recovery(

@@ -184,6 +184,147 @@ fn generic_stream_abort_recovery_attempts_payload_cleanup_after_release_failure(
     }
 }
 
+#[test]
+fn static_reopen_preserves_cleanup_for_a_converged_stream_abort() {
+    let apply_order = [NodeId::new(1), NodeId::new(2), NodeId::new(0)];
+    assert_static_reopen_preserves_abort_cleanup(&apply_order);
+}
+
+#[test]
+fn static_reopen_preserves_cleanup_when_it_converges_a_witnessed_stream_abort() {
+    assert_static_reopen_preserves_abort_cleanup(&[NodeId::new(1)]);
+}
+
+fn assert_static_reopen_preserves_abort_cleanup(applied_nodes: &[NodeId]) {
+    let tmp = test_util::tempdir();
+    let nodes = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
+    let pg_id = PgId::new(0);
+    let ec = EcShape { k: 2, m: 1 };
+    let map = Arc::new(LocalClusterMap::open(tmp.path(), &nodes, &[pg_id.get()], ec).unwrap());
+    let cluster = current_cluster(&map);
+    let bucket = crate::tests::bucket_name("restart-abort-cleanup");
+    let key = crate::tests::object_key("object");
+    let session_id = crate::tests::stream_session_id("reopen-abort");
+    create_test_bucket(&cluster, &bucket);
+    let encrypted = create_encrypted_put_stream_session(
+        &cluster,
+        &bucket,
+        &key,
+        &session_id,
+        b"encrypted stream payload awaiting restart cleanup",
+    );
+    let segment = append_encrypted_test_multipart_stream_segment(
+        &cluster,
+        &bucket,
+        &key,
+        &session_id,
+        0,
+        &encrypted,
+    );
+    assert_encrypted_test_stream_segment_stored(&cluster, &segment, &encrypted);
+
+    let command = map
+        .metadata_pg_primary_node(map.epoch, pg_id)
+        .unwrap()
+        .retained_object_mutation_metadata_client()
+        .open_retained_object_mutation_route(
+            cluster.object_metadata_pg(&bucket, &key),
+            map.epoch,
+            &bucket,
+            &key,
+        )
+        .unwrap()
+        .prepare_retained_stream_upload_abort(&session_id)
+        .unwrap()
+        .unwrap()
+        .command()
+        .clone();
+    // Stop at the durable apply boundary. Physical cleanup has not started.
+    for node_id in applied_nodes {
+        map.node(*node_id)
+            .unwrap()
+            .metadata_command_client()
+            .apply_metadata_command_and_record(pg_id, &command)
+            .unwrap();
+    }
+    drop(cluster);
+    drop(map);
+
+    let reopened = Arc::new(LocalClusterMap::open(tmp.path(), &nodes, &[pg_id.get()], ec).unwrap());
+    assert_eq!(
+        pending_metadata_command_for_test(&reopened, pg_id, &bucket).as_ref(),
+        Some(&command),
+        "restart needs the exact abort envelope until physical cleanup succeeds",
+    );
+    for node_id in nodes {
+        let pg = reopened
+            .node(node_id)
+            .unwrap()
+            .storage_node()
+            .get_pg(pg_id.get())
+            .unwrap();
+        assert!(matches!(
+            crate::PgMetadataStore::get_stream_upload(&*pg, &session_id),
+            Err(crate::MetadataError::StreamSessionNotFound { .. })
+        ));
+    }
+
+    let cluster = current_cluster(&reopened);
+    let MetadataCommandPayload::AbortStreamUpload(abort) = command.payload() else {
+        panic!("expected a stream abort");
+    };
+    let proof = abort
+        .stream_create_bucket_write_reservation
+        .as_ref()
+        .unwrap();
+    let reservation_exists = || {
+        let pg = reopened
+            .node(nodes[0])
+            .unwrap()
+            .storage_node()
+            .get_pg(0)
+            .unwrap();
+        crate::PgMetadataStore::durable_bucket_write_reservations(&*pg, &bucket)
+            .unwrap()
+            .iter()
+            .any(|reservation| proof.matches_record(reservation))
+    };
+    let assert_physical_state = |present| {
+        for index in 0..ec.k + ec.m {
+            let shard_key = ShardKey::new(&segment.segment_okh, segment.segment_vid.get(), index);
+            assert_eq!(
+                cluster
+                    .test_shard_exists(segment.data_pg_id, &shard_key)
+                    .unwrap(),
+                present
+            );
+            assert_eq!(
+                cluster
+                    .test_payload_shard_file_exists(
+                        segment.data_pg_id,
+                        ec,
+                        &segment.segment_okh,
+                        segment.segment_vid,
+                        index,
+                    )
+                    .unwrap(),
+                present
+            );
+        }
+    };
+    assert_physical_state(true);
+    assert!(reservation_exists());
+    assert_eq!(
+        cluster
+            .drain_pending_metadata_commands_for_static_map()
+            .unwrap(),
+        1
+    );
+    assert_physical_state(false);
+    assert!(!reservation_exists());
+    assert!(pending_metadata_command_for_test(&reopened, pg_id, &bucket).is_none());
+}
+
 fn check_retained_abort(
     multipart: bool,
     failed_participant: Option<&'static str>,

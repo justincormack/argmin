@@ -147,6 +147,26 @@ and test matrices are superseded by this section.
   passed, including the embedded and Unix preparation deadline tests. The full
   suite passed 9,338 tests with six skips in 240.613 seconds of execution.
 
+### Preserve the abort cleanup envelope on standalone reopen
+
+- Standalone same-epoch reopen retains a primary pending command with required
+  payload cleanup after metadata converges. This applies both when startup
+  finishes a witness-applied command and when every replica already applied it.
+  The existing static recovery sweep finishes the exact reservation, file and
+  acknowledgement work from that slot.
+- Two restart cases cover the boundaries using a recorded encrypted stream
+  segment and ordinary node apply and recovery calls. The same retention rule
+  covers recorded multipart abort payload and displaced part segments.
+  Prepared slots still need durable placement and cutoff evidence before they
+  can follow this cleanup path. Recovery across primary replacement remains open.
+- Each restart case uses one three-node fixture. Both reproduced a missing
+  pending envelope before the fix. The 11 focused abort, restart and part
+  replacement tests passed in 0.984 seconds with the fix.
+  The existing multipart restart test now checks metadata convergence before
+  the recovery sweep and physical cleanup before the next abort retry.
+  Formatting and strict Clippy passed. Full Nextest passed 9,340 tests
+  with six skips in 240.150 seconds of execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to
