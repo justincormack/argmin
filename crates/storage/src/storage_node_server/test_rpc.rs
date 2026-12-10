@@ -1060,6 +1060,7 @@
             ),
             MetadataCommandPayload::AppendStreamSegment(Box::new(
                 crate::metadata_command::AppendStreamSegmentCommand {
+                    publication_cutoff: None,
                     bucket: bucket.clone(),
                     key: key.clone(),
                     target: StreamUploadTarget::UploadPart {

@@ -5772,6 +5772,11 @@ fn stale_duplicate_stream_append_index_is_reissued_before_apply() {
             .next_object_metadata_command_id(PgId::new(object_pg))
             .unwrap(),
         MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+            publication_cutoff: issued_stream_cutoff_for_test(
+                &map,
+                PgId::new(object_pg),
+                &session_id,
+            ),
             bucket: bucket.clone(),
             key: key.clone(),
             target: target.clone(),

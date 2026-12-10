@@ -1843,6 +1843,7 @@ pub(crate) fn encode_stream_upload_segments_response(
             } else {
                 put_u8(&mut out, 0);
             }
+            put_optional_u64(&mut out, snapshot.published_segment_cutoff);
         }
         StorageRpcStreamUploadSegmentsOutcome::NotFound { session_id } => {
             put_u8(&mut out, 2);
@@ -1880,9 +1881,18 @@ pub(crate) fn decode_stream_upload_segments_response(
                     "invalid issued stream segment tag",
                 )),
             };
+            let published_segment_cutoff = decoder.read_optional_u64()?;
+            if published_segment_cutoff.is_some_and(|ms| ms == 0 || ms > i64::MAX as u64)
+                || (segments.is_empty() && published_segment_cutoff.is_some())
+            {
+                return Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                    "invalid published stream segment cutoff",
+                ));
+            }
             StorageRpcStreamUploadSegmentsOutcome::Loaded(crate::types::StreamAbortPayloadSnapshot {
                 staged_segments: segments,
                 preparation,
+                published_segment_cutoff,
             })
         }
         2 => StorageRpcStreamUploadSegmentsOutcome::NotFound {

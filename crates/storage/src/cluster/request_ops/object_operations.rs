@@ -5085,6 +5085,7 @@ impl super::StorageCluster {
         // failed committed participant cannot starve active-session cleanup.
         let active_cleanup = self.delete_staged_stream_segment_payload_shards_at_retained_epoch(
             &cleanup.stream_upload_segments,
+            None,
         );
         committed_cleanup?;
         active_cleanup

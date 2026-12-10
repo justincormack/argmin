@@ -505,6 +505,7 @@ fn unix_retained_stream_abort_cleans_expired_route_session() {
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(
             crate::metadata_command::AbortStreamUploadCommand {
+                published_segment_cutoff: None,
                 bucket: bucket.clone(),
                 key: key.clone(),
                 session_id: session_id.clone(),
@@ -772,6 +773,7 @@ fn unix_retained_stream_abort_prepare_response_binds_reservation_subject() {
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(
             crate::metadata_command::AbortStreamUploadCommand {
+                published_segment_cutoff: None,
                 bucket: bucket.clone(),
                 key: key.clone(),
                 session_id: session_id.clone(),
@@ -798,6 +800,7 @@ fn unix_retained_stream_abort_prepare_response_binds_reservation_subject() {
         command.id(),
         MetadataCommandPayload::AbortStreamUpload(Box::new(
             crate::metadata_command::AbortStreamUploadCommand {
+                published_segment_cutoff: None,
                 bucket: bucket.clone(),
                 key: key.clone(),
                 session_id: session_id.clone(),
@@ -823,6 +826,7 @@ fn unix_retained_stream_abort_prepare_response_binds_reservation_subject() {
         command.id(),
         MetadataCommandPayload::AbortStreamUpload(Box::new(
             crate::metadata_command::AbortStreamUploadCommand {
+                published_segment_cutoff: None,
                 bucket: bucket.clone(),
                 key: key.clone(),
                 session_id: session_id.clone(),

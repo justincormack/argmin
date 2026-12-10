@@ -24,6 +24,7 @@ fn append_stream_segment_command_for_rpc_test(
         ),
         MetadataCommandPayload::AppendStreamSegment(Box::new(
             crate::metadata_command::AppendStreamSegmentCommand {
+                publication_cutoff: None,
                 bucket: crate::tests::bucket_name("append-rpc-bucket"),
                 key: crate::tests::object_key("append-rpc-key"),
                 target,

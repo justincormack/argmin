@@ -3939,14 +3939,14 @@ impl LocalClusterMap {
                 }
                 if applied == route.acting_set().len() {
                     if matches!(command.payload(), crate::metadata_command::MetadataCommandPayload::AbortStreamUpload(abort)
-                        if abort.prepared_segment.is_some())
+                        if abort.revokes_stream_shard_writes())
                     {
                         // Startup in a different static epoch has no historical
                         // placement authority for this still-pending cleanup.
                         return Err(ClusterBuildError::open_local_node(
                             route.primary_node_id().as_u32(),
                             StoreError::MetadataCommandContention {
-                                context: "recover prepared stream abort in its retained epoch before replacing the static map",
+                                context: "recover stream abort in its retained epoch before replacing the static map",
                             },
                         ));
                     }

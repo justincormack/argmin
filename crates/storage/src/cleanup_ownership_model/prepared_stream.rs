@@ -17,12 +17,14 @@ enum Fault {
     RecordIssuerDeadline,
     DropPreparedSlotOnAbort,
     DropPendingAbortOnReopen,
+    ForgetCutoffOnAppend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Custody {
     Unissued,
     Prepared { cutoff: u8 },
+    Published { cutoff: u8 },
     PendingAbort { cutoff: u8 },
     Finished,
 }
@@ -37,6 +39,8 @@ struct State {
     cleaned: u8,
     rejected: u8,
     delivered_after_issuer_expiry: bool,
+    published: bool,
+    duplicate_rejected_after_abort: bool,
     offline: bool,
     restarted: bool,
     reopened_pending_abort: bool,
@@ -45,8 +49,10 @@ struct State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Prepare,
+    Append,
     Abort,
     Deliver(u8),
+    Duplicate(u8),
     CloseAndDelete(u8),
     FinishAbort,
     Crash,
@@ -64,6 +70,8 @@ impl State {
         cleaned: 0,
         rejected: 0,
         delivered_after_issuer_expiry: false,
+        published: false,
+        duplicate_rejected_after_abort: false,
         offline: false,
         restarted: false,
         reopened_pending_abort: false,
@@ -124,12 +132,36 @@ impl State {
                 }
                 Custody::Unissued => {}
                 Custody::Prepared { cutoff } => {
+                    if self.present == BOTH_PARTICIPANTS {
+                        let cutoff = if fault == Fault::ForgetCutoffOnAppend {
+                            0
+                        } else {
+                            cutoff
+                        };
+                        next.push((
+                            Action::Append,
+                            Self {
+                                custody: Custody::Published { cutoff },
+                                published: true,
+                                ..self
+                            },
+                        ));
+                    }
                     let custody = if fault == Fault::DropPreparedSlotOnAbort {
                         Custody::Finished
                     } else {
                         Custody::PendingAbort { cutoff }
                     };
                     next.push((Action::Abort, Self { custody, ..self }));
+                }
+                Custody::Published { cutoff } => {
+                    next.push((
+                        Action::Abort,
+                        Self {
+                            custody: Custody::PendingAbort { cutoff },
+                            ..self
+                        },
+                    ));
                 }
                 Custody::PendingAbort { cutoff } => {
                     // Once the delegation ends, the same guarded deletion also
@@ -166,6 +198,17 @@ impl State {
             }
         }
         for participant in [1, 2] {
+            if self.published {
+                let mut state = self;
+                if self.tick < PUBLICATION_DEADLINE && self.closed & participant == 0 {
+                    state.present |= participant;
+                } else if self.tick < PUBLICATION_DEADLINE && self.custody == Custody::Finished {
+                    state.duplicate_rejected_after_abort = true;
+                }
+                if state != self {
+                    next.push((Action::Duplicate(participant), state));
+                }
+            }
             if self.custody != Custody::Unissued && self.delivered & participant == 0 {
                 let mut state = Self {
                     delivered: self.delivered | participant,
@@ -184,6 +227,12 @@ impl State {
     }
 
     fn inspect(self) -> Checks {
+        if matches!(self.custody, Custody::Published { .. }) && self.present != BOTH_PARTICIPANTS {
+            return Checks {
+                failure: Some("an accepted append retains its payload until abort"),
+                witnesses: Vec::new(),
+            };
+        }
         if self.custody == Custody::Finished
             && (self.cleaned != BOTH_PARTICIPANTS
                 || self.present != 0
@@ -197,6 +246,9 @@ impl State {
         let mut witnesses = Vec::new();
         if self.delivered_after_issuer_expiry {
             witnesses.push("publication may outlive issuing route");
+        }
+        if self.duplicate_rejected_after_abort {
+            witnesses.push("abort rejects a duplicate of the published append");
         }
         if self.reopened_pending_abort
             && self.custody == Custody::Finished
@@ -218,6 +270,7 @@ fn run(fault: Fault) -> Exploration<State, Action> {
         &[
             "publication may outlive issuing route",
             "recovered abort rejects both delayed effects",
+            "abort rejects a duplicate of the published append",
         ],
         |state| state.successors(fault),
         |state| state.inspect(),
@@ -233,6 +286,7 @@ fn prepared_stream_cleanup_model_retains_slot_across_abort_and_restart() {
         Fault::RecordIssuerDeadline,
         Fault::DropPreparedSlotOnAbort,
         Fault::DropPendingAbortOnReopen,
+        Fault::ForgetCutoffOnAppend,
     ] {
         let result = run(fault);
         assert!(

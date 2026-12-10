@@ -570,6 +570,7 @@ fn unix_stream_append_builder_rejects_crossed_peer_responses() {
         MetadataCommandLogIndex::new(1).unwrap(),
     );
     let exact = crate::metadata_command::AppendStreamSegmentCommand {
+        publication_cutoff: None,
         bucket: bucket.clone(),
         key: key.clone(),
         target: target.clone(),

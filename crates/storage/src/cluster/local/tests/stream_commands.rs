@@ -1598,6 +1598,11 @@ fn stream_append_command_id_race_accepts_matching_applied_contender() {
         let command = MetadataCommandEnvelope::new(
             command_id,
             MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+                publication_cutoff: issued_stream_cutoff_for_test(
+                    &hook_map,
+                    pg_id,
+                    &hook_segment.session_id,
+                ),
                 bucket: hook_bucket.clone(),
                 key: hook_key.clone(),
                 target: hook_target.clone(),
@@ -1832,6 +1837,11 @@ fn stream_append_command_id_race_authorized_abandonment_requires_payload_restart
             let command = MetadataCommandEnvelope::new(
                 contender.next_object_metadata_command_id(pg_id).unwrap(),
                 MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+                    publication_cutoff: issued_stream_cutoff_for_test(
+                        &insert_map,
+                        pg_id,
+                        &insert_segment.session_id,
+                    ),
                     bucket: insert_bucket.clone(),
                     key: insert_key.clone(),
                     target: insert_target.clone(),
@@ -2468,6 +2478,11 @@ fn stream_append_matching_competing_publish_succeeds_without_payload_cleanup() {
             let command = MetadataCommandEnvelope::new(
                 command_id,
                 MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+                    publication_cutoff: issued_stream_cutoff_for_test(
+                        &hook_map,
+                        pg_id,
+                        &hook_segment.session_id,
+                    ),
                     bucket: hook_bucket.clone(),
                     key: hook_key.clone(),
                     target: hook_target.clone(),
@@ -2616,6 +2631,11 @@ fn stream_append_install_collision_after_competing_publish_preserves_payload() {
             let command = MetadataCommandEnvelope::new(
                 command_id,
                 MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+                    publication_cutoff: issued_stream_cutoff_for_test(
+                        &hook_map,
+                        command_id.pg_id(),
+                        &hook_segment.session_id,
+                    ),
                     bucket: hook_bucket.clone(),
                     key: hook_key.clone(),
                     target: hook_target.clone(),
@@ -3349,14 +3369,22 @@ fn stream_abort_pending_drain_cleans_terminal_stream_session() {
         },
     ));
 
-    cluster
+    let error = cluster
         .abort_stream_upload_session(&bucket, &key, &session_id)
-        .unwrap();
+        .expect_err("partial abort cannot confirm cleanup");
+    assert!(matches!(
+        error,
+        crate::ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery
+    ));
     drop(hook_guard);
-    assert!(
-        pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_some(),
-        "partial abort command must remain pending"
-    );
+    let pending = pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket)
+        .expect("partial abort command must remain pending");
+    let MetadataCommandPayload::AbortStreamUpload(abort) = pending.payload() else {
+        panic!("expected the pending stream abort");
+    };
+    assert!(abort.published_segment_cutoff.is_some());
+    assert_eq!(abort.staged_segments, std::slice::from_ref(&segment));
+    assert_encrypted_test_stream_segment_stored(&cluster, &segment, &encrypted);
     assert_stream_next_segment_vid(&map, NodeId::new(2), object_pg, &session_id, 2);
 
     let next_reservation_id = crate::SessionId::try_from("46".repeat(16)).unwrap();
@@ -3364,6 +3392,18 @@ fn stream_abort_pending_drain_cleans_terminal_stream_session() {
         .reserve_put_object_generation(&bucket, &key, &next_reservation_id)
         .unwrap();
     assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
+    for written in &written_shards {
+        assert!(!cluster.test_shard_exists(data_pg, &written.key).unwrap());
+        assert!(!cluster
+            .test_payload_shard_file_exists(
+                data_pg,
+                ec_shape,
+                &segment.segment_okh,
+                segment.segment_vid,
+                written.key.shard_index().get(),
+            )
+            .unwrap());
+    }
     for node_id in node_ids {
         let node = map.node(node_id).unwrap().storage_node();
         let pg = node.get_pg(object_pg).unwrap();
@@ -3557,6 +3597,7 @@ fn unpublished_stream_abort_reopen_retains_live_session_reservation() {
             map.test_next_metadata_command_log_index(PgId::new(object_pg)),
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
+            published_segment_cutoff: None,
             bucket: bucket.clone(),
             key: key.clone(),
             session_id: session_id.clone(),
@@ -3970,6 +4011,9 @@ fn assert_stream_abort_rebuilds_raced_snapshot(race: AppendRace) {
                         ),
                         MetadataCommandPayload::AppendStreamSegment(Box::new(
                             AppendStreamSegmentCommand {
+                                publication_cutoff: pg.test_stream_segment_preparation_cutoff(
+                                    &hook_segment.session_id,
+                                ),
                                 bucket: hook_bucket.clone(),
                                 key: hook_key.clone(),
                                 target: second_target.clone(),
@@ -4149,6 +4193,7 @@ fn stream_abort_matching_pending_install_race_returns_success() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
+            published_segment_cutoff: None,
             bucket: bucket.clone(),
             key: key.clone(),
             session_id: session_id.clone(),
@@ -4251,6 +4296,7 @@ fn stream_put_waits_for_unrelated_abort_authorized_recovery() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
+            published_segment_cutoff: None,
             bucket: bucket.clone(),
             key,
             session_id,
@@ -4410,6 +4456,7 @@ fn stream_put_create_waits_for_unrelated_abort_authorized_recovery() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
+            published_segment_cutoff: None,
             bucket: bucket.clone(),
             key,
             session_id,
@@ -4768,6 +4815,7 @@ fn stream_append_waits_for_unrelated_abort_recovery_before_preparation() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
+            published_segment_cutoff: None,
             bucket: bucket.clone(),
             key,
             session_id,
@@ -8108,6 +8156,7 @@ fn upload_part_stream_create_does_not_expose_foreign_terminal_pending_upload() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+            publication_cutoff: None,
             bucket: bucket.clone(),
             key: target_key.clone(),
             target: terminal_target.clone(),
@@ -8172,6 +8221,7 @@ fn upload_part_stream_create_does_not_expose_foreign_terminal_pending_upload() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+            publication_cutoff: None,
             bucket: bucket.clone(),
             key: target_key,
             target: terminal_target,

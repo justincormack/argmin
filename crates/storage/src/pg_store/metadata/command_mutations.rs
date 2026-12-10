@@ -10,25 +10,36 @@ struct StreamAppendCommandPreflight {
 }
 
 impl PgStore {
-    pub(in crate::node_runtime) fn require_stream_append_primary_preparation(
+    pub(in crate::node_runtime) fn stream_append_primary_publication_cutoff(
         &self,
         command: &AppendStreamSegmentCommand,
-    ) -> Result<(), ObjectPgActionError> {
+    ) -> Result<Option<u64>, ObjectPgActionError> {
         let preflight = self.validate_append_stream_segment_command(command)?;
         if preflight.existing.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         if !preflight.matches_local_preparation {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "stream append primary preparation",
             }.into());
         }
-        if !self.stream_segment_preparation_matches(&command.segment)? {
-            return Err(StoreError::RouteCapabilitySubjectMismatch {
+        let preparation = self
+            .load_stream_segment_preparation(&command.segment.session_id)?
+            .filter(|preparation| preparation.matches_segment(&command.segment))
+            .ok_or(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "stream append placement subject",
-            }.into());
-        }
-        Ok(())
+            })?;
+        preparation
+            .authority_valid_until_ms
+            .map(Some)
+            .ok_or_else(|| stream_append_cutoff_required().into())
+    }
+}
+
+fn stream_append_cutoff_required() -> MetadataError {
+    MetadataError::InvariantViolation {
+        context: "append stream segment publication cutoff",
+        reason: "fresh append requires a finite publication cutoff".into(),
     }
 }
 
@@ -514,11 +525,24 @@ impl PgStore {
             "append stream segment command (commit txn)",
             |store| {
                 let preflight = store.validate_append_stream_segment_command(command)?;
-                match preflight.existing {
-                    Some(_) => {}
-                    None => store.append_stream_segment_direct(&command.segment)?,
-                }
-                store.advance_stream_segment_vid_floor(&command.segment, &window)
+                let cutoff = if preflight.existing.is_none() {
+                    let cutoff = command.publication_cutoff.ok_or_else(stream_append_cutoff_required)?;
+                    if let Some(issued) = store.load_stream_segment_preparation(&command.segment.session_id)? {
+                        if !issued.matches_segment(&command.segment)
+                            || issued.authority_valid_until_ms != Some(cutoff)
+                        {
+                            return Err(MetadataError::InvariantViolation {
+                                context: "append stream segment publication cutoff",
+                                reason: "append must carry the exact issued publication grant".into(),
+                            });
+                        }
+                    }
+                    store.append_stream_segment_direct(&command.segment)?;
+                    Some(cutoff)
+                } else {
+                    None
+                };
+                store.advance_stream_segment_vid_floor(&command.segment, &window, cutoff)
             },
         )
     }
@@ -567,6 +591,15 @@ impl PgStore {
             return Ok(Some(MetadataError::InvariantViolation {
                 context: "abort stream upload command staged segment mismatch",
                 reason: "metadata state does not satisfy the operation invariant".into(),
+            }));
+        }
+        if self.load_stream_published_segment_cutoff(&command.session_id)?
+            != command.published_segment_cutoff
+            || (staged_segments.is_empty() && command.published_segment_cutoff.is_some())
+        {
+            return Ok(Some(MetadataError::InvariantViolation {
+                context: "abort stream upload command published cutoff changed",
+                reason: "abort must retain the publication cutoff of its manifest".into(),
             }));
         }
         if let Some(preparation) = command.prepared_segment {

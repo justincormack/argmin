@@ -20,7 +20,16 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
-## Stream Abort Preparation Handoff
+## Published Stream Append Cleanup
+
+Applied metadata command **15** carries the exact issued cutoff on append and
+the maximum cutoff of the published manifest on stream abort. PG schema
+**13** stores that maximum on each stream session. Canonical state **10** and
+checkpoint **8** include it for replica comparison and transfer. Storage RPC
+**36** carries it in the stream abort snapshot. The existing retained file and
+acknowledgement revocation requests use the bound from the abort command.
+
+## Stream Abort Preparation Handoff at Schema 12
 
 PG schema **12** adds the PG-local shard write revocation table and its expiry
 index. Earlier binaries could store an issuer cutoff or omit the delegated

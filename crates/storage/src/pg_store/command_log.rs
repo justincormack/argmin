@@ -1005,6 +1005,7 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "encryption_state",
             "allocation_issuer_node",
             "allocation_issuer_lifetime",
+            "published_segment_cutoff",
         ],
         order_columns: &["session_id"],
         filter: MetadataDigestFilter::AllRows,
@@ -1066,6 +1067,7 @@ pub(super) const STREAM_UPLOAD_CHECKPOINT_COLUMNS: &[&str] = &[
     "bucket_write_created_at",
     "bucket_write_lease_deadline",
     "bucket_write_target_context",
+    "published_segment_cutoff",
 ];
 
 pub(super) fn metadata_checkpoint_columns(table: &MetadataDigestTable) -> &'static [&'static str] {
@@ -7880,6 +7882,27 @@ mod canonical_format_baseline_tests {
         bytes
     }
 
+    fn frozen_checkpoint_v8() -> Vec<u8> {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v8_canonical_v10_pg_v13_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 7844);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                182, 224, 142, 198, 87, 106, 104, 211, 96, 88, 224, 2, 172, 51, 63, 183, 221, 157,
+                91, 144, 14, 248, 96, 93, 91, 122, 194, 253, 166, 138, 85, 104,
+            ]
+        );
+        bytes
+    }
+
+    #[test]
+    fn frozen_checkpoint_v7_is_rejected_independently_of_current_builders() {
+        assert!(matches!(decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v7()),
+            Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 7 })));
+    }
+
     #[test]
     fn frozen_checkpoint_v6_is_rejected_independently_of_current_builders() {
         let bytes = frozen_checkpoint_v6_canonical_v8_pg_v9_sse_s3_v5();
@@ -7887,18 +7910,18 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v7_decodes_and_verifies_independently_of_current_builders() {
+    fn frozen_checkpoint_v8_decodes_and_verifies_independently_of_current_builders() {
         // Start from the literal predecessor candidate, not a checkpoint built
         // with today's table registry. On a format advance keep these bytes and
         // convert this acceptance test to exact version-rejection evidence.
-        let bytes = frozen_checkpoint_v7();
+        let bytes = frozen_checkpoint_v8();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         checkpoint.verify().unwrap();
         assert_eq!(checkpoint.cluster_epoch, ClusterEpoch::INITIAL);
         assert_eq!(checkpoint.pg_id, PgId::new(1));
         assert_eq!(checkpoint.applied_log_index, 0);
-        assert_eq!(checkpoint.state_digest.value(), 8173911510360791434);
-        assert_eq!(checkpoint.checkpoint_crc64, 11001258576210703682);
+        assert_eq!(checkpoint.state_digest.value(), 6092841809400274208);
+        assert_eq!(checkpoint.checkpoint_crc64, 16873079958255794264);
         assert_eq!(
             checkpoint
                 .table_blocks
@@ -7917,8 +7940,8 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v7_installs_and_reopens_with_exact_materialized_state() {
-        let bytes = frozen_checkpoint_v7();
+    fn frozen_checkpoint_v8_installs_and_reopens_with_exact_materialized_state() {
+        let bytes = frozen_checkpoint_v8();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8053,7 +8076,7 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn canonical_metadata_state_v8_and_v9_digests_are_stable() {
+    fn canonical_metadata_state_v8_and_v10_digests_are_stable() {
         let table = &METADATA_DIGEST_TABLES[0];
         assert_eq!(table.name, "bucket_subresources");
         let values = vec![
@@ -8102,11 +8125,11 @@ mod canonical_format_baseline_tests {
                 5_623_325_047_351_608_253,
             )
         );
-        assert_eq!(state_digest, 617112351248260004);
+        assert_eq!(state_digest, 14068937551516021647);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v9_checkpoint_v7_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v10_checkpoint_v8_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8182,8 +8205,8 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 9);
-        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 7);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 10);
+        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 8);
 
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8261,7 +8284,7 @@ mod canonical_format_baseline_tests {
         let encoded = encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
         assert_eq!(
             encoded,
-            frozen_checkpoint_v7(),
+            frozen_checkpoint_v8(),
             "append a new version-vector specimen; never rewrite the old checkpoint"
         );
         let encoded_sha256 = checksum::compute_checksum(ChecksumAlgorithm::Sha256, &encoded);
@@ -8286,13 +8309,13 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                8173911510360791434,
-                11001258576210703682,
-                7816,
+                6092841809400274208,
+                16873079958255794264,
+                7844,
                 [
-                    31, 41, 25, 7, 14, 222, 83, 42, 32, 109, 105, 159, 113, 94, 20, 186, 130, 235,
-                    239, 105, 75, 162, 56, 147, 105, 187, 28, 167, 7, 56, 234, 50
-                ]
+                    182, 224, 142, 198, 87, 106, 104, 211, 96, 88, 224, 2, 172, 51, 63, 183, 221,
+                    157, 91, 144, 14, 248, 96, 93, 91, 122, 194, 253, 166, 138, 85, 104,
+                ],
             )
         );
         assert_ne!(current_evidence, HISTORICAL_CHECKPOINT_V2_EVIDENCE);

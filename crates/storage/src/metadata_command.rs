@@ -40,7 +40,7 @@ impl MetadataCommandLogHashIssuer {
 }
 
 const METADATA_COMMAND_MAGIC: &[u8] = b"argmin-metadata-command";
-const METADATA_COMMAND_ENCODING_VERSION: u16 = 14;
+const METADATA_COMMAND_ENCODING_VERSION: u16 = 15;
 const ABANDONED_METADATA_COMMAND_MAGIC: &[u8] = b"argmin-metadata-command-abandoned";
 const ABANDONED_METADATA_COMMAND_ENCODING_VERSION: u16 = 1;
 
@@ -2036,6 +2036,7 @@ pub(crate) struct AppendStreamSegmentCommand {
     pub(crate) key: ObjectKey,
     pub(crate) target: StreamUploadTarget,
     pub(crate) segment: StreamUploadSegmentRecord,
+    pub(crate) publication_cutoff: Option<u64>,
 }
 
 /// Authorized by the existing stream session; the optional proof releases a PutObject stream-create reservation.
@@ -2046,10 +2047,15 @@ pub(crate) struct AbortStreamUploadCommand {
     pub(crate) session_id: SessionId,
     pub(crate) staged_segments: Vec<StreamUploadSegmentRecord>,
     pub(crate) prepared_segment: Option<crate::types::StreamSegmentPreparation>,
+    pub(crate) published_segment_cutoff: Option<u64>,
     pub(crate) stream_create_bucket_write_reservation: Option<BucketWriteReservationProof>,
 }
 
 impl AbortStreamUploadCommand {
+    pub(crate) fn revokes_stream_shard_writes(&self) -> bool {
+        self.prepared_segment.is_some() || self.published_segment_cutoff.is_some()
+    }
+
     pub(crate) fn matches_session(
         &self,
         bucket: &BucketName,
@@ -2818,7 +2824,9 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
                 self.skip_str()?;
                 self.skip_str()?;
                 self.skip_stream_upload_target()?;
-                self.skip_stream_upload_segment()
+                self.skip_stream_upload_segment()?;
+                self.read_stream_publication_cutoff()?;
+                Ok(())
             }
             METADATA_COMMAND_ABORT_STREAM_UPLOAD => {
                 self.skip_str()?;
@@ -2827,6 +2835,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
                 self.skip_repeated(Self::skip_stream_upload_segment)?;
                 self.skip_optional(Self::skip_required_bucket_write_reservation_proof)?;
                 self.read_stream_segment_preparation()?;
+                self.read_stream_publication_cutoff()?;
                 Ok(())
             }
             METADATA_COMMAND_COMMIT_STREAM_PART => {
@@ -3046,6 +3055,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
                     key: self.read_object_key()?,
                     target: self.read_stream_upload_target()?,
                     segment: self.read_stream_upload_segment()?,
+                    publication_cutoff: self.read_stream_publication_cutoff()?,
                 })),
             ),
             METADATA_COMMAND_ABORT_STREAM_UPLOAD => Ok(MetadataCommandPayload::AbortStreamUpload(
@@ -3057,6 +3067,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
                     stream_create_bucket_write_reservation: self
                         .read_optional_bucket_write_reservation_proof()?,
                     prepared_segment: self.read_stream_segment_preparation()?,
+                    published_segment_cutoff: self.read_stream_publication_cutoff()?,
                 }),
             )),
             METADATA_COMMAND_COMMIT_STREAM_PART => Ok(MetadataCommandPayload::CommitStreamPart(
@@ -3254,6 +3265,14 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
 
     fn read_optional_u64_value(&mut self) -> Result<Option<u64>, String> {
         self.read_optional(Self::read_u64)
+    }
+
+    fn read_stream_publication_cutoff(&mut self) -> Result<Option<u64>, String> {
+        let cutoff = self.read_optional_u64_value()?;
+        if cutoff.is_some_and(|ms| ms == 0 || ms > i64::MAX as u64) {
+            return Err("invalid stream publication cutoff".into());
+        }
+        Ok(cutoff)
     }
 
     fn read_fixed_bytes<const N: usize>(&mut self, field: &'static str) -> Result<[u8; N], String> {
@@ -4626,6 +4645,9 @@ fn encode_append_stream_segment(
     put_str(out, command.key.as_str());
     encode_stream_upload_target(out, &command.target);
     encode_stream_upload_segment(out, &command.segment, encoding_version);
+    if encoding_version >= 15 {
+        encode_optional_u64(out, command.publication_cutoff);
+    }
 }
 
 fn encode_abort_stream_upload(
@@ -4651,6 +4673,9 @@ fn encode_abort_stream_upload(
         } else {
             put_u8(out, 0);
         }
+    }
+    if encoding_version >= 15 {
+        encode_optional_u64(out, command.published_segment_cutoff);
     }
 }
 
@@ -5914,9 +5939,9 @@ mod tests {
         ))
     }
 
-    fn immutable_v14_sse_s3_v5_object_command_bytes() -> Vec<Vec<u8>> {
+    fn immutable_v15_sse_s3_v5_object_command_bytes() -> Vec<Vec<u8>> {
         immutable_object_command_bytes(include_str!(
-            "metadata_command_v14_sse_s3_v5_object_corpus.hex"
+            "metadata_command_v15_sse_s3_v5_object_corpus.hex"
         ))
     }
 
@@ -5947,9 +5972,45 @@ mod tests {
     }
 
     #[test]
-    fn prepared_abort_v14_retains_placement_without_published_segments() {
+    fn immutable_v14_stream_commands_are_rejected_by_current_readers() {
+        let specimens = immutable_object_command_bytes(include_str!(
+            "metadata_command_v14_sse_s3_v5_object_corpus.hex"
+        ));
+        for bytes in specimens {
+            assert_unsupported_applied_command(&bytes, 14);
+        }
+    }
+
+    #[test]
+    fn published_stream_cutoff_v15_is_preserved_by_both_readers() {
+        for (name, bytes) in immutable_named_command_bytes(
+            include_str!("metadata_command_v15_published_stream_cutoff.hex"),
+            2,
+        ) {
+            let command = decode_metadata_command_envelope_for_test(&bytes).unwrap();
+            let cutoff = match command.payload() {
+                MetadataCommandPayload::AppendStreamSegment(append) => append.publication_cutoff,
+                MetadataCommandPayload::AbortStreamUpload(abort) => {
+                    assert!(!abort.staged_segments.is_empty());
+                    abort.published_segment_cutoff
+                }
+                _ => panic!("unexpected command for {name}"),
+            };
+            assert_eq!(cutoff, Some(31_000));
+            assert_eq!(command.command_bytes(), bytes);
+            assert_applied_log_decoder_accepts(&command);
+            let mut invalid = bytes;
+            let cutoff_offset = invalid.len() - size_of::<u64>();
+            invalid[cutoff_offset..].fill(0);
+            assert!(decode_metadata_command_envelope_for_test(&invalid).is_err());
+            assert!(decode_metadata_command_log_entry_header(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn prepared_abort_v15_retains_placement_without_published_segments() {
         let bytes = crate::tests::frozen_hex_fixture(include_str!(
-            "metadata_command_v14_prepared_abort.hex"
+            "metadata_command_v15_prepared_abort.hex"
         ));
         let command = decode_metadata_command_envelope_for_test(&bytes).unwrap();
         assert_eq!(command.command_bytes(), bytes);
@@ -6001,8 +6062,8 @@ mod tests {
     }
 
     #[test]
-    fn immutable_v14_sse_s3_v5_object_specimens_decode_independently_of_builders() {
-        for bytes in immutable_v14_sse_s3_v5_object_command_bytes() {
+    fn immutable_v15_sse_s3_v5_object_specimens_decode_independently_of_builders() {
+        for bytes in immutable_v15_sse_s3_v5_object_command_bytes() {
             let decoded = decode_metadata_command_envelope_for_test(&bytes).unwrap();
             assert_eq!(decoded.command_bytes(), bytes);
         }
@@ -6012,7 +6073,7 @@ mod tests {
     // from the original 30-command literal corpus. Capture them while v13 is
     // still the production writer, not by reconstructing v13 after a bump.
     fn cleanup_branch_specimens() -> std::collections::BTreeMap<String, MetadataCommandEnvelope> {
-        let commands = immutable_v14_sse_s3_v5_object_command_bytes()
+        let commands = immutable_v15_sse_s3_v5_object_command_bytes()
             .into_iter()
             .map(|bytes| decode_metadata_command_envelope_for_test(&bytes).unwrap())
             .collect::<Vec<_>>();
@@ -6070,6 +6131,7 @@ mod tests {
                     target_context: (proof_kind == "key").then(|| abort.key.as_str().to_owned()),
                 });
                 let command = AbortStreamUploadCommand {
+                    published_segment_cutoff: None,
                     bucket: abort.bucket.clone(),
                     key: abort.key.clone(),
                     session_id: abort.session_id.clone(),
@@ -6115,6 +6177,7 @@ mod tests {
                     }),
                 };
                 let command = AppendStreamSegmentCommand {
+                    publication_cutoff: None,
                     bucket: append.bucket.clone(),
                     key: append.key.clone(),
                     target: if part {
@@ -6146,9 +6209,9 @@ mod tests {
         specimens
     }
 
-    fn immutable_v14_cleanup_branch_bytes() -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn immutable_v15_cleanup_branch_bytes() -> std::collections::BTreeMap<String, Vec<u8>> {
         immutable_named_command_bytes(
-            include_str!("metadata_command_v14_cleanup_branches.hex"),
+            include_str!("metadata_command_v15_cleanup_branches.hex"),
             13,
         )
     }
@@ -6178,9 +6241,9 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_branch_v14_writer_and_decoder_match_immutable_evidence() {
-        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 14);
-        let frozen = immutable_v14_cleanup_branch_bytes();
+    fn cleanup_branch_v15_writer_and_decoder_match_immutable_evidence() {
+        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 15);
+        let frozen = immutable_v15_cleanup_branch_bytes();
         let expected = cleanup_branch_specimens();
         assert_eq!(
             frozen.keys().collect::<Vec<_>>(),
@@ -6209,8 +6272,8 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_branch_v14_literal_proofs_preserve_exact_release_disposition() {
-        for (name, bytes) in immutable_v14_cleanup_branch_bytes() {
+    fn cleanup_branch_v15_literal_proofs_preserve_exact_release_disposition() {
+        for (name, bytes) in immutable_v15_cleanup_branch_bytes() {
             let command = decode_metadata_command_envelope_for_test(&bytes).unwrap();
             let payload = command.payload();
             let disposition = payload.bucket_write_reservation_disposition();
@@ -6291,12 +6354,12 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_branch_v14_noncurrent_versions_and_invalid_proof_tags_are_rejected() {
-        let frozen = immutable_v14_cleanup_branch_bytes();
+    fn cleanup_branch_v15_noncurrent_versions_and_invalid_proof_tags_are_rejected() {
+        let frozen = immutable_v15_cleanup_branch_bytes();
         for (name, bytes) in &frozen {
             let offset = 4 + METADATA_COMMAND_MAGIC.len();
-            assert_eq!(&bytes[offset..offset + 2], &14_u16.to_le_bytes());
-            for version in [13_u16, 15] {
+            assert_eq!(&bytes[offset..offset + 2], &15_u16.to_le_bytes());
+            for version in [14_u16, 16] {
                 let mut noncurrent = bytes.clone();
                 noncurrent[offset..offset + 2].copy_from_slice(&version.to_le_bytes());
                 assert_unsupported_applied_command(&noncurrent, version);
@@ -6304,7 +6367,7 @@ mod tests {
             if name.starts_with("abort-") {
                 let manifest = name.rsplit_once('-').unwrap().1;
                 let absent = &frozen[&format!("abort-absent-{manifest}")];
-                let proof_tag = absent.len() - 2;
+                let proof_tag = absent.len() - 3;
                 assert_eq!(absent[proof_tag], 0);
                 assert_eq!(
                     bytes[proof_tag],
@@ -6325,7 +6388,7 @@ mod tests {
     // has only displaced parts and nonempty completion cleanup with stale data.
     fn terminal_transfer_specimens() -> std::collections::BTreeMap<String, MetadataCommandEnvelope>
     {
-        let commands = immutable_v14_sse_s3_v5_object_command_bytes()
+        let commands = immutable_v15_sse_s3_v5_object_command_bytes()
             .into_iter()
             .map(|bytes| decode_metadata_command_envelope_for_test(&bytes).unwrap())
             .collect::<Vec<_>>();
@@ -6469,17 +6532,17 @@ mod tests {
         specimens
     }
 
-    fn immutable_v14_terminal_transfer_bytes() -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn immutable_v15_terminal_transfer_bytes() -> std::collections::BTreeMap<String, Vec<u8>> {
         immutable_named_command_bytes(
-            include_str!("metadata_command_v14_terminal_transfers.hex"),
+            include_str!("metadata_command_v15_terminal_transfers.hex"),
             20,
         )
     }
 
     #[test]
-    fn terminal_transfer_v14_writer_and_decoder_match_immutable_evidence() {
-        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 14);
-        let frozen = immutable_v14_terminal_transfer_bytes();
+    fn terminal_transfer_v15_writer_and_decoder_match_immutable_evidence() {
+        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 15);
+        let frozen = immutable_v15_terminal_transfer_bytes();
         let expected = terminal_transfer_specimens();
         assert_eq!(
             frozen.keys().collect::<Vec<_>>(),
@@ -6507,8 +6570,8 @@ mod tests {
     }
 
     #[test]
-    fn terminal_transfer_v14_literal_selected_cleanup_and_generation_ownership_are_distinct() {
-        for (name, bytes) in immutable_v14_terminal_transfer_bytes() {
+    fn terminal_transfer_v15_literal_selected_cleanup_and_generation_ownership_are_distinct() {
+        for (name, bytes) in immutable_v15_terminal_transfer_bytes() {
             let command = decode_metadata_command_envelope_for_test(&bytes).unwrap();
             let payload = command.payload();
             let proof = payload.primary_bucket_write_reservation_proof().unwrap();
@@ -6594,11 +6657,11 @@ mod tests {
     }
 
     #[test]
-    fn terminal_transfer_v14_literal_noncurrent_versions_are_rejected() {
-        for bytes in immutable_v14_terminal_transfer_bytes().values() {
+    fn terminal_transfer_v15_literal_noncurrent_versions_are_rejected() {
+        for bytes in immutable_v15_terminal_transfer_bytes().values() {
             let offset = 4 + METADATA_COMMAND_MAGIC.len();
-            assert_eq!(&bytes[offset..offset + 2], &14_u16.to_le_bytes());
-            for version in [13_u16, 15] {
+            assert_eq!(&bytes[offset..offset + 2], &15_u16.to_le_bytes());
+            for version in [14_u16, 16] {
                 let mut noncurrent = bytes.clone();
                 noncurrent[offset..offset + 2].copy_from_slice(&version.to_le_bytes());
                 assert_unsupported_applied_command(&noncurrent, version);
@@ -6610,7 +6673,7 @@ mod tests {
     // Seeds retain the original codec-only profiles, including deliberately
     // inconsistent subjects. Neither these specimens nor decoding authorize apply.
     fn owner_record_branch_specimens() -> BTreeMap<String, MetadataCommandEnvelope> {
-        let commands = immutable_v14_sse_s3_v5_object_command_bytes()
+        let commands = immutable_v15_sse_s3_v5_object_command_bytes()
             .into_iter()
             .map(|bytes| decode_metadata_command_envelope_for_test(&bytes).unwrap())
             .collect::<Vec<_>>();
@@ -6747,18 +6810,18 @@ mod tests {
         specimens
     }
 
-    fn immutable_v14_owner_record_branch_bytes() -> BTreeMap<String, Vec<u8>> {
+    fn immutable_v15_owner_record_branch_bytes() -> BTreeMap<String, Vec<u8>> {
         immutable_named_command_bytes(
-            include_str!("metadata_command_v14_owner_record_branches.hex"),
+            include_str!("metadata_command_v15_owner_record_branches.hex"),
             28,
         )
     }
 
     #[test]
-    fn owner_record_v14_writer_and_decoder_match_immutable_evidence() {
-        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 14);
+    fn owner_record_v15_writer_and_decoder_match_immutable_evidence() {
+        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 15);
         let expected = owner_record_branch_specimens();
-        let frozen = immutable_v14_owner_record_branch_bytes();
+        let frozen = immutable_v15_owner_record_branch_bytes();
         assert_eq!(
             frozen.keys().collect::<Vec<_>>(),
             expected.keys().collect::<Vec<_>>()
@@ -6781,8 +6844,8 @@ mod tests {
                 "{name}"
             );
             let offset = 4 + METADATA_COMMAND_MAGIC.len();
-            assert_eq!(&bytes[offset..offset + 2], &14_u16.to_le_bytes());
-            for version in [13_u16, 15] {
+            assert_eq!(&bytes[offset..offset + 2], &15_u16.to_le_bytes());
+            for version in [14_u16, 16] {
                 let mut noncurrent = bytes.clone();
                 noncurrent[offset..offset + 2].copy_from_slice(&version.to_le_bytes());
                 assert_unsupported_applied_command(&noncurrent, version);
@@ -6791,9 +6854,9 @@ mod tests {
     }
 
     #[test]
-    fn owner_record_v14_literal_optional_tags_are_checked_by_both_readers() {
-        let originals = immutable_v14_sse_s3_v5_object_command_bytes();
-        for (name, bytes) in immutable_v14_owner_record_branch_bytes() {
+    fn owner_record_v15_literal_optional_tags_are_checked_by_both_readers() {
+        let originals = immutable_v15_sse_s3_v5_object_command_bytes();
+        for (name, bytes) in immutable_v15_owner_record_branch_bytes() {
             let index = if name.starts_with("put-") {
                 3
             } else if name.starts_with("metadata-") {
@@ -6844,8 +6907,8 @@ mod tests {
     }
 
     #[test]
-    fn owner_record_v14_literal_values_do_not_imply_publication_authority() {
-        for (name, bytes) in immutable_v14_owner_record_branch_bytes() {
+    fn owner_record_v15_literal_values_do_not_imply_publication_authority() {
+        for (name, bytes) in immutable_v15_owner_record_branch_bytes() {
             let command = decode_metadata_command_envelope_for_test(&bytes).unwrap();
             let expected_checksum = [0x12, 0x34, 0x56, 0x78];
             match command.payload() {
@@ -6917,7 +6980,7 @@ mod tests {
     // both arms in independently frozen commands. Retention and initiated-object
     // identity additionally distinguish all of their nested sum alternatives.
     #[test]
-    fn owner_record_v14_literal_inventory_covers_each_optional_field() {
+    fn owner_record_v15_literal_inventory_covers_each_optional_field() {
         use std::collections::BTreeSet;
         let mut seen = BTreeMap::<&str, BTreeSet<&str>>::new();
         let mut option = |field, present| {
@@ -6929,10 +6992,10 @@ mod tests {
         let mut retention_modes = BTreeSet::new();
         let mut identities = BTreeSet::new();
         let mut holds = BTreeSet::new();
-        let mut bytes = immutable_v14_sse_s3_v5_object_command_bytes();
-        bytes.extend(immutable_v14_cleanup_branch_bytes().into_values());
-        bytes.extend(immutable_v14_terminal_transfer_bytes().into_values());
-        bytes.extend(immutable_v14_owner_record_branch_bytes().into_values());
+        let mut bytes = immutable_v15_sse_s3_v5_object_command_bytes();
+        bytes.extend(immutable_v15_cleanup_branch_bytes().into_values());
+        bytes.extend(immutable_v15_terminal_transfer_bytes().into_values());
+        bytes.extend(immutable_v15_owner_record_branch_bytes().into_values());
         for bytes in bytes {
             let command = decode_metadata_command_envelope_for_test(&bytes).unwrap();
             let payload = command.payload();
@@ -7118,7 +7181,7 @@ mod tests {
             "release", "release", "release", "retain", "release", "retain", "none", "none",
             "release", "none", "none", "release", "none", "none",
         ];
-        let commands = immutable_v14_sse_s3_v5_object_command_bytes()
+        let commands = immutable_v15_sse_s3_v5_object_command_bytes()
             .into_iter()
             .map(|bytes| decode_metadata_command_envelope_for_test(&bytes).unwrap())
             .collect::<Vec<_>>();
@@ -8014,9 +8077,9 @@ mod tests {
     }
 
     #[test]
-    fn current_metadata_command_v14_checksum_tags_match_frozen_owner_encoding_and_require_version_bump(
+    fn current_metadata_command_v15_checksum_tags_match_frozen_owner_encoding_and_require_version_bump(
     ) {
-        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 14);
+        assert_eq!(METADATA_COMMAND_ENCODING_VERSION, 15);
 
         let cases = [
             (None, &[0_u8][..]),
@@ -8175,7 +8238,7 @@ mod tests {
 
         let version_offset = 4 + METADATA_COMMAND_MAGIC.len();
         for version in [
-            6_u16, 7_u16, 8_u16, 9_u16, 10_u16, 11_u16, 12_u16, 13_u16, 15_u16,
+            6_u16, 7_u16, 8_u16, 9_u16, 10_u16, 11_u16, 12_u16, 13_u16, 14_u16, 16_u16,
         ] {
             let mut unsupported_version = envelope.command_bytes();
             unsupported_version[version_offset..version_offset + 2]
@@ -9220,12 +9283,14 @@ mod tests {
                 ),
             )),
             MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+                publication_cutoff: None,
                 bucket: bucket.clone(),
                 key: key.clone(),
                 target: StreamUploadTarget::PutObject,
                 segment: stream_segment.clone(),
             })),
             MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
+                published_segment_cutoff: None,
                 bucket: bucket.clone(),
                 key: key.clone(),
                 session_id: stream_session_id.clone(),
@@ -9288,7 +9353,7 @@ mod tests {
 
         let frozen_commands = immutable_v11_sse_s3_v5_object_command_bytes();
         let previous_frozen_commands = immutable_v12_sse_s3_v5_object_command_bytes();
-        let current_frozen_commands = immutable_v14_sse_s3_v5_object_command_bytes();
+        let current_frozen_commands = immutable_v15_sse_s3_v5_object_command_bytes();
         assert_eq!(payloads.len(), frozen_commands.len());
         assert_eq!(payloads.len(), current_frozen_commands.len());
         let mut checksums = Vec::new();
@@ -9317,7 +9382,7 @@ mod tests {
             assert_eq!(
                 envelope.command_bytes(),
                 current_frozen_commands[offset],
-                "v14 case {offset}"
+                "v15 case {offset}"
             );
             assert_eq!(
                 envelope.command_bytes_with_encoding_version_for_test(12),

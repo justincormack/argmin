@@ -8855,6 +8855,15 @@ pub(crate) struct StreamSegmentPreparation {
 impl StreamSegmentPreparation {
     pub(crate) const ENCODED_LEN: usize = 34;
 
+    pub(crate) fn matches_segment(self, segment: &StreamUploadSegmentRecord) -> bool {
+        self.segment_index == segment.segment_index
+            && self.segment_vid == segment.segment_vid
+            && self.data_pg_id == segment.data_pg_id
+            && self.placement_cluster_epoch == segment.placement_cluster_epoch
+            && self.ec.k == segment.ec_k
+            && self.ec.m == segment.ec_m
+    }
+
     pub(crate) fn encode(self) -> [u8; Self::ENCODED_LEN] {
         let mut bytes = [0; Self::ENCODED_LEN];
         bytes[..4].copy_from_slice(&self.segment_index.to_le_bytes());
@@ -8900,6 +8909,7 @@ impl StreamSegmentPreparation {
 pub(crate) struct StreamAbortPayloadSnapshot {
     pub(crate) staged_segments: Vec<StreamUploadSegmentRecord>,
     pub(crate) preparation: Option<StreamSegmentPreparation>,
+    pub(crate) published_segment_cutoff: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

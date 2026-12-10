@@ -155,36 +155,13 @@ impl PgStore {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn stream_segment_preparation_matches(
         &self,
         segment: &StreamUploadSegmentRecord,
     ) -> Result<bool, MetadataError> {
-        self.conn
-            .prepare_cached(
-                "SELECT 1 FROM stream_uploads WHERE session_id = ?1 AND prepared_segment_index = ?2 \
-                 AND prepared_segment_vid = ?3 AND prepared_data_pg_id = ?4 \
-                 AND prepared_placement_cluster_epoch = ?5 AND prepared_ec_k = ?6 AND prepared_ec_m = ?7",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_row(
-                    params![
-                        segment.session_id.as_str(),
-                        segment.segment_index,
-                        segment.segment_vid.get(),
-                        segment.data_pg_id,
-                        segment.placement_cluster_epoch.get(),
-                        segment.ec_k,
-                        segment.ec_m,
-                    ],
-                    |_| Ok(()),
-                )
-                .optional()
-            })
-            .map(|row| row.is_some())
-            .map_err(|source| MetadataError::Db {
-                context: "read stream segment preparation",
-                source: source.into(),
-            })
+        self.load_stream_segment_preparation(&segment.session_id)
+            .map(|issued| issued.is_some_and(|issued| issued.matches_segment(segment)))
     }
 
     pub(crate) fn load_stream_segment_preparation(
@@ -228,6 +205,21 @@ impl PgStore {
             })
     }
 
+    pub(crate) fn load_stream_published_segment_cutoff(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<u64>, MetadataError> {
+        self.conn
+            .prepare_cached(
+                "SELECT published_segment_cutoff FROM stream_uploads WHERE session_id = ?1",
+            )
+            .and_then(|mut stmt| stmt.query_row([session_id.as_str()], |row| row.get(0)))
+            .map_err(|source| MetadataError::Db {
+                context: "load stream published segment cutoff",
+                source: source.into(),
+            })
+    }
+
     #[cfg(test)]
     pub(crate) fn test_stream_segment_preparation_cutoff(
         &self,
@@ -238,10 +230,25 @@ impl PgStore {
             .and_then(|prepared| prepared.authority_valid_until_ms)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_remove_stream_segment_preparation_cutoff(&self, session_id: &SessionId) {
+        assert_eq!(
+            self.conn
+                .execute(
+                    "UPDATE stream_uploads SET prepared_authority_valid_until_ms = NULL \
+             WHERE session_id = ?1 AND prepared_authority_valid_until_ms IS NOT NULL",
+                    [session_id.as_str()],
+                )
+                .unwrap(),
+            1
+        );
+    }
+
     pub(super) fn advance_stream_segment_vid_floor(
         &self,
         segment: &StreamUploadSegmentRecord,
         window: &CheckedSegmentVidWindow,
+        publication_cutoff: Option<u64>,
     ) -> Result<(), MetadataError> {
         let prepared_key_matches = segment.segment_okh
             == crate::stream_segment_key_hash(&segment.session_id, segment.segment_index);
@@ -250,6 +257,8 @@ impl PgStore {
         self.execute_cached_metadata(
             "UPDATE stream_uploads \
              SET next_segment_vid = MAX(next_segment_vid, ?8), \
+                 published_segment_cutoff = CASE WHEN ?10 IS NULL THEN published_segment_cutoff \
+                    ELSE MAX(COALESCE(published_segment_cutoff, 0), ?10) END, \
                  (prepared_segment_index, prepared_segment_vid, prepared_data_pg_id, \
                   prepared_placement_cluster_epoch, prepared_ec_k, prepared_ec_m, \
                   prepared_authority_valid_until_ms) = (\
@@ -274,6 +283,7 @@ impl PgStore {
                 segment.ec_m,
                 window.end().get(),
                 prepared_key_matches,
+                publication_cutoff,
             ],
             "advance stream segment VID floor",
         )?;
@@ -497,6 +507,7 @@ mod tests {
                 MetadataCommandLogIndex::new(log_index).unwrap(),
             ),
             MetadataCommandPayload::AppendStreamSegment(Box::new(AppendStreamSegmentCommand {
+                publication_cutoff: Some(31_000),
                 bucket: session.bucket,
                 key: session.key,
                 target: session.target,
@@ -519,22 +530,96 @@ mod tests {
     }
 
     #[test]
+    fn fresh_append_requires_a_finite_issued_cutoff_on_primary_and_replica() {
+        let dir = test_util::tempdir();
+        let store = PgStore::open(dir.path(), 0).unwrap();
+        let id = session(&store, "11");
+        let bounded = append_command(&store, &id, 1, 1);
+        let MetadataCommandPayload::AppendStreamSegment(mut append) = bounded.payload().clone()
+        else {
+            unreachable!();
+        };
+        append.publication_cutoff = None;
+        let unbounded = MetadataCommandEnvelope::new(
+            bounded.id(),
+            MetadataCommandPayload::AppendStreamSegment(append.clone()),
+        );
+        store.refresh_metadata_command_state_digest().unwrap();
+        let before = store.metadata_command_replica_state().unwrap();
+
+        // Without issuer-local evidence a replica must still reject a fresh
+        // append command that has no finite grant.
+        assert!(store
+            .apply_metadata_command_and_record(0, &unbounded)
+            .is_err());
+        assert_eq!(store.metadata_command_replica_state().unwrap(), before);
+
+        assert_eq!(
+            store
+                .test_allocate_stream_segment_vid_for_admitted_append(
+                    &prepared_segment(&id, 0, 1),
+                    NodeId::new(0),
+                    AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
+                )
+                .unwrap(),
+            Some(GenerationId::MIN)
+        );
+        let issued = store.load_stream_segment_preparation(&id).unwrap().unwrap();
+        assert_eq!(issued.authority_valid_until_ms, None);
+        assert!(matches!(
+            store.stream_append_primary_publication_cutoff(&append),
+            Err(crate::ObjectPgActionError::Metadata(
+                MetadataError::InvariantViolation {
+                    context: "append stream segment publication cutoff",
+                    ..
+                }
+            ))
+        ));
+        for command in [&unbounded, &bounded] {
+            assert!(store.apply_metadata_command_and_record(0, command).is_err());
+            assert!(store.list_stream_segments(&id).unwrap().is_empty());
+            assert_eq!(
+                store.load_stream_segment_preparation(&id).unwrap(),
+                Some(issued)
+            );
+            assert_eq!(
+                store.load_stream_published_segment_cutoff(&id).unwrap(),
+                None
+            );
+            assert_eq!(store.metadata_command_replica_state().unwrap(), before);
+        }
+    }
+
+    #[test]
     fn primary_append_preparation_binds_cursor_vid_and_index_without_gating_replica_apply() {
+        let _clock = crate::clock::test_time_override_guard(1_000);
         let dir = test_util::tempdir();
         let store = PgStore::open(dir.path(), 0).unwrap();
         let first = session(&store, "11");
         store.refresh_metadata_command_state_digest().unwrap();
-        let command = append_command(&store, &first, 1, 1);
+        let with_cutoff = |command: &MetadataCommandEnvelope, cutoff| {
+            let MetadataCommandPayload::AppendStreamSegment(mut append) = command.payload().clone()
+            else {
+                unreachable!();
+            };
+            append.publication_cutoff = Some(cutoff);
+            MetadataCommandEnvelope::new(
+                command.id(),
+                MetadataCommandPayload::AppendStreamSegment(append),
+            )
+        };
+        let command = with_cutoff(&append_command(&store, &first, 1, 1), 31_000);
         let preflight = |store: &PgStore, command: &MetadataCommandEnvelope| {
             let MetadataCommandPayload::AppendStreamSegment(append) = command.payload() else {
                 unreachable!();
             };
-            store.require_stream_append_primary_preparation(append)
+            store.stream_append_primary_publication_cutoff(append)
         };
         let observe = || {
             (
                 store.get_stream_upload(&first).unwrap(),
                 store.list_stream_segments(&first).unwrap(),
+                store.load_stream_published_segment_cutoff(&first).unwrap(),
                 store.metadata_command_replica_state().unwrap(),
                 store
                     .max_metadata_command_log_index(crate::ClusterEpoch::INITIAL)
@@ -555,15 +640,19 @@ mod tests {
         };
         // Correct VID/index without a consumed local cursor is not preparation.
         reject(&command);
-        let allocate = |index, vid| {
+        let allocate = |index, vid, cutoff| {
             store.test_allocate_stream_segment_vid_for_admitted_append(
                 &prepared_segment(&first, index, vid),
                 NodeId::new(0),
-                AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
+                AdmittedRouteEffectFence::bounded(
+                    crate::ClusterEpoch::INITIAL,
+                    cutoff,
+                    cutoff - 1_000,
+                ),
             )
         };
-        assert_eq!(allocate(0, 1).unwrap(), Some(GenerationId::MIN));
-        preflight(&store, &command).unwrap();
+        assert_eq!(allocate(0, 1, 31_000).unwrap(), Some(GenerationId::MIN));
+        assert_eq!(preflight(&store, &command).unwrap(), Some(31_000));
         let MetadataCommandPayload::AppendStreamSegment(mut misplaced) = command.payload().clone()
         else {
             unreachable!();
@@ -571,7 +660,7 @@ mod tests {
         misplaced.segment.data_pg_id = 7;
         let before = observe();
         assert!(matches!(
-            store.require_stream_append_primary_preparation(&misplaced),
+            store.stream_append_primary_publication_cutoff(&misplaced),
             Err(crate::ObjectPgActionError::Store(
                 StoreError::RouteCapabilitySubjectMismatch {
                     operation: "stream append placement subject",
@@ -590,10 +679,16 @@ mod tests {
         reject(&skipped);
         store.conn.execute_batch("ROLLBACK").unwrap();
         preflight(&store, &command).unwrap();
+        let before = observe();
+        let wrong_cutoff = with_cutoff(&command, 21_000);
+        assert!(store
+            .apply_metadata_command_and_record(0, &wrong_cutoff)
+            .is_err());
+        assert_eq!(observe(), before);
         store
             .apply_metadata_command_and_record(0, &command)
             .unwrap();
-        assert_eq!(allocate(1, 2).unwrap(), GenerationId::new(2));
+        assert_eq!(allocate(1, 2, 21_000).unwrap(), GenerationId::new(2));
 
         let MetadataCommandPayload::AppendStreamSegment(mut second) = skipped.payload().clone()
         else {
@@ -612,6 +707,7 @@ mod tests {
         reject(&crossed_index);
         second.segment.segment_index = 1;
         second.segment.segment_okh = crate::stream_segment_key_hash(&first, 1);
+        second.publication_cutoff = Some(21_000);
         let second = MetadataCommandEnvelope::new(
             crossed_index.id(),
             MetadataCommandPayload::AppendStreamSegment(second),
@@ -644,6 +740,35 @@ mod tests {
         assert_eq!(
             replica.get_stream_upload(&first).unwrap().next_segment_vid,
             store.get_stream_upload(&first).unwrap().next_segment_vid
+        );
+        for pg in [&store, &replica] {
+            assert_eq!(
+                pg.load_stream_published_segment_cutoff(&first).unwrap(),
+                Some(31_000)
+            );
+        }
+        let checkpoint = replica
+            .metadata_command_checkpoint(0, crate::ClusterEpoch::INITIAL)
+            .unwrap();
+        let bytes =
+            crate::storage_rpc::encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
+        let destination_dir = test_util::tempdir();
+        let dest = PgStore::open(destination_dir.path(), 0).unwrap();
+        let checkpoint =
+            crate::storage_rpc::decode_metadata_command_checkpoint_payload(&bytes).unwrap();
+        dest.install_metadata_transfer_checkpoint_base(
+            0,
+            crate::ClusterEpoch::INITIAL,
+            &checkpoint,
+        )
+        .unwrap();
+        drop(dest);
+        let reopened = PgStore::open(destination_dir.path(), 0).unwrap();
+        assert_eq!(
+            reopened
+                .load_stream_published_segment_cutoff(&first)
+                .unwrap(),
+            Some(31_000)
         );
     }
 
@@ -820,6 +945,7 @@ mod tests {
             ),
             MetadataCommandPayload::AbortStreamUpload(Box::new(
                 crate::metadata_command::AbortStreamUploadCommand {
+                    published_segment_cutoff: None,
                     bucket: before.bucket.clone(),
                     key: before.key.clone(),
                     session_id: id.clone(),

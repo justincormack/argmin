@@ -1616,14 +1616,22 @@ fn control_plane_rpc_v18_operation_catalogue_is_exact() {
             .collect::<Vec<_>>()
     );
 
-    assert_eq!(
-        (
-            aggregate.len(),
-            hex_encode(&checksum::sha256::digest(&aggregate))
-        ),
+    let evidence = (
+        aggregate.len(),
+        hex_encode(&checksum::sha256::digest(&aggregate)),
+    );
+    assert_ne!(
+        evidence,
         (
             14_125,
             "d6664e05b4b9be005dbb0dc85a3a38ab600fa7ae84daf23a6da9ec788567c6b5".to_owned()
+        )
+    );
+    assert_eq!(
+        evidence,
+        (
+            14_125,
+            "a90661e5561a862c07fe3c94fa4488b90d580dc6efd7d4cc6e56e4ce9811b78e".to_owned()
         )
     );
 }

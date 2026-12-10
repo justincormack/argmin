@@ -3,6 +3,12 @@
 
 use request_ops::NewObjectMetadataCommandApplyOutcome;
 
+fn live_stream_revocation_cutoff(cutoff: u64) -> Option<u64> {
+    (!crate::control_plane_lease::expired_publication_cutoffs_through()
+        .is_some_and(|through| through >= cutoff))
+    .then_some(cutoff)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SystematicShardRange {
     shard_index: usize,
@@ -1024,19 +1030,21 @@ impl StorageCluster {
                 }
                 Err(error) => return Err(error),
             };
-            let prepared_cleanup = payload.preparation.is_some();
+            let abort = AbortStreamUploadCommand {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                session_id: session_id.clone(),
+                staged_segments: payload.staged_segments,
+                prepared_segment: payload.preparation,
+                published_segment_cutoff: payload.published_segment_cutoff,
+                stream_create_bucket_write_reservation: stream_session
+                    .bucket_write_reservation
+                    .clone(),
+            };
+            let require_confirmed_cleanup = abort.revokes_stream_shard_writes();
             let command = MetadataCommandEnvelope::new(
                 command_id,
-                MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
-                    bucket: bucket.clone(),
-                    key: key.clone(),
-                    session_id: session_id.clone(),
-                    staged_segments: payload.staged_segments,
-                    prepared_segment: payload.preparation,
-                    stream_create_bucket_write_reservation: stream_session
-                        .bucket_write_reservation
-                        .clone(),
-                })),
+                MetadataCommandPayload::AbortStreamUpload(Box::new(abort)),
             );
             match self.install_terminal_session_retry_metadata_command(
                 publisher,
@@ -1060,7 +1068,7 @@ impl StorageCluster {
                     continue;
                 }
             }
-            if !prepared_cleanup {
+            if !require_confirmed_cleanup {
                 return self.apply_new_object_metadata_command_for_bucket(pg_id, bucket, &command);
             }
             return match self.apply_new_object_metadata_command_for_bucket_or_reinspect(
@@ -1089,7 +1097,7 @@ impl StorageCluster {
         let outcome = self.drain_pending_object_metadata_command_outcome(publisher, pg_id, command)?;
         if matches!(outcome, PendingMetadataCommandOutcome::TerminalCleanupPending { .. })
             && matches!(command.payload(), MetadataCommandPayload::AbortStreamUpload(abort)
-                if abort.prepared_segment.is_some() && abort.matches_session(bucket, key, session_id))
+                if abort.revokes_stream_shard_writes() && abort.matches_session(bucket, key, session_id))
         {
             return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
         }
@@ -4442,7 +4450,21 @@ impl StorageCluster {
         generation_id: GenerationId,
         shard_keys: impl IntoIterator<Item = ShardKey>,
     ) -> Result<(), StoreError> {
-        let shard_keys: Vec<ShardKey> = shard_keys.into_iter().collect();
+        let cleanup = self.open_retained_payload_cleanup_for_shard_keys(
+            operation_epoch, data_pg_id, ec, okh, generation_id, shard_keys,
+        )?;
+        self.finish_retained_payload_cleanup(cleanup, None)
+    }
+
+    fn open_retained_payload_cleanup_for_shard_keys(
+        &self,
+        operation_epoch: ClusterEpoch,
+        data_pg_id: u32,
+        ec: EcShape,
+        okh: &[u8; 16],
+        generation_id: GenerationId,
+        shard_keys: impl IntoIterator<Item = ShardKey>,
+    ) -> Result<local::LocalRetainedPayloadCleanup<'_>, StoreError> {
         let data_pg = match self.validated_data_pg(PgId::new(data_pg_id)) {
             Ok(data_pg) => data_pg,
             Err(error) => {
@@ -4453,24 +4475,16 @@ impl StorageCluster {
                 return Err(error);
             }
         };
-        let cleanup = match self.local_map.open_retained_payload_cleanup(
+        self.local_map.open_retained_payload_cleanup(
             operation_epoch,
             data_pg,
             ec,
             okh,
             generation_id,
-            shard_keys,
-        ) {
-            Ok(cleanup) => cleanup,
-            Err(error) => {
-                self.emit_best_effort_payload_cleanup_error(
-                    "validate retained payload cleanup scope",
-                    &error,
-                );
-                return Err(error);
-            }
-        };
-        self.finish_retained_payload_cleanup(cleanup, None)
+            shard_keys.into_iter().collect(),
+        ).inspect_err(|error| self.emit_best_effort_payload_cleanup_error(
+            "validate retained payload cleanup scope", error,
+        ))
     }
 
     fn finish_retained_payload_cleanup(
@@ -4556,8 +4570,8 @@ impl StorageCluster {
         generation_id: GenerationId,
         ec: EcShape,
     ) -> Vec<ShardKey> {
-        (0..(ec.k + ec.m))
-            .map(|shard_index| ShardKey::new(okh, generation_id.get(), shard_index))
+        (0..u16::from(ec.k) + u16::from(ec.m))
+            .map(|shard_index| ShardKey::new(okh, generation_id.get(), shard_index as u8))
             .collect()
     }
 
@@ -4573,6 +4587,7 @@ impl StorageCluster {
     fn delete_staged_stream_segment_payload_shards_at_retained_epoch(
         &self,
         segments: &[StreamUploadSegmentRecord],
+        revocation_cutoff: Option<u64>,
     ) -> Result<(), ObjectPgActionError> {
         let mut first_error = None;
         for segment in segments {
@@ -4580,9 +4595,15 @@ impl StorageCluster {
                 k: segment.ec_k,
                 m: segment.ec_m,
             };
-            let shard_keys =
-                Self::payload_shard_set_keys(&segment.segment_okh, segment.segment_vid, ec);
-            if let Err(error) = self.try_delete_stream_segment_payload_shard_keys(segment, shard_keys) {
+            let result = self.open_retained_payload_cleanup_for_shard_keys(
+                    segment.placement_cluster_epoch,
+                    segment.data_pg_id,
+                    ec,
+                    &segment.segment_okh,
+                    segment.segment_vid,
+                    Self::payload_shard_set_keys(&segment.segment_okh, segment.segment_vid, ec),
+                ).and_then(|cleanup| self.finish_retained_payload_cleanup(cleanup, revocation_cutoff));
+            if let Err(error) = result {
                 // One unavailable participant must not starve the remaining
                 // segments. Any failure still prevents finishing the abort.
                 first_error.get_or_insert(error);
@@ -4597,6 +4618,7 @@ impl StorageCluster {
     ) -> Result<bool, ObjectPgActionError> {
         let staged = self.delete_staged_stream_segment_payload_shards_at_retained_epoch(
             &abort.staged_segments,
+            abort.published_segment_cutoff.and_then(live_stream_revocation_cutoff),
         );
         let prepared = match abort.prepared_segment {
             Some(prepared) => self.clean_prepared_stream_payload(&abort.session_id, prepared),
@@ -4614,19 +4636,16 @@ impl StorageCluster {
         let Some(cutoff) = preparation.authority_valid_until_ms else {
             return Ok(false);
         };
-        let revocation_cutoff = (!crate::control_plane_lease::expired_publication_cutoffs_through()
-            .is_some_and(|through| through >= cutoff)).then_some(cutoff);
+        let revocation_cutoff = live_stream_revocation_cutoff(cutoff);
         let okh = crate::stream_segment_key_hash(session_id, preparation.segment_index);
         let ec = preparation.ec;
-        let keys = (0..u16::from(ec.k) + u16::from(ec.m))
-            .map(|index| ShardKey::new(&okh, preparation.segment_vid.get(), index as u8));
-        let cleanup = self.local_map.open_retained_payload_cleanup(
+        let cleanup = self.open_retained_payload_cleanup_for_shard_keys(
             preparation.placement_cluster_epoch,
-            self.validated_data_pg(PgId::new(preparation.data_pg_id))?,
+            preparation.data_pg_id,
             ec,
             &okh,
             preparation.segment_vid,
-            keys.collect(),
+            Self::payload_shard_set_keys(&okh, preparation.segment_vid, ec),
         )?;
         self.finish_retained_payload_cleanup(cleanup, revocation_cutoff)?;
         Ok(true)

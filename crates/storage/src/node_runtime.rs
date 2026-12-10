@@ -267,6 +267,7 @@ mod prepared_retained_stream_upload_abort_tests {
                 MetadataCommandLogIndex::new(1).unwrap(),
             ),
             MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
+                published_segment_cutoff: None,
                 bucket: bucket.clone(),
                 key: key.clone(),
                 session_id: session_id.clone(),

@@ -715,6 +715,19 @@ fn assert_stream_next_segment_vid(
     );
 }
 
+fn issued_stream_cutoff_for_test(
+    map: &LocalClusterMap,
+    pg_id: PgId,
+    session_id: &crate::SessionId,
+) -> Option<u64> {
+    map.metadata_pg_primary_node(map.epoch, pg_id)
+        .unwrap()
+        .storage_node()
+        .get_pg(pg_id.get())
+        .unwrap()
+        .test_stream_segment_preparation_cutoff(session_id)
+}
+
 fn pending_metadata_command_for_test(
     map: &LocalClusterMap,
     pg_id: PgId,

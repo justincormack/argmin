@@ -651,13 +651,21 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
                 "2 6 2 8 - - - - - - - 2 8 7\n",
                 "pending_metadata_command_recoveries 0\n",
             );
-        let current_state_v9 = historical_state_v8
+        let historical_state_v9 = historical_state_v8
             .replace("101 1 202 8 303", "101 1 202 9 303")
             .replace("404 1 505 8 606", "404 1 505 9 606");
-        assert_eq!(encode_control_plane_runtime_config(&config), current_state_v9);
-        assert!(decode_control_plane_runtime_config(
-            &config.data_dir.join("historical-runtime-config"), config.data_dir.clone(), config.default_ec_shape, historical_state_v8,
-        ).is_err());
+        let current_state_v10 = historical_state_v9
+            .replace("101 1 202 9 303", "101 1 202 10 303")
+            .replace("404 1 505 9 606", "404 1 505 10 606");
+        assert_eq!(encode_control_plane_runtime_config(&config), current_state_v10);
+        for retired in [historical_state_v8, &historical_state_v9] {
+            assert!(decode_control_plane_runtime_config(
+                &config.data_dir.join("historical-runtime-config"),
+                config.data_dir.clone(),
+                config.default_ec_shape,
+                retired,
+            ).is_err());
+        }
 
         config.persist_control_plane_runtime_config().unwrap();
         let loaded = StorageNodeProcessConfig::load_control_plane_runtime_config(
@@ -711,16 +719,16 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
                 crate::control_plane::PgMetadataProof::current(9, 10, 11),
             ));
         let current = encode_control_plane_runtime_config(&config);
-        assert!(current.contains("0 1 1 7 - 7 9 1 10 9 11 1 7\n"));
+        assert!(current.contains("0 1 1 7 - 7 9 1 10 10 11 1 7\n"));
         let path = tmp.path().join("runtime-config");
 
         for (unsupported, expected) in [
             (
-                current.replacen(" 9 1 10 9 11 ", " 9 2 10 9 11 ", 1),
+                current.replacen(" 9 1 10 10 11 ", " 9 2 10 10 11 ", 1),
                 "unsupported metadata-command log-hash encoding version 2",
             ),
             (
-                current.replacen(" 9 1 10 9 11 ", " 9 1 10 7 11 ", 1),
+                current.replacen(" 9 1 10 10 11 ", " 9 1 10 7 11 ", 1),
                 "unsupported canonical-state digest encoding version 7",
             ),
         ] {
@@ -736,7 +744,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             ));
         }
 
-        let incomplete = current.replacen(" 9 1 10 9 11 ", " 9 - 10 9 11 ", 1);
+        let incomplete = current.replacen(" 9 1 10 10 11 ", " 9 - 10 10 11 ", 1);
         assert_ne!(incomplete, current);
         let error = decode_control_plane_runtime_config(
             &path,
@@ -5526,7 +5534,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             Some(storage_rpc_client_auth(credential, 9)),
         );
 
-        for unsupported_version in [1_u16, 2, 3, 4, 5, 6, 8] {
+        for unsupported_version in [1_u16, 2, 3, 4, 5, 6, 7, 9] {
             let mut unsupported = checkpoint.clone();
             PgStore::test_reseal_metadata_command_checkpoint_for_encoding_version(
                 &mut unsupported,
@@ -5616,7 +5624,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             command: command.clone(),
         };
 
-        for unsupported_version in [8_u16, 9, 10, 11, 12, 13, 15] {
+        for unsupported_version in [8_u16, 9, 10, 11, 12, 13, 14, 16] {
             let command_bytes =
                 command.command_bytes_with_encoding_version_for_test(unsupported_version);
             let payload = encode_metadata_command_request_with_raw_command_for_test(
@@ -5663,7 +5671,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
     #[test]
     fn storage_node_server_rejects_unsupported_outer_frames_before_mutation_dispatch() {
         for authenticated in [false, true] {
-            for unsupported_version in [21_u16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 36] {
+            for unsupported_version in [21_u16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37] {
                 let tmp = test_util::tempdir();
                 let config = test_config(&tmp);
                 private_socket_dir(config.socket_path.parent().unwrap());

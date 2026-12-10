@@ -3407,6 +3407,7 @@ impl RetainedObjectMutationMetadataRoute for LocalRetainedObjectMutationMetadata
         validate_stream_upload_session_binding(&stream_session, &self.bucket, &self.key)?;
         let staged_segments = pg.list_stream_segments(session_id)?;
         let prepared_segment = pg.load_stream_segment_preparation(session_id)?;
+        let published_segment_cutoff = pg.load_stream_published_segment_cutoff(session_id)?;
         let command_id = self.client.next_metadata_command_id_from_locked_pg(
             raw_pg_id,
             self.cluster_epoch,
@@ -3420,6 +3421,7 @@ impl RetainedObjectMutationMetadataRoute for LocalRetainedObjectMutationMetadata
                 session_id: session_id.clone(),
                 staged_segments,
                 prepared_segment,
+                published_segment_cutoff,
                 stream_create_bucket_write_reservation: stream_session
                     .bucket_write_reservation
                     .clone(),
@@ -4118,13 +4120,14 @@ impl StreamUploadSessionMetadataRoute for LocalStreamUploadSessionMetadataRoute<
             hook();
         }
         let pg = self.client.storage_node.get_pg(self.pg_id.get())?;
-        let command = crate::metadata_command::AppendStreamSegmentCommand {
+        let mut command = crate::metadata_command::AppendStreamSegmentCommand {
             bucket: self.bucket.clone(),
             key: self.key.clone(),
             target: target.clone(),
             segment: segment.clone(),
+            publication_cutoff: None,
         };
-        pg.require_stream_append_primary_preparation(&command)?;
+        command.publication_cutoff = pg.stream_append_primary_publication_cutoff(&command)?;
         let placement_generation = match target {
             StreamUploadTarget::PutObject => {
                 pg.get_object_generation_reservation(&self.bucket, &self.key, &self.session_id)?
@@ -5748,6 +5751,7 @@ impl LocalStorageNodeClient {
         Ok(StreamAbortPayloadSnapshot {
             staged_segments: pg.list_stream_segments(session_id)?,
             preparation: pg.load_stream_segment_preparation(session_id)?,
+            published_segment_cutoff: pg.load_stream_published_segment_cutoff(session_id)?,
         })
     }
 

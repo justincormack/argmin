@@ -14,6 +14,7 @@ enum PauseAfter {
     Preparation,
     PublishedAppend,
     PreparedPayloadBeforeRestart,
+    MissingPublicationCutoff,
 }
 
 fn shard_state(
@@ -141,6 +142,68 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
             &mut || Ok(()),
         )
     };
+    if matches!(pause_after, PauseAfter::MissingPublicationCutoff) {
+        let written = write().unwrap();
+        let batch = written
+            .iter()
+            .map(|shard| (&shard.key, shard.ack))
+            .collect::<Vec<_>>();
+        let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
+        let primary = cluster
+            .local_map
+            .metadata_pg_primary_node(cluster.operation_epoch(), object_pg)
+            .unwrap();
+        primary
+            .storage_node()
+            .get_pg(object_pg.get())
+            .unwrap()
+            .test_remove_stream_segment_preparation_cutoff(&session_id);
+        let error = cluster
+            .commit_stream_segment_append_with_route_validation(
+                &prepared,
+                encrypted.storage_bytes.len() as u64,
+                &batch,
+                || admission.require_valid_now_raw(),
+            )
+            .expect_err("an issued slot without a cutoff cannot publish");
+        assert!(
+            matches!(
+                error,
+                crate::ObjectPgActionError::Metadata(crate::MetadataError::InvariantViolation {
+                    context: "append stream segment publication cutoff",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        write().unwrap();
+        let unrevoked = shard_state(&cluster, segment);
+        assert!(unrevoked.iter().all(|&(_, file)| file));
+        for _ in 0..2 {
+            let error = cluster
+                .abort_stream_upload_session(&bucket, &key, &session_id)
+                .expect_err("abort cannot confirm cleanup without a publication cutoff");
+            assert!(
+                matches!(
+                    error,
+                    crate::ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery
+                        | crate::ObjectPgActionError::MetadataCommandRecoveryTransferred
+                ),
+                "{error:?}"
+            );
+            let pending = pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket)
+                .expect("abort must keep custody of the slot without a cutoff");
+            let MetadataCommandPayload::AbortStreamUpload(abort) = pending.payload() else {
+                panic!("expected a pending abort");
+            };
+            assert!(abort.staged_segments.is_empty());
+            let issued = abort.prepared_segment.unwrap();
+            assert!(issued.matches_segment(segment));
+            assert_eq!(issued.authority_valid_until_ms, None);
+            assert_eq!(shard_state(&cluster, segment), unrevoked);
+        }
+        return;
+    }
     if let Some(_time) = time {
         let written = write().unwrap();
         let batch = written
@@ -266,27 +329,71 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         assert_eq!(shard_state(&reopened, segment), absent);
         return;
     }
-    if matches!(pause_after, PauseAfter::PublishedAppend) {
+    let published_witness = if matches!(pause_after, PauseAfter::PublishedAppend) {
         let written = write().unwrap();
         let batch: Vec<_> = written
             .iter()
             .map(|shard| (&shard.key, shard.ack))
             .collect();
-        cluster
-            .commit_stream_segment_append_with_route_validation(
-                &prepared,
-                encrypted.storage_bytes.len() as u64,
-                &batch,
-                || admission.require_valid_now_raw(),
-            )
-            .unwrap();
+        for _ in 0..2 {
+            cluster
+                .commit_stream_segment_append_with_route_validation(
+                    &prepared,
+                    encrypted.storage_bytes.len() as u64,
+                    &batch,
+                    || admission.require_valid_now_raw(),
+                )
+                .unwrap();
+            assert_encrypted_test_stream_segment_stored(&cluster, segment, &encrypted);
+        }
         assert_encrypted_test_stream_segment_stored(&cluster, segment, &encrypted);
         assert_eq!(
             shard_state(&cluster, segment),
             vec![(true, true); absent.len()],
             "positive control must persist the exact shard files and acknowledgements"
         );
-    }
+        let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
+        let cutoff = prepared
+            .effect_fence
+            .deadline()
+            .unwrap()
+            .authority_valid_until_ms();
+        for node in [NodeId::new(0), NodeId::new(1), NodeId::new(2)] {
+            let pg = cluster
+                .local_map
+                .node(node)
+                .unwrap()
+                .storage_node()
+                .get_pg(object_pg.get())
+                .unwrap();
+            assert_eq!(
+                pg.load_stream_published_segment_cutoff(&session_id)
+                    .unwrap(),
+                Some(cutoff)
+            );
+            assert!(pg
+                .load_stream_segment_preparation(&session_id)
+                .unwrap()
+                .is_none());
+        }
+        Some(
+            StorageCluster::build_payload_shard_integrity_witness(
+                segment.data_pg_id,
+                EcShape {
+                    k: segment.ec_k,
+                    m: segment.ec_m,
+                },
+                &segment.segment_okh,
+                segment.segment_vid,
+                encrypted.storage_bytes.len() as u64,
+                segment.segment_crc64,
+                &batch,
+            )
+            .unwrap(),
+        )
+    } else {
+        None
+    };
 
     cluster
         .abort_stream_upload_session(&bucket, &key, &session_id)
@@ -304,10 +411,19 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         "abort must finish cleanup first"
     );
     admission.require_valid_now_raw().unwrap();
+    prepared
+        .effect_fence
+        .require_valid_for(cluster.operation_epoch())
+        .unwrap();
 
     // In the published-append case this is a delayed duplicate of a known write,
     // not the separate crash window before a segment manifest is recorded.
     let late = write();
+    if let Some(witness) = published_witness {
+        assert!(cluster
+            .register_fresh_payload_shard_acks(&witness, prepared.effect_fence)
+            .is_err());
+    }
     let after = shard_state(&cluster, segment);
     assert_eq!(
         after, absent,
@@ -328,6 +444,14 @@ fn prepared_stream_abort_recovers_issued_slot_after_partial_revocation() {
 }
 
 #[test]
+fn stream_append_rejects_missing_cutoff_and_abort_retains_the_issued_slot() {
+    assert_abort_fences_delayed_stream_write(
+        Target::PutObject,
+        PauseAfter::MissingPublicationCutoff,
+    );
+}
+
+#[test]
 fn streamed_put_abort_fences_prepared_write() {
     assert_abort_fences_delayed_stream_write(Target::PutObject, PauseAfter::Preparation);
 }
@@ -338,13 +462,11 @@ fn upload_part_abort_fences_prepared_write() {
 }
 
 #[test]
-#[ignore = "known late-write cleanup gap; see plans/durable-generation-cleanup-ownership.md"]
 fn streamed_put_abort_fences_duplicate_of_published_append() {
     assert_abort_fences_delayed_stream_write(Target::PutObject, PauseAfter::PublishedAppend);
 }
 
 #[test]
-#[ignore = "known late-write cleanup gap; see plans/durable-generation-cleanup-ownership.md"]
 fn upload_part_abort_fences_duplicate_of_published_append() {
     assert_abort_fences_delayed_stream_write(Target::UploadPart, PauseAfter::PublishedAppend);
 }

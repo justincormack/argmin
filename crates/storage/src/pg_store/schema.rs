@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 12;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 13;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -320,6 +320,7 @@ CREATE TABLE stream_uploads (
     encryption_type INTEGER NOT NULL CHECK (encryption_type IN (1, 2)),
     encryption_state BLOB NOT NULL,
     next_segment_vid INTEGER NOT NULL DEFAULT 1 CHECK (next_segment_vid > 0),
+    published_segment_cutoff INTEGER CHECK (published_segment_cutoff > 0),
     prepared_segment_index INTEGER CHECK (prepared_segment_index BETWEEN 0 AND 4294967295),
     prepared_segment_vid INTEGER CHECK (prepared_segment_vid > 0),
     prepared_data_pg_id INTEGER CHECK (prepared_data_pg_id BETWEEN 0 AND 4294967295),
@@ -843,8 +844,8 @@ CREATE TABLE metadata_command_replica_state (
     applied_log_hash_encoding_version INTEGER NOT NULL DEFAULT 1 \
         CHECK (applied_log_hash_encoding_version = 1),
     applied_log_hash  INTEGER NOT NULL DEFAULT 0,
-    state_digest_encoding_version INTEGER NOT NULL DEFAULT 9 \
-        CHECK (state_digest_encoding_version = 9),
+    state_digest_encoding_version INTEGER NOT NULL DEFAULT 10 \
+        CHECK (state_digest_encoding_version = 10),
     state_digest      INTEGER NOT NULL DEFAULT 0
 ) STRICT";
 
@@ -1350,6 +1351,10 @@ mod tests {
             version: 12,
             catalogue: include_str!("schema_manifests/pg_schema_v12.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 13,
+            catalogue: include_str!("schema_manifests/pg_schema_v13.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1474,7 +1479,7 @@ mod tests {
             .iter()
             .map(|manifest| manifest.version)
             .collect::<Vec<_>>();
-        assert_eq!(frozen_versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(frozen_versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
         }
@@ -1603,7 +1608,7 @@ mod tests {
 
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
-        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
 

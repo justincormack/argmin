@@ -2783,10 +2783,14 @@ mod tests {
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x01, 0x11, 0x12, 0x13, 0x14, 0x15,
             0x16, 0x17, 0x18, 0x08, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
         ];
-        let mut current_v9 = historical_v8;
-        current_v9[17] = 9;
-        assert_eq!(bytes, current_v9);
-        assert!(read_pg_metadata_proof(&mut PayloadReader::new(&historical_v8)).is_err());
+        let mut historical_v9 = historical_v8;
+        historical_v9[17] = 9;
+        let mut current_v10 = historical_v9;
+        current_v10[17] = 10;
+        assert_eq!(bytes, current_v10);
+        for retired in [&historical_v8, &historical_v9] {
+            assert!(read_pg_metadata_proof(&mut PayloadReader::new(retired)).is_err());
+        }
         let mut reader = PayloadReader::new(&bytes);
         assert_eq!(read_pg_metadata_proof(&mut reader).unwrap(), proof);
         assert_eq!(reader.remaining_len(), 0);
@@ -3491,7 +3495,7 @@ mod tests {
                 .bytes()
                 .try_into()
                 .unwrap();
-        assert_eq!(
+        assert_ne!(
             (aggregate.len(), digest),
             (
                 2_799,
@@ -3499,6 +3503,16 @@ mod tests {
                     172, 118, 97, 155, 65, 124, 181, 87, 239, 152, 82, 67, 216, 4, 249, 137, 209,
                     188, 91, 185, 130, 120, 74, 135, 1, 218, 96, 144, 36, 220, 252, 193,
                 ],
+            )
+        );
+        assert_eq!(
+            (aggregate.len(), digest),
+            (
+                2_799,
+                [
+                    189, 163, 51, 51, 112, 242, 192, 197, 73, 144, 239, 239, 11, 252, 238, 188,
+                    236, 205, 160, 69, 229, 141, 56, 164, 221, 128, 80, 76, 238, 158, 35, 153,
+                ]
             )
         );
     }

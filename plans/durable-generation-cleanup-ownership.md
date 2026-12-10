@@ -279,6 +279,36 @@ and test matrices are superseded by this section.
   seconds. The two duplicate-append and two Direct PUT regressions remain
   ignored.
 
+### Close duplicate delivery after append
+
+- An accepted append transfers the exact issued cutoff to the session's
+  replicated maximum in the transaction that adds the segment and clears its
+  preparation. Exact retries keep the selected payload and the recorded
+  maximum. No extra append transaction or RPC is needed.
+- An issued slot with no cutoff cannot publish. The primary builder rejects it,
+  and replica apply rejects a fresh append without a bound or a command that
+  substitutes a cutoff for the issuer's missing evidence. Abort retains the
+  unresolved slot and reports pending recovery. Both regressions and the two
+  updated deadline fixtures passed in 0.214 seconds. The full workspace rerun
+  passed 9,359 tests with two skips in 242.085 seconds.
+- Abort captures that maximum with the staged manifest and issued tail. The
+  pending install checks the snapshot before closing allocation. Cleanup uses
+  the maximum for the published shard keys and the exact issued cutoff for the
+  unappended tail. An abort whose published maximum is still live revokes each
+  manifest shard through that bound, including segments whose individual grants
+  have already expired. The command remains pending until the file and
+  acknowledgement participants confirm cleanup.
+- Both original duplicate-append tests reproduced three late files per case at
+  the previous milestone. They now exercise an exact append retry while the
+  stream is live, then replay file and acknowledgement writes after abort while
+  the original grant is still live. The bounded model checks duplicate delivery
+  and produces a counterexample if append forgets the cutoff.
+- The PG test issues a later segment with a shorter grant and checks that both
+  replicas and a checkpoint-restored store retain the longer bound. All 24
+  focused tests passed in 0.297 seconds of Nextest execution. Formatting,
+  strict Clippy and storage boundary checks passed. Full Nextest passed
+  9,357 tests in 239.942 seconds, with the two Direct PUT regressions skipped.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

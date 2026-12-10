@@ -122,7 +122,7 @@ impl CreationFixture {
                     payload_crc64: 0,
                 },
                 Some(&expected),
-                AdmittedRouteEffectFence::unbounded(config.cluster_epoch),
+                crate::tests::stream_preparation_fence(config.cluster_epoch),
                 PayloadPlacementInput::from_server_config(config),
             )
             .unwrap();
