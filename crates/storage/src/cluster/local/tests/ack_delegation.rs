@@ -137,7 +137,7 @@ fn direct_put_ack_deadline(matching: bool) {
 }
 
 #[test]
-fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
+fn prepared_stream_cutoff_reaches_ack_insertion_and_late_file_writes() {
     let time = crate::clock::test_time_override_guard(1_000);
     let tmp = test_util::tempdir();
     let nodes = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
@@ -157,7 +157,7 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
             encrypted.encryption.clone(),
         )
         .unwrap();
-    let fence = AdmittedRouteEffectFence::bounded(ClusterEpoch::INITIAL, 5_000, 4_000);
+    let fence = AdmittedRouteEffectFence::unbounded(ClusterEpoch::INITIAL);
     let require_route = || fence.require_valid_for(ClusterEpoch::INITIAL);
     let prepared = cluster
         .test_prepare_admitted_stream_append(
@@ -198,10 +198,11 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
     let control = time.control();
     let ran = Arc::new(AtomicBool::new(false));
     let hook_ran = Arc::clone(&ran);
+    let cutoff = 31_000;
     let result = PgStore::test_with_before_shard_ack_effect_hook(
         move |in_transaction| {
             assert!(in_transaction);
-            control.set(4_500);
+            control.set(cutoff);
             hook_ran.store(true, Ordering::SeqCst);
         },
         || {
@@ -218,10 +219,27 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
         matches!(
             result,
             Err(crate::ObjectPgActionError::Store(
-                StoreError::RouteMapExpired { .. }
-            ))
+                StoreError::RouteMapExpired { valid_until_ms, .. }
+            )) if valid_until_ms == cutoff
         ),
         "{result:?}"
+    );
+    require_route().unwrap();
+    let late_write = cluster
+        .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+            &prepared,
+            &encrypted.storage_bytes,
+            require_route,
+            &mut || Ok(()),
+        );
+    assert!(
+        matches!(
+            &late_write,
+            Err(StoreError::ShardStore { source, .. })
+                if matches!(source.as_ref(),
+                    StoreError::RouteMapExpired { valid_until_ms, .. } if *valid_until_ms == cutoff)
+        ),
+        "{late_write:?}"
     );
     let pg = primary.storage_node().get_pg(0).unwrap();
     for shard in &shards {
@@ -229,6 +247,18 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
             pg.stat_shard(&shard.key),
             Err(StoreError::NotFound)
         ));
+        assert!(!cluster
+            .test_payload_shard_file_exists(
+                prepared.segment.data_pg_id,
+                EcShape {
+                    k: prepared.segment.ec_k,
+                    m: prepared.segment.ec_m
+                },
+                &prepared.segment.segment_okh,
+                prepared.segment.segment_vid,
+                shard.key.shard_index().get(),
+            )
+            .unwrap());
     }
     assert!(pg.get_stream_upload(&session).is_ok());
 }

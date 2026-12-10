@@ -36,6 +36,7 @@ const OBJECT_VERSION_RESERVATION_RETRY_BUDGET: Duration = Duration::from_secs(10
 pub(super) const BUCKET_WRITE_DRAIN_RETRY_BUDGET: Duration = Duration::from_secs(10);
 const PUT_OBJECT_STREAM_CREATE_RETRY_BUDGET: Duration = Duration::from_secs(10);
 const STREAM_SEGMENT_APPEND_RETRY_BUDGET: Duration = Duration::from_secs(10);
+const STREAM_SEGMENT_EFFECT_MAX_AGE_MS: u64 = 30_000;
 const STREAM_UPLOAD_ABORT_RETRY_BUDGET: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const METADATA_COMMAND_REISSUE_BUDGET: Duration = Duration::from_secs(1);
@@ -1090,7 +1091,7 @@ fn pending_command_completes_stream_session(
             commit.matches_stream_session(bucket, key, session_id)
         }
         MetadataCommandPayload::AbortStreamUpload(abort) => {
-            abort.bucket == *bucket && abort.key == *key && abort.session_id == *session_id
+            abort.matches_session(bucket, key, session_id)
         }
         MetadataCommandPayload::CommitStreamPart(commit) => {
             commit.bucket == *bucket && commit.key == *key && commit.session_id == *session_id

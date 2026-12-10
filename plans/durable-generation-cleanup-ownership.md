@@ -120,6 +120,33 @@ and test matrices are superseded by this section.
 - Formatting and strict Clippy passed. The full Nextest run passed 9,337 tests
   with six skips in 241.679 seconds, after 4 minutes 5 seconds of compilation.
 
+### Bound fresh effects and stop allocation at abort
+
+- Each live preparation captures up to 30 seconds of physical write
+  authority and intersects it with the admitted route. The clock starts with
+  the segment already buffered, just before slot allocation. The budget covers
+  sequential shard RPCs and fresh acknowledgement registration. The same
+  cutoff reaches the existing guarded file write and acknowledgement transaction.
+  Metadata publication continues to use the original route, and accepted append
+  recovery follows the existing command rules.
+- The allocation transaction checks for an exact pending stream abort before
+  advancing the cursor. This closes the race after the coordinator's pending
+  inspection and permits an independent stream on the PG to keep allocating.
+  The guard adds one SELECT to the existing allocation transaction.
+- Abort still needs durable coverage of the exact issued slot, including the
+  historical file placement and acknowledgement primary. Cleanup must wait
+  for the issued authority to end or revoke it at the participants before
+  confirming deletion. The two prepared-write regressions continue to exercise
+  cancellation while the captured authority is still live.
+- The ten focused allocation, expiry and stream-publication tests passed in
+  2.814 seconds. Each original prepared-write reproducer still placed three
+  files after abort during an explicit two-test run of 0.372 seconds.
+  With the initial five-minute cap, formatting and strict Clippy passed. The
+  full suite passed 9,338 tests with six skips in 245.429 seconds of execution.
+  With the 30-second cap, formatting, strict Clippy and all 12 focused tests
+  passed, including the embedded and Unix preparation deadline tests. The full
+  suite passed 9,338 tests with six skips in 240.613 seconds of execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

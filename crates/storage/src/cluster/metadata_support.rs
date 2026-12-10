@@ -396,6 +396,7 @@ struct PreparedStreamSegmentAppend<'a> {
     route: PutObjectMutationEffectRoute<'a>,
     target: StreamUploadTarget,
     segment: StreamUploadSegmentRecord,
+    effect_fence: AdmittedRouteEffectFence,
 }
 
 struct StreamAppendCommitRequest<'a> {

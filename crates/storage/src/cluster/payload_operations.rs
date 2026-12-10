@@ -7148,24 +7148,37 @@ impl StorageCluster {
             require_valid_route().map_err(ObjectPgActionError::Store)?;
             let mutation_client =
                 self.object_mutation_metadata_primary_client(route.bucket, route.key)?;
-            let (target, segment) = mutation_client
+            let stream_route = mutation_client
                 .open_stream_upload_session_metadata_route(
                     self.operation_epoch(),
                     route.object_pg_id,
                     route.bucket,
                     route.key,
                     &request.session_id,
-                )?
-                .prepare_segment_append_with_expected_append_state(
-                    request,
-                    Some(expected_append_state),
-                    route.effect_fence,
-                    placement,
                 )?;
+            // Start the physical-effect budget before the allocator can issue
+            // the slot. A delayed prepare reply cannot extend the same grant.
+            let monotonic_now = crate::clock::monotonic_time_millis();
+            let wall_now = crate::clock::current_time_millis();
+            let effect_fence = route.effect_fence.intersect(AdmittedRouteEffectFence::bounded(
+                self.operation_epoch(),
+                wall_now.saturating_add(STREAM_SEGMENT_EFFECT_MAX_AGE_MS),
+                monotonic_now.saturating_add(
+                    STREAM_SEGMENT_EFFECT_MAX_AGE_MS
+                        - crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS,
+                ),
+            ))?;
+            let (target, segment) = stream_route.prepare_segment_append_with_expected_append_state(
+                request,
+                Some(expected_append_state),
+                effect_fence,
+                placement,
+            )?;
             return Ok(PreparedStreamSegmentAppend {
                 route,
                 target,
                 segment,
+                effect_fence,
             });
         }
     }
@@ -7219,7 +7232,7 @@ impl StorageCluster {
                 segment_vid: segment_record.segment_vid,
                 data,
             },
-            Some(prepared.route.effect_fence),
+            Some(prepared.effect_fence),
             &mut require_valid_route,
             maintain_lease,
         )
@@ -7255,6 +7268,7 @@ impl StorageCluster {
             },
             request,
             None,
+            AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
             || Ok(()),
             RequestWorkBudget::new(STREAM_SEGMENT_APPEND_RETRY_BUDGET, None)
                 .for_operation("commit_stream_segment_append")
@@ -7273,6 +7287,7 @@ impl StorageCluster {
             route,
             target,
             segment,
+            effect_fence,
         } = prepared;
         let request = StreamAppendCommitRequest {
             bucket: route.bucket,
@@ -7287,6 +7302,7 @@ impl StorageCluster {
             *route,
             request,
             Some(target),
+            *effect_fence,
             require_valid_route,
             RequestWorkBudget::new(STREAM_SEGMENT_APPEND_RETRY_BUDGET, None)
                 .for_operation("commit_stream_segment_append")
@@ -7311,6 +7327,7 @@ impl StorageCluster {
             },
             request,
             None,
+            AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
             || Ok(()),
             RequestWorkBudget::new(STREAM_SEGMENT_APPEND_RETRY_BUDGET, Some(max_attempts))
                 .for_operation("commit_stream_segment_append")
@@ -7323,6 +7340,7 @@ impl StorageCluster {
         route: PutObjectMutationEffectRoute<'_>,
         request: StreamAppendCommitRequest<'_>,
         target: Option<&StreamUploadTarget>,
+        fresh_ack_effect_fence: AdmittedRouteEffectFence,
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
         mut work_budget: RequestWorkBudget,
     ) -> Result<(), ObjectPgActionError> {
@@ -7579,7 +7597,7 @@ impl StorageCluster {
                 return Err(ObjectPgActionError::Store(error));
             }
             if let Err(error) =
-                self.register_fresh_payload_shard_acks(&integrity_witness, route.effect_fence)
+                self.register_fresh_payload_shard_acks(&integrity_witness, fresh_ack_effect_fence)
             {
                 cleanup_stream_append_payload!();
                 return Err(error);

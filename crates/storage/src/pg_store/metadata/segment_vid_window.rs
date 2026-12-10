@@ -12,6 +12,7 @@ use rusqlite::params;
 use super::PgStore;
 use crate::{
     error::{MetadataError, StoreError},
+    metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload},
     node_runtime::traits::PgMetadataStore,
     types::AdmittedRouteEffectFence,
     GenerationId, NodeId, SessionId, StreamUploadState,
@@ -96,6 +97,24 @@ impl PgStore {
                                         pg_id: store.pg_id,
                                     },
                                 });
+                            }
+                            // The cluster's pending drain is only a snapshot.
+                            // Serialize this last check with pending installation
+                            // so an abort can close allocation for its exact stream.
+                            let pending = store
+                                .pending_metadata_command_envelope_any_epoch(node_id.as_u32())
+                                .map_err(|source| MetadataError::RouteEffectRejected { source })?;
+                            if let Some(MetadataCommandPayload::AbortStreamUpload(abort)) =
+                                pending.as_ref().map(MetadataCommandEnvelope::payload)
+                            {
+                                let session = store.get_stream_upload(session_id)?;
+                                if abort.matches_session(&session.bucket, &session.key, session_id) {
+                                    return Err(MetadataError::RouteEffectRejected {
+                                        source: StoreError::MetadataCommandContention {
+                                            context: "stream append preparation blocked by a pending abort",
+                                        },
+                                    });
+                                }
                             }
                             #[cfg(test)]
                             if let Some(hook) =
@@ -577,6 +596,57 @@ mod tests {
     }
 
     #[test]
+    fn admitted_stream_allocation_rejects_the_exact_pending_abort() {
+        let dir = test_util::tempdir();
+        let store = PgStore::open(dir.path(), 0).unwrap();
+        let id = session(&store, "11");
+        let other = session(&store, "22");
+        let before = store.get_stream_upload(&id).unwrap();
+        let epoch = crate::ClusterEpoch::INITIAL;
+        let abort = MetadataCommandEnvelope::new(
+            MetadataCommandId::new(
+                epoch,
+                crate::PgId::new(0),
+                MetadataCommandLogIndex::new(1).unwrap(),
+            ),
+            MetadataCommandPayload::AbortStreamUpload(Box::new(
+                crate::metadata_command::AbortStreamUploadCommand {
+                    bucket: before.bucket.clone(),
+                    key: before.key.clone(),
+                    session_id: id.clone(),
+                    staged_segments: Vec::new(),
+                    stream_create_bucket_write_reservation: None,
+                },
+            )),
+        );
+        store.refresh_metadata_command_state_digest().unwrap();
+        store
+            .try_insert_pending_metadata_command_slot(0, &abort, Some(&before.bucket))
+            .unwrap();
+        let allocate = |session_id| {
+            store.allocate_stream_segment_vid_for_admitted_append(
+                session_id,
+                0,
+                NodeId::new(0),
+                AdmittedRouteEffectFence::unbounded(epoch),
+            )
+        };
+        assert!(matches!(
+            allocate(&id),
+            Err(MetadataError::RouteEffectRejected {
+                source: StoreError::MetadataCommandContention { .. },
+            })
+        ));
+        assert_eq!(store.get_stream_upload(&id).unwrap(), before);
+        assert_eq!(allocate(&other).unwrap(), Some(GenerationId::MIN));
+        store.record_metadata_command_abandoned(0, &abort).unwrap();
+        assert!(store
+            .remove_pending_metadata_command_slot(0, &abort)
+            .unwrap());
+        assert_eq!(allocate(&id).unwrap(), Some(GenerationId::MIN));
+    }
+
+    #[test]
     fn admitted_stream_allocation_uses_one_write_transaction() {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
         use std::sync::{Arc, Mutex};
@@ -617,14 +687,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             kinds,
-            ["BEGIN", "SELECT", "UPDATE", "COMMIT"],
+            ["BEGIN", "SELECT", "SELECT", "UPDATE", "COMMIT"],
             "{observed:?}"
         );
         assert_eq!(observed[0], "BEGIN IMMEDIATE");
         assert!(
             observed[1].starts_with("SELECT allocation_issuer_node, allocation_issuer_lifetime")
         );
-        assert!(observed[2].starts_with("UPDATE stream_uploads"));
+        assert!(observed[2].contains("FROM metadata_command_pending_slot"));
+        assert!(observed[3].starts_with("UPDATE stream_uploads"));
         assert!(store.conn.is_autocommit());
     }
 

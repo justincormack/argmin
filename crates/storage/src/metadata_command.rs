@@ -2032,6 +2032,17 @@ pub(crate) struct AbortStreamUploadCommand {
     pub(crate) stream_create_bucket_write_reservation: Option<BucketWriteReservationProof>,
 }
 
+impl AbortStreamUploadCommand {
+    pub(crate) fn matches_session(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        session_id: &SessionId,
+    ) -> bool {
+        self.bucket == *bucket && self.key == *key && self.session_id == *session_id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommitStreamPartCommand {
     pub(crate) bucket: BucketName,
