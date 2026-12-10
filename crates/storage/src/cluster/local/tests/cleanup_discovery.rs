@@ -24,56 +24,33 @@ enum StopAfter {
     Append,
 }
 
-fn prepare(
+fn prepare<'a>(
     cluster: &StorageCluster,
-    bucket: &crate::BucketName,
-    key: &crate::ObjectKey,
+    bucket: &'a crate::BucketName,
+    key: &'a crate::ObjectKey,
     session_id: &crate::SessionId,
     encrypted: &crate::tests::SseS3SegmentTestFixture,
     index: u32,
     admission: &crate::StorageClusterRouteAdmission,
-) -> Result<crate::StreamUploadSegmentRecord, crate::ObjectPgActionError> {
-    let expected = {
-        let primary = cluster.local_map.node(NodeId::new(0)).unwrap();
-        let pg = primary.storage_node().get_pg(0).unwrap();
-        let session = pg.get_stream_upload(session_id).unwrap();
-        let generation_id = pg
-            .get_object_generation_reservation(bucket, key, session_id)
-            .unwrap();
-        match &session.target {
-            crate::StreamUploadTarget::PutObject => crate::ExpectedStreamAppendState::PutObject {
-                session,
-                generation_id,
-            },
-            crate::StreamUploadTarget::UploadPart { upload_id, .. } => {
-                crate::ExpectedStreamAppendState::UploadPart {
-                    upload: Box::new(pg.get_multipart_upload(upload_id).unwrap()),
-                    session,
-                    part_generation_id: generation_id,
-                }
-            }
-        }
+) -> Result<crate::cluster::PreparedStreamSegmentAppend<'a>, crate::ObjectPgActionError> {
+    let route = crate::cluster::PutObjectMutationEffectRoute {
+        bucket_pg_id: cluster.bucket_metadata_pg(bucket),
+        object_pg_id: cluster.object_metadata_pg(bucket, key),
+        bucket,
+        key,
+        effect_fence: admission.effect_fence(),
     };
-    cluster
-        .prepare_stream_segment_append_with_route_validation(
-            crate::cluster::PutObjectMutationEffectRoute {
-                bucket_pg_id: cluster.bucket_metadata_pg(bucket),
-                object_pg_id: cluster.object_metadata_pg(bucket, key),
-                bucket,
-                key,
-                effect_fence: admission.effect_fence(),
-            },
-            &crate::PrepareStreamUploadSegmentAppendReq {
-                session_id: session_id.clone(),
-                segment_index: index,
-                size: encrypted.logical_size,
-                segment_crc64: encrypted.storage_crc64,
-                payload_crc64: encrypted.payload_crc64,
-            },
-            Some(&expected),
-            || admission.require_valid_now_raw(),
-        )
-        .map(|(_, segment)| segment)
+    cluster.test_prepare_admitted_stream_append(
+        route,
+        &crate::PrepareStreamUploadSegmentAppendReq {
+            session_id: session_id.clone(),
+            segment_index: index,
+            size: encrypted.logical_size,
+            segment_crc64: encrypted.storage_crc64,
+            payload_crc64: encrypted.payload_crc64,
+        },
+        || admission.require_valid_now_raw(),
+    )
 }
 
 fn inspect_surviving_replica(target: Target, stop: StopAfter) {
@@ -164,18 +141,17 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
     }
     let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&cluster));
     let admission = handle.admit_current_route().unwrap();
-    let write = |segment: &crate::StreamUploadSegmentRecord, bytes: &[u8]| {
+    let write = |prepared: &crate::cluster::PreparedStreamSegmentAppend<'_>, bytes: &[u8]| {
         cluster
             .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
-                segment,
+                prepared,
                 bytes,
-                admission.effect_fence(),
                 || admission.require_valid_now_raw(),
                 &mut || Ok(()),
             )
             .unwrap()
     };
-    let first = prepare(
+    let first_prepared = prepare(
         &cluster,
         &bucket,
         &key,
@@ -185,16 +161,22 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
         &admission,
     )
     .unwrap();
+    let first = &first_prepared.segment;
     assert_ne!(first.data_pg_id, 0);
-    let first_written = write(&first, &encrypted[0].storage_bytes);
+    let first_written = write(&first_prepared, &encrypted[0].storage_bytes);
     let batch = first_written
         .iter()
         .map(|shard| (&shard.key, shard.ack))
         .collect::<Vec<_>>();
     cluster
-        .commit_stream_segment_append(&bucket, &key, &session_id, 0, &first, &batch)
+        .commit_stream_segment_append_with_route_validation(
+            &first_prepared,
+            encrypted[0].storage_bytes.len() as u64,
+            &batch,
+            || admission.require_valid_now_raw(),
+        )
         .unwrap();
-    assert_encrypted_test_stream_segment_stored(&cluster, &first, &encrypted[0]);
+    assert_encrypted_test_stream_segment_stored(&cluster, first, &encrypted[0]);
     let (before, first_manifest, before_log) = {
         let node = cluster.local_map.node(nodes[1]).unwrap();
         let pg = node.storage_node().get_pg(0).unwrap();
@@ -210,7 +192,7 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
     // One preparation consumes the current local slot. Losing that response
     // does not authorize another candidate; the replica still cannot establish
     // issuer continuity, placement or a finite physical-write cutoff from this.
-    let second = prepare(
+    let second_prepared = prepare(
         &cluster,
         &bucket,
         &key,
@@ -220,6 +202,7 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
         &admission,
     )
     .unwrap();
+    let second = &second_prepared.segment;
     let primary_before_retry = cluster
         .local_map
         .node(nodes[0])
@@ -270,7 +253,7 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
     assert!(primary_floor.get() > before.next_segment_vid.get());
     let mut expected_second = second.clone();
     if stop != StopAfter::Preparation {
-        let written = write(&second, &encrypted[1].storage_bytes);
+        let written = write(&second_prepared, &encrypted[1].storage_bytes);
         let batch = written
             .iter()
             .map(|shard| (&shard.key, shard.ack))
@@ -296,9 +279,14 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
         }
         if stop == StopAfter::Append {
             cluster
-                .commit_stream_segment_append(&bucket, &key, &session_id, 1, &second, &batch)
+                .commit_stream_segment_append_with_route_validation(
+                    &second_prepared,
+                    encrypted[1].storage_bytes.len() as u64,
+                    &batch,
+                    || admission.require_valid_now_raw(),
+                )
                 .unwrap();
-            assert_encrypted_test_stream_segment_stored(&cluster, &second, &encrypted[1]);
+            assert_encrypted_test_stream_segment_stored(&cluster, second, &encrypted[1]);
         }
     }
 

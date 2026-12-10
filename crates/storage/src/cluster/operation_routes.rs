@@ -764,7 +764,7 @@ struct ObjectMetadataMutationEffectRoute<'a> {
     effect_fence: AdmittedRouteEffectFence,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PutObjectMutationEffectRoute<'a> {
     bucket_pg_id: BucketPgId,
     object_pg_id: ObjectMetadataPgId,
@@ -1656,7 +1656,7 @@ impl<'admission> ActiveMultipartObjectRoute<'admission> {
             .append_stream_segment_with_route_validation(
                 self.stream_effect_route(),
                 input,
-                Some(expected_append_state),
+                &expected_append_state,
                 StreamAppendCallbacks {
                     validate_session: |current: &StreamUploadRecord| {
                         if authorization.matches_current_session(current) {
@@ -1962,7 +1962,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             .append_stream_segment_with_route_validation(
                 self.effect_route(),
                 input,
-                Some(expected_append_state),
+                &expected_append_state,
                 StreamAppendCallbacks {
                     validate_session: |current: &StreamUploadRecord| {
                         if authorization.matches_current_session(current) {
@@ -2007,7 +2007,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             .append_stream_segment_with_route_validation(
                 self.effect_route(),
                 input,
-                Some(expected_append_state),
+                &expected_append_state,
                 StreamAppendCallbacks {
                     validate_session: |current: &StreamUploadRecord| {
                         if authorization.matches_current_session(current) {
@@ -2054,7 +2054,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             .append_stream_segment_with_route_validation(
                 self.effect_route(),
                 input,
-                Some(expected_append_state),
+                &expected_append_state,
                 StreamAppendCallbacks {
                     validate_session: |current: &StreamUploadRecord| {
                         if authorization.matches_current_session(current) {
@@ -2108,7 +2108,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             .append_stream_segment_with_route_validation(
                 self.effect_route(),
                 input,
-                Some(expected_append_state),
+                &expected_append_state,
                 StreamAppendCallbacks {
                     validate_session: |current: &StreamUploadRecord| {
                         if authorization.matches_current_session(current) {

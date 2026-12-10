@@ -389,6 +389,15 @@ enum StreamAppendRecoveryOutcome {
     Abandoned,
 }
 
+/// Identity and route admission captured by the same stream preparation.
+/// Fresh file writes and acknowledgement registration use this admission.
+#[derive(Debug)]
+struct PreparedStreamSegmentAppend<'a> {
+    route: PutObjectMutationEffectRoute<'a>,
+    target: StreamUploadTarget,
+    segment: StreamUploadSegmentRecord,
+}
+
 struct StreamAppendCommitRequest<'a> {
     bucket: &'a BucketName,
     key: &'a ObjectKey,

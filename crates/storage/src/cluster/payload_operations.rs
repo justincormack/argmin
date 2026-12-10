@@ -6904,75 +6904,42 @@ impl StorageCluster {
         request: &PrepareStreamUploadSegmentAppendReq,
     ) -> Result<(StreamUploadTarget, StreamUploadSegmentRecord), ObjectPgActionError> {
         let object_pg_id = self.object_metadata_pg(bucket, key);
-        let pg_id = object_pg_id.pg_id();
-        self.drain_pending_object_metadata_commands_for_bucket(pg_id, bucket)?;
-        let mutation_client = self.object_mutation_metadata_primary_client(bucket, key)?;
-        let stream_route = mutation_client.open_stream_upload_session_metadata_route(
-                self.operation_epoch(),
-                object_pg_id,
-                bucket,
-                key,
-                &request.session_id,
-            )?;
-        let session = stream_route.load_session()?;
-        let generation_route = self
-            .object_generation_metadata_primary_client(bucket, key)?
-            .open_object_generation_metadata_route(
-                self.operation_epoch(),
-                object_pg_id,
-                bucket,
-                key,
-            )?;
-        let generation_id =
-            generation_route.object_generation_reservation(&request.session_id)?;
-        let expected_append_state = match &session.target {
-            StreamUploadTarget::PutObject => crate::ExpectedStreamAppendState::PutObject {
-                generation_id,
-                session,
-            },
-            StreamUploadTarget::UploadPart { upload_id, .. } => {
-                let upload = mutation_client
-                    .open_multipart_upload_lookup_metadata_route(
-                        self.operation_epoch(),
-                        object_pg_id,
-                        bucket,
-                        key,
-                    )?
-                    .load_in_progress_multipart_upload(upload_id)?;
-                crate::ExpectedStreamAppendState::UploadPart {
-                    session,
-                    upload: Box::new(upload),
-                    part_generation_id: generation_id,
-                }
-            }
+        self.drain_pending_object_metadata_commands_for_bucket(object_pg_id.pg_id(), bucket)?;
+        let route = PutObjectMutationEffectRoute {
+            bucket_pg_id: self.bucket_metadata_pg(bucket),
+            object_pg_id,
+            bucket,
+            key,
+            effect_fence: AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
         };
-        let (target, segment_record) = stream_route
-            .prepare_segment_append_with_expected_append_state(
-                request,
-                Some(&expected_append_state),
-                AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
-                PayloadPlacementInput::from_local_map(&self.local_map),
-            )?;
-        Ok((target, segment_record))
+        let prepared = self.test_prepare_admitted_stream_append(route, request, || Ok(()))?;
+        Ok((prepared.target, prepared.segment))
     }
 
     #[cfg(test)]
-    #[doc(hidden)]
-    pub(crate) fn test_append_stream_segment_with_after_prepare(
+    fn test_prepare_admitted_stream_append<'a>(
         &self,
-        bucket: &BucketName,
-        key: &ObjectKey,
-        input: StreamSegmentAppendInput<'_>,
-        after_prepare: impl FnMut(),
-    ) -> Result<StreamSegmentAppendOutcome, ObjectPgActionError> {
-        let route = PutObjectMutationEffectRoute {
-                bucket_pg_id: self.bucket_metadata_pg(bucket),
-                object_pg_id: self.object_metadata_pg(bucket, key),
-                bucket,
-                key,
-                effect_fence: AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
-            };
-        let session = self.load_stream_upload_session_on_route(route, input.session_id)?;
+        route: PutObjectMutationEffectRoute<'a>,
+        request: &PrepareStreamUploadSegmentAppendReq,
+        require_valid_route: impl FnMut() -> Result<(), StoreError>,
+    ) -> Result<PreparedStreamSegmentAppend<'a>, ObjectPgActionError> {
+        let expected = self.test_load_stream_append_state(route, &request.session_id)?;
+        self.prepare_stream_segment_append_with_route_validation(
+            route,
+            request,
+            &expected,
+            require_valid_route,
+        )
+    }
+
+    #[cfg(test)]
+    fn test_load_stream_append_state(
+        &self,
+        route: PutObjectMutationEffectRoute<'_>,
+        session_id: &SessionId,
+    ) -> Result<crate::ExpectedStreamAppendState, ObjectPgActionError> {
+        let (bucket, key) = (route.bucket, route.key);
+        let session = self.load_stream_upload_session_on_route(route, session_id)?;
         let generation_route = self
             .object_generation_metadata_primary_client(bucket, key)?
             .open_object_generation_metadata_route(
@@ -6981,8 +6948,8 @@ impl StorageCluster {
                 bucket,
                 key,
             )?;
-        let generation_id = generation_route.object_generation_reservation(input.session_id)?;
-        let expected_append_state = match &session.target {
+        let generation_id = generation_route.object_generation_reservation(session_id)?;
+        Ok(match &session.target {
             StreamUploadTarget::PutObject => crate::ExpectedStreamAppendState::PutObject {
                 generation_id,
                 session,
@@ -7003,11 +6970,30 @@ impl StorageCluster {
                     part_generation_id: generation_id,
                 }
             }
+        })
+    }
+
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub(crate) fn test_append_stream_segment_with_after_prepare(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        input: StreamSegmentAppendInput<'_>,
+        after_prepare: impl FnMut(),
+    ) -> Result<StreamSegmentAppendOutcome, ObjectPgActionError> {
+        let route = PutObjectMutationEffectRoute {
+            bucket_pg_id: self.bucket_metadata_pg(bucket),
+            object_pg_id: self.object_metadata_pg(bucket, key),
+            bucket,
+            key,
+            effect_fence: AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
         };
+        let expected_append_state = self.test_load_stream_append_state(route, input.session_id)?;
         self.append_stream_segment_with_route_validation(
             route,
             input,
-            Some(expected_append_state),
+            &expected_append_state,
             StreamAppendCallbacks {
                 validate_session: |_: &StreamUploadRecord| Ok(()),
                 before_prepare: || {},
@@ -7022,7 +7008,7 @@ impl StorageCluster {
         &self,
         route: PutObjectMutationEffectRoute<'_>,
         input: StreamSegmentAppendInput<'_>,
-        expected_append_state: Option<crate::ExpectedStreamAppendState>,
+        expected_append_state: &crate::ExpectedStreamAppendState,
         mut callbacks: StreamAppendCallbacks<
             Validate,
             BeforePrepare,
@@ -7054,7 +7040,7 @@ impl StorageCluster {
             })
             .map_err(E::from)?;
         (callbacks.before_prepare)();
-        let (target, segment_record) = self
+        let prepared = self
             .prepare_stream_segment_append_with_route_validation(
                 route,
                 &PrepareStreamUploadSegmentAppendReq {
@@ -7064,22 +7050,21 @@ impl StorageCluster {
                     segment_crc64: checksum::crc64::checksum(input.storage_bytes),
                     payload_crc64: input.payload_crc64,
                 },
-                expected_append_state.as_ref(),
+                expected_append_state,
                 &mut callbacks.require_valid_route,
             )
             .map_err(E::from)?;
         (callbacks.after_prepare)();
         (callbacks.maintain_lease)()?;
         let written_shards = self.write_stream_segment_payload_shards_with_route_validation(
-            &segment_record,
+            &prepared,
             input.storage_bytes,
-            route.effect_fence,
             &mut callbacks.require_valid_route,
             &mut callbacks.maintain_lease,
         )?;
         if let Err(error) = (callbacks.maintain_lease)() {
             self.try_delete_stream_segment_payload_shard_keys(
-                &segment_record,
+                &prepared.segment,
                 written_shards.iter().map(|written| written.key.clone()),
             )?;
             return Err(error);
@@ -7088,37 +7073,26 @@ impl StorageCluster {
             .iter()
             .map(|written| (&written.key, written.ack))
             .collect::<Vec<_>>();
-        let request = StreamAppendCommitRequest {
-            bucket: route.bucket,
-            key: route.key,
-            session_id: input.session_id,
-            segment_index: input.segment_index,
-            segment_record: &segment_record,
-            stored_segment_size: StreamAppendStoredSegmentSize::Exact(
-                input.storage_bytes.len() as u64,
-            ),
-            shard_batch: &shard_batch,
-        };
         self.commit_stream_segment_append_with_route_validation(
-            route,
-            request,
-            &target,
+            &prepared,
+            input.storage_bytes.len() as u64,
+            &shard_batch,
             &mut callbacks.require_valid_route,
         )
         .map_err(E::from)?;
         Ok(StreamSegmentAppendOutcome {
-            target,
+            target: prepared.target,
             logical_size,
         })
     }
 
-    fn prepare_stream_segment_append_with_route_validation(
+    fn prepare_stream_segment_append_with_route_validation<'a>(
         &self,
-        route: PutObjectMutationEffectRoute<'_>,
+        route: PutObjectMutationEffectRoute<'a>,
         request: &PrepareStreamUploadSegmentAppendReq,
-        expected_append_state: Option<&crate::ExpectedStreamAppendState>,
+        expected_append_state: &crate::ExpectedStreamAppendState,
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
-    ) -> Result<(StreamUploadTarget, StreamUploadSegmentRecord), ObjectPgActionError> {
+    ) -> Result<PreparedStreamSegmentAppend<'a>, ObjectPgActionError> {
         let pg_id = route.object_pg_id.pg_id();
         let placement = PayloadPlacementInput::from_local_map(&self.local_map);
         let mut work_budget = RequestWorkBudget::new(STREAM_SEGMENT_APPEND_RETRY_BUDGET, None)
@@ -7174,7 +7148,7 @@ impl StorageCluster {
             require_valid_route().map_err(ObjectPgActionError::Store)?;
             let mutation_client =
                 self.object_mutation_metadata_primary_client(route.bucket, route.key)?;
-            let (target, segment_record) = mutation_client
+            let (target, segment) = mutation_client
                 .open_stream_upload_session_metadata_route(
                     self.operation_epoch(),
                     route.object_pg_id,
@@ -7184,11 +7158,15 @@ impl StorageCluster {
                 )?
                 .prepare_segment_append_with_expected_append_state(
                     request,
-                    expected_append_state,
+                    Some(expected_append_state),
                     route.effect_fence,
                     placement,
                 )?;
-            return Ok((target, segment_record));
+            return Ok(PreparedStreamSegmentAppend {
+                route,
+                target,
+                segment,
+            });
         }
     }
 
@@ -7213,15 +7191,15 @@ impl StorageCluster {
 
     fn write_stream_segment_payload_shards_with_route_validation<E>(
         &self,
-        segment_record: &StreamUploadSegmentRecord,
+        prepared: &PreparedStreamSegmentAppend<'_>,
         data: &[u8],
-        effect_fence: AdmittedRouteEffectFence,
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
         maintain_lease: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<WrittenShardAck>, E>
     where
         E: From<StoreError>,
     {
+        let segment_record = &prepared.segment;
         if segment_record.placement_cluster_epoch != self.operation_epoch() {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "write put object stream segment from another placement epoch",
@@ -7241,7 +7219,7 @@ impl StorageCluster {
                 segment_vid: segment_record.segment_vid,
                 data,
             },
-            Some(effect_fence),
+            Some(prepared.route.effect_fence),
             &mut require_valid_route,
             maintain_lease,
         )
@@ -7286,13 +7264,27 @@ impl StorageCluster {
 
     fn commit_stream_segment_append_with_route_validation(
         &self,
-        route: PutObjectMutationEffectRoute<'_>,
-        request: StreamAppendCommitRequest<'_>,
-        target: &StreamUploadTarget,
+        prepared: &PreparedStreamSegmentAppend<'_>,
+        stored_segment_size: u64,
+        shard_batch: &[(&ShardKey, WriteAck)],
         require_valid_route: impl FnMut() -> Result<(), StoreError>,
     ) -> Result<(), ObjectPgActionError> {
-        self.commit_stream_segment_append_with_work_budget(
+        let PreparedStreamSegmentAppend {
             route,
+            target,
+            segment,
+        } = prepared;
+        let request = StreamAppendCommitRequest {
+            bucket: route.bucket,
+            key: route.key,
+            session_id: &segment.session_id,
+            segment_index: segment.segment_index,
+            segment_record: segment,
+            stored_segment_size: StreamAppendStoredSegmentSize::Exact(stored_segment_size),
+            shard_batch,
+        };
+        self.commit_stream_segment_append_with_work_budget(
+            *route,
             request,
             Some(target),
             require_valid_route,

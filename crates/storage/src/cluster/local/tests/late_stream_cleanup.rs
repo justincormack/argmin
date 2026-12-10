@@ -102,15 +102,16 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
     };
     let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&cluster));
     let admission = handle.admit_current_route().unwrap();
-    let (actual_target, segment) = cluster
-        .prepare_stream_segment_append_with_route_validation(
-            crate::cluster::PutObjectMutationEffectRoute {
-                bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
-                object_pg_id: cluster.object_metadata_pg(&bucket, &key),
-                bucket: &bucket,
-                key: &key,
-                effect_fence: admission.effect_fence(),
-            },
+    let route = crate::cluster::PutObjectMutationEffectRoute {
+        bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
+        object_pg_id: cluster.object_metadata_pg(&bucket, &key),
+        bucket: &bucket,
+        key: &key,
+        effect_fence: admission.effect_fence(),
+    };
+    let prepared = cluster
+        .test_prepare_admitted_stream_append(
+            route,
             &crate::PrepareStreamUploadSegmentAppendReq {
                 session_id: session_id.clone(),
                 segment_index: 0,
@@ -118,22 +119,21 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
                 segment_crc64: encrypted.storage_crc64,
                 payload_crc64: encrypted.payload_crc64,
             },
-            None,
             || admission.require_valid_now_raw(),
         )
         .unwrap();
-    assert_eq!(actual_target, expected_target);
+    assert_eq!(prepared.target, expected_target);
+    let segment = &prepared.segment;
     let absent = vec![(false, false); usize::from(segment.ec_k + segment.ec_m)];
-    assert_eq!(shard_state(&cluster, &segment), absent);
+    assert_eq!(shard_state(&cluster, segment), absent);
 
     // Use the production placed-write phase with the original, still-live route
     // admission. Splitting the phases models a delayed request whose caller no
     // longer runs append-error compensation; no sleep or background worker races.
     let write = || {
         cluster.write_stream_segment_payload_shards_with_route_validation::<StoreError>(
-            &segment,
+            &prepared,
             &encrypted.storage_bytes,
-            admission.effect_fence(),
             || admission.require_valid_now_raw(),
             &mut || Ok(()),
         )
@@ -145,11 +145,16 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
             .map(|shard| (&shard.key, shard.ack))
             .collect();
         cluster
-            .commit_stream_segment_append(&bucket, &key, &session_id, 0, &segment, &batch)
+            .commit_stream_segment_append_with_route_validation(
+                &prepared,
+                encrypted.storage_bytes.len() as u64,
+                &batch,
+                || admission.require_valid_now_raw(),
+            )
             .unwrap();
-        assert_encrypted_test_stream_segment_stored(&cluster, &segment, &encrypted);
+        assert_encrypted_test_stream_segment_stored(&cluster, segment, &encrypted);
         assert_eq!(
-            shard_state(&cluster, &segment),
+            shard_state(&cluster, segment),
             vec![(true, true); absent.len()],
             "positive control must persist the exact shard files and acknowledgements"
         );
@@ -166,7 +171,7 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         crate::StreamUploadFailureKind::SessionNotFound,
     );
     assert_eq!(
-        shard_state(&cluster, &segment),
+        shard_state(&cluster, segment),
         absent,
         "abort must finish cleanup first"
     );
@@ -175,7 +180,7 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
     // In the published-append case this is a delayed duplicate of a known write,
     // not the separate crash window before a segment manifest is recorded.
     let late = write();
-    let after = shard_state(&cluster, &segment);
+    let after = shard_state(&cluster, segment);
     assert_eq!(
         after, absent,
         "completed stream cleanup must prevent late physical publication; write={late:?}; \

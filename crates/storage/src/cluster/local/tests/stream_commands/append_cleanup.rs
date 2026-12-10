@@ -18,10 +18,15 @@ fn reference_checked_stream_append_cleanup_reports_each_failure_once() {
     for fail_file in [true, false] {
         let fixture = stream_payload_cleanup_fixture("b1", b"observed cleanup failure");
         let cluster = &fixture.cluster;
-        let (target, segment) = cluster
-            .prepare_stream_segment_append(
-                &fixture.bucket,
-                &fixture.key,
+        let prepared = cluster
+            .test_prepare_admitted_stream_append(
+                crate::cluster::PutObjectMutationEffectRoute {
+                    bucket_pg_id: cluster.bucket_metadata_pg(&fixture.bucket),
+                    object_pg_id: cluster.object_metadata_pg(&fixture.bucket, &fixture.key),
+                    bucket: &fixture.bucket,
+                    key: &fixture.key,
+                    effect_fence: AdmittedRouteEffectFence::unbounded(cluster.operation_epoch()),
+                },
                 &crate::PrepareStreamUploadSegmentAppendReq {
                     session_id: fixture.session_id.clone(),
                     segment_index: 0,
@@ -29,10 +34,16 @@ fn reference_checked_stream_append_cleanup_reports_each_failure_once() {
                     segment_crc64: fixture.encrypted.storage_crc64,
                     payload_crc64: fixture.encrypted.payload_crc64,
                 },
+                || Ok(()),
             )
             .unwrap();
         let written = cluster
-            .write_stream_segment_payload_shards(&segment, &fixture.encrypted.storage_bytes)
+            .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+                &prepared,
+                &fixture.encrypted.storage_bytes,
+                || Ok(()),
+                &mut || Ok(()),
+            )
             .unwrap();
         let shard_batch = written
             .iter()
@@ -55,25 +66,9 @@ fn reference_checked_stream_append_cleanup_reports_each_failure_once() {
         };
         let error = cluster
             .commit_stream_segment_append_with_route_validation(
-                crate::cluster::PutObjectMutationEffectRoute {
-                    bucket_pg_id: cluster.bucket_metadata_pg(&fixture.bucket),
-                    object_pg_id: cluster.object_metadata_pg(&fixture.bucket, &fixture.key),
-                    bucket: &fixture.bucket,
-                    key: &fixture.key,
-                    effect_fence: AdmittedRouteEffectFence::unbounded(cluster.operation_epoch()),
-                },
-                StreamAppendCommitRequest {
-                    bucket: &fixture.bucket,
-                    key: &fixture.key,
-                    session_id: &fixture.session_id,
-                    segment_index: 0,
-                    segment_record: &segment,
-                    stored_segment_size: crate::cluster::StreamAppendStoredSegmentSize::Exact(
-                        fixture.encrypted.storage_bytes.len() as u64,
-                    ),
-                    shard_batch: &shard_batch,
-                },
-                &target,
+                &prepared,
+                fixture.encrypted.storage_bytes.len() as u64,
+                &shard_batch,
                 || {
                     if stop.load(Ordering::SeqCst) {
                         Err(StoreError::NotFound)
@@ -257,7 +252,7 @@ fn check_cleanup(multipart: bool, point: FailurePoint, failed_participant: Optio
                 payload_crc64: encrypted.payload_crc64,
                 storage_bytes: &encrypted.storage_bytes,
             },
-            Some(expected),
+            &expected,
             crate::cluster::StreamAppendCallbacks {
                 validate_session: |_: &crate::StreamUploadRecord| Ok(()),
                 before_prepare: || {},

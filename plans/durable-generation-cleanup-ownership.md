@@ -95,6 +95,31 @@ production caller and the test that exercises it. Earlier owner/window designs
 and format inventories below are reference material. Their proposed work order
 and test matrices are superseded by this section.
 
+### Prepared stream write trace
+
+- The streamed PUT and UploadPart routes both call
+  `append_stream_segment_with_route_validation`. Preparation compares the
+  authorized snapshot with the current session and generation under the object
+  PG lock, then consumes one VID on that primary. The live caller now retains the
+  prepared segment, target and captured route together through both file fanout
+  and fresh acknowledgement registration. Those phases use the existing
+  participant deadlines, storage requests and transactions.
+- File writes publish under the destination PG's per-shard file guard.
+  Acknowledgements persist at the data PG primary in a separate transaction
+  under its PG lock. Abort applies the object PG command and deletes the keys
+  from its recorded manifests. Before a delayed effect can be rejected at either
+  participant, cleanup needs exact coverage of the consumed slot and authority
+  that ends at that participant. An object PG validity lookup before sending
+  the write leaves an interval in which abort can finish before delivery.
+- The original fixtures now supply the required session and generation
+  snapshot. Their successful append control uses the production commit phase.
+  With one three-node fixture per case, all four stream reproducers reached the
+  final assertion in 0.272 seconds of Nextest execution. Each write placed three
+  files after abort, while the durable acknowledgement rows stayed absent.
+  The abort assertions remain the acceptance gate for participant exclusion.
+- Formatting and strict Clippy passed. The full Nextest run passed 9,337 tests
+  with six skips in 241.679 seconds, after 4 minutes 5 seconds of compilation.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

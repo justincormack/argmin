@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::cluster::{
-    PutObjectMutationEffectRoute, StreamAppendCommitRequest, StreamAppendStoredSegmentSize,
-};
+use crate::cluster::PutObjectMutationEffectRoute;
 use crate::traits::ShardStore;
 use crate::types::AdmittedRouteEffectFence;
 use crate::{PgMetadataStore, PgStore};
@@ -159,10 +157,17 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
             encrypted.encryption.clone(),
         )
         .unwrap();
-    let (_, segment) = cluster
-        .prepare_stream_segment_append(
-            &bucket,
-            &key,
+    let fence = AdmittedRouteEffectFence::bounded(ClusterEpoch::INITIAL, 5_000, 4_000);
+    let require_route = || fence.require_valid_for(ClusterEpoch::INITIAL);
+    let prepared = cluster
+        .test_prepare_admitted_stream_append(
+            PutObjectMutationEffectRoute {
+                bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
+                object_pg_id: cluster.object_metadata_pg(&bucket, &key),
+                bucket: &bucket,
+                key: &key,
+                effect_fence: fence,
+            },
             &crate::PrepareStreamUploadSegmentAppendReq {
                 session_id: session.clone(),
                 segment_index: 0,
@@ -170,10 +175,16 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
                 segment_crc64: encrypted.storage_crc64,
                 payload_crc64: encrypted.payload_crc64,
             },
+            require_route,
         )
         .unwrap();
     let shards = cluster
-        .write_stream_segment_payload_shards(&segment, &encrypted.storage_bytes)
+        .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+            &prepared,
+            &encrypted.storage_bytes,
+            require_route,
+            &mut || Ok(()),
+        )
         .unwrap();
     let batch: Vec<_> = shards.iter().map(|shard| (&shard.key, shard.ack)).collect();
     let primary = map
@@ -184,7 +195,6 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
         .get_pg(0)
         .unwrap()
         .test_reject_shard_ack_insertion();
-    let fence = AdmittedRouteEffectFence::bounded(ClusterEpoch::INITIAL, 5_000, 4_000);
     let control = time.control();
     let ran = Arc::new(AtomicBool::new(false));
     let hook_ran = Arc::clone(&ran);
@@ -196,26 +206,10 @@ fn fresh_stream_append_delegates_ack_deadline_before_insertion() {
         },
         || {
             cluster.commit_stream_segment_append_with_route_validation(
-                PutObjectMutationEffectRoute {
-                    bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
-                    object_pg_id: cluster.object_metadata_pg(&bucket, &key),
-                    bucket: &bucket,
-                    key: &key,
-                    effect_fence: fence,
-                },
-                StreamAppendCommitRequest {
-                    bucket: &bucket,
-                    key: &key,
-                    session_id: &session,
-                    segment_index: 0,
-                    segment_record: &segment,
-                    stored_segment_size: StreamAppendStoredSegmentSize::Exact(
-                        encrypted.storage_bytes.len() as u64,
-                    ),
-                    shard_batch: &batch,
-                },
-                &crate::StreamUploadTarget::PutObject,
-                || fence.require_valid_for(ClusterEpoch::INITIAL),
+                &prepared,
+                encrypted.storage_bytes.len() as u64,
+                &batch,
+                require_route,
             )
         },
     );
