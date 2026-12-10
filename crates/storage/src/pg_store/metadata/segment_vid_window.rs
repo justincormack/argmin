@@ -7,7 +7,7 @@
 
 use std::num::NonZeroU32;
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use super::PgStore;
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
     metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload},
     node_runtime::traits::PgMetadataStore,
     types::AdmittedRouteEffectFence,
-    GenerationId, NodeId, SessionId, StreamUploadState,
+    GenerationId, NodeId, SessionId, StreamUploadSegmentRecord, StreamUploadState,
 };
 
 #[cfg(test)]
@@ -66,6 +66,11 @@ pub(super) fn checked_segment_vid_window(
     Ok(CheckedSegmentVidWindow { start, end })
 }
 
+struct StreamSegmentPlacement<'a> {
+    segment: &'a StreamUploadSegmentRecord,
+    authority_valid_until_ms: Option<u64>,
+}
+
 impl PgStore {
     /// Acquire SQLite's write transaction before checking authority. A check
     /// before an implicit UPDATE transaction can expire while waiting for the
@@ -73,20 +78,33 @@ impl PgStore {
     /// The caller also holds the PG lock across session/placement validation.
     pub(in crate::node_runtime) fn allocate_stream_segment_vid_for_admitted_append(
         &self,
-        session_id: &SessionId,
-        segment_index: u32,
+        segment: &StreamUploadSegmentRecord,
         node_id: NodeId,
         effect_fence: AdmittedRouteEffectFence,
     ) -> Result<Option<GenerationId>, MetadataError> {
+        if segment.placement_cluster_epoch != effect_fence.cluster_epoch() {
+            return Err(MetadataError::RouteEffectRejected {
+                source: StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "record stream segment preparation",
+                },
+            });
+        }
+        let session_id = &segment.session_id;
+        let placement = StreamSegmentPlacement {
+            segment,
+            authority_valid_until_ms: effect_fence
+                .deadline()
+                .map(|deadline| deadline.authority_valid_until_ms()),
+        };
         self.with_immediate_txn(
             "allocate stream segment VID (begin txn)",
             "allocate stream segment VID (commit txn)",
             |store| {
-                store
-                    .allocate_stream_segment_vid_window_inner(
+                store.allocate_stream_segment_vid_window_inner(
                         session_id,
                         NonZeroU32::MIN,
-                        Some(segment_index),
+                        Some(segment.segment_index),
+                        Some(placement),
                         || {
                             let local_issuer = store
                                 .stream_allocation_issuer(node_id)
@@ -132,6 +150,94 @@ impl PgStore {
         )
     }
 
+    pub(crate) fn stream_segment_preparation_matches(
+        &self,
+        segment: &StreamUploadSegmentRecord,
+    ) -> Result<bool, MetadataError> {
+        self.conn
+            .prepare_cached(
+                "SELECT 1 FROM stream_uploads WHERE session_id = ?1 AND prepared_segment_index = ?2 \
+                 AND prepared_segment_vid = ?3 AND prepared_data_pg_id = ?4 \
+                 AND prepared_placement_cluster_epoch = ?5 AND prepared_ec_k = ?6 AND prepared_ec_m = ?7",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    params![
+                        segment.session_id.as_str(),
+                        segment.segment_index,
+                        segment.segment_vid.get(),
+                        segment.data_pg_id,
+                        segment.placement_cluster_epoch.get(),
+                        segment.ec_k,
+                        segment.ec_m,
+                    ],
+                    |_| Ok(()),
+                )
+                .optional()
+            })
+            .map(|row| row.is_some())
+            .map_err(|source| MetadataError::Db {
+                context: "read stream segment preparation",
+                source: source.into(),
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_stream_segment_preparation_cutoff(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<u64> {
+        self.conn
+            .query_row(
+                "SELECT prepared_authority_valid_until_ms FROM stream_uploads WHERE session_id = ?1",
+                [session_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    pub(super) fn advance_stream_segment_vid_floor(
+        &self,
+        segment: &StreamUploadSegmentRecord,
+        window: &CheckedSegmentVidWindow,
+    ) -> Result<(), MetadataError> {
+        let prepared_key_matches = segment.segment_okh
+            == crate::stream_segment_key_hash(&segment.session_id, segment.segment_index);
+        // Replica apply can advance the floor without a local issuance. Only
+        // retire the row's preparation when the recorded manifest covers it.
+        self.execute_cached_metadata(
+            "UPDATE stream_uploads \
+             SET next_segment_vid = MAX(next_segment_vid, ?8), \
+                 (prepared_segment_index, prepared_segment_vid, prepared_data_pg_id, \
+                  prepared_placement_cluster_epoch, prepared_ec_k, prepared_ec_m, \
+                  prepared_authority_valid_until_ms) = (\
+                     SELECT iif(retire, NULL, prepared_segment_index), \
+                            iif(retire, NULL, prepared_segment_vid), \
+                            iif(retire, NULL, prepared_data_pg_id), \
+                            iif(retire, NULL, prepared_placement_cluster_epoch), \
+                            iif(retire, NULL, prepared_ec_k), \
+                            iif(retire, NULL, prepared_ec_m), \
+                            iif(retire, NULL, prepared_authority_valid_until_ms) \
+                       FROM (SELECT ?9 AND prepared_segment_index = ?2 AND prepared_segment_vid = ?3 \
+                                         AND prepared_data_pg_id = ?4 AND prepared_placement_cluster_epoch = ?5 \
+                                         AND prepared_ec_k = ?6 AND prepared_ec_m = ?7 AS retire)\
+                 ) WHERE session_id = ?1",
+            params![
+                segment.session_id.as_str(),
+                segment.segment_index,
+                segment.segment_vid.get(),
+                segment.data_pg_id,
+                segment.placement_cluster_epoch.get() as i64,
+                segment.ec_k,
+                segment.ec_m,
+                window.end().get(),
+                prepared_key_matches,
+            ],
+            "advance stream segment VID floor",
+        )?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn test_with_before_stream_segment_allocation_effect_hook<T>(
         hook: impl FnOnce(bool) + 'static,
@@ -161,6 +267,7 @@ impl PgStore {
             session_id,
             NonZeroU32::MIN,
             Some(segment_index),
+            None,
             || Ok(()),
         )
         .map(|window| window.map(|window| window.start()))
@@ -177,7 +284,7 @@ impl PgStore {
         session_id: &SessionId,
         count: NonZeroU32,
     ) -> Result<CheckedSegmentVidWindow, MetadataError> {
-        self.allocate_stream_segment_vid_window_inner(session_id, count, None, || Ok(()))?
+        self.allocate_stream_segment_vid_window_inner(session_id, count, None, None, || Ok(()))?
             .ok_or_else(exhausted_window)
     }
 
@@ -186,6 +293,7 @@ impl PgStore {
         session_id: &SessionId,
         count: NonZeroU32,
         next_segment_index: Option<u32>,
+        placement: Option<StreamSegmentPlacement<'_>>,
         validate_effect: impl FnOnce() -> Result<(), MetadataError>,
     ) -> Result<Option<CheckedSegmentVidWindow>, MetadataError> {
         let count_sql = i64::from(count.get());
@@ -193,8 +301,17 @@ impl PgStore {
             .conn
             .prepare_cached(
                 "UPDATE stream_uploads \
-             SET next_segment_vid = next_segment_vid + ?3 \
+             SET next_segment_vid = next_segment_vid + ?3, \
+                 prepared_segment_index = CASE WHEN ?7 IS NULL THEN prepared_segment_index ELSE ?5 END, \
+                 prepared_segment_vid = COALESCE(?7, prepared_segment_vid), \
+                 prepared_data_pg_id = COALESCE(?8, prepared_data_pg_id), \
+                 prepared_placement_cluster_epoch = COALESCE(?9, prepared_placement_cluster_epoch), \
+                 prepared_ec_k = COALESCE(?10, prepared_ec_k), \
+                 prepared_ec_m = COALESCE(?11, prepared_ec_m), \
+                 prepared_authority_valid_until_ms = CASE WHEN ?7 IS NULL \
+                     THEN prepared_authority_valid_until_ms ELSE ?12 END \
              WHERE session_id = ?1 AND state = ?2 AND next_segment_vid <= ?4 \
+             AND (?7 IS NULL OR (next_segment_vid = ?7 AND prepared_segment_index IS NULL)) \
              AND (?5 IS NULL OR (\
                  ?5 < ?6 AND \
                  ?5 = (SELECT COALESCE(MAX(segment_index) + 1, 0) \
@@ -211,6 +328,7 @@ impl PgStore {
         // Keep validation after statement preparation and authority reads, and
         // directly before the first mutating statement in the held transaction.
         validate_effect()?;
+        let segment = placement.as_ref().map(|placement| placement.segment);
         let allocated = (|| -> rusqlite::Result<Option<GenerationId>> {
             let mut rows = statement.query(params![
                 session_id.as_str(),
@@ -219,6 +337,12 @@ impl PgStore {
                 i64::MAX - count_sql,
                 next_segment_index,
                 crate::payload_limits::MAX_STREAM_SEGMENTS,
+                segment.map(|segment| segment.segment_vid.get()),
+                segment.map(|segment| segment.data_pg_id),
+                segment.map(|segment| segment.placement_cluster_epoch.get()),
+                segment.map(|segment| segment.ec_k),
+                segment.map(|segment| segment.ec_m),
+                placement.and_then(|placement| placement.authority_valid_until_ms),
             ])?;
             let allocated = rows
                 .next()?
@@ -278,6 +402,23 @@ mod tests {
         session_id
     }
 
+    fn prepared_segment(session_id: &SessionId, index: u32, vid: u64) -> StreamUploadSegmentRecord {
+        StreamUploadSegmentRecord {
+            session_id: session_id.clone(),
+            segment_index: index,
+            size: 64,
+            segment_crc64: 0,
+            payload_crc64: 0,
+            segment_okh: crate::stream_segment_key_hash(session_id, index),
+            segment_vid: GenerationId::new(vid).unwrap(),
+            data_pg_id: 0,
+            placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
+            ec_k: 2,
+            ec_m: 1,
+            shard_integrity: None,
+        }
+    }
+
     // Metadata-only command fixture: no ciphertext or physical shards are written.
     fn append_command(
         store: &PgStore,
@@ -307,7 +448,7 @@ mod tests {
                     size,
                     segment_crc64,
                     payload_crc64: 0,
-                    segment_okh: [0x65; 16],
+                    segment_okh: crate::stream_segment_key_hash(session_id, 0),
                     segment_vid: GenerationId::new(segment_vid).unwrap(),
                     data_pg_id: 0,
                     placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
@@ -330,10 +471,7 @@ mod tests {
             let MetadataCommandPayload::AppendStreamSegment(append) = command.payload() else {
                 unreachable!();
             };
-            store
-                .validate_append_stream_segment_command(append)
-                .unwrap()
-                .require_primary_preparation()
+            store.require_stream_append_primary_preparation(append)
         };
         let observe = || {
             (
@@ -349,21 +487,40 @@ mod tests {
             let before = observe();
             assert!(matches!(
                 preflight(&store, command),
-                Err(crate::error::StoreError::RouteCapabilitySubjectMismatch {
-                    operation: "stream append primary preparation",
-                })
+                Err(crate::ObjectPgActionError::Store(
+                    StoreError::RouteCapabilitySubjectMismatch {
+                        operation: "stream append primary preparation",
+                    }
+                ))
             ));
             assert_eq!(observe(), before);
         };
         // Correct VID/index without a consumed local cursor is not preparation.
         reject(&command);
-        assert_eq!(
-            store
-                .allocate_stream_segment_vid_for_append(&first, 0)
-                .unwrap(),
-            Some(GenerationId::MIN)
-        );
+        let allocate = |index, vid| {
+            store.allocate_stream_segment_vid_for_admitted_append(
+                &prepared_segment(&first, index, vid),
+                NodeId::new(0),
+                AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
+            )
+        };
+        assert_eq!(allocate(0, 1).unwrap(), Some(GenerationId::MIN));
         preflight(&store, &command).unwrap();
+        let MetadataCommandPayload::AppendStreamSegment(mut misplaced) = command.payload().clone()
+        else {
+            unreachable!();
+        };
+        misplaced.segment.data_pg_id = 7;
+        let before = observe();
+        assert!(matches!(
+            store.require_stream_append_primary_preparation(&misplaced),
+            Err(crate::ObjectPgActionError::Store(
+                StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "stream append placement subject",
+                }
+            ))
+        ));
+        assert_eq!(observe(), before);
 
         // Owner-local malformed allocator state: a matching cursor is not enough
         // if a second local slot was consumed without committing the first.
@@ -378,12 +535,7 @@ mod tests {
         store
             .apply_metadata_command_and_record(0, &command)
             .unwrap();
-        assert_eq!(
-            store
-                .allocate_stream_segment_vid_for_append(&first, 1)
-                .unwrap(),
-            GenerationId::new(2)
-        );
+        assert_eq!(allocate(1, 2).unwrap(), GenerationId::new(2));
 
         let MetadataCommandPayload::AppendStreamSegment(mut second) = skipped.payload().clone()
         else {
@@ -401,6 +553,7 @@ mod tests {
         // Cursor and VID match; only the next segment index is crossed.
         reject(&crossed_index);
         second.segment.segment_index = 1;
+        second.segment.segment_okh = crate::stream_segment_key_hash(&first, 1);
         let second = MetadataCommandEnvelope::new(
             crossed_index.id(),
             MetadataCommandPayload::AppendStreamSegment(second),
@@ -554,8 +707,7 @@ mod tests {
             },
             || {
                 store.allocate_stream_segment_vid_for_admitted_append(
-                    &id,
-                    0,
+                    &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::bounded(crate::ClusterEpoch::INITIAL, 5_000, 4_000),
                 )
@@ -585,8 +737,7 @@ mod tests {
         assert_eq!(
             store
                 .allocate_stream_segment_vid_for_admitted_append(
-                    &id,
-                    0,
+                    &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::bounded(crate::ClusterEpoch::INITIAL, 8_000, 7_000),
                 )
@@ -625,8 +776,7 @@ mod tests {
             .unwrap();
         let allocate = |session_id| {
             store.allocate_stream_segment_vid_for_admitted_append(
-                session_id,
-                0,
+                &prepared_segment(session_id, 0, 1),
                 NodeId::new(0),
                 AdmittedRouteEffectFence::unbounded(epoch),
             )
@@ -672,8 +822,7 @@ mod tests {
         assert_eq!(
             store
                 .allocate_stream_segment_vid_for_admitted_append(
-                    &id,
-                    0,
+                    &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
                 )
@@ -709,8 +858,7 @@ mod tests {
         assert_eq!(
             store
                 .allocate_stream_segment_vid_for_admitted_append(
-                    &id,
-                    0,
+                    &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
                 )
@@ -746,8 +894,7 @@ mod tests {
             }
             let allocate = || {
                 store.allocate_stream_segment_vid_for_admitted_append(
-                    &id,
-                    0,
+                    &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
                 )

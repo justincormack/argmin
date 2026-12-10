@@ -95,7 +95,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v10_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v11_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -103,7 +103,7 @@ fn current_pg_schema_v10_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        10
+        11
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -4177,7 +4177,23 @@ fn metadata_state_digest_and_checkpoint_table_inventories_are_explicit() {
             .filter(|column| !physical_columns.iter().any(|actual| actual == **column))
             .copied()
             .collect::<Vec<_>>();
-        if !missing.is_empty() || !unknown.is_empty() {
+        let local_columns: &[&str] = if table.name == "stream_uploads" {
+            &[
+                "prepared_segment_index",
+                "prepared_segment_vid",
+                "prepared_data_pg_id",
+                "prepared_placement_cluster_epoch",
+                "prepared_ec_k",
+                "prepared_ec_m",
+                "prepared_authority_valid_until_ms",
+            ]
+        } else {
+            &[]
+        };
+        assert!(local_columns
+            .iter()
+            .all(|column| !table.columns.contains(column)));
+        if missing != local_columns || !unknown.is_empty() {
             inventory_mismatches.push((table.name, missing, unknown));
         }
     }

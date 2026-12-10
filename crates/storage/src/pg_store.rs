@@ -29,7 +29,7 @@ use rusqlite::{
     Row,
 };
 
-use crate::error::{BucketSnapshotLoadError, MetadataError, StoreError};
+use crate::error::{BucketSnapshotLoadError, MetadataError, ObjectPgActionError, StoreError};
 #[cfg(test)]
 use crate::metadata_command::BucketPropertyMutation;
 use crate::metadata_command::{

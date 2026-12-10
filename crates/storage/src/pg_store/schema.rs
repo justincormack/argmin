@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 10;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 11;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -311,6 +311,13 @@ CREATE TABLE stream_uploads (
     encryption_type INTEGER NOT NULL CHECK (encryption_type IN (1, 2)),
     encryption_state BLOB NOT NULL,
     next_segment_vid INTEGER NOT NULL DEFAULT 1 CHECK (next_segment_vid > 0),
+    prepared_segment_index INTEGER CHECK (prepared_segment_index BETWEEN 0 AND 4294967295),
+    prepared_segment_vid INTEGER CHECK (prepared_segment_vid > 0),
+    prepared_data_pg_id INTEGER CHECK (prepared_data_pg_id BETWEEN 0 AND 4294967295),
+    prepared_placement_cluster_epoch INTEGER CHECK (prepared_placement_cluster_epoch > 0),
+    prepared_ec_k INTEGER CHECK (prepared_ec_k BETWEEN 1 AND 255),
+    prepared_ec_m INTEGER CHECK (prepared_ec_m BETWEEN 0 AND 255),
+    prepared_authority_valid_until_ms INTEGER CHECK (prepared_authority_valid_until_ms > 0),
     allocation_issuer_node INTEGER NOT NULL CHECK (allocation_issuer_node BETWEEN 0 AND 4294967295),
     allocation_issuer_lifetime BLOB NOT NULL CHECK (length(allocation_issuer_lifetime) = 16),
     bucket_write_reservation_id TEXT,
@@ -324,6 +331,16 @@ CREATE TABLE stream_uploads (
     bucket_write_target_context TEXT,
     CHECK (op_kind IN (0, 1)),
     CHECK (state IN (0, 1, 2, 3)),
+    CHECK (
+        (prepared_segment_index IS NULL AND prepared_segment_vid IS NULL AND prepared_data_pg_id IS NULL AND
+         prepared_placement_cluster_epoch IS NULL AND prepared_ec_k IS NULL AND
+         prepared_ec_m IS NULL AND prepared_authority_valid_until_ms IS NULL)
+        OR
+        (prepared_segment_index IS NOT NULL AND prepared_segment_vid IS NOT NULL AND prepared_data_pg_id IS NOT NULL AND
+         prepared_placement_cluster_epoch IS NOT NULL AND prepared_ec_k IS NOT NULL AND
+         prepared_ec_m IS NOT NULL AND prepared_ec_k + prepared_ec_m <= 256 AND
+         next_segment_vid > prepared_segment_vid)
+    ),
     CHECK (
         (
             bucket_write_reservation_id IS NULL AND
@@ -1314,6 +1331,10 @@ mod tests {
             version: 10,
             catalogue: include_str!("schema_manifests/pg_schema_v10.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 11,
+            catalogue: include_str!("schema_manifests/pg_schema_v11.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1438,7 +1459,7 @@ mod tests {
             .iter()
             .map(|manifest| manifest.version)
             .collect::<Vec<_>>();
-        assert_eq!(frozen_versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(frozen_versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
         }
@@ -1567,7 +1588,7 @@ mod tests {
 
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
-        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 11] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
 

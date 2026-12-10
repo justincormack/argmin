@@ -4,20 +4,31 @@
 /// Read-only append validation under the caller's PG lock. Replica application
 /// does not require the primary's unreplicated preparation cursor; fresh primary
 /// construction does. Keep those two guarantees distinct.
-pub(in crate::node_runtime) struct StreamAppendCommandPreflight {
+struct StreamAppendCommandPreflight {
     existing: Option<StreamUploadSegmentRecord>,
     matches_local_preparation: bool,
 }
 
-impl StreamAppendCommandPreflight {
-    pub(in crate::node_runtime) fn require_primary_preparation(self) -> Result<(), StoreError> {
-        if self.existing.is_some() || self.matches_local_preparation {
-            Ok(())
-        } else {
-            Err(StoreError::RouteCapabilitySubjectMismatch {
-                operation: "stream append primary preparation",
-            })
+impl PgStore {
+    pub(in crate::node_runtime) fn require_stream_append_primary_preparation(
+        &self,
+        command: &AppendStreamSegmentCommand,
+    ) -> Result<(), ObjectPgActionError> {
+        let preflight = self.validate_append_stream_segment_command(command)?;
+        if preflight.existing.is_some() {
+            return Ok(());
         }
+        if !preflight.matches_local_preparation {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "stream append primary preparation",
+            }.into());
+        }
+        if !self.stream_segment_preparation_matches(&command.segment)? {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "stream append placement subject",
+            }.into());
+        }
+        Ok(())
     }
 }
 
@@ -387,7 +398,7 @@ impl PgStore {
 
     /// Read-only preflight shared by primary construction and replica apply.
     /// Callers hold the PG lock; apply also holds its existing transaction.
-    pub(in crate::node_runtime) fn validate_append_stream_segment_command(
+    fn validate_append_stream_segment_command(
         &self,
         command: &AppendStreamSegmentCommand,
     ) -> Result<StreamAppendCommandPreflight, MetadataError> {
@@ -504,17 +515,10 @@ impl PgStore {
             |store| {
                 let preflight = store.validate_append_stream_segment_command(command)?;
                 match preflight.existing {
-                    Some(existing) if existing == command.segment => {
-                        store.advance_stream_segment_vid_floor(&command.segment.session_id, &window)
-                    }
-                    Some(_) => Err(MetadataError::StreamSegmentConflict {
-                        segment_index: command.segment.segment_index,
-                    }),
-                    None => {
-                        store.append_stream_segment_direct(&command.segment)?;
-                        store.advance_stream_segment_vid_floor(&command.segment.session_id, &window)
-                    }
+                    Some(_) => {}
+                    None => store.append_stream_segment_direct(&command.segment)?,
                 }
+                store.advance_stream_segment_vid_floor(&command.segment, &window)
             },
         )
     }

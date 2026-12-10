@@ -193,6 +193,25 @@ and test matrices are superseded by this section.
   storage tests passed in 0.742 seconds. Formatting and strict Clippy passed.
   Full Nextest passed 9,341 tests with six skips in 239.005 seconds of execution.
 
+### Record the issued stream slot on its primary
+
+- Preparation stores the next index, exact VID, data PG, placement epoch, EC
+  shape and wall-clock authority cutoff in the same SQLite update that consumes
+  the VID. Fresh append construction checks the recorded placement. Applying
+  that append retires the preparation in its existing cursor update, in the
+  same transaction that records the manifest.
+- The record survives reopening the issuing primary with an unfinished stream.
+  It is local issuance state and is excluded from replica digests and
+  checkpoints. The next step is to hand cleanup the issued slot before
+  deleting the session, carry responsibility across primary replacement, and
+  exclude delayed file writes and acknowledgement inserts at the participants.
+- The reopen fixtures check the saved slot and cutoff for streamed PUT and
+  UploadPart, including retirement after append. Formatting, strict Clippy and
+  the storage cluster boundary checks passed. Full Nextest passed 9,341 tests
+  with six skips in 252.631 seconds. Running the two ignored prepared-write
+  regressions explicitly still reproduced three late shard files and zero
+  durable acknowledgements in each case.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

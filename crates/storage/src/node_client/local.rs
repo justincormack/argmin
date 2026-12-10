@@ -438,12 +438,6 @@ impl LocalStreamUploadSessionMetadataRoute<'_> {
             session.next_segment_vid,
         )?;
         effect_fence.require_valid_for(effect_fence.cluster_epoch())?;
-        let segment_vid = allocate_stream_segment_for_preparation(
-            &pg,
-            request,
-            self.client.node_id,
-            effect_fence,
-        )?;
         let segment_record = StreamUploadSegmentRecord {
             session_id: request.session_id.clone(),
             segment_index: request.segment_index,
@@ -451,13 +445,19 @@ impl LocalStreamUploadSessionMetadataRoute<'_> {
             segment_crc64: request.segment_crc64,
             payload_crc64: request.payload_crc64,
             segment_okh,
-            segment_vid,
+            segment_vid: session.next_segment_vid,
             data_pg_id,
             placement_cluster_epoch: effect_fence.cluster_epoch(),
             ec_k: ec.k,
             ec_m: ec.m,
             shard_integrity: None,
         };
+        allocate_stream_segment_for_preparation(
+            &pg,
+            &segment_record,
+            self.client.node_id,
+            effect_fence,
+        )?;
         Ok((session.target, segment_record))
     }
 }
@@ -4077,8 +4077,7 @@ impl StreamUploadSessionMetadataRoute for LocalStreamUploadSessionMetadataRoute<
             target: target.clone(),
             segment: segment.clone(),
         };
-        pg.validate_append_stream_segment_command(&command)?
-            .require_primary_preparation()?;
+        pg.require_stream_append_primary_preparation(&command)?;
         let placement_generation = match target {
             StreamUploadTarget::PutObject => {
                 pg.get_object_generation_reservation(&self.bucket, &self.key, &self.session_id)?

@@ -1,10 +1,9 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Evidence for the cleanup design, not a failover/cleanup implementation test.
-//! Run actual preparation, file publication, ack registration and append phases,
-//! then reopen only a replica's stores. No old-primary or frontend state is used
-//! to discover filenames; captured expected records are comparison canaries only.
+//! Reopen the issuing primary and a replica after preparation, file publication,
+//! ack registration or append. Filenames on the replica are discovered without
+//! consulting the issuer or frontend.
 
 use super::*;
 use crate::node::SharedStorageNode;
@@ -96,6 +95,7 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
             .unwrap()
             .primary_node_id = nodes[1];
     }
+    let issuer_dir = map.node(nodes[0]).unwrap().data_dir().to_path_buf();
     let survivor_dir = map.node(nodes[1]).unwrap().data_dir().to_path_buf();
     let cluster = StorageCluster::from_static_local_map(Arc::new(map)).unwrap();
     create_test_bucket(&cluster, &bucket);
@@ -203,6 +203,11 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
     )
     .unwrap();
     let second = &second_prepared.segment;
+    let cutoff = second_prepared
+        .effect_fence
+        .deadline()
+        .unwrap()
+        .authority_valid_until_ms();
     let primary_before_retry = cluster
         .local_map
         .node(nodes[0])
@@ -290,15 +295,28 @@ fn inspect_surviving_replica(target: Target, stop: StopAfter) {
         }
     }
 
-    // No RAII payload handle repairs the missing manifest. Drop all runtimes
-    // before reopening: this is a persisted-evidence test, not a power-loss or
-    // control-plane election test. The original primary is never reopened.
+    // Drop all runtimes before inspecting the reopened stores.
     drop(admission);
     drop(handle);
     drop(cluster);
+    {
+        let issuer =
+            SharedStorageNode::open_with_default_ec_shape(&issuer_dir, &pg_ids, ec).unwrap();
+        let pg = issuer.get_pg(0).unwrap();
+        assert_eq!(
+            pg.stream_segment_preparation_matches(second).unwrap(),
+            stop != StopAfter::Append
+        );
+        assert_eq!(
+            pg.test_stream_segment_preparation_cutoff(&session_id),
+            (stop != StopAfter::Append).then_some(cutoff)
+        );
+    }
     let survivor =
         SharedStorageNode::open_with_default_ec_shape(&survivor_dir, &pg_ids, ec).unwrap();
     let pg = survivor.get_pg(0).unwrap();
+    assert!(!pg.stream_segment_preparation_matches(second).unwrap());
+    assert_eq!(pg.test_stream_segment_preparation_cutoff(&session_id), None);
     let after = pg.get_stream_upload(&session_id).unwrap();
     let manifest = pg.list_stream_segments(&session_id).unwrap();
     assert_eq!(manifest[0], first_manifest[0]);

@@ -216,28 +216,6 @@ impl PgStore {
         Ok(())
     }
 
-    fn advance_stream_segment_vid_floor(
-        &self,
-        session_id: &SessionId,
-        window: &segment_vid_window::CheckedSegmentVidWindow,
-    ) -> Result<(), MetadataError> {
-        self.conn
-            .execute(
-                "UPDATE stream_uploads \
-                 SET next_segment_vid = CASE \
-                     WHEN next_segment_vid < ?1 THEN ?1 \
-                     ELSE next_segment_vid \
-                 END \
-                 WHERE session_id = ?2",
-                params![window.end().get() as i64, session_id.as_str()],
-            )
-            .map_err(|e| MetadataError::Db {
-                context: "advance stream segment VID floor",
-                source: e.into(),
-            })?;
-        Ok(())
-    }
-
     fn delete_object_segments_direct(
         &self,
         bucket: &BucketName,
