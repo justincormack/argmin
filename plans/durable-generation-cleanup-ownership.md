@@ -3,34 +3,133 @@
 
 # Durable Cleanup Ownership — Unresolved Findings
 
-> Roadmap status: **Active, highest priority** as of 2026-10-28. Implement the
-> shared write/cleanup exclusion contract and enable all six ignored
-> regressions; see [`plans/README.md`](README.md#active-plan-inventory).
+## Active implementation plan — 2026-12-10
 
-**Current scope decision — 2026-11-02:** client write attempts are ephemeral and
-may fail on primary loss; clients retry PUT or individual multipart parts.
-Persist **cleanup responsibility and accepted publication**, not a promise to
-resume the client session. Do not replicate or preserve bucket reservations
-merely to keep attempts alive. The
-[selected scope below](#selected-scope-ephemeral-attempts-durable-cleanup--2026-11-02)
-supersedes earlier recommendations that treat reservation survival as a goal.
+The goal is to enable the [six original regressions](#retained-regressions) on
+ordinary production paths. A cancelled write must eventually give up its resources
+once participants are available. Once cleanup finishes, a delayed or duplicate
+write must be unable to recreate shard files or acknowledgements. An accepted
+publication must keep its payload. Client attempts remain ephemeral across
+primary loss. Cleanup responsibility and accepted publication must survive it.
 
-**Next-work priority — 2026-11-03:** move to coordinated retained owner/window
-integration rather than continuing the sequence of adjacent cleanup patches.
-Defer only a standalone `CommitMultipartObject` pending-slot-retention patch,
-not completion cleanup itself. Completion's ownership handoff, safe deletion and
-durable retry are required across the coordinated integration milestones below.
-Its current best-effort cleanup remains unresolved. See the
-[completion cleanup work breakdown](#commitmultipartobject-cleanup-hardening)
-and [priority decision](#critical-path-priority-and-completion-cleanup--2026-11-03).
+### Why we restarted
+
+We reset main to `3bdf97be` because the work had expanded to multiple
+operations, transports and recovery protocols before it fixed the first
+production race. That base keeps the earlier fixes that serialize shard
+deletion with publication and retain part-replacement cleanup. The 16 later
+commits are preserved on `initial-implementation` at `83086741`.
+
+**A passing UploadPart socket test exercised a different backend from a real
+request.** In `crates/server-http/src/http/mod.rs` at the branch tip, the
+streaming UploadPart entry point called `open_legacy()` unconditionally under
+`#[cfg(not(test))]`. Only a test build with `test_retained_upload_part_fixture`
+installed could select the retained backend. A test could send a signed request
+over a real socket, lose an append reply and successfully retry, while a client
+running the same request against the server would still take the old path.
+All six original regressions remained ignored. Four covered writes arriving
+after abort, either already prepared or duplicates of a published append, for
+both streamed PUT and UploadPart. The other two covered Direct PUT staging
+after release and a cancelled reservation left behind after recovery.
+
+**The design incurred production costs before delivering production cleanup.**
+For example, the live storage protocol advanced to V38 and required a
+coordinated restart. It recognized the new finalizer release and retirement
+messages, while production authentication and dispatch still declined them and
+the recovery worker remained gated. Extending another operation on this basis
+meant more integration work on top of an unproven end-to-end path. The diff
+added 422,609 lines across Direct PUT, streamed PUT, multipart and recovery.
+Of 361,806 added Rust lines, approximately 259,805 (72%) were tests or test
+support and 102,001 were implementation or mixed source, including candidate
+code compiled into ordinary builds. This estimate uses compiler dependency
+files and explicit test-gated items. The diff also added 41,075 documentation
+lines and 19,708 lines of format specimens. Cutting test volume alone would
+still leave a substantial second implementation to wire in and maintain.
+
+**The suite repeated cluster setup for variations of the same state transition.**
+For one lost-apply-reply test of a version reservation, two waiting operations
+× two transport arrangements × two replica positions produced eight fresh
+replica fixtures. That one test took 15.2 seconds. A separate traced pass
+issued 5,964 fsyncs. Six numbered-marker deletion tests exercised 240 schedules
+by varying object history, waiting operation, key, transport and replica
+position. Recorded workspace runs grew from 9,820 tests in 272 seconds to
+12,273 in 2,970 seconds. That is 25% more named tests and nearly 11 times the
+elapsed time. The combinations matter for correctness. Most can be checked by driving
+the production transitions with generated inputs and fault schedules. A few
+real transport, persistence and recovery tests can then establish that the
+deployed server reaches those same transitions.
+
+### Production milestones
+
+1. **Fence the prepared write.** Start with
+   `upload_part_abort_fences_prepared_write` and its streamed PUT sibling.
+   Trace preparation, abort and delayed file/ack publication through the live
+   storage path. Identify the boundary that orders each physical effect with
+   cleanup and carry the required evidence to that boundary. Reuse the existing
+   production transactions and publication fences. Enable both original tests
+   when their existing assertions pass, and keep the successful write path
+   covered. The first deliverable is this working slice.
+2. **Fence duplicate delivery after append.** Use the two original
+   `*_abort_fences_duplicate_of_published_append` tests to exercise the other
+   side of that boundary. Enable both. Check that retry of an accepted append
+   preserves its selected payload while a delivery delayed past cleanup cannot
+   recreate it.
+3. **Close the two Direct PUT gaps.** Apply the shared exclusion rule to
+   `direct_put_release_fences_delayed_staging`. Trace who owns the reservation
+   when cancellation precedes recovery in
+   `production_maintenance_releases_cancelled_direct_put_reservation_after_recovery`.
+   Carry any unfulfilled release obligation through recovery until production
+   maintenance discharges it. Enable each regression as it passes and retain
+   the existing control that protects a live Direct PUT.
+4. **Verify handoff and recovery across operations.** Check part replacement,
+   multipart completion (including omitted parts), abort and object reclaim
+   against the same ownership rules. Preserve selected payload and retain
+   responsibility for displaced or unused data until cleanup succeeds. Track
+   completion cleanup explicitly even after the six original tests pass.
+   Measure ordinary-path metadata commands, transactions and fsyncs against the
+   base. The existing target is no extra ordinary PUT or segment commit.
+
+Use `initial-implementation` to recover a specific invariant, failing trace or
+implementation fragment when the live slice needs it. Each slice includes its
+production caller and the test that exercises it. Earlier owner/window designs
+and format inventories below are reference material. Their proposed work order
+and test matrices are superseded by this section.
+
+### Test the combinations cheaply
+
+- **Bounded model checking.** Use the existing storage bounded explorer to
+  enumerate legal schedules within stated bounds. Include prepare, accept,
+  publish, cancel, release, late or duplicate delivery, ambiguous reply,
+  restart and primary replacement as each enters the slice. Assert safety
+  after each step. Check cleanup progress once faults cease, required
+  participants are available and maintenance gets to run. Record bounds and
+  scheduling assumptions so the coverage claim is reproducible.
+- **Property-based implementation checks.** Use the existing `proptest`
+  dependency to generate operation sequences, payload identities, fault
+  positions and retry histories. Drive the production transition logic with
+  deterministic time and injected outcomes. Compare its decisions and final
+  state with an independent ownership model, including which payloads remain
+  readable and which cleanup obligations remain pending. Keep minimized
+  failing traces as regressions. Check sensitivity by temporarily allowing a
+  late write or dropping an outstanding obligation and verifying the tests fail.
+- **Real boundaries.** Keep the original regression fixtures. Use focused
+  SQLite reopen and filesystem interleaving tests where correctness depends on
+  actual persistence or ordering. Reserve full distributed setup for a few
+  paths that establish wiring across boundaries, such as a live request
+  publishing readable data and a lost remote reply followed by restart and
+  cleanup. Exercise transport-specific behavior at the transport boundary.
+  Run the combinatorial schedules in the model and property suite.
+- **Validation cost.** Record the focused runtime and count full cluster
+  setups, including setups inside loops. Compare full Nextest execution time
+  separately from compilation under comparable host conditions. When adopting
+  a case from the WIP branch, demonstrate that the cheaper check still catches
+  its fault. Follow the repository's usual final validation order.
 
 ## Coordinated Integration Checklist — 2026-11-03
 
-This is the current execution checklist, consolidated from the contract and
-integration decisions recorded later in this document. Checkboxes are acceptance
-requirements, not completed work. The first coordinated state slice is followed
-by separate physical-authority and worker slices; it must not be mistaken for
-an implemented end-to-end cleanup protocol.
+Historical design proposal. Its records, transaction inventory and failure
+cases document constraints to consult while implementing the active milestones
+above. Unchecked items in the historical sections do not schedule new work.
 
 ### Fixed contract and first-slice boundary
 

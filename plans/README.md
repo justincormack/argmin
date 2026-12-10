@@ -81,7 +81,7 @@ documents.
 
 | Status | Plan | Next bounded slice | Dependency or note |
 | --- | --- | --- | --- |
-| Active | [Durable generation cleanup ownership](durable-generation-cleanup-ownership.md) | Stream generation reservation and session creation now share one command. Next integrate retained owner/window state with replica/replay/export canaries. | Six ignored regressions remain unresolved. No added ordinary PUT/segment commit is the target; remote grants and finite bounds remain open. |
+| Active | [Durable generation cleanup ownership](durable-generation-cleanup-ownership.md) | Start with the production fence for prepared UploadPart and streamed PUT writes after abort. Cover combinations with bounded models and property tests. | Enable the six original regressions in slices. Keep full distributed tests for a few real handoffs and recovery paths. Track completion cleanup and ordinary PUT/segment commit cost. |
 | Active | [Multihost follow-up](multihost-followup-plan.md) | Reconcile the plan with landed replacement/capability work, then define the remaining release gate. | Keep outage and rejoin evidence authoritative. |
 | Active | [Bounded model checking](bounded-model-checking-plan.md) | Model the selected cleanup ownership protocol and its restart/transport interleavings. | Companion to production fixes. |
 | Active | [Background worker throttling](background-worker-throttling-plan.md) | Bound node/prefix/file work within one PG and expose worker metrics. | Required input to capacity policy. |
