@@ -247,7 +247,7 @@ fn primary_move_and_return(part: bool) {
                         payload_crc64: 0,
                     },
                     Some(&expected),
-                    AdmittedRouteEffectFence::unbounded(ClusterEpoch::INITIAL),
+                    crate::tests::stream_preparation_fence(ClusterEpoch::INITIAL),
                     PayloadPlacementInput::from_server_config(&configs[primary]),
                 )
                 .expect_err(&format!(
@@ -331,7 +331,7 @@ fn primary_move_and_return(part: bool) {
                     payload_crc64: 0,
                 },
                 Some(&expected),
-                AdmittedRouteEffectFence::unbounded(ClusterEpoch::INITIAL),
+                crate::tests::stream_preparation_fence(ClusterEpoch::INITIAL),
                 PayloadPlacementInput::from_server_config(&configs[primary]),
             )
             .unwrap();

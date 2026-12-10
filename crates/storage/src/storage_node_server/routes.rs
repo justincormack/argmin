@@ -1884,10 +1884,10 @@ impl StorageNodeActivePrimaryObjectRoute<'_> {
         &self,
         request: &PrepareStreamUploadSegmentAppendReq,
         expected_append_state: Option<&crate::ExpectedStreamAppendState>,
-        effect_fence: AdmittedRouteEffectFence,
+        publication_fence: AdmittedRouteEffectFence,
     ) -> Result<(StreamUploadTarget, StreamUploadSegmentRecord), StorageNodeObjectRouteError> {
         self.route.require_valid_now()?;
-        let effect_fence = self.route.fence.intersect_effect_fence(effect_fence)
+        let allocation_fence = self.route.fence.intersect_effect_fence(publication_fence)
             .map_err(ObjectPgActionError::Store)
             .map_err(StorageNodeObjectRouteError::Object)?;
         let placement = crate::node_runtime::payload_placement::PayloadPlacementInput::from_server_config(
@@ -1897,9 +1897,8 @@ impl StorageNodeActivePrimaryObjectRoute<'_> {
             self.route.handler.config.node_id,
             Arc::clone(&self.route.handler.node),
         );
-        let (target, segment) =
-            ObjectMutationMetadataNodeClient::open_stream_upload_session_metadata_route(
-                &local_client,
+        local_client
+            .stream_upload_session_metadata_route(
                 self.route.fence.cluster_epoch,
                 self.route.pg_id,
                 self.route.bucket,
@@ -1907,15 +1906,15 @@ impl StorageNodeActivePrimaryObjectRoute<'_> {
                 &request.session_id,
             )
             .and_then(|route| {
-                route.prepare_segment_append_with_expected_append_state(
+                route.prepare_stream_segment_append(
                     request,
                     expected_append_state,
-                    effect_fence,
+                    allocation_fence,
+                    publication_fence,
                     placement,
                 )
             })
-            .map_err(StorageNodeObjectRouteError::Object)?;
-        Ok((target, segment))
+            .map_err(StorageNodeObjectRouteError::Object)
     }
 
     fn require_create_multipart_upload_subject(

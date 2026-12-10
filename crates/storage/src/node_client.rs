@@ -670,18 +670,23 @@ fn allocate_stream_segment_for_preparation(
     pg: &PgStore,
     segment: &StreamUploadSegmentRecord,
     node_id: NodeId,
-    effect_fence: AdmittedRouteEffectFence,
+    allocation_fence: AdmittedRouteEffectFence,
+    publication_fence: AdmittedRouteEffectFence,
 ) -> Result<(), ObjectPgActionError> {
-    pg.allocate_stream_segment_vid_for_admitted_append(segment, node_id, effect_fence)
-        .map_err(|error| match error {
-            MetadataError::RouteEffectRejected { source } => ObjectPgActionError::Store(source),
-            error => ObjectPgActionError::Metadata(error),
-        })?
-        .map(|_| ())
-        .ok_or_else(|| ObjectPgActionError::InvalidRequest {
-            reason: "stream preparation requires the next segment and an unconsumed local slot"
-                .into(),
-        })
+    pg.allocate_stream_segment_vid_for_admitted_append(
+        segment,
+        node_id,
+        allocation_fence,
+        publication_fence,
+    )
+    .map_err(|error| match error {
+        MetadataError::RouteEffectRejected { source } => ObjectPgActionError::Store(source),
+        error => ObjectPgActionError::Metadata(error),
+    })?
+    .map(|_| ())
+    .ok_or_else(|| ObjectPgActionError::InvalidRequest {
+        reason: "stream preparation requires the next segment and an unconsumed local slot".into(),
+    })
 }
 
 fn validate_stream_put_finalize_session(

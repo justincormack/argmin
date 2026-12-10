@@ -212,6 +212,40 @@ and test matrices are superseded by this section.
   regressions explicitly still reproduced three late shard files and zero
   durable acknowledgements in each case.
 
+### Keep the publication cutoff across remote preparation
+
+- The issuer gates allocation with its local route intersected with the
+  delegated fence. The durable record carries the coordinator's publication
+  cutoff, which also bounds file writes and acknowledgement registration. A
+  shorter issuer route can end allocation while another participant still
+  accepts the original grant.
+- A slot issued by the preceding implementation may carry the earlier issuer
+  cutoff or have no cutoff. Cleanup that uses elapsed time must establish a
+  publication bound that covers the delegated grant, including for any such
+  slot it can read.
+- The Unix preparation fixture exercises a shorter issuer route and checks the
+  cutoff persisted on successful issuance. The bounded prepared-slot model
+  explores one issuance, two independent physical effects, abort, and one
+  issuer restart on a shared discrete clock. It checks that abort completion
+  requires confirmed deletion at both participants and that late delivery is
+  excluded by revocation or expiration of the publication grant. The model
+  assumes guarded closure at a participant. Production still needs to implement
+  that closure and carry the issued slot through abort. The existing fanout
+  model separately covers clock skew during cutoff-based cleanup.
+- The prepare RPC requires a delegated deadline even when the issuer's own
+  route is bounded. The Unix fixture sends an authenticated request with no
+  deadline, checks that rejection leaves the cursor and cutoff untouched, and
+  verifies that a bounded retry can still issue the original VID. The request
+  succeeded before the check was added. All 39 focused tests pass with it.
+- The foreground abort uses an apply wrapper that also acknowledges accepted
+  commands with pending terminal work. The prepared-slot path needs to keep
+  the abort pending through recovery and wait for confirmation of both physical
+  effects before reporting cleanup complete.
+- Formatting and strict Clippy passed. Full Nextest passed 9,342 tests with six
+  skips in 241.224 seconds. Both original prepared-write regressions reproduced
+  three late shard files in each case when run explicitly before the
+  missing-deadline check.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

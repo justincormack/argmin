@@ -80,9 +80,12 @@ impl PgStore {
         &self,
         segment: &StreamUploadSegmentRecord,
         node_id: NodeId,
-        effect_fence: AdmittedRouteEffectFence,
+        allocation_fence: AdmittedRouteEffectFence,
+        publication_fence: AdmittedRouteEffectFence,
     ) -> Result<Option<GenerationId>, MetadataError> {
-        if segment.placement_cluster_epoch != effect_fence.cluster_epoch() {
+        if segment.placement_cluster_epoch != allocation_fence.cluster_epoch()
+            || segment.placement_cluster_epoch != publication_fence.cluster_epoch()
+        {
             return Err(MetadataError::RouteEffectRejected {
                 source: StoreError::RouteCapabilitySubjectMismatch {
                     operation: "record stream segment preparation",
@@ -92,7 +95,9 @@ impl PgStore {
         let session_id = &segment.session_id;
         let placement = StreamSegmentPlacement {
             segment,
-            authority_valid_until_ms: effect_fence
+            // The issuer's route can expire before the coordinator's grant
+            // does at the data participants. Persist the delegated upper bound.
+            authority_valid_until_ms: publication_fence
                 .deadline()
                 .map(|deadline| deadline.authority_valid_until_ms()),
         };
@@ -140,8 +145,8 @@ impl PgStore {
                             {
                                 hook(!store.conn.is_autocommit());
                             }
-                            effect_fence
-                                .require_valid_for(effect_fence.cluster_epoch())
+                            allocation_fence
+                                .require_valid_for(segment.placement_cluster_epoch)
                                 .map_err(|source| MetadataError::RouteEffectRejected { source })
                         },
                     )
@@ -388,6 +393,22 @@ mod tests {
     };
     use crate::{BucketName, CreateStreamUploadReq, ObjectKey, StreamUploadTarget};
 
+    impl PgStore {
+        fn test_allocate_stream_segment_vid_for_admitted_append(
+            &self,
+            segment: &StreamUploadSegmentRecord,
+            node_id: NodeId,
+            effect_fence: AdmittedRouteEffectFence,
+        ) -> Result<Option<GenerationId>, MetadataError> {
+            self.allocate_stream_segment_vid_for_admitted_append(
+                segment,
+                node_id,
+                effect_fence,
+                effect_fence,
+            )
+        }
+    }
+
     fn session(store: &PgStore, hex: &str) -> SessionId {
         let session_id = SessionId::try_from(hex.repeat(16)).unwrap();
         store
@@ -498,7 +519,7 @@ mod tests {
         // Correct VID/index without a consumed local cursor is not preparation.
         reject(&command);
         let allocate = |index, vid| {
-            store.allocate_stream_segment_vid_for_admitted_append(
+            store.test_allocate_stream_segment_vid_for_admitted_append(
                 &prepared_segment(&first, index, vid),
                 NodeId::new(0),
                 AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
@@ -706,7 +727,7 @@ mod tests {
                 control.set(4_500);
             },
             || {
-                store.allocate_stream_segment_vid_for_admitted_append(
+                store.test_allocate_stream_segment_vid_for_admitted_append(
                     &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::bounded(crate::ClusterEpoch::INITIAL, 5_000, 4_000),
@@ -736,7 +757,7 @@ mod tests {
         assert_eq!(store.get_stream_upload(&id).unwrap(), before);
         assert_eq!(
             store
-                .allocate_stream_segment_vid_for_admitted_append(
+                .test_allocate_stream_segment_vid_for_admitted_append(
                     &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::bounded(crate::ClusterEpoch::INITIAL, 8_000, 7_000),
@@ -775,7 +796,7 @@ mod tests {
             .try_insert_pending_metadata_command_slot(0, &abort, Some(&before.bucket))
             .unwrap();
         let allocate = |session_id| {
-            store.allocate_stream_segment_vid_for_admitted_append(
+            store.test_allocate_stream_segment_vid_for_admitted_append(
                 &prepared_segment(session_id, 0, 1),
                 NodeId::new(0),
                 AdmittedRouteEffectFence::unbounded(epoch),
@@ -821,7 +842,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .allocate_stream_segment_vid_for_admitted_append(
+                .test_allocate_stream_segment_vid_for_admitted_append(
                     &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
@@ -857,7 +878,7 @@ mod tests {
         store.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert_eq!(
             store
-                .allocate_stream_segment_vid_for_admitted_append(
+                .test_allocate_stream_segment_vid_for_admitted_append(
                     &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),
@@ -893,7 +914,7 @@ mod tests {
                 ).unwrap();
             }
             let allocate = || {
-                store.allocate_stream_segment_vid_for_admitted_append(
+                store.test_allocate_stream_segment_vid_for_admitted_append(
                     &prepared_segment(&id, 0, 1),
                     NodeId::new(0),
                     AdmittedRouteEffectFence::unbounded(crate::ClusterEpoch::INITIAL),

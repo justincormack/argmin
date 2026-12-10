@@ -259,7 +259,7 @@ fn allocation_lifetime_matrix(remote: bool) {
                     payload_crc64: 0,
                 },
                 Some(&expected),
-                AdmittedRouteEffectFence::unbounded(config.cluster_epoch),
+                crate::tests::stream_preparation_fence(config.cluster_epoch),
                 placement,
             )
         };
@@ -303,7 +303,7 @@ fn allocation_lifetime_matrix(remote: bool) {
                         payload_crc64: 0,
                     },
                     Some(&expected),
-                    AdmittedRouteEffectFence::unbounded(config.cluster_epoch),
+                    crate::tests::stream_preparation_fence(config.cluster_epoch),
                     placement,
                 )
                 .unwrap_err(),
@@ -372,7 +372,7 @@ fn allocation_lifetime_matrix(remote: bool) {
                     payload_crc64: 0,
                 },
                 Some(&fresh_expected),
-                AdmittedRouteEffectFence::unbounded(config.cluster_epoch),
+                crate::tests::stream_preparation_fence(config.cluster_epoch),
                 placement,
             )
             .unwrap();

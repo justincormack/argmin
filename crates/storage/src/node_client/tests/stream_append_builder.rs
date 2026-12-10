@@ -241,7 +241,7 @@ fn stream_append_primary_builder_is_read_only_and_checks_durable_subject() {
                         payload_crc64: segment.payload_crc64,
                     },
                     Some(&expected),
-                    fence,
+                    crate::tests::stream_preparation_fence(config.cluster_epoch),
                     PayloadPlacementInput::from_server_config(&config),
                 )
                 .unwrap();

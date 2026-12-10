@@ -14,14 +14,9 @@ fn unix_stream_preparation_rechecks_captured_deadline_inside_sql_write_transacti
 }
 
 fn preparation_deadline_matrix(run_remote: bool) {
-    for (remote, server_first, absent_client) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, true, true),
-    ]
-    .into_iter()
-    .filter(|(remote, _, _)| *remote == run_remote)
+    for (remote, server_first) in [(false, false), (true, false), (true, true)]
+        .into_iter()
+        .filter(|(remote, _)| *remote == run_remote)
     {
         for part in [false, true] {
             let time = crate::clock::test_time_override_guard(1_000);
@@ -71,17 +66,21 @@ fn preparation_deadline_matrix(run_remote: bool) {
                     pg.list_all_stream_uploads().unwrap(),
                     pg.list_stream_segments(&fixture.request.session_id)
                         .unwrap(),
+                    pg.test_stream_segment_preparation_cutoff(&fixture.request.session_id),
                 )
             };
             let before = observe();
-            let fence = if absent_client {
-                AdmittedRouteEffectFence::unbounded(config.cluster_epoch)
-            } else {
-                AdmittedRouteEffectFence::bounded(
-                    config.cluster_epoch,
-                    if server_first { 10_000 } else { 5_000 },
-                    if server_first { 9_000 } else { 4_000 },
-                )
+            let fence = AdmittedRouteEffectFence::bounded(
+                config.cluster_epoch,
+                if server_first { 10_000 } else { 5_000 },
+                if server_first { 9_000 } else { 4_000 },
+            );
+            let request = PrepareStreamUploadSegmentAppendReq {
+                session_id: fixture.request.session_id.clone(),
+                segment_index: 0,
+                size: 1,
+                segment_crc64: 0,
+                payload_crc64: 0,
             };
             let mut renewed = config.clone();
             renewed.route_map_validity = RouteMapValidity::until_ms(20_000).unwrap();
@@ -93,6 +92,9 @@ fn preparation_deadline_matrix(run_remote: bool) {
                 let ran = Arc::clone(&hook_ran);
                 Some(thread::spawn(move || {
                     let time = crate::clock::test_time_override_guard(1_000);
+                    if server_first {
+                        server.accept_one().unwrap();
+                    }
                     // The scoped Unix client loads the target session before
                     // sending each preparation request. Do not spend the
                     // one-shot allocation hook on that preliminary frame.
@@ -125,6 +127,34 @@ fn preparation_deadline_matrix(run_remote: bool) {
                 config.cluster_epoch,
                 config.socket_path.clone(),
             );
+            if server_first {
+                let error = unix
+                    .rpc_request(
+                        StorageRpcMessageKind::ObjectStreamSegmentAppendPrepare,
+                        crate::storage_rpc::encode_stream_segment_append_prepare_request(
+                            &StorageRpcStreamSegmentAppendPrepareRequest {
+                                object: crate::storage_rpc::StorageRpcObjectRequest {
+                                    node_id: config.node_id,
+                                    cluster_epoch: config.cluster_epoch,
+                                    pg_id: PgId::new(0),
+                                    bucket: fixture.request.bucket.clone(),
+                                    key: fixture.request.key.clone(),
+                                },
+                                request: request.clone(),
+                                expected_append_state: Some(expected.clone()),
+                                effect_deadline: None,
+                            },
+                        ),
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, StoreError::StorageRpc {
+                        failure: StorageRpcErrorCode::PayloadDecode, detail, ..
+                    } if detail.as_str().contains("requires a delegated effect deadline")),
+                    "{error:?}"
+                );
+                assert_eq!(observe(), before, "missing deadline consumed the VID");
+            }
             let local = LocalStorageNodeClient::new(config.node_id, Arc::clone(&node));
             let client: &dyn ObjectMutationMetadataNodeClient = if remote { &unix } else { &local };
             let route = client
@@ -138,22 +168,14 @@ fn preparation_deadline_matrix(run_remote: bool) {
                 .unwrap();
             let prepare = |fence| {
                 route.prepare_segment_append_with_expected_append_state(
-                    &PrepareStreamUploadSegmentAppendReq {
-                        session_id: fixture.request.session_id.clone(),
-                        segment_index: 0,
-                        size: 1,
-                        segment_crc64: 0,
-                        payload_crc64: 0,
-                    },
+                    &request,
                     Some(&expected),
                     fence,
                     PayloadPlacementInput::from_server_config(&config),
                 )
             };
             let error = if remote {
-                prepare(fence).expect_err(&format!(
-                    "remote part={part} server_first={server_first} absent_client={absent_client}"
-                ))
+                prepare(fence).expect_err(&format!("remote part={part} server_first={server_first}"))
             } else {
                 let control = time.control();
                 let ran = Arc::clone(&hook_ran);
@@ -188,32 +210,37 @@ fn preparation_deadline_matrix(run_remote: bool) {
                         valid_until_ms: 5_000, now_ms: 4_500, ..
                     }))
                 },
-                "remote={remote} part={part} server_first={server_first} absent_client={absent_client}: {error:?}"
+                "remote={remote} part={part} server_first={server_first}: {error:?}"
             );
             assert_eq!(
                 observe(),
                 before,
                 "expired preparation changed durable state"
             );
-            // Same request and unchanged slot, with genuinely fresh admission.
-            let (_, segment) = prepare(AdmittedRouteEffectFence::bounded(
+            // The remote issuer may allocate only under its shorter local
+            // route, while the caller sends the original grant to data nodes.
+            let publication_fence = AdmittedRouteEffectFence::bounded(
                 config.cluster_epoch,
-                20_000,
-                19_000,
-            ))
-            .unwrap();
+                30_000,
+                29_000,
+            );
+            let (_, segment) = prepare(publication_fence).unwrap();
             assert_eq!(segment.segment_vid, GenerationId::MIN);
             if let Some(serving) = serving {
                 serving.join().unwrap();
             }
+            let pg = node.get_pg(0).unwrap();
             assert_eq!(
-                node.get_pg(0)
-                    .unwrap()
-                    .get_stream_upload(&fixture.request.session_id)
+                pg.get_stream_upload(&fixture.request.session_id)
                     .unwrap()
                     .next_segment_vid
                     .get(),
                 2
+            );
+            assert_eq!(
+                pg.test_stream_segment_preparation_cutoff(&fixture.request.session_id),
+                Some(30_000),
+                "the local allocation route cannot shorten durable publication evidence"
             );
         }
     }

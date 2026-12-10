@@ -39,6 +39,20 @@ pub(super) fn object_key(key: impl Into<String>) -> ObjectKey {
     ObjectKey::try_from(key.into()).expect("storage tests must use valid object keys")
 }
 
+pub(super) fn stream_preparation_fence(
+    epoch: crate::ClusterEpoch,
+) -> crate::types::AdmittedRouteEffectFence {
+    const TEST_AUTHORITY_MS: u64 = 60_000;
+    let monotonic_now = crate::clock::monotonic_time_millis();
+    let wall_now = crate::clock::current_time_millis();
+    crate::types::AdmittedRouteEffectFence::bounded(
+        epoch,
+        wall_now + TEST_AUTHORITY_MS,
+        monotonic_now + TEST_AUTHORITY_MS
+            - crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS,
+    )
+}
+
 /// Canonical encrypted state for metadata-only fixtures.
 ///
 /// The wrapped key material is intentionally synthetic and cannot be used to read payload.

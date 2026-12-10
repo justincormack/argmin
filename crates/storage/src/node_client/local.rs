@@ -222,7 +222,7 @@ struct LocalStreamUploadCreationMetadataRoute<'a> {
     key: ObjectKey,
 }
 
-struct LocalStreamUploadSessionMetadataRoute<'a> {
+pub(in crate::node_runtime) struct LocalStreamUploadSessionMetadataRoute<'a> {
     client: &'a LocalStorageNodeClient,
     route_cluster_epoch: ClusterEpoch,
     pg_id: ObjectMetadataPgId,
@@ -329,13 +329,21 @@ impl LocalStorageNodeClient {
 }
 
 impl LocalStreamUploadSessionMetadataRoute<'_> {
-    fn prepare_stream_segment_append_inner(
+    pub(in crate::node_runtime) fn prepare_stream_segment_append(
         &self,
         request: &PrepareStreamUploadSegmentAppendReq,
         expected_append_state: Option<&crate::ExpectedStreamAppendState>,
-        effect_fence: AdmittedRouteEffectFence,
+        allocation_fence: AdmittedRouteEffectFence,
+        publication_fence: AdmittedRouteEffectFence,
         placement: PayloadPlacementInput<'_>,
     ) -> Result<(StreamUploadTarget, StreamUploadSegmentRecord), ObjectPgActionError> {
+        allocation_fence.require_valid_for(self.route_cluster_epoch)?;
+        if request.session_id != self.session_id {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "prepare stream segment append",
+            }
+            .into());
+        }
         request.validate_extent()?;
         let (bucket, key) = (&self.bucket, &self.key);
         let pg = self.client.storage_node.get_pg(self.pg_id.get())?;
@@ -431,13 +439,13 @@ impl LocalStreamUploadSessionMetadataRoute<'_> {
         };
         let ec = self.client.storage_node.default_ec_shape();
         placement.require_segment_placement(
-            effect_fence.cluster_epoch(),
+            allocation_fence.cluster_epoch(),
             data_pg_id,
             ec,
             &segment_okh,
             session.next_segment_vid,
         )?;
-        effect_fence.require_valid_for(effect_fence.cluster_epoch())?;
+        allocation_fence.require_valid_for(self.route_cluster_epoch)?;
         let segment_record = StreamUploadSegmentRecord {
             session_id: request.session_id.clone(),
             segment_index: request.segment_index,
@@ -447,7 +455,7 @@ impl LocalStreamUploadSessionMetadataRoute<'_> {
             segment_okh,
             segment_vid: session.next_segment_vid,
             data_pg_id,
-            placement_cluster_epoch: effect_fence.cluster_epoch(),
+            placement_cluster_epoch: allocation_fence.cluster_epoch(),
             ec_k: ec.k,
             ec_m: ec.m,
             shard_integrity: None,
@@ -456,13 +464,39 @@ impl LocalStreamUploadSessionMetadataRoute<'_> {
             &pg,
             &segment_record,
             self.client.node_id,
-            effect_fence,
+            allocation_fence,
+            publication_fence,
         )?;
         Ok((session.target, segment_record))
     }
 }
 
 impl LocalStorageNodeClient {
+    pub(in crate::node_runtime) fn stream_upload_session_metadata_route(
+        &self,
+        route_cluster_epoch: ClusterEpoch,
+        pg_id: ObjectMetadataPgId,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        session_id: &SessionId,
+    ) -> Result<LocalStreamUploadSessionMetadataRoute<'_>, ObjectPgActionError> {
+        if self.storage_node.object_metadata_pg_for(bucket, key) != pg_id {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "open stream upload session metadata route",
+            }
+            .into());
+        }
+        self.storage_node.require_open_pg(pg_id.get())?;
+        Ok(LocalStreamUploadSessionMetadataRoute {
+            client: self,
+            route_cluster_epoch,
+            pg_id,
+            bucket: bucket.clone(),
+            key: key.clone(),
+            session_id: session_id.clone(),
+        })
+    }
+
     fn next_metadata_command_id_from_locked_pg(
         &self,
         pg_id: PgId,
@@ -4139,16 +4173,10 @@ impl StreamUploadSessionMetadataRoute for LocalStreamUploadSessionMetadataRoute<
         effect_fence: AdmittedRouteEffectFence,
         placement: PayloadPlacementInput<'_>,
     ) -> Result<(StreamUploadTarget, StreamUploadSegmentRecord), ObjectPgActionError> {
-        effect_fence.require_valid_for(self.route_cluster_epoch)?;
-        if request.session_id != self.session_id {
-            return Err(StoreError::RouteCapabilitySubjectMismatch {
-                operation: "prepare stream segment append",
-            }
-            .into());
-        }
-        self.prepare_stream_segment_append_inner(
+        self.prepare_stream_segment_append(
             request,
             expected_append_state,
+            effect_fence,
             effect_fence,
             placement,
         )
@@ -4862,21 +4890,13 @@ impl ObjectMutationMetadataNodeClient for LocalStorageNodeClient {
         key: &ObjectKey,
         session_id: &SessionId,
     ) -> Result<Box<dyn StreamUploadSessionMetadataRoute + '_>, ObjectPgActionError> {
-        if self.storage_node.object_metadata_pg_for(bucket, key) != pg_id {
-            return Err(StoreError::RouteCapabilitySubjectMismatch {
-                operation: "open stream upload session metadata route",
-            }
-            .into());
-        }
-        self.storage_node.require_open_pg(pg_id.get())?;
-        Ok(Box::new(LocalStreamUploadSessionMetadataRoute {
-            client: self,
+        Ok(Box::new(self.stream_upload_session_metadata_route(
             route_cluster_epoch,
             pg_id,
-            bucket: bucket.clone(),
-            key: key.clone(),
-            session_id: session_id.clone(),
-        }))
+            bucket,
+            key,
+            session_id,
+        )?))
     }
 
     fn open_stream_put_finalization_metadata_route(

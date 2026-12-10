@@ -4982,8 +4982,18 @@ impl StorageNodeConnectionHandler {
             Ok(route) => route,
             Err(error) => return encode_storage_rpc_error_response(&error),
         };
-        let effect_fence =
-            admitted_route_effect_fence(request.object.cluster_epoch, request.effect_deadline);
+        let Some(deadline) = request.effect_deadline else {
+            return encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+                code: StorageRpcErrorCode::PayloadDecode,
+                message: "stream segment append prepare requires a delegated effect deadline"
+                    .into(),
+            });
+        };
+        let effect_fence = AdmittedRouteEffectFence::bind_portable(
+            request.object.cluster_epoch,
+            deadline.authority_valid_until_ms,
+            deadline.portable_wall_valid_until_ms,
+        );
         let outcome = match route.prepare_stream_segment_append(
             &request.request,
             request.expected_append_state.as_ref(),

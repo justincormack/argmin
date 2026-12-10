@@ -24,6 +24,7 @@ mod introduction;
 mod issuer;
 mod lookahead;
 mod preinstall;
+mod prepared_stream;
 mod publication;
 mod renewal;
 mod replacement;

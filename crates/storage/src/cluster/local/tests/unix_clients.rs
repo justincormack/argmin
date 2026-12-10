@@ -5377,7 +5377,7 @@ fn frontend_unix_object_mutation_stream_append_reads_route_to_storage_node() {
         .prepare_segment_append_with_expected_append_state(
             &append,
             None,
-            AdmittedRouteEffectFence::unbounded(ClusterEpoch::INITIAL),
+            crate::tests::stream_preparation_fence(ClusterEpoch::INITIAL),
             PayloadPlacementInput::from_local_map(&map),
         )
         .unwrap_err();
@@ -5398,7 +5398,7 @@ fn frontend_unix_object_mutation_stream_append_reads_route_to_storage_node() {
                 session: loaded.clone(),
                 generation_id: GenerationId::new(1).unwrap(),
             }),
-            AdmittedRouteEffectFence::unbounded(ClusterEpoch::INITIAL),
+            crate::tests::stream_preparation_fence(ClusterEpoch::INITIAL),
             PayloadPlacementInput::from_local_map(&map),
         )
         .unwrap();

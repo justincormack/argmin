@@ -2658,6 +2658,9 @@ fn unix_stream_metadata_rejects_wrong_object_pg_before_node_access() {
         segment_crc64: 99,
         payload_crc64: 99,
     };
+    // Send the portable deadline using the same wall clock as the server.
+    drop(_time);
+    let publication_fence = crate::tests::stream_preparation_fence(ClusterEpoch::INITIAL);
     let (target, _) = correct_stream_session_route
         .prepare_segment_append_with_expected_append_state(
             &append,
@@ -2665,7 +2668,7 @@ fn unix_stream_metadata_rejects_wrong_object_pg_before_node_access() {
                 session: session.clone(),
                 generation_id: snapshot.generation_id,
             }),
-            effect_fence,
+            publication_fence,
             PayloadPlacementInput::from_server_config(&config),
         )
         .unwrap();
@@ -2689,7 +2692,12 @@ fn unix_stream_metadata_rejects_wrong_object_pg_before_node_access() {
         object: client.object_request(wrong_pg.pg_id(), &bucket, &key),
         request: append,
         expected_append_state: None,
-        effect_deadline: None,
+        effect_deadline: publication_fence.deadline().map(|deadline| {
+            crate::storage_rpc::StorageRpcAdmittedRouteEffectDeadline {
+                authority_valid_until_ms: deadline.authority_valid_until_ms(),
+                portable_wall_valid_until_ms: deadline.portable_wall_valid_until_ms(),
+            }
+        }),
     };
     let wrong_append_error = client
         .rpc_request(
@@ -2705,6 +2713,7 @@ fn unix_stream_metadata_rejects_wrong_object_pg_before_node_access() {
         }
     ));
 
+    let _time = crate::clock::test_time_override_guard(1_000);
     let part_snapshot = correct_part_finalization_route.load_snapshot().unwrap();
     assert_eq!(part_snapshot.auth_snapshot.upload.upload_id, upload_id);
     assert_eq!(

@@ -155,7 +155,12 @@ fn preparation_rejects_before_allocation(remote: bool, checks: PreparationChecks
     let placement = PayloadPlacementInput::from_server_config(&config);
     let local = LocalStorageNodeClient::new(config.node_id, node.clone());
     let pg_id = ObjectMetadataPgId::new_for_test(PgId::new(0));
-    let fence = AdmittedRouteEffectFence::unbounded(config.cluster_epoch);
+    let fence = crate::tests::stream_preparation_fence(config.cluster_epoch);
+    let deadline = fence.deadline().unwrap();
+    let effect_deadline = Some(StorageRpcAdmittedRouteEffectDeadline {
+        authority_valid_until_ms: deadline.authority_valid_until_ms(),
+        portable_wall_valid_until_ms: deadline.portable_wall_valid_until_ms(),
+    });
     for (session_id, expected) in &sessions {
         let route = local
             .open_stream_upload_session_metadata_route(
@@ -284,7 +289,7 @@ fn preparation_rejects_before_allocation(remote: bool, checks: PreparationChecks
                     object: client.object_request(pg_id.pg_id(), &bucket, &key),
                     request: request.clone(),
                     expected_append_state: Some(expected.clone()),
-                    effect_deadline: None,
+                    effect_deadline,
                 };
                 let error = client
                     .rpc_request(
@@ -340,7 +345,7 @@ fn preparation_rejects_before_allocation(remote: bool, checks: PreparationChecks
                     object: client.object_request(pg_id.pg_id(), &bucket, &key),
                     request,
                     expected_append_state: Some(expected.clone()),
-                    effect_deadline: None,
+                    effect_deadline,
                 };
                 let error = client
                     .rpc_request(
@@ -627,7 +632,7 @@ fn unix_stream_preparation_binds_returned_placement_to_captured_inputs() {
         let result = route.prepare_segment_append_with_expected_append_state(
             &request,
             Some(&expected),
-            AdmittedRouteEffectFence::unbounded(config.cluster_epoch),
+            crate::tests::stream_preparation_fence(config.cluster_epoch),
             PayloadPlacementInput::from_server_config(&config),
         );
         if case == 0 {
