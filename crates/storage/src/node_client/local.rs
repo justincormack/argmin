@@ -4497,7 +4497,13 @@ impl MultipartCompletionMutationMetadataRoute
 impl MultipartAbortMutationMetadataRoute for LocalMultipartAbortMutationMetadataRoute<'_> {
     fn load_cleanup(&self) -> Result<Option<AbortMultipartUploadCleanup>, ObjectPgActionError> {
         let pg = self.client.storage_node.get_pg(self.pg_id.get())?;
-        Ok(pg.prepare_abort_multipart_upload_cleanup(&self.bucket, &self.key, &self.upload_id)?)
+        self.client.load_abort_multipart_cleanup(
+            &pg,
+            &self.bucket,
+            &self.key,
+            &self.upload_id,
+            None,
+        )
     }
 
     fn build_abort_multipart_upload_command(
@@ -4519,8 +4525,13 @@ impl MultipartAbortMutationMetadataRoute for LocalMultipartAbortMutationMetadata
             "build abort multipart upload command",
         )?;
         let pg = self.client.storage_node.get_pg(self.pg_id.get())?;
-        let cleanup =
-            pg.prepare_abort_multipart_upload_cleanup(&self.bucket, &self.key, &self.upload_id)?;
+        let cleanup = self.client.load_abort_multipart_cleanup(
+            &pg,
+            &self.bucket,
+            &self.key,
+            &self.upload_id,
+            request.expected_cleanup,
+        )?;
         if cleanup.as_ref() != request.expected_cleanup {
             return Err(ObjectPgActionError::StaleObjectReadSubject);
         }
@@ -4566,6 +4577,13 @@ impl MultipartAbortMutationMetadataRoute for LocalMultipartAbortMutationMetadata
         let pg = self.client.storage_node.get_pg(self.pg_id.get())?;
         let cleanup =
             pg.prepare_authorized_abort_multipart_upload_cleanup(request.authorized_upload)?;
+        let cleanup = self.client.augment_abort_multipart_cleanup(
+            &pg,
+            &self.bucket,
+            &self.key,
+            cleanup,
+            request.expected_cleanup,
+        )?;
         if cleanup.as_ref() != request.expected_cleanup {
             return Err(ObjectPgActionError::StaleObjectReadSubject);
         }
@@ -5380,6 +5398,71 @@ impl ObjectMutationScanMetadataRoute for LocalObjectMutationScanMetadataRoute<'_
 }
 
 impl LocalStorageNodeClient {
+    fn load_abort_multipart_cleanup(
+        &self,
+        pg: &PgStore,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        upload_id: &UploadId,
+        expected: Option<&AbortMultipartUploadCleanup>,
+    ) -> Result<Option<AbortMultipartUploadCleanup>, ObjectPgActionError> {
+        let cleanup = pg.prepare_abort_multipart_upload_cleanup(bucket, key, upload_id)?;
+        self.augment_abort_multipart_cleanup(pg, bucket, key, cleanup, expected)
+    }
+
+    fn augment_abort_multipart_cleanup(
+        &self,
+        pg: &PgStore,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        cleanup: Option<AbortMultipartUploadCleanup>,
+        expected: Option<&AbortMultipartUploadCleanup>,
+    ) -> Result<Option<AbortMultipartUploadCleanup>, ObjectPgActionError> {
+        let Some(mut cleanup) = cleanup else {
+            return Ok(None);
+        };
+        let locally_prepared = cleanup
+            .prepared_segments
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected_cutoffs = expected
+            .map(|snapshot| {
+                snapshot
+                    .prepared_segments
+                    .iter()
+                    .filter_map(|(id, preparation)| {
+                        preparation
+                            .authority_valid_until_ms
+                            .map(|cutoff| (id, cutoff))
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        for stream in &cleanup.stream_uploads {
+            if locally_prepared.contains(&stream.session_id) {
+                continue;
+            }
+            let cutoff = expected_cutoffs.get(&stream.session_id).copied();
+            let snapshot = self.load_stream_abort_payload_snapshot_from_pg(
+                pg,
+                bucket,
+                key,
+                &stream.session_id,
+                cutoff,
+            )?;
+            if let Some(preparation) = snapshot.preparation {
+                cleanup
+                    .prepared_segments
+                    .push((stream.session_id.clone(), preparation));
+            }
+        }
+        cleanup
+            .prepared_segments
+            .sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(Some(cleanup))
+    }
+
     fn load_multipart_upload(
         &self,
         pg_id: ObjectMetadataPgId,
@@ -5787,11 +5870,87 @@ impl LocalStorageNodeClient {
         session_id: &SessionId,
     ) -> Result<StreamAbortPayloadSnapshot, ObjectPgActionError> {
         let pg = self.storage_node.get_pg(pg_id.get())?;
+        self.load_stream_abort_payload_snapshot_from_pg(&pg, bucket, key, session_id, None)
+    }
+
+    fn load_stream_abort_payload_snapshot_from_pg(
+        &self,
+        pg: &PgStore,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        session_id: &SessionId,
+        conservative_cutoff: Option<u64>,
+    ) -> Result<StreamAbortPayloadSnapshot, ObjectPgActionError> {
         let session = pg.get_stream_upload(session_id)?;
         validate_stream_upload_session_bucket_key(&session, bucket, key)?;
+        let staged_segments = pg.list_stream_segments(session_id)?;
+        let mut preparation = pg.load_stream_segment_preparation(session_id)?;
+        if preparation.is_none()
+            && pg.load_stream_allocation_issuer(session_id)?
+                != pg.stream_allocation_issuer(self.node_id)?
+        {
+            // The former issuer may have granted the one outstanding VID
+            // without replicating its slot. After issuer fencing, no later
+            // grant can appear; cover its maximum possible deadline.
+            let segment_index = staged_segments
+                .last()
+                .map_or(Some(0), |segment| segment.segment_index.checked_add(1))
+                .ok_or_else(|| ObjectPgActionError::InvalidRequest {
+                    reason: "stream segment index exhausted".into(),
+                })?;
+            if segment_index < crate::payload_limits::MAX_STREAM_SEGMENTS {
+                let generation = pg.get_object_generation_reservation(bucket, key, session_id)?;
+                let topology = self.storage_node.pg_topology();
+                let data_pg_id = match &session.target {
+                    StreamUploadTarget::PutObject => topology
+                        .object_generation_segment_data_pg(bucket, key, generation, segment_index)
+                        .get(),
+                    StreamUploadTarget::UploadPart {
+                        upload_id,
+                        part_number,
+                    } => {
+                        let upload =
+                            load_in_progress_multipart_upload_from_pg(pg, bucket, key, upload_id)?;
+                        topology
+                            .object_generation_multipart_part_segment_data_pg(
+                                bucket,
+                                key,
+                                upload.object_generation_id,
+                                *part_number,
+                                segment_index,
+                            )
+                            .get()
+                    }
+                };
+                let cutoff = match conservative_cutoff {
+                    Some(cutoff) => cutoff,
+                    None => crate::clock::current_time_millis()
+                        .checked_add(crate::cluster::STREAM_SEGMENT_EFFECT_MAX_AGE_MS)
+                        .and_then(|value| {
+                            value.checked_add(
+                                crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS,
+                            )
+                        })
+                        .filter(|value| *value <= i64::MAX as u64)
+                        .ok_or_else(|| ObjectPgActionError::InvalidRequest {
+                            reason: "stream recovery cutoff exhausted".into(),
+                        })?,
+                };
+                let (allocation_epoch, allocation_ec) =
+                    pg.load_stream_allocation_origin(session_id)?;
+                preparation = Some(crate::types::StreamSegmentPreparation {
+                    segment_index,
+                    segment_vid: session.next_segment_vid,
+                    data_pg_id,
+                    placement_cluster_epoch: allocation_epoch,
+                    ec: allocation_ec,
+                    authority_valid_until_ms: Some(cutoff),
+                });
+            }
+        }
         Ok(StreamAbortPayloadSnapshot {
-            staged_segments: pg.list_stream_segments(session_id)?,
-            preparation: pg.load_stream_segment_preparation(session_id)?,
+            staged_segments,
+            preparation,
             published_segment_cutoff: pg.load_stream_published_segment_cutoff(session_id)?,
         })
     }

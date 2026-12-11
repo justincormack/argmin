@@ -20,6 +20,19 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Stream abort after allocation issuer replacement
+
+PG schema **17** records the creation epoch and EC shape with each stream
+allocation issuer. The epoch comes from the creation command envelope; the EC
+shape comes from the storage node's validated cluster configuration. A new
+primary uses that durable origin to revoke a possible unreplicated prepared
+segment before stream or whole-upload abort returns. Canonical state **13** and
+checkpoint **11** include the new columns. Applied metadata command **18** and
+storage RPC **39** are unchanged. Schema-16, canonical-12 and checkpoint-10
+remain immutable predecessor evidence. The
+[checkpoint-v11 specimen](../crates/storage/src/pg_store/testdata/checkpoint_v11_canonical_v13_pg_v17_sse_s3_v5.hex)
+pins the current writer and independent decoder.
+
 ## Whole-upload abort and Direct PUT sweep
 
 PG schema **16** adds `multipart_parts.published_segment_cutoff`. Finalizing a

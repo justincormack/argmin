@@ -125,6 +125,12 @@ fn assert_present(store: &PgStore, create: &CreateStreamUploadCommand) {
             .unwrap(),
         create.allocation_issuer
     );
+    assert_eq!(
+        store
+            .load_stream_allocation_origin(&create.session.session_id)
+            .unwrap(),
+        (ClusterEpoch::INITIAL, EcShape { k: 2, m: 1 }),
+    );
     let session = store.get_stream_upload(&create.session.session_id).unwrap();
     assert_eq!(StreamUploadCommandRecord::from(&session), create.session);
     assert_eq!(session.next_segment_vid, create.initial_next_segment_vid);
@@ -151,6 +157,45 @@ fn assert_present(store: &PgStore, create: &CreateStreamUploadCommand) {
             .max_metadata_command_log_index(ClusterEpoch::INITIAL)
             .unwrap(),
         1
+    );
+}
+
+#[test]
+fn stream_creation_retains_origin_epoch_and_ec_after_reopen() {
+    let dir = test_util::tempdir();
+    let epoch = ClusterEpoch::new(2).unwrap();
+    let ec = EcShape { k: 3, m: 2 };
+    let store =
+        PgStore::open_with_default_ec_shape_and_initial_cluster_epoch(dir.path(), 1, ec, epoch)
+            .unwrap();
+    let mut create = fixture(&store, false);
+    create.bucket_write_reservation.cluster_epoch = epoch;
+    let command = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(
+            epoch,
+            PgId::new(1),
+            MetadataCommandLogIndex::new(1).unwrap(),
+        ),
+        MetadataCommandPayload::CreateStreamUpload(Box::new(create.clone())),
+    );
+    store
+        .apply_metadata_command_and_record(0, &command)
+        .unwrap();
+    assert_eq!(
+        store
+            .load_stream_allocation_origin(&create.session.session_id)
+            .unwrap(),
+        (epoch, ec)
+    );
+    drop(store);
+    let reopened =
+        PgStore::open_with_default_ec_shape_and_initial_cluster_epoch(dir.path(), 1, ec, epoch)
+            .unwrap();
+    assert_eq!(
+        reopened
+            .load_stream_allocation_origin(&create.session.session_id)
+            .unwrap(),
+        (epoch, ec)
     );
 }
 

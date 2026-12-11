@@ -404,6 +404,37 @@ and test matrices are superseded by this section.
 - Primary replacement before abort and cleanup of omitted committed parts at
   multipart completion remain open.
 
+### Recover abort ownership after allocation issuer replacement
+
+- Stream creation now stores its command epoch and the storage node's EC shape
+  with the allocation issuer. This survives PG reopen and checkpoint transfer.
+  Active sessions retain the route for their next possible segment even when
+  that segment is absent from the replicated manifest.
+- If a successor has no local issued slot and the issuer lifetime has changed,
+  abort reconstructs the sole possible next segment from the replicated VID
+  cursor and manifest. It uses the stored origin and a conservative bound of
+  the current clock plus the maximum grant age and clock-skew budget. Pending
+  install and replica apply validate this obligation against the durable
+  session, while cleanup revokes the old grant before reporting success.
+- Streamed PUT and whole-upload abort regressions replace the object PG
+  primary after preparation and deliver the old write after abort. Both
+  require absent shard files and acknowledgements. A bounded model also
+  explores issuer replacement and delayed delivery.
+- At the 640-segment limit, the next index is a terminal lookahead that
+  allocation cannot issue. Replacement abort and route-history discovery
+  now omit that impossible preparation. Metadata-only regressions seed a
+  complete 5 GiB manifest through index 639 on every replica, replace the
+  issuer, and require streamed PUT and whole-upload abort to complete.
+- The format vector advances to PG schema 17, canonical state 13 and
+  checkpoint 11. Applied command 18 and storage RPC 39 remain unchanged.
+  A cross-epoch replacement with a retained historical route and concurrent
+  issuer shutdown still needs an integration regression.
+- Formatting, strict all-target and all-feature Clippy, and `git diff --check`
+  passed. Full workspace Nextest passed all 9,383 tests with zero skips in
+  243.789 seconds of test execution. The first full run exposed a direct SQL
+  digest-test fixture missing the new required allocation-origin columns;
+  the corrected fixture passed in the final run.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

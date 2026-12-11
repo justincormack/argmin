@@ -121,6 +121,16 @@ impl PgStore {
                                     },
                                 });
                             }
+                            let expected_origin = (
+                                segment.placement_cluster_epoch,
+                                EcShape { k: segment.ec_k, m: segment.ec_m },
+                            );
+                            if store.load_stream_allocation_origin(session_id)? != expected_origin {
+                                return Err(MetadataError::InvariantViolation {
+                                    context: "prepare stream allocation origin",
+                                    reason: "stream allocation placement differs from its creation route".into(),
+                                });
+                            }
                             // The cluster's pending drain is only a snapshot.
                             // Serialize this last check with pending installation
                             // so an abort can close allocation for its exact stream.
@@ -1058,15 +1068,16 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             kinds,
-            ["BEGIN", "SELECT", "SELECT", "UPDATE", "COMMIT"],
+            ["BEGIN", "SELECT", "SELECT", "SELECT", "UPDATE", "COMMIT"],
             "{observed:?}"
         );
         assert_eq!(observed[0], "BEGIN IMMEDIATE");
         assert!(
             observed[1].starts_with("SELECT allocation_issuer_node, allocation_issuer_lifetime")
         );
-        assert!(observed[2].contains("FROM metadata_command_pending_slot"));
-        assert!(observed[3].starts_with("UPDATE stream_uploads"));
+        assert!(observed[2].contains("allocation_epoch, allocation_ec_k, allocation_ec_m"));
+        assert!(observed[3].contains("FROM metadata_command_pending_slot"));
+        assert!(observed[4].starts_with("UPDATE stream_uploads"));
         assert!(store.conn.is_autocommit());
     }
 

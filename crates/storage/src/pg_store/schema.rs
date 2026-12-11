@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 16;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 17;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -331,6 +331,9 @@ CREATE TABLE stream_uploads (
     prepared_authority_valid_until_ms INTEGER CHECK (prepared_authority_valid_until_ms > 0),
     allocation_issuer_node INTEGER NOT NULL CHECK (allocation_issuer_node BETWEEN 0 AND 4294967295),
     allocation_issuer_lifetime BLOB NOT NULL CHECK (length(allocation_issuer_lifetime) = 16),
+    allocation_epoch INTEGER NOT NULL CHECK (allocation_epoch > 0),
+    allocation_ec_k INTEGER NOT NULL CHECK (allocation_ec_k BETWEEN 1 AND 255),
+    allocation_ec_m INTEGER NOT NULL CHECK (allocation_ec_m BETWEEN 0 AND 255),
     bucket_write_reservation_id TEXT,
     bucket_write_owner_token TEXT,
     bucket_write_cluster_epoch INTEGER,
@@ -340,6 +343,7 @@ CREATE TABLE stream_uploads (
     bucket_write_created_at INTEGER,
     bucket_write_lease_deadline INTEGER,
     bucket_write_target_context TEXT,
+    CHECK (allocation_ec_k + allocation_ec_m <= 256),
     CHECK (op_kind IN (0, 1)),
     CHECK (state IN (0, 1, 2, 3)),
     CHECK (
@@ -849,8 +853,8 @@ CREATE TABLE metadata_command_replica_state (
     applied_log_hash_encoding_version INTEGER NOT NULL DEFAULT 1 \
         CHECK (applied_log_hash_encoding_version = 1),
     applied_log_hash  INTEGER NOT NULL DEFAULT 0,
-    state_digest_encoding_version INTEGER NOT NULL DEFAULT 12 \
-        CHECK (state_digest_encoding_version = 12),
+    state_digest_encoding_version INTEGER NOT NULL DEFAULT 13 \
+        CHECK (state_digest_encoding_version = 13),
     state_digest      INTEGER NOT NULL DEFAULT 0
 ) STRICT";
 
@@ -1373,6 +1377,10 @@ mod tests {
             version: 16,
             catalogue: include_str!("schema_manifests/pg_schema_v16.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 17,
+            catalogue: include_str!("schema_manifests/pg_schema_v17.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1519,7 +1527,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             frozen_versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
@@ -1649,7 +1657,7 @@ mod tests {
 
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
-        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
 

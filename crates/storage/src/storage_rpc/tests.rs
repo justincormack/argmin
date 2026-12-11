@@ -2384,7 +2384,7 @@ mod tests {
         assert_eq!(decoded.commands[0].post_state_digest, 1234);
 
         for offset in [16, 29, 38] {
-            for version in [6, 7, 8, 9, 10, 11, 13] {
+            for version in [6, 7, 8, 9, 10, 11, 12, 14] {
                 let mut unsupported = bytes.clone();
                 unsupported[offset] = version;
                 assert_eq!(
@@ -2414,7 +2414,7 @@ mod tests {
 
         assert_eq!(decoded, request);
 
-        for version in [6, 7, 8, 9, 10, 11, 13] {
+        for version in [6, 7, 8, 9, 10, 11, 12, 14] {
             let mut unsupported = bytes.clone();
             unsupported[16] = version;
             assert_eq!(
@@ -2446,14 +2446,14 @@ mod tests {
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v10).is_err());
         let historical_v11 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e160000000000000bd204000000000000");
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v11).is_err());
-        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e160000000000000cd204000000000000");
+        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e160000000000000dd204000000000000");
         let decoded = decode_metadata_command_transfer_matching_state_request(&bytes).unwrap();
 
         assert_eq!(decoded, request);
 
         for (offset, versions, carrier) in [
             (24, &[2][..], "log-hash"),
-            (33, &[6, 7, 8, 9, 10, 11, 13][..], "state-digest"),
+            (33, &[6, 7, 8, 9, 10, 11, 12, 14][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();
@@ -2531,15 +2531,15 @@ mod tests {
              10, 243, 47, 27, 94, 198, 54, 63, 252, 214, 161, 93, 24, 253, 200, 204],
         ));
         assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (
-            2226209385696803604, 7303,
-            [252, 118, 120, 110, 117, 85, 76, 50, 170, 144, 252, 26, 150, 171, 182, 238,
-             72, 132, 183, 141, 226, 175, 6, 206, 202, 208, 10, 73, 11, 204, 87, 200],
+            9057961228253814505, 7361,
+            [139, 99, 196, 181, 47, 94, 119, 242, 58, 232, 123, 186, 69, 241, 17, 228,
+             24, 54, 166, 54, 63, 63, 155, 159, 183, 44, 6, 216, 174, 72, 22, 153],
         ));
         let decoded = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
 
         assert_eq!(decoded, request.checkpoint);
 
-        for unsupported in [1_u16, 2, 3, 4, 5, 6, 7, 8, 9, 11] {
+        for unsupported in [1_u16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12] {
             let mut unsupported_checkpoint = request.checkpoint.clone();
             crate::PgStore::test_reseal_metadata_command_checkpoint_for_encoding_version(
                 &mut unsupported_checkpoint,
@@ -2559,7 +2559,7 @@ mod tests {
         }
         for (offset, versions, carrier) in [
             (30, &[2][..], "log-hash"),
-            (39, &[6, 7, 8, 9, 10, 11, 13][..], "state-digest"),
+            (39, &[6, 7, 8, 9, 10, 11, 12, 14][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported_bytes = bytes.clone();
@@ -3111,7 +3111,7 @@ mod tests {
 
         for (offset, versions, carrier) in [
             (16, &[2][..], "log-hash"),
-            (25, &[6, 7, 8, 9, 10, 11, 13][..], "state-digest"),
+            (25, &[6, 7, 8, 9, 10, 11, 12, 14][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();

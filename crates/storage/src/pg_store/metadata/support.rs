@@ -23,6 +23,60 @@ fn combined_stream_segment_payload_crc64(segments: &[StreamUploadSegmentRecord])
 
 impl PgStore {
     #[cfg(test)]
+    pub(crate) fn test_seed_stream_upload_manifest(
+        &self,
+        session_id: &SessionId,
+        segments: &[StreamUploadSegmentRecord],
+    ) -> Result<(), MetadataError> {
+        let next_vid = segments
+            .last()
+            .expect("manifest fixture has segments")
+            .segment_vid
+            .get()
+            + 1;
+        self.with_immediate_txn(
+            "seed stream upload manifest (begin txn)",
+            "seed stream upload manifest (commit txn)",
+            |store| {
+                for segment in segments {
+                    assert_eq!(&segment.session_id, session_id);
+                    store.conn.execute(
+                        "INSERT INTO stream_upload_segments \
+                         (session_id, segment_index, size, segment_crc64, payload_crc64, segment_okh, \
+                          segment_vid, data_pg_id, placement_cluster_epoch, ec_k, ec_m) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            segment.session_id,
+                            segment.segment_index,
+                            segment.size as i64,
+                            segment.segment_crc64 as i64,
+                            segment.payload_crc64 as i64,
+                            segment.segment_okh.as_slice(),
+                            segment.segment_vid.get() as i64,
+                            segment.data_pg_id,
+                            segment.placement_cluster_epoch.get(),
+                            segment.ec_k,
+                            segment.ec_m,
+                        ],
+                    ).map_err(|source| MetadataError::Db {
+                        context: "seed stream upload manifest",
+                        source: source.into(),
+                    })?;
+                }
+                let changed = store.conn.execute(
+                    "UPDATE stream_uploads SET next_segment_vid = ?1 WHERE session_id = ?2",
+                    params![next_vid as i64, session_id],
+                ).map_err(|source| MetadataError::Db {
+                    context: "seed stream upload manifest cursor",
+                    source: source.into(),
+                })?;
+                assert_eq!(changed, 1);
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_next_metadata_txn_commit(&self) {
         self.fail_next_metadata_txn_commit
             .store(true, Ordering::Relaxed);

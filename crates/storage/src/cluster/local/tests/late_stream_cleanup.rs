@@ -609,6 +609,307 @@ fn whole_multipart_abort_retains_failed_finalized_part_cleanup() {
     );
 }
 
+fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(target: Target) {
+    let tmp = test_util::tempdir();
+    let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
+    let pg_ids = [0, 1, 2, 3];
+    let ec = EcShape { k: 2, m: 1 };
+    let map = Arc::new(LocalClusterMap::open(tmp.path(), &node_ids, &pg_ids, ec).unwrap());
+    let (bucket, key, object_pg, _) = bucket_key_with_distinct_object_and_data_pg(
+        map.node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology(),
+    );
+    let object_pg = PgId::new(object_pg);
+    let source = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    create_test_bucket(&source, &bucket);
+    let session_id = crate::SessionId::try_from("e4".repeat(16)).unwrap();
+    let (encrypted, upload_id) = if matches!(target, Target::MultipartUpload) {
+        let encrypted =
+            crate::tests::sse_s3_multipart_segment_test_fixture(b"lost issuer write", 2, 0);
+        let (completion, _) =
+            seed_streamed_multipart_completion(&source, &bucket, &key, "lostissuer");
+        let upload = source
+            .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+            .unwrap();
+        source
+            .create_upload_part_stream_session(
+                &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+                2,
+                &session_id,
+            )
+            .unwrap();
+        (encrypted, Some(completion.upload_id))
+    } else {
+        let encrypted = crate::tests::sse_s3_segment_test_fixture(b"lost issuer write", 0);
+        source
+            .create_put_object_stream_session_record(
+                &bucket,
+                &key,
+                &session_id,
+                encrypted.encryption.clone(),
+            )
+            .unwrap();
+        (encrypted, None)
+    };
+    let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&source));
+    let admission = handle.admit_current_route().unwrap();
+    let route = crate::cluster::PutObjectMutationEffectRoute {
+        bucket_pg_id: source.bucket_metadata_pg(&bucket),
+        object_pg_id: source.object_metadata_pg(&bucket, &key),
+        bucket: &bucket,
+        key: &key,
+        effect_fence: admission.effect_fence(),
+    };
+    let prepared = source
+        .test_prepare_admitted_stream_append(
+            route,
+            &crate::PrepareStreamUploadSegmentAppendReq {
+                session_id: session_id.clone(),
+                segment_index: 0,
+                size: encrypted.logical_size,
+                segment_crc64: encrypted.storage_crc64,
+                payload_crc64: encrypted.payload_crc64,
+            },
+            || admission.require_valid_now_raw(),
+        )
+        .unwrap();
+    let segment = &prepared.segment;
+    let source_pg = map
+        .node(NodeId::new(0))
+        .unwrap()
+        .storage_node()
+        .get_pg(object_pg.get())
+        .unwrap();
+    assert!(source_pg
+        .load_stream_segment_preparation(&session_id)
+        .unwrap()
+        .is_some());
+    let successor_pg = map
+        .node(NodeId::new(1))
+        .unwrap()
+        .storage_node()
+        .get_pg(object_pg.get())
+        .unwrap();
+    assert!(successor_pg
+        .load_stream_segment_preparation(&session_id)
+        .unwrap()
+        .is_none());
+    drop(source_pg);
+    drop(successor_pg);
+    drop(admission);
+    drop(handle);
+    drop(source);
+    drop(map);
+
+    let mut replacement_map = LocalClusterMap::open(tmp.path(), &node_ids, &pg_ids, ec).unwrap();
+    let route = replacement_map.pg_routes.get_mut(&object_pg).unwrap();
+    route.primary_node_id = NodeId::new(1);
+    route.acting_set = Arc::from([NodeId::new(1), NodeId::new(2)]);
+    let replacement_map = Arc::new(replacement_map);
+    let replacement = StorageCluster::from_static_local_map(replacement_map).unwrap();
+    let absent = vec![(false, false); usize::from(ec.k + ec.m)];
+    assert_eq!(shard_state(&replacement, segment), absent);
+    if let Some(upload_id) = upload_id {
+        let upload = replacement
+            .load_in_progress_multipart_upload(&bucket, &key, &upload_id)
+            .unwrap();
+        assert!(replacement
+            .abort_authorized_multipart_upload(
+                &crate::AuthorizedMultipartUploadAbort::assume_authorized(upload),
+            )
+            .unwrap());
+    } else {
+        replacement
+            .abort_stream_upload_session(&bucket, &key, &session_id)
+            .unwrap();
+    }
+    prepared
+        .effect_fence
+        .require_valid_for(replacement.operation_epoch())
+        .unwrap();
+    let late = replacement.write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+        &prepared,
+        &encrypted.storage_bytes,
+        || Ok(()),
+        &mut || Ok(()),
+    );
+    assert!(
+        late.is_err(),
+        "old issuer grant wrote after replacement abort: {late:?}"
+    );
+    assert_eq!(shard_state(&replacement, segment), absent);
+}
+
+#[test]
+fn stream_abort_after_issuer_replacement_fences_unrecorded_preparation() {
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(Target::PutObject);
+}
+
+#[test]
+fn multipart_abort_after_issuer_replacement_fences_unrecorded_preparation() {
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(Target::MultipartUpload);
+}
+
+fn assert_abort_after_issuer_replacement_at_stream_limit(target: Target) {
+    let tmp = test_util::tempdir();
+    let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
+    let pg_ids = [0, 1, 2, 3];
+    let ec = EcShape { k: 2, m: 1 };
+    let map = Arc::new(LocalClusterMap::open(tmp.path(), &node_ids, &pg_ids, ec).unwrap());
+    let (bucket, key, object_pg, _) = bucket_key_with_distinct_object_and_data_pg(
+        map.node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology(),
+    );
+    let object_pg = PgId::new(object_pg);
+    let source = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    create_test_bucket(&source, &bucket);
+    let session_id = crate::SessionId::try_from("e5".repeat(16)).unwrap();
+    let upload_id = if matches!(target, Target::MultipartUpload) {
+        let (completion, _) =
+            seed_streamed_multipart_completion(&source, &bucket, &key, "limitabort");
+        let upload = source
+            .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+            .unwrap();
+        source
+            .create_upload_part_stream_session(
+                &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+                2,
+                &session_id,
+            )
+            .unwrap();
+        Some(completion.upload_id)
+    } else {
+        source
+            .create_put_object_stream_session_record(
+                &bucket,
+                &key,
+                &session_id,
+                crate::tests::metadata_only_test_encryption(),
+            )
+            .unwrap();
+        None
+    };
+    let source_pg = map
+        .node(NodeId::new(0))
+        .unwrap()
+        .storage_node()
+        .get_pg(object_pg.get())
+        .unwrap();
+    let first_vid = crate::PgMetadataStore::get_stream_upload(&*source_pg, &session_id)
+        .unwrap()
+        .next_segment_vid
+        .get();
+    let put_generation = if upload_id.is_none() {
+        Some(
+            crate::PgMetadataStore::get_object_generation_reservation(
+                &*source_pg,
+                &bucket,
+                &key,
+                &session_id,
+            )
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+    drop(source_pg);
+    let generation = if let Some(upload_id) = &upload_id {
+        source
+            .load_in_progress_multipart_upload(&bucket, &key, upload_id)
+            .unwrap()
+            .object_generation_id
+    } else {
+        put_generation.unwrap()
+    };
+    let topology = map
+        .node(NodeId::new(0))
+        .unwrap()
+        .storage_node()
+        .pg_topology();
+    let segments = (0..crate::payload_limits::MAX_STREAM_SEGMENTS)
+        .map(|index| crate::StreamUploadSegmentRecord {
+            session_id: session_id.clone(),
+            segment_index: index,
+            size: crate::payload_limits::INTERNAL_SEGMENT_SIZE as u64,
+            segment_crc64: 0,
+            payload_crc64: 0,
+            segment_okh: [0; 16],
+            segment_vid: GenerationId::new(first_vid + u64::from(index)).unwrap(),
+            data_pg_id: if upload_id.is_some() {
+                topology
+                    .object_generation_multipart_part_segment_data_pg(
+                        &bucket, &key, generation, 2, index,
+                    )
+                    .get()
+            } else {
+                topology
+                    .object_generation_segment_data_pg(&bucket, &key, generation, index)
+                    .get()
+            },
+            placement_cluster_epoch: ClusterEpoch::INITIAL,
+            ec_k: ec.k,
+            ec_m: ec.m,
+            shard_integrity: None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(segments.last().unwrap().segment_index, 639);
+    assert_eq!(
+        segments.iter().map(|segment| segment.size).sum::<u64>(),
+        crate::payload_limits::MAX_SINGLE_WRITE_SIZE
+    );
+    for node_id in node_ids {
+        let pg = map
+            .node(node_id)
+            .unwrap()
+            .storage_node()
+            .get_pg(object_pg.get())
+            .unwrap();
+        pg.test_seed_stream_upload_manifest(&session_id, &segments)
+            .unwrap();
+        pg.refresh_metadata_command_state_digest().unwrap();
+    }
+    drop(source);
+    drop(map);
+
+    let mut replacement_map = LocalClusterMap::open(tmp.path(), &node_ids, &pg_ids, ec).unwrap();
+    let route = replacement_map.pg_routes.get_mut(&object_pg).unwrap();
+    route.primary_node_id = NodeId::new(1);
+    route.acting_set = Arc::from([NodeId::new(1), NodeId::new(2), NodeId::new(0)]);
+    let replacement = StorageCluster::from_static_local_map(Arc::new(replacement_map)).unwrap();
+    if let Some(upload_id) = upload_id {
+        let upload = replacement
+            .load_in_progress_multipart_upload(&bucket, &key, &upload_id)
+            .unwrap();
+        assert!(replacement
+            .abort_authorized_multipart_upload(
+                &crate::AuthorizedMultipartUploadAbort::assume_authorized(upload),
+            )
+            .unwrap());
+    } else {
+        replacement
+            .abort_stream_upload_session(&bucket, &key, &session_id)
+            .unwrap();
+    }
+    assert!(replacement
+        .list_stream_upload_sessions_best_effort()
+        .iter()
+        .all(|session| session.session_id != session_id));
+}
+
+#[test]
+fn stream_abort_after_issuer_replacement_accepts_terminal_segment_limit() {
+    assert_abort_after_issuer_replacement_at_stream_limit(Target::PutObject);
+}
+
+#[test]
+fn multipart_abort_after_issuer_replacement_accepts_terminal_segment_limit() {
+    assert_abort_after_issuer_replacement_at_stream_limit(Target::MultipartUpload);
+}
+
 #[test]
 fn whole_multipart_abort_retries_when_preparation_races_pending_install() {
     let tmp = test_util::tempdir();

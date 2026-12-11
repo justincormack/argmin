@@ -578,8 +578,8 @@ impl PgStore {
             MetadataCommandPayload::PutObjectMetadata(command) => {
                 self.apply_put_object_metadata_command(command)
             }
-            MetadataCommandPayload::CreateStreamUpload(command) => {
-                self.apply_create_stream_upload_command(command)
+            MetadataCommandPayload::CreateStreamUpload(create) => {
+                self.apply_create_stream_upload_command(create, command.id().cluster_epoch())
             }
             MetadataCommandPayload::AppendStreamSegment(command) => {
                 self.apply_append_stream_segment_command(command)

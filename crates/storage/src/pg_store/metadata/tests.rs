@@ -95,7 +95,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v16_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v17_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -103,7 +103,7 @@ fn current_pg_schema_v16_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        16
+        17
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -4145,6 +4145,9 @@ fn metadata_state_digest_and_checkpoint_table_inventories_are_explicit() {
             "next_segment_vid",
             "allocation_issuer_node",
             "allocation_issuer_lifetime",
+            "allocation_epoch",
+            "allocation_ec_k",
+            "allocation_ec_m",
             "bucket_write_reservation_id",
             "bucket_write_owner_token",
             "bucket_write_cluster_epoch",
@@ -5798,6 +5801,7 @@ fn install_metadata_transfer_checkpoint_base_restores_complete_stream_session() 
             &source
                 .stream_allocation_issuer(crate::NodeId::new(0))
                 .unwrap(),
+            (ClusterEpoch::INITIAL, EcShape { k: 2, m: 1 }),
         )
         .unwrap();
     source.refresh_metadata_command_state_digest().unwrap();
@@ -5869,6 +5873,7 @@ fn checkpoint_with_every_object_encryption_carrier() -> MetadataCommandCheckpoin
             &source
                 .stream_allocation_issuer(crate::NodeId::new(0))
                 .unwrap(),
+            (ClusterEpoch::INITIAL, EcShape { k: 2, m: 1 }),
         )
         .unwrap();
     source.refresh_metadata_command_state_digest().unwrap();
@@ -6198,7 +6203,7 @@ fn metadata_command_replica_state_rejects_unsupported_carrier_encodings() {
         (
             "state_digest_encoding_version",
             "state-digest",
-            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 13_u8][..],
+            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 14_u8][..],
         ),
     ] {
         for &version in versions {
@@ -8507,6 +8512,7 @@ fn abort_stream_upload_command_binds_stable_reservation_identity() {
             &store
                 .stream_allocation_issuer(crate::NodeId::new(0))
                 .unwrap(),
+            (ClusterEpoch::INITIAL, EcShape { k: 2, m: 1 }),
         )
         .unwrap();
 
@@ -8606,6 +8612,7 @@ fn abort_multipart_command_validates_cleanup_before_accepting_lagging_stream_all
             &store
                 .stream_allocation_issuer(crate::NodeId::new(0))
                 .unwrap(),
+            (ClusterEpoch::INITIAL, EcShape { k: 2, m: 1 }),
         )
         .unwrap();
 
@@ -8734,8 +8741,8 @@ fn metadata_state_digest_covers_stream_upload_state() {
                 .execute(
                     "INSERT INTO stream_uploads \
                      (session_id, bucket, key, op_kind, upload_id, part_number, state, \
-                      created_at, bucket_incarnation_generation, encryption_type, encryption_state, allocation_issuer_node, allocation_issuer_lifetime) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, X'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1')",
+                      created_at, bucket_incarnation_generation, encryption_type, encryption_state, allocation_issuer_node, allocation_issuer_lifetime, allocation_epoch, allocation_ec_k, allocation_ec_m) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, X'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1', 1, 2, 1)",
                     params![
                         "session",
                         bucket.as_str(),
@@ -8775,8 +8782,8 @@ fn metadata_state_digest_covers_stream_upload_state() {
                 .execute(
                     "INSERT INTO stream_uploads \
                      (session_id, bucket, key, op_kind, upload_id, part_number, state, \
-                      created_at, bucket_incarnation_generation, encryption_type, encryption_state, allocation_issuer_node, allocation_issuer_lifetime) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, X'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1')",
+                      created_at, bucket_incarnation_generation, encryption_type, encryption_state, allocation_issuer_node, allocation_issuer_lifetime, allocation_epoch, allocation_ec_k, allocation_ec_m) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, X'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1', 1, 2, 1)",
                     params![
                         "seg-session",
                         bucket.as_str(),
@@ -10253,9 +10260,10 @@ fn insert_direct_put_terminal_staging_with_encryption(
               bucket_write_owner_token, bucket_write_cluster_epoch, \
               bucket_write_execution_generation, bucket_write_incarnation_generation, \
               bucket_write_operation_kind, bucket_write_created_at, \
-              bucket_write_lease_deadline, bucket_write_target_context, allocation_issuer_node, allocation_issuer_lifetime) \
+              bucket_write_lease_deadline, bucket_write_target_context, allocation_issuer_node, allocation_issuer_lifetime, \
+              allocation_epoch, allocation_ec_k, allocation_ec_m) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, \
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, 0, X'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1')",
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, 0, X'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1', 1, 2, 1)",
             params![
                 reservation_id.as_str(),
                 bucket.as_str(),

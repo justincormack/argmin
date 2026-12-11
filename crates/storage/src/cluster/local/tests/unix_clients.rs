@@ -4252,8 +4252,9 @@ fn frontend_unix_stream_session_scavenger_lists_storage_node_owned_rows() {
             false,
         )
         .unwrap();
-        crate::PgMetadataStore::create_stream_upload(
-            &*pg,
+        crate::PgMetadataStore::reserve_object_generation(&*pg, &bucket, &key, &session_id)
+            .unwrap();
+        pg.test_create_stream_upload_on_node(
             &crate::CreateStreamUploadReq {
                 session_id: session_id.clone(),
                 bucket: bucket.clone(),
@@ -4261,6 +4262,7 @@ fn frontend_unix_stream_session_scavenger_lists_storage_node_owned_rows() {
                 target: crate::StreamUploadTarget::PutObject,
                 encryption: crate::tests::metadata_only_test_encryption(),
             },
+            node_id,
         )
         .unwrap();
         pg.refresh_metadata_command_state_digest().unwrap();

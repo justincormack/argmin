@@ -449,6 +449,9 @@ impl MetadataCommandCheckpoint {
             };
             if !matches!(value("allocation_issuer_node"), Some(MetadataCheckpointValue::Integer(node)) if u32::try_from(*node).is_ok())
                 || !matches!(value("allocation_issuer_lifetime"), Some(MetadataCheckpointValue::Blob(bytes)) if bytes.len() == 16)
+                || !matches!(value("allocation_epoch"), Some(MetadataCheckpointValue::Integer(epoch)) if *epoch > 0)
+                || !matches!(value("allocation_ec_k"), Some(MetadataCheckpointValue::Integer(k)) if (1..=255).contains(k))
+                || !matches!(value("allocation_ec_m"), Some(MetadataCheckpointValue::Integer(m)) if (0..=255).contains(m))
             {
                 return Err(
                     MetadataCommandCheckpointValidationError::InvalidStreamAllocationIssuerRow {
@@ -1007,6 +1010,9 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "encryption_state",
             "allocation_issuer_node",
             "allocation_issuer_lifetime",
+            "allocation_epoch",
+            "allocation_ec_k",
+            "allocation_ec_m",
             "published_segment_cutoff",
         ],
         order_columns: &["session_id"],
@@ -1060,6 +1066,9 @@ pub(super) const STREAM_UPLOAD_CHECKPOINT_COLUMNS: &[&str] = &[
     "next_segment_vid",
     "allocation_issuer_node",
     "allocation_issuer_lifetime",
+    "allocation_epoch",
+    "allocation_ec_k",
+    "allocation_ec_m",
     "bucket_write_reservation_id",
     "bucket_write_owner_token",
     "bucket_write_cluster_epoch",
@@ -4001,11 +4010,11 @@ impl PgStore {
         }
         let conflict = match command.payload() {
             MetadataCommandPayload::AbortStreamUpload(abort) => self
-                .stream_abort_snapshot_conflict(abort, true)
+                .stream_abort_snapshot_conflict(abort)
                 .map(|conflict| conflict.is_some()),
-            MetadataCommandPayload::AbortMultipartUpload(abort) => self
-                .prepare_abort_multipart_upload_cleanup(&abort.bucket, &abort.key, &abort.upload_id)
-                .map(|current| current.as_ref() != Some(&abort.cleanup)),
+            MetadataCommandPayload::AbortMultipartUpload(abort) => {
+                self.multipart_abort_snapshot_conflict(abort)
+            }
             MetadataCommandPayload::ReleaseObjectGeneration(release) => self
                 .load_direct_put_staging(&release.bucket, &release.key, &release.reservation_id)
                 .map(|issued| issued.map(|staging| staging.placement) != release.staging),
@@ -7945,6 +7954,21 @@ mod canonical_format_baseline_tests {
         bytes
     }
 
+    fn frozen_checkpoint_v11() -> Vec<u8> {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v11_canonical_v13_pg_v17_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 8210);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                75, 156, 243, 176, 127, 141, 167, 94, 177, 181, 200, 126, 253, 6, 81, 31, 157, 149,
+                179, 242, 124, 96, 255, 144, 99, 161, 60, 25, 46, 128, 255, 70
+            ]
+        );
+        bytes
+    }
+
     #[test]
     fn frozen_checkpoint_v8_is_rejected_independently_of_current_builders() {
         assert!(matches!(decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v8()),
@@ -7972,18 +7996,20 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v10_decodes_and_verifies_independently_of_current_builders() {
-        // Start from the literal predecessor candidate, not a checkpoint built
-        // with today's table registry. On a format advance keep these bytes and
-        // convert this acceptance test to exact version-rejection evidence.
+    fn frozen_checkpoint_v10_is_rejected_by_current_reader() {
         let bytes = frozen_checkpoint_v10();
+        assert!(matches!(decode_metadata_command_checkpoint_payload(&bytes),
+            Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 10 })));
+    }
+
+    #[test]
+    fn frozen_checkpoint_v11_decodes_and_verifies_independently_of_current_builders() {
+        let bytes = frozen_checkpoint_v11();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         checkpoint.verify().unwrap();
         assert_eq!(checkpoint.cluster_epoch, ClusterEpoch::INITIAL);
         assert_eq!(checkpoint.pg_id, PgId::new(1));
         assert_eq!(checkpoint.applied_log_index, 0);
-        assert_eq!(checkpoint.state_digest.value(), 8801893915919683920);
-        assert_eq!(checkpoint.checkpoint_crc64, 17265795076508604719);
         assert_eq!(
             checkpoint
                 .table_blocks
@@ -8002,8 +8028,8 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v10_installs_and_reopens_with_exact_materialized_state() {
-        let bytes = frozen_checkpoint_v10();
+    fn frozen_checkpoint_v11_installs_and_reopens_with_exact_materialized_state() {
+        let bytes = frozen_checkpoint_v11();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8187,11 +8213,11 @@ mod canonical_format_baseline_tests {
                 5_623_325_047_351_608_253,
             )
         );
-        assert_eq!(state_digest, 6970102151729836210);
+        assert_eq!(state_digest, 2747401130640238763);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v12_checkpoint_v10_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v13_checkpoint_v11_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8267,8 +8293,8 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 12);
-        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 10);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 13);
+        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 11);
 
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8366,7 +8392,7 @@ mod canonical_format_baseline_tests {
         );
 
         let encoded = encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
-        assert_eq!(encoded, frozen_checkpoint_v10());
+        assert_eq!(encoded, frozen_checkpoint_v11());
         let encoded_sha256 = checksum::compute_checksum(ChecksumAlgorithm::Sha256, &encoded);
         let current_evidence = (
             checkpoint.state_digest.value(),
@@ -8389,12 +8415,12 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                8801893915919683920,
-                17265795076508604719,
-                8152,
+                14744648351832408853,
+                13156922904821873818,
+                8210,
                 [
-                    157, 195, 114, 227, 156, 80, 163, 109, 199, 73, 237, 221, 63, 18, 94, 92, 78,
-                    204, 137, 214, 162, 238, 9, 167, 70, 16, 131, 17, 86, 36, 4, 26
+                    75, 156, 243, 176, 127, 141, 167, 94, 177, 181, 200, 126, 253, 6, 81, 31, 157,
+                    149, 179, 242, 124, 96, 255, 144, 99, 161, 60, 25, 46, 128, 255, 70
                 ],
             )
         );

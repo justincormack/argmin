@@ -950,9 +950,10 @@ impl SharedStorageNode {
             pg_startup_parallelism(pg_id_list.len()),
             &|pg_id| {
                 let pg_dir = data_dir.join(format!("pg-{pg_id:04}"));
-                let store = PgStore::open_with_initial_cluster_epoch(
+                let store = PgStore::open_with_default_ec_shape_and_initial_cluster_epoch(
                     &pg_dir,
                     pg_id,
+                    default_ec_shape,
                     initial_cluster_epoch,
                 )?;
                 let paths = PgDataPaths {

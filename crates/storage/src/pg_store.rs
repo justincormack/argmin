@@ -182,7 +182,7 @@ pub(crate) use scavenger::{ScavengerShardFile, ScavengerShardFileScan, Scavenger
 
 const LIFECYCLE_SUBRESOURCE_KIND_SQL: i64 = BucketSubresourceKind::Lifecycle as u8 as i64;
 pub(crate) const METADATA_COMMAND_CHECKPOINT_MAGIC: &[u8; 8] = b"ARGMCPKT";
-pub(crate) const METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION: u16 = 10;
+pub(crate) const METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION: u16 = 11;
 const BUCKET_INFO_SELECT: &str = "\
 SELECT name, owner_principal, owner_canonical_id, created_at, region, state, versioning, acl_grants, public_read, public_write, \
        public_access_block_present, public_access_block_block_public_acls, public_access_block_ignore_public_acls, public_access_block_block_public_policy, public_access_block_restrict_public_buckets, ownership_controls_mode, \
@@ -727,6 +727,7 @@ pub(crate) fn canonical_empty_metadata_state_digest() -> crate::control_plane::C
 /// Per-PG store combining shard file I/O with SQLite metadata.
 pub struct PgStore {
     pg_id: u32,
+    default_ec_shape: EcShape,
     shards_dir: PathBuf,
     tmp_dir: PathBuf,
     conn: Connection,
@@ -960,6 +961,8 @@ pub(crate) fn inspect_pg_shard_inventory(
     require_current_pg_schema(&conn)?;
     let store = PgStore {
         pg_id,
+        // Read-only inventory inspection never applies a stream creation command.
+        default_ec_shape: EcShape { k: 2, m: 1 },
         shards_dir,
         tmp_dir: pg_dir.join("tmp"),
         conn,
@@ -1233,6 +1236,20 @@ impl PgStore {
         pg_id: u32,
         initial_cluster_epoch: ClusterEpoch,
     ) -> Result<Self, StoreError> {
+        Self::open_with_default_ec_shape_and_initial_cluster_epoch(
+            pg_dir,
+            pg_id,
+            EcShape { k: 2, m: 1 },
+            initial_cluster_epoch,
+        )
+    }
+
+    pub(crate) fn open_with_default_ec_shape_and_initial_cluster_epoch(
+        pg_dir: &Path,
+        pg_id: u32,
+        default_ec_shape: EcShape,
+        initial_cluster_epoch: ClusterEpoch,
+    ) -> Result<Self, StoreError> {
         let shards_dir = pg_dir.join("shards");
         let tmp_dir = pg_dir.join("tmp");
 
@@ -1278,6 +1295,7 @@ impl PgStore {
 
         Ok(Self {
             pg_id,
+            default_ec_shape,
             shards_dir,
             tmp_dir,
             conn,
@@ -1426,6 +1444,7 @@ impl PgStore {
             PgClusterMapHistoryRouteReferenceKind::LivePlacement,
             "list live payload cluster-map history route references",
         )?;
+        self.extend_stream_allocation_route_references(&mut references, pg_topology)?;
         self.extend_direct_cluster_map_history_route_references(
             &mut references,
             "SELECT DISTINCT data_pg_id, source_cluster_epoch \
@@ -1454,6 +1473,85 @@ impl PgStore {
             "list object payload reclaim claim cluster-map history route references",
         )?;
         Ok(references)
+    }
+
+    fn extend_stream_allocation_route_references(
+        &self,
+        references: &mut PgClusterMapHistoryRouteReferences,
+        topology: &crate::pg_topology::PgTopology,
+    ) -> Result<(), StoreError> {
+        const CONTEXT: &str = "list stream allocation route references";
+        let invalid = |reason: String| StoreError::Db {
+            context: CONTEXT,
+            source: crate::error::DatabaseError::new(reason),
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.bucket, s.key, s.op_kind, s.part_number, s.allocation_epoch, \
+                    COALESCE((SELECT MAX(segment_index) + 1 FROM stream_upload_segments WHERE session_id = s.session_id), 0), \
+                    CASE WHEN s.op_kind = 0 THEN r.generation_id ELSE m.object_generation_id END \
+             FROM stream_uploads s \
+             LEFT JOIN object_generation_reservations r ON r.reservation_id = s.session_id \
+             LEFT JOIN multipart_uploads m ON m.upload_id = s.upload_id",
+        ).map_err(|source| StoreError::Db { context: CONTEXT, source: source.into() })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u8>(2)?,
+                    row.get::<_, Option<u32>>(3)?,
+                    row.get::<_, u64>(4)?,
+                    row.get::<_, u64>(5)?,
+                    row.get::<_, Option<u64>>(6)?,
+                ))
+            })
+            .map_err(|source| StoreError::Db {
+                context: CONTEXT,
+                source: source.into(),
+            })?;
+        for row in rows {
+            let (bucket, key, kind, part_number, epoch, segment_index, generation) =
+                row.map_err(|source| StoreError::Db {
+                    context: CONTEXT,
+                    source: source.into(),
+                })?;
+            let bucket =
+                BucketName::try_from(bucket).map_err(|error| invalid(error.to_string()))?;
+            let key = ObjectKey::try_from(key).map_err(|error| invalid(error.to_string()))?;
+            let segment_index =
+                u32::try_from(segment_index).map_err(|error| invalid(error.to_string()))?;
+            if segment_index >= crate::payload_limits::MAX_STREAM_SEGMENTS {
+                continue;
+            }
+            let generation = generation
+                .and_then(GenerationId::new)
+                .ok_or_else(|| invalid("stream allocation generation is missing".into()))?;
+            let epoch = ClusterEpoch::new(epoch)
+                .ok_or_else(|| invalid("stream allocation epoch is invalid".into()))?;
+            let data_pg = match (kind, part_number) {
+                (0, None) => topology.object_generation_segment_data_pg(
+                    &bucket,
+                    &key,
+                    generation,
+                    segment_index,
+                ),
+                (1, Some(part_number)) => topology
+                    .object_generation_multipart_part_segment_data_pg(
+                        &bucket,
+                        &key,
+                        generation,
+                        part_number,
+                        segment_index,
+                    ),
+                _ => return Err(invalid("stream allocation target is invalid".into())),
+            };
+            references.insert(PgClusterMapHistoryRouteReference::new(
+                PgClusterMapHistoryRouteReferenceKind::LivePlacement,
+                epoch,
+                data_pg,
+            ))?;
+        }
+        Ok(())
     }
 
     fn extend_pending_metadata_command_route_references(
@@ -1561,6 +1659,7 @@ impl PgStore {
                  SELECT placement_cluster_epoch FROM object_segments \
                  UNION ALL SELECT placement_cluster_epoch FROM multipart_part_segments \
                  UNION ALL SELECT placement_cluster_epoch FROM stream_upload_segments \
+                 UNION ALL SELECT allocation_epoch FROM stream_uploads \
              )",
             [],
             "compute oldest live payload placement epoch",

@@ -18,6 +18,7 @@ enum Fault {
     DropPreparedSlotOnAbort,
     DropPendingAbortOnReopen,
     ForgetCutoffOnAppend,
+    DropSlotAfterIssuerReplacement,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +45,7 @@ struct State {
     offline: bool,
     restarted: bool,
     reopened_pending_abort: bool,
+    issuer_replaced: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,7 @@ enum Action {
     FinishAbort,
     Crash,
     Reopen,
+    ReplaceIssuer,
     Tick,
 }
 
@@ -75,6 +78,7 @@ impl State {
         offline: false,
         restarted: false,
         reopened_pending_abort: false,
+        issuer_replaced: false,
     };
 
     fn successors(self, fault: Fault) -> Vec<(Action, Self)> {
@@ -115,6 +119,15 @@ impl State {
                 },
             ));
         } else {
+            if !self.issuer_replaced && matches!(self.custody, Custody::Prepared { .. }) {
+                next.push((
+                    Action::ReplaceIssuer,
+                    Self {
+                        issuer_replaced: true,
+                        ..self
+                    },
+                ));
+            }
             match self.custody {
                 Custody::Unissued if self.tick < ISSUER_DEADLINE && !self.restarted => {
                     let cutoff = if fault == Fault::RecordIssuerDeadline {
@@ -147,7 +160,9 @@ impl State {
                             },
                         ));
                     }
-                    let custody = if fault == Fault::DropPreparedSlotOnAbort {
+                    let custody = if fault == Fault::DropPreparedSlotOnAbort
+                        || (self.issuer_replaced && fault == Fault::DropSlotAfterIssuerReplacement)
+                    {
                         Custody::Finished
                     } else {
                         Custody::PendingAbort { cutoff }
@@ -257,6 +272,13 @@ impl State {
         {
             witnesses.push("recovered abort rejects both delayed effects");
         }
+        if self.issuer_replaced
+            && self.custody == Custody::Finished
+            && self.tick < PUBLICATION_DEADLINE
+            && self.rejected == BOTH_PARTICIPANTS
+        {
+            witnesses.push("replacement abort rejects both delayed effects");
+        }
         Checks {
             witnesses,
             ..Checks::default()
@@ -271,10 +293,11 @@ fn run(fault: Fault) -> Exploration<State, Action> {
             "publication may outlive issuing route",
             "recovered abort rejects both delayed effects",
             "abort rejects a duplicate of the published append",
+            "replacement abort rejects both delayed effects",
         ],
         |state| state.successors(fault),
         |state| state.inspect(),
-        2_000,
+        5_000,
     )
 }
 
@@ -287,6 +310,7 @@ fn prepared_stream_cleanup_model_retains_slot_across_abort_and_restart() {
         Fault::DropPreparedSlotOnAbort,
         Fault::DropPendingAbortOnReopen,
         Fault::ForgetCutoffOnAppend,
+        Fault::DropSlotAfterIssuerReplacement,
     ] {
         let result = run(fault);
         assert!(

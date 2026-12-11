@@ -14,6 +14,22 @@ type MultipartAbortStreamPublication = (
     Vec<(SessionId, crate::types::StreamSegmentPreparation)>,
 );
 
+fn preparation_fits_abort_envelope(
+    local: crate::types::StreamSegmentPreparation,
+    recorded: crate::types::StreamSegmentPreparation,
+) -> bool {
+    local == recorded
+        || (local.segment_index == recorded.segment_index
+        && local.segment_vid == recorded.segment_vid
+        && local.data_pg_id == recorded.data_pg_id
+        && local.placement_cluster_epoch == recorded.placement_cluster_epoch
+        && local.ec == recorded.ec
+        && matches!(
+            (local.authority_valid_until_ms, recorded.authority_valid_until_ms),
+            (Some(local), Some(recorded)) if local <= recorded
+        ))
+}
+
 impl PgStore {
     pub(in crate::node_runtime) fn stream_append_primary_publication_cutoff(
         &self,
@@ -69,7 +85,7 @@ impl PgStore {
             context: "test stream allocation issuer",
             reason: error.to_string(),
         })?;
-        self.create_stream_upload_explicit(&session, GenerationId::MIN, None, None, &issuer)
+        self.create_stream_upload_explicit(&session, GenerationId::MIN, None, None, &issuer, (ClusterEpoch::INITIAL, self.default_ec_shape))
     }
 
     fn apply_put_object_metadata_command(
@@ -199,6 +215,25 @@ impl PgStore {
         })
     }
 
+    pub(in crate::node_runtime) fn load_stream_allocation_origin(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(ClusterEpoch, EcShape), MetadataError> {
+        let (epoch, k, m): (u64, u8, u8) = self.conn.query_row(
+            "SELECT allocation_epoch, allocation_ec_k, allocation_ec_m FROM stream_uploads WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|error| MetadataError::Db {
+            context: "load stream allocation origin",
+            source: error.into(),
+        })?;
+        let epoch = ClusterEpoch::new(epoch).ok_or_else(|| MetadataError::InvariantViolation {
+            context: "load stream allocation origin",
+            reason: "allocation epoch must be nonzero".into(),
+        })?;
+        Ok((epoch, EcShape { k, m }))
+    }
+
     fn create_stream_upload_explicit(
         &self,
         session: &StreamUploadCommandRecord,
@@ -206,7 +241,9 @@ impl PgStore {
         cleanup_after: Option<u64>,
         bucket_write_reservation: Option<&BucketWriteReservationProof>,
         allocation_issuer: &crate::metadata_command::StreamAllocationIssuer,
+        allocation_origin: (ClusterEpoch, EcShape),
     ) -> Result<(), MetadataError> {
+        let (allocation_epoch, allocation_ec) = allocation_origin;
         observability::trace_scope!(
             TRACE_TARGET,
             "PgStore::create_stream_upload_explicit",
@@ -246,8 +283,8 @@ impl PgStore {
                  (session_id, bucket, key, op_kind, upload_id, part_number, state, created_at, cleanup_after, encryption_type, encryption_state, next_segment_vid, \
                   bucket_write_reservation_id, bucket_write_owner_token, bucket_write_cluster_epoch, bucket_write_execution_generation, \
                   bucket_write_incarnation_generation, bucket_write_operation_kind, bucket_write_created_at, bucket_write_lease_deadline, bucket_write_target_context, \
-                  bucket_incarnation_generation, allocation_issuer_node, allocation_issuer_lifetime) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                  bucket_incarnation_generation, allocation_issuer_node, allocation_issuer_lifetime, allocation_epoch, allocation_ec_k, allocation_ec_m) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
                 params![
                     session.session_id,
                     session.bucket,
@@ -273,6 +310,9 @@ impl PgStore {
                     session.bucket_incarnation_generation as i64,
                     allocation_issuer.node_id.as_u32(),
                     allocation_issuer.lifetime.as_slice(),
+                    allocation_epoch.get(),
+                    allocation_ec.k,
+                    allocation_ec.m,
                 ],
             )
             .map_err(|e| MetadataError::Db {
@@ -285,6 +325,7 @@ impl PgStore {
     fn apply_create_stream_upload_command(
         &self,
         command: &CreateStreamUploadCommand,
+        allocation_epoch: ClusterEpoch,
     ) -> Result<(), MetadataError> {
         self.with_immediate_txn(
             "create stream upload command (begin txn)",
@@ -308,6 +349,8 @@ impl PgStore {
                         if generation != command.payload_generation
                             || store.load_stream_allocation_issuer(&command.session.session_id)?
                                 != command.allocation_issuer
+                            || store.load_stream_allocation_origin(&command.session.session_id)?
+                                != (allocation_epoch, store.default_ec_shape)
                         {
                             return Err(MetadataError::InvariantViolation {
                                 context: "create stream upload command generation mismatch",
@@ -352,6 +395,7 @@ impl PgStore {
                             command.cleanup_after,
                             bucket_write_reservation,
                             &command.allocation_issuer,
+                            (allocation_epoch, store.default_ec_shape),
                         )
                     }
                     Err(error) => Err(error),
@@ -557,7 +601,6 @@ impl PgStore {
     pub(super) fn stream_abort_snapshot_conflict(
         &self,
         command: &AbortStreamUploadCommand,
-        check_issuer_preparation: bool,
     ) -> Result<Option<MetadataError>, MetadataError> {
         let session = match self.get_stream_upload(&command.session_id) {
             Ok(session) => session,
@@ -607,8 +650,10 @@ impl PgStore {
                 reason: "abort must retain the publication cutoff of its manifest".into(),
             }));
         }
+        let allocation_origin = self.load_stream_allocation_origin(&command.session_id)?;
         if command.prepared_segment.is_some_and(|preparation| {
             !preparation.follows_manifest(staged_segments.iter())
+                || allocation_origin != (preparation.placement_cluster_epoch, preparation.ec)
         }) {
             return Ok(Some(MetadataError::InvariantViolation {
                 context: "abort stream upload command issued segment mismatch",
@@ -616,12 +661,16 @@ impl PgStore {
             }));
         }
         let local_preparation = self.load_stream_segment_preparation(&command.session_id)?;
-        if (check_issuer_preparation || local_preparation.is_some())
-            && local_preparation != command.prepared_segment
-        {
+        let preparation_matches = match (local_preparation, command.prepared_segment) {
+            (Some(local), Some(recorded)) => preparation_fits_abort_envelope(local, recorded),
+            (None, Some(recorded)) => recorded.segment_vid == session.next_segment_vid,
+            (None, None) => true,
+            (Some(_), None) => false,
+        };
+        if !preparation_matches {
             return Ok(Some(MetadataError::InvariantViolation {
                 context: "abort stream upload command issued segment changed",
-                reason: "abort must retain the exact preparation on its issuer".into(),
+                reason: "abort must cover the issued preparation's placement and cutoff".into(),
             }));
         }
         Ok(None)
@@ -635,7 +684,7 @@ impl PgStore {
             "abort stream upload command (begin txn)",
             "abort stream upload command (commit txn)",
             |store| {
-                if let Some(conflict) = store.stream_abort_snapshot_conflict(command, false)? {
+                if let Some(conflict) = store.stream_abort_snapshot_conflict(command)? {
                     return Err(conflict);
                 }
                 store.set_stream_upload_state_direct(
@@ -1326,6 +1375,51 @@ impl PgStore {
         )
     }
 
+    pub(super) fn multipart_abort_snapshot_conflict(
+        &self,
+        command: &AbortMultipartUploadCommand,
+    ) -> Result<bool, MetadataError> {
+        let Some(current) = self.prepare_abort_multipart_upload_cleanup(
+            &command.bucket,
+            &command.key,
+            &command.upload_id,
+        )? else {
+            return Ok(true);
+        };
+        if current.upload != command.cleanup.upload
+            || current.parts != command.cleanup.parts
+            || current.streaming_segments != command.cleanup.streaming_segments
+            || current.stream_uploads != command.cleanup.stream_uploads
+            || current.stream_upload_segments != command.cleanup.stream_upload_segments
+            || current.published_segment_cutoff != command.cleanup.published_segment_cutoff
+        {
+            return Ok(true);
+        }
+        for (session_id, local) in &current.prepared_segments {
+            let recorded = command.cleanup.prepared_segments
+                .binary_search_by(|(id, _)| id.cmp(session_id))
+                .ok()
+                .map(|index| command.cleanup.prepared_segments[index].1);
+            if !recorded.is_some_and(|recorded| preparation_fits_abort_envelope(*local, recorded)) {
+                return Ok(true);
+            }
+        }
+        for (session_id, recorded) in &command.cleanup.prepared_segments {
+            if current.prepared_segments.binary_search_by(|(id, _)| id.cmp(session_id)).is_ok() {
+                continue;
+            }
+            let session = self.get_stream_upload(session_id)?;
+            if recorded.segment_vid != session.next_segment_vid
+                || recorded.authority_valid_until_ms.is_none()
+                || self.load_stream_allocation_origin(session_id)?
+                    != (recorded.placement_cluster_epoch, recorded.ec)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn prepare_authorized_abort_multipart_upload_cleanup(
         &self,
         authorized_upload: &crate::AuthorizedMultipartUploadAbort,
@@ -1440,14 +1534,34 @@ impl PgStore {
                 let (published_cutoff, local_preparations) =
                     store.load_multipart_abort_stream_publication(&stream_uploads)?;
                 if published_cutoff != command.cleanup.published_segment_cutoff
-                    || local_preparations.iter().any(|preparation| {
-                        !command.cleanup.prepared_segments.contains(preparation)
+                    || local_preparations.iter().any(|(session_id, local)| {
+                        !command.cleanup.prepared_segments
+                            .binary_search_by(|(id, _)| id.cmp(session_id))
+                            .ok()
+                            .map(|index| command.cleanup.prepared_segments[index].1)
+                            .is_some_and(|recorded| preparation_fits_abort_envelope(*local, recorded))
                     })
                 {
                     return Err(MetadataError::InvariantViolation {
                         context: "abort multipart upload command (stream publication mismatch)",
                         reason: "abort must retain the published cutoff and exact local preparations".into(),
                     });
+                }
+                for (session_id, recorded) in &command.cleanup.prepared_segments {
+                    if local_preparations.binary_search_by(|(id, _)| id.cmp(session_id)).is_ok() {
+                        continue;
+                    }
+                    let session = store.get_stream_upload(session_id)?;
+                    if recorded.segment_vid != session.next_segment_vid
+                        || recorded.authority_valid_until_ms.is_none()
+                        || store.load_stream_allocation_origin(session_id)?
+                            != (recorded.placement_cluster_epoch, recorded.ec)
+                    {
+                        return Err(MetadataError::InvariantViolation {
+                            context: "abort multipart upload command (recovered preparation mismatch)",
+                            reason: "abort must retain the former issuer's placement and a finite cutoff".into(),
+                        });
+                    }
                 }
                 for session in &command.cleanup.stream_uploads {
                     store.delete_stream_upload_in_open_txn(&session.session_id)?;
