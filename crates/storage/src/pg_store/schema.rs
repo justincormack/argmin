@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 14;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 16;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -275,6 +275,7 @@ CREATE TABLE multipart_parts (
     ec_m             INTEGER NOT NULL,
     last_modified    INTEGER NOT NULL,
     checksum         BLOB,
+    published_segment_cutoff INTEGER CHECK (published_segment_cutoff > 0),
     PRIMARY KEY (upload_id, part_number),
     FOREIGN KEY (upload_id) REFERENCES multipart_uploads(upload_id) ON DELETE CASCADE
 ) STRICT";
@@ -455,6 +456,9 @@ CREATE TABLE object_generation_reservations (
     direct_put_staging BLOB,
     UNIQUE (bucket, key, generation_id)
 ) STRICT";
+
+const CREATE_DIRECT_PUT_STAGING_RESERVATIONS_INDEX: &str = "\
+CREATE INDEX idx_direct_put_staging_reservations ON object_generation_reservations (reservation_id) WHERE direct_put_staging IS NOT NULL";
 
 /// Durable reclaim queue for multipart payload generations.
 const CREATE_MULTIPART_RECLAIMS_TABLE: &str = "\
@@ -845,8 +849,8 @@ CREATE TABLE metadata_command_replica_state (
     applied_log_hash_encoding_version INTEGER NOT NULL DEFAULT 1 \
         CHECK (applied_log_hash_encoding_version = 1),
     applied_log_hash  INTEGER NOT NULL DEFAULT 0,
-    state_digest_encoding_version INTEGER NOT NULL DEFAULT 11 \
-        CHECK (state_digest_encoding_version = 11),
+    state_digest_encoding_version INTEGER NOT NULL DEFAULT 12 \
+        CHECK (state_digest_encoding_version = 12),
     state_digest      INTEGER NOT NULL DEFAULT 0
 ) STRICT";
 
@@ -1051,6 +1055,7 @@ fn create_current_pg_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute(CREATE_CHUNK_MANIFEST_RECLAIMS_TABLE, [])?;
     conn.execute(CREATE_CHUNK_MANIFEST_RECLAIM_CHUNKS_TABLE, [])?;
     conn.execute(CREATE_OBJECT_GENERATION_RESERVATIONS_TABLE, [])?;
+    conn.execute(CREATE_DIRECT_PUT_STAGING_RESERVATIONS_INDEX, [])?;
     conn.execute(CREATE_MULTIPART_RECLAIMS_TABLE, [])?;
     conn.execute(CREATE_MULTIPART_RECLAIM_PARTS_TABLE, [])?;
     conn.execute(CREATE_MULTIPART_RECLAIM_PART_CHUNKS_TABLE, [])?;
@@ -1360,6 +1365,14 @@ mod tests {
             version: 14,
             catalogue: include_str!("schema_manifests/pg_schema_v14.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 15,
+            catalogue: include_str!("schema_manifests/pg_schema_v15.catalogue"),
+        },
+        FrozenPgSchemaManifest {
+            version: 16,
+            catalogue: include_str!("schema_manifests/pg_schema_v16.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1467,6 +1480,26 @@ mod tests {
     }
 
     #[test]
+    fn direct_put_sweep_page_uses_partial_reservation_index() {
+        let conn = in_memory_schema();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::super::metadata::DIRECT_PUT_STAGING_PAGE_SQL
+        );
+        let mut statement = conn.prepare(&sql).unwrap();
+        let plan = statement
+            .query_map(rusqlite::params!["", 128], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("USING INDEX idx_direct_put_staging_reservations")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
     fn init_pg_schema_records_and_accepts_only_the_current_version() {
         let conn = Connection::open_in_memory().unwrap();
         init_pg_schema(&conn).unwrap();
@@ -1486,7 +1519,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             frozen_versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
@@ -1616,7 +1649,7 @@ mod tests {
 
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
-        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
 

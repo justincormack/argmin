@@ -449,6 +449,8 @@ fn upload_multipart_trace_part(
         ec_m: first_segment.ec_m,
         last_modified: 123,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(cluster, bucket, key, &session_id),
     };
     let part = cluster
         .finalize_upload_part_stream(

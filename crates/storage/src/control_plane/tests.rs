@@ -1453,11 +1453,26 @@ fn runtime_map_current_state_digest_v3_is_stable() {
             198, 36, 172, 93, 119, 131, 119, 215, 81, 155, 47, 223, 219
         ],
     );
+    historical_routes[0]
+        .active_metadata_proof
+        .as_mut()
+        .unwrap()
+        .state_digest = CanonicalStateDigest {
+        encoding_version: 11,
+        value: 4,
+    };
     assert_eq!(
-        runtime_map_current_state_digest(&control_snapshot, runtime_map.pg_routes()).as_bytes(),
+        runtime_map_current_state_digest(&control_snapshot, &historical_routes).as_bytes(),
         [
             163, 201, 144, 216, 253, 142, 43, 166, 131, 49, 241, 22, 13, 220, 4, 172, 194, 93, 0,
             99, 12, 159, 33, 104, 139, 9, 49, 164, 178, 53, 213, 216
+        ],
+    );
+    assert_eq!(
+        runtime_map_current_state_digest(&control_snapshot, runtime_map.pg_routes()).as_bytes(),
+        [
+            174, 61, 9, 221, 224, 253, 244, 198, 5, 98, 103, 226, 98, 180, 135, 149, 118, 109, 29,
+            198, 60, 34, 25, 101, 176, 2, 190, 189, 221, 14, 251, 126
         ],
     );
 }
@@ -2438,7 +2453,7 @@ fn canonical_control_plane_state_v32_representative_aggregate_is_stable() {
         evidence,
         (
             11_085,
-            "e1065d2c92aae57ed45cb68f68dd17be7b75eb11504d3c691e95acb95033aed9".to_owned()
+            "dda7ba4ae590ca62548df82ee558161fbec013a134ea935339597643ad025a9b".to_owned()
         )
     );
 }

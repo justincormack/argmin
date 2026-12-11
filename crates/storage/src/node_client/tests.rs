@@ -3685,6 +3685,8 @@ fn test_multipart_part_record(upload_id: UploadId, part_number: u32) -> Multipar
         ec_m: 2,
         last_modified: 10 + u64::from(part_number),
         checksum: None,
+
+        published_segment_cutoff: None,
     }
 }
 

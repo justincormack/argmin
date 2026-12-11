@@ -3943,6 +3943,9 @@ impl LocalClusterMap {
                         MetadataCommandPayload::AbortStreamUpload(abort) => {
                             abort.revokes_stream_shard_writes()
                         }
+                        MetadataCommandPayload::AbortMultipartUpload(abort) => {
+                            abort.cleanup.revokes_stream_shard_writes()
+                        }
                         MetadataCommandPayload::ReleaseObjectGeneration(release) => {
                             release.staging.is_some()
                         }

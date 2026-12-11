@@ -349,6 +349,61 @@ and test matrices are superseded by this section.
   Both runs had zero skips. Formatting, strict Clippy, storage boundary
   checks and `git diff --check` passed.
 
+### Close active part streams when aborting the enclosing upload
+
+- The whole-upload abort command now carries each active stream's issued
+  segment placement and the maximum published cutoff. Fresh pending install
+  compares that snapshot under the PG write transaction; an installed abort
+  blocks new segment issuance for the same upload. Replica apply checks its
+  local published bounds and issued slots before removing session rows.
+- Terminal cleanup revokes live file and acknowledgement authority for both
+  published active segments and prepared segments, then deletes the payload.
+  An unbounded historical issued slot keeps the applied abort pending. An
+  applied prepared-only abort remains recoverable on same-epoch reopen; a
+  different epoch cannot discard its retained placement requirement.
+- The original whole-upload path is exercised by delayed prepared-part writes
+  and duplicate delivery of a published append. Each test holds the original
+  grant live across abort and checks the shard files and acknowledgements.
+  A prepared-only cleanup failure and reopen test covers retention and retry.
+  An install hook creates a fresh issued slot after abort reads its snapshot
+  while the pending slot is still empty; abort retries and the original grant
+  cannot publish a late file.
+- PG schema 15 adds a partial index for the Direct PUT sweep's exact page
+  query, including a query-plan regression. Applied command 17 and storage
+  RPC 38 carry the new abort fields. Canonical state 11 and checkpoint 9
+  remain unchanged because the new fields live in the applied command.
+- The final validation passed formatting, strict Clippy, storage boundary
+  checks, `git diff --check`, and all 9,373 Nextest tests with zero skips in
+  245.839 seconds of test execution. The initial focused regressions reproduced
+  the prepared-write and published-duplicate failures before this slice.
+- Primary replacement before abort and omitted committed parts at multipart
+  completion remain separate ownership handoffs to implement.
+
+### Revoke completed streamed parts during whole-upload abort
+
+- A completed UploadPart no longer has an active stream row. Its committed
+  segments retain the published append cutoff in the durable part record.
+  Whole-upload abort and same-part replacement pass that cutoff to shard file
+  and acknowledgement cleanup. Commit validation compares the proposed part
+  cutoff with the local published stream cutoff before deleting the session.
+- The new regression finalizes a streamed part, aborts the enclosing upload
+  before the append grant expires, then replays the original file and
+  acknowledgement writes. Both late effects are rejected and all shards remain
+  absent. The test failed on acknowledgement replay before the change.
+- A finalized part with a live cutoff now requires confirmed cleanup before
+  whole-upload abort reports success. A fault-injection regression fails one
+  shard deletion, checks that the applied abort remains pending, drains it,
+  and then replays the original grant against both shard effects.
+- The format vector advances to PG schema 16, canonical state 12, checkpoint
+  10, applied command 18 and storage RPC 39. Exact-current fixtures include a
+  committed part with a non-NULL cutoff. Historical versions remain rejected.
+- Final validation passed `cargo fmt --all -- --check`, strict all-target and
+  all-feature Clippy, storage cluster boundary checks, and `git diff --check`.
+  Full workspace Nextest passed **9,377** tests with zero skips in **260.793**
+  seconds of test execution.
+- Primary replacement before abort and cleanup of omitted committed parts at
+  multipart completion remain open.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

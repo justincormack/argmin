@@ -1,6 +1,10 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+pub(super) const DIRECT_PUT_STAGING_PAGE_SQL: &str = "SELECT reservation_id, direct_put_staging \
+    FROM object_generation_reservations WHERE reservation_id > ?1 AND direct_put_staging IS NOT NULL \
+    ORDER BY reservation_id LIMIT ?2";
+
 impl PgStore {
     pub fn load_bucket_execution_generations(
         &self,
@@ -678,9 +682,7 @@ impl PgStore {
         limit: u32,
     ) -> Result<crate::metadata_command::DirectPutStagingPage, MetadataError> {
         let result = (|| -> rusqlite::Result<Vec<(String, Vec<u8>)>> {
-            let mut stmt = self.conn.prepare_cached("SELECT reservation_id, direct_put_staging \
-                FROM object_generation_reservations WHERE reservation_id > ?1 AND direct_put_staging IS NOT NULL \
-                ORDER BY reservation_id LIMIT ?2")?;
+            let mut stmt = self.conn.prepare_cached(DIRECT_PUT_STAGING_PAGE_SQL)?;
             let rows = stmt.query_map(params![after.map_or("", SessionId::as_str), limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect()
         })().map_err(|source| MetadataError::Db { context: "list direct PUT staging grants", source: source.into() })?;

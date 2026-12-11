@@ -1910,6 +1910,14 @@ impl<'a> StorageRpcDecoder<'a> {
         })
     }
 
+    fn read_required_stream_segment_preparation(
+        &mut self,
+    ) -> Result<crate::types::StreamSegmentPreparation, StorageRpcPayloadError> {
+        use crate::types::StreamSegmentPreparation;
+        StreamSegmentPreparation::decode(self.read_exact(StreamSegmentPreparation::ENCODED_LEN)?)
+            .ok_or(StorageRpcPayloadError::InvalidObjectMetadataRequest("invalid issued stream segment"))
+    }
+
     fn read_optional_abort_multipart_upload_cleanup(
         &mut self,
     ) -> Result<Option<AbortMultipartUploadCleanup>, StorageRpcPayloadError> {
@@ -1958,12 +1966,30 @@ impl<'a> StorageRpcDecoder<'a> {
         for _ in 0..stream_upload_segment_count {
             stream_upload_segments.push(self.read_stream_upload_segment_record()?);
         }
+        let published_segment_cutoff = self.read_optional_u64()?;
+        if published_segment_cutoff.is_some_and(|ms| ms == 0 || ms > i64::MAX as u64)
+            || (stream_upload_segments.is_empty() && published_segment_cutoff.is_some())
+        {
+            return Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                "invalid multipart abort publication cutoff",
+            ));
+        }
+        let prepared_count = self.read_bounded_remaining_count(
+            4 + crate::SESSION_ID_LEN + crate::types::StreamSegmentPreparation::ENCODED_LEN,
+            "multipart abort prepared segment count exceeds payload",
+        )?;
+        let mut prepared_segments = Vec::new();
+        for _ in 0..prepared_count {
+            prepared_segments.push((self.read_session_id()?, self.read_required_stream_segment_preparation()?));
+        }
         Ok(AbortMultipartUploadCleanup {
             upload,
             parts,
             streaming_segments,
             stream_uploads,
             stream_upload_segments,
+            published_segment_cutoff,
+            prepared_segments,
         })
     }
 
@@ -1981,11 +2007,13 @@ impl<'a> StorageRpcDecoder<'a> {
         for _ in 0..segment_count {
             staging_segments.push(self.read_stream_upload_segment_record()?);
         }
+        let published_segment_cutoff = self.read_optional_u64()?;
         Ok(StreamUploadPartSnapshot {
             session,
             upload,
             existing_part_generation,
             staging_segments,
+            published_segment_cutoff,
         })
     }
 
@@ -2020,6 +2048,7 @@ impl<'a> StorageRpcDecoder<'a> {
             ec_m: self.read_u8()?,
             last_modified: self.read_u64()?,
             checksum: self.read_optional_checksum_bytes()?,
+            published_segment_cutoff: self.read_optional_u64()?,
         })
     }
 

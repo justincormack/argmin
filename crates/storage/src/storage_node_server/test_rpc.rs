@@ -1154,6 +1154,8 @@
                         ec_m: 0,
                         last_modified: 1,
                         checksum: None,
+
+                        published_segment_cutoff: None,
                     },
                     segments: Vec::new(),
                     existing_part: None,

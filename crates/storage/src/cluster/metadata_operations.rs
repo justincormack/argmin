@@ -6347,11 +6347,11 @@ impl StorageCluster {
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),
             MetadataCommandPayload::AbortMultipartUpload(abort) => self
                 .delete_abort_multipart_cleanup_at_retained_epoch(&abort.cleanup)
-                .map(|()| true)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),
             MetadataCommandPayload::CommitStreamPart(commit) => self
                 .delete_finalize_upload_part_cleanup_at_retained_epoch(&crate::FinalizeStreamPartCleanup {
                     displaced_segments: commit.displaced_segments.clone(),
+                    displaced_part: commit.existing_part.clone(),
                 })
                 .map(|()| true)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),

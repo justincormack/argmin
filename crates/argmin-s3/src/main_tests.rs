@@ -5787,12 +5787,12 @@ mod tests {
             active_proof.test_applied_log_index(),
             1,
             active_proof.test_applied_log_hash(),
-            11,
+            12,
             active_proof.test_state_digest(),
             active_proof.test_applied_log_index(),
             1,
             active_proof.test_applied_log_hash(),
-            11,
+            12,
             active_proof.test_state_digest(),
         )
         .unwrap();
@@ -6121,12 +6121,12 @@ mod tests {
             active_proof.test_applied_log_index(),
             1,
             active_proof.test_applied_log_hash(),
-            11,
+            12,
             active_proof.test_state_digest(),
             active_proof.test_applied_log_index(),
             1,
             active_proof.test_applied_log_hash(),
-            11,
+            12,
             active_proof.test_state_digest(),
         )
         .unwrap();
@@ -6164,7 +6164,7 @@ mod tests {
     #[test]
     fn metadata_transfer_admin_args_parse_source_and_imported_proofs() {
         let args = [
-            "7", "12", "13", "20", "1", "30", "11", "40", "20", "1", "31", "11", "40", "2", "3",
+            "7", "12", "13", "20", "1", "30", "12", "40", "20", "1", "31", "12", "40", "2", "3",
         ];
 
         let (pg_id, install) =
@@ -6175,7 +6175,7 @@ mod tests {
             format!("{install:?}"),
             "ControlPlanePgMetadataTransferInstall(<opaque>)"
         );
-        for version in ["8", "9", "10"] {
+        for version in ["8", "9", "10", "11"] {
             for index in [6, 11] {
                 let mut retired = args;
                 retired[index] = version;

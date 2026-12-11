@@ -127,17 +127,25 @@ impl PgStore {
                             let pending = store
                                 .pending_metadata_command_envelope_any_epoch(node_id.as_u32())
                                 .map_err(|source| MetadataError::RouteEffectRejected { source })?;
-                            if let Some(MetadataCommandPayload::AbortStreamUpload(abort)) =
-                                pending.as_ref().map(MetadataCommandEnvelope::payload)
-                            {
-                                let session = store.get_stream_upload(session_id)?;
-                                if abort.matches_session(&session.bucket, &session.key, session_id) {
-                                    return Err(MetadataError::RouteEffectRejected {
-                                        source: StoreError::MetadataCommandContention {
-                                            context: "stream append preparation blocked by a pending abort",
-                                        },
-                                    });
+                            let closes_stream = match pending.as_ref().map(MetadataCommandEnvelope::payload) {
+                                Some(MetadataCommandPayload::AbortStreamUpload(abort)) => {
+                                    let session = store.get_stream_upload(session_id)?;
+                                    abort.matches_session(&session.bucket, &session.key, session_id)
                                 }
+                                Some(MetadataCommandPayload::AbortMultipartUpload(abort)) => {
+                                    let session = store.get_stream_upload(session_id)?;
+                                    abort.bucket == session.bucket && abort.key == session.key
+                                        && matches!(session.target, crate::StreamUploadTarget::UploadPart { upload_id, .. }
+                                            if upload_id == abort.upload_id)
+                                }
+                                _ => false,
+                            };
+                            if closes_stream {
+                                return Err(MetadataError::RouteEffectRejected {
+                                    source: StoreError::MetadataCommandContention {
+                                        context: "stream append preparation blocked by a pending abort",
+                                    },
+                                });
                             }
                             #[cfg(test)]
                             if let Some(hook) =

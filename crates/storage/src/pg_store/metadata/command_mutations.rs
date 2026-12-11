@@ -9,6 +9,11 @@ struct StreamAppendCommandPreflight {
     matches_local_preparation: bool,
 }
 
+type MultipartAbortStreamPublication = (
+    Option<u64>,
+    Vec<(SessionId, crate::types::StreamSegmentPreparation)>,
+);
+
 impl PgStore {
     pub(in crate::node_runtime) fn stream_append_primary_publication_cutoff(
         &self,
@@ -602,24 +607,13 @@ impl PgStore {
                 reason: "abort must retain the publication cutoff of its manifest".into(),
             }));
         }
-        if let Some(preparation) = command.prepared_segment {
-            let next_index = staged_segments.last().map_or(Some(0), |segment| {
-                segment.segment_index.checked_add(1)
-            });
-            let next_vid = staged_segments
-                .iter()
-                .map(|segment| segment.segment_vid.get())
-                .max()
-                .unwrap_or(0)
-                .checked_add(1);
-            if next_index != Some(preparation.segment_index)
-                || next_vid != Some(preparation.segment_vid.get())
-            {
-                return Ok(Some(MetadataError::InvariantViolation {
-                    context: "abort stream upload command issued segment mismatch",
-                    reason: "issued segment does not follow the recorded manifest".into(),
-                }));
-            }
+        if command.prepared_segment.is_some_and(|preparation| {
+            !preparation.follows_manifest(staged_segments.iter())
+        }) {
+            return Ok(Some(MetadataError::InvariantViolation {
+                context: "abort stream upload command issued segment mismatch",
+                reason: "issued segment does not follow the recorded manifest".into(),
+            }));
         }
         let local_preparation = self.load_stream_segment_preparation(&command.session_id)?;
         if (check_issuer_preparation || local_preparation.is_some())
@@ -791,6 +785,15 @@ impl PgStore {
         }
 
         let session = self.get_stream_upload(&command.session_id)?;
+        if self.load_stream_published_segment_cutoff(&command.session_id)?
+            != command.part.published_segment_cutoff
+            || (!command.segments.is_empty() && command.part.published_segment_cutoff.is_none())
+        {
+            return Err(MetadataError::InvariantViolation {
+                context: "commit stream part command publication cutoff mismatch",
+                reason: "finalized segments require their recorded publication bound".into(),
+            });
+        }
         if session.state != StreamUploadState::InProgress {
             return Err(MetadataError::StreamSessionNotInProgress {
                 state: session.state as u8,
@@ -909,8 +912,8 @@ impl PgStore {
             .execute(
                 "INSERT OR REPLACE INTO multipart_parts \
                  (upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-                  part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     part.upload_id,
                     part.part_number,
@@ -925,6 +928,7 @@ impl PgStore {
                     part.ec_m,
                     part.last_modified as i64,
                     part.checksum.as_ref().map(|checksum| checksum.as_slice()),
+                    part.published_segment_cutoff.map(|value| value as i64),
                 ],
             )
             .map_err(|e| MetadataError::Db {
@@ -1245,6 +1249,49 @@ impl PgStore {
         Ok(segments)
     }
 
+    fn load_multipart_abort_cleanup(
+        &self,
+        upload: MultipartUploadRecord,
+    ) -> Result<AbortMultipartUploadCleanup, MetadataError> {
+        let parts = self
+            .list_multipart_parts(&ListPartsReq {
+                upload_id: upload.upload_id.clone(),
+                part_number_marker: None,
+                max_parts: u32::MAX,
+            })?
+            .parts;
+        let streaming_segments = self.get_all_multipart_part_segments_for_upload(&upload.upload_id)?;
+        let stream_uploads = self.list_stream_uploads_for_multipart_upload(&upload.upload_id)?;
+        let stream_upload_segments = self.list_stream_segments_for_sessions(&stream_uploads)?;
+        let (published_segment_cutoff, prepared_segments) =
+            self.load_multipart_abort_stream_publication(&stream_uploads)?;
+        Ok(AbortMultipartUploadCleanup {
+            upload,
+            parts,
+            streaming_segments,
+            stream_uploads: stream_uploads.iter().map(TerminalStreamCleanupRecord::from).collect(),
+            stream_upload_segments,
+            published_segment_cutoff,
+            prepared_segments,
+        })
+    }
+
+    fn load_multipart_abort_stream_publication(
+        &self,
+        sessions: &[StreamUploadRecord],
+    ) -> Result<MultipartAbortStreamPublication, MetadataError> {
+        let mut published_segment_cutoff = None;
+        let mut prepared_segments = Vec::new();
+        for session in sessions {
+            let id = &session.session_id;
+            published_segment_cutoff = published_segment_cutoff.max(self.load_stream_published_segment_cutoff(id)?);
+            if let Some(preparation) = self.load_stream_segment_preparation(id)? {
+                prepared_segments.push((id.clone(), preparation));
+            }
+        }
+        Ok((published_segment_cutoff, prepared_segments))
+    }
+
     pub(crate) fn prepare_abort_multipart_upload_cleanup(
         &self,
         bucket: &BucketName,
@@ -1274,30 +1321,7 @@ impl PgStore {
                     UploadState::Completing => return Ok(None),
                 }
 
-                let parts = store
-                    .list_multipart_parts(&ListPartsReq {
-                        upload_id: upload_id.clone(),
-                        part_number_marker: None,
-                        max_parts: u32::MAX,
-                    })?
-                    .parts;
-                let streaming_segments =
-                    store.get_all_multipart_part_segments_for_upload(upload_id)?;
-                let stream_uploads = store.list_stream_uploads_for_multipart_upload(upload_id)?;
-                let stream_upload_segments =
-                    store.list_stream_segments_for_sessions(&stream_uploads)?;
-                let stream_uploads = stream_uploads
-                    .iter()
-                    .map(TerminalStreamCleanupRecord::from)
-                    .collect();
-
-                Ok(Some(AbortMultipartUploadCleanup {
-                    upload,
-                    parts,
-                    streaming_segments,
-                    stream_uploads,
-                    stream_upload_segments,
-                }))
+                store.load_multipart_abort_cleanup(upload).map(Some)
             },
         )
     }
@@ -1326,31 +1350,7 @@ impl PgStore {
                     UploadState::Completing => return Ok(None),
                 }
 
-                let parts = store
-                    .list_multipart_parts(&ListPartsReq {
-                        upload_id: upload.upload_id.clone(),
-                        part_number_marker: None,
-                        max_parts: u32::MAX,
-                    })?
-                    .parts;
-                let streaming_segments =
-                    store.get_all_multipart_part_segments_for_upload(&upload.upload_id)?;
-                let stream_uploads =
-                    store.list_stream_uploads_for_multipart_upload(&upload.upload_id)?;
-                let stream_upload_segments =
-                    store.list_stream_segments_for_sessions(&stream_uploads)?;
-                let stream_uploads = stream_uploads
-                    .iter()
-                    .map(TerminalStreamCleanupRecord::from)
-                    .collect();
-
-                Ok(Some(AbortMultipartUploadCleanup {
-                    upload,
-                    parts,
-                    streaming_segments,
-                    stream_uploads,
-                    stream_upload_segments,
-                }))
+                store.load_multipart_abort_cleanup(upload).map(Some)
             },
         )
     }
@@ -1435,6 +1435,18 @@ impl PgStore {
                     return Err(MetadataError::InvariantViolation {
                         context: "abort multipart upload command (stream upload segments mismatch)",
                         reason: "metadata state does not satisfy the operation invariant".into(),
+                    });
+                }
+                let (published_cutoff, local_preparations) =
+                    store.load_multipart_abort_stream_publication(&stream_uploads)?;
+                if published_cutoff != command.cleanup.published_segment_cutoff
+                    || local_preparations.iter().any(|preparation| {
+                        !command.cleanup.prepared_segments.contains(preparation)
+                    })
+                {
+                    return Err(MetadataError::InvariantViolation {
+                        context: "abort multipart upload command (stream publication mismatch)",
+                        reason: "abort must retain the published cutoff and exact local preparations".into(),
                     });
                 }
                 for session in &command.cleanup.stream_uploads {

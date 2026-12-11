@@ -120,6 +120,25 @@ fn prepared_stream_part<T>(
     }
 }
 
+fn stream_part_published_cutoff(
+    cluster: &crate::StorageCluster,
+    bucket: &crate::BucketName,
+    key: &crate::ObjectKey,
+    session_id: &crate::SessionId,
+) -> Option<u64> {
+    let pg_id = cluster.object_metadata_pg(bucket, key).pg_id();
+    let primary = cluster
+        .local_map
+        .metadata_pg_primary_node(cluster.operation_epoch(), pg_id)
+        .unwrap();
+    primary
+        .storage_node()
+        .get_pg(pg_id.get())
+        .unwrap()
+        .load_stream_published_segment_cutoff(session_id)
+        .unwrap()
+}
+
 fn stream_part_finalize_input<'a>(
     upload_id: &'a crate::UploadId,
     session_id: &'a crate::SessionId,

@@ -2317,6 +2317,13 @@ fn stream_upload_part_staging_and_finalize_use_object_metadata_commands() {
         ec_m: segment.ec_m,
         last_modified: 123_456,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let expected_part = cluster
         .finalize_upload_part_stream(
@@ -5399,9 +5406,10 @@ fn multipart_completion_drains_pending_abort_before_completing() {
         },
     ));
 
-    assert!(cluster
-        .abort_multipart_upload(&bucket, &key, &req.upload_id)
-        .expect("published multipart abort must hand trailing convergence to recovery"));
+    assert!(matches!(
+        cluster.abort_multipart_upload(&bucket, &key, &req.upload_id),
+        Err(crate::ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery)
+    ));
     drop(hook_guard);
     assert!(!fail_once.load(Ordering::SeqCst));
     assert!(

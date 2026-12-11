@@ -20,6 +20,39 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Whole-upload abort and Direct PUT sweep
+
+PG schema **16** adds `multipart_parts.published_segment_cutoff`. Finalizing a
+streamed part copies the last published append cutoff into its durable part row.
+Whole-upload abort and part replacement use that cutoff when removing committed
+shard files and acknowledgements, so a live duplicate append cannot republish
+them after cleanup. Canonical state **12** and checkpoint **10** include the new
+column; the v10 checkpoint specimen contains a part with a non-NULL cutoff.
+Applied metadata command **18** carries the cutoff in committed part records,
+and storage RPC **39** carries it in part-finalization snapshots and part records.
+The v17 command, v38 RPC, schema-15, canonical-11 and checkpoint-9 evidence is
+retained for rejected predecessor formats.
+The [checkpoint-v10 specimen](../crates/storage/src/pg_store/testdata/checkpoint_v10_canonical_v12_pg_v16_sse_s3_v5.hex),
+[command-v18 object corpus](../crates/storage/src/metadata_command_v18_sse_s3_v5_object_corpus.hex),
+and [RPC-v39 stream corpus](../crates/storage/src/storage_rpc/testdata/stream_creation_rpc_v39_command_v18_sse_s3_v5.hex)
+are compared against the current writers and decoded independently by the
+format tests.
+
+PG schema **15** adds the partial `idx_direct_put_staging_reservations`
+index over reservation IDs with a non-NULL Direct PUT staging record. It
+supports the bounded sweep's exact page query without visiting stream
+reservations. The row format, canonical state **11**, and checkpoint **9**
+remain unchanged.
+
+Applied metadata command **17** extends AbortMultipartUpload after its
+existing cleanup proof with the maximum published cutoff across active part
+streams and an ordered list of their issued segment placements. The pending
+install checks that complete snapshot before closing the upload. The applied
+command retains custody of prepared-only streams through same-epoch recovery.
+Storage RPC **38** carried the same fields in the abort builder response and
+expected cleanup snapshot. The v16 command and v37 RPC specimens remain
+rejection evidence; v17 and v38 frozen specimens pin the predecessor grammar.
+
 ## Direct PUT Staging and Release
 
 PG schema **14** adds nullable `direct_put_staging` to generation

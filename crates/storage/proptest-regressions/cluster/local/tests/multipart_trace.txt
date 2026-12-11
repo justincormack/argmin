@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0c0421e4bfc598db013469bd3169f3793d06963ba991760cdcccf200d9492718 # shrinks to ops = [Create { slot_seed: 179, key_seed: 0 }, UploadStreamPart { slot_seed: 17, payload_seed: 0 }, Complete { slot_seed: 179 }]

@@ -1137,6 +1137,8 @@ fn upload_part_payload_generations_do_not_recycle_after_finalize_or_abort_and_re
         ec_m: segment.ec_m,
         last_modified: 123_456,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
     cluster
         .finalize_upload_part_stream(
@@ -1327,7 +1329,7 @@ fn multipart_abort_fanout_rejects_live_crossed_reservation_subjects() {
         reservation.reservation_id == crossed_operation_proof.reservation_id
     }));
     let malformed = command(crossed_operation_proof.clone());
-    insert_pending_metadata_command_for_test(&map, pg_id, &bucket, &malformed);
+    force_insert_pending_metadata_command_for_test(&map, pg_id, &bucket, &malformed);
     cluster
         .drain_pending_object_metadata_commands_for_bucket(pg_id, &bucket)
         .unwrap();
@@ -1394,7 +1396,12 @@ fn multipart_abort_fanout_rejects_live_crossed_reservation_subjects() {
         .iter()
         .flatten()
         .any(|reservation| reservation.reservation_id == co_crossed_proof.reservation_id));
-    insert_pending_metadata_command_for_test(&map, pg_id, &crossed_bucket, &co_crossed_command);
+    force_insert_pending_metadata_command_for_test(
+        &map,
+        pg_id,
+        &crossed_bucket,
+        &co_crossed_command,
+    );
     cluster
         .drain_pending_object_metadata_commands_for_bucket(pg_id, &crossed_bucket)
         .unwrap();
@@ -1520,7 +1527,7 @@ fn multipart_abort_recovery_rejects_forged_part_segment_cleanup() {
     cluster
         .validate_metadata_command_bucket_write_reservation(&command)
         .unwrap();
-    insert_pending_metadata_command_for_test(&map, pg_id, &bucket, &command);
+    force_insert_pending_metadata_command_for_test(&map, pg_id, &bucket, &command);
     let error = cluster
         .drain_pending_object_metadata_commands_for_bucket(pg_id, &bucket)
         .unwrap_err();
@@ -2936,9 +2943,10 @@ fn multipart_abort_partial_apply_retry_cleans_uploaded_part_payload() {
         },
     ));
 
-    assert!(cluster
-        .abort_multipart_upload(&bucket, &key, &upload_id)
-        .expect("published multipart abort must hand trailing convergence to recovery"));
+    assert!(matches!(
+        cluster.abort_multipart_upload(&bucket, &key, &upload_id),
+        Err(crate::ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery)
+    ));
     drop(hook_guard);
 
     assert!(
@@ -3216,9 +3224,10 @@ fn multipart_abort_partial_apply_reopens_and_converges() {
         },
     ));
 
-    assert!(cluster
-        .abort_multipart_upload(&bucket, &key, &upload_id)
-        .unwrap());
+    assert!(matches!(
+        cluster.abort_multipart_upload(&bucket, &key, &upload_id),
+        Err(crate::ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery)
+    ));
     drop(hook_guard);
     let pending = pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket)
         .expect("partial abort must leave a durable primary pending slot before reopen");
@@ -4271,6 +4280,10 @@ fn multipart_abort_pending_install_conflict_cleans_committed_stream_part() {
                 ec_m: staging_segments[0].ec_m,
                 last_modified: 123_456,
                 checksum: None,
+
+                published_segment_cutoff: pg
+                    .load_stream_published_segment_cutoff(&session_for_hook)
+                    .unwrap(),
             };
             let segments = staging_segments
                 .iter()
@@ -4464,6 +4477,8 @@ fn upload_part_stream_create_pending_install_race_reloads_after_abort() {
                         key: hook_key.clone(),
                         upload_id: hook_upload_id.clone(),
                         cleanup: crate::AbortMultipartUploadCleanup {
+                            prepared_segments: Vec::new(),
+                            published_segment_cutoff: None,
                             upload: hook_upload.clone(),
                             parts: Vec::new(),
                             streaming_segments: Vec::new(),

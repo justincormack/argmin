@@ -7,12 +7,15 @@ use super::*;
 enum Target {
     PutObject,
     UploadPart,
+    MultipartUpload,
+    FinalizedMultipartPart,
 }
 
 #[derive(Clone, Copy)]
 enum PauseAfter {
     Preparation,
     PublishedAppend,
+    PublishedAppendCleanupFailure,
     PreparedPayloadBeforeRestart,
     MissingPublicationCutoff,
 }
@@ -80,7 +83,7 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
                 .unwrap();
             (crate::StreamUploadTarget::PutObject, encrypted)
         }
-        Target::UploadPart => {
+        Target::UploadPart | Target::MultipartUpload | Target::FinalizedMultipartPart => {
             let encrypted = crate::tests::sse_s3_multipart_segment_test_fixture(payload, 2, 0);
             let (completion, _) =
                 seed_streamed_multipart_completion(&cluster, &bucket, &key, "latestreamcleanup");
@@ -141,6 +144,23 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
             || admission.require_valid_now_raw(),
             &mut || Ok(()),
         )
+    };
+    let abort = || -> Result<(), crate::ObjectPgActionError> {
+        if matches!(
+            target,
+            Target::MultipartUpload | Target::FinalizedMultipartPart
+        ) {
+            let crate::StreamUploadTarget::UploadPart { upload_id, .. } = &expected_target else {
+                unreachable!("multipart fixture has an UploadPart stream");
+            };
+            let upload = cluster.load_in_progress_multipart_upload(&bucket, &key, upload_id)?;
+            assert!(cluster.abort_authorized_multipart_upload(
+                &crate::AuthorizedMultipartUploadAbort::assume_authorized(upload)
+            )?);
+        } else {
+            cluster.abort_stream_upload_session(&bucket, &key, &session_id)?;
+        }
+        Ok(())
     };
     if matches!(pause_after, PauseAfter::MissingPublicationCutoff) {
         let written = write().unwrap();
@@ -242,18 +262,24 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
                 }
                 Ok(())
             }));
-        assert!(cluster
-            .abort_stream_upload_session(&bucket, &key, &session_id)
-            .is_err());
+        assert!(abort().is_err());
         drop(hook);
         let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
         let command = pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket)
             .expect("applied abort holds prepared payload cleanup");
-        let MetadataCommandPayload::AbortStreamUpload(abort) = command.payload() else {
-            panic!("expected the prepared stream abort");
+        let placed = match command.payload() {
+            MetadataCommandPayload::AbortStreamUpload(abort) => {
+                assert!(abort.staged_segments.is_empty());
+                abort.prepared_segment.unwrap()
+            }
+            MetadataCommandPayload::AbortMultipartUpload(abort) => {
+                assert!(abort.cleanup.stream_upload_segments.is_empty());
+                assert_eq!(abort.cleanup.prepared_segments.len(), 1);
+                assert_eq!(abort.cleanup.prepared_segments[0].0, session_id);
+                abort.cleanup.prepared_segments[0].1
+            }
+            _ => panic!("expected a prepared abort"),
         };
-        assert!(abort.staged_segments.is_empty());
-        let placed = abort.prepared_segment.unwrap();
         assert_eq!(placed.segment_index, segment.segment_index);
         assert_eq!(placed.segment_vid, segment.segment_vid);
         assert_eq!(placed.data_pg_id, segment.data_pg_id);
@@ -329,7 +355,10 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         assert_eq!(shard_state(&reopened, segment), absent);
         return;
     }
-    let published_witness = if matches!(pause_after, PauseAfter::PublishedAppend) {
+    let published_witness = if matches!(
+        pause_after,
+        PauseAfter::PublishedAppend | PauseAfter::PublishedAppendCleanupFailure
+    ) {
         let written = write().unwrap();
         let batch: Vec<_> = written
             .iter()
@@ -395,9 +424,84 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         None
     };
 
-    cluster
-        .abort_stream_upload_session(&bucket, &key, &session_id)
-        .unwrap();
+    if matches!(target, Target::FinalizedMultipartPart) {
+        let crate::StreamUploadTarget::UploadPart {
+            ref upload_id,
+            part_number,
+        } = expected_target
+        else {
+            unreachable!("finalized part fixture has an UploadPart stream");
+        };
+        cluster
+            .finalize_upload_part_stream(
+                &bucket,
+                &key,
+                stream_part_finalize_input(
+                    upload_id,
+                    &session_id,
+                    part_number,
+                    encrypted.logical_size,
+                    encrypted.payload_crc64,
+                ),
+                |_| {
+                    Ok::<_, ()>(crate::PreparedStreamPartCommit {
+                        value: (),
+                        last_modified: 123_456,
+                        checksum: None,
+                    })
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cluster
+                .load_stream_upload_session(&bucket, &key, &session_id)
+                .unwrap_err()
+                .kind(),
+            crate::StreamUploadFailureKind::SessionNotFound
+        );
+    }
+
+    if matches!(pause_after, PauseAfter::PublishedAppendCleanupFailure) {
+        let _serial = lock_payload_cleanup_hook_test();
+        let failed_key = ShardKey::new(&segment.segment_okh, segment.segment_vid.get(), 0);
+        let hook =
+            cluster.test_install_before_placed_payload_shard_delete_hook(Arc::new(move |key| {
+                if *key == failed_key {
+                    return Err(StoreError::Io {
+                        context: "finalized part cleanup unavailable",
+                        source: std::io::Error::other("injected file cleanup failure"),
+                    });
+                }
+                Ok(())
+            }));
+        assert!(abort().is_err());
+        let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
+        let command = pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket)
+            .expect("failed finalized-part cleanup must remain pending");
+        let MetadataCommandPayload::AbortMultipartUpload(pending) = command.payload() else {
+            panic!("expected a pending whole-upload abort");
+        };
+        assert!(pending.cleanup.revokes_stream_shard_writes());
+        assert_eq!(pending.cleanup.parts.len(), 2);
+        assert!(pending
+            .cleanup
+            .parts
+            .iter()
+            .any(|part| part.part_number == 2 && part.published_segment_cutoff.is_some()));
+        drop(hook);
+        assert_eq!(
+            cluster
+                .drain_pending_metadata_commands_for_static_map()
+                .unwrap(),
+            1
+        );
+        assert!(
+            pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket).is_none()
+        );
+    } else {
+        abort().unwrap();
+    }
     assert_eq!(
         cluster
             .load_stream_upload_session(&bucket, &key, &session_id)
@@ -469,4 +573,153 @@ fn streamed_put_abort_fences_duplicate_of_published_append() {
 #[test]
 fn upload_part_abort_fences_duplicate_of_published_append() {
     assert_abort_fences_delayed_stream_write(Target::UploadPart, PauseAfter::PublishedAppend);
+}
+
+#[test]
+fn whole_multipart_abort_fences_prepared_part_write() {
+    assert_abort_fences_delayed_stream_write(Target::MultipartUpload, PauseAfter::Preparation);
+}
+
+#[test]
+fn whole_multipart_abort_recovers_prepared_part_cleanup_after_reopen() {
+    assert_abort_fences_delayed_stream_write(
+        Target::MultipartUpload,
+        PauseAfter::PreparedPayloadBeforeRestart,
+    );
+}
+
+#[test]
+fn whole_multipart_abort_fences_duplicate_of_published_append() {
+    assert_abort_fences_delayed_stream_write(Target::MultipartUpload, PauseAfter::PublishedAppend);
+}
+
+#[test]
+fn whole_multipart_abort_fences_duplicate_after_part_finalization() {
+    assert_abort_fences_delayed_stream_write(
+        Target::FinalizedMultipartPart,
+        PauseAfter::PublishedAppend,
+    );
+}
+
+#[test]
+fn whole_multipart_abort_retains_failed_finalized_part_cleanup() {
+    assert_abort_fences_delayed_stream_write(
+        Target::FinalizedMultipartPart,
+        PauseAfter::PublishedAppendCleanupFailure,
+    );
+}
+
+#[test]
+fn whole_multipart_abort_retries_when_preparation_races_pending_install() {
+    let tmp = test_util::tempdir();
+    let map = Arc::new(
+        LocalClusterMap::open(
+            tmp.path(),
+            &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
+            &[0, 1, 2, 3],
+            EcShape { k: 2, m: 1 },
+        )
+        .unwrap(),
+    );
+    let (bucket, key, _, _) = bucket_key_with_distinct_object_and_data_pg(
+        map.node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology(),
+    );
+    let cluster = StorageCluster::from_static_local_map(map).unwrap();
+    create_test_bucket(&cluster, &bucket);
+    let (completion, _) =
+        seed_streamed_multipart_completion(&cluster, &bucket, &key, "racedmultipartabort");
+    let upload_id = completion.upload_id;
+    let upload = cluster
+        .load_in_progress_multipart_upload(&bucket, &key, &upload_id)
+        .unwrap();
+    let session_id = crate::SessionId::try_from("cd".repeat(16)).unwrap();
+    cluster
+        .create_upload_part_stream_session(
+            &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+            2,
+            &session_id,
+        )
+        .unwrap();
+    let encrypted = crate::tests::sse_s3_multipart_segment_test_fixture(b"raced part", 2, 0);
+    let logical_size = encrypted.logical_size;
+    let storage_crc64 = encrypted.storage_crc64;
+    let payload_crc64 = encrypted.payload_crc64;
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let captured_for_hook = Arc::clone(&captured);
+    let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let invoked_for_hook = Arc::clone(&invoked);
+    let cluster_for_hook = Arc::clone(&cluster);
+    let bucket_for_hook = bucket.clone();
+    let key_for_hook = key.clone();
+    let session_for_hook = session_id.clone();
+    let _hook =
+        cluster.test_install_before_abort_multipart_pending_install_hook(Arc::new(move || {
+            if invoked_for_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(
+                &cluster_for_hook,
+            ));
+            let admission = handle.admit_current_route().unwrap();
+            let route = crate::cluster::PutObjectMutationEffectRoute {
+                bucket_pg_id: cluster_for_hook.bucket_metadata_pg(&bucket_for_hook),
+                object_pg_id: cluster_for_hook.object_metadata_pg(&bucket_for_hook, &key_for_hook),
+                bucket: &bucket_for_hook,
+                key: &key_for_hook,
+                effect_fence: admission.effect_fence(),
+            };
+            let prepared = cluster_for_hook
+                .test_prepare_admitted_stream_append(
+                    route,
+                    &crate::PrepareStreamUploadSegmentAppendReq {
+                        session_id: session_for_hook.clone(),
+                        segment_index: 0,
+                        size: logical_size,
+                        segment_crc64: storage_crc64,
+                        payload_crc64,
+                    },
+                    || admission.require_valid_now_raw(),
+                )
+                .unwrap();
+            *captured_for_hook.lock().unwrap() =
+                Some((prepared.segment.clone(), prepared.effect_fence));
+        }));
+
+    assert!(cluster
+        .abort_multipart_upload(&bucket, &key, &upload_id)
+        .unwrap());
+    assert!(invoked.load(std::sync::atomic::Ordering::SeqCst));
+    let (segment, issued_fence) = captured.lock().unwrap().take().unwrap();
+    issued_fence
+        .require_valid_for(cluster.operation_epoch())
+        .unwrap();
+    let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&cluster));
+    let admission = handle.admit_current_route().unwrap();
+    let prepared = crate::cluster::PreparedStreamSegmentAppend {
+        route: crate::cluster::PutObjectMutationEffectRoute {
+            bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
+            object_pg_id: cluster.object_metadata_pg(&bucket, &key),
+            bucket: &bucket,
+            key: &key,
+            effect_fence: admission.effect_fence(),
+        },
+        target: crate::StreamUploadTarget::UploadPart {
+            upload_id,
+            part_number: 2,
+        },
+        segment: segment.clone(),
+        effect_fence: issued_fence,
+    };
+    assert!(cluster
+        .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+            &prepared,
+            &encrypted.storage_bytes,
+            || admission.require_valid_now_raw(),
+            &mut || Ok(()),
+        )
+        .is_err());
+    assert_eq!(shard_state(&cluster, &segment), vec![(false, false); 3]);
 }

@@ -6678,6 +6678,13 @@ fn stream_part_finalize_rejects_staged_payload_crc64_mismatch() {
         ec_m: segment.ec_m,
         last_modified: 123_456,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let err = cluster
         .finalize_upload_part_stream(
@@ -6759,6 +6766,13 @@ fn stream_part_finalize_abandons_expired_install_then_retries_transported_conten
         ec_m: segment.ec_m,
         last_modified: 123_456,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let expired = Arc::new(AtomicBool::new(false));
     let hook_expired = Arc::clone(&expired);
@@ -6926,6 +6940,13 @@ fn multipart_payload_snapshot_does_not_treat_shard_rows_without_files_as_absent(
         ec_m: segment.ec_m,
         last_modified: 123_456,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let _ = cluster
         .finalize_upload_part_stream(
@@ -7505,6 +7526,13 @@ fn stream_part_finalize_pending_drain_cleans_terminal_stream_session() {
         ec_m: segment.ec_m,
         last_modified: 123_456,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let expected_segments = vec![crate::MultipartPartSegmentRecord {
         shard_integrity: segment.shard_integrity.clone(),
@@ -7637,6 +7665,13 @@ fn stream_part_finalize_matching_pending_install_race_returns_success() {
         ec_m: segment.ec_m,
         last_modified: 123_459,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let expected_segments = vec![crate::MultipartPartSegmentRecord {
         shard_integrity: segment.shard_integrity.clone(),
@@ -7801,6 +7836,13 @@ fn upload_part_stream_finalize_partial_apply_reopens_and_converges() {
         ec_m: segment.ec_m,
         last_modified: 123_459,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let expected_segments = vec![crate::MultipartPartSegmentRecord {
         shard_integrity: segment.shard_integrity.clone(),
@@ -8330,6 +8372,13 @@ fn upload_part_stream_finalize_finishes_terminal_pending_slot() {
         ec_m: segment.ec_m,
         last_modified: 123_458,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let segments = vec![crate::MultipartPartSegmentRecord {
         shard_integrity: segment.shard_integrity.clone(),
@@ -8743,6 +8792,13 @@ fn upload_part_stream_finalize_committed_response_loss_retry_sees_terminal_part(
         ec_m: segment.ec_m,
         last_modified: 123_460,
         checksum: None,
+
+        published_segment_cutoff: stream_part_published_cutoff(
+            &cluster,
+            &bucket,
+            &key,
+            &session_id,
+        ),
     };
     let expected_segments = vec![crate::MultipartPartSegmentRecord {
         shard_integrity: segment.shard_integrity.clone(),

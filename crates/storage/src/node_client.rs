@@ -783,6 +783,7 @@ fn load_stream_part_finalize_snapshot_from_pg(
     };
     let existing_part_generation = existing_part.as_ref().map(|part| part.generation);
     let staging_segments = pg.list_stream_segments(session_id)?;
+    let published_segment_cutoff = pg.load_stream_published_segment_cutoff(session_id)?;
     let displaced_segments =
         PgMetadataStore::get_all_multipart_part_segments_for_upload(pg, upload_id)?
             .into_iter()
@@ -794,6 +795,7 @@ fn load_stream_part_finalize_snapshot_from_pg(
             upload,
             existing_part_generation,
             staging_segments,
+            published_segment_cutoff,
         },
         part_generation_id,
         existing_part,

@@ -95,7 +95,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v14_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v16_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -103,7 +103,7 @@ fn current_pg_schema_v14_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        14
+        16
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -2785,6 +2785,8 @@ fn test_multipart_part(upload_id: UploadId, part_number: u32) -> MultipartPartRe
         ec_m: 1,
         last_modified: 42 + u64::from(part_number),
         checksum: None,
+
+        published_segment_cutoff: None,
     }
 }
 
@@ -5106,7 +5108,7 @@ fn metadata_command_checkpoint_catalogue_persists_and_lists_newest_valid_candida
         "framed-v6",
         "framed-v7",
         "framed-v8",
-        "framed-v10",
+        "framed-v9",
     ] {
         let (checkpoint_crc64, checkpoint_bytes) = if format == "corrupt" {
             (second_checkpoint.checkpoint_crc64, vec![0])
@@ -5119,7 +5121,7 @@ fn metadata_command_checkpoint_catalogue_persists_and_lists_newest_valid_candida
                 "framed-v6" => 6,
                 "framed-v7" => 7,
                 "framed-v8" => 8,
-                "framed-v10" => 10,
+                "framed-v9" => 9,
                 _ => 1,
             };
             let mut unsupported = second_checkpoint.clone();
@@ -6196,7 +6198,7 @@ fn metadata_command_replica_state_rejects_unsupported_carrier_encodings() {
         (
             "state_digest_encoding_version",
             "state-digest",
-            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 12_u8][..],
+            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 13_u8][..],
         ),
     ] {
         for &version in versions {
@@ -7450,7 +7452,7 @@ fn recovery_rejects_resealed_unsupported_abandoned_command_versions_before_mutat
 
 #[test]
 fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -7543,7 +7545,7 @@ fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutatio
 
 #[test]
 fn recovery_rejects_resealed_unsupported_applied_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -8624,6 +8626,8 @@ fn abort_multipart_command_validates_cleanup_before_accepting_lagging_stream_all
         key: upload.key.clone(),
         upload_id: upload_id.clone(),
         cleanup: AbortMultipartUploadCleanup {
+            prepared_segments: Vec::new(),
+            published_segment_cutoff: None,
             upload,
             parts: Vec::new(),
             streaming_segments: Vec::new(),
@@ -8648,6 +8652,8 @@ fn abort_multipart_command_validates_cleanup_before_accepting_lagging_stream_all
         ec_m: 0,
         last_modified: 1,
         checksum: None,
+
+        published_segment_cutoff: None,
     });
     assert!(matches!(
         store.apply_abort_multipart_upload_command(&mismatched_parts),

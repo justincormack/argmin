@@ -776,6 +776,13 @@ impl super::StorageCluster {
             &mut work_budget,
             false,
         )? {
+            NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery
+            | NewObjectMetadataCommandApplyOutcome::TerminalCleanupPending
+                if matches!(command.payload(), MetadataCommandPayload::AbortMultipartUpload(abort)
+                    if abort.cleanup.revokes_stream_shard_writes()) =>
+            {
+                Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery)
+            }
             NewObjectMetadataCommandApplyOutcome::Applied
             | NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery
             | NewObjectMetadataCommandApplyOutcome::TerminalCleanupPending => Ok(()),
@@ -5072,41 +5079,64 @@ impl super::StorageCluster {
         &self,
         cleanup: &FinalizeStreamPartCleanup,
     ) -> Result<(), ObjectPgActionError> {
-        self.delete_multipart_part_segments_at_retained_epoch(&cleanup.displaced_segments)
+        self.delete_multipart_part_segments_at_retained_epoch(
+            &cleanup.displaced_segments,
+            cleanup.displaced_part.as_slice(),
+        )
     }
 
     pub(super) fn delete_abort_multipart_cleanup_at_retained_epoch(
         &self,
         cleanup: &AbortMultipartUploadCleanup,
-    ) -> Result<(), ObjectPgActionError> {
+    ) -> Result<bool, ObjectPgActionError> {
         let committed_cleanup =
-            self.delete_multipart_part_segments_at_retained_epoch(&cleanup.streaming_segments);
-        // Active sessions and committed parts are independent obligations. A
-        // failed committed participant cannot starve active-session cleanup.
+            self.delete_multipart_part_segments_at_retained_epoch(&cleanup.streaming_segments, &cleanup.parts);
         let active_cleanup = self.delete_staged_stream_segment_payload_shards_at_retained_epoch(
             &cleanup.stream_upload_segments,
-            None,
+            cleanup.published_segment_cutoff.and_then(super::live_shard_publication_cutoff),
         );
+        let mut confirmed = true;
+        let mut first_error = None;
+        for (session_id, preparation) in &cleanup.prepared_segments {
+            match self.clean_prepared_stream_payload(session_id, *preparation) {
+                Ok(cleaned) => confirmed &= cleaned,
+                Err(error) => { first_error.get_or_insert(error); }
+            }
+        }
+        // Every physical participant gets an attempt before an error returns.
         committed_cleanup?;
-        active_cleanup
+        active_cleanup?;
+        first_error.map_or(Ok(confirmed), Err)
     }
 
     fn delete_multipart_part_segments_at_retained_epoch(
         &self,
         segments: &[MultipartPartSegmentRecord],
+        parts: &[MultipartPartRecord],
     ) -> Result<(), ObjectPgActionError> {
         let mut first_error = None;
         for segment in segments {
             let ec = EcShape { k: segment.ec_k, m: segment.ec_m };
             let keys = Self::payload_shard_set_keys(&segment.segment_okh, segment.segment_vid, ec);
-            if let Err(error) = self.try_delete_payload_shard_keys_at_epoch(
+            let Some(part) = parts.iter().find(|part| part.upload_id == segment.upload_id && part.part_number == segment.part_number) else {
+                first_error.get_or_insert(ObjectPgActionError::Metadata(MetadataError::InvariantViolation {
+                    context: "multipart segment cleanup part",
+                    reason: "committed segment has no matching part publication record".into(),
+                }));
+                continue;
+            };
+            let result = self.open_retained_payload_cleanup_for_shard_keys(
                 segment.placement_cluster_epoch,
                 segment.data_pg_id,
                 ec,
                 &segment.segment_okh,
                 segment.segment_vid,
                 keys,
-            ) {
+            ).and_then(|cleanup| self.finish_retained_payload_cleanup(
+                cleanup,
+                part.published_segment_cutoff.and_then(super::live_shard_publication_cutoff),
+            ));
+            if let Err(error) = result {
                 first_error.get_or_insert(ObjectPgActionError::Store(error));
             }
         }

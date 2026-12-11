@@ -138,6 +138,8 @@
             ec_m: 2,
             last_modified: 1_000,
             checksum: None,
+
+            published_segment_cutoff: None,
         };
         let reservation_id = crate::tests::stream_session_id("active-stream");
         let stream_create_request = CreateStreamUploadReq {
@@ -701,6 +703,8 @@
             ec_m: 2,
             last_modified: 1_000,
             checksum: None,
+
+            published_segment_cutoff: None,
         };
         let part_finalize_command = crate::clock::with_time_override(1_000, || {
             primary_route

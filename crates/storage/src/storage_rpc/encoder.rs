@@ -957,6 +957,13 @@ fn put_abort_multipart_upload_cleanup(out: &mut Vec<u8>, cleanup: &AbortMultipar
     for segment in &cleanup.stream_upload_segments {
         put_stream_upload_segment_record(out, segment);
     }
+    put_optional_u64(out, cleanup.published_segment_cutoff);
+    put_u32(out, u32::try_from(cleanup.prepared_segments.len())
+        .expect("multipart abort preparation count must fit in u32"));
+    for (session_id, preparation) in &cleanup.prepared_segments {
+        put_string(out, session_id.as_str());
+        out.extend_from_slice(&preparation.encode());
+    }
 }
 
 fn put_stream_upload_part_snapshot(out: &mut Vec<u8>, snapshot: &StreamUploadPartSnapshot) {
@@ -971,6 +978,7 @@ fn put_stream_upload_part_snapshot(out: &mut Vec<u8>, snapshot: &StreamUploadPar
     for segment in &snapshot.staging_segments {
         put_stream_upload_segment_record(out, segment);
     }
+    put_optional_u64(out, snapshot.published_segment_cutoff);
 }
 
 fn put_optional_multipart_part_record(out: &mut Vec<u8>, part: Option<&MultipartPartRecord>) {
@@ -1000,6 +1008,7 @@ fn put_multipart_part_record(out: &mut Vec<u8>, part: &MultipartPartRecord) {
         out,
         part.checksum.as_ref().map(|checksum| checksum.as_slice()),
     );
+    put_optional_u64(out, part.published_segment_cutoff);
 }
 
 fn put_stream_part_finalize_storage_snapshot(

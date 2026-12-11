@@ -4483,8 +4483,8 @@ impl PgMetadataStore for PgStore {
             self.conn.execute(
                 "INSERT OR REPLACE INTO multipart_parts \
                  (upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-                  part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     part.upload_id,
                     part.part_number,
@@ -4499,6 +4499,7 @@ impl PgMetadataStore for PgStore {
                     part.ec_m,
                     part.last_modified as i64,
                     part.checksum.as_ref().map(|checksum| checksum.as_slice()),
+                    part.published_segment_cutoff.map(|value| value as i64),
                 ],
             )?;
 
@@ -4604,8 +4605,8 @@ impl PgMetadataStore for PgStore {
                 self.conn.execute(
                     "INSERT OR REPLACE INTO multipart_parts \
                  (upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-                  part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         part.upload_id,
                         part.part_number,
@@ -4620,6 +4621,7 @@ impl PgMetadataStore for PgStore {
                         part.ec_m,
                         part.last_modified as i64,
                         part.checksum.as_ref().map(|checksum| checksum.as_slice()),
+                        part.published_segment_cutoff.map(|value| value as i64),
                     ],
                 )?;
 
@@ -4702,7 +4704,7 @@ impl PgMetadataStore for PgStore {
         self.conn
             .query_row(
                 "SELECT upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-                 part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum \
+                 part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff \
                  FROM multipart_parts WHERE upload_id = ?1 AND part_number = ?2",
                 params![upload_id.as_str(), part_number],
                 Self::row_to_multipart_part,
@@ -4753,7 +4755,7 @@ impl PgMetadataStore for PgStore {
             params_vec.push(Box::new(marker));
             params_vec.push(Box::new(limit));
             "SELECT upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-             part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum \
+             part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff \
              FROM multipart_parts \
              WHERE upload_id = ?1 AND part_number > ?2 \
              ORDER BY part_number ASC LIMIT ?3"
@@ -4761,7 +4763,7 @@ impl PgMetadataStore for PgStore {
         } else {
             params_vec.push(Box::new(limit));
             "SELECT upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-             part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum \
+             part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff \
              FROM multipart_parts \
              WHERE upload_id = ?1 \
              ORDER BY part_number ASC LIMIT ?2"
@@ -5117,7 +5119,7 @@ impl PgMetadataStore for PgStore {
             let omitted_parts = {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-                     part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum \
+                     part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff \
                      FROM multipart_parts WHERE upload_id = ?1 ORDER BY part_number ASC",
                 )?;
                 let rows =
@@ -5925,8 +5927,8 @@ impl PgMetadataStore for PgStore {
                 .execute(
                     "INSERT OR REPLACE INTO multipart_parts \
                      (upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, \
-                      part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                      part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         part.upload_id,
                         part.part_number,
@@ -5941,6 +5943,7 @@ impl PgMetadataStore for PgStore {
                         part.ec_m,
                         part.last_modified as i64,
                         part.checksum.as_ref().map(|checksum| checksum.as_slice()),
+                        part.published_segment_cutoff.map(|value| value as i64),
                     ],
                 )
                 .map_err(|e| MetadataError::Db {

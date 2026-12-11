@@ -2012,6 +2012,8 @@ fn mpu_part_checksum_round_trip() {
             ec_m: 2,
             last_modified: 100,
             checksum: Some(checksum_bytes.clone()),
+
+            published_segment_cutoff: None,
         })
         .unwrap();
 
@@ -2037,6 +2039,8 @@ fn mpu_part_checksum_round_trip() {
             ec_m: 2,
             last_modified: 200,
             checksum: None,
+
+            published_segment_cutoff: None,
         })
         .unwrap();
 
@@ -2313,6 +2317,8 @@ fn mpu_delete_upload_cascades_parts() {
             ec_m: 2,
             last_modified: 0,
             checksum: None,
+
+            published_segment_cutoff: None,
         })
         .unwrap();
 
@@ -2385,6 +2391,8 @@ fn mpu_upsert_part_and_get() {
             ec_m: 2,
             last_modified: 100,
             checksum: None,
+
+            published_segment_cutoff: None,
         })
         .unwrap();
     assert_eq!(prev, None);
@@ -2413,6 +2421,8 @@ fn mpu_upsert_part_and_get() {
             ec_m: 2,
             last_modified: 200,
             checksum: None,
+
+            published_segment_cutoff: None,
         })
         .unwrap();
     assert_eq!(prev, Some(0));
@@ -2464,6 +2474,8 @@ fn mpu_list_parts_pagination() {
                 ec_m: 2,
                 last_modified: 0,
                 checksum: None,
+
+                published_segment_cutoff: None,
             })
             .unwrap();
     }
@@ -2926,6 +2938,8 @@ fn mpu_upsert_part_nonexistent_upload_returns_no_such_upload() {
             ec_m: 2,
             last_modified: 0,
             checksum: None,
+
+            published_segment_cutoff: None,
         })
         .unwrap_err();
     assert!(
@@ -3235,6 +3249,8 @@ fn make_part(upload_id: &str, part_number: u32, generation: u32) -> MultipartPar
         ec_m: 2,
         last_modified: 1000,
         checksum: None,
+
+        published_segment_cutoff: None,
     }
 }
 
@@ -5301,6 +5317,8 @@ fn upsert_multipart_part_segments_replaces_prior_segments() {
         ec_m: 2,
         last_modified: 1000,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
     let make_segment = |segment_index, size, fill| MultipartPartSegmentRecord {
         shard_integrity: None,
@@ -5390,6 +5408,8 @@ fn commit_stream_part_replaces_prior_segments_on_reupload() {
         ec_m: 2,
         last_modified: 1000,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
 
     // First upload: 3 segments
@@ -5556,6 +5576,8 @@ fn commit_stream_part_rejects_wrong_upload_id() {
                 ec_m: 2,
                 last_modified: 1000,
                 checksum: None,
+
+                published_segment_cutoff: None,
             },
             &[],
         )
@@ -5622,6 +5644,8 @@ fn commit_stream_part_zero_segments_clears_prior() {
                 ec_m: 2,
                 last_modified: 1000,
                 checksum: None,
+
+                published_segment_cutoff: None,
             },
             &[
                 MultipartPartSegmentRecord {
@@ -5705,6 +5729,8 @@ fn commit_stream_part_zero_segments_clears_prior() {
                 ec_m: 2,
                 last_modified: 2000,
                 checksum: None,
+
+                published_segment_cutoff: None,
             },
             &[], // zero segments
         )
@@ -6249,6 +6275,8 @@ fn commit_stream_part_rejects_mismatched_segment_part_number() {
                 ec_m: 2,
                 last_modified: 1000,
                 checksum: None,
+
+                published_segment_cutoff: None,
             },
             &[MultipartPartSegmentRecord {
                 shard_integrity: None,
@@ -6332,6 +6360,8 @@ fn commit_stream_part_rejects_non_staging_segment_version_id() {
                 ec_m: 2,
                 last_modified: 1000,
                 checksum: None,
+
+                published_segment_cutoff: None,
             },
             &[MultipartPartSegmentRecord {
                 shard_integrity: None,
@@ -7576,6 +7606,8 @@ fn delete_multipart_part_segments_by_upload_id_cleans_up() {
             ec_m: 2,
             last_modified: 0,
             checksum: None,
+
+            published_segment_cutoff: None,
         })
         .unwrap();
 

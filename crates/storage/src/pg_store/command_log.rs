@@ -763,6 +763,7 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "ec_m",
             "last_modified",
             "checksum",
+            "published_segment_cutoff",
         ],
         order_columns: &["upload_id", "part_number"],
         filter: MetadataDigestFilter::AllRows,
@@ -3983,6 +3984,7 @@ impl PgStore {
         if !matches!(
             command.payload(),
             MetadataCommandPayload::AbortStreamUpload(_)
+                | MetadataCommandPayload::AbortMultipartUpload(_)
                 | MetadataCommandPayload::ReleaseObjectGeneration(_)
         ) {
             return Ok(());
@@ -4001,6 +4003,9 @@ impl PgStore {
             MetadataCommandPayload::AbortStreamUpload(abort) => self
                 .stream_abort_snapshot_conflict(abort, true)
                 .map(|conflict| conflict.is_some()),
+            MetadataCommandPayload::AbortMultipartUpload(abort) => self
+                .prepare_abort_multipart_upload_cleanup(&abort.bucket, &abort.key, &abort.upload_id)
+                .map(|current| current.as_ref() != Some(&abort.cleanup)),
             MetadataCommandPayload::ReleaseObjectGeneration(release) => self
                 .load_direct_put_staging(&release.bucket, &release.key, &release.reservation_id)
                 .map(|issued| issued.map(|staging| staging.placement) != release.staging),
@@ -7925,6 +7930,21 @@ mod canonical_format_baseline_tests {
         bytes
     }
 
+    fn frozen_checkpoint_v10() -> Vec<u8> {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v10_canonical_v12_pg_v16_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 8152);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                157, 195, 114, 227, 156, 80, 163, 109, 199, 73, 237, 221, 63, 18, 94, 92, 78, 204,
+                137, 214, 162, 238, 9, 167, 70, 16, 131, 17, 86, 36, 4, 26,
+            ]
+        );
+        bytes
+    }
+
     #[test]
     fn frozen_checkpoint_v8_is_rejected_independently_of_current_builders() {
         assert!(matches!(decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v8()),
@@ -7944,18 +7964,26 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v9_decodes_and_verifies_independently_of_current_builders() {
+    fn frozen_checkpoint_v9_is_rejected_independently_of_current_builders() {
+        assert!(matches!(
+            decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v9()),
+            Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 9 })
+        ));
+    }
+
+    #[test]
+    fn frozen_checkpoint_v10_decodes_and_verifies_independently_of_current_builders() {
         // Start from the literal predecessor candidate, not a checkpoint built
         // with today's table registry. On a format advance keep these bytes and
         // convert this acceptance test to exact version-rejection evidence.
-        let bytes = frozen_checkpoint_v9();
+        let bytes = frozen_checkpoint_v10();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         checkpoint.verify().unwrap();
         assert_eq!(checkpoint.cluster_epoch, ClusterEpoch::INITIAL);
         assert_eq!(checkpoint.pg_id, PgId::new(1));
         assert_eq!(checkpoint.applied_log_index, 0);
-        assert_eq!(checkpoint.state_digest.value(), 9727164101228063845);
-        assert_eq!(checkpoint.checkpoint_crc64, 8886081852095960927);
+        assert_eq!(checkpoint.state_digest.value(), 8801893915919683920);
+        assert_eq!(checkpoint.checkpoint_crc64, 17265795076508604719);
         assert_eq!(
             checkpoint
                 .table_blocks
@@ -7974,8 +8002,8 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v9_installs_and_reopens_with_exact_materialized_state() {
-        let bytes = frozen_checkpoint_v9();
+    fn frozen_checkpoint_v10_installs_and_reopens_with_exact_materialized_state() {
+        let bytes = frozen_checkpoint_v10();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8159,11 +8187,11 @@ mod canonical_format_baseline_tests {
                 5_623_325_047_351_608_253,
             )
         );
-        assert_eq!(state_digest, 9629984727182060438);
+        assert_eq!(state_digest, 6970102151729836210);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v11_checkpoint_v9_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v12_checkpoint_v10_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8239,8 +8267,8 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 11);
-        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 9);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 12);
+        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 10);
 
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8284,6 +8312,14 @@ mod canonical_format_baseline_tests {
                 ],
             )
             .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO multipart_parts (upload_id, part_number, generation, size, payload_crc64, etag, etag_kind, part_vid, placement_cluster_epoch, ec_k, ec_m, last_modified, checksum, published_segment_cutoff) \
+                 VALUES (?1, 1, 0, 3, 4, x'0102030405060708', 1, 2, 1, 2, 1, 102, NULL, 31000)",
+                params![upload_id.as_str()],
+            )
+            .unwrap();
         store.refresh_metadata_command_state_digest().unwrap();
 
         let checkpoint = store
@@ -8314,13 +8350,23 @@ mod canonical_format_baseline_tests {
             multipart_uploads.rows[0].values[checksum_type_index],
             MetadataCheckpointValue::Integer(1),
         );
+        let multipart_parts = checkpoint
+            .table_blocks
+            .iter()
+            .find(|block| block.table_name == "multipart_parts")
+            .unwrap();
+        let cutoff_index = multipart_parts
+            .columns
+            .iter()
+            .position(|column| column == "published_segment_cutoff")
+            .unwrap();
+        assert_eq!(
+            multipart_parts.rows[0].values[cutoff_index],
+            MetadataCheckpointValue::Integer(31_000),
+        );
 
         let encoded = encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
-        assert_eq!(
-            encoded,
-            frozen_checkpoint_v9(),
-            "append a new version-vector specimen; never rewrite the old checkpoint"
-        );
+        assert_eq!(encoded, frozen_checkpoint_v10());
         let encoded_sha256 = checksum::compute_checksum(ChecksumAlgorithm::Sha256, &encoded);
         let current_evidence = (
             checkpoint.state_digest.value(),
@@ -8343,12 +8389,12 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                9727164101228063845,
-                8886081852095960927,
-                7866,
+                8801893915919683920,
+                17265795076508604719,
+                8152,
                 [
-                    62, 28, 6, 229, 81, 214, 205, 130, 161, 40, 205, 167, 182, 221, 176, 139, 210,
-                    120, 21, 182, 180, 139, 172, 3, 162, 179, 60, 156, 95, 120, 145, 106
+                    157, 195, 114, 227, 156, 80, 163, 109, 199, 73, 237, 221, 63, 18, 94, 92, 78,
+                    204, 137, 214, 162, 238, 9, 167, 70, 16, 131, 17, 86, 36, 4, 26
                 ],
             )
         );

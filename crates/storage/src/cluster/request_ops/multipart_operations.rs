@@ -4043,6 +4043,7 @@ impl super::StorageCluster {
                 ec_m: ec.m,
                 last_modified: prepared.last_modified,
                 checksum: prepared.checksum.clone(),
+                published_segment_cutoff: storage_snapshot.auth_snapshot.published_segment_cutoff,
             };
             let segments = staging_segments
                 .iter()

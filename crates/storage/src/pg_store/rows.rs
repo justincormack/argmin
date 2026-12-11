@@ -103,7 +103,8 @@ impl PgStore {
 
     /// Map a row with columns (upload_id, part_number, generation, size,
     /// payload_crc64, etag, etag_kind, part_vid,
-    /// placement_cluster_epoch, ec_k, ec_m, last_modified, checksum) to a
+    /// placement_cluster_epoch, ec_k, ec_m, last_modified, checksum,
+    /// published_segment_cutoff) to a
     /// MultipartPartRecord.
     pub(super) fn row_to_multipart_part(
         row: &rusqlite::Row<'_>,
@@ -130,6 +131,7 @@ impl PgStore {
             ec_m: row.get::<_, u8>(10)?,
             last_modified: row.get::<_, i64>(11)? as u64,
             checksum,
+            published_segment_cutoff: row.get::<_, Option<i64>>(13)?.map(|value| value as u64),
         })
     }
 

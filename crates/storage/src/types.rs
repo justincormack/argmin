@@ -7732,6 +7732,8 @@ pub(crate) struct MultipartPartRecord {
     pub last_modified: u64,
     /// Raw checksum bytes for this part (None if no checksum).
     pub checksum: Option<ChecksumBytes>,
+    /// Longest still-relevant append publication grant for a finalized stream part.
+    pub published_segment_cutoff: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -8865,6 +8867,20 @@ impl StreamSegmentPreparation {
             && self.ec.m == segment.ec_m
     }
 
+    pub(crate) fn follows_manifest<'a>(
+        self,
+        segments: impl Iterator<Item = &'a StreamUploadSegmentRecord>,
+    ) -> bool {
+        let (next_index, highest_vid) = segments.fold((0, 0), |(_, highest_vid), segment| {
+            (
+                segment.segment_index.saturating_add(1),
+                highest_vid.max(segment.segment_vid.get()),
+            )
+        });
+        self.segment_index == next_index
+            && highest_vid.checked_add(1) == Some(self.segment_vid.get())
+    }
+
     pub(crate) fn encode(self) -> [u8; Self::ENCODED_LEN] {
         let mut bytes = [0; Self::ENCODED_LEN];
         bytes[..4].copy_from_slice(&self.segment_index.to_le_bytes());
@@ -8936,6 +8952,7 @@ pub(crate) struct StreamUploadPartSnapshot {
     pub(crate) upload: MultipartUploadRecord,
     pub(crate) existing_part_generation: Option<u32>,
     pub(crate) staging_segments: Vec<StreamUploadSegmentRecord>,
+    pub(crate) published_segment_cutoff: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8964,6 +8981,7 @@ pub struct FinalizeStreamPartOutcome<T> {
 #[derive(Debug, Clone)]
 pub(crate) struct FinalizeStreamPartCleanup {
     pub(crate) displaced_segments: Vec<MultipartPartSegmentRecord>,
+    pub(crate) displaced_part: Option<MultipartPartRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8973,9 +8991,20 @@ pub(crate) struct AbortMultipartUploadCleanup {
     pub(crate) streaming_segments: Vec<MultipartPartSegmentRecord>,
     pub(crate) stream_uploads: Vec<TerminalStreamCleanupRecord>,
     pub(crate) stream_upload_segments: Vec<StreamUploadSegmentRecord>,
+    pub(crate) published_segment_cutoff: Option<u64>,
+    pub(crate) prepared_segments: Vec<(SessionId, StreamSegmentPreparation)>,
 }
 
 impl AbortMultipartUploadCleanup {
+    pub(crate) fn revokes_stream_shard_writes(&self) -> bool {
+        self.published_segment_cutoff.is_some()
+            || !self.prepared_segments.is_empty()
+            || self
+                .parts
+                .iter()
+                .any(|part| part.published_segment_cutoff.is_some())
+    }
+
     pub(crate) fn matches_upload_subject(
         &self,
         bucket: &BucketName,
@@ -8985,6 +9014,24 @@ impl AbortMultipartUploadCleanup {
         self.upload.bucket == *bucket
             && self.upload.key == *key
             && self.upload.upload_id == *upload_id
+            && (self.published_segment_cutoff.is_none() || !self.stream_upload_segments.is_empty())
+            && self
+                .prepared_segments
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0)
+            && self
+                .prepared_segments
+                .iter()
+                .all(|(session_id, preparation)| {
+                    self.stream_uploads
+                        .iter()
+                        .any(|stream| stream.session_id == *session_id)
+                        && preparation.follows_manifest(
+                            self.stream_upload_segments
+                                .iter()
+                                .filter(|segment| segment.session_id == *session_id),
+                        )
+                })
             && self.parts.iter().all(|part| part.upload_id == *upload_id)
             && self.streaming_segments.iter().all(|segment| {
                 segment.bucket == *bucket && segment.key == *key && segment.upload_id == *upload_id

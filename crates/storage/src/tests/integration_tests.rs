@@ -401,6 +401,8 @@ fn multipart_upload_lifecycle() {
             ec_m: ec.m,
             last_modified: 0,
             checksum: None,
+
+            published_segment_cutoff: None,
         };
         metadata_node
             .get_pg(0)
@@ -618,6 +620,8 @@ fn streaming_upload_part_lifecycle() {
                 ec_m: ec.m,
                 last_modified: 0,
                 checksum: None,
+
+                published_segment_cutoff: None,
             },
             &part_segments,
         )
@@ -1080,6 +1084,8 @@ fn multipart_abort_cleanup() {
         ec_m: 0,
         last_modified: 0,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
     let segments = vec![MultipartPartSegmentRecord {
         shard_integrity: None,
@@ -1388,6 +1394,8 @@ fn persistence_complex_state_through_reopen() {
                 ec_m: 2,
                 last_modified: 0,
                 checksum: None,
+
+                published_segment_cutoff: None,
             })
             .unwrap();
 

@@ -1904,14 +1904,7 @@ pub(crate) fn decode_stream_upload_segments_response(
             }
             let preparation = match decoder.read_u8()? {
                 0 => None,
-                1 => Some(
-                    crate::types::StreamSegmentPreparation::decode(
-                        decoder.read_exact(crate::types::StreamSegmentPreparation::ENCODED_LEN)?,
-                    )
-                    .ok_or(StorageRpcPayloadError::InvalidObjectMetadataRequest(
-                        "invalid issued stream segment",
-                    ))?,
-                ),
+                1 => Some(decoder.read_required_stream_segment_preparation()?),
                 _ => return Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
                     "invalid issued stream segment tag",
                 )),

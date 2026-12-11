@@ -1604,6 +1604,13 @@ impl StorageCluster {
                 ExactPendingObjectMetadataCommand::for_checked_request(&command),
                 work_budget,
             )? {
+                PendingObjectMetadataCommandCompletion::PublishedPendingRecovery
+                | PendingObjectMetadataCommandCompletion::TerminalCleanupPending { applied: true }
+                    if matches!(command.payload(), MetadataCommandPayload::AbortMultipartUpload(abort)
+                        if abort.cleanup.revokes_stream_shard_writes()) =>
+                {
+                    return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
+                }
                 PendingObjectMetadataCommandCompletion::Applied
                 | PendingObjectMetadataCommandCompletion::PublishedPendingRecovery
                 | PendingObjectMetadataCommandCompletion::TerminalCleanupPending {

@@ -2750,6 +2750,8 @@ fn unix_stream_metadata_rejects_wrong_object_pg_before_node_access() {
         ec_m: 2,
         last_modified: 1,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
     let correct_part_command = correct_part_finalization_route
         .build_commit_command(
@@ -6216,6 +6218,7 @@ fn unix_object_mutation_client_rejects_malformed_stream_part_commit_response() {
                 ec_k: 4,
                 ec_m: 2,
             }],
+            published_segment_cutoff: Some(5_000),
         },
         part_generation_id: GenerationId::new(40).unwrap(),
         existing_part: None,
@@ -6235,6 +6238,8 @@ fn unix_object_mutation_client_rejects_malformed_stream_part_commit_response() {
         ec_m: 2,
         last_modified: 10,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
     let segments = vec![MultipartPartSegmentRecord {
         shard_integrity: None,
@@ -6369,6 +6374,7 @@ fn unix_object_mutation_client_rejects_stale_stream_part_commit_command_epoch() 
             upload: upload.clone(),
             existing_part_generation: None,
             staging_segments: Vec::new(),
+            published_segment_cutoff: None,
         },
         part_generation_id: GenerationId::new(40).unwrap(),
         existing_part: None,
@@ -6388,6 +6394,8 @@ fn unix_object_mutation_client_rejects_stale_stream_part_commit_command_epoch() 
         ec_m: 2,
         last_modified: 10,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
     let segments = vec![MultipartPartSegmentRecord {
         shard_integrity: None,
@@ -6628,6 +6636,8 @@ fn unix_object_mutation_client_rejects_malformed_complete_multipart_response() {
         ec_m: 2,
         last_modified: 10,
         checksum: None,
+
+        published_segment_cutoff: None,
     };
     let request = CompleteMultipartCommitRequest {
         bucket: bucket.clone(),
@@ -6777,6 +6787,8 @@ fn unix_object_mutation_client_rejects_malformed_complete_multipart_response() {
         ec_m: 2,
         last_modified: 11,
         checksum: None,
+
+        published_segment_cutoff: None,
     }];
     let missing_cleanup_build = BuildCompleteMultipartObjectCommandReq {
         request: &missing_cleanup_request,
@@ -6904,12 +6916,50 @@ fn unix_object_mutation_client_rejects_malformed_abort_multipart_response() {
         checksum: None,
         encryption: metadata_only_test_encryption(),
     };
+    let session_id = crate::SessionId::try_from("ab".repeat(16)).unwrap();
     let cleanup = crate::types::AbortMultipartUploadCleanup {
+        prepared_segments: vec![(
+            session_id.clone(),
+            crate::types::StreamSegmentPreparation {
+                segment_index: 1,
+                segment_vid: GenerationId::new(32).unwrap(),
+                data_pg_id: 0,
+                placement_cluster_epoch: ClusterEpoch::INITIAL,
+                ec: EcShape { k: 2, m: 1 },
+                authority_valid_until_ms: Some(3_000),
+            },
+        )],
+        published_segment_cutoff: Some(4_000),
         upload,
         parts: Vec::new(),
         streaming_segments: Vec::new(),
-        stream_uploads: Vec::new(),
-        stream_upload_segments: Vec::new(),
+        stream_uploads: vec![crate::types::TerminalStreamCleanupRecord {
+            session_id: session_id.clone(),
+            bucket: bucket.clone(),
+            key: key.clone(),
+            target: crate::StreamUploadTarget::UploadPart {
+                upload_id: upload_id.clone(),
+                part_number: 1,
+            },
+            state: crate::StreamUploadState::InProgress,
+            created_at: 2,
+            bucket_incarnation_generation: 1,
+            encryption: metadata_only_test_encryption(),
+        }],
+        stream_upload_segments: vec![crate::StreamUploadSegmentRecord {
+            session_id,
+            segment_index: 0,
+            size: 3,
+            segment_crc64: 4,
+            payload_crc64: 4,
+            segment_okh: [5; 16],
+            segment_vid: GenerationId::new(31).unwrap(),
+            data_pg_id: 0,
+            placement_cluster_epoch: ClusterEpoch::INITIAL,
+            ec_k: 2,
+            ec_m: 1,
+            shard_integrity: None,
+        }],
     };
     let effect_deadline = Some(StorageRpcAdmittedRouteEffectDeadline {
         authority_valid_until_ms: 5_000,
@@ -7020,6 +7070,8 @@ fn unix_object_mutation_client_rejects_malformed_abort_multipart_response() {
         ec_m: 2,
         last_modified: 10,
         checksum: None,
+
+        published_segment_cutoff: None,
     });
     let bad_cleanup_command = MetadataCommandEnvelope::new(command.id(), bad_cleanup_payload);
     let err = client
@@ -7059,6 +7111,8 @@ fn unix_object_mutation_client_rejects_malformed_abort_multipart_response() {
         ec_m: 2,
         last_modified: 10,
         checksum: None,
+
+        published_segment_cutoff: None,
     });
     let err = client
         .validate_abort_multipart_command_response(
