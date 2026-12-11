@@ -257,6 +257,7 @@ pub(crate) fn encode_stream_uploads_pg_list_request(
         request.session_id_marker.as_ref().map(SessionId::as_str),
     );
     put_u32(&mut out, request.limit);
+    put_bool(&mut out, request.direct_put_staging);
     Ok(out)
 }
 
@@ -269,6 +270,7 @@ pub(crate) fn decode_stream_uploads_pg_list_request(
     let pg_id = PgId::new(decoder.read_u32()?);
     let session_id_marker = decoder.read_optional_session_id()?;
     let limit = decoder.read_u32()?;
+    let direct_put_staging = decoder.read_bool()?;
     validate_cleanup_list_limit(limit)?;
     decoder.finish()?;
     Ok(StorageRpcStreamUploadsPgListRequest {
@@ -277,7 +279,40 @@ pub(crate) fn decode_stream_uploads_pg_list_request(
         pg_id,
         session_id_marker,
         limit,
+        direct_put_staging,
     })
+}
+
+pub(crate) fn encode_direct_put_staging_page(
+    page: &crate::metadata_command::DirectPutStagingPage,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_u32(&mut out, page.len() as u32);
+    for (id, staging) in page {
+        put_string(&mut out, id.as_str());
+        put_bytes(&mut out, &staging.encode());
+    }
+    out
+}
+
+pub(crate) fn decode_direct_put_staging_page(
+    bytes: &[u8],
+) -> Result<crate::metadata_command::DirectPutStagingPage, StorageRpcPayloadError> {
+    let mut decoder = StorageRpcDecoder::new(bytes);
+    let count = decoder.read_count_with_limit(STORAGE_RPC_MAX_CLEANUP_LIST_PAGE_ITEMS as usize)?;
+    let mut page = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = decoder.read_session_id()?;
+        let staging = crate::metadata_command::DirectPutStaging::decode(decoder.read_bytes()?)
+            .map_err(|_| {
+                StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                    "invalid direct PUT staging grant",
+                )
+            })?;
+        page.push((id, staging));
+    }
+    decoder.finish()?;
+    Ok(page)
 }
 
 pub(crate) fn encode_bucket_list_request(
@@ -3058,9 +3093,17 @@ pub(crate) fn encode_object_generation_reservation_response(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     match &response.outcome {
-        StorageRpcObjectGenerationReservationOutcome::Found(generation_id) => {
+        StorageRpcObjectGenerationReservationOutcome::Found(snapshot) => {
             put_u8(&mut out, 0);
-            put_u64(&mut out, generation_id.get());
+            put_u64(&mut out, snapshot.generation_id.get());
+            put_optional_bytes(
+                &mut out,
+                snapshot
+                    .staging
+                    .as_ref()
+                    .map(crate::metadata_command::DirectPutStaging::encode)
+                    .as_deref(),
+            );
         }
         StorageRpcObjectGenerationReservationOutcome::NotFound { reservation_id } => {
             put_u8(&mut out, 1);
@@ -3075,7 +3118,33 @@ pub(crate) fn decode_object_generation_reservation_response(
 ) -> Result<StorageRpcObjectGenerationReservationResponse, StorageRpcPayloadError> {
     let mut decoder = StorageRpcDecoder::new(bytes);
     let outcome = match decoder.read_u8()? {
-        0 => StorageRpcObjectGenerationReservationOutcome::Found(decoder.read_generation_id()?),
+        0 => {
+            let generation_id = decoder.read_generation_id()?;
+            let staging = decoder
+                .read_optional_bytes_value()?
+                .map(|bytes| {
+                    crate::metadata_command::DirectPutStaging::decode(&bytes).map_err(|_| {
+                        StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                            "invalid direct PUT staging",
+                        )
+                    })
+                })
+                .transpose()?;
+            if staging
+                .as_ref()
+                .is_some_and(|staging| staging.placement.segment_vid != generation_id)
+            {
+                return Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                    "direct PUT staging generation mismatch",
+                ));
+            }
+            StorageRpcObjectGenerationReservationOutcome::Found(
+                crate::metadata_command::ObjectGenerationReservationSnapshot {
+                    generation_id,
+                    staging,
+                },
+            )
+        }
         1 => StorageRpcObjectGenerationReservationOutcome::NotFound {
             reservation_id: decoder.read_session_id()?,
         },

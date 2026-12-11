@@ -137,6 +137,7 @@ pub(super) fn direct_put_recovery_source_payload(
     )
     .unwrap();
     MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+        staging: None,
         object: crate::PutLiveObjectReq {
             bucket: bucket.clone(),
             key: key.clone(),

@@ -20,6 +20,29 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Direct PUT Staging and Release
+
+PG schema **14** adds nullable `direct_put_staging` to generation
+reservations. Direct PUT supplies the existing 34-byte segment placement
+record followed by its original bucket-write proof. Other generation owners
+use NULL. Canonical state **11** and checkpoint **9** include the column in
+the generation reservation table. The [frozen checkpoint](../crates/storage/src/pg_store/testdata/checkpoint_v9_canonical_v11_pg_v14_sse_s3_v5.hex)
+is 7,866 bytes with SHA-256
+`3e1c06e551d6cd82a128cda7b6ddb08bd27815b6b48bac03a2b33c9c5f78916a`.
+
+Applied command **16** appends optional staging to generation reserve,
+generation release and Direct PUT commit. Reserve includes placement and
+proof. Release and commit include the placement and cutoff needed to
+recover an abandoned commit or confirm a release. [Frozen command
+bytes](../crates/storage/src/metadata_command_v16_direct_put_staging.hex) cover
+the issued grant and its handoff to release.
+
+Storage RPC **37** returns optional staging on generation lookup and adds a
+selector for the paginated object PG maintenance scan. It also contains
+command v16 and checkpoint v9. Canonical proof carriers keep their existing
+field widths and require state encoding 11. The prior schema, command,
+checkpoint and RPC specimens remain available for version rejection.
+
 ## Published Stream Append Cleanup
 
 Applied metadata command **15** carries the exact issued cutoff on append and

@@ -2572,7 +2572,10 @@ impl StorageNodeActivePrimaryObjectRoute<'_> {
     fn generation_reservation(
         &self,
         reservation_id: &SessionId,
-    ) -> Result<GenerationId, StorageNodeObjectRouteError> {
+    ) -> Result<
+        crate::metadata_command::ObjectGenerationReservationSnapshot,
+        StorageNodeObjectRouteError,
+    > {
         self.route.require_valid_now()?;
         let local_client = LocalStorageNodeClient::new(
             self.route.handler.config.node_id,
@@ -2585,7 +2588,7 @@ impl StorageNodeActivePrimaryObjectRoute<'_> {
             self.route.bucket,
             self.route.key,
         )
-        .and_then(|route| route.object_generation_reservation(reservation_id))
+        .and_then(|route| route.object_generation_reservation_snapshot(reservation_id))
         .map_err(StorageNodeObjectRouteError::Object)
     }
 
@@ -3232,6 +3235,21 @@ impl StorageNodeActivePrimaryObjectScanRoute<'_> {
         .map_err(Self::map_object_scan_error)?;
         self.validate_stream_uploads(&page, None, "object stream uploads PG list")?;
         Ok(page)
+    }
+
+    fn list_direct_put_staging_page(
+        &self,
+        after: Option<&SessionId>,
+        limit: u32,
+    ) -> Result<crate::metadata_command::DirectPutStagingPage, StorageNodeObjectRouteError> {
+        self.require_valid_now()
+            .map_err(StorageNodeObjectRouteError::Route)?;
+        self.handler
+            .node
+            .get_pg(self.pg_id.get())
+            .map_err(|error| StorageNodeObjectRouteError::Object(error.into()))?
+            .list_direct_put_staging_page(after, limit)
+            .map_err(|error| StorageNodeObjectRouteError::Object(error.into()))
     }
 
     fn list_placed_shard_scavenger_reference_page(

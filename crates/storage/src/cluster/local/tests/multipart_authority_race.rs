@@ -55,17 +55,19 @@ impl ObjectGenerationMetadataRoute for InterleavedGenerationRoute<'_> {
         )
     }
 
-    fn object_generation_reservation(
+    fn object_generation_reservation_snapshot(
         &self,
         reservation_id: &crate::SessionId,
-    ) -> Result<crate::GenerationId, ObjectPgActionError> {
+    ) -> Result<crate::metadata_command::ObjectGenerationReservationSnapshot, ObjectPgActionError>
+    {
         // Run after the earlier session/upload reads, before the real durable
         // reservation read. No fake error or production hook is involved.
         let action = self.before_read.lock().unwrap().take();
         if let Some(action) = action {
             action();
         }
-        self.inner.object_generation_reservation(reservation_id)
+        self.inner
+            .object_generation_reservation_snapshot(reservation_id)
     }
 
     fn next_object_generation_id(&self) -> Result<crate::GenerationId, ObjectPgActionError> {

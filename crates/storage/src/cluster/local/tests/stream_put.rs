@@ -2282,6 +2282,7 @@ fn stream_put_reissue_confirmation_checks_published_replacement_before_trailing_
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: crate::PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),

@@ -832,6 +832,7 @@ impl StorageCluster {
         let placement = PayloadPlacementInput::from_local_map(&self.local_map);
         loop {
             require_valid_route().map_err(ObjectPgActionError::Store)?;
+            effect_fence.require_valid_for(self.operation_epoch())?;
             work_budget
                 .check("object generation reservation retry budget exhausted")
                 .map_err(ObjectPgActionError::Store)?;
@@ -840,6 +841,19 @@ impl StorageCluster {
                     MetadataCommandPayload::ReserveObjectGeneration(reservation)
                         if reservation.matches_request(bucket, key, reservation_id) =>
                     {
+                        if effect_fence.deadline().is_some()
+                            && !reservation
+                                .direct_put_staging
+                                .as_ref()
+                                .is_some_and(|staging| {
+                                    staging.bucket_write_reservation == *bucket_write_reservation
+                                })
+                        {
+                            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                                operation: "resume direct PUT generation reservation",
+                            }
+                            .into());
+                        }
                         let generation_id = reservation.generation_id;
                         let exact =
                             ExactPendingObjectMetadataCommand::for_checked_request(&command);
@@ -928,8 +942,20 @@ impl StorageCluster {
                 bucket,
                 key,
             )?;
-            match generation_route.object_generation_reservation(reservation_id) {
-                Ok(generation_id) => return Ok(generation_id),
+            match generation_route.object_generation_reservation_snapshot(reservation_id) {
+                Ok(snapshot) => {
+                    if effect_fence.deadline().is_some()
+                        && !snapshot.staging.is_some_and(|staging| {
+                            staging.bucket_write_reservation == *bucket_write_reservation
+                        })
+                    {
+                        return Err(StoreError::RouteCapabilitySubjectMismatch {
+                            operation: "resume direct PUT generation reservation",
+                        }
+                        .into());
+                    }
+                    return Ok(snapshot.generation_id);
+                }
                 Err(ObjectPgActionError::Metadata(
                     MetadataError::ObjectGenerationReservationNotFound { .. },
                 )) => {}
@@ -3673,11 +3699,14 @@ impl StorageCluster {
                         let exact =
                             ExactPendingObjectMetadataCommand::for_checked_request(&command);
                         match self.finish_exact_pending_object_metadata_command(pg_id, exact)? {
-                            PendingMetadataCommandOutcome::Applied
-                            | PendingMetadataCommandOutcome::PublishedPendingRecovery
+                            PendingMetadataCommandOutcome::Applied => return Ok(()),
+                            PendingMetadataCommandOutcome::PublishedPendingRecovery
                             | PendingMetadataCommandOutcome::TerminalCleanupPending {
                                 applied: true,
                             } => {
+                                if reservation.staging.is_some() {
+                                    return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
+                                }
                                 return Ok(());
                             }
                             PendingMetadataCommandOutcome::RetryPartialExactConflict => {
@@ -3713,6 +3742,9 @@ impl StorageCluster {
                 }
             }
 
+            let release = self
+                .load_object_generation_release(bucket, key, reservation_id)?
+                .unwrap_or_else(|| ReleaseObjectGenerationCommand::new(bucket.clone(), key.clone(), reservation_id.clone()));
             let command = match self.install_allocator_cleanup_metadata_command_with_fresh_id(
                 publisher,
                 pg_id,
@@ -3725,13 +3757,7 @@ impl StorageCluster {
                 |command_id| {
                     MetadataCommandEnvelope::new(
                         command_id,
-                        MetadataCommandPayload::ReleaseObjectGeneration(
-                            ReleaseObjectGenerationCommand::new(
-                                bucket.clone(),
-                                key.clone(),
-                                reservation_id.clone(),
-                            ),
-                        ),
+                        MetadataCommandPayload::ReleaseObjectGeneration(release.clone()),
                     )
                 },
             )? {
@@ -3769,10 +3795,10 @@ impl StorageCluster {
                 match self.apply_metadata_command_to_acting_set(&command) {
                     Ok(outcome) => {
                         if outcome == request_ops::MetadataCommandApplyOutcome::Converged {
-                            self.remove_pending_metadata_command_for_bucket(
-                                pg_id, bucket, &command,
-                            )
-                            .map_err(ObjectPgActionError::from)?;
+                            return self.finish_applied_object_generation_release(pg_id, bucket, &command);
+                        }
+                        if command.payload().has_applied_payload_cleanup() {
+                            return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
                         }
                         return Ok(());
                     }
@@ -3788,9 +3814,7 @@ impl StorageCluster {
                             Some(true)
                         ) =>
                     {
-                        self.remove_pending_metadata_command_for_bucket(pg_id, bucket, &command)
-                            .map_err(ObjectPgActionError::from)?;
-                        return Ok(());
+                        return self.finish_applied_object_generation_release(pg_id, bucket, &command);
                     }
                     Err(error)
                         if matches!(
@@ -4504,6 +4528,60 @@ impl StorageCluster {
         )
     }
 
+    fn load_object_generation_release(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        reservation_id: &SessionId,
+    ) -> Result<Option<ReleaseObjectGenerationCommand>, ObjectPgActionError> {
+        let pg_id = self.object_metadata_pg(bucket, key);
+        let client = self.object_generation_metadata_primary_client(bucket, key)?;
+        let route = client.open_object_generation_metadata_route(
+            self.operation_epoch(),
+            pg_id,
+            bucket,
+            key,
+        )?;
+        match route.object_generation_reservation_snapshot(reservation_id) {
+            Ok(snapshot) => {
+                let mut release = ReleaseObjectGenerationCommand::new(
+                    bucket.clone(), key.clone(), reservation_id.clone(),
+                );
+                release.staging = snapshot.staging.map(|staging| staging.placement);
+                Ok(Some(release))
+            }
+            Err(ObjectPgActionError::Metadata(
+                MetadataError::ObjectGenerationReservationNotFound { .. },
+            )) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn finish_applied_object_generation_release(
+        &self,
+        pg_id: PgId,
+        bucket: &BucketName,
+        command: &MetadataCommandEnvelope,
+    ) -> Result<(), ObjectPgActionError> {
+        let cleanup_required = command.payload().has_applied_payload_cleanup();
+        if cleanup_required
+            && !self
+                .complete_applied_metadata_command_terminal_cleanup(pg_id, command, self)
+                .map_err(bucket_snapshot_error_to_object_pg_action_error)?
+        {
+            return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
+        }
+        let cleanup = self
+            .remove_pending_metadata_command_for_bucket(pg_id, bucket, command)
+            .map_err(ObjectPgActionError::from)?;
+        if cleanup_required
+            && cleanup == request_ops::PendingMetadataCommandTerminalCleanup::Deferred
+        {
+            return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
+        }
+        Ok(())
+    }
+
     fn release_object_generation_reservation_with_work_budget(
         &self,
         bucket: &BucketName,
@@ -4527,11 +4605,14 @@ impl StorageCluster {
                         let exact =
                             ExactPendingObjectMetadataCommand::for_checked_request(&command);
                         match self.finish_exact_pending_object_metadata_command(pg_id, exact)? {
-                            PendingMetadataCommandOutcome::Applied
-                            | PendingMetadataCommandOutcome::PublishedPendingRecovery
+                            PendingMetadataCommandOutcome::Applied => return Ok(()),
+                            PendingMetadataCommandOutcome::PublishedPendingRecovery
                             | PendingMetadataCommandOutcome::TerminalCleanupPending {
                                 applied: true,
                             } => {
+                                if reservation.staging.is_some() {
+                                    return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
+                                }
                                 return Ok(());
                             }
                             PendingMetadataCommandOutcome::RetryPartialExactConflict => {
@@ -4563,6 +4644,17 @@ impl StorageCluster {
                     }
                 }
             }
+            let Some(release) = self.load_object_generation_release(bucket, key, reservation_id)? else {
+                // A concurrent release can delete the row before its physical
+                // work completes. Recheck the pending slot in this order.
+                if self.pending_metadata_command_for_bucket(pg_id, bucket)?.is_some_and(|command| {
+                    matches!(command.payload(), MetadataCommandPayload::ReleaseObjectGeneration(release)
+                        if release.matches_request(bucket, key, reservation_id))
+                }) {
+                    continue;
+                }
+                return Ok(());
+            };
             let Some(command_id) =
                 self.next_object_metadata_command_id_or_drain(publisher, pg_id, bucket)?
             else {
@@ -4576,11 +4668,7 @@ impl StorageCluster {
             let command = MetadataCommandEnvelope::new(
                 command_id,
                 MetadataCommandPayload::ReleaseObjectGeneration(
-                    ReleaseObjectGenerationCommand::new(
-                        bucket.clone(),
-                        key.clone(),
-                        reservation_id.clone(),
-                    ),
+                    release,
                 ),
             );
             match self.install_allocator_cleanup_pending_command_or_drain(
@@ -4601,10 +4689,10 @@ impl StorageCluster {
                 match self.apply_metadata_command_to_acting_set(&command) {
                     Ok(outcome) => {
                         if outcome == request_ops::MetadataCommandApplyOutcome::Converged {
-                            self.remove_pending_metadata_command_for_bucket(
-                                pg_id, bucket, &command,
-                            )
-                            .map_err(ObjectPgActionError::from)?;
+                            return self.finish_applied_object_generation_release(pg_id, bucket, &command);
+                        }
+                        if command.payload().has_applied_payload_cleanup() {
+                            return Err(ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery);
                         }
                         return Ok(());
                     }
@@ -4620,9 +4708,7 @@ impl StorageCluster {
                             Some(true)
                         ) =>
                     {
-                        self.remove_pending_metadata_command_for_bucket(pg_id, bucket, &command)
-                            .map_err(ObjectPgActionError::from)?;
-                        return Ok(());
+                        return self.finish_applied_object_generation_release(pg_id, bucket, &command);
                     }
                     Err(error)
                         if matches!(
@@ -5627,7 +5713,14 @@ impl StorageCluster {
                 );
             };
 
-            if matches!(preparation, DirectPutPreparation::MatchingPending) {
+            let needs_matching_ack_restore = matches!(
+                preparation,
+                DirectPutPreparation::MatchingPending
+            ) && matches!(command.payload(), MetadataCommandPayload::CommitDirectPutObject(commit) if commit.staging.is_none());
+            if needs_matching_ack_restore {
+                // Current staged writes register acknowledgements under the issued
+                // deadline before installing their command. Validate those rows below
+                // without granting a delayed retry fresh write authority.
                 let stored_segment_size = req.encryption.segment_stored_size(req.size)
                     .ok_or_else(|| ObjectPgActionError::Store(StoreError::PayloadShardSetMismatch {
                         reason: "direct PUT segment has invalid stored codec geometry".to_string(),
@@ -6439,6 +6532,9 @@ impl StorageCluster {
         };
         let command_id = self.next_object_metadata_command_id_from_locked_pg(pg_id, object_pg)?;
         let command = CommitDirectPutObjectCommand {
+            staging: object_pg
+                .load_direct_put_staging(&req.bucket, &req.key, &req.generation_reservation_id)?
+                .map(|staging| staging.placement),
             object,
             segments: vec![segment_record],
             generation_reservation_id: req.generation_reservation_id.clone(),

@@ -908,12 +908,33 @@ impl PgStore {
             &command.reservation_id,
             "reserve object generation command stream-owned reservation",
         )?;
-        self.reserve_object_generation_explicit(
+        if let Some(staging) = &command.direct_put_staging {
+            let proof = &staging.bucket_write_reservation;
+            if staging.placement.segment_vid != command.generation_id
+                || !proof.matches_exact_mutation_subject(
+                    staging.placement.placement_cluster_epoch,
+                    &command.bucket,
+                    crate::metadata_command::PUT_OBJECT_DIRECT_COMMIT_BUCKET_WRITE_OPERATION_KIND,
+                    Some(command.key.as_str()),
+                )
+            {
+                return Err(MetadataError::InvariantViolation {
+                    context: "direct PUT staging reservation",
+                    reason: "invalid staging subject".into(),
+                });
+            }
+        }
+        let staging = command
+            .direct_put_staging
+            .as_ref()
+            .map(|staging| staging.encode());
+        self.reserve_object_generation_explicit_for_id(
             &command.bucket,
             &command.key,
-            &command.reservation_id,
+            command.reservation_id.as_str(),
             command.generation_id,
             command.created_at_millis,
+            staging.as_deref(),
         )
     }
 
@@ -947,6 +968,14 @@ impl PgStore {
             &command.reservation_id,
             "release object generation command stream-owned reservation",
         )?;
+        let staged =
+            self.load_direct_put_staging(&command.bucket, &command.key, &command.reservation_id)?;
+        if staged.map(|issued| issued.placement) != command.staging {
+            return Err(MetadataError::InvariantViolation {
+                context: "direct PUT generation release",
+                reason: "release must carry the exact issued staging grant".into(),
+            });
+        }
         self.delete_object_generation_reservation_direct(
             &command.bucket,
             &command.key,
@@ -1011,6 +1040,31 @@ impl PgStore {
             return Err(MetadataError::InvariantViolation {
                 context: "commit direct put command reservation mismatch",
                 reason: "metadata state does not satisfy the operation invariant".into(),
+            });
+        }
+
+        let issued = self.load_direct_put_staging(
+            &command.object.bucket,
+            &command.object.key,
+            &command.generation_reservation_id,
+        )?;
+        if issued.as_ref().map(|issued| issued.placement) != command.staging
+            || issued.as_ref().is_some_and(|issued| {
+                let placement = issued.placement;
+                !issued.bucket_write_reservation.has_same_stable_identity(&command.bucket_write_reservation)
+                    || !matches!(command.segments.as_slice(), [segment]
+                        if segment.segment_index == 0
+                            && segment.segment_okh == crate::direct_put_segment_key_hash(&command.generation_reservation_id, 0)
+                            && segment.segment_vid == placement.segment_vid
+                            && segment.data_pg_id == placement.data_pg_id
+                            && segment.placement_cluster_epoch == placement.placement_cluster_epoch
+                            && segment.ec_k == placement.ec.k
+                            && segment.ec_m == placement.ec.m)
+            })
+        {
+            return Err(MetadataError::InvariantViolation {
+                context: "commit direct put command staging grant",
+                reason: "commit must select the exact issued staging grant".into(),
             });
         }
 

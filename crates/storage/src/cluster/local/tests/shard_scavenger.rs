@@ -967,6 +967,7 @@ fn cluster_shard_scavenger_accepts_any_live_exact_repair_authority() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: crate::PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),

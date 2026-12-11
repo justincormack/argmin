@@ -432,7 +432,16 @@ pub(crate) trait ObjectGenerationMetadataRoute: Send {
     fn object_generation_reservation(
         &self,
         reservation_id: &SessionId,
-    ) -> Result<GenerationId, ObjectPgActionError>;
+    ) -> Result<GenerationId, ObjectPgActionError> {
+        Ok(self
+            .object_generation_reservation_snapshot(reservation_id)?
+            .generation_id)
+    }
+
+    fn object_generation_reservation_snapshot(
+        &self,
+        reservation_id: &SessionId,
+    ) -> Result<crate::metadata_command::ObjectGenerationReservationSnapshot, ObjectPgActionError>;
 
     fn next_object_generation_id(&self) -> Result<GenerationId, ObjectPgActionError>;
 }
@@ -684,6 +693,11 @@ pub(crate) trait ObjectPayloadReclaimMetadataRoute: Send {
 }
 
 pub(crate) trait ObjectMutationScanMetadataRoute: Send {
+    fn list_direct_put_staging_page(
+        &self,
+        after: Option<&SessionId>,
+        limit: u32,
+    ) -> Result<crate::metadata_command::DirectPutStagingPage, ObjectPgActionError>;
     fn list_aborting_multipart_upload_bucket_witnesses(
         &self,
     ) -> Result<Vec<AbortingMultipartUploadBucketWitness>, ObjectPgActionError>;

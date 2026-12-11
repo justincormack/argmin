@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 13;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 14;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -452,6 +452,7 @@ CREATE TABLE object_generation_reservations (
     key            TEXT NOT NULL,
     generation_id  INTEGER NOT NULL CHECK (generation_id > 0),
     created_at     INTEGER NOT NULL,
+    direct_put_staging BLOB,
     UNIQUE (bucket, key, generation_id)
 ) STRICT";
 
@@ -844,8 +845,8 @@ CREATE TABLE metadata_command_replica_state (
     applied_log_hash_encoding_version INTEGER NOT NULL DEFAULT 1 \
         CHECK (applied_log_hash_encoding_version = 1),
     applied_log_hash  INTEGER NOT NULL DEFAULT 0,
-    state_digest_encoding_version INTEGER NOT NULL DEFAULT 10 \
-        CHECK (state_digest_encoding_version = 10),
+    state_digest_encoding_version INTEGER NOT NULL DEFAULT 11 \
+        CHECK (state_digest_encoding_version = 11),
     state_digest      INTEGER NOT NULL DEFAULT 0
 ) STRICT";
 
@@ -1355,6 +1356,10 @@ mod tests {
             version: 13,
             catalogue: include_str!("schema_manifests/pg_schema_v13.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 14,
+            catalogue: include_str!("schema_manifests/pg_schema_v14.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1479,7 +1484,10 @@ mod tests {
             .iter()
             .map(|manifest| manifest.version)
             .collect::<Vec<_>>();
-        assert_eq!(frozen_versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(
+            frozen_versions,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
         }
@@ -1608,7 +1616,7 @@ mod tests {
 
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
-        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
 

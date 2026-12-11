@@ -5980,6 +5980,7 @@ fn unix_object_mutation_client_rejects_malformed_stream_put_commit_response() {
             MetadataCommandLogIndex::new(1).unwrap(),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),

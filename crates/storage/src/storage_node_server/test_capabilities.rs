@@ -286,7 +286,7 @@
             assert_eq!(
                 primary_route
                     .generation_reservation(&direct_reservation_id)
-                    .unwrap(),
+                    .unwrap().generation_id,
                 reserved_generation
             );
             assert_eq!(

@@ -1317,6 +1317,7 @@ fn direct_put_fanout_rejects_live_crossed_reservation_subjects() {
             ),
             MetadataCommandPayload::CommitDirectPutObject(Box::new(
                 crate::metadata_command::CommitDirectPutObjectCommand {
+                    staging: None,
                     object: crate::PutLiveObjectReq {
                         bucket: bucket.clone(),
                         key: key.clone(),

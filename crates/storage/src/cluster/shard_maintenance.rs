@@ -3,10 +3,19 @@
 
 use request_ops::NewObjectMetadataCommandApplyOutcome;
 
-fn live_stream_revocation_cutoff(cutoff: u64) -> Option<u64> {
+fn live_shard_publication_cutoff(cutoff: u64) -> Option<u64> {
     (!crate::control_plane_lease::expired_publication_cutoffs_through()
         .is_some_and(|through| through >= cutoff))
     .then_some(cutoff)
+}
+
+const DIRECT_PUT_RESERVATION_SWEEP_PAGE_SIZE: u32 = 16;
+const DIRECT_PUT_RESERVATION_SWEEP_PG_LIMIT: usize = 8;
+
+#[derive(Default)]
+pub(crate) struct DirectPutReservationSweepCursor {
+    last_pg_id: Option<PgId>,
+    after_by_pg: HashMap<PgId, SessionId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1256,6 +1265,122 @@ impl StorageCluster {
         }
 
         summary
+    }
+
+    pub(crate) fn scavenge_abandoned_direct_put_reservations(
+        &self,
+        cursor: &mut DirectPutReservationSweepCursor,
+        deadline: Instant,
+    ) -> Result<usize, ObjectPgActionError> {
+        let mut released = 0;
+        let mut first_error = None;
+        for pg_id in self
+            .local_map
+            .pg_ids_after_wrapping(cursor.last_pg_id)
+            .take(DIRECT_PUT_RESERVATION_SWEEP_PG_LIMIT)
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
+            // Even an empty or unavailable PG uses one page of the pass.
+            // Keep its row marker on failure and let the next PG take a turn.
+            cursor.last_pg_id = Some(pg_id);
+            let page = (|| {
+                let node = self
+                    .local_map
+                    .metadata_pg_primary_node(self.operation_epoch(), pg_id)?;
+                let client = node.object_mutation_metadata_client();
+                let route = client.open_object_mutation_scan_metadata_route(
+                    self.operation_epoch(),
+                    self.object_metadata_scan_pg(pg_id),
+                )?;
+                route.list_direct_put_staging_page(
+                    cursor.after_by_pg.get(&pg_id),
+                    DIRECT_PUT_RESERVATION_SWEEP_PAGE_SIZE,
+                )
+            })();
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let page_len = page.len();
+            let mut processed = 0;
+            for (id, staging) in page.into_iter().take_while(|_| Instant::now() < deadline) {
+                match self.release_inactive_direct_put_reservation(pg_id, &id, &staging, deadline) {
+                    Ok(true) => released += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                cursor.after_by_pg.insert(pg_id, id);
+                processed += 1;
+            }
+            // Wrap this PG only once we reach its end. A partially processed
+            // page resumes after the last attempted row on the next visit.
+            if processed == page_len && page_len < DIRECT_PUT_RESERVATION_SWEEP_PAGE_SIZE as usize {
+                cursor.after_by_pg.remove(&pg_id);
+            }
+        }
+        first_error.map_or(Ok(released), Err)
+    }
+
+    fn release_inactive_direct_put_reservation(
+        &self,
+        pg_id: PgId,
+        id: &SessionId,
+        staging: &crate::metadata_command::DirectPutStaging,
+        deadline: Instant,
+    ) -> Result<bool, ObjectPgActionError> {
+        let proof = &staging.bucket_write_reservation;
+        let key = proof
+            .target_context
+            .as_deref()
+            .and_then(|key| ObjectKey::try_from(key).ok())
+            .ok_or(ObjectPgActionError::Store(
+                StoreError::RouteCapabilitySubjectMismatch {
+                    operation: "recover direct PUT generation reservation",
+                },
+            ))?;
+        if self.object_metadata_pg_id(&proof.bucket, &key) != pg_id.get() {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "recover direct PUT generation reservation",
+            }
+            .into());
+        }
+        // A crash can leave the bucket proof row behind. The immutable
+        // staging deadline also bounds fresh command installation. The release
+        // still serializes with an already accepted commit in the pending slot.
+        if live_shard_publication_cutoff(proof.lease_deadline).is_some() {
+            let bucket_pg = self.bucket_metadata_pg(&proof.bucket);
+            let node = self
+                .local_map
+                .metadata_pg_primary_node(self.operation_epoch(), bucket_pg.pg_id())?;
+            let client = node.bucket_write_reservation_client();
+            let route = client
+                .open_bucket_write_reservation_route(self.operation_epoch(), bucket_pg, &proof.bucket)
+                .map_err(bucket_snapshot_error_to_object_pg_action_error)?;
+            match route.validate_bucket_write_reservation_proof_until(proof, deadline) {
+                Ok(())
+                | Err(BucketSnapshotLoadError::Metadata(
+                    MetadataError::BucketWriteReservationConflict { .. },
+                )) => return Ok(false),
+                Err(BucketSnapshotLoadError::Metadata(
+                    MetadataError::BucketWriteReservationNotFound { reservation_id },
+                )) if reservation_id == proof.reservation_id => {}
+                Err(error) => return Err(bucket_snapshot_error_to_object_pg_action_error(error)),
+            }
+        }
+        let mut work_budget = RequestWorkBudget::ending_at(deadline)
+            .for_operation("scavenge_direct_put_generation")
+            .for_pg(pg_id);
+        self.release_object_generation_reservation_with_work_budget(
+            &proof.bucket, &key, id, &mut work_budget,
+        )?;
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -4618,7 +4743,9 @@ impl StorageCluster {
     ) -> Result<bool, ObjectPgActionError> {
         let staged = self.delete_staged_stream_segment_payload_shards_at_retained_epoch(
             &abort.staged_segments,
-            abort.published_segment_cutoff.and_then(live_stream_revocation_cutoff),
+            abort
+                .published_segment_cutoff
+                .and_then(live_shard_publication_cutoff),
         );
         let prepared = match abort.prepared_segment {
             Some(prepared) => self.clean_prepared_stream_payload(&abort.session_id, prepared),
@@ -4633,11 +4760,34 @@ impl StorageCluster {
         session_id: &SessionId,
         preparation: crate::types::StreamSegmentPreparation,
     ) -> Result<bool, ObjectPgActionError> {
+        self.clean_issued_payload(
+            crate::stream_segment_key_hash(session_id, preparation.segment_index),
+            preparation,
+        )
+    }
+
+    fn clean_direct_put_release(
+        &self,
+        release: &ReleaseObjectGenerationCommand,
+    ) -> Result<bool, ObjectPgActionError> {
+        match release.staging {
+            Some(staging) => self.clean_issued_payload(
+                crate::direct_put_segment_key_hash(&release.reservation_id, 0),
+                staging,
+            ),
+            None => Ok(true),
+        }
+    }
+
+    fn clean_issued_payload(
+        &self,
+        okh: [u8; 16],
+        preparation: crate::types::StreamSegmentPreparation,
+    ) -> Result<bool, ObjectPgActionError> {
         let Some(cutoff) = preparation.authority_valid_until_ms else {
             return Ok(false);
         };
-        let revocation_cutoff = live_stream_revocation_cutoff(cutoff);
-        let okh = crate::stream_segment_key_hash(session_id, preparation.segment_index);
+        let revocation_cutoff = live_shard_publication_cutoff(cutoff);
         let ec = preparation.ec;
         let cleanup = self.open_retained_payload_cleanup_for_shard_keys(
             preparation.placement_cluster_epoch,

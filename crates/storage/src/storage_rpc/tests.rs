@@ -395,19 +395,73 @@ mod tests {
             45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 27, 0, 8, 7, 6, 5, 4, 3, 2, 1,
             3, 0, 3, 0, 0, 0, 187, 160, 182, 138, 192, 235, 63, 194, 97, 98, 99,
         ];
-        const V28_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 28, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 26, 95, 38, 215, 196, 183, 225, 111, 97, 98, 99];
-        const V29_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 29, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 11, 172, 25, 67, 255, 7, 152, 152, 97, 98, 99];
-        const V30_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 30, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 83, 42, 206, 167, 224, 241, 203, 181, 97, 98, 99];
-        const V31_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 31, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 66, 217, 241, 51, 219, 65, 178, 66, 97, 98, 99];
-        assert_eq!(decode_storage_rpc_frame(V30_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(30)));
-        assert_eq!(decode_storage_rpc_frame(V31_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(31)));
-        const V32_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 32, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 44, 5, 47, 184, 227, 66, 35, 102, 97, 98, 99];
-        const V33_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 33, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 61, 246, 16, 44, 216, 242, 90, 145, 97, 98, 99];
-        const V34_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 34, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 101, 112, 199, 200, 199, 4, 9, 188, 97, 98, 99];
-        const V35_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 35, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 116, 131, 248, 92, 252, 180, 112, 75, 97, 98, 99];
-        assert_eq!(decode_storage_rpc_frame(V35_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(35)));
-        const V36_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 36, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 213, 124, 104, 1, 248, 232, 174, 230, 97, 98, 99];
-        assert_eq!(bytes, V36_FRAME);
+        const V28_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 28, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 26, 95, 38, 215, 196, 183, 225, 111, 97, 98, 99,
+        ];
+        const V29_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 29, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 11, 172, 25, 67, 255, 7, 152, 152, 97, 98, 99,
+        ];
+        const V30_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 30, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 83, 42, 206, 167, 224, 241, 203, 181, 97, 98, 99,
+        ];
+        const V31_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 31, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 66, 217, 241, 51, 219, 65, 178, 66, 97, 98, 99,
+        ];
+        assert_eq!(
+            decode_storage_rpc_frame(V30_FRAME),
+            Err(StorageRpcFrameError::UnsupportedVersion(30))
+        );
+        assert_eq!(
+            decode_storage_rpc_frame(V31_FRAME),
+            Err(StorageRpcFrameError::UnsupportedVersion(31))
+        );
+        const V32_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 32, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 44, 5, 47, 184, 227, 66, 35, 102, 97, 98, 99,
+        ];
+        const V33_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 33, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 61, 246, 16, 44, 216, 242, 90, 145, 97, 98, 99,
+        ];
+        const V34_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 34, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 101, 112, 199, 200, 199, 4, 9, 188, 97, 98, 99,
+        ];
+        const V35_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 35, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 116, 131, 248, 92, 252, 180, 112, 75, 97, 98, 99,
+        ];
+        assert_eq!(
+            decode_storage_rpc_frame(V35_FRAME),
+            Err(StorageRpcFrameError::UnsupportedVersion(35))
+        );
+        const V36_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 36, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 213, 124, 104, 1, 248, 232, 174, 230, 97, 98, 99,
+        ];
+        assert_eq!(
+            decode_storage_rpc_frame(V36_FRAME),
+            Err(StorageRpcFrameError::UnsupportedVersion(36))
+        );
+        const V37_FRAME: &[u8] = &[
+            24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45,
+            114, 112, 99, 45, 102, 114, 97, 109, 101, 37, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0,
+            0, 196, 143, 87, 149, 195, 88, 215, 17, 97, 98, 99,
+        ];
+        assert_eq!(bytes, V37_FRAME);
         assert_eq!(decode_storage_rpc_frame(V34_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(34)));
         assert_eq!(decode_storage_rpc_frame(V33_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(33)));
         assert_eq!(decode_storage_rpc_frame(V32_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(32)));
@@ -457,9 +511,8 @@ mod tests {
     }
 
     #[test]
-    fn current_storage_rpc_v36_checksum_and_encryption_versions_match_frozen_composite()
-    {
-        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 36);
+    fn current_storage_rpc_v37_checksum_and_encryption_versions_match_frozen_composite() {
+        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 37);
         const HISTORICAL_V22_PLAINTEXT_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65160008070605040302013a0068010000ffac5bdc61c4e5260700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a000000010401000000";
         const HISTORICAL_V23_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65170008070605040302013a00c1010000ce03353b9e5164410700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201550000000100000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
         const EXPECTED_V24_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65180008070605040302013a00c1010000cd0075499ca4e0b50700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201550000000100000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
@@ -565,7 +618,10 @@ mod tests {
         let retired = decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V35_SSE_S3_V5_FRAME_HEX));
         assert_eq!(retired, Err(StorageRpcFrameError::UnsupportedVersion(35)));
         const CURRENT_V36_SSE_S3_V5_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65240008070605040302013a00d3010000aab41684498dc2040700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201670000000502010202020202020202020202020000000000000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
-        assert_eq!(encoded_frame_hex, CURRENT_V36_SSE_S3_V5_FRAME_HEX);
+        let retired = decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V36_SSE_S3_V5_FRAME_HEX));
+        assert_eq!(retired, Err(StorageRpcFrameError::UnsupportedVersion(36)));
+        const CURRENT_V37_SSE_S3_V5_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65250008070605040302013a00d3010000c13a2c4ec9e96a7e0700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201670000000502010202020202020202020202020000000000000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
+        assert_eq!(encoded_frame_hex, CURRENT_V37_SSE_S3_V5_FRAME_HEX);
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V34_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(34)));
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V33_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(33)));
 
@@ -585,8 +641,8 @@ mod tests {
     }
 
     #[test]
-    fn current_storage_rpc_v36_sse_s3_v5_encryption_state_encoding_is_frozen() {
-        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 36);
+    fn current_storage_rpc_v37_sse_s3_v5_encryption_state_encoding_is_frozen() {
+        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 37);
         const HISTORICAL_V26_SSE_S3_V1_PAYLOAD_HEX: &str = "0700000009000000000000000b0000000d000000656e637279707465642d727063030000006b65792000000030313233343536373839616263646566303132333435363738396162636465660d000000656e637279707465642d727063030000006b6579000201580000000101020304111111111111111111111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222333333333333444444444444444444444444000355667700";
         const HISTORICAL_V27_SSE_S3_V2_PAYLOAD_HEX: &str = "0700000009000000000000000b0000000d000000656e637279707465642d727063030000006b65792000000030313233343536373839616263646566303132333435363738396162636465660d000000656e637279707465642d727063030000006b657900020159000000020101020304111111111111111111111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222333333333333444444444444444444444444000355667700";
         const HISTORICAL_V27_SSE_S3_V3_PAYLOAD_HEX: &str = "0700000009000000000000000b0000000d000000656e637279707465642d727063030000006b65792000000030313233343536373839616263646566303132333435363738396162636465660d000000656e637279707465642d727063030000006b65790002016900000003011111111111111111111111110000000001020304111111111111111111111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222333333333333444444444444444444444444000355667700";
@@ -1160,7 +1216,7 @@ mod tests {
             decode_storage_rpc_frame(&raw_storage_rpc_frame_with_version(33)),
             Err(StorageRpcFrameError::UnsupportedVersion(33))
         );
-        for version in [34, 35, 37] {
+        for version in [34, 35, 36, 38] {
             assert_eq!(
                 decode_storage_rpc_frame(&raw_storage_rpc_frame_with_version(version)),
                 Err(StorageRpcFrameError::UnsupportedVersion(version)),
@@ -1917,14 +1973,70 @@ mod tests {
         };
 
         let encoded = encode_metadata_command_pending_slot_request(&request).unwrap();
-        const CURRENT_V28_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 226, 170, 102, 41, 224, 165, 165, 124, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 12, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
-        assert!(matches!(decode_metadata_command_pending_slot_request(CURRENT_V28_PENDING_SLOT_REMOVE_PAYLOAD, &metadata_command_decode_authority_for_test()), Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)));
-        const V33_COMMAND_V13_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 178, 56, 202, 107, 115, 17, 237, 37, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 13, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
-        assert!(matches!(decode_metadata_command_pending_slot_request(V33_COMMAND_V13_PENDING_SLOT_REMOVE_PAYLOAD, &metadata_command_decode_authority_for_test()), Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)));
-        const V35_COMMAND_V14_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 66, 142, 63, 172, 198, 204, 52, 206, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 14, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
-        assert!(matches!(decode_metadata_command_pending_slot_request(V35_COMMAND_V14_PENDING_SLOT_REMOVE_PAYLOAD, &metadata_command_decode_authority_for_test()), Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)));
-        const V36_COMMAND_V15_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 18, 28, 147, 238, 85, 120, 124, 151, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 15, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
-        assert_eq!(encoded, V36_COMMAND_V15_PENDING_SLOT_REMOVE_PAYLOAD);
+        const CURRENT_V28_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[
+            7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 226, 170, 102, 41, 224, 165, 165, 124,
+            69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97,
+            116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 12, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+            0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1,
+        ];
+        assert!(matches!(
+            decode_metadata_command_pending_slot_request(
+                CURRENT_V28_PENDING_SLOT_REMOVE_PAYLOAD,
+                &metadata_command_decode_authority_for_test()
+            ),
+            Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)
+        ));
+        const V33_COMMAND_V13_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[
+            7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 178, 56, 202, 107, 115, 17, 237, 37,
+            69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97,
+            116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 13, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+            0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1,
+        ];
+        assert!(matches!(
+            decode_metadata_command_pending_slot_request(
+                V33_COMMAND_V13_PENDING_SLOT_REMOVE_PAYLOAD,
+                &metadata_command_decode_authority_for_test()
+            ),
+            Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)
+        ));
+        const V35_COMMAND_V14_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[
+            7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 66, 142, 63, 172, 198, 204, 52, 206,
+            69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97,
+            116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 14, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+            0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1,
+        ];
+        assert!(matches!(
+            decode_metadata_command_pending_slot_request(
+                V35_COMMAND_V14_PENDING_SLOT_REMOVE_PAYLOAD,
+                &metadata_command_decode_authority_for_test()
+            ),
+            Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)
+        ));
+        const V36_COMMAND_V15_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[
+            7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 18, 28, 147, 238, 85, 120, 124, 151,
+            69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97,
+            116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 15, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+            0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1,
+        ];
+        assert!(matches!(
+            decode_metadata_command_pending_slot_request(
+                V36_COMMAND_V15_PENDING_SLOT_REMOVE_PAYLOAD,
+                &metadata_command_decode_authority_for_test()
+            ),
+            Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)
+        ));
+        const V37_COMMAND_V16_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[
+            7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 88, 63, 8, 207, 232, 79, 159, 253, 69,
+            0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116,
+            97, 45, 99, 111, 109, 109, 97, 110, 100, 16, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9,
+            0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1,
+        ];
+        assert_eq!(encoded, V37_COMMAND_V16_PENDING_SLOT_REMOVE_PAYLOAD);
         assert!(matches!(decode_metadata_command_pending_slot_request(CURRENT_V27_PENDING_SLOT_REMOVE_PAYLOAD, &metadata_command_decode_authority_for_test()), Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)));
         assert!(matches!(
             decode_metadata_command_pending_slot_request(
@@ -1935,7 +2047,7 @@ mod tests {
         ));
         assert_eq!(
             decode_metadata_command_pending_slot_request(
-                V36_COMMAND_V15_PENDING_SLOT_REMOVE_PAYLOAD,
+                V37_COMMAND_V16_PENDING_SLOT_REMOVE_PAYLOAD,
                 &metadata_command_decode_authority_for_test(),
             )
             .unwrap(),
@@ -2260,7 +2372,7 @@ mod tests {
         assert_eq!(decoded.commands[0].post_state_digest, 1234);
 
         for offset in [16, 29, 38] {
-            for version in [6, 7, 8, 9, 11] {
+            for version in [6, 7, 8, 9, 10, 12] {
                 let mut unsupported = bytes.clone();
                 unsupported[offset] = version;
                 assert_eq!(
@@ -2290,7 +2402,7 @@ mod tests {
 
         assert_eq!(decoded, request);
 
-        for version in [6, 7, 8, 9, 11] {
+        for version in [6, 7, 8, 9, 10, 12] {
             let mut unsupported = bytes.clone();
             unsupported[16] = version;
             assert_eq!(
@@ -2318,14 +2430,16 @@ mod tests {
         assert!(decode_metadata_command_transfer_matching_state_request(&historical).is_err());
         let historical_v9 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e1600000000000009d204000000000000");
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v9).is_err());
-        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e160000000000000ad204000000000000");
+        let historical_v10 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e160000000000000ad204000000000000");
+        assert!(decode_metadata_command_transfer_matching_state_request(&historical_v10).is_err());
+        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e160000000000000bd204000000000000");
         let decoded = decode_metadata_command_transfer_matching_state_request(&bytes).unwrap();
 
         assert_eq!(decoded, request);
 
         for (offset, versions, carrier) in [
             (24, &[2][..], "log-hash"),
-            (33, &[6, 7, 8, 9, 11][..], "state-digest"),
+            (33, &[6, 7, 8, 9, 10, 12][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();
@@ -2397,16 +2511,21 @@ mod tests {
             )
         );
         assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (16156628119785975756, 7225, [118, 44, 69, 139, 28, 50, 179, 2, 147, 85, 150, 130, 112, 165, 17, 76, 155, 76, 247, 73, 115, 155, 114, 76, 39, 84, 5, 35, 70, 123, 207, 43]));
-        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (
+        assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (
             15106278716944781180, 7253,
             [223, 21, 42, 98, 164, 87, 213, 12, 105, 91, 108, 138, 129, 34, 68, 175,
              10, 243, 47, 27, 94, 198, 54, 63, 252, 214, 161, 93, 24, 253, 200, 204],
+        ));
+        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (
+            886362790439349974, 7275,
+            [1, 2, 196, 27, 110, 125, 189, 164, 200, 119, 185, 170, 27, 154, 186, 71,
+             65, 65, 14, 149, 170, 120, 231, 205, 175, 173, 48, 218, 210, 238, 123, 35],
         ));
         let decoded = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
 
         assert_eq!(decoded, request.checkpoint);
 
-        for unsupported in [1_u16, 2, 3, 4, 5, 6, 7, 9] {
+        for unsupported in [1_u16, 2, 3, 4, 5, 6, 7, 8, 10] {
             let mut unsupported_checkpoint = request.checkpoint.clone();
             crate::PgStore::test_reseal_metadata_command_checkpoint_for_encoding_version(
                 &mut unsupported_checkpoint,
@@ -2426,7 +2545,7 @@ mod tests {
         }
         for (offset, versions, carrier) in [
             (30, &[2][..], "log-hash"),
-            (39, &[6, 7, 8, 9, 11][..], "state-digest"),
+            (39, &[6, 7, 8, 9, 10, 12][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported_bytes = bytes.clone();
@@ -2978,7 +3097,7 @@ mod tests {
 
         for (offset, versions, carrier) in [
             (16, &[2][..], "log-hash"),
-            (25, &[6, 7, 8, 9, 11][..], "state-digest"),
+            (25, &[6, 7, 8, 9, 10, 12][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();
@@ -4812,7 +4931,7 @@ mod tests {
 
     #[test]
     fn generation_reserve_build_v32_request_and_deadline_encoding_is_frozen() {
-        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 36);
+        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 37);
         assert_eq!(StorageRpcMessageKind::ObjectGenerationReserveCommandBuild as u16, 176);
         let mut request = StorageRpcObjectGenerationReserveCommandBuildRequest {
             object: StorageRpcObjectRequest {
@@ -6103,6 +6222,7 @@ mod tests {
         );
 
         let stream_pg_request = StorageRpcStreamUploadsPgListRequest {
+            direct_put_staging: false,
             node_id: NodeId::new(7),
             cluster_epoch: ClusterEpoch::INITIAL,
             pg_id: PgId::new(3),
@@ -6204,7 +6324,10 @@ mod tests {
 
         let response = StorageRpcObjectGenerationReservationResponse {
             outcome: StorageRpcObjectGenerationReservationOutcome::Found(
-                GenerationId::new(42).unwrap(),
+                crate::metadata_command::ObjectGenerationReservationSnapshot {
+                    generation_id: GenerationId::new(42).unwrap(),
+                    staging: None,
+                },
             ),
         };
         let bytes = encode_object_generation_reservation_response(&response);
@@ -7325,7 +7448,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_abort_snapshot_v36_preserves_preparation_without_a_manifest() {
+    fn stream_abort_snapshot_v37_preserves_preparation_without_a_manifest() {
         let empty = [1, 0, 0, 0, 0, 0, 0];
         let issued = bytes_from_hex(
             "0100000000010000000001000000000000000400000001000000000000000201187900000000000000",
@@ -7357,7 +7480,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_abort_snapshot_v36_preserves_the_published_cutoff() {
+    fn stream_abort_snapshot_v37_preserves_the_published_cutoff() {
         let bytes = bytes_from_hex("0101000000200000006162616261626162616261626162616261626162616261626162616261626162000000000b00000000000000090000000000000011000000000000001000000007070707070707070707070707070707010000000000000002000000070000000000000002010000011879000000000000");
         let snapshot = decode_stream_upload_segments_response(&bytes).unwrap();
         let StorageRpcStreamUploadSegmentsOutcome::Loaded(loaded) = &snapshot.outcome else {

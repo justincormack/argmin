@@ -95,7 +95,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v13_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v14_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -103,7 +103,7 @@ fn current_pg_schema_v13_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        13
+        14
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -2544,6 +2544,7 @@ fn cobblestone_direct_put_apply_rejects_missing_or_crossed_shard_integrity_witho
                 ),
                 MetadataCommandPayload::CommitDirectPutObject(Box::new(
                     CommitDirectPutObjectCommand {
+                        staging: None,
                         object: PutLiveObjectReq {
                             bucket: bucket.clone(),
                             key: key.clone(),
@@ -2627,6 +2628,7 @@ fn payload_profile_cross_product_survives_command_decode_apply_and_restart() {
                 MetadataCommandLogIndex::new(1).unwrap(),
             ),
             MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+                staging: None,
                 object: PutLiveObjectReq {
                     bucket: bucket.clone(),
                     key: key.clone(),
@@ -5103,7 +5105,8 @@ fn metadata_command_checkpoint_catalogue_persists_and_lists_newest_valid_candida
         "framed-v5",
         "framed-v6",
         "framed-v7",
-        "framed-v9",
+        "framed-v8",
+        "framed-v10",
     ] {
         let (checkpoint_crc64, checkpoint_bytes) = if format == "corrupt" {
             (second_checkpoint.checkpoint_crc64, vec![0])
@@ -5115,7 +5118,8 @@ fn metadata_command_checkpoint_catalogue_persists_and_lists_newest_valid_candida
                 "framed-v5" => 5,
                 "framed-v6" => 6,
                 "framed-v7" => 7,
-                "framed-v9" => 9,
+                "framed-v8" => 8,
+                "framed-v10" => 10,
                 _ => 1,
             };
             let mut unsupported = second_checkpoint.clone();
@@ -6192,7 +6196,7 @@ fn metadata_command_replica_state_rejects_unsupported_carrier_encodings() {
         (
             "state_digest_encoding_version",
             "state-digest",
-            &[6_u8, 7_u8, 8_u8, 9_u8, 11_u8][..],
+            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 12_u8][..],
         ),
     ] {
         for &version in versions {
@@ -6950,6 +6954,7 @@ fn pending_metadata_command_slot_rejects_huge_repeated_count_before_allocation()
             MetadataCommandLogIndex::new(1).unwrap(),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),
@@ -7445,7 +7450,7 @@ fn recovery_rejects_resealed_unsupported_abandoned_command_versions_before_mutat
 
 #[test]
 fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 16] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -7538,7 +7543,7 @@ fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutatio
 
 #[test]
 fn recovery_rejects_resealed_unsupported_applied_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 16] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -9462,6 +9467,7 @@ fn stale_delete_marker_delete_command_cannot_delete_newer_null_marker() {
             MetadataCommandLogIndex::new(3).unwrap(),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),
@@ -9593,6 +9599,7 @@ fn recovered_object_delete_commands_reject_mismatched_reclaim_roots_before_mutat
             MetadataCommandLogIndex::new(1).unwrap(),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),
@@ -10138,6 +10145,7 @@ fn direct_put_terminal_cleanup_command_with_write_sequence(
             MetadataCommandLogIndex::new(1).unwrap(),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),

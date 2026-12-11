@@ -4055,7 +4055,7 @@ impl StorageNodeConnectionHandler {
             Err(error) => return encode_storage_rpc_error_response(&error),
         };
         let outcome = match route.generation_reservation(&request.reservation_id) {
-            Ok(generation_id) => StorageRpcObjectGenerationReservationOutcome::Found(generation_id),
+            Ok(snapshot) => StorageRpcObjectGenerationReservationOutcome::Found(snapshot),
             Err(StorageNodeObjectRouteError::Object(ObjectPgActionError::Metadata(
                 crate::MetadataError::ObjectGenerationReservationNotFound { reservation_id },
             ))) => StorageRpcObjectGenerationReservationOutcome::NotFound {
@@ -4708,6 +4708,21 @@ impl StorageNodeConnectionHandler {
             Ok(route) => route,
             Err(error) => return encode_storage_rpc_error_response(&error),
         };
+        if request.direct_put_staging {
+            return match route
+                .list_direct_put_staging_page(request.session_id_marker.as_ref(), request.limit)
+            {
+                Ok(page) => Ok(encode_storage_rpc_success_response(
+                    &crate::storage_rpc::encode_direct_put_staging_page(&page),
+                )),
+                Err(StorageNodeObjectRouteError::Route(error)) => {
+                    encode_storage_rpc_error_response(&error)
+                }
+                Err(StorageNodeObjectRouteError::Object(error)) => {
+                    encode_storage_rpc_error_response(&object_pg_error_response(error))
+                }
+            };
+        }
         let page = match route
             .list_all_stream_uploads_page(request.session_id_marker.as_ref(), request.limit)
         {

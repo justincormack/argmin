@@ -1193,7 +1193,7 @@ pub(crate) struct StorageRpcObjectVersionResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StorageRpcObjectGenerationReservationOutcome {
-    Found(GenerationId),
+    Found(crate::metadata_command::ObjectGenerationReservationSnapshot),
     NotFound { reservation_id: SessionId },
 }
 
@@ -1501,6 +1501,7 @@ pub(crate) struct StorageRpcStreamUploadsPgListRequest {
     pub(crate) pg_id: PgId,
     pub(crate) session_id_marker: Option<SessionId>,
     pub(crate) limit: u32,
+    pub(crate) direct_put_staging: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

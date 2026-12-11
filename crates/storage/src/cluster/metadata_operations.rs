@@ -6339,6 +6339,9 @@ impl StorageCluster {
                 pg_id, command,
             );
         let payload_cleanup = match command.payload() {
+            MetadataCommandPayload::ReleaseObjectGeneration(release) => self
+                .clean_direct_put_release(release)
+                .map_err(object_pg_action_error_to_bucket_snapshot_error),
             MetadataCommandPayload::AbortStreamUpload(abort) => self
                 .clean_stream_abort_payload(abort)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),

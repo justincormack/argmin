@@ -309,6 +309,46 @@ and test matrices are superseded by this section.
   strict Clippy and storage boundary checks passed. Full Nextest passed
   9,357 tests in 239.942 seconds, with the two Direct PUT regressions skipped.
 
+### Fence Direct PUT staging and recover cancelled reservations
+
+- The standalone generation reservation carries the existing bucket-write
+  proof and one shard placement in its replicated row. The original proof
+  supplies a 15-second publication grant, further restricted by the admitted
+  route and a clock-skew margin. Fresh file and acknowledgement writes use
+  that grant. A matching installed commit validates acknowledgement rows
+  already written under the grant.
+- Release transfers the exact placement to its pending command before
+  deleting the reservation row. Fresh installation rechecks the issued grant
+  in the same transaction that installs the pending slot. File destinations
+  and the acknowledgement primary confirm guarded deletion and revoke
+  still-live grants. Recovery retains the applied command until physical
+  cleanup finishes. This reuses the existing reservation insert and release
+  transaction and preserves the ordinary command count.
+- The maintenance worker runs stream cleanup first. Each Direct PUT pass
+  visits at most eight PGs, reads at most 16 reservations per PG and checks a
+  250 ms budget between operations. It retains each PG's row marker and
+  rotates the starting PG between passes. A cancelled attempt becomes eligible
+  when the exact bucket proof disappears, and an expired grant lets cleanup
+  recover a crashed attempt. The ordinary pending-slot order protects payload
+  selected by a commit.
+- The original delayed-staging and cancellation regressions run without
+  ignores. The live-write control keeps its original proof through
+  maintenance. A same-epoch reopen fixture injects a file cleanup failure
+  after applying release and checks that recovery retires the command only
+  after deleting the remaining file and acknowledgement rows. A release
+  built from the retired grant cannot install in the now-empty pending slot.
+- The [format ledger](../guides/storage-format-ledger.md#direct-put-staging-and-release)
+  records the new schema, checkpoint, command and RPC evidence. Static
+  startup requires a retained placement route to finish an applied release
+  before replacing the map. Primary replacement and the remaining multipart
+  and reclaim handoff checks are still open.
+- The Direct PUT integration suite passed all 9,365 tests in 257.858 seconds
+  of execution. The bounded sweep regression checks both limits, cursor
+  continuation and wraparound, and stream cleanup with a Direct PUT backlog.
+  With that regression, full Nextest passed all 9,366 tests in 241.315 seconds.
+  Both runs had zero skips. Formatting, strict Clippy, storage boundary
+  checks and `git diff --check` passed.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

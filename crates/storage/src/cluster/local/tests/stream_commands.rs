@@ -6294,6 +6294,7 @@ fn generic_pending_drain_rejects_stream_put_with_substituted_proof() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object: crate::PutLiveObjectReq {
                 bucket: bucket.clone(),
                 key: key.clone(),
@@ -7098,6 +7099,7 @@ fn stream_put_finalize_matching_pending_install_race_returns_success() {
             map.test_next_metadata_command_log_index(pg_id),
         ),
         MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+            staging: None,
             object,
             segments,
             generation_reservation_id: session_id.clone(),

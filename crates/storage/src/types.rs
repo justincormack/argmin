@@ -6276,6 +6276,7 @@ pub struct DirectPutPayloadWrite<'admission> {
     pub(crate) segment_vid: GenerationId,
     pub(crate) placement_cluster_epoch: ClusterEpoch,
     pub(crate) written: DirectPutWrittenSegment,
+    pub(crate) staging_fence: AdmittedRouteEffectFence,
 }
 
 impl std::fmt::Debug for DirectPutPayloadWrite<'_> {

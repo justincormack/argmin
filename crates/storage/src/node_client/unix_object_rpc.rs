@@ -2401,10 +2401,11 @@ impl ObjectGenerationMetadataRoute for UnixObjectGenerationMetadataRoute<'_> {
         ).into())
     }
 
-    fn object_generation_reservation(
+    fn object_generation_reservation_snapshot(
         &self,
         reservation_id: &SessionId,
-    ) -> Result<GenerationId, ObjectPgActionError> {
+    ) -> Result<crate::metadata_command::ObjectGenerationReservationSnapshot, ObjectPgActionError>
+    {
         let request = StorageRpcObjectGenerationReservationRequest {
             object: StorageRpcObjectRequest {
                 node_id: self.client.node_id,
@@ -2428,12 +2429,25 @@ impl ObjectGenerationMetadataRoute for UnixObjectGenerationMetadataRoute<'_> {
                 ))
             })?;
         match response.outcome {
-            StorageRpcObjectGenerationReservationOutcome::Found(generation_id) => Ok(generation_id),
-            StorageRpcObjectGenerationReservationOutcome::NotFound { reservation_id } => Err(
-                ObjectPgActionError::Metadata(MetadataError::ObjectGenerationReservationNotFound {
-                    reservation_id: reservation_id.into_string(),
-                }),
+            StorageRpcObjectGenerationReservationOutcome::Found(snapshot)
+                if snapshot.staging.as_ref().is_none_or(|staging| {
+                    staging.bucket_write_reservation.matches_exact_mutation_subject(
+                        staging.placement.placement_cluster_epoch,
+                        &self.bucket,
+                        crate::metadata_command::PUT_OBJECT_DIRECT_COMMIT_BUCKET_WRITE_OPERATION_KIND,
+                        Some(self.key.as_str()),
+                    )
+                }) => Ok(snapshot),
+            StorageRpcObjectGenerationReservationOutcome::NotFound { reservation_id: returned }
+                if &returned == reservation_id => Err(
+                MetadataError::ObjectGenerationReservationNotFound {
+                    reservation_id: returned.into_string(),
+                }.into(),
             ),
+            _ => Err(self.client.rpc_payload_error(
+                "object generation reservation",
+                "reservation response subject mismatch".into(),
+            ).into()),
         }
     }
 
@@ -5793,6 +5807,7 @@ impl ObjectMutationScanMetadataRoute for UnixObjectMutationScanMetadataRoute<'_>
             pg_id: self.pg_id.pg_id(),
             session_id_marker: session_id_marker.cloned(),
             limit,
+            direct_put_staging: false,
         };
         let payload = encode_stream_uploads_pg_list_request(&request).map_err(|error| {
             ObjectPgActionError::Store(
@@ -5821,6 +5836,41 @@ impl ObjectMutationScanMetadataRoute for UnixObjectMutationScanMetadataRoute<'_>
             uploads: response.uploads,
             next_session_id_marker: response.next_session_id_marker,
         })
+    }
+
+    fn list_direct_put_staging_page(
+        &self,
+        after: Option<&SessionId>,
+        limit: u32,
+    ) -> Result<crate::metadata_command::DirectPutStagingPage, ObjectPgActionError> {
+        let request = StorageRpcStreamUploadsPgListRequest {
+            node_id: self.client.node_id,
+            cluster_epoch: self.route_cluster_epoch,
+            pg_id: self.pg_id.pg_id(),
+            session_id_marker: after.cloned(),
+            limit,
+            direct_put_staging: true,
+        };
+        let operation = "list direct PUT staging grants";
+        let payload = encode_stream_uploads_pg_list_request(&request)
+            .map_err(|error| self.client.rpc_payload_error(operation, error.to_string()))?;
+        let response = self
+            .client
+            .rpc_request(StorageRpcMessageKind::ObjectStreamUploadsPgList, payload)?;
+        let page = crate::storage_rpc::decode_direct_put_staging_page(&response)
+            .map_err(|error| self.client.rpc_payload_error(operation, error.to_string()))?;
+        if page.len() > limit as usize
+            || page.windows(2).any(|records| records[0].0 >= records[1].0)
+            || page
+                .first()
+                .is_some_and(|(id, _)| after.is_some_and(|after| id <= after))
+        {
+            return Err(self
+                .client
+                .rpc_payload_error(operation, "invalid staging grant page".into())
+                .into());
+        }
+        Ok(page)
     }
 
     fn get_bucket_payload_reclaim_root(

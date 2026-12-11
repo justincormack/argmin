@@ -3715,6 +3715,7 @@
                 MetadataCommandLogIndex::new(4).unwrap(),
             ),
             MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+                staging: None,
                 object: crate::PutLiveObjectReq {
                     bucket: bucket.clone(),
                     key: key.clone(),

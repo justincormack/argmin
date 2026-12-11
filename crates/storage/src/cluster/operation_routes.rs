@@ -389,6 +389,7 @@ pub struct DirectPutGenerationReservation<'admission> {
     generation_id: GenerationId,
     bucket_incarnation_generation: u64,
     bucket_write_reservation: BucketWriteReservationProof,
+    staging_fence: AdmittedRouteEffectFence,
 }
 
 impl<'admission> DirectPutGenerationReservation<'admission> {
@@ -1305,11 +1306,23 @@ impl<'admission> ActivePutObjectRoute<'admission> {
         proof_validation
             .map_err(bucket_snapshot_error_to_object_pg_action_error)
             .map_err(crate::DirectPutFailure::from_object_pg_action)?;
+        let cutoff = bucket_write_reservation.lease_deadline;
+        let staging_fence = AdmittedRouteEffectFence::bind_portable(
+            self.admission.cluster.operation_epoch(),
+            cutoff,
+            cutoff.saturating_sub(crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS),
+        );
+        let effect_fence = staging_fence
+            .intersect(self.admission.effect_fence())
+            .map_err(crate::DirectPutFailure::from_store)?;
         let generation_id = self
             .admission
             .cluster
             .reserve_put_object_generation_with_route_validation(
-                self.effect_route(),
+                PutObjectMutationEffectRoute {
+                    effect_fence,
+                    ..self.effect_route()
+                },
                 reservation_id,
                 bucket_write_reservation,
                 || self.admission.require_valid_now_raw(),
@@ -1325,11 +1338,12 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             bucket_incarnation_generation: bucket_write_reservation
                 .bucket_incarnation_generation,
             bucket_write_reservation: bucket_write_reservation.clone(),
+            staging_fence,
         })
     }
 
-    /// Reserves a generation with a deterministic identity for owner-local
-    /// recovery and interleaving fixtures.
+    /// Reserves a metadata-only generation for fixtures that build their
+    /// own payload and commit proofs independently.
     #[cfg(test)]
     pub(super) fn test_reserve_generation_with_id(
         &self,
@@ -1346,12 +1360,27 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             .map_err(bucket_snapshot_error_to_object_pg_action_error)
             .map_err(crate::DirectPutFailure::from_object_pg_action)?;
         let bucket_write_reservation = BucketWriteReservationProof::from(&reservation.record);
-        let result = self.reserve_generation_with_id(reservation_id, &bucket_write_reservation);
+        let result = self.admission.cluster.reserve_put_object_generation(
+            &self.bucket,
+            &self.key,
+            reservation_id,
+        );
         let _ = self
             .admission
             .cluster
             .release_bucket_write_reservation_proof(&bucket_write_reservation);
-        result
+        let generation_id = result.map_err(crate::DirectPutFailure::from_object_pg_action)?;
+        Ok(DirectPutGenerationReservation {
+            owner: self.admission,
+            armed: std::cell::Cell::new(true),
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            reservation_id: reservation_id.clone(),
+            generation_id,
+            bucket_incarnation_generation: bucket_write_reservation.bucket_incarnation_generation,
+            bucket_write_reservation,
+            staging_fence: self.admission.effect_fence(),
+        })
     }
 
     /// Exercises proof-subject rejection with a deterministic generation
@@ -2219,6 +2248,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             &generation_reservation.reservation_id,
             generation_reservation.generation_id,
             &generation_reservation.bucket_write_reservation,
+            generation_reservation.staging_fence,
             encryption_subject,
             data,
         ) {
@@ -2261,6 +2291,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
         generation_reservation_id: &SessionId,
         generation_id: GenerationId,
         bucket_write_reservation: &BucketWriteReservationProof,
+        staging_fence: AdmittedRouteEffectFence,
         encryption_subject: SegmentEncryptionSubject,
         data: &[u8],
     ) -> Result<DirectPutPayloadWrite<'admission>, PayloadShardWriteError<crate::DirectPutFailure>> {
@@ -2271,7 +2302,16 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             .admission
             .cluster
             .write_direct_put_segment_payload_shards_with_route_validation(
-                self.effect_route(),
+                PutObjectMutationEffectRoute {
+                    effect_fence: staging_fence
+                        .intersect(self.admission.effect_fence())
+                        .map_err(|error| {
+                            PayloadShardWriteError::Write(crate::DirectPutFailure::from_store(
+                                error,
+                            ))
+                        })?,
+                    ..self.effect_route()
+                },
                 generation_id,
                 segment_index,
                 &segment_okh,
@@ -2297,6 +2337,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             segment_vid: generation_id,
             placement_cluster_epoch: self.admission.cluster.operation_epoch(),
             written,
+            staging_fence,
         })
     }
 
@@ -2343,6 +2384,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
             generation_reservation_id,
             generation_id,
             &proof,
+            self.admission.effect_fence(),
             encryption_subject,
             data,
         )
@@ -2439,7 +2481,13 @@ impl<'admission> ActivePutObjectRoute<'admission> {
         self.admission
             .cluster
             .commit_direct_put_object_from_payload_shards_with_route_validation(
-                self.effect_route(),
+                PutObjectMutationEffectRoute {
+                    effect_fence: payload
+                        .staging_fence
+                        .intersect(self.admission.effect_fence())
+                        .map_err(crate::DirectPutFailure::from_store)?,
+                    ..self.effect_route()
+                },
                 &request,
                 &payload.written.written_shards,
                 || payload.disarm(),

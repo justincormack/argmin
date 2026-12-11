@@ -4378,6 +4378,7 @@ mod tests {
                 MetadataCommandLogIndex::new(1).unwrap(),
             ),
             MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+                staging: None,
                 object: PutLiveObjectReq {
                     bucket: bucket.clone(),
                     key: key.clone(),
@@ -4724,6 +4725,7 @@ mod tests {
                 MetadataCommandLogIndex::new(3).unwrap(),
             ),
             MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+                staging: None,
                 object: PutLiveObjectReq {
                     bucket: bucket.clone(),
                     key: key.clone(),

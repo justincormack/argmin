@@ -3007,31 +3007,57 @@ impl ObjectGenerationMetadataRoute for LocalObjectGenerationMetadataRoute<'_> {
             self.route_cluster_epoch,
             &pg,
         )?;
+        let mut reservation = crate::metadata_command::ReserveObjectGenerationCommand::new(
+            self.bucket.clone(),
+            self.key.clone(),
+            reservation_id.clone(),
+            generation,
+            crate::clock::current_time_millis(),
+        );
+        // Direct PUT delegates the bucket grant with the allocation request.
+        // The issuer's route can only shorten it. A receiver-local route
+        // cannot turn a metadata-only structural proof into a staging grant.
+        reservation.direct_put_staging = effect_fence
+            .deadline()
+            .filter(|deadline| {
+                deadline.authority_valid_until_ms() <= bucket_write_reservation.lease_deadline
+            })
+            .map(|_| crate::metadata_command::DirectPutStaging {
+                placement: crate::types::StreamSegmentPreparation {
+                    segment_index: 0,
+                    segment_vid: generation,
+                    data_pg_id: data_pg.get(),
+                    placement_cluster_epoch: self.route_cluster_epoch,
+                    ec: node.default_ec_shape(),
+                    authority_valid_until_ms: Some(bucket_write_reservation.lease_deadline),
+                },
+                bucket_write_reservation: bucket_write_reservation.clone(),
+            });
         Ok(MetadataCommandEnvelope::new(
             id,
-            MetadataCommandPayload::ReserveObjectGeneration(
-                crate::metadata_command::ReserveObjectGenerationCommand::new(
-                    self.bucket.clone(),
-                    self.key.clone(),
-                    reservation_id.clone(),
-                    generation,
-                    crate::clock::current_time_millis(),
-                ),
-            ),
+            MetadataCommandPayload::ReserveObjectGeneration(reservation),
         ))
     }
 
-    fn object_generation_reservation(
+    fn object_generation_reservation_snapshot(
         &self,
         reservation_id: &SessionId,
-    ) -> Result<GenerationId, ObjectPgActionError> {
+    ) -> Result<crate::metadata_command::ObjectGenerationReservationSnapshot, ObjectPgActionError>
+    {
         let pg = self.client.storage_node.get_pg(self.pg_id.get())?;
-        Ok(PgMetadataStore::get_object_generation_reservation(
+        let generation_id = PgMetadataStore::get_object_generation_reservation(
             &*pg,
             &self.bucket,
             &self.key,
             reservation_id,
-        )?)
+        )?;
+        let staging = pg.load_direct_put_staging(&self.bucket, &self.key, reservation_id)?;
+        Ok(
+            crate::metadata_command::ObjectGenerationReservationSnapshot {
+                generation_id,
+                staging,
+            },
+        )
     }
 
     fn next_object_generation_id(&self) -> Result<GenerationId, ObjectPgActionError> {
@@ -3319,6 +3345,13 @@ impl LocalDirectPutMetadataRoute<'_> {
                 last_modified_millis,
                 stale_payload,
                 bucket_write_reservation: request.bucket_write_reservation.clone(),
+                staging: pg
+                    .load_direct_put_staging(
+                        &request.request.bucket,
+                        &request.request.key,
+                        &request.request.generation_reservation_id,
+                    )?
+                    .map(|staging| staging.placement),
             })),
         ))
     }
@@ -5254,6 +5287,14 @@ impl LocalObjectMutationScanMetadataRoute<'_> {
 }
 
 impl ObjectMutationScanMetadataRoute for LocalObjectMutationScanMetadataRoute<'_> {
+    fn list_direct_put_staging_page(
+        &self,
+        after: Option<&SessionId>,
+        limit: u32,
+    ) -> Result<crate::metadata_command::DirectPutStagingPage, ObjectPgActionError> {
+        let pg = self.client.storage_node.get_pg(self.pg_id.get())?;
+        Ok(pg.list_direct_put_staging_page(after, limit)?)
+    }
     fn list_aborting_multipart_upload_bucket_witnesses(
         &self,
     ) -> Result<Vec<AbortingMultipartUploadBucketWitness>, ObjectPgActionError> {
@@ -5913,6 +5954,7 @@ impl LocalStorageNodeClient {
         Ok(MetadataCommandEnvelope::new(
             command_id,
             MetadataCommandPayload::CommitDirectPutObject(Box::new(CommitDirectPutObjectCommand {
+                staging: None,
                 object,
                 segments: committed_segments,
                 generation_reservation_id: route.session_id.clone(),

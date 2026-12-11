@@ -842,6 +842,7 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "key",
             "generation_id",
             "created_at",
+            "direct_put_staging",
         ],
         order_columns: &["reservation_id"],
         filter: MetadataDigestFilter::AllRows,
@@ -1303,6 +1304,7 @@ pub(super) struct ObjectGenerationReservationIdentity {
     pub(super) bucket: BucketName,
     pub(super) key: ObjectKey,
     pub(super) generation_id: GenerationId,
+    pub(super) direct_put_staging: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3919,7 +3921,7 @@ impl PgStore {
                 scope_bucket,
                 crate::clock::current_time_millis(),
             )?;
-            self.require_fresh_stream_abort_install_snapshot(node_id, command)?;
+            self.require_fresh_payload_cleanup_install_snapshot(node_id, command)?;
             let inserted = self.execute_pending_slot_insert_with_effect_fence(
                 "INSERT INTO metadata_command_pending_slot \
                  (singleton, cluster_epoch, pg_id, log_index, command_checksum, command_bytes, \
@@ -3973,34 +3975,45 @@ impl PgStore {
         })
     }
 
-    fn require_fresh_stream_abort_install_snapshot(
+    fn require_fresh_payload_cleanup_install_snapshot(
         &self,
         node_id: u32,
         command: &MetadataCommandEnvelope,
     ) -> Result<(), StoreError> {
-        let MetadataCommandPayload::AbortStreamUpload(abort) = command.payload() else {
+        if !matches!(
+            command.payload(),
+            MetadataCommandPayload::AbortStreamUpload(_)
+                | MetadataCommandPayload::ReleaseObjectGeneration(_)
+        ) {
             return Ok(());
-        };
+        }
         let id = command.id();
-        // Let the existing slot comparison decide retries. A fresh install
-        // must still match the stream after an intervening append can finish.
+        // Let the existing slot comparison decide retries. With an empty
+        // slot, another command may have applied and retired after the caller
+        // read its cleanup snapshot.
         if self
             .pending_metadata_command_slot(node_id, id.cluster_epoch())?
             .is_some()
         {
             return Ok(());
         }
-        if self
-            .stream_abort_snapshot_conflict(abort, true)
-            .map_err(|error| match error {
-                MetadataError::Db { context, source } => StoreError::Db { context, source },
-                error => StoreError::Io {
-                    context: "read stream abort snapshot at pending install",
-                    source: std::io::Error::other(error),
-                },
-            })?
-            .is_some()
-        {
+        let conflict = match command.payload() {
+            MetadataCommandPayload::AbortStreamUpload(abort) => self
+                .stream_abort_snapshot_conflict(abort, true)
+                .map(|conflict| conflict.is_some()),
+            MetadataCommandPayload::ReleaseObjectGeneration(release) => self
+                .load_direct_put_staging(&release.bucket, &release.key, &release.reservation_id)
+                .map(|issued| issued.map(|staging| staging.placement) != release.staging),
+            _ => unreachable!("checked cleanup command kind"),
+        }
+        .map_err(|error| match error {
+            MetadataError::Db { context, source } => StoreError::Db { context, source },
+            error => StoreError::Io {
+                context: "read payload cleanup snapshot at pending install",
+                source: std::io::Error::other(error),
+            },
+        })?;
+        if conflict {
             return Err(StoreError::MetadataCommandPendingConflict {
                 pg_id: self.pg_id,
                 cluster_epoch: id.cluster_epoch(),
@@ -7897,6 +7910,27 @@ mod canonical_format_baseline_tests {
         bytes
     }
 
+    fn frozen_checkpoint_v9() -> Vec<u8> {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v9_canonical_v11_pg_v14_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 7866);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                62, 28, 6, 229, 81, 214, 205, 130, 161, 40, 205, 167, 182, 221, 176, 139, 210, 120,
+                21, 182, 180, 139, 172, 3, 162, 179, 60, 156, 95, 120, 145, 106
+            ]
+        );
+        bytes
+    }
+
+    #[test]
+    fn frozen_checkpoint_v8_is_rejected_independently_of_current_builders() {
+        assert!(matches!(decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v8()),
+            Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 8 })));
+    }
+
     #[test]
     fn frozen_checkpoint_v7_is_rejected_independently_of_current_builders() {
         assert!(matches!(decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v7()),
@@ -7910,18 +7944,18 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v8_decodes_and_verifies_independently_of_current_builders() {
+    fn frozen_checkpoint_v9_decodes_and_verifies_independently_of_current_builders() {
         // Start from the literal predecessor candidate, not a checkpoint built
         // with today's table registry. On a format advance keep these bytes and
         // convert this acceptance test to exact version-rejection evidence.
-        let bytes = frozen_checkpoint_v8();
+        let bytes = frozen_checkpoint_v9();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         checkpoint.verify().unwrap();
         assert_eq!(checkpoint.cluster_epoch, ClusterEpoch::INITIAL);
         assert_eq!(checkpoint.pg_id, PgId::new(1));
         assert_eq!(checkpoint.applied_log_index, 0);
-        assert_eq!(checkpoint.state_digest.value(), 6092841809400274208);
-        assert_eq!(checkpoint.checkpoint_crc64, 16873079958255794264);
+        assert_eq!(checkpoint.state_digest.value(), 9727164101228063845);
+        assert_eq!(checkpoint.checkpoint_crc64, 8886081852095960927);
         assert_eq!(
             checkpoint
                 .table_blocks
@@ -7940,8 +7974,8 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v8_installs_and_reopens_with_exact_materialized_state() {
-        let bytes = frozen_checkpoint_v8();
+    fn frozen_checkpoint_v9_installs_and_reopens_with_exact_materialized_state() {
+        let bytes = frozen_checkpoint_v9();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8125,11 +8159,11 @@ mod canonical_format_baseline_tests {
                 5_623_325_047_351_608_253,
             )
         );
-        assert_eq!(state_digest, 14068937551516021647);
+        assert_eq!(state_digest, 9629984727182060438);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v10_checkpoint_v8_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v11_checkpoint_v9_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8205,8 +8239,8 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 10);
-        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 8);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 11);
+        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 9);
 
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8284,7 +8318,7 @@ mod canonical_format_baseline_tests {
         let encoded = encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
         assert_eq!(
             encoded,
-            frozen_checkpoint_v8(),
+            frozen_checkpoint_v9(),
             "append a new version-vector specimen; never rewrite the old checkpoint"
         );
         let encoded_sha256 = checksum::compute_checksum(ChecksumAlgorithm::Sha256, &encoded);
@@ -8309,12 +8343,12 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                6092841809400274208,
-                16873079958255794264,
-                7844,
+                9727164101228063845,
+                8886081852095960927,
+                7866,
                 [
-                    182, 224, 142, 198, 87, 106, 104, 211, 96, 88, 224, 2, 172, 51, 63, 183, 221,
-                    157, 91, 144, 14, 248, 96, 93, 91, 122, 194, 253, 166, 138, 85, 104,
+                    62, 28, 6, 229, 81, 214, 205, 130, 161, 40, 205, 167, 182, 221, 176, 139, 210,
+                    120, 21, 182, 180, 139, 172, 3, 162, 179, 60, 156, 95, 120, 145, 106
                 ],
             )
         );

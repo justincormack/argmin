@@ -557,6 +557,7 @@ impl PgStore {
             reservation_id.as_str(),
             generation_id,
             created_at_millis,
+            None,
         )
     }
 
@@ -567,6 +568,7 @@ impl PgStore {
         reservation_id: &str,
         generation_id: GenerationId,
         created_at_millis: u64,
+        direct_put_staging: Option<&[u8]>,
     ) -> Result<(), MetadataError> {
         if matches!(
             self.object_generation_reservation_by_raw_id(reservation_id)?,
@@ -574,6 +576,7 @@ impl PgStore {
                 if existing.bucket == *bucket
                     && existing.key == *key
                     && existing.generation_id == generation_id
+                    && existing.direct_put_staging.as_deref() == direct_put_staging
         ) {
             return self.advance_object_generation_high_water_in_open_txn(
                 bucket,
@@ -590,14 +593,15 @@ impl PgStore {
         }
         let reserved = match self.conn.execute(
             "INSERT INTO object_generation_reservations \
-             (reservation_id, bucket, key, generation_id, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (reservation_id, bucket, key, generation_id, created_at, direct_put_staging) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 reservation_id,
                 bucket,
                 key,
                 generation_id.get() as i64,
                 created_at_millis as i64,
+                direct_put_staging,
             ],
         ) {
             Ok(_) => Ok(()),
@@ -607,7 +611,8 @@ impl PgStore {
                         Some(existing)
                             if existing.bucket == *bucket
                                 && existing.key == *key
-                                && existing.generation_id == generation_id =>
+                                && existing.generation_id == generation_id
+                                && existing.direct_put_staging.as_deref() == direct_put_staging =>
                         {
                             Ok(())
                         }
@@ -643,13 +648,68 @@ impl PgStore {
             })
     }
 
+    pub(crate) fn load_direct_put_staging(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        reservation_id: &SessionId,
+    ) -> Result<Option<crate::metadata_command::DirectPutStaging>, MetadataError> {
+        let bytes = self.query_row_cached_optional_metadata(
+            "SELECT direct_put_staging FROM object_generation_reservations \
+             WHERE reservation_id = ?1 AND bucket = ?2 AND key = ?3 AND direct_put_staging IS NOT NULL",
+            params![reservation_id.as_str(), bucket, key],
+            "load direct PUT staging grant", |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        bytes
+            .map(|bytes| {
+                crate::metadata_command::DirectPutStaging::decode(&bytes).map_err(|reason| {
+                    MetadataError::InvariantViolation {
+                        context: "load direct PUT staging grant",
+                        reason,
+                    }
+                })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn list_direct_put_staging_page(
+        &self,
+        after: Option<&SessionId>,
+        limit: u32,
+    ) -> Result<crate::metadata_command::DirectPutStagingPage, MetadataError> {
+        let result = (|| -> rusqlite::Result<Vec<(String, Vec<u8>)>> {
+            let mut stmt = self.conn.prepare_cached("SELECT reservation_id, direct_put_staging \
+                FROM object_generation_reservations WHERE reservation_id > ?1 AND direct_put_staging IS NOT NULL \
+                ORDER BY reservation_id LIMIT ?2")?;
+            let rows = stmt.query_map(params![after.map_or("", SessionId::as_str), limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })().map_err(|source| MetadataError::Db { context: "list direct PUT staging grants", source: source.into() })?;
+        result
+            .into_iter()
+            .map(|(id, bytes)| {
+                let id =
+                    SessionId::try_from(id).map_err(|_| MetadataError::InvariantViolation {
+                        context: "list direct PUT staging grants",
+                        reason: "invalid reservation id".into(),
+                    })?;
+                let staging = crate::metadata_command::DirectPutStaging::decode(&bytes).map_err(
+                    |reason| MetadataError::InvariantViolation {
+                        context: "list direct PUT staging grants",
+                        reason,
+                    },
+                )?;
+                Ok((id, staging))
+            })
+            .collect()
+    }
+
     fn object_generation_reservation_by_raw_id(
         &self,
         reservation_id: &str,
     ) -> Result<Option<ObjectGenerationReservationIdentity>, MetadataError> {
         let raw = self
             .query_row_cached_optional_metadata(
-                "SELECT bucket, key, generation_id FROM object_generation_reservations \
+                "SELECT bucket, key, generation_id, direct_put_staging FROM object_generation_reservations \
                  WHERE reservation_id = ?1",
                 params![reservation_id],
                 "get object generation reservation by id",
@@ -658,6 +718,7 @@ impl PgStore {
                         row.get::<_, BucketName>(0)?,
                         row.get::<_, ObjectKey>(1)?,
                         row.get::<_, i64>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
                     ))
                 },
             )?;
@@ -675,6 +736,7 @@ impl PgStore {
             bucket: raw.0,
             key: raw.1,
             generation_id,
+            direct_put_staging: raw.3,
         }))
     }
 

@@ -3938,15 +3938,23 @@ impl LocalClusterMap {
                     }
                 }
                 if applied == route.acting_set().len() {
-                    if matches!(command.payload(), crate::metadata_command::MetadataCommandPayload::AbortStreamUpload(abort)
-                        if abort.revokes_stream_shard_writes())
-                    {
+                    use crate::metadata_command::MetadataCommandPayload;
+                    let needs_retained_payload_route = match command.payload() {
+                        MetadataCommandPayload::AbortStreamUpload(abort) => {
+                            abort.revokes_stream_shard_writes()
+                        }
+                        MetadataCommandPayload::ReleaseObjectGeneration(release) => {
+                            release.staging.is_some()
+                        }
+                        _ => false,
+                    };
+                    if needs_retained_payload_route {
                         // Startup in a different static epoch has no historical
                         // placement authority for this still-pending cleanup.
                         return Err(ClusterBuildError::open_local_node(
                             route.primary_node_id().as_u32(),
                             StoreError::MetadataCommandContention {
-                                context: "recover stream abort in its retained epoch before replacing the static map",
+                                context: "recover pending payload cleanup in its retained epoch before replacing the static map",
                             },
                         ));
                     }
@@ -5241,6 +5249,23 @@ impl LocalClusterMap {
 
     pub fn pg_routes(&self) -> impl Iterator<Item = &LocalPgRoute> + '_ {
         self.pg_routes.values()
+    }
+
+    pub(super) fn pg_ids_after_wrapping(
+        &self,
+        last_pg_id: Option<PgId>,
+    ) -> impl Iterator<Item = PgId> + '_ {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        self.pg_routes
+            .range((last_pg_id.map_or(Unbounded, Excluded), Unbounded))
+            .chain(
+                last_pg_id
+                    .map(|pg_id| self.pg_routes.range(..=pg_id))
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|(&pg_id, _)| pg_id)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

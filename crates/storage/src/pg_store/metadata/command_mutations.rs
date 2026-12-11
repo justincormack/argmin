@@ -1148,6 +1148,7 @@ impl PgStore {
                     upload.upload_id.as_str(),
                     upload.object_generation_id,
                     upload.initiated_at,
+                    None,
                 )?;
                 match store.conn.execute(
                     "INSERT INTO multipart_uploads \

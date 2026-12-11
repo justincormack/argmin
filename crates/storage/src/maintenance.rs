@@ -9,8 +9,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::cluster::{
-    DurablePlacedSegmentShardRepairEnqueueSummary, MetadataCommandCheckpointScanCursor,
-    PlacedSegmentShardBackfillCandidateEnqueueSummary,
+    DirectPutReservationSweepCursor, DurablePlacedSegmentShardRepairEnqueueSummary,
+    MetadataCommandCheckpointScanCursor, PlacedSegmentShardBackfillCandidateEnqueueSummary,
     PlacedSegmentShardBackfillCandidateScanCursor, ShardScavengerAuditPass,
     StorageClusterRouteAdmissionDomain, StorageClusterRouteHandle, StreamSessionSweepSummary,
 };
@@ -40,6 +40,7 @@ const SHARD_SCAVENGER_STEP_INTERVAL: Duration = Duration::from_millis(1);
 #[cfg(not(test))]
 const SHARD_SCAVENGER_STEP_INTERVAL: Duration = Duration::from_millis(250);
 const SHARD_SCAVENGER_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+const DIRECT_PUT_RESERVATION_SWEEP_BUDGET: Duration = Duration::from_millis(250);
 const STREAM_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 const STREAM_SESSION_SCAVENGE_MAX_AGE_MILLIS: u64 = 60_000;
 const SHARD_REPAIR_DURABLE_SCAN_INTERVAL: Duration = Duration::from_millis(250);
@@ -1826,6 +1827,8 @@ pub struct StorageStreamSessionSweeper {
     storage_handle: StorageClusterRouteHandle,
     #[cfg(feature = "test-hooks")]
     max_age_ms: u64,
+    #[cfg(feature = "test-hooks")]
+    direct_put_cursor: Arc<Mutex<DirectPutReservationSweepCursor>>,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -1882,10 +1885,13 @@ impl StorageStreamSessionSweeper {
     ) -> Result<Arc<Self>, StorageMaintenanceStartError> {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let direct_put_cursor = Arc::new(Mutex::new(DirectPutReservationSweepCursor::default()));
         let sweeper = Arc::new(Self {
             storage_handle: storage_handle.clone(),
             #[cfg(feature = "test-hooks")]
             max_age_ms,
+            #[cfg(feature = "test-hooks")]
+            direct_put_cursor: Arc::clone(&direct_put_cursor),
             stop: Arc::clone(&stop),
             wake: Arc::clone(&wake),
             handle: Mutex::new(None),
@@ -1894,7 +1900,11 @@ impl StorageStreamSessionSweeper {
             .name("argmin-stream-session-sweeper".to_string())
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    sweep_abandoned_stream_sessions(&storage_handle, max_age_ms);
+                    sweep_abandoned_stream_sessions(
+                        &storage_handle,
+                        max_age_ms,
+                        &direct_put_cursor,
+                    );
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
@@ -1926,6 +1936,8 @@ impl StorageStreamSessionSweeper {
             storage_handle,
             #[cfg(feature = "test-hooks")]
             max_age_ms: STREAM_SESSION_SCAVENGE_MAX_AGE_MILLIS,
+            #[cfg(feature = "test-hooks")]
+            direct_put_cursor: Arc::default(),
             stop: Arc::new(AtomicBool::new(true)),
             wake: Arc::new((Mutex::new(true), Condvar::new())),
             handle: Mutex::new(None),
@@ -1935,7 +1947,11 @@ impl StorageStreamSessionSweeper {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub(crate) fn test_sweep_once(&self) -> StorageStreamSessionSweepTestSummary {
-        let summary = sweep_abandoned_stream_sessions(&self.storage_handle, self.max_age_ms);
+        let summary = sweep_abandoned_stream_sessions(
+            &self.storage_handle,
+            self.max_age_ms,
+            &self.direct_put_cursor,
+        );
         StorageStreamSessionSweepTestSummary {
             discovered: summary.discovered,
             due: summary.due,
@@ -2168,13 +2184,13 @@ fn recover_static_pending_metadata_commands(storage_handle: &StorageClusterRoute
     }
 }
 
-fn sweep_abandoned_stream_sessions(
+pub(crate) fn sweep_abandoned_stream_sessions(
     storage_handle: &StorageClusterRouteHandle,
     max_age_ms: u64,
+    direct_put_cursor: &Mutex<DirectPutReservationSweepCursor>,
 ) -> StreamSessionSweepSummary {
-    let summary = storage_handle
-        .current()
-        .scavenge_abandoned_stream_sessions(max_age_ms);
+    let cluster = storage_handle.current();
+    let summary = cluster.scavenge_abandoned_stream_sessions(max_age_ms);
     if summary.cleaned > 0 {
         let _ = observability::event(
             TRACE_TARGET,
@@ -2190,6 +2206,18 @@ fn sweep_abandoned_stream_sessions(
                 "reservation_check_failed={} abort_failed={}",
                 summary.reservation_check_failed, summary.abort_failed
             )),
+        );
+    }
+    // Stream cleanup gets its turn before each bounded Direct PUT scan.
+    let mut cursor = direct_put_cursor
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let deadline = Instant::now() + DIRECT_PUT_RESERVATION_SWEEP_BUDGET;
+    if let Err(error) = cluster.scavenge_abandoned_direct_put_reservations(&mut cursor, deadline) {
+        let _ = observability::event(
+            TRACE_TARGET,
+            "direct_put_reservation_sweep_error",
+            Some(format_args!("kind={}", error.diagnostic_cause_label())),
         );
     }
     summary
