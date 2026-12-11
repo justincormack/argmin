@@ -871,6 +871,188 @@ fn multipart_abort_after_cross_epoch_replica_checkpoint_fences_delayed_write() {
     );
 }
 
+#[test]
+fn replacement_abort_overlaps_old_issuer_preparation_and_checkpoint_handoff() {
+    let tmp = test_util::tempdir();
+    let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
+    let pg_ids = [0, 1, 2, 3];
+    let ec = EcShape { k: 2, m: 1 };
+    let map = Arc::new(LocalClusterMap::open(tmp.path(), &node_ids, &pg_ids, ec).unwrap());
+    let (bucket, key, object_pg, _) = bucket_key_with_distinct_object_and_data_pg(
+        map.node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology(),
+    );
+    let object_pg = PgId::new(object_pg);
+    let old = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    create_test_bucket(&old, &bucket);
+    let session_id = crate::SessionId::try_from("d5".repeat(16)).unwrap();
+    let encrypted = crate::tests::sse_s3_segment_test_fixture(b"concurrent issuer", 0);
+    old.create_put_object_stream_session_record(
+        &bucket,
+        &key,
+        &session_id,
+        encrypted.encryption.clone(),
+    )
+    .unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+    let preparing = Arc::clone(&old);
+    let prepare_bucket = bucket.clone();
+    let prepare_key = key.clone();
+    let prepare_session = session_id.clone();
+    let size = encrypted.logical_size;
+    let segment_crc64 = encrypted.storage_crc64;
+    let payload_crc64 = encrypted.payload_crc64;
+    let prepare_thread = std::thread::spawn(move || {
+        let handle =
+            crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&preparing));
+        let admission = handle.admit_current_route().unwrap();
+        let route = crate::cluster::PutObjectMutationEffectRoute {
+            bucket_pg_id: preparing.bucket_metadata_pg(&prepare_bucket),
+            object_pg_id: preparing.object_metadata_pg(&prepare_bucket, &prepare_key),
+            bucket: &prepare_bucket,
+            key: &prepare_key,
+            effect_fence: admission.effect_fence(),
+        };
+        crate::PgStore::test_with_before_stream_segment_allocation_effect_hook(
+            move |in_write_transaction| {
+                assert!(in_write_transaction);
+                entered_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            },
+            || {
+                let prepared = preparing
+                    .test_prepare_admitted_stream_append(
+                        route,
+                        &crate::PrepareStreamUploadSegmentAppendReq {
+                            session_id: prepare_session,
+                            segment_index: 0,
+                            size,
+                            segment_crc64,
+                            payload_crc64,
+                        },
+                        || admission.require_valid_now_raw(),
+                    )
+                    .unwrap();
+                (prepared.segment.clone(), prepared.effect_fence)
+            },
+        )
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let next_epoch = ClusterEpoch::new(2).unwrap();
+    let replica = NodeId::new(1);
+    for pg_id in pg_ids {
+        let checkpoint = map
+            .node(replica)
+            .unwrap()
+            .storage_node()
+            .get_pg(pg_id)
+            .unwrap()
+            .metadata_command_checkpoint(replica.as_u32(), ClusterEpoch::INITIAL)
+            .unwrap();
+        for node_id in node_ids {
+            if pg_id == object_pg.get() && node_id == NodeId::new(0) {
+                continue;
+            }
+            map.node(node_id)
+                .unwrap()
+                .storage_node()
+                .get_pg(pg_id)
+                .unwrap()
+                .install_metadata_transfer_checkpoint_base(
+                    node_id.as_u32(),
+                    next_epoch,
+                    &checkpoint,
+                )
+                .unwrap();
+        }
+    }
+    let historical = pg_ids.map(|pg_id| {
+        PgRouteSnapshot::reconstructed(
+            ClusterEpoch::INITIAL,
+            PgId::new(pg_id),
+            NodeId::new(0),
+            node_ids.to_vec(),
+            PgState::Active,
+        )
+    });
+    let current = pg_ids.map(|pg_id| {
+        PgRouteSnapshot::reconstructed(
+            next_epoch,
+            PgId::new(pg_id),
+            if pg_id == object_pg.get() {
+                replica
+            } else {
+                NodeId::new(0)
+            },
+            if pg_id == object_pg.get() {
+                vec![replica, NodeId::new(2)]
+            } else {
+                node_ids.to_vec()
+            },
+            PgState::Active,
+        )
+    });
+    let replacement_map = map
+        .test_clone_with_pg_routes(next_epoch, current, historical)
+        .unwrap();
+    let replacement =
+        StorageCluster::test_from_local_map_with_epoch(Arc::new(replacement_map), next_epoch)
+            .unwrap();
+    let aborting = Arc::clone(&replacement);
+    let abort_bucket = bucket.clone();
+    let abort_key = key.clone();
+    let abort_session = session_id.clone();
+    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_abort_tx, resume_abort_rx) = std::sync::mpsc::sync_channel(1);
+    let resume_abort_rx = std::sync::Mutex::new(resume_abort_rx);
+    let _abort_hook =
+        replacement.test_install_before_stream_abort_storage_hook(Arc::new(move || {
+            snapshot_tx.send(()).unwrap();
+            resume_abort_rx.lock().unwrap().recv().unwrap();
+        }));
+    let abort_thread = std::thread::spawn(move || {
+        aborting.abort_stream_upload_session(&abort_bucket, &abort_key, &abort_session)
+    });
+    snapshot_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    resume_tx.send(()).unwrap();
+    let (segment, effect_fence) = prepare_thread.join().unwrap();
+    resume_abort_tx.send(()).unwrap();
+    abort_thread.join().unwrap().unwrap();
+    effect_fence
+        .require_valid_for(old.operation_epoch())
+        .unwrap();
+    let late = old.write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+        &crate::cluster::PreparedStreamSegmentAppend {
+            route: crate::cluster::PutObjectMutationEffectRoute {
+                bucket_pg_id: old.bucket_metadata_pg(&bucket),
+                object_pg_id: old.object_metadata_pg(&bucket, &key),
+                bucket: &bucket,
+                key: &key,
+                effect_fence,
+            },
+            target: crate::StreamUploadTarget::PutObject,
+            segment: segment.clone(),
+            effect_fence,
+        },
+        &encrypted.storage_bytes,
+        || Ok(()),
+        &mut || Ok(()),
+    );
+    assert!(
+        late.is_err(),
+        "old issuer wrote after replacement abort: {late:?}"
+    );
+    assert_eq!(shard_state(&replacement, &segment), vec![(false, false); 3]);
+}
+
 fn assert_abort_after_issuer_replacement_at_stream_limit(target: Target) {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
