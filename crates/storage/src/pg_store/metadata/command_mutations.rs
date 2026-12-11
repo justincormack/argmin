@@ -234,6 +234,34 @@ impl PgStore {
         Ok((epoch, EcShape { k, m }))
     }
 
+    pub(in crate::node_runtime) fn stream_abort_next_possible_vid(
+        &self,
+        session: &StreamUploadRecord,
+        last_segment: Option<&StreamUploadSegmentRecord>,
+    ) -> Result<GenerationId, MetadataError> {
+        let next = match last_segment {
+            Some(last) => GenerationId::new(last.segment_vid.get().checked_add(1).ok_or_else(|| {
+                MetadataError::InvariantViolation {
+                    context: "stream abort next possible VID",
+                    reason: "manifest VID exhausted".into(),
+                }
+            })?)
+            .ok_or_else(|| MetadataError::InvariantViolation {
+                context: "stream abort next possible VID",
+                reason: "manifest VID exhausted".into(),
+            })?,
+            None => GenerationId::MIN,
+        };
+        let cursor = session.next_segment_vid.get();
+        if cursor != next.get() && next.get().checked_add(1) != Some(cursor) {
+            return Err(MetadataError::InvariantViolation {
+                context: "stream abort next possible VID",
+                reason: "stream cursor is outside the single issued-slot window".into(),
+            });
+        }
+        Ok(next)
+    }
+
     fn create_stream_upload_explicit(
         &self,
         session: &StreamUploadCommandRecord,
@@ -651,8 +679,13 @@ impl PgStore {
             }));
         }
         let allocation_origin = self.load_stream_allocation_origin(&command.session_id)?;
+        let next_possible_vid = command
+            .prepared_segment
+            .map(|_| self.stream_abort_next_possible_vid(&session, staged_segments.last()))
+            .transpose()?;
         if command.prepared_segment.is_some_and(|preparation| {
             !preparation.follows_manifest(staged_segments.iter())
+                || Some(preparation.segment_vid) != next_possible_vid
                 || allocation_origin != (preparation.placement_cluster_epoch, preparation.ec)
         }) {
             return Ok(Some(MetadataError::InvariantViolation {
@@ -663,7 +696,7 @@ impl PgStore {
         let local_preparation = self.load_stream_segment_preparation(&command.session_id)?;
         let preparation_matches = match (local_preparation, command.prepared_segment) {
             (Some(local), Some(recorded)) => preparation_fits_abort_envelope(local, recorded),
-            (None, Some(recorded)) => recorded.segment_vid == session.next_segment_vid,
+            (None, Some(recorded)) => Some(recorded.segment_vid) == next_possible_vid,
             (None, None) => true,
             (Some(_), None) => false,
         };
@@ -1409,7 +1442,9 @@ impl PgStore {
                 continue;
             }
             let session = self.get_stream_upload(session_id)?;
-            if recorded.segment_vid != session.next_segment_vid
+            let last_segment = current.stream_upload_segments.iter().rev()
+                .find(|segment| segment.session_id == *session_id);
+            if recorded.segment_vid != self.stream_abort_next_possible_vid(&session, last_segment)?
                 || recorded.authority_valid_until_ms.is_none()
                 || self.load_stream_allocation_origin(session_id)?
                     != (recorded.placement_cluster_epoch, recorded.ec)
@@ -1552,7 +1587,9 @@ impl PgStore {
                         continue;
                     }
                     let session = store.get_stream_upload(session_id)?;
-                    if recorded.segment_vid != session.next_segment_vid
+                    let last_segment = command.cleanup.stream_upload_segments.iter().rev()
+                        .find(|segment| segment.session_id == *session_id);
+                    if recorded.segment_vid != store.stream_abort_next_possible_vid(&session, last_segment)?
                         || recorded.authority_valid_until_ms.is_none()
                         || store.load_stream_allocation_origin(session_id)?
                             != (recorded.placement_cluster_epoch, recorded.ec)

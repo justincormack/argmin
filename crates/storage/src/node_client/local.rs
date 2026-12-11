@@ -5900,6 +5900,8 @@ impl LocalStorageNodeClient {
                 })?;
             if segment_index < crate::payload_limits::MAX_STREAM_SEGMENTS {
                 let generation = pg.get_object_generation_reservation(bucket, key, session_id)?;
+                let segment_vid =
+                    pg.stream_abort_next_possible_vid(&session, staged_segments.last())?;
                 let topology = self.storage_node.pg_topology();
                 let data_pg_id = match &session.target {
                     StreamUploadTarget::PutObject => topology
@@ -5940,7 +5942,7 @@ impl LocalStorageNodeClient {
                     pg.load_stream_allocation_origin(session_id)?;
                 preparation = Some(crate::types::StreamSegmentPreparation {
                     segment_index,
-                    segment_vid: session.next_segment_vid,
+                    segment_vid,
                     data_pg_id,
                     placement_cluster_epoch: allocation_epoch,
                     ec: allocation_ec,

@@ -427,13 +427,23 @@ and test matrices are superseded by this section.
   issuer, and require streamed PUT and whole-upload abort to complete.
 - The format vector advances to PG schema 17, canonical state 13 and
   checkpoint 11. Applied command 18 and storage RPC 39 remain unchanged.
-  A cross-epoch replacement with a retained historical route and concurrent
-  issuer shutdown still needs an integration regression.
+- Cross-epoch checkpoint handoff can copy the issuing node's locally advanced
+  VID cursor while omitting its prepared slot. Abort now derives the sole
+  possible issued VID from the manifest (VID 1 for an empty manifest) and
+  accepts either that cursor or its one-step successor. Streamed PUT and
+  whole-upload abort regressions import checkpoints from both the issuer and
+  a replica, retain the old placement route, and reject delayed old-epoch
+  file writes through the same storage-node runtimes. Checkpoint import
+  retires the old allocation lifetime. An overlap with an actively executing
+  issuer frame during shutdown remains to test.
 - Formatting, strict all-target and all-feature Clippy, and `git diff --check`
   passed. Full workspace Nextest passed all 9,383 tests with zero skips in
   243.789 seconds of test execution. The first full run exposed a direct SQL
   digest-test fixture missing the new required allocation-origin columns;
   the corrected fixture passed in the final run.
+- Cross-epoch handoff validation passed formatting, strict all-target and
+  all-feature Clippy, and all 9,387 workspace Nextest tests with zero skips
+  in 243.015 seconds of test execution.
 
 ### Test the combinations cheaply
 

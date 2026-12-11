@@ -609,7 +609,11 @@ fn whole_multipart_abort_retains_failed_finalized_part_cleanup() {
     );
 }
 
-fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(target: Target) {
+fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+    target: Target,
+    cross_epoch: bool,
+    checkpoint_source: NodeId,
+) {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
     let pg_ids = [0, 1, 2, 3];
@@ -696,19 +700,89 @@ fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(target: T
         .load_stream_segment_preparation(&session_id)
         .unwrap()
         .is_none());
+    if cross_epoch {
+        let issued_cursor = crate::PgMetadataStore::get_stream_upload(&*source_pg, &session_id)
+            .unwrap()
+            .next_segment_vid
+            .get();
+        let replica_cursor = crate::PgMetadataStore::get_stream_upload(&*successor_pg, &session_id)
+            .unwrap()
+            .next_segment_vid
+            .get();
+        assert_eq!(issued_cursor, replica_cursor + 1);
+    }
     drop(source_pg);
     drop(successor_pg);
     drop(admission);
     drop(handle);
+    let delayed_cluster = cross_epoch.then(|| Arc::clone(&source));
     drop(source);
     drop(map);
 
-    let mut replacement_map = LocalClusterMap::open(tmp.path(), &node_ids, &pg_ids, ec).unwrap();
-    let route = replacement_map.pg_routes.get_mut(&object_pg).unwrap();
-    route.primary_node_id = NodeId::new(1);
-    route.acting_set = Arc::from([NodeId::new(1), NodeId::new(2)]);
-    let replacement_map = Arc::new(replacement_map);
-    let replacement = StorageCluster::from_static_local_map(replacement_map).unwrap();
+    if let Some(old) = &delayed_cluster {
+        let next_epoch = ClusterEpoch::new(2).unwrap();
+        for pg_id in pg_ids {
+            let checkpoint = old
+                .local_map
+                .node(checkpoint_source)
+                .unwrap()
+                .storage_node()
+                .get_pg(pg_id)
+                .unwrap()
+                .metadata_command_checkpoint(checkpoint_source.as_u32(), ClusterEpoch::INITIAL)
+                .unwrap();
+            for node_id in node_ids {
+                old.local_map
+                    .node(node_id)
+                    .unwrap()
+                    .storage_node()
+                    .get_pg(pg_id)
+                    .unwrap()
+                    .install_metadata_transfer_checkpoint_base(
+                        node_id.as_u32(),
+                        next_epoch,
+                        &checkpoint,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    let replacement = if let Some(old) = &delayed_cluster {
+        let next_epoch = ClusterEpoch::new(2).unwrap();
+        let historical = pg_ids.map(|pg_id| {
+            PgRouteSnapshot::reconstructed(
+                ClusterEpoch::INITIAL,
+                PgId::new(pg_id),
+                NodeId::new(0),
+                node_ids.to_vec(),
+                PgState::Active,
+            )
+        });
+        let current = pg_ids.map(|pg_id| {
+            PgRouteSnapshot::reconstructed(
+                next_epoch,
+                PgId::new(pg_id),
+                if pg_id == object_pg.get() {
+                    NodeId::new(1)
+                } else {
+                    NodeId::new(0)
+                },
+                node_ids.to_vec(),
+                PgState::Active,
+            )
+        });
+        let map = old
+            .local_map
+            .test_clone_with_pg_routes(next_epoch, current, historical)
+            .unwrap();
+        StorageCluster::test_from_local_map_with_epoch(Arc::new(map), next_epoch).unwrap()
+    } else {
+        let mut map = LocalClusterMap::open(tmp.path(), &node_ids, &pg_ids, ec).unwrap();
+        let route = map.pg_routes.get_mut(&object_pg).unwrap();
+        route.primary_node_id = NodeId::new(1);
+        route.acting_set = Arc::from([NodeId::new(1), NodeId::new(2)]);
+        StorageCluster::from_static_local_map(Arc::new(map)).unwrap()
+    };
     let absent = vec![(false, false); usize::from(ec.k + ec.m)];
     assert_eq!(shard_state(&replacement, segment), absent);
     if let Some(upload_id) = upload_id {
@@ -725,11 +799,12 @@ fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(target: T
             .abort_stream_upload_session(&bucket, &key, &session_id)
             .unwrap();
     }
+    let old = delayed_cluster.as_ref().unwrap_or(&replacement);
     prepared
         .effect_fence
-        .require_valid_for(replacement.operation_epoch())
+        .require_valid_for(old.operation_epoch())
         .unwrap();
-    let late = replacement.write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+    let late = old.write_stream_segment_payload_shards_with_route_validation::<StoreError>(
         &prepared,
         &encrypted.storage_bytes,
         || Ok(()),
@@ -744,12 +819,56 @@ fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(target: T
 
 #[test]
 fn stream_abort_after_issuer_replacement_fences_unrecorded_preparation() {
-    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(Target::PutObject);
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+        Target::PutObject,
+        false,
+        NodeId::new(0),
+    );
 }
 
 #[test]
 fn multipart_abort_after_issuer_replacement_fences_unrecorded_preparation() {
-    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(Target::MultipartUpload);
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+        Target::MultipartUpload,
+        false,
+        NodeId::new(0),
+    );
+}
+
+#[test]
+fn stream_abort_after_cross_epoch_issuer_replacement_fences_delayed_write() {
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+        Target::PutObject,
+        true,
+        NodeId::new(0),
+    );
+}
+
+#[test]
+fn multipart_abort_after_cross_epoch_issuer_replacement_fences_delayed_write() {
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+        Target::MultipartUpload,
+        true,
+        NodeId::new(0),
+    );
+}
+
+#[test]
+fn stream_abort_after_cross_epoch_replica_checkpoint_fences_delayed_write() {
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+        Target::PutObject,
+        true,
+        NodeId::new(1),
+    );
+}
+
+#[test]
+fn multipart_abort_after_cross_epoch_replica_checkpoint_fences_delayed_write() {
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+        Target::MultipartUpload,
+        true,
+        NodeId::new(1),
+    );
 }
 
 fn assert_abort_after_issuer_replacement_at_stream_limit(target: Target) {
