@@ -434,8 +434,13 @@ and test matrices are superseded by this section.
   whole-upload abort regressions import checkpoints from both the issuer and
   a replica, retain the old placement route, and reject delayed old-epoch
   file writes through the same storage-node runtimes. Checkpoint import
-  retires the old allocation lifetime. An overlap with an actively executing
-  issuer frame during shutdown remains to test.
+  retires the old allocation lifetime. Separately, a Unix RPC regression
+  pauses stream preparation inside its SQLite write transaction and verifies
+  that next-epoch route publication on the same server waits for that frame
+  before changing the allocation lifetime. It covers streamed PUT and
+  UploadPart. The combined schedule of process shutdown with an active frame,
+  checkpoint handoff and a concurrently running replacement issuer remains
+  untested.
 - Formatting, strict all-target and all-feature Clippy, and `git diff --check`
   passed. Full workspace Nextest passed all 9,383 tests with zero skips in
   243.789 seconds of test execution. The first full run exposed a direct SQL
@@ -444,6 +449,9 @@ and test matrices are superseded by this section.
 - Cross-epoch handoff validation passed formatting, strict all-target and
   all-feature Clippy, and all 9,387 workspace Nextest tests with zero skips
   in 243.015 seconds of test execution.
+- The active-frame route-publication regression passed in 0.066 seconds. Formatting,
+  strict all-target and all-feature Clippy, and all 9,388 workspace Nextest
+  tests passed with zero skips in 242.941 seconds of test execution.
 
 ### Test the combinations cheaply
 

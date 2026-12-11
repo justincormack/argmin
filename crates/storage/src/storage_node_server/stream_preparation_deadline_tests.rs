@@ -4,6 +4,129 @@
 use super::*;
 
 #[test]
+fn epoch_change_waits_for_active_stream_preparation_before_retiring_issuer() {
+    for part in [false, true] {
+        let _clock = crate::clock::test_time_override_guard(1_000);
+        let tmp = test_util::tempdir();
+        let mut config = test_config(&tmp);
+        config.default_ec_shape = EcShape { k: 1, m: 0 };
+        config.route_map_validity = RouteMapValidity::until_ms(30_000).unwrap();
+        private_socket_dir(config.socket_path.parent().unwrap());
+        let server = Arc::new(StorageNodeServer::bind(config.clone()).unwrap());
+        let node = server.test_storage_node();
+        let fixture = CreationFixture::new(&node, part);
+        fixture.seed_session(&node, &config);
+        let original = node
+            .get_pg(0)
+            .unwrap()
+            .test_allocation_lifetime_identity()
+            .unwrap();
+        let expected = {
+            let pg = node.get_pg(0).unwrap();
+            let session = pg.get_stream_upload(&fixture.request.session_id).unwrap();
+            let generation = pg
+                .get_object_generation_reservation(
+                    &fixture.request.bucket,
+                    &fixture.request.key,
+                    &fixture.request.session_id,
+                )
+                .unwrap();
+            if part {
+                crate::ExpectedStreamAppendState::UploadPart {
+                    session,
+                    upload: Box::new(fixture.upload.clone()),
+                    part_generation_id: generation,
+                }
+            } else {
+                crate::ExpectedStreamAppendState::PutObject {
+                    session,
+                    generation_id: generation,
+                }
+            }
+        };
+        let request = StorageRpcStreamSegmentAppendPrepareRequest {
+            object: crate::storage_rpc::StorageRpcObjectRequest {
+                node_id: config.node_id,
+                cluster_epoch: config.cluster_epoch,
+                pg_id: PgId::new(0),
+                bucket: fixture.request.bucket.clone(),
+                key: fixture.request.key.clone(),
+            },
+            request: PrepareStreamUploadSegmentAppendReq {
+                session_id: fixture.request.session_id.clone(),
+                segment_index: 0,
+                size: 1,
+                segment_crc64: 0,
+                payload_crc64: 0,
+            },
+            expected_append_state: Some(expected),
+            effect_deadline: Some(StorageRpcAdmittedRouteEffectDeadline {
+                authority_valid_until_ms: 20_000,
+                portable_wall_valid_until_ms: 19_000,
+            }),
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let serving = Arc::clone(&server);
+        let server_thread = thread::spawn(move || {
+            let _clock = crate::clock::test_time_override_guard(1_000);
+            PgStore::test_with_before_stream_segment_allocation_effect_hook(
+                move |in_write_transaction| {
+                    assert!(in_write_transaction);
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                },
+                || serving.accept_one().unwrap(),
+            );
+        });
+        let client = UnixStorageNodeClient::new(
+            config.node_id,
+            config.cluster_epoch,
+            config.socket_path.clone(),
+        );
+        let client_thread = thread::spawn(move || {
+            let _clock = crate::clock::test_time_override_guard(1_000);
+            client.rpc_request(
+                StorageRpcMessageKind::ObjectStreamSegmentAppendPrepare,
+                crate::storage_rpc::encode_stream_segment_append_prepare_request(&request),
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut next = config.clone();
+        next.historical_pg_routes.push(next.pg_routes[0].clone());
+        next.cluster_epoch = ClusterEpoch::new(2).unwrap();
+        next.pg_routes[0].cluster_epoch = next.cluster_epoch;
+        next.pg_routes[0].state = PgState::Peering;
+        let installing = Arc::clone(&server);
+        let installer = thread::spawn(move || {
+            let _clock = crate::clock::test_time_override_guard(1_000);
+            installing.install_control_plane_runtime_config(next)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if server.route_admission.inner.state.lock().unwrap().transition
+                == StorageNodeRouteTransitionState::Draining
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "route change never began draining");
+            thread::yield_now();
+        }
+        assert!(!installer.is_finished());
+        resume_tx.send(()).unwrap();
+        client_thread.join().unwrap().unwrap();
+        server_thread.join().unwrap();
+        installer.join().unwrap().unwrap();
+
+        let pg = node.get_pg(0).unwrap();
+        assert_eq!(pg.get_stream_upload(&fixture.request.session_id).unwrap().next_segment_vid.get(), 2);
+        assert_eq!(pg.load_stream_segment_preparation(&fixture.request.session_id).unwrap().unwrap().segment_vid, GenerationId::MIN);
+        assert_ne!(pg.test_allocation_lifetime_identity(), Some(original));
+    }
+}
+
+#[test]
 fn embedded_stream_preparation_rechecks_captured_deadline_inside_sql_write_transaction() {
     preparation_deadline_matrix(false);
 }
