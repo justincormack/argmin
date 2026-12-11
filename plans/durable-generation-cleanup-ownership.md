@@ -448,13 +448,15 @@ and test matrices are superseded by this section.
   the old prepared slot cannot survive the import. This exercises the PG
   checkpoint replacement boundary; process shutdown and a concurrently
   running replacement issuer are still open.
-- A local-cluster PUT regression now pauses the old issuer inside the allocation
-  transaction, transfers replica checkpoints to the next epoch, and starts the
-  replacement issuer's abort before releasing that frame. The abort snapshot
-  is taken before the old allocation commits; the old write grant remains live
-  after abort, but cannot recreate a shard file or acknowledgement. This
-  exercises concurrent replacement and abort with a surviving old frame.
-  Actual process shutdown, including its frame-drain behavior, remains open.
+- Local-cluster PUT and UploadPart regressions pause the old issuer inside the
+  allocation transaction, transfer replica checkpoints to the next epoch, and
+  start the replacement issuer's stream or whole-upload abort before releasing
+  that frame. Each abort snapshot is taken before the old allocation commits;
+  the old write grant remains live after abort, but cannot recreate a shard
+  file or acknowledgement. These exercise concurrent replacement and both
+  abort paths with a surviving old frame. Actual process shutdown remains open:
+  the production server exits its `serve_forever` loop on error and has no
+  graceful frame-drain API.
 - Formatting, strict all-target and all-feature Clippy, and `git diff --check`
   passed. Full workspace Nextest passed all 9,383 tests with zero skips in
   243.789 seconds of test execution. The first full run exposed a direct SQL
@@ -472,6 +474,10 @@ and test matrices are superseded by this section.
 - The overlapping old-issuer preparation and replacement-abort regression passed.
   Formatting, strict Clippy and all 9,390 workspace Nextest tests passed with
   zero skips in 243.475 seconds of test execution.
+- The corresponding whole-upload abort regression passed after the shared
+  schedule gained a one-shot snapshot hook. Formatting, strict Clippy and all
+  9,391 workspace Nextest tests passed with zero skips in 242.549 seconds of
+  test execution.
 
 ### Test the combinations cheaply
 

@@ -873,6 +873,15 @@ fn multipart_abort_after_cross_epoch_replica_checkpoint_fences_delayed_write() {
 
 #[test]
 fn replacement_abort_overlaps_old_issuer_preparation_and_checkpoint_handoff() {
+    assert_replacement_abort_overlaps_old_issuer_preparation(Target::PutObject);
+}
+
+#[test]
+fn whole_multipart_abort_overlaps_old_issuer_part_preparation_and_checkpoint_handoff() {
+    assert_replacement_abort_overlaps_old_issuer_preparation(Target::MultipartUpload);
+}
+
+fn assert_replacement_abort_overlaps_old_issuer_preparation(target: Target) {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
     let pg_ids = [0, 1, 2, 3];
@@ -888,14 +897,32 @@ fn replacement_abort_overlaps_old_issuer_preparation_and_checkpoint_handoff() {
     let old = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
     create_test_bucket(&old, &bucket);
     let session_id = crate::SessionId::try_from("d5".repeat(16)).unwrap();
-    let encrypted = crate::tests::sse_s3_segment_test_fixture(b"concurrent issuer", 0);
-    old.create_put_object_stream_session_record(
-        &bucket,
-        &key,
-        &session_id,
-        encrypted.encryption.clone(),
-    )
-    .unwrap();
+    let (encrypted, upload_id) = if matches!(target, Target::MultipartUpload) {
+        let encrypted =
+            crate::tests::sse_s3_multipart_segment_test_fixture(b"concurrent issuer", 2, 0);
+        let (completion, _) =
+            seed_streamed_multipart_completion(&old, &bucket, &key, "concurrentissuer");
+        let upload = old
+            .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+            .unwrap();
+        old.create_upload_part_stream_session(
+            &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+            2,
+            &session_id,
+        )
+        .unwrap();
+        (encrypted, Some(completion.upload_id))
+    } else {
+        let encrypted = crate::tests::sse_s3_segment_test_fixture(b"concurrent issuer", 0);
+        old.create_put_object_stream_session_record(
+            &bucket,
+            &key,
+            &session_id,
+            encrypted.encryption.clone(),
+        )
+        .unwrap();
+        (encrypted, None)
+    };
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
     let preparing = Arc::clone(&old);
@@ -1008,16 +1035,33 @@ fn replacement_abort_overlaps_old_issuer_preparation_and_checkpoint_handoff() {
     let abort_bucket = bucket.clone();
     let abort_key = key.clone();
     let abort_session = session_id.clone();
+    let abort_upload_id = upload_id.clone();
     let (snapshot_tx, snapshot_rx) = std::sync::mpsc::sync_channel(1);
     let (resume_abort_tx, resume_abort_rx) = std::sync::mpsc::sync_channel(1);
     let resume_abort_rx = std::sync::Mutex::new(resume_abort_rx);
-    let _abort_hook =
-        replacement.test_install_before_stream_abort_storage_hook(Arc::new(move || {
+    let snapshot_hook_ran = std::sync::atomic::AtomicBool::new(false);
+    let snapshot_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if !snapshot_hook_ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
             snapshot_tx.send(()).unwrap();
             resume_abort_rx.lock().unwrap().recv().unwrap();
-        }));
+        }
+    });
+    let _put_abort_hook = matches!(target, Target::PutObject).then(|| {
+        replacement.test_install_before_stream_abort_storage_hook(Arc::clone(&snapshot_hook))
+    });
+    let _multipart_abort_hook = matches!(target, Target::MultipartUpload).then(|| {
+        replacement.test_install_before_abort_multipart_pending_install_hook(snapshot_hook)
+    });
     let abort_thread = std::thread::spawn(move || {
-        aborting.abort_stream_upload_session(&abort_bucket, &abort_key, &abort_session)
+        if let Some(upload_id) = abort_upload_id {
+            assert!(aborting
+                .abort_multipart_upload(&abort_bucket, &abort_key, &upload_id)
+                .unwrap());
+        } else {
+            aborting
+                .abort_stream_upload_session(&abort_bucket, &abort_key, &abort_session)
+                .unwrap();
+        }
     });
     snapshot_rx
         .recv_timeout(std::time::Duration::from_secs(5))
@@ -1025,7 +1069,7 @@ fn replacement_abort_overlaps_old_issuer_preparation_and_checkpoint_handoff() {
     resume_tx.send(()).unwrap();
     let (segment, effect_fence) = prepare_thread.join().unwrap();
     resume_abort_tx.send(()).unwrap();
-    abort_thread.join().unwrap().unwrap();
+    abort_thread.join().unwrap();
     effect_fence
         .require_valid_for(old.operation_epoch())
         .unwrap();
@@ -1038,7 +1082,14 @@ fn replacement_abort_overlaps_old_issuer_preparation_and_checkpoint_handoff() {
                 key: &key,
                 effect_fence,
             },
-            target: crate::StreamUploadTarget::PutObject,
+            target: if let Some(upload_id) = upload_id {
+                crate::StreamUploadTarget::UploadPart {
+                    upload_id,
+                    part_number: 2,
+                }
+            } else {
+                crate::StreamUploadTarget::PutObject
+            },
             segment: segment.clone(),
             effect_fence,
         },
