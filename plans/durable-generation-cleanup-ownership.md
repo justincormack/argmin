@@ -441,6 +441,13 @@ and test matrices are superseded by this section.
   UploadPart. The combined schedule of process shutdown with an active frame,
   checkpoint handoff and a concurrently running replacement issuer remains
   untested.
+- A follow-up regression starts checkpoint import while a Unix preparation
+  frame is held inside its SQLite write transaction and the next-epoch route
+  is draining. Import waits for the frame, then replaces the PG state from a
+  pre-preparation checkpoint. It covers PUT and UploadPart and verifies that
+  the old prepared slot cannot survive the import. This exercises the PG
+  checkpoint replacement boundary; process shutdown and a concurrently
+  running replacement issuer are still open.
 - Formatting, strict all-target and all-feature Clippy, and `git diff --check`
   passed. Full workspace Nextest passed all 9,383 tests with zero skips in
   243.789 seconds of test execution. The first full run exposed a direct SQL
@@ -452,6 +459,9 @@ and test matrices are superseded by this section.
 - The active-frame route-publication regression passed in 0.066 seconds. Formatting,
   strict all-target and all-feature Clippy, and all 9,388 workspace Nextest
   tests passed with zero skips in 242.941 seconds of test execution.
+- The concurrent checkpoint-import regression passed for PUT and UploadPart.
+  Formatting and strict Clippy passed; full workspace Nextest passed all 9,389
+  tests with zero skips in 245.036 seconds of test execution.
 
 ### Test the combinations cheaply
 

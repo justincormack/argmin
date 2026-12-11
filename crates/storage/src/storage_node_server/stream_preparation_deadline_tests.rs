@@ -5,6 +5,15 @@ use super::*;
 
 #[test]
 fn epoch_change_waits_for_active_stream_preparation_before_retiring_issuer() {
+    assert_epoch_change_during_active_stream_preparation(false);
+}
+
+#[test]
+fn checkpoint_handoff_waits_for_active_stream_preparation() {
+    assert_epoch_change_during_active_stream_preparation(true);
+}
+
+fn assert_epoch_change_during_active_stream_preparation(install_checkpoint: bool) {
     for part in [false, true] {
         let _clock = crate::clock::test_time_override_guard(1_000);
         let tmp = test_util::tempdir();
@@ -21,6 +30,12 @@ fn epoch_change_waits_for_active_stream_preparation_before_retiring_issuer() {
             .unwrap()
             .test_allocation_lifetime_identity()
             .unwrap();
+        let checkpoint = install_checkpoint.then(|| {
+            node.get_pg(0)
+                .unwrap()
+                .metadata_command_checkpoint(config.node_id.as_u32(), config.cluster_epoch)
+                .unwrap()
+        });
         let expected = {
             let pg = node.get_pg(0).unwrap();
             let session = pg.get_stream_upload(&fixture.request.session_id).unwrap();
@@ -114,14 +129,47 @@ fn epoch_change_waits_for_active_stream_preparation_before_retiring_issuer() {
             thread::yield_now();
         }
         assert!(!installer.is_finished());
+        let checkpoint_thread = checkpoint.map(|checkpoint| {
+            let receiving = Arc::clone(&server);
+            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+            let join = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                receiving
+                    .test_storage_node()
+                    .get_pg(0)
+                    .unwrap()
+                    .install_metadata_transfer_checkpoint_base(
+                        config.node_id.as_u32(),
+                        ClusterEpoch::new(2).unwrap(),
+                        &checkpoint,
+                    )
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!join.is_finished());
+            join
+        });
         resume_tx.send(()).unwrap();
         client_thread.join().unwrap().unwrap();
         server_thread.join().unwrap();
         installer.join().unwrap().unwrap();
+        if let Some(join) = checkpoint_thread {
+            join.join().unwrap().unwrap();
+        }
 
         let pg = node.get_pg(0).unwrap();
-        assert_eq!(pg.get_stream_upload(&fixture.request.session_id).unwrap().next_segment_vid.get(), 2);
-        assert_eq!(pg.load_stream_segment_preparation(&fixture.request.session_id).unwrap().unwrap().segment_vid, GenerationId::MIN);
+        assert_eq!(
+            pg.get_stream_upload(&fixture.request.session_id)
+                .unwrap()
+                .next_segment_vid
+                .get(),
+            if install_checkpoint { 1 } else { 2 }
+        );
+        let preparation = pg.load_stream_segment_preparation(&fixture.request.session_id).unwrap();
+        if install_checkpoint {
+            assert!(preparation.is_none());
+        } else {
+            assert_eq!(preparation.unwrap().segment_vid, GenerationId::MIN);
+        }
         assert_ne!(pg.test_allocation_lifetime_identity(), Some(original));
     }
 }
