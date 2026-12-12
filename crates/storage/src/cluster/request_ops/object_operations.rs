@@ -5069,7 +5069,10 @@ impl super::StorageCluster {
         &self,
         cleanup: &CompleteMultipartCommitCleanup,
     ) {
-        self.delete_multipart_part_segments_best_effort(&cleanup.omitted_streaming_segments);
+        let _ = self.delete_multipart_part_segments_at_retained_epoch(
+            &cleanup.omitted_streaming_segments,
+            &cleanup.omitted_parts,
+        );
         self.delete_staged_stream_segment_payload_shards_best_effort(
             &cleanup.stream_upload_segments,
         );
@@ -5141,38 +5144,6 @@ impl super::StorageCluster {
             }
         }
         first_error.map_or(Ok(()), Err)
-    }
-
-    fn delete_multipart_part_segments_best_effort(&self, segments: &[MultipartPartSegmentRecord]) {
-        for segment in segments {
-            self.delete_multipart_shard_set_best_effort(
-                segment.placement_cluster_epoch,
-                segment.data_pg_id,
-                &segment.segment_okh,
-                segment.segment_vid,
-                EcShape {
-                    k: segment.ec_k,
-                    m: segment.ec_m,
-                },
-            );
-        }
-    }
-
-    fn delete_multipart_shard_set_best_effort(
-        &self,
-        operation_epoch: ClusterEpoch,
-        data_pg_id: u32,
-        okh: &[u8; 16],
-        generation_id: GenerationId,
-        ec: EcShape,
-    ) {
-        self.delete_payload_shard_set_best_effort_at_epoch(
-            operation_epoch,
-            data_pg_id,
-            ec,
-            okh,
-            generation_id,
-        );
     }
 
 }

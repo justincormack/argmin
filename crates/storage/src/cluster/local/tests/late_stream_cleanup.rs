@@ -9,6 +9,7 @@ enum Target {
     UploadPart,
     MultipartUpload,
     FinalizedMultipartPart,
+    OmittedMultipartPart,
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +71,8 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
     create_test_bucket(&cluster, &bucket);
     let session_id = crate::SessionId::try_from("a4".repeat(16)).unwrap();
     let payload = b"delayed stream payload";
-    let (expected_target, encrypted) = match target {
+    let (expected_target, encrypted, completion_request, selected_completion_segment) = match target
+    {
         Target::PutObject => {
             let encrypted = crate::tests::sse_s3_segment_test_fixture(payload, 0);
             cluster
@@ -81,11 +83,14 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
                     encrypted.encryption.clone(),
                 )
                 .unwrap();
-            (crate::StreamUploadTarget::PutObject, encrypted)
+            (crate::StreamUploadTarget::PutObject, encrypted, None, None)
         }
-        Target::UploadPart | Target::MultipartUpload | Target::FinalizedMultipartPart => {
+        Target::UploadPart
+        | Target::MultipartUpload
+        | Target::FinalizedMultipartPart
+        | Target::OmittedMultipartPart => {
             let encrypted = crate::tests::sse_s3_multipart_segment_test_fixture(payload, 2, 0);
-            let (completion, _) =
+            let (completion, selected_segment) =
                 seed_streamed_multipart_completion(&cluster, &bucket, &key, "latestreamcleanup");
             let upload = cluster
                 .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
@@ -100,10 +105,12 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
                 .unwrap();
             (
                 crate::StreamUploadTarget::UploadPart {
-                    upload_id: completion.upload_id,
+                    upload_id: completion.upload_id.clone(),
                     part_number: 2,
                 },
                 encrypted,
+                Some(completion),
+                Some(selected_segment),
             )
         }
     };
@@ -146,7 +153,29 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         )
     };
     let abort = || -> Result<(), crate::ObjectPgActionError> {
-        if matches!(
+        if matches!(target, Target::OmittedMultipartPart) {
+            let mut request = completion_request.clone().unwrap();
+            let upload = cluster
+                .load_in_progress_multipart_upload(&bucket, &key, &request.upload_id)
+                .unwrap();
+            let selected = request
+                .part_records
+                .iter()
+                .map(|part| part.part_number)
+                .collect::<Vec<_>>();
+            let snapshot = cluster
+                .load_multipart_completion_snapshot(
+                    &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+                    &selected,
+                )
+                .unwrap();
+            request.expected_cleanup = snapshot.cleanup;
+            request.selected_streaming_segments = snapshot.selected_streaming_segments;
+            request.expected_stale_payload_source = snapshot.stale_payload_source;
+            cluster
+                .complete_multipart_upload_commit_serialized(request)
+                .unwrap();
+        } else if matches!(
             target,
             Target::MultipartUpload | Target::FinalizedMultipartPart
         ) {
@@ -424,7 +453,10 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         None
     };
 
-    if matches!(target, Target::FinalizedMultipartPart) {
+    if matches!(
+        target,
+        Target::FinalizedMultipartPart | Target::OmittedMultipartPart
+    ) {
         let crate::StreamUploadTarget::UploadPart {
             ref upload_id,
             part_number,
@@ -538,6 +570,28 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         late.is_err(),
         "an aborted session must reject its delayed write"
     );
+    if matches!(target, Target::OmittedMultipartPart) {
+        let selected = selected_completion_segment.as_ref().unwrap();
+        let selected_ec = EcShape {
+            k: selected.ec_k,
+            m: selected.ec_m,
+        };
+        for index in 0..selected_ec.k + selected_ec.m {
+            let key = ShardKey::new(&selected.segment_okh, selected.segment_vid.get(), index);
+            assert!(cluster
+                .test_shard_exists(selected.data_pg_id, &key)
+                .unwrap());
+            assert!(cluster
+                .test_payload_shard_file_exists(
+                    selected.data_pg_id,
+                    selected_ec,
+                    &selected.segment_okh,
+                    selected.segment_vid,
+                    index,
+                )
+                .unwrap());
+        }
+    }
 }
 
 #[test]
@@ -606,6 +660,14 @@ fn whole_multipart_abort_retains_failed_finalized_part_cleanup() {
     assert_abort_fences_delayed_stream_write(
         Target::FinalizedMultipartPart,
         PauseAfter::PublishedAppendCleanupFailure,
+    );
+}
+
+#[test]
+fn completion_revokes_omitted_finalized_part_before_deleting_shards() {
+    assert_abort_fences_delayed_stream_write(
+        Target::OmittedMultipartPart,
+        PauseAfter::PublishedAppend,
     );
 }
 

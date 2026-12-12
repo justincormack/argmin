@@ -479,6 +479,22 @@ and test matrices are superseded by this section.
   9,391 workspace Nextest tests passed with zero skips in 242.549 seconds of
   test execution.
 
+### Revoke omitted committed parts during completion cleanup
+
+- A completion regression finalizes an UploadPart, selects a different part,
+  completes the upload while the omitted part's append grant is live, and then
+  replays its file and acknowledgement writes. The test reproduced late
+  acknowledgement registration before the change. It also checks that the
+  selected part's exact shard files and acknowledgements remain present.
+- Completion's best-effort omitted-part pass now uses the retained placed
+  cleanup scope and each omitted part's published cutoff for both file and
+  acknowledgement deletion. The raw no-cutoff omitted-part helper is removed.
+  This does not add durable custody for a failed cleanup attempt or cover
+  active-session cleanup at completion; the completion handoff milestones below
+  remain open.
+- Formatting, strict all-target and all-feature Clippy, and all 9,392 workspace
+  Nextest tests passed with zero skips in 244.476 seconds of test execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to
