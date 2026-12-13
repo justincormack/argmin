@@ -619,6 +619,38 @@ and test matrices are superseded by this section.
   passed; full workspace Nextest passed all 9,422 tests with zero skips in
   259.620 seconds of test execution.
 
+### Preserve predecessor evidence before cross-epoch reclaim
+
+- Reclaim records omit placement epochs even though the live standard and
+  multipart segment rows contain them. The reclaim worker uses its current
+  route, and route-history discovery does not retain old data placements from
+  durable reclaim roots or their pending terminal commands. Cross-epoch
+  physical cleanup therefore remains open.
+- The current checkpoint-v11 fixture has no populated reclaim child rows, and
+  the RPC-v40 frame corpora omit populated reclaim payloads. Exact fixtures
+  from the unchanged writers now pin both layouts in a populated checkpoint,
+  reclaim command-build requests, and load responses. A second RPC fixture
+  pins absent and both populated arms independently for Direct PUT snapshots,
+  streamed PUT finalization snapshots, delete-marker requests, and current and
+  specific-version delete targets in both command-build and snapshot-load
+  frames. It also pins the absent reclaim-load response. This is the
+  evidence prerequisite required by the format guide before adding the field.
+  It changes no production format or behavior. The follow-on transition must
+  carry per-segment epochs through command, RPC, PG rows, checkpoint/canonical
+  state, pending-route dependencies, and physical cleanup in one versioned
+  slice.
+- The initial two frozen-evidence tests passed. Formatting and strict all-target,
+  all-feature Clippy passed; full workspace Nextest passed all 9,424 tests
+  with zero skips in 253.254 seconds of test execution. Review then identified
+  the missing optional RPC carriers. A second review identified the two delete
+  snapshot responses and absent reclaim-load response. The final fixture covers
+  all seven distinct optional carriers with absent, standard, and multipart
+  arms, plus absent reclaim load. The preceding three-test selection passed in
+  0.069 seconds. The expanded three-test selection passed in 0.109 seconds.
+  Formatting and strict all-target, all-feature Clippy passed; full workspace
+  Nextest passed all 9,425 tests with zero skips in 260.530 seconds of test
+  execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

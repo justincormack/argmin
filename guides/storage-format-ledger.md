@@ -20,6 +20,33 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Reclaim placement epoch predecessor evidence
+
+Before adding placement epochs to durable reclaim segments, the unchanged PG
+schema **18**, canonical state **13**, checkpoint **11**, applied command **19**,
+and storage RPC **40** writers remain the current vector. The
+[checkpoint-v11 reclaim specimen](../crates/storage/src/pg_store/testdata/checkpoint_v11_reclaim_rows.hex)
+pins populated standard and multipart reclaim roots and child segments, their
+canonical digests, exact checkpoint bytes, and checkpoint install. Its
+literal SHA-256 is
+`784712241982dfe58d0c1c69627b9ea22a9be908891b732028d7a2a0b3af9da5`.
+The [RPC-v40 reclaim specimen](../crates/storage/src/storage_rpc/testdata/reclaim_rpc_v40.hex)
+pins both reclaim layouts in command-build requests and load responses at the
+full frame boundary. Its literal SHA-256 is
+`3109e841830b3ed8ba1781b0371485c955348d32d48774b7bda0667f97e0f15d`.
+The [RPC-v40 optional reclaim specimen](../crates/storage/src/storage_rpc/testdata/reclaim_optional_rpc_v40.hex)
+pins absent, standard, and multipart stale payloads separately in Direct PUT
+snapshot responses, streamed PUT finalization snapshot responses, and
+delete-marker command-build requests. It also pins both layouts and absence
+in current-object and specific-version delete command-build targets and their
+snapshot-load responses. The absent reclaim-load response is pinned too. Its
+literal SHA-256 is
+`e0658e6b93ae5a77c22290599302146dce875ad900695cb7301b2b3aa6481819`.
+The existing command-v19 terminal-transfer corpus pins both reclaim layouts;
+the schema-v18 catalogue pins the current physical table definitions. These
+specimens are predecessor evidence only; no writer, reader, or version changes
+in this slice.
+
 ## Multipart completion cleanup custody
 
 Applied metadata command **19** extends `CommitMultipartObject` after its

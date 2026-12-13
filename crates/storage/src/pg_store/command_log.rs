@@ -8027,6 +8027,92 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
+    fn checkpoint_v11_predecessor_reclaim_rows_match_frozen_bytes() {
+        let frozen_text = include_str!("testdata/checkpoint_v11_reclaim_rows.hex");
+        let fixture_sha256 = checksum::sha256::digest(frozen_text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            fixture_sha256,
+            "784712241982dfe58d0c1c69627b9ea22a9be908891b732028d7a2a0b3af9da5"
+        );
+        let tmp = test_util::tempdir();
+        let store = PgStore::open(tmp.path(), 1).unwrap();
+        let bucket = crate::BucketName::try_from("reclaim-fixture-bucket".to_string()).unwrap();
+        let key = crate::ObjectKey::try_from("reclaim-fixture-key".to_string()).unwrap();
+        let generation_id = crate::GenerationId::new(7).unwrap();
+        let segment_vid = crate::GenerationId::new(11).unwrap();
+        let standard = crate::ObjectSegmentsReclaimRecord {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            generation_id,
+            created_at: 1_234,
+            segments: vec![crate::types::ObjectSegmentsReclaimSegmentRecord {
+                segment_index: 3,
+                segment_okh: [0x5a; 16],
+                segment_vid,
+                data_pg_id: 9,
+                ec: crate::EcShape { k: 2, m: 1 },
+            }],
+        };
+        let multipart = crate::types::MultipartReclaimRecord {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            generation_id: crate::GenerationId::new(8).unwrap(),
+            created_at: 1_235,
+            parts: vec![crate::types::MultipartReclaimPartRecord {
+                part_number: 4,
+                segments: vec![crate::types::MultipartReclaimPartSegmentRecord {
+                    part_number: 4,
+                    segment_index: 5,
+                    segment_okh: [0xa5; 16],
+                    segment_vid,
+                    data_pg_id: 10,
+                    ec: crate::EcShape { k: 2, m: 1 },
+                }],
+            }],
+        };
+        crate::PgMetadataStore::put_object_segments_reclaim(&store, &standard).unwrap();
+        crate::PgMetadataStore::put_multipart_reclaim(&store, &multipart).unwrap();
+        store.refresh_metadata_command_state_digest().unwrap();
+        let checkpoint = store
+            .metadata_command_checkpoint(0, ClusterEpoch::INITIAL)
+            .unwrap();
+        checkpoint.verify().unwrap();
+        let bytes = encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
+        let frozen = crate::tests::frozen_hex_fixture(frozen_text);
+        assert_eq!(bytes, frozen);
+        let decoded = decode_metadata_command_checkpoint_payload(&frozen).unwrap();
+        decoded.verify().unwrap();
+        let restored_tmp = test_util::tempdir();
+        let restored = PgStore::open(restored_tmp.path(), 1).unwrap();
+        restored
+            .install_metadata_transfer_checkpoint_base(0, ClusterEpoch::INITIAL, &decoded)
+            .unwrap();
+        assert_eq!(
+            crate::PgMetadataStore::get_object_segments_reclaim(
+                &restored,
+                &bucket,
+                &key,
+                generation_id,
+            )
+            .unwrap(),
+            Some(standard)
+        );
+        assert_eq!(
+            crate::PgMetadataStore::get_multipart_reclaim(
+                &restored,
+                &bucket,
+                &key,
+                multipart.generation_id,
+            )
+            .unwrap(),
+            Some(multipart)
+        );
+    }
+
+    #[test]
     fn frozen_checkpoint_v8_is_rejected_independently_of_current_builders() {
         assert!(matches!(decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v8()),
             Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 8 })));
