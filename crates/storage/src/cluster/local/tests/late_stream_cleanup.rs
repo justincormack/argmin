@@ -1176,6 +1176,27 @@ fn completion_after_cross_epoch_issuer_replacement_fences_delayed_part_write() {
 
 #[test]
 fn streamed_put_overwrite_reclaim_fences_original_append_grant() {
+    assert_streamed_put_reclaim_fences_original_append_grant(ReclaimRetirement::Overwrite);
+}
+
+#[test]
+fn streamed_put_delete_reclaim_fences_original_append_grant() {
+    assert_streamed_put_reclaim_fences_original_append_grant(ReclaimRetirement::DeleteCurrent);
+}
+
+#[test]
+fn streamed_put_delete_version_reclaim_fences_original_append_grant() {
+    assert_streamed_put_reclaim_fences_original_append_grant(ReclaimRetirement::DeleteVersion);
+}
+
+#[derive(Clone, Copy)]
+enum ReclaimRetirement {
+    Overwrite,
+    DeleteCurrent,
+    DeleteVersion,
+}
+
+fn assert_streamed_put_reclaim_fences_original_append_grant(retirement: ReclaimRetirement) {
     let _time = crate::clock::test_time_override_guard(1_000);
     let tmp = test_util::tempdir();
     let map = Arc::new(
@@ -1266,7 +1287,11 @@ fn streamed_put_overwrite_reclaim_fences_original_append_grant() {
         .finalize_put_object_stream(&bucket, &key, &session_id, encrypted.logical_size, |_| {
             Ok::<_, ()>(crate::PreparedStreamPutCommit {
                 value: (),
-                versioning: crate::BucketVersioningState::Disabled,
+                versioning: if matches!(retirement, ReclaimRetirement::DeleteVersion) {
+                    crate::BucketVersioningState::Enabled
+                } else {
+                    crate::BucketVersioningState::Disabled
+                },
                 owner: crate::OwnerIdentity::from_principal("owner"),
                 acl_grants: crate::AclGrants::default(),
                 public_read: false,
@@ -1285,26 +1310,220 @@ fn streamed_put_overwrite_reclaim_fences_original_append_grant() {
         .metadata_pg_primary_node(cluster.operation_epoch(), object_pg)
         .unwrap();
     let pg = primary.storage_node().get_pg(object_pg.get()).unwrap();
-    let old_generation = crate::PgMetadataStore::get_object_meta(&*pg, &bucket, &key)
-        .unwrap()
-        .as_live()
-        .unwrap()
-        .generation_id;
+    let stored = crate::PgMetadataStore::get_object_meta(&*pg, &bucket, &key).unwrap();
+    let old = stored.as_live().unwrap();
+    let old_generation = old.generation_id;
+    let old_version = old.version_id;
     drop(pg);
-    let _new = write_committed_direct_segment_for_with_versioning(
-        &cluster,
-        &bucket,
-        &key,
-        crate::BucketVersioningState::Disabled,
-        [0xb5; 16],
-        [0xb6; 16],
-        b"replacement payload",
-    );
+    match retirement {
+        ReclaimRetirement::Overwrite => {
+            let _new = write_committed_direct_segment_for_with_versioning(
+                &cluster,
+                &bucket,
+                &key,
+                crate::BucketVersioningState::Disabled,
+                [0xb5; 16],
+                [0xb6; 16],
+                b"replacement payload",
+            );
+        }
+        ReclaimRetirement::DeleteCurrent => {
+            cluster
+                .delete_current_object_if(&bucket, &key, |_| Ok::<(), ()>(()))
+                .unwrap()
+                .unwrap();
+        }
+        ReclaimRetirement::DeleteVersion => {
+            assert!(!old_version.is_null());
+            let _new = write_committed_direct_segment_for_with_versioning(
+                &cluster,
+                &bucket,
+                &key,
+                crate::BucketVersioningState::Enabled,
+                [0xb8; 16],
+                [0xb9; 16],
+                b"newer version",
+            );
+            cluster
+                .delete_specific_object_version_if(&bucket, &key, old_version, |_| Ok::<(), ()>(()))
+                .unwrap()
+                .unwrap();
+        }
+    }
     assert!(cluster
         .payload_reclaim_exists(&bucket, &key, old_generation)
         .unwrap());
     assert!(cluster
         .reclaim_object_payload_if_unleased(&bucket, &key, old_generation)
+        .unwrap());
+    let absent = vec![(false, false); usize::from(prepared.segment.ec_k + prepared.segment.ec_m)];
+    assert_eq!(shard_state(&cluster, &prepared.segment), absent);
+    prepared
+        .effect_fence
+        .require_valid_for(cluster.operation_epoch())
+        .unwrap();
+    assert!(cluster
+        .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+            &prepared,
+            &encrypted.storage_bytes,
+            || admission.require_valid_now_raw(),
+            &mut || Ok(()),
+        )
+        .is_err());
+    assert!(cluster
+        .register_fresh_payload_shard_acks(&witness, prepared.effect_fence)
+        .is_err());
+    assert_eq!(shard_state(&cluster, &prepared.segment), absent);
+}
+
+#[test]
+fn completed_multipart_delete_reclaim_fences_original_part_append_grant() {
+    let _time = crate::clock::test_time_override_guard(1_000);
+    let tmp = test_util::tempdir();
+    let map = Arc::new(
+        LocalClusterMap::open(
+            tmp.path(),
+            &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
+            &[0, 1, 2, 3],
+            EcShape { k: 2, m: 1 },
+        )
+        .unwrap(),
+    );
+    let (bucket, key, object_pg, _) = bucket_key_with_distinct_object_and_data_pg(
+        map.node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology(),
+    );
+    let cluster = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    create_test_bucket(&cluster, &bucket);
+    let (mut completion, _) =
+        seed_streamed_multipart_completion(&cluster, &bucket, &key, "reclaimmpu");
+    let upload = cluster
+        .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+        .unwrap();
+    let session_id = crate::SessionId::try_from("b7".repeat(16)).unwrap();
+    cluster
+        .create_upload_part_stream_session(
+            &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+            2,
+            &session_id,
+        )
+        .unwrap();
+    let encrypted = crate::tests::sse_s3_multipart_segment_test_fixture(b"selected part", 2, 0);
+    let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&cluster));
+    let admission = handle.admit_current_route().unwrap();
+    let route = crate::cluster::PutObjectMutationEffectRoute {
+        bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
+        object_pg_id: cluster.object_metadata_pg(&bucket, &key),
+        bucket: &bucket,
+        key: &key,
+        effect_fence: admission.effect_fence(),
+    };
+    let prepared = cluster
+        .test_prepare_admitted_stream_append(
+            route,
+            &crate::PrepareStreamUploadSegmentAppendReq {
+                session_id: session_id.clone(),
+                segment_index: 0,
+                size: encrypted.logical_size,
+                segment_crc64: encrypted.storage_crc64,
+                payload_crc64: encrypted.payload_crc64,
+            },
+            || admission.require_valid_now_raw(),
+        )
+        .unwrap();
+    let written = cluster
+        .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+            &prepared,
+            &encrypted.storage_bytes,
+            || admission.require_valid_now_raw(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let batch = written
+        .iter()
+        .map(|shard| (&shard.key, shard.ack))
+        .collect::<Vec<_>>();
+    let witness = StorageCluster::build_payload_shard_integrity_witness(
+        prepared.segment.data_pg_id,
+        EcShape {
+            k: prepared.segment.ec_k,
+            m: prepared.segment.ec_m,
+        },
+        &prepared.segment.segment_okh,
+        prepared.segment.segment_vid,
+        encrypted.storage_bytes.len() as u64,
+        prepared.segment.segment_crc64,
+        &batch,
+    )
+    .unwrap();
+    cluster
+        .commit_stream_segment_append_with_route_validation(
+            &prepared,
+            encrypted.storage_bytes.len() as u64,
+            &batch,
+            || admission.require_valid_now_raw(),
+        )
+        .unwrap();
+    cluster
+        .finalize_upload_part_stream(
+            &bucket,
+            &key,
+            stream_part_finalize_input(
+                &completion.upload_id,
+                &session_id,
+                2,
+                encrypted.logical_size,
+                encrypted.payload_crc64,
+            ),
+            |_| {
+                Ok::<_, ()>(crate::PreparedStreamPartCommit {
+                    value: (),
+                    last_modified: 1_000,
+                    checksum: None,
+                })
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let upload = cluster
+        .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+        .unwrap();
+    let snapshot = cluster
+        .load_multipart_completion_snapshot(
+            &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+            &[2],
+        )
+        .unwrap();
+    completion.size = snapshot.part_records.iter().map(|part| part.size).sum();
+    completion.part_records = snapshot.part_records;
+    completion.selected_streaming_segments = snapshot.selected_streaming_segments;
+    completion.expected_cleanup = snapshot.cleanup;
+    completion.expected_stale_payload_source = snapshot.stale_payload_source;
+    cluster
+        .complete_multipart_upload_commit_serialized(completion)
+        .unwrap();
+    let object_pg = PgId::new(object_pg);
+    let primary = map
+        .metadata_pg_primary_node(cluster.operation_epoch(), object_pg)
+        .unwrap();
+    let pg = primary.storage_node().get_pg(object_pg.get()).unwrap();
+    let generation = crate::PgMetadataStore::get_object_meta(&*pg, &bucket, &key)
+        .unwrap()
+        .as_live()
+        .unwrap()
+        .generation_id;
+    drop(pg);
+    cluster
+        .delete_current_object_if(&bucket, &key, |_| Ok::<(), ()>(()))
+        .unwrap()
+        .unwrap();
+    assert!(cluster
+        .payload_reclaim_exists(&bucket, &key, generation)
+        .unwrap());
+    assert!(cluster
+        .reclaim_object_payload_if_unleased(&bucket, &key, generation)
         .unwrap());
     let absent = vec![(false, false); usize::from(prepared.segment.ec_k + prepared.segment.ec_m)];
     assert_eq!(shard_state(&cluster, &prepared.segment), absent);

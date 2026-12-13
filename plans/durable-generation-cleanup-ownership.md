@@ -602,14 +602,22 @@ and test matrices are superseded by this section.
   root for retry. The cutoff is conservatively bounded from the cleanup time by
   the maximum stream grant age and clock-skew budget. The Direct PUT bucket
   reservation grant is shorter than this bound.
-- The regression covers overwrite and same-epoch reclaim. Version deletion,
-  multipart reclaim, and route retention after issuer replacement still need
-  direct live-grant checks. The current reclaim record does not retain the
-  original placement epoch; this change does not establish cross-epoch reclaim
-  safety. Property-based production-transition checks remain open.
+- The same live-grant fixture now covers overwrite, current-object deletion,
+  and deletion of a noncurrent version before same-epoch reclaim. A completed
+  streamed multipart object is also deleted and reclaimed while its selected
+  part's original append grant remains live; both late file and acknowledgement
+  writes are rejected. All four focused checks pass. Route retention after
+  issuer replacement still needs a direct live-grant check. The current reclaim
+  record does not retain the original placement epoch; these checks do not
+  establish cross-epoch reclaim safety. Property-based production-transition
+  checks remain open.
 - The focused overwrite regression passed. Formatting and strict all-target,
   all-feature Clippy passed. Full workspace Nextest passed all 9,419 tests,
   zero skipped, in 274.390 seconds of test execution.
+- The added current-object, noncurrent-version and completed-multipart reclaim
+  regressions passed. Formatting and strict all-target, all-feature Clippy
+  passed; full workspace Nextest passed all 9,422 tests with zero skips in
+  259.620 seconds of test execution.
 
 ### Test the combinations cheaply
 
