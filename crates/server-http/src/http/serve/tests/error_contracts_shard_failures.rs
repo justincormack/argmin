@@ -62,14 +62,7 @@ async fn scoped_put_physical_shard_capacity_route_and_internal_failures_keep_sem
                     ))
                 } else {
                     let request = contract_buffered_put(path, &payload, conditional);
-                    let trace = crate::http::new_request_trace_context();
-                    let ids = WireResponseIds::new(trace.request_id(), host.as_str());
-                    contract_collect_buffered_put(
-                        frontend.handle_s3_request(&request, &ids),
-                        trace,
-                        &host,
-                    )
-                    .await
+                    contract_collect_buffered_put(frontend.handle_s3_request(request)).await
                 };
                 let (cause, publication, diagnostic, event) = rx
                     .try_recv()

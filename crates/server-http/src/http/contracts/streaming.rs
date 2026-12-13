@@ -139,8 +139,8 @@ pub(super) fn prepare(
         )
         .map_err(|error| contract.authority(Stage::Execution).failure(error))?;
     Ok(StreamingPutContext {
+        trace: contract.trace().clone(),
         contract,
-        trace: current_trace_context(),
         storage_route_admission,
         stream_cleanup,
         bucket,

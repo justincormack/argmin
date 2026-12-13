@@ -13,8 +13,9 @@ use super::{S3Response, WireResponseIds};
 use crate::error::ServerError;
 use crate::http::{
     operation::{EffectiveRequestKind, SmithyOperationKind},
+    raw_response_to_hyper,
     router::route,
-    s3_response_to_hyper, ResponseFailureDiagnostics, ResponseTraceMeta,
+    ResponseFailureDiagnostics, ResponseTraceMeta,
 };
 
 const MISSING_UPLOAD_ID: &str =
@@ -177,7 +178,7 @@ fn snapshot_http_response(
     request: (&str, &str),
     ids: &WireResponseIds,
 ) -> http::Response<crate::http::S3HyperBody> {
-    s3_response_to_hyper(
+    raw_response_to_hyper(
         response,
         None,
         8192,

@@ -860,7 +860,6 @@ mod tests {
         let tmp = test_util::tempdir();
         let frontend = setup_frontend(tmp.path());
         create_test_bucket(&frontend.coordinator, "mybucket");
-        let wire_ids = WireResponseIds::new("request-id", "host-id");
 
         let existing_bucket = header_auth_request(
             http::Method::GET,
@@ -869,7 +868,7 @@ mod tests {
             "s3",
             &[],
         );
-        let response = frontend.handle_s3_request(&existing_bucket, &wire_ids);
+        let response = frontend.handle_s3_request(existing_bucket);
         assert_eq!(response.status_code, 403);
         assert_eq!(
             find_header(&response, "x-amz-bucket-region"),
@@ -884,7 +883,7 @@ mod tests {
             (http::Method::POST, "/mybucket"),
         ] {
             let request = header_auth_request(method, path, "UNKNOWNKEY123456", "s3", &[]);
-            let response = frontend.handle_s3_request(&request, &wire_ids);
+            let response = frontend.handle_s3_request(request);
             assert_eq!(response.status_code, 403);
             assert_eq!(find_header(&response, "x-amz-bucket-region"), None);
         }
@@ -893,7 +892,8 @@ mod tests {
     #[test]
     fn existing_bucket_header_service_error_adds_bucket_region_end_to_end() {
         let tmp = test_util::tempdir();
-        let frontend = setup_frontend(tmp.path());
+        let mut frontend = setup_frontend(tmp.path());
+        frontend.host_id = Arc::from("host-id");
         create_test_bucket(&frontend.coordinator, "mybucket");
         let request = header_auth_request(
             http::Method::GET,
@@ -902,9 +902,10 @@ mod tests {
             "sts",
             &[],
         );
-        let wire_ids = WireResponseIds::new("request-id", "host-id");
 
-        let response = frontend.handle_s3_request(&request, &wire_ids);
+        let request = ServiceRequest::direct(request, frontend.host_id.clone());
+        let id = request.context().context.request_id().to_string();
+        let response = frontend.handle_service_request(request);
         assert_eq!(response.status_code, 400);
         assert_eq!(
             find_header(&response, "x-amz-bucket-region"),
@@ -913,25 +914,27 @@ mod tests {
         let body = String::from_utf8(response.into_test_body_bytes().unwrap()).unwrap();
         assert_eq!(
             body,
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <Error>\
              <Code>AuthorizationHeaderMalformed</Code>\
              <Message>The authorization header is malformed; incorrect service \"sts\". This endpoint belongs to \"s3\".</Message>\
-             <RequestId>request-id</RequestId>\
+             <RequestId>{id}</RequestId>\
              <HostId>host-id</HostId>\
-             </Error>"
+             </Error>")
         );
     }
 
     #[test]
     fn existing_bucket_presigned_region_error_adds_bucket_region_end_to_end() {
         let tmp = test_util::tempdir();
-        let frontend = setup_frontend(tmp.path());
+        let mut frontend = setup_frontend(tmp.path());
+        frontend.host_id = Arc::from("host-id");
         create_test_bucket(&frontend.coordinator, "mybucket");
         let request = presigned_auth_request("/mybucket", TEST_SIGV4_ACCESS_KEY, "us-west-2", "s3");
-        let wire_ids = WireResponseIds::new("request-id", "host-id");
 
-        let response = frontend.handle_s3_request(&request, &wire_ids);
+        let request = ServiceRequest::direct(request, frontend.host_id.clone());
+        let id = request.context().context.request_id().to_string();
+        let response = frontend.handle_service_request(request);
         assert_eq!(response.status_code, 400);
         assert_eq!(
             find_header(&response, "x-amz-bucket-region"),
@@ -940,14 +943,14 @@ mod tests {
         let body = String::from_utf8(response.into_test_body_bytes().unwrap()).unwrap();
         assert_eq!(
             body,
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <Error>\
              <Code>AuthorizationQueryParametersError</Code>\
              <Message>Error parsing the X-Amz-Credential parameter; the region 'us-west-2' is wrong; expecting 'us-east-1'</Message>\
              <Region>us-east-1</Region>\
-             <RequestId>request-id</RequestId>\
+             <RequestId>{id}</RequestId>\
              <HostId>host-id</HostId>\
-             </Error>"
+             </Error>")
         );
     }
 
@@ -1210,8 +1213,6 @@ mod tests {
                 stream: None,
                 error_diagnostic: None,
                 include_wire_ids: true,
-                contract: None,
-                mapped_failure: None,
             };
             apply_response_overrides(&mut resp, &req);
             assert_eq!(find_header(&resp, header_name), Some(expected));
@@ -1258,8 +1259,6 @@ mod tests {
                 stream: None,
                 error_diagnostic: None,
                 include_wire_ids: true,
-                contract: None,
-                mapped_failure: None,
             };
             if header_name == "Content-Type" {
                 resp.headers.push((
@@ -1273,10 +1272,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s3_response_to_hyper_invalid_header_returns_internal_error() {
+    async fn raw_response_to_hyper_invalid_header_returns_internal_error() {
         let mut resp = S3Response {
-            contract: None,
-            mapped_failure: None,
             status_code: 200,
             headers: Vec::new(),
             body: Vec::new(),
@@ -1289,7 +1286,7 @@ mod tests {
             "text/plain\r\nInjected: x".to_string(),
         ));
 
-        let hyper_resp = s3_response_to_hyper(
+        let hyper_resp = raw_response_to_hyper(
             resp,
             None,
             8192,
@@ -1315,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn s3_response_to_hyper_transfers_inflight_request_guard_without_recounting() {
+    fn raw_response_to_hyper_transfers_inflight_request_guard_without_recounting() {
         let before = observability::metrics_snapshot().inflight_requests;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let permit = semaphore
@@ -1327,10 +1324,8 @@ mod tests {
             before + 1
         );
 
-        let response = s3_response_to_hyper(
+        let response = raw_response_to_hyper(
             S3Response {
-                contract: None,
-                mapped_failure: None,
                 status_code: 200,
                 headers: Vec::new(),
                 body: b"ok".to_vec(),
@@ -1360,10 +1355,8 @@ mod tests {
     }
 
     #[test]
-    fn s3_response_to_hyper_invalid_header_records_diagnostic_before_panic() {
+    fn raw_response_to_hyper_invalid_header_records_diagnostic_before_panic() {
         let mut resp = S3Response {
-            contract: None,
-            mapped_failure: None,
             status_code: 200,
             headers: Vec::new(),
             body: Vec::new(),
@@ -1379,7 +1372,7 @@ mod tests {
         let result = {
             let _diagnostic_guard = SuppressExpectedPanicOn500Diagnostics::new();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = s3_response_to_hyper(
+                let _ = raw_response_to_hyper(
                     resp,
                     None,
                     8192,
@@ -1451,10 +1444,8 @@ mod tests {
     }
 
     #[test]
-    fn s3_response_to_hyper_panics_on_500_when_enabled() {
+    fn raw_response_to_hyper_panics_on_500_when_enabled() {
         let resp = S3Response {
-            contract: None,
-            mapped_failure: None,
             status_code: 500,
             headers: Vec::new(),
             body: b"<Error><Code>InternalError</Code></Error>".to_vec(),
@@ -1466,7 +1457,7 @@ mod tests {
         let result = {
             let _diagnostic_guard = SuppressExpectedPanicOn500Diagnostics::new();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = s3_response_to_hyper(
+                let _ = raw_response_to_hyper(
                     resp,
                     None,
                     8192,
@@ -1493,10 +1484,8 @@ mod tests {
     }
 
     #[test]
-    fn s3_response_to_hyper_deduplicates_content_length() {
+    fn raw_response_to_hyper_deduplicates_content_length() {
         let resp = S3Response {
-            contract: None,
-            mapped_failure: None,
             status_code: 200,
             headers: vec![
                 ("Content-Length".to_string(), "5".to_string()),
@@ -1508,7 +1497,7 @@ mod tests {
             include_wire_ids: true,
         };
 
-        let hyper_resp = s3_response_to_hyper(
+        let hyper_resp = raw_response_to_hyper(
             resp,
             None,
             8192,
@@ -1560,10 +1549,8 @@ mod tests {
     }
 
     #[test]
-    fn s3_response_to_hyper_injects_request_and_host_headers() {
+    fn raw_response_to_hyper_injects_request_and_host_headers() {
         let resp = S3Response {
-            contract: None,
-            mapped_failure: None,
             status_code: 200,
             headers: Vec::new(),
             body: Vec::new(),
@@ -1572,7 +1559,7 @@ mod tests {
             include_wire_ids: true,
         };
 
-        let hyper_resp = s3_response_to_hyper(
+        let hyper_resp = raw_response_to_hyper(
             resp,
             None,
             8192,
@@ -1608,7 +1595,7 @@ mod tests {
     #[test]
     fn streaming_body_error_diagnostic_preserves_response_status() {
         let mut trace = ResponseBodyTrace::new(
-            ResponseTraceMeta::new(
+            ResponseOwner::Legacy(ResponseTraceMeta::new(
                 observability::TraceContext::from_ids(observability::TraceContextIds {
                     trace_id: "0123456789abcdef0123456789abcdef".to_string(),
                     request_id: "2VG1X5NNMZ52HKC0".to_string(),
@@ -1617,7 +1604,7 @@ mod tests {
                 "GET",
                 "/bucket/key",
                 "partNumber=1",
-            ),
+            )),
             206,
             1024,
             true,
@@ -1652,7 +1639,7 @@ mod tests {
     #[test]
     fn object_read_failure_preserves_storage_diagnostic_in_http_telemetry() {
         let mut trace = ResponseBodyTrace::new(
-            ResponseTraceMeta::new(
+            ResponseOwner::Legacy(ResponseTraceMeta::new(
                 observability::TraceContext::from_ids(observability::TraceContextIds {
                     trace_id: "object-read-diagnostic-trace".to_string(),
                     request_id: "object-read-diagnostic-request".to_string(),
@@ -1661,7 +1648,7 @@ mod tests {
                 "GET",
                 "/bucket/key",
                 "",
-            ),
+            )),
             500,
             0,
             false,
@@ -4342,7 +4329,7 @@ mod tests {
             ],
             b"hello world".to_vec(),
         );
-        match fe.prepare_streaming_put(&req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
             Err(ServerError::InvalidRequest { reason }) => {
                 assert_eq!(
                     reason,
@@ -4373,7 +4360,7 @@ mod tests {
             ],
             b"hello world".to_vec(),
         );
-        match fe.prepare_streaming_put(&req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
             Err(ServerError::InvalidRequest { reason }) => {
                 assert_eq!(
                     reason,
@@ -4401,7 +4388,7 @@ mod tests {
             )],
             Vec::new(),
         );
-        match fe.prepare_streaming_put(&req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
             Err(ServerError::MissingContentLength) => {}
             Err(e) => panic!("expected MissingContentLength, got {e:?}"),
             Ok(_) => panic!("expected MissingContentLength, got Ok"),
@@ -4421,7 +4408,7 @@ mod tests {
             vec![("content-length".to_string(), "11".to_string())],
             b"hello world".to_vec(),
         );
-        match fe.prepare_streaming_put(&req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
             Err(ServerError::AccessDenied) => {}
             Err(err) => panic!("expected AccessDenied, got {err:?}"),
             Ok(_) => panic!("expected AccessDenied, got Ok"),
@@ -4671,7 +4658,7 @@ mod tests {
         headers.extend(checksum_header_pairs(&body));
         let req = signed_v4_put_req(&body, headers);
         let ctx = fe
-            .prepare_streaming_put(&req, "mybucket", "mykey", false)
+            .prepare_streaming_put(req, "mybucket", "mykey", false)
             .unwrap();
         assert_eq!(ctx.key().as_str(), "mykey");
     }
@@ -4685,7 +4672,7 @@ mod tests {
         let body = b"hello world".to_vec();
         let req = signed_v4_put_req(&body, vec![]);
         let ctx = fe
-            .prepare_streaming_put(&req, "mybucket", "mykey", false)
+            .prepare_streaming_put(req, "mybucket", "mykey", false)
             .unwrap();
 
         fe.coordinator
@@ -6348,13 +6335,13 @@ mod tests {
             Err(ServerError::AccessDenied)
         ));
 
-        // Streaming PutObject and UploadPart.
+        // Streaming UploadPart and PutObject.
         assert!(matches!(
-            frontend.prepare_streaming_put(&request, "mybucket", "mykey", false),
+            frontend.prepare_streaming_part(&request, "mybucket", "mykey", "upload-id", "1",),
             Err(ServerError::AccessDenied)
         ));
         assert!(matches!(
-            frontend.prepare_streaming_part(&request, "mybucket", "mykey", "upload-id", "1",),
+            frontend.prepare_streaming_put(request, "mybucket", "mykey", false),
             Err(ServerError::AccessDenied)
         ));
 

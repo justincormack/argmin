@@ -62,14 +62,7 @@ async fn scoped_put_confirmed_publication_returns_the_original_success_after_act
                 ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &payload))
             } else {
                 let request = contract_buffered_put(path, &payload, conditional);
-                let trace = crate::http::new_request_trace_context();
-                let ids = WireResponseIds::new(trace.request_id(), host.as_str());
-                contract_collect_buffered_put(
-                    frontend.handle_s3_request(&request, &ids),
-                    trace,
-                    &host,
-                )
-                .await
+                contract_collect_buffered_put(frontend.handle_s3_request(request)).await
             };
             assert_eq!(response.status, 200);
             assert!(response.body.is_empty());

@@ -9,28 +9,9 @@ enum Fault {
     HeaderName,
     HeaderValue,
     Unprimed,
-    StatusBinding,
-    PayloadBinding,
-    HeaderBinding,
-    WireIdsBinding,
-    ContractBinding,
-    DiagnosticBinding,
-}
-impl Fault {
-    fn binding_reason(self) -> Option<&'static str> {
-        Some(match self {
-            Self::StatusBinding => "mapped_response_status_changed",
-            Self::PayloadBinding => "mapped_response_payload_changed",
-            Self::HeaderBinding => "mapped_response_headers_changed",
-            Self::WireIdsBinding => "mapped_response_wire_ids_changed",
-            Self::ContractBinding => "mapped_response_contract_changed",
-            Self::DiagnosticBinding => "mapped_response_diagnostic_changed",
-            _ => return None,
-        })
-    }
 }
 
-async fn conversion_owners_survive_transport(cancel: bool) {
+async fn conversion_owners_survive_transport(cancel: bool, trace_path: &std::path::Path) {
     use crate::http::contracts::ConversionFailure;
     const HOST: &str = "lifetime-conversion";
     for prior_error in [false, true] {
@@ -39,16 +20,8 @@ async fn conversion_owners_survive_transport(cancel: bool) {
             Fault::HeaderName,
             Fault::HeaderValue,
             Fault::Unprimed,
-            Fault::StatusBinding,
-            Fault::PayloadBinding,
-            Fault::HeaderBinding,
-            Fault::WireIdsBinding,
-            Fault::ContractBinding,
-            Fault::DiagnosticBinding,
         ] {
-            if (prior_error && matches!(fault, Fault::Unprimed))
-                || (!prior_error && fault.binding_reason().is_some())
-            {
+            if prior_error && matches!(fault, Fault::Unprimed) {
                 continue;
             }
             let before = observability::metrics_snapshot().inflight_requests;
@@ -103,10 +76,12 @@ async fn conversion_owners_survive_transport(cancel: bool) {
                 },
                 Arc::clone(&registry),
             ));
+            let (intake_tx, intake_rx) = mpsc::channel();
             let service = {
                 let semaphore = Arc::clone(&semaphore);
                 hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
                     let frontend = Arc::clone(&frontend);
+                    let intake_tx = intake_tx.clone();
                     let semaphore = Arc::clone(&semaphore);
                     let registry = Arc::clone(&registry);
                     let dropped_tx = Arc::clone(&dropped_tx);
@@ -120,63 +95,45 @@ async fn conversion_owners_survive_transport(cancel: bool) {
                             .await
                             .unwrap()
                             .to_bytes();
-                        let request = crate::http::S3Request::from_hyper(
+                        let intake = crate::http::request::RequestIntake::new(
                             parts,
-                            bytes,
+                            Arc::from(HOST),
+                            crate::http::EndpointKind::S3Only,
                             crate::http::TransportSecurity::InsecureHttp,
+                            None,
+                            None,
                             epoch,
-                        )
-                        .unwrap()
-                        .with_http_admission(admission.clone());
-                        let trace = crate::http::new_request_trace_context();
-                        let ids = crate::http::WireResponseIds::new(
-                            if matches!(fault, Fault::WireIdsBinding) {
-                                "private-stale-request-id"
-                            } else {
-                                trace.request_id()
-                            },
-                            HOST,
                         );
-                        let mut response = frontend.handle_s3_request(&request, &ids);
-                        assert_eq!(response.status_code, if prior_error { 404 } else { 200 });
+                        let trace = intake.context().context.clone();
+                        intake_tx.send(trace.clone()).unwrap();
+                        let request = intake.parse(bytes, admission.clone()).unwrap();
+                        let mut response = frontend.handle_service_request(request);
+                        assert_eq!(response.status_code(), if prior_error { 404 } else { 200 });
                         if !matches!(fault, Fault::Unprimed) {
                             response = crate::http::contracts::prime(response, 4);
                         }
+                        response.close_connection();
+                        response.close_connection();
                         match fault {
-                            Fault::Status => response.status_code = 99,
-                            Fault::HeaderName => response
-                                .headers
-                                .push(("private\nheader-name".to_string(), "value".to_string())),
-                            Fault::HeaderValue => response.headers.push((
-                                "X-Conversion-Fault".to_string(),
-                                "private\nheader-value".to_string(),
-                            )),
-                            Fault::Unprimed | Fault::WireIdsBinding => {}
-                            Fault::StatusBinding => response.status_code = 409,
-                            Fault::PayloadBinding => response.body[0] ^= 1,
-                            Fault::HeaderBinding => response
-                                .headers
-                                .push(("ETag".to_string(), "private validator".to_string())),
-                            Fault::ContractBinding => response.contract = None,
-                            Fault::DiagnosticBinding => {
-                                response.error_diagnostic.as_mut().unwrap().cause_chain =
-                                    "private diagnostic".to_string()
-                            }
+                            Fault::Status => response.inject_invalid_status(),
+                            Fault::HeaderName => response.inject_invalid_header_name(),
+                            Fault::HeaderValue => response.inject_invalid_header_value(),
+                            Fault::Unprimed => {}
                         }
+                        // Conversion can run outside dispatch, even under an unrelated trace.
+                        let _other = observability::AttachedTrace::new(
+                            crate::http::new_request_trace_context(),
+                        );
                         let response = crate::http::s3_response_to_hyper(
                             response,
                             Some(admission),
                             4,
                             crate::http::ResponseFailureDiagnostics::new(false, false),
-                            crate::http::ResponseTraceMeta::new(
-                                trace,
-                                Arc::from(HOST),
-                                "GET",
-                                path,
-                                "",
-                            ),
                         );
                         assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+                        assert_eq!(response.headers()["x-amz-request-id"], trace.request_id());
+                        assert_eq!(response.headers()["x-amz-id-2"], HOST);
+                        assert_eq!(response.headers()["connection"], "close");
                         slot.attach_response(response.body());
                         let dropped = dropped_tx.lock().unwrap().take();
                         Ok::<_, std::convert::Infallible>(response.map(|body| BodyDropProbe {
@@ -214,14 +171,7 @@ async fn conversion_owners_survive_transport(cancel: bool) {
             let converted = observed_rx.try_recv().expect("actual conversion mapping");
             assert_eq!(converted.profile, "Get { conditional: false }");
             assert_eq!(converted.stage, "ResponseConversion");
-            assert_eq!(
-                converted.identity,
-                if fault.binding_reason().is_some() {
-                    "InvariantInternal"
-                } else {
-                    "ConversionInternal"
-                }
-            );
+            assert_eq!(converted.identity, "ConversionInternal");
             assert_eq!(converted.channel, "OrdinaryXml");
             assert_eq!(converted.wire_status, 500);
             assert!(converted.source.upgrade().is_some());
@@ -246,14 +196,11 @@ async fn conversion_owners_survive_transport(cancel: bool) {
                         "GetObject stream was not primed exactly once before response handoff"
                     )
                 }
-                (fault, ConversionFailure::Binding { reason }) => {
-                    assert_eq!(Some(*reason), fault.binding_reason());
-                }
                 _ => panic!("wrong retained conversion source: {fault:?} {source:?}"),
             }
             assert_eq!(
                 std::error::Error::source(source.as_ref()).is_some(),
-                !matches!(fault, Fault::Unprimed) && fault.binding_reason().is_none()
+                !matches!(fault, Fault::Unprimed)
             );
             drop(source);
             assert_eq!(semaphore.available_permits(), 0);
@@ -281,6 +228,8 @@ async fn conversion_owners_survive_transport(cancel: bool) {
                 .find_map(|line| line.strip_prefix("x-amz-request-id: "))
                 .unwrap()
                 .trim();
+            let intake = intake_rx.try_recv().unwrap();
+            assert_eq!(request_id, intake.request_id());
             let (length, chunk) = wire_body.split_once("\r\n").unwrap();
             let length = usize::from_str_radix(length, 16).unwrap();
             assert_eq!(&chunk[length..], "\r\n0\r\n\r\n");
@@ -298,6 +247,29 @@ async fn conversion_owners_survive_transport(cancel: bool) {
                 waiter.expect("converted final-flush waker").wake();
                 connection.await.unwrap().unwrap();
             }
+            let log = std::fs::read_to_string(trace_path).unwrap();
+            let lifecycle = log
+                .lines()
+                .filter(|line| {
+                    line.contains(" event=mapped_error_lifetime ")
+                        && line.contains(&format!(" request_id={request_id} "))
+                })
+                .collect::<Vec<_>>();
+            let terminal = if cancel {
+                "transport_cancelled"
+            } else {
+                "transport_flushed"
+            };
+            for phase in ["conversion_failed", terminal] {
+                let event = lifecycle
+                    .iter()
+                    .find(|line| line.ends_with(&format!(" outcome={phase}")))
+                    .unwrap_or_else(|| panic!("missing {phase} for {request_id}: {lifecycle:?}"));
+                assert!(
+                    event.contains(&format!(" trace_id={} ", intake.trace_id())),
+                    "{event}"
+                );
+            }
             assert!(converted.source.upgrade().is_none());
             assert!(conversion_source.upgrade().is_none());
             if let Some(prior) = prior {
@@ -310,10 +282,79 @@ async fn conversion_owners_survive_transport(cancel: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_conversion_failures_retain_actual_and_prior_sources_until_final_flush() {
-    conversion_owners_survive_transport(false).await;
+async fn real_conversion_failures_retain_trace_and_sources_until_flush_or_cancellation() {
+    let tmp = test_util::tempdir();
+    let path = tmp.path().join("conversion.trace");
+    assert!(observability::configure_with_options(
+        true,
+        Some("server_http"),
+        Some(path.to_str().unwrap()),
+        true,
+    ));
+    for cancel in [false, true] {
+        conversion_owners_survive_transport(cancel, &path).await;
+    }
 }
-#[tokio::test(flavor = "multi_thread")]
-async fn real_conversion_failures_retain_actual_and_prior_sources_until_transport_cancel() {
-    conversion_owners_survive_transport(true).await;
+
+#[tokio::test]
+async fn dispatch_and_close_preserve_each_intake_identity_and_missing_bucket_document() {
+    use crate::http::{
+        request::RequestIntake, EndpointKind, HttpRequestAdmission, TransportSecurity,
+    };
+    let tmp = test_util::tempdir();
+    let frontend = crate::http::tests::setup_frontend(tmp.path());
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let mut requests = Vec::new();
+    for bucket in ["first-missing", "second-missing"] {
+        let (parts, ()) = http::Request::get(format!("/{bucket}/key"))
+            .header("host", "localhost")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let intake = RequestIntake::new(
+            parts,
+            frontend.host_id.clone(),
+            EndpointKind::S3Only,
+            TransportSecurity::InsecureHttp,
+            None,
+            None,
+            0,
+        );
+        let trace = intake.context().context.clone();
+        let admission = HttpRequestAdmission::new(slots.clone().acquire_owned().await.unwrap());
+        let request = intake.parse(bytes::Bytes::new(), admission).unwrap();
+        requests.push((bucket, trace, request));
+    }
+    assert_ne!(requests[0].1.request_id(), requests[1].1.request_id());
+    // Dispatch in reverse order with the other request's trace on this thread.
+    let _other = observability::AttachedTrace::new(requests[0].1.clone());
+    for (bucket, trace, request) in requests.into_iter().rev() {
+        let mut response = frontend.handle_service_request(request);
+        response.close_connection();
+        response.close_connection();
+        let response = crate::http::s3_response_to_hyper(
+            response,
+            None,
+            8192,
+            crate::http::ResponseFailureDiagnostics::new(false, false),
+        );
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["x-amz-request-id"], trace.request_id());
+        assert_eq!(response.headers().get_all("connection").iter().count(), 1);
+        assert_eq!(response.headers()["connection"], "close");
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            body,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message>\
+             <BucketName>{bucket}</BucketName><RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+                trace.request_id(),
+                frontend.host_id,
+            )
+        );
+    }
 }

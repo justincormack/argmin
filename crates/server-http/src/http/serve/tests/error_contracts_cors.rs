@@ -214,8 +214,7 @@ fn scoped_zero_read_budget_is_not_an_eof_proof_or_successful_get() {
             ("x-amz-content-sha256", &signed.amz_content_sha256),
         ],
     );
-    let ids = WireResponseIds::new("zero-budget-request", "zero-budget-host");
-    let response = frontend.handle_s3_request(&request, &ids);
+    let response = frontend.handle_s3_request(request);
     assert_eq!(response.status_code, 200);
     let response = crate::http::contracts::prime(response, 0);
     assert_eq!(response.status_code, 500);
@@ -227,7 +226,11 @@ fn scoped_zero_read_budget_is_not_an_eof_proof_or_successful_get() {
         .headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("etag")));
-    let observation = response.mapped_failure.as_ref().unwrap().test_observation();
+    let observation = response
+        .owner()
+        .mapped_failure()
+        .unwrap()
+        .test_observation();
     assert_eq!(observation.profile, "Get { conditional: false }");
     assert_eq!(observation.stage, "OutgoingPreflight");
     assert_eq!(observation.identity, "Xml(Internal)");

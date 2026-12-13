@@ -3,9 +3,8 @@
 > **Active · 2026-12-13** · [Roadmap](README.md#active-plan-inventory)
 >
 > **Decision** — Enforce error contracts through Rust types, ownership, module
-> privacy and exhaustive matches. Remove runtime response fingerprinting before
-> extending this work to more operations. Use wire tests and selected AWS
-> observations to establish behavior the compiler cannot prove.
+> privacy and exhaustive matches. Use wire tests and selected AWS observations
+> to establish behavior the compiler cannot prove.
 
 ## Status after the 32 rebased commits
 
@@ -28,9 +27,9 @@ valuable work so far preserves the facts needed to tell these cases apart,
 including what happened to a write when a retry budget ran out.
 
 The removed source scanner made ordinary refactors depend on updating a second
-description of the code. The response fingerprint detects changes **after**
-rendering. If the renderer picks the wrong XML template, the fingerprint still
-matches. Narrow the producer's result and test the bytes a client receives.
+description of the code. The retired response fingerprint detected changes after
+rendering but could still accept the wrong XML template. Narrow the producer's
+result and test the bytes a client receives.
 
 ## Implementation Slices
 
@@ -51,24 +50,25 @@ matches. Narrow the producer's result and test the bytes a client receives.
   regression interleaves GET and PUT on one host and checks XML and headers
   against each request's transport trace. The partial GET regression checks
   the request and trace IDs at abort and transport cancellation.
-- [ ] Finish the single owned request context. Hyper conversion still takes
-  the response and trace separately. Carry the context into conversion with
-  the response so neither the trace nor the selected contract can be swapped.
-  Keep testing stale IDs supplied before rendering until this is enforced
-  by the types.
-- [ ] Remove runtime response fingerprinting. Give the renderer exclusive
-  construction of an owned error response with private fields. Consume it once
-  at Hyper conversion. Expose only CORS enrichment, the connection-close decision
-  and HEAD suppression. Retain the context, diagnostics and original cause
-  through flush or cancellation.
-- [ ] Remove the body digest, header normalization pass and corresponding
-  mutation tests in `http/contracts/mapped/shape.rs` and its callers. Keep the
-  identity checks in `MappedFailure::validate_response` and the `WireIdsBinding`
-  and `ContractBinding` regressions until the typed handoff makes mismatches
-  impossible. Only then retire the remaining binding checks, obsolete
-  `ResponseShape`, `PayloadBinding` and `ConversionFailure::Binding` machinery
-  and superseded tests. Preserve checks for real conversion failures, request
-  signatures, object checksums, verified EOF, framing and the Smithy pin.
+- [x] Bind the HTTP head to a fresh trace at [intake](../crates/server-http/src/http/request/intake.rs).
+  Parsing consumes the head and yields one request carrying its endpoint and
+  context. Production dispatch, worker recovery and streaming PUT preparation
+  derive identity from that request. The selected contract owns the context,
+  and a mapped failure retains that contract. The
+  [handoff](../crates/server-http/src/http/contracts/mapped/handoff.rs)
+  consumes a dispatched response without a second trace or contract input.
+  The CORS worker, body and transport retain the same owner until completion
+  or cancellation. A committed GET abort records its failure separately.
+- [x] Restrict mapped response construction to the renderer. The serve layer
+  can supply headers from an actual CORS lookup or request connection closure.
+  Only the private handoff applies closure to the rendered response.
+  HEAD suppression remains a transport decision. Legacy builders still use
+  raw responses until dispatch migrates.
+- [x] Retire runtime fingerprinting, the digest and header normalization pass,
+  binding failures and their mutation tests. Compile-fail examples cover stale
+  IDs before dispatch, swapping the owner and modifying the rendered document.
+  Keep real conversion failures, request signatures, object checksums, verified
+  EOF, framing and the Smithy pin.
 - [ ] Consolidate ordinary buffered PUT/GET in `http/contracts/buffered.rs` and
   `dispatch_routed_on_admitted_route` in `http/mod.rs`. Route tests through
   production dispatch, remove the duplicate branches and retain distinct
@@ -223,12 +223,14 @@ XML, part order, ETag, checksum, conditions and expected size on completion.
   GET cannot choose multipart XML, and a committed body cannot replace headers.
   Check that the intended type or visibility rule causes the failure. An
   inaccessible parent module alone proves little about sibling callers.
-- **Request identity.** The [conversion regression](../crates/server-http/src/http/contracts/transport/tests/lifetime/conversion.rs)
-  supplies a stale ID *before* rendering. Private response fields alone cannot
-  prevent this. Keep both flush and cancellation cases until compile-fail tests
-  show callers cannot substitute another request's IDs or contract at either
-  boundary. Verify that XML, HTTP headers and trace diagnostics agree for two
-  concurrent requests with distinct IDs.
+- **Request identity.** Compile-fail tests cover the production dispatch
+  signature and private request and response fields. The
+  [conversion regressions](../crates/server-http/src/http/contracts/transport/tests/lifetime/conversion.rs)
+  dispatch two missing-bucket GETs in reverse order and verify the complete
+  404 documents after repeated close decisions. They check emitted lifecycle
+  traces against intake under an unrelated ambient trace, including replacement
+  errors, flush and cancellation. Verify that XML, HTTP headers and trace
+  diagnostics agree for concurrent requests with distinct IDs.
 - **Dispatch and wire.** Run through the real dispatcher with conditional and
   unconditional buffered PUT, streaming PUT including durable finalization,
   and GET. Cover malformed URI, protocol admission and STS separation. Check

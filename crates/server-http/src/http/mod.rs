@@ -23,6 +23,8 @@
 pub mod chunked;
 pub mod conditional;
 mod contracts;
+pub use contracts::DispatchedResponse;
+use contracts::{s3_response_to_hyper, ResponseOwner, ResponseTraceMeta};
 pub mod multipart;
 pub mod operation;
 pub mod request;
@@ -66,7 +68,7 @@ use conditional::{
     copy_source_condition_from_headers, delete_condition_from_headers, read_condition_from_headers,
     write_condition_from_headers,
 };
-use request::{S3Request, TransportSecurity};
+use request::{S3Request, ServiceRequest, TransportSecurity};
 use response::{ErrorDiagnostic, S3Response, WireResponseIds};
 use router::{
     route_service, EndpointKind, S3ControlOperation, S3ControlRouteError, S3Operation, ServiceKind,
@@ -730,41 +732,8 @@ struct StreamingHyperBodyState {
     terminal: bool,
 }
 
-#[derive(Clone)]
-pub struct ResponseTraceMeta {
-    context: observability::TraceContext,
-    wire_ids: WireResponseIds,
-    method: String,
-    path: String,
-    query: observability::QuerySummary,
-    started_at: Instant,
-}
-
-impl ResponseTraceMeta {
-    #[must_use]
-    pub fn new(
-        context: observability::TraceContext,
-        host_id: Arc<str>,
-        method: impl Into<String>,
-        path: impl Into<String>,
-        query: impl Into<String>,
-    ) -> Self {
-        let query = query.into();
-        Self {
-            wire_ids: WireResponseIds::new(context.request_id(), host_id),
-            context,
-            method: method.into(),
-            path: path.into(),
-            query: observability::query_summary(&query),
-            started_at: Instant::now(),
-        }
-    }
-}
-
 struct ResponseBodyTrace {
-    meta: ResponseTraceMeta,
-    contract: Option<Arc<contracts::Contract>>,
-    mapped_failure: Option<Arc<contracts::MappedFailure>>,
+    owner: ResponseOwner,
     status_code: u16,
     body_len: u64,
     bytes_sent: u64,
@@ -773,11 +742,9 @@ struct ResponseBodyTrace {
 }
 
 impl ResponseBodyTrace {
-    fn new(meta: ResponseTraceMeta, status_code: u16, body_len: u64, streaming: bool) -> Self {
+    fn new(owner: ResponseOwner, status_code: u16, body_len: u64, streaming: bool) -> Self {
         Self {
-            meta,
-            contract: None,
-            mapped_failure: None,
+            owner,
             status_code,
             body_len,
             bytes_sent: 0,
@@ -787,18 +754,18 @@ impl ResponseBodyTrace {
     }
 
     fn worker_context(&self) -> observability::TraceContext {
-        self.meta.context.clone()
+        self.owner.meta().context.clone()
     }
 
     fn elapsed_lifetime_us(&self) -> u128 {
-        self.meta.started_at.elapsed().as_micros()
+        self.owner.meta().started_at.elapsed().as_micros()
     }
 
     fn request_summary(&self) -> observability::RequestSummary<'_> {
         observability::RequestSummary {
-            method: &self.meta.method,
-            path: &self.meta.path,
-            query: self.meta.query,
+            method: &self.owner.meta().method,
+            path: &self.owner.meta().path,
+            query: self.owner.meta().query,
             status_code: self.status_code,
             streaming: self.streaming,
             body_len: self.body_len,
@@ -813,7 +780,7 @@ impl ResponseBodyTrace {
             return;
         }
         let _ = observability::emit_slow_request(
-            &self.meta.context,
+            &self.owner.meta().context,
             TRACE_TARGET,
             summary,
             outcome,
@@ -832,7 +799,7 @@ impl ResponseBodyTrace {
         self.terminal_event_emitted = true;
         #[cfg(test)]
         contracts::testing::completed(
-            self.meta.wire_ids.host_id(),
+            self.owner.meta().wire_ids.host_id(),
             contracts::testing::CompletionObservation::Body {
                 status: self.status_code,
                 outcome,
@@ -840,7 +807,7 @@ impl ResponseBodyTrace {
         );
         self.emit_slow_request_if_needed(outcome, None);
         let _ = observability::emit_request_finish(
-            &self.meta.context,
+            &self.owner.meta().context,
             TRACE_TARGET,
             self.request_summary(),
             outcome,
@@ -865,7 +832,7 @@ impl ResponseBodyTrace {
         self.emit_slow_request_if_needed("error", Some(diagnostic.error_code));
         let summary = self.request_summary();
         let _ = observability::emit_request_error(
-            &self.meta.context,
+            &self.owner.meta().context,
             TRACE_TARGET,
             summary,
             "response_body",
@@ -874,7 +841,7 @@ impl ResponseBodyTrace {
         );
         if summary.status_code == 500 {
             let _ = observability::emit_http_500_cause_chain(
-                &self.meta.context,
+                &self.owner.meta().context,
                 TRACE_TARGET,
                 summary,
                 diagnostic.cause_label,
@@ -925,13 +892,13 @@ impl HttpRequestAdmission {
 // frame to Hyper is not delivery: retain diagnostics, unread Incoming, and
 // admission until the transport flushes the final framing or is cancelled.
 struct ResponseLifetime {
-    mapped_failure: std::sync::Mutex<Option<Arc<contracts::MappedFailure>>>,
+    // Only a committed stream can acquire a new failure after conversion.
+    abort: std::sync::OnceLock<Arc<contracts::MappedFailure>>,
     unread_request_body: std::sync::Mutex<Option<Incoming>>,
-    meta: ResponseTraceMeta,
+    owner: ResponseOwner,
     status_code: u16,
     source_complete: std::sync::atomic::AtomicBool,
     head_suppressed: std::sync::atomic::AtomicBool,
-    contract: Option<Arc<contracts::Contract>>,
     _admission: Option<HttpRequestAdmission>,
 }
 
@@ -942,13 +909,12 @@ impl ResponseLifetime {
         complete: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            mapped_failure: std::sync::Mutex::new(trace.mapped_failure.clone()),
+            abort: std::sync::OnceLock::new(),
             unread_request_body: std::sync::Mutex::new(None),
-            meta: trace.meta.clone(),
+            owner: trace.owner.clone(),
             status_code: trace.status_code,
             source_complete: std::sync::atomic::AtomicBool::new(complete),
             head_suppressed: std::sync::atomic::AtomicBool::new(false),
-            contract: trace.contract.clone(),
             _admission: admission,
         })
     }
@@ -974,9 +940,9 @@ impl ResponseLifetime {
     }
 
     fn transport_finished(&self, committed: bool, completed: bool) {
-        let _trace = observability::AttachedTrace::new(self.meta.context.clone());
+        let _trace = observability::AttachedTrace::new(self.owner.meta().context.clone());
         contracts::observe_transport(
-            self.contract.as_ref(),
+            self.owner.contract(),
             self.status_code,
             committed,
             completed,
@@ -985,7 +951,7 @@ impl ResponseLifetime {
         );
         #[cfg(test)]
         contracts::testing::completed(
-            self.meta.wire_ids.host_id(),
+            self.owner.meta().wire_ids.host_id(),
             contracts::testing::CompletionObservation::Transport {
                 status: self.status_code,
                 committed,
@@ -994,12 +960,7 @@ impl ResponseLifetime {
                 suppressed_head: self.is_head_suppressed(),
             },
         );
-        let mapped = self
-            .mapped_failure
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(mapped) = mapped {
+        if let Some(mapped) = self.abort.get().or_else(|| self.owner.mapped_failure()) {
             mapped.observe(if completed {
                 "transport_flushed"
             } else {
@@ -1033,7 +994,7 @@ impl S3HyperBody {
     ) -> Self {
         let worker_trace = trace.worker_context();
         #[cfg(test)]
-        let worker_ids = trace.meta.wire_ids.clone();
+        let worker_ids = trace.owner.meta().wire_ids.clone();
         let empty_complete = first_read
             .as_ref()
             .is_some_and(contracts::FirstRead::empty_complete);
@@ -1042,7 +1003,7 @@ impl S3HyperBody {
         let (tx, rx) = mpsc::channel(2);
         let (resume_worker_tx, resume_worker_rx) = std::sync::mpsc::channel();
         let (commit_signal, resume_worker_after_first_frame) =
-            match (trace.contract.as_ref(), first_read.is_some()) {
+            match (trace.owner.contract(), first_read.is_some()) {
                 (Some(contract), true) => (
                     Some(contracts::transport::CommitSignal::new(
                         Arc::clone(contract),
@@ -1198,7 +1159,7 @@ impl Body for S3HyperBody {
                 let message = match Pin::new(&mut streaming.rx).poll_recv(cx) {
                     Poll::Ready(None) => {
                         let _ = observability::event_in_context(
-                            &this.lifetime.meta.context,
+                            &this.lifetime.owner.meta().context,
                             TRACE_TARGET,
                             "response_worker_terminated",
                             Some(format_args!("terminal_outcome=missing")),
@@ -1227,8 +1188,9 @@ impl Body for S3HyperBody {
                         streaming.terminal = true;
                         // Hyper can poll the body on a different thread from
                         // the dispatcher. Scope both abort events to this GET.
-                        let _trace =
-                            observability::AttachedTrace::new(this.lifetime.meta.context.clone());
+                        let _trace = observability::AttachedTrace::new(
+                            this.lifetime.owner.meta().context.clone(),
+                        );
                         let err = if let Some(signal) = this.commit_signal.as_ref() {
                             let mapped = contracts::abort_response(
                                 signal,
@@ -1238,11 +1200,7 @@ impl Body for S3HyperBody {
                             if let Some(trace) = this.trace.as_mut() {
                                 trace.emit_error_diagnostic(mapped.diagnostic());
                             }
-                            *this
-                                .lifetime
-                                .mapped_failure
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) = Some(mapped);
+                            this.lifetime.abort.get_or_init(|| mapped);
                             ServerError::InternalError {
                                 reason: "outgoing response aborted".to_string(),
                             }
@@ -1306,7 +1264,7 @@ impl Drop for S3HyperBody {
         };
         #[cfg(test)]
         contracts::testing::completed(
-            trace.meta.wire_ids.host_id(),
+            trace.owner.meta().wire_ids.host_id(),
             contracts::testing::CompletionObservation::BodyDrop {
                 status: trace.status_code,
                 suppressed_head: self.lifetime.is_head_suppressed(),
@@ -1331,26 +1289,42 @@ impl Drop for S3HyperBody {
 }
 
 impl HttpFrontend {
-    /// Handle a parsed S3 request: authenticate, dispatch, and return the response.
-    ///
-    /// The caller (serve layer) is responsible for parsing the HTTP request into
-    /// an `S3Request` and converting the `S3Response` back to an HTTP response.
+    /// Dispatch a standalone S3 request with a fresh identity.
     #[must_use]
-    pub fn handle_s3_request(&self, s3req: &S3Request, wire_ids: &WireResponseIds) -> S3Response {
-        self.handle_service_request(EndpointKind::S3Only, s3req, wire_ids)
+    pub fn handle_s3_request(&self, request: S3Request) -> DispatchedResponse {
+        self.handle_service_request(ServiceRequest::direct(request, self.host_id.clone()))
     }
 
-    /// Handle a request on a listener-selected endpoint kind. The endpoint is
-    /// trusted server configuration and is never derived from request
-    /// authority text.
+    /// Dispatch the request from the listener. Neither the parsed request nor
+    /// its identity can be supplied independently by the worker.
+    ///
+    /// ```compile_fail,E0061
+    /// use server_http::http::{HttpFrontend, request::ServiceRequest};
+    /// fn dispatch(frontend: &HttpFrontend, first: ServiceRequest, second: ServiceRequest) {
+    ///     frontend.handle_service_request(second, first.trace());
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use server_http::http::{HttpFrontend, request::S3Request};
+    /// fn dispatch(frontend: &HttpFrontend, unbound: S3Request) {
+    ///     frontend.handle_service_request(unbound);
+    /// }
+    /// ```
     #[must_use]
-    pub(crate) fn handle_service_request(
-        &self,
-        endpoint: EndpointKind,
-        s3req: &S3Request,
-        wire_ids: &WireResponseIds,
-    ) -> S3Response {
-        let query = observability::query_summary(s3req.query_string());
+    pub fn handle_service_request(&self, request: ServiceRequest) -> DispatchedResponse {
+        let context = request.context();
+        let _trace = observability::AttachedTrace::new(context.context.clone());
+        let s3req = request.request();
+        let endpoint = request.endpoint();
+        if endpoint == EndpointKind::StsOnly {
+            return DispatchedResponse::legacy(
+                self.handle_sts_request(s3req, &context.wire_ids),
+                context,
+            );
+        }
+        let wire_ids = &context.wire_ids;
+        let query = context.query;
         observability::trace_scope!(
             TRACE_TARGET,
             "HttpFrontend::handle_s3_request",
@@ -1385,38 +1359,52 @@ impl HttpFrontend {
                         err,
                         s3req.path(),
                         s3req.http_admission.clone(),
-                        wire_ids,
+                        context,
                     );
                 }
                 Err(ServiceRouteError::S3Control(S3ControlRouteError::InvalidUri { uri })) => {
-                    return S3Response::s3_control_invalid_uri(&uri, wire_ids);
+                    return DispatchedResponse::legacy(
+                        S3Response::s3_control_invalid_uri(&uri, wire_ids),
+                        context,
+                    );
                 }
                 Err(ServiceRouteError::S3Control(S3ControlRouteError::EmptyBadRequest)) => {
-                    return S3Response::outer_empty_bad_request();
+                    return DispatchedResponse::legacy(
+                        S3Response::outer_empty_bad_request(),
+                        context,
+                    );
                 }
                 Err(ServiceRouteError::S3Control(S3ControlRouteError::FrontendBadRequest)) => {
-                    return S3Response::s3_control_frontend_bad_request(wire_ids);
+                    return DispatchedResponse::legacy(
+                        S3Response::s3_control_frontend_bad_request(wire_ids),
+                        context,
+                    );
                 }
             }
         };
 
-        if let ServiceOperation::S3(ref routed) = operation {
-            if let Some(contract) = contracts::Contract::selected(routed, s3req, false, wire_ids) {
-                if let Some(receipt) = s3req.dispatch_receipt.as_ref() {
-                    receipt.selected(&contract);
+        let operation = match operation {
+            ServiceOperation::S3(routed) => {
+                match contracts::handle_buffered(self, &request, routed) {
+                    Ok(response) => return response,
+                    Err(legacy) => ServiceOperation::S3(legacy),
                 }
-                #[cfg(test)]
-                contracts::testing::before_request_worker(
-                    &self.host_id,
-                    contracts::testing::RequestWorkerPoint::BufferedDispatch,
-                );
-                let ServiceOperation::S3(routed) = operation else {
-                    unreachable!()
-                };
-                return contracts::handle_buffered(self, s3req, routed, contract);
             }
-        }
+            other => other,
+        };
 
+        DispatchedResponse::legacy(
+            self.handle_legacy_service_request(s3req, operation, wire_ids),
+            context,
+        )
+    }
+
+    fn handle_legacy_service_request(
+        &self,
+        s3req: &S3Request,
+        operation: ServiceOperation,
+        wire_ids: &WireResponseIds,
+    ) -> S3Response {
         // OPTIONS (preflight CORS) bypasses authentication.
         if let ServiceOperation::S3(S3Operation::OptionsRequest { ref bucket, .. }) = operation {
             let storage_route_admission = match self.coordinator.admit_storage_route_for_request() {
@@ -1746,7 +1734,7 @@ impl HttpFrontend {
         bucket: &BucketName,
         origin: &str,
         method: &str,
-    ) -> Vec<(String, String)> {
+    ) -> crate::cors::ActualCorsHeaders {
         #[cfg(test)]
         self.actual_cors_metadata_lookup_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1755,17 +1743,17 @@ impl HttpFrontend {
             .load_bucket_cors_config(storage_route_admission, bucket)
         {
             Ok(Some(xml)) => xml,
-            _ => return Vec::new(),
+            _ => return crate::cors::ActualCorsHeaders::default(),
         };
         let config = match crate::http::xml::parse_cors_config_xml(cors_config_xml.as_bytes()) {
             Ok(c) => c,
-            Err(_) => return Vec::new(),
+            Err(_) => return crate::cors::ActualCorsHeaders::default(),
         };
 
         if let Some(m) = crate::cors::find_matching_rule(&config, origin, method, &[]) {
             crate::cors::actual_response_headers(m.rule, origin, m.matched_origin)
         } else {
-            Vec::new()
+            crate::cors::ActualCorsHeaders::default()
         }
     }
 
@@ -1783,7 +1771,10 @@ impl HttpFrontend {
         origin: &str,
         method: &str,
     ) {
-        for (k, v) in self.actual_cors_headers(storage_route_admission, bucket, origin, method) {
+        for (k, v) in self
+            .actual_cors_headers(storage_route_admission, bucket, origin, method)
+            .into_headers()
+        {
             resp.headers.push((k, v));
         }
     }
@@ -4748,7 +4739,6 @@ impl HttpFrontend {
         resp: &mut S3Response,
         trailer_checksums: &[(String, String)],
     ) {
-        resp.contract = Some(Arc::clone(&ctx.contract));
         for (name, value) in &ctx.checksum.response_headers.0 {
             if let Some((_, tv)) = trailer_checksums.iter().find(|(k, _)| k == name) {
                 resp.headers.push((name.clone(), tv.clone()));
@@ -4777,7 +4767,7 @@ impl HttpFrontend {
     #[cfg(test)]
     fn prepare_streaming_put(
         &self,
-        req: &S3Request,
+        req: S3Request,
         bucket: &str,
         key: &str,
         uses_aws_chunked_transport: bool,
@@ -4789,14 +4779,9 @@ impl HttpFrontend {
             bucket,
             key
         );
-        let operation = S3Operation::PutObject {
-            bucket: parse_bucket_name(bucket)?,
-            key: key.to_string(),
-        };
-        let ids = WireResponseIds::new(current_trace_context().request_id(), self.host_id.clone());
-        let contract =
-            contracts::Contract::selected(&operation, req, true, &ids).expect("ordinary PUT");
-        contracts::prepare_streaming(self, req, bucket, key, uses_aws_chunked_transport, contract)
+        let request = ServiceRequest::direct(req, self.host_id.clone());
+        contracts::StreamingPutRequest::new(request, parse_bucket_name(bucket)?, key.to_string())
+            .prepare(self, uses_aws_chunked_transport)
             .map_err(contracts::Failure::into_error)
     }
 
@@ -5527,312 +5512,20 @@ fn percent_encode_location_key(value: &str) -> String {
     out
 }
 
-/// Convert an `S3Response` into a hyper-compatible HTTP response.
-#[must_use]
-pub(crate) fn s3_response_to_hyper(
-    resp: S3Response,
+#[cfg(test)]
+fn raw_response_to_hyper(
+    response: S3Response,
     admission: Option<HttpRequestAdmission>,
     stream_read_chunk_size: usize,
-    failure_diagnostics: ResponseFailureDiagnostics,
-    trace_meta: ResponseTraceMeta,
+    diagnostics: ResponseFailureDiagnostics,
+    context: ResponseTraceMeta,
 ) -> http::Response<S3HyperBody> {
-    #[cfg(any(test, debug_assertions))]
-    fn fail_on_500_diagnostic(message: String, diagnostics: ResponseFailureDiagnostics) {
-        if diagnostics.abort_on_500 {
-            use std::io::Write as _;
-
-            static ABORT_DIAGNOSTIC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = ABORT_DIAGNOSTIC_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut stderr = std::io::stderr().lock();
-            let _ = writeln!(stderr, "{message}");
-            let _ = stderr.flush();
-            drop(stderr);
-            if should_dump_panic_on_500_flight_recorder() {
-                observability::dump_flight_recorder_to_stderr("abort-on-500");
-            }
-            std::process::abort();
-        }
-        if diagnostics.panic_on_500 {
-            if should_dump_panic_on_500_flight_recorder() {
-                observability::dump_flight_recorder_to_stderr("panic-on-500");
-            }
-            panic!("{message}");
-        }
-    }
-
-    fn internal_error_response(
-        error: contracts::ConversionFailure,
-        admission: Option<HttpRequestAdmission>,
-        _failure_diagnostics: ResponseFailureDiagnostics,
-        trace_meta: ResponseTraceMeta,
-        prior: S3Response,
-    ) -> http::Response<S3HyperBody> {
-        #[cfg(any(test, debug_assertions))]
-        let diagnostic_message = format!(
-            "HTTP response conversion produced InternalError for {} {} (has_query={}): {error}",
-            trace_meta.method,
-            trace_meta.path,
-            trace_meta.query.has_query()
-        );
-        let wire_ids = trace_meta.wire_ids.clone();
-        let replacement = contracts::conversion_failed(prior, error, &wire_ids);
-        let mut trace =
-            ResponseBodyTrace::new(trace_meta, 500, replacement.body.len() as u64, true);
-        trace.contract = replacement.contract;
-        trace.mapped_failure = replacement.mapped_failure;
-        trace.emit_error_diagnostic(
-            replacement
-                .error_diagnostic
-                .as_ref()
-                .expect("mapped conversion diagnostic"),
-        );
-        #[cfg(any(test, debug_assertions))]
-        if _failure_diagnostics.panic_on_500 || _failure_diagnostics.abort_on_500 {
-            fail_on_500_diagnostic(diagnostic_message, _failure_diagnostics);
-        }
-        let mut response =
-            http::Response::new(S3HyperBody::buffered(replacement.body, admission, trace));
-        *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
-        response.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/xml"),
-        );
-        response.headers_mut().insert(
-            http::header::SERVER,
-            http::HeaderValue::from_static(AWS_SERVER_HEADER_VALUE),
-        );
-        response.headers_mut().insert(
-            http::header::HeaderName::from_static("x-amz-request-id"),
-            http::header::HeaderValue::from_str(wire_ids.request_id())
-                .expect("request id is a valid header value"),
-        );
-        response.headers_mut().insert(
-            http::header::HeaderName::from_static("x-amz-id-2"),
-            http::header::HeaderValue::from_str(wire_ids.host_id())
-                .expect("host id is a valid header value"),
-        );
-        for (name, value) in replacement.headers {
-            response.headers_mut().insert(
-                http::header::HeaderName::from_bytes(name.as_bytes())
-                    .expect("mapper validated conversion enrichment name"),
-                http::header::HeaderValue::from_str(&value)
-                    .expect("mapper validated conversion enrichment value"),
-            );
-        }
-        response
-    }
-
-    let outgoing_streaming = resp.stream.is_some()
-        || resp
-            .mapped_failure
-            .as_ref()
-            .is_some_and(|mapped| mapped.is_xml());
-    let body_len = if resp.stream.is_some() {
-        resp.headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
-            .and_then(|(_, value)| value.parse::<u64>().ok())
-            .unwrap_or(0)
-    } else {
-        resp.body.len() as u64
-    };
-    #[cfg(any(test, debug_assertions))]
-    if (failure_diagnostics.panic_on_500 || failure_diagnostics.abort_on_500)
-        && resp.status_code == 500
-    {
-        let body = String::from_utf8_lossy(&resp.body);
-        let diagnostic_suffix = resp
-            .error_diagnostic
-            .as_ref()
-            .map(|diagnostic| {
-                format!(
-                    " cause_label={} cause_chain={}",
-                    diagnostic.cause_label, diagnostic.cause_chain
-                )
-            })
-            .unwrap_or_default();
-        if let Some(diagnostic) = resp.error_diagnostic.as_ref() {
-            let summary = observability::RequestSummary {
-                method: &trace_meta.method,
-                path: &trace_meta.path,
-                query: trace_meta.query,
-                status_code: resp.status_code,
-                streaming: outgoing_streaming,
-                body_len,
-                bytes_sent: 0,
-                lifetime_us: trace_meta.started_at.elapsed().as_micros(),
-            };
-            let _ = observability::emit_request_error(
-                &trace_meta.context,
-                TRACE_TARGET,
-                summary,
-                "response_body",
-                diagnostic.error_code,
-                diagnostic.cause_label,
-            );
-            let _ = observability::emit_http_500_cause_chain(
-                &trace_meta.context,
-                TRACE_TARGET,
-                summary,
-                diagnostic.cause_label,
-                &diagnostic.cause_chain,
-            );
-        }
-        fail_on_500_diagnostic(
-            format!(
-                "server produced HTTP 500 response for {} {} (has_query={}){}: {body}",
-                trace_meta.method,
-                trace_meta.path,
-                trace_meta.query.has_query(),
-                diagnostic_suffix
-            ),
-            failure_diagnostics,
-        );
-    }
-    let status = match http::StatusCode::from_u16(resp.status_code) {
-        Ok(status) => status,
-        Err(err) => {
-            return internal_error_response(
-                contracts::ConversionFailure::Status {
-                    _status: resp.status_code,
-                    source: err,
-                },
-                admission,
-                failure_diagnostics,
-                trace_meta,
-                resp,
-            )
-        }
-    };
-    let mut has_request_id_header = false;
-    let mut has_host_id_header = false;
-    let mut has_server_header = false;
-    let mut validated_headers = Vec::with_capacity(resp.headers.len() + 2);
-    for (name, value) in &resp.headers {
-        let parsed_name = match http::header::HeaderName::from_bytes(name.as_bytes()) {
-            Ok(name) => name,
-            Err(err) => {
-                return internal_error_response(
-                    contracts::ConversionFailure::HeaderName {
-                        _name: name.clone(),
-                        source: err,
-                    },
-                    admission,
-                    failure_diagnostics,
-                    trace_meta,
-                    resp,
-                )
-            }
-        };
-        let parsed_value = match http::header::HeaderValue::from_str(value) {
-            Ok(value) => value,
-            Err(err) => {
-                return internal_error_response(
-                    contracts::ConversionFailure::HeaderValue {
-                        _name: name.clone(),
-                        source: err,
-                    },
-                    admission,
-                    failure_diagnostics,
-                    trace_meta,
-                    resp,
-                )
-            }
-        };
-        if parsed_name == http::header::HeaderName::from_static("x-amz-request-id") {
-            has_request_id_header = true;
-        }
-        if parsed_name == http::header::HeaderName::from_static("x-amz-id-2") {
-            has_host_id_header = true;
-        }
-        if parsed_name == http::header::SERVER {
-            has_server_header = true;
-        }
-        validated_headers.push((parsed_name, parsed_value));
-    }
-    // Parse actual conversion failures first, then enforce the mapper's sealed
-    // operation/stage/document binding before any bytes can reach Hyper.
-    let binding_error = resp
-        .mapped_failure
-        .as_ref()
-        .and_then(|mapped| mapped.validate_response(&resp, &trace_meta.wire_ids).err());
-    if let Some(reason) = binding_error {
-        return internal_error_response(
-            contracts::ConversionFailure::Binding { reason },
-            admission,
-            failure_diagnostics,
-            trace_meta,
-            resp,
-        );
-    }
-    if resp.include_wire_ids && !has_request_id_header {
-        validated_headers.push((
-            http::header::HeaderName::from_static("x-amz-request-id"),
-            http::header::HeaderValue::from_str(trace_meta.wire_ids.request_id())
-                .expect("request id is a valid header value"),
-        ));
-    }
-    if resp.include_wire_ids && !has_host_id_header {
-        validated_headers.push((
-            http::header::HeaderName::from_static("x-amz-id-2"),
-            http::header::HeaderValue::from_str(trace_meta.wire_ids.host_id())
-                .expect("host id is a valid header value"),
-        ));
-    }
-    if !has_server_header {
-        validated_headers.push((
-            http::header::SERVER,
-            http::header::HeaderValue::from_static(AWS_SERVER_HEADER_VALUE),
-        ));
-    }
-    let first_read = if resp.stream.is_some() {
-        if let Some(contract) = resp
-            .contract
-            .as_ref()
-            .filter(|contract| contract.has_outgoing_body(resp.status_code))
-        {
-            match contract.take_first_read() {
-                Ok(first) => Some(first),
-                Err(reason) => {
-                    return internal_error_response(
-                        contracts::ConversionFailure::ReadStart { _reason: reason },
-                        admission,
-                        failure_diagnostics,
-                        trace_meta,
-                        resp,
-                    )
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mut trace =
-        ResponseBodyTrace::new(trace_meta, resp.status_code, body_len, outgoing_streaming);
-    trace.contract = resp.contract.clone();
-    trace.mapped_failure = resp.mapped_failure.clone();
-    let error_diagnostic = resp.error_diagnostic.clone();
-    let mut body = match resp.stream {
-        Some(stream) => {
-            S3HyperBody::streaming(stream, admission, stream_read_chunk_size, trace, first_read)
-        }
-        None => S3HyperBody::buffered(resp.body, admission, trace),
-    };
-    if let Some(diagnostic) = &error_diagnostic {
-        if let Some(trace) = body.trace.as_mut() {
-            trace.emit_error_diagnostic(diagnostic);
-        }
-    }
-    let mut response = http::Response::new(body);
-    *response.status_mut() = status;
-    for (name, value) in validated_headers {
-        response.headers_mut().insert(name, value);
-    }
-    response
+    s3_response_to_hyper(
+        DispatchedResponse::legacy(response, &context),
+        admission,
+        stream_read_chunk_size,
+        diagnostics,
+    )
 }
 
 fn parse_max_keys<S: AsRef<str>>(raw: Option<S>) -> Result<u32, ServerError> {

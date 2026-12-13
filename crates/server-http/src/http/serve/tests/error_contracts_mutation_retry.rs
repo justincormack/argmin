@@ -26,8 +26,7 @@ async fn scoped_direct_put_same_etag_mutation_survives_later_retry_work_exits() 
                 let winner_bytes = b"same content, distinct committed generations";
                 let put_winner = || {
                     let request = contract_buffered_put(path, winner_bytes, false);
-                    frontend
-                        .handle_s3_request(&request, &WireResponseIds::new("winner", host.as_str()))
+                    frontend.handle_s3_request(request)
                 };
                 let seed = put_winner();
                 assert_eq!(seed.status_code, 200);
@@ -90,11 +89,9 @@ async fn scoped_direct_put_same_etag_mutation_survives_later_retry_work_exits() 
                     b"contender must remain unpublished",
                     &conditions,
                 );
-                let trace = crate::http::new_request_trace_context();
-                let ids = WireResponseIds::new(trace.request_id(), host.as_str());
                 let worker_frontend = Arc::clone(&frontend);
                 let worker = tokio::task::spawn_blocking(move || {
-                    worker_frontend.handle_s3_request(&request, &ids)
+                    worker_frontend.handle_s3_request(request)
                 });
                 entered_rx
                     .recv_timeout(Duration::from_secs(30))
@@ -210,7 +207,7 @@ async fn scoped_direct_put_same_etag_mutation_survives_later_retry_work_exits() 
                 if !matches!(point, Point::LoopCheck) {
                     assert!(diagnostic.contains(">retry_observation>"));
                 }
-                let response = contract_collect_buffered_put(response, trace, &host).await;
+                let response = contract_collect_buffered_put(response).await;
                 if conditional && observed_mutation {
                     assert_eq!(event.identity, "ConditionalConflict");
                     assert_eq!(response.status, 409);

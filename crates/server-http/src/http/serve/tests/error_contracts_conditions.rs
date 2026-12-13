@@ -10,7 +10,7 @@ fn contract_signed_get(addr: &str, extra: &[(&str, &str)]) -> String {
     format!("GET /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{extra}Connection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256)
 }
 
-fn contract_buffered_failed_get(frontend: &HttpFrontend, host_id: &str) -> S3Response {
+fn contract_buffered_failed_get(frontend: &HttpFrontend) -> DispatchedResponse {
     let signed = sign_headers(
         "GET",
         "/contract-bucket/key",
@@ -29,10 +29,7 @@ fn contract_buffered_failed_get(frontend: &HttpFrontend, host_id: &str) -> S3Res
             ("if-match", "\"wrong-etag\""),
         ],
     );
-    frontend.handle_s3_request(
-        &request,
-        &WireResponseIds::new("buffered-condition-request", host_id),
-    )
+    frontend.handle_s3_request(request)
 }
 
 fn assert_contract_opaque_invariant(response: &ContractWireResponse, host_id: &str) {
@@ -250,7 +247,7 @@ async fn scoped_evaluation_from_another_request_cannot_borrow_current_dispatcher
         let _ = tx.send(observation);
     });
     observer.use_production_policy();
-    let first = contract_buffered_failed_get(&frontend, HOST_ID);
+    let first = contract_buffered_failed_get(&frontend);
     assert_eq!(first.status_code, 412);
     let first_observation = rx.try_recv().unwrap();
     assert!(first_observation.evaluation_matches);
@@ -294,7 +291,7 @@ fn scoped_unproven_condition_is_a_diagnostic_programming_failure_in_debug() {
         condition: "If-Match",
     }));
     let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        contract_buffered_failed_get(&frontend, HOST_ID)
+        contract_buffered_failed_get(&frontend)
     })) {
         Err(failure) => failure,
         Ok(_) => panic!("unproven conditional source must not render a 412"),

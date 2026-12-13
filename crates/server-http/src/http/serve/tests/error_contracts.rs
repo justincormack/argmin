@@ -192,12 +192,10 @@ async fn scoped_buffered_credential_region_keeps_authentication_owner_and_source
             0,
         )
         .unwrap();
-        let trace = crate::http::new_request_trace_context();
-        let ids = WireResponseIds::new(trace.request_id(), HOST_ID);
-        let response = frontend.handle_s3_request(&request, &ids);
+        let response = frontend.handle_s3_request(request);
         let observation = response
-            .mapped_failure
-            .as_ref()
+            .owner()
+            .mapped_failure()
             .expect("sealed mapping")
             .test_observation();
         assert_eq!(observation.profile, expected_profile);
@@ -210,7 +208,6 @@ async fn scoped_buffered_credential_region_keeps_authentication_owner_and_source
             None,
             8192,
             crate::http::ResponseFailureDiagnostics::new(false, false),
-            crate::http::ResponseTraceMeta::new(trace, Arc::from(HOST_ID), method, path, ""),
         );
         assert!(
             observation.source.strong_count() > 0,

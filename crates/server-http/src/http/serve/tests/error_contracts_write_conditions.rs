@@ -59,21 +59,12 @@ async fn scoped_put_evaluated_conditions_preserve_412_and_missing_if_match_404_i
                     0,
                 )
                 .unwrap();
-                let trace = crate::http::new_request_trace_context();
-                let ids = WireResponseIds::new(trace.request_id(), host.as_str());
-                let response = frontend.handle_s3_request(&request, &ids);
+                let response = frontend.handle_s3_request(request);
                 let response = crate::http::s3_response_to_hyper(
                     response,
                     None,
                     4,
                     crate::http::ResponseFailureDiagnostics::new(false, false),
-                    crate::http::ResponseTraceMeta::new(
-                        trace,
-                        Arc::from(host.as_str()),
-                        "PUT",
-                        path,
-                        "",
-                    ),
                 );
                 let (parts, body) = response.into_parts();
                 let body = http_body_util::BodyExt::collect(body)

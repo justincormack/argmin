@@ -97,14 +97,7 @@ async fn scoped_put_uncertain_and_recovery_owned_work_keeps_exact_command_and_re
                     ))
                 } else {
                     let request = contract_buffered_put(path, &payload, conditional);
-                    let trace = crate::http::new_request_trace_context();
-                    let ids = WireResponseIds::new(trace.request_id(), host.as_str());
-                    contract_collect_buffered_put(
-                        frontend.handle_s3_request(&request, &ids),
-                        trace,
-                        &host,
-                    )
-                    .await
+                    contract_collect_buffered_put(frontend.handle_s3_request(request)).await
                 };
                 assert_eq!(response.status, 500);
                 let request_id = response.assert_xml_headers(&host, None);
@@ -181,17 +174,16 @@ fn stale_put_observation_cannot_settle_a_later_put_to_the_same_key() {
     let cluster = &frontend.test_storage_cluster;
     let bucket = storage::BucketName::try_from("contract-bucket".to_string()).unwrap();
     let key = storage::ObjectKey::try_from("key".to_string()).unwrap();
-    let put = |request_id, payload: &[u8]| {
+    let put = |payload: &[u8]| {
         let request = contract_buffered_put("/contract-bucket/key", payload, false);
-        let ids = WireResponseIds::new(request_id, "host-id");
-        assert_eq!(frontend.handle_s3_request(&request, &ids).status_code, 200);
+        assert_eq!(frontend.handle_s3_request(request).status_code, 200);
     };
 
     let stale =
         storage::test_support::observe_pending_put_recovery(cluster, bucket.clone(), key.clone());
-    put("first", b"first");
+    put(b"first");
     let current = storage::test_support::hold_direct_put_terminal_cleanup(cluster, bucket, key);
-    put("second", b"second");
+    put(b"second");
     let rejection = stale.settle().expect_err("stale receipt entered recovery");
     assert!(
         matches!(

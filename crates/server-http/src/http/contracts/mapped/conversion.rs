@@ -21,9 +21,6 @@ pub(in crate::http) enum ConversionFailure {
     ReadStart {
         _reason: &'static str,
     },
-    Binding {
-        reason: &'static str,
-    },
 }
 impl ConversionFailure {
     fn label(&self) -> &'static str {
@@ -32,7 +29,6 @@ impl ConversionFailure {
             Self::HeaderName { .. } => "invalid_response_header_name",
             Self::HeaderValue { .. } => "invalid_response_header_value",
             Self::ReadStart { .. } => "invalid_response_read_start",
-            Self::Binding { reason } => reason,
         }
     }
 }
@@ -54,7 +50,7 @@ impl std::error::Error for ConversionFailure {
             Self::Status { source, .. } => Some(source),
             Self::HeaderName { source, .. } => Some(source),
             Self::HeaderValue { source, .. } => Some(source),
-            Self::ReadStart { .. } | Self::Binding { .. } => None,
+            Self::ReadStart { .. } => None,
         }
     }
 }
@@ -66,18 +62,17 @@ pub(super) struct ConversionContext {
     _prior: Option<Arc<MappedFailure>>,
 }
 
-pub(in crate::http::contracts) fn failed(
-    mut response: S3Response,
+pub(super) fn failed(
+    owner: ResponseOwner,
+    headers: Vec<(String, String)>,
     error: ConversionFailure,
-    wire_ids: &WireResponseIds,
-) -> S3Response {
-    let prior = response.mapped_failure.take();
-    // A malformed public carrier cannot replace the sealed original context.
-    let contract = prior
-        .as_ref()
-        .map(|prior| Arc::clone(&prior.contract))
-        .or_else(|| response.contract.take())
-        .unwrap_or_else(|| Contract::protocol(wire_ids));
+) -> DispatchedResponse {
+    let (contract, prior) = match owner {
+        ResponseOwner::Legacy(context) => (Contract::protocol(&context), None),
+        ResponseOwner::Success(contract) => (contract, None),
+        ResponseOwner::Failure(failure) => (Arc::clone(&failure.contract), Some(failure)),
+    };
+    let wire_ids = &contract.context.wire_ids;
     let source = Arc::new(error);
     let mut cause_chain = format!("response_conversion>{}", source.label());
     if let Some(prior) = prior.as_ref() {
@@ -93,19 +88,6 @@ pub(in crate::http::contracts) fn failed(
     let internal = Arc::new(ServerError::InternalError {
         reason: "HTTP response conversion failed".to_string(),
     });
-    let identity = if let ConversionFailure::Binding { reason } = source.as_ref() {
-        invariant(
-            &Authority {
-                contract: Arc::clone(&contract),
-                stage: Stage::ResponseConversion,
-            },
-            &internal,
-            policy_for(wire_ids),
-            reason,
-        )
-    } else {
-        Identity::ConversionInternal
-    };
     let mut replacement = S3Response::error_with_ids(&internal, &contract.resource, wire_ids);
     replacement.body = replacement
         .stream
@@ -114,13 +96,15 @@ pub(in crate::http::contracts) fn failed(
         .take_buffered_bytes()
         .expect("conversion document is infallible serialized data");
     replacement.stream = None;
-    // Only admitted CORS enrichment survives replacement. Validate it here so
+    // Keep CORS and transport closure on replacement. Validate it here so
     // the final conversion cannot recursively fail on an invalid enrichment.
     replacement
         .headers
-        .extend(response.headers.drain(..).filter(|(name, value)| {
+        .extend(headers.into_iter().filter(|(name, value)| {
             let lower = name.to_ascii_lowercase();
-            (lower.starts_with("access-control-") || lower == "vary")
+            (lower.starts_with("access-control-")
+                || lower == "vary"
+                || (lower == "connection" && value.eq_ignore_ascii_case("close")))
                 && http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
                 && http::header::HeaderValue::from_str(value).is_ok()
         }));
@@ -128,7 +112,6 @@ pub(in crate::http::contracts) fn failed(
     replacement.include_wire_ids = true;
     let mapped = Arc::new(MappedFailure {
         source: internal,
-        payload: PayloadBinding::Buffered(ResponseShape::capture(&replacement)),
         _worker_panic: None,
         _conversion: Some(ConversionContext {
             _source: source,
@@ -139,16 +122,13 @@ pub(in crate::http::contracts) fn failed(
         #[cfg(test)]
         _release: super::super::testing::take_mapped_release(wire_ids.host_id()),
         stage: Stage::ResponseConversion,
-        identity,
+        identity: Identity::ConversionInternal,
         channel: Channel::OrdinaryXml,
-        wire_ids: wire_ids.clone(),
         diagnostic,
         contract: Arc::clone(&contract),
     });
-    replacement.contract = Some(contract);
-    replacement.mapped_failure = Some(Arc::clone(&mapped));
     #[cfg(test)]
     super::super::testing::mapped_created(wire_ids.host_id(), mapped.test_observation());
     mapped.observe("conversion_failed");
-    replacement
+    DispatchedResponse::mapped(replacement, mapped)
 }

@@ -163,21 +163,12 @@ async fn source_and_admission_outlive_hyper_body(cancel: bool) {
                 )
                 .unwrap()
                 .with_http_admission(admission.clone());
-                let trace = crate::http::new_request_trace_context();
-                let ids = crate::http::WireResponseIds::new(trace.request_id(), host);
-                let response = frontend.handle_s3_request(&request, &ids);
+                let response = frontend.handle_s3_request(request);
                 let response = crate::http::s3_response_to_hyper(
                     response,
                     Some(admission),
                     8192,
                     crate::http::ResponseFailureDiagnostics::new(false, false),
-                    crate::http::ResponseTraceMeta::new(
-                        trace,
-                        Arc::from(host),
-                        "GET",
-                        "/missing/key",
-                        "",
-                    ),
                 );
                 slot.attach_response(response.body());
                 let dropped = dropped_tx.lock().unwrap().take();

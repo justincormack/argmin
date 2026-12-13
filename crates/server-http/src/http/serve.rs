@@ -26,15 +26,15 @@ use tokio_rustls::TlsAcceptor;
 #[cfg(any(test, feature = "local-debug-endpoints"))]
 use super::request::percent_decode_strict;
 use super::request::{
-    parse_upload_part_query_raw, S3Request, TlsProtocolVersion, TransportSecurity,
-    MAX_BUFFERED_CONTROL_BODY_SIZE,
+    parse_upload_part_query_raw, RequestIntake, S3Request, ServiceRequest, TlsProtocolVersion,
+    TransportSecurity, MAX_BUFFERED_CONTROL_BODY_SIZE,
 };
 use super::response::{S3Response, WireResponseIds};
 use super::router::{
     route, route_service, EndpointKind, S3ControlOperation, S3Operation, ServiceOperation,
     ServiceRouteError,
 };
-use super::s3_response_to_hyper;
+use super::{s3_response_to_hyper, DispatchedResponse};
 use super::{HttpFrontend, HttpRequestAdmission, S3HyperBody};
 use crate::coordinator::MAX_OBJECT_SIZE;
 use crate::error::ServerError;
@@ -880,32 +880,35 @@ async fn handle(
     tls_version: Option<TlsProtocolVersion>,
     source_ip: Option<IpAddr>,
 ) -> Result<http::Response<S3HyperBody>, Infallible> {
-    let trace = crate::http::new_request_trace_context();
-    let _trace = observability::AttachedTrace::new(trace.clone());
-    let method = req.method().to_string();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or("").to_string();
-    let request_epoch_seconds = storage::clock::current_time_millis() / 1_000;
-    let response_trace = crate::http::ResponseTraceMeta::new(
-        trace.clone(),
+    let (parts, body) = req.into_parts();
+    let intake = RequestIntake::new(
+        parts,
         state.host_id.clone(),
-        &method,
-        &path,
-        &query,
+        state.endpoint_kind,
+        transport_security,
+        tls_version,
+        source_ip,
+        storage::clock::current_time_millis() / 1_000,
     );
+    let parts = intake.parts();
+    let response_trace = intake.context().clone();
+    let trace = &response_trace.context;
+    let _trace = observability::AttachedTrace::new(trace.clone());
     let wire_ids = &response_trace.wire_ids;
+    let method = response_trace.method.as_str();
+    let path = response_trace.path.as_str();
     #[cfg(feature = "deep-tracing")]
-    let query_summary = observability::query_summary(&query);
+    let query_summary = response_trace.query;
     #[cfg(feature = "deep-tracing")]
-    let range_suffix = req
-        .headers()
+    let range_suffix = parts
+        .headers
         .get(http::header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(|value| format!(" raw_range={}", observability::escaped(value)))
         .unwrap_or_default();
     #[cfg(feature = "deep-tracing")]
     let _ = observability::event_in_context(
-        &trace,
+        trace,
         TRACE_TARGET,
         "request_start",
         Some(format_args!(
@@ -919,7 +922,6 @@ async fn handle(
         )),
     );
 
-    let (parts, body) = req.into_parts();
     let mut body = TrackedIncoming::new(body);
 
     #[cfg(any(test, feature = "local-debug-endpoints"))]
@@ -927,20 +929,19 @@ async fn handle(
         if let Some(resp) = local_debug_response(&state, &parts.method, parts.uri.path()) {
             return Ok(response_to_hyper_with_request_body(
                 &state,
-                resp,
+                DispatchedResponse::legacy(resp, &response_trace),
                 body,
                 None,
-                response_trace,
             ));
         }
     }
 
     let _ = observability::emit_request_start(
-        &trace,
+        trace,
         TRACE_TARGET,
         observability::RequestStartSummary {
-            method: &method,
-            path: &path,
+            method,
+            path,
             query: response_trace.query,
         },
     );
@@ -984,13 +985,9 @@ async fn handle(
                     timeout_us: state.config.request_wait_timeout.as_micros(),
                 },
             );
-            let resp = super::contracts::admission_rejected(failure, wire_ids);
+            let resp = super::contracts::admission_rejected(failure, &response_trace);
             return Ok(response_to_hyper_with_request_body(
-                &state,
-                resp,
-                body,
-                None,
-                response_trace,
+                &state, resp, body, None,
             ));
         }
     };
@@ -1000,7 +997,7 @@ async fn handle(
     let request_admission = HttpRequestAdmission::new(req_permit);
 
     // Check if this request should use the streaming write path.
-    let streaming_op = match is_streaming_write_for_endpoint(state.endpoint_kind, &parts) {
+    let streaming_op = match is_streaming_write_for_endpoint(state.endpoint_kind, parts) {
         Ok(op) => op,
         Err(failure) => {
             // Routing has rejected a request whose body has not been
@@ -1015,30 +1012,21 @@ async fn handle(
                         err,
                         "",
                         Some(request_admission.clone()),
-                        wire_ids,
+                        &response_trace,
                     ),
-                    StreamingEntryFailure::Legacy(err) => {
-                        S3Response::error_with_ids(&err, "", wire_ids)
-                    }
+                    StreamingEntryFailure::Legacy(err) => DispatchedResponse::legacy(
+                        S3Response::error_with_ids(&err, "", wire_ids),
+                        &response_trace,
+                    ),
                 },
                 body,
                 Some(request_admission),
-                response_trace,
             ));
         }
     };
     if let Some(op) = streaming_op {
         let scoped_put = matches!(&op, StreamingWriteOp::PutObject { .. });
-        let s3req = match S3Request::from_hyper_headers_with_source_ip(
-            parts,
-            transport_security,
-            source_ip,
-            request_epoch_seconds,
-        )
-        .map(|req| {
-            req.with_tls_version(tls_version)
-                .with_http_admission(request_admission.clone())
-        }) {
+        let s3req = match intake.parse(Bytes::new(), request_admission.clone()) {
             Ok(req) => req,
             Err(err) => {
                 return Ok(response_to_hyper_with_request_body(
@@ -1047,66 +1035,44 @@ async fn handle(
                         super::contracts::parsing_rejected(
                             err,
                             Some(request_admission.clone()),
-                            wire_ids,
+                            &response_trace,
                         )
                     } else {
-                        S3Response::error_with_ids(&err, "", wire_ids)
+                        DispatchedResponse::legacy(
+                            S3Response::error_with_ids(&err, "", wire_ids),
+                            &response_trace,
+                        )
                     },
                     body,
                     Some(request_admission),
-                    response_trace,
                 ))
             }
         };
-        let origin = s3req.header("origin").map(str::to_string);
-        let method = s3req.method.as_str().to_string();
-        let streaming_contract = match &op {
-            StreamingWriteOp::PutObject { bucket, key } => super::contracts::Contract::selected(
-                &super::router::S3Operation::PutObject {
-                    bucket: bucket.clone(),
-                    key: key.clone(),
-                },
-                &s3req,
-                true,
-                wire_ids,
-            ),
-            StreamingWriteOp::UploadPart { .. } => None,
-        };
-        let chunked = match parse_chunked_mode(&s3req) {
-            Ok(mode) => mode,
-            Err(err) => {
-                return Ok(response_to_hyper_with_request_body(
-                    &state,
-                    match streaming_contract.as_ref() {
-                        Some(contract) => super::contracts::validation_error(contract, err),
-                        None => S3Response::error_with_ids(&err, "", wire_ids),
-                    },
-                    body,
-                    Some(request_admission),
-                    response_trace,
-                ))
-            }
-        };
+        let origin = s3req.request().header("origin").map(str::to_string);
+        let method = s3req.request().method.as_str().to_string();
+        let chunked = parse_chunked_mode(s3req.request());
         let resp = match op {
             StreamingWriteOp::PutObject { bucket, key } => {
-                let mut resp = handle_streaming_put(
-                    Arc::clone(&state),
-                    s3req,
-                    &mut body,
-                    bucket.clone(),
-                    key,
-                    chunked,
-                    trace.clone(),
-                    streaming_contract.expect("ordinary PUT contract"),
-                )
-                .await;
+                let put = super::contracts::StreamingPutRequest::new(s3req, bucket.clone(), key);
+                let chunked = match chunked {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        return Ok(response_to_hyper_with_request_body(
+                            &state,
+                            super::contracts::validation_error(put.contract(), err),
+                            body,
+                            Some(request_admission),
+                        ))
+                    }
+                };
+                let mut resp =
+                    handle_streaming_put(Arc::clone(&state), put, &mut body, chunked).await;
                 append_actual_cors_headers(
                     &state,
                     &mut resp,
                     &bucket,
                     origin.as_deref(),
                     &method,
-                    &trace,
                     &request_admission,
                 )
                 .await;
@@ -1118,26 +1084,41 @@ async fn handle(
                 upload_id,
                 part_number,
             } => {
-                let mut resp = handle_streaming_part(
-                    Arc::clone(&state),
-                    s3req,
-                    &mut body,
-                    bucket.clone(),
-                    key,
-                    upload_id,
-                    part_number,
-                    chunked,
-                    trace.clone(),
-                    wire_ids.clone(),
-                )
-                .await;
+                let chunked = match chunked {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        return Ok(response_to_hyper_with_request_body(
+                            &state,
+                            DispatchedResponse::legacy(
+                                error_response(&err, &s3req.context().wire_ids),
+                                s3req.context(),
+                            ),
+                            body,
+                            Some(request_admission),
+                        ))
+                    }
+                };
+                let context = s3req.context().clone();
+                let mut resp = DispatchedResponse::legacy(
+                    handle_streaming_part(
+                        Arc::clone(&state),
+                        s3req,
+                        &mut body,
+                        bucket.clone(),
+                        key,
+                        upload_id,
+                        part_number,
+                        chunked,
+                    )
+                    .await,
+                    &context,
+                );
                 append_actual_cors_headers(
                     &state,
                     &mut resp,
                     &bucket,
                     origin.as_deref(),
                     &method,
-                    &trace,
                     &request_admission,
                 )
                 .await;
@@ -1149,51 +1130,39 @@ async fn handle(
             resp,
             body,
             Some(request_admission),
-            response_trace,
         ));
     }
 
     if state.endpoint_kind != EndpointKind::StsOnly {
-        if let Some(bucket) = post_object_bucket(&parts) {
-            let s3req = match S3Request::from_hyper_headers_with_source_ip(
-                parts,
-                transport_security,
-                source_ip,
-                request_epoch_seconds,
-            )
-            .map(|req| {
-                req.with_tls_version(tls_version)
-                    .with_http_admission(request_admission.clone())
-            }) {
+        if let Some(bucket) = post_object_bucket(parts) {
+            let s3req = match intake.parse(Bytes::new(), request_admission.clone()) {
                 Ok(req) => req,
                 Err(err) => {
                     return Ok(response_to_hyper_with_request_body(
                         &state,
-                        S3Response::error_with_ids(&err, "", wire_ids),
+                        DispatchedResponse::legacy(
+                            S3Response::error_with_ids(&err, "", wire_ids),
+                            &response_trace,
+                        ),
                         body,
                         Some(request_admission),
-                        response_trace,
                     ));
                 }
             };
-            let origin = s3req.header("origin").map(str::to_string);
-            let method = s3req.method.as_str().to_string();
-            let mut resp = handle_streaming_post_object(
-                Arc::clone(&state),
-                s3req,
-                &mut body,
-                bucket.clone(),
-                trace.clone(),
-                wire_ids.clone(),
-            )
-            .await;
+            let origin = s3req.request().header("origin").map(str::to_string);
+            let method = s3req.request().method.as_str().to_string();
+            let context = s3req.context().clone();
+            let mut resp = DispatchedResponse::legacy(
+                handle_streaming_post_object(Arc::clone(&state), s3req, &mut body, bucket.clone())
+                    .await,
+                &context,
+            );
             append_actual_cors_headers(
                 &state,
                 &mut resp,
                 &bucket,
                 origin.as_deref(),
                 &method,
-                &trace,
                 &request_admission,
             )
             .await;
@@ -1202,57 +1171,38 @@ async fn handle(
                 resp,
                 body,
                 Some(request_admission),
-                response_trace,
             ));
         }
     }
 
     if parts.method == http::Method::OPTIONS {
-        let s3req = match S3Request::from_hyper_headers_with_source_ip(
-            parts,
-            transport_security,
-            source_ip,
-            request_epoch_seconds,
-        )
-        .map(|req| {
-            req.with_tls_version(tls_version)
-                .with_http_admission(request_admission.clone())
-        }) {
+        let s3req = match intake.parse(Bytes::new(), request_admission.clone()) {
             Ok(req) => req,
             Err(err) => {
                 return Ok(response_to_hyper_with_request_body(
                     &state,
-                    S3Response::error_with_ids(&err, "", wire_ids),
+                    DispatchedResponse::legacy(
+                        S3Response::error_with_ids(&err, "", wire_ids),
+                        &response_trace,
+                    ),
                     body,
                     Some(request_admission),
-                    response_trace,
                 ));
             }
         };
         let state_ref = Arc::clone(&state);
-        let wire_ids_for_blocking = wire_ids.clone();
-        let resp = spawn_blocking_with_trace(trace, move || {
-            let frontend = acquire_frontend(&state_ref);
-            match state_ref.endpoint_kind {
-                EndpointKind::StsOnly => {
-                    frontend.handle_sts_request(&s3req, &wire_ids_for_blocking)
-                }
-                EndpointKind::S3Only | EndpointKind::SharedRegional => frontend
-                    .handle_service_request(
-                        state_ref.endpoint_kind,
-                        &s3req,
-                        &wire_ids_for_blocking,
-                    ),
-            }
+        let resp = spawn_blocking_with_trace(s3req.trace().clone(), move || {
+            acquire_frontend(&state_ref).handle_service_request(s3req)
         })
         .await
-        .unwrap_or_else(|_| internal_error_response(wire_ids));
+        .unwrap_or_else(|_| {
+            DispatchedResponse::legacy(internal_error_response(wire_ids), &response_trace)
+        });
         return Ok(response_to_hyper_with_request_body(
             &state,
             resp,
             body,
             Some(request_admission),
-            response_trace,
         ));
     }
 
@@ -1260,8 +1210,8 @@ async fn handle(
     // style requests (mostly XML payloads).
     // Real routing classification bounds this migrated intake path. It does
     // not mint an operation contract before request construction succeeds.
-    let scoped_get = is_scoped_buffered_get(state.endpoint_kind, &parts);
-    let body_limit = buffered_body_limit_for_request_parts(state.endpoint_kind, &parts);
+    let scoped_get = is_scoped_buffered_get(state.endpoint_kind, parts);
+    let body_limit = buffered_body_limit_for_request_parts(state.endpoint_kind, parts);
     let body_bytes = match collect_body_with_limit(
         &mut body,
         state.config.body_idle_timeout,
@@ -1278,29 +1228,21 @@ async fn handle(
                     super::contracts::body_collection_rejected(
                         err,
                         Some(request_admission.clone()),
-                        wire_ids,
+                        &response_trace,
                     )
                 } else {
-                    S3Response::error_with_ids(&err, "", wire_ids)
+                    DispatchedResponse::legacy(
+                        S3Response::error_with_ids(&err, "", wire_ids),
+                        &response_trace,
+                    )
                 },
                 body,
                 Some(request_admission),
-                response_trace,
             ));
         }
     };
 
-    let s3req = match S3Request::from_hyper_with_source_ip(
-        parts,
-        body_bytes,
-        transport_security,
-        source_ip,
-        request_epoch_seconds,
-    )
-    .map(|req| {
-        req.with_tls_version(tls_version)
-            .with_http_admission(request_admission.clone())
-    }) {
+    let s3req = match intake.parse(body_bytes, request_admission.clone()) {
         Ok(req) => req,
         Err(err) => {
             return Ok(response_to_hyper_with_request_body(
@@ -1309,44 +1251,36 @@ async fn handle(
                     super::contracts::parsing_rejected(
                         err,
                         Some(request_admission.clone()),
-                        wire_ids,
+                        &response_trace,
                     )
                 } else {
-                    S3Response::error_with_ids(&err, "", wire_ids)
+                    DispatchedResponse::legacy(
+                        S3Response::error_with_ids(&err, "", wire_ids),
+                        &response_trace,
+                    )
                 },
                 body,
                 Some(request_admission),
-                response_trace,
             ));
         }
     };
 
-    let receipt = Arc::new(super::contracts::DispatchReceipt::default());
     let mut s3req = s3req;
-    s3req.dispatch_receipt = Some(Arc::clone(&receipt));
+    let receipt = s3req.track_dispatch();
     let state_ref = Arc::clone(&state);
-    let wire_ids_for_blocking = wire_ids.clone();
-    let resp = spawn_blocking_with_trace(trace, move || {
+    let resp = spawn_blocking_with_trace(s3req.trace().clone(), move || {
         let frontend = acquire_frontend(&state_ref);
-        let response = match state_ref.endpoint_kind {
-            EndpointKind::StsOnly => frontend.handle_sts_request(&s3req, &wire_ids_for_blocking),
-            EndpointKind::S3Only | EndpointKind::SharedRegional => frontend.handle_service_request(
-                state_ref.endpoint_kind,
-                &s3req,
-                &wire_ids_for_blocking,
-            ),
-        };
+        let response = frontend.handle_service_request(s3req);
         super::contracts::prime(response, state_ref.config.stream_read_chunk_size)
     })
     .await
-    .unwrap_or_else(|failure| receipt.worker_failed(failure, wire_ids));
+    .unwrap_or_else(|failure| receipt.worker_failed(failure));
 
     Ok(response_to_hyper_with_request_body(
         &state,
         resp,
         body,
         Some(request_admission),
-        response_trace,
     ))
 }
 
@@ -1383,8 +1317,6 @@ fn local_debug_response(
         (&http::Method::GET, "/__argmin/debug/metrics") => {
             let body = local_debug_metrics_body(state);
             Some(S3Response {
-                contract: None,
-                mapped_failure: None,
                 status_code: 200,
                 headers: vec![
                     (
@@ -1402,8 +1334,6 @@ fn local_debug_response(
         (&http::Method::POST, "/__argmin/debug/flight-recorder/dump") => {
             dump_local_debug_flight_recorder();
             Some(S3Response {
-                contract: None,
-                mapped_failure: None,
                 status_code: 204,
                 headers: Vec::new(),
                 body: Vec::new(),
@@ -1497,8 +1427,6 @@ fn local_debug_response(
         (_, path) if path.starts_with("/__argmin/debug/") || path == "/__argmin/debug" => {
             let body = b"not found\n".to_vec();
             Some(S3Response {
-                contract: None,
-                mapped_failure: None,
                 status_code: 404,
                 headers: vec![
                     (
@@ -1520,8 +1448,6 @@ fn local_debug_response(
 #[cfg(any(test, feature = "local-debug-endpoints"))]
 fn local_debug_text_response(status_code: u16, body: String) -> S3Response {
     S3Response {
-        contract: None,
-        mapped_failure: None,
         status_code,
         headers: vec![
             (
@@ -1822,11 +1748,10 @@ fn debug_metric_label_value(value: &str) -> String {
 
 async fn append_actual_cors_headers(
     state: &Arc<ServerState>,
-    resp: &mut S3Response,
+    resp: &mut DispatchedResponse,
     bucket: &BucketName,
     origin: Option<&str>,
     method: &str,
-    trace: &observability::TraceContext,
     admission: &HttpRequestAdmission,
 ) {
     let Some(origin) = origin else {
@@ -1839,12 +1764,8 @@ async fn append_actual_cors_headers(
     let method = method.to_string();
     // The outer request can disappear while this blocking lookup is running.
     // Retain one indivisible admission plus the selected diagnostic/context owners.
-    let owners = (
-        admission.clone(),
-        resp.contract.clone(),
-        resp.mapped_failure.clone(),
-    );
-    let headers = spawn_blocking_with_trace(trace.clone(), move || {
+    let owners = (admission.clone(), resp.owner().clone());
+    let headers = spawn_blocking_with_trace(resp.owner().meta().context.clone(), move || {
         #[cfg(test)]
         super::contracts::testing::before_cors_lookup(&st.host_id);
         let headers = {
@@ -1856,7 +1777,7 @@ async fn append_actual_cors_headers(
                     &origin,
                     &method,
                 ),
-                Err(_) => Vec::new(),
+                Err(_) => Default::default(),
             }
         };
         // Never wake the next permit owner while holding the frontend guard.
@@ -1868,7 +1789,7 @@ async fn append_actual_cors_headers(
     .await
     .unwrap_or_default();
 
-    resp.headers.extend(headers);
+    resp.add_cors(headers);
 }
 
 /// Check if a PUT request should use the streaming write path.
@@ -2827,18 +2748,18 @@ fn route_bounded_body_timeout_error(
 
 async fn handle_streaming_post_object(
     state: Arc<ServerState>,
-    s3req: S3Request,
+    request: ServiceRequest,
     body: &mut TrackedIncoming,
     bucket: BucketName,
-    trace: observability::TraceContext,
-    wire_ids: WireResponseIds,
 ) -> S3Response {
+    let trace = request.trace().clone();
+    let wire_ids = request.context().wire_ids.clone();
     let idle_timeout = state.config.body_idle_timeout;
     let pre_auth_deadline = pre_auth_body_deadline(state.config.pre_auth_body_timeout);
 
-    let req_arc = Arc::new(s3req);
+    let req_arc = Arc::new(request);
 
-    let content_type = match req_arc.header("content-type") {
+    let content_type = match req_arc.request().header("content-type") {
         Some(v) => v,
         None => {
             // AWS returns 412 for missing/wrong Content-Type on POST Object.
@@ -2971,7 +2892,7 @@ async fn handle_streaming_post_object(
                                 let ctx_res = spawn_blocking_with_trace(trace.clone(), move || {
                                     let frontend = acquire_frontend(&st);
                                     let result = frontend.prepare_streaming_post_object(
-                                        &req,
+                                        req.request(),
                                         bucket_clone.as_str(),
                                         &fields_clone,
                                         file_name.as_deref(),
@@ -3315,41 +3236,29 @@ async fn presigned_streaming_body_error(
 #[allow(clippy::too_many_arguments)]
 async fn handle_streaming_put(
     state: Arc<ServerState>,
-    s3req: S3Request,
+    put: super::contracts::StreamingPutRequest,
     body: &mut TrackedIncoming,
-    bucket: BucketName,
-    key: String,
     chunked: ChunkedMode,
-    trace: observability::TraceContext,
-    contract: Arc<super::contracts::Contract>,
-) -> S3Response {
+) -> DispatchedResponse {
     let idle_timeout = state.config.body_idle_timeout;
     let state2 = Arc::clone(&state);
-    let bucket_clone = bucket.clone();
-    let key_clone = key.clone();
+    let s3req = put.request();
     let uses_aws_chunked_transport = !matches!(chunked, ChunkedMode::None);
     let declared_trailer = s3req.header("x-amz-trailer").map(str::to_string);
-    let claimed_payload_sha256 = claimed_payload_sha256_from_request(&s3req);
-    let mut trailing_hasher = trailing_hasher_from_request(&s3req);
+    let claimed_payload_sha256 = claimed_payload_sha256_from_request(s3req);
+    let mut trailing_hasher = trailing_hasher_from_request(s3req);
     let mut inline_checksum_claim: Option<String> = None;
     if trailing_hasher.is_none() {
-        if let Some((h, claimed)) = inline_checksum_hasher_from_request(&s3req) {
+        if let Some((h, claimed)) = inline_checksum_hasher_from_request(s3req) {
             trailing_hasher = Some(h);
             inline_checksum_claim = Some(claimed);
         }
     }
-    let has_auth_attempt = request_has_auth_attempt(&s3req);
-    let preparation_contract = Arc::clone(&contract);
-    let ctx = match spawn_blocking_with_trace(trace, move || {
+    let has_auth_attempt = request_has_auth_attempt(s3req);
+    let contract = Arc::clone(put.contract());
+    let ctx = match spawn_blocking_with_trace(contract.trace().clone(), move || {
         let frontend = acquire_frontend(&state2);
-        super::contracts::prepare_streaming(
-            &frontend,
-            &s3req,
-            bucket_clone.as_str(),
-            &key_clone,
-            uses_aws_chunked_transport,
-            preparation_contract,
-        )
+        put.prepare(&frontend, uses_aws_chunked_transport)
     })
     .await
     {
@@ -3633,8 +3542,8 @@ async fn handle_streaming_put(
                 &st.host_id,
                 super::contracts::testing::RequestWorkerPoint::SinglePut,
             );
-            super::contracts::execute(&ctx_ref, || {
-                frontend.put_single_segment_object(&ctx_ref, &buf, &trailer_checksums)
+            super::contracts::execute_put(&ctx_ref, |ctx| {
+                frontend.put_single_segment_object(ctx, &buf, &trailer_checksums)
             })
         })
         .await
@@ -3735,9 +3644,9 @@ async fn handle_streaming_put(
             &st.host_id,
             super::contracts::testing::RequestWorkerPoint::Finalize,
         );
-        let result = super::contracts::execute(&ctx_ref, || {
+        let result = super::contracts::execute_put(&ctx_ref, |ctx| {
             frontend.finalize_streaming_put(
-                &ctx_ref,
+                ctx,
                 &session_id_for_finalize,
                 crc64,
                 total_size,
@@ -3829,7 +3738,7 @@ async fn ensure_streaming_put_session(
     session_id: &mut Option<SessionId>,
     body_bytes_received: u64,
     abort_guard: &Arc<StreamingAbortGuard>,
-) -> Result<(), Box<S3Response>> {
+) -> Result<(), Box<DispatchedResponse>> {
     if let Some(existing) = session_id.as_ref() {
         abort_guard.arm_put(ctx, existing);
         abort_guard.start_put_heartbeat(ctx, existing);
@@ -3906,7 +3815,7 @@ async fn append_streaming_put_buffer(
     append: &mut StreamingPutAppendState<'_>,
     flush_data: PooledSegmentBuffer,
     body_bytes_received: u64,
-) -> Result<(), Box<S3Response>> {
+) -> Result<(), Box<DispatchedResponse>> {
     ensure_streaming_put_session(
         state,
         ctx,
@@ -4015,7 +3924,7 @@ async fn ingest_streaming_put_payload(
     ctx: &Arc<super::StreamingPutContext>,
     payload: &[u8],
     ingest: &mut StreamingPutIngestState<'_>,
-) -> Result<(), Box<S3Response>> {
+) -> Result<(), Box<DispatchedResponse>> {
     let error_response = |err| super::contracts::body_error(ctx, err);
     if payload.is_empty() {
         return Ok(());
@@ -4102,29 +4011,16 @@ async fn abort_streaming_post_object(
     .await;
 }
 
-fn close_response_connection(mut resp: S3Response) -> S3Response {
-    // Both bounded rejection and unread-body handoff can require closure.
-    // They express the same transport decision, not two wire header fields.
-    if !resp.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("connection") && value.eq_ignore_ascii_case("close")
-    }) {
-        resp.headers
-            .push(("Connection".to_string(), "close".to_string()));
-    }
-    resp
-}
-
 fn response_to_hyper_with_request_body(
     state: &ServerState,
-    mut resp: S3Response,
+    mut resp: DispatchedResponse,
     request_body: TrackedIncoming,
     admission: Option<HttpRequestAdmission>,
-    response_trace: super::ResponseTraceMeta,
 ) -> http::Response<S3HyperBody> {
     let (request_body, eof_observed) = request_body.into_parts();
     let retain_unread_request_body = !eof_observed;
     if retain_unread_request_body {
-        resp = close_response_connection(resp);
+        resp.close_connection();
     }
     #[cfg(any(test, debug_assertions))]
     let failure_diagnostics = super::ResponseFailureDiagnostics::new(
@@ -4138,7 +4034,6 @@ fn response_to_hyper_with_request_body(
         admission,
         state.config.stream_read_chunk_size,
         failure_diagnostics,
-        response_trace,
     );
     if retain_unread_request_body {
         response.body_mut().retain_unread_request_body(request_body);
@@ -4146,15 +4041,31 @@ fn response_to_hyper_with_request_body(
     response
 }
 
-async fn finish_streaming_prepare_failure(
-    resp: S3Response,
+trait CloseConnection {
+    fn with_connection_close(self) -> Self;
+}
+impl CloseConnection for S3Response {
+    fn with_connection_close(mut self) -> Self {
+        self.close_connection();
+        self
+    }
+}
+impl CloseConnection for DispatchedResponse {
+    fn with_connection_close(mut self) -> Self {
+        self.close_connection();
+        self
+    }
+}
+
+async fn finish_streaming_prepare_failure<R: CloseConnection>(
+    resp: R,
     err: &ServerError,
     has_auth_attempt: bool,
     body: &mut TrackedIncoming,
     idle_timeout: Duration,
-) -> S3Response {
+) -> R {
     if should_close_streaming_prepare_failure(err, has_auth_attempt) {
-        close_response_connection(resp)
+        resp.with_connection_close()
     } else {
         finish_streaming_rejection_bounded(resp, body, idle_timeout).await
     }
@@ -4200,11 +4111,11 @@ async fn finish_streaming_post_rejection(
     finish_streaming_rejection_bounded(resp, body, idle_timeout).await
 }
 
-async fn finish_streaming_rejection_bounded(
-    resp: S3Response,
+async fn finish_streaming_rejection_bounded<R: CloseConnection>(
+    resp: R,
     body: &mut TrackedIncoming,
     idle_timeout: Duration,
-) -> S3Response {
+) -> R {
     if drain_request_body_bounded(
         body,
         idle_timeout,
@@ -4215,7 +4126,7 @@ async fn finish_streaming_rejection_bounded(
     {
         resp
     } else {
-        close_response_connection(resp)
+        resp.with_connection_close()
     }
 }
 
@@ -4258,39 +4169,41 @@ async fn drain_request_body_bounded(
 #[allow(clippy::too_many_arguments)]
 async fn handle_streaming_part(
     state: Arc<ServerState>,
-    s3req: S3Request,
+    request: ServiceRequest,
     body: &mut TrackedIncoming,
     bucket: BucketName,
     key: String,
     upload_id: String,
     part_number: String,
     chunked: ChunkedMode,
-    trace: observability::TraceContext,
-    wire_ids: WireResponseIds,
 ) -> S3Response {
+    let trace = request.trace().clone();
+    let wire_ids = request.context().wire_ids.clone();
     let idle_timeout = state.config.body_idle_timeout;
     let abort_guard = StreamingAbortGuard::new(&state);
 
+    let s3req = request.request();
     let state2 = Arc::clone(&state);
     let bucket_clone = bucket.clone();
     let key_clone = key.clone();
     let upload_id_clone = upload_id.clone();
     let declared_trailer = s3req.header("x-amz-trailer").map(str::to_string);
-    let claimed_payload_sha256 = claimed_payload_sha256_from_request(&s3req);
-    let mut trailing_hasher = trailing_hasher_from_request(&s3req);
+    let claimed_payload_sha256 = claimed_payload_sha256_from_request(s3req);
+    let mut trailing_hasher = trailing_hasher_from_request(s3req);
     let mut inline_checksum_claim: Option<String> = None;
     if trailing_hasher.is_none() {
-        if let Some((h, claimed)) = inline_checksum_hasher_from_request(&s3req) {
+        if let Some((h, claimed)) = inline_checksum_hasher_from_request(s3req) {
             trailing_hasher = Some(h);
             inline_checksum_claim = Some(claimed);
         }
     }
-    let has_auth_attempt = request_has_auth_attempt(&s3req);
+    let has_auth_attempt = request_has_auth_attempt(s3req);
     let abort_guard_for_prepare = Arc::clone(&abort_guard);
     let ctx = match spawn_blocking_with_trace(trace, move || {
         let frontend = acquire_frontend(&state2);
+        let s3req = request.request();
         let result = frontend.prepare_streaming_part(
-            &s3req,
+            s3req,
             bucket_clone.as_str(),
             &key_clone,
             &upload_id_clone,

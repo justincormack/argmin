@@ -105,32 +105,20 @@ async fn scoped_put_observed_mutation_and_excluded_publication_is_409_only_for_a
                 })
             } else {
                 let request = contract_buffered_put(path, &payload, conditional);
-                let trace = crate::http::new_request_trace_context();
-                let ids = WireResponseIds::new(trace.request_id(), host.as_str());
                 let frontend = Arc::clone(&frontend);
-                let host = host.clone();
                 tokio::spawn(async move {
-                    let response = tokio::task::spawn_blocking(move || {
-                        frontend.handle_s3_request(&request, &ids)
-                    })
-                    .await
-                    .unwrap();
-                    contract_collect_buffered_put(response, trace, &host).await
+                    let response =
+                        tokio::task::spawn_blocking(move || frontend.handle_s3_request(request))
+                            .await
+                            .unwrap();
+                    contract_collect_buffered_put(response).await
                 })
             };
             tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(30)))
                 .await.unwrap()
                 .unwrap_or_else(|error| panic!("actual first predicate accepted before contender build (streaming={streaming}, conditional={conditional}): {error:?}"));
             let winner = contract_buffered_put(path, b"real committed winner", false);
-            assert_eq!(
-                frontend
-                    .handle_s3_request(
-                        &winner,
-                        &WireResponseIds::new("winner-request", host.as_str())
-                    )
-                    .status_code,
-                200
-            );
+            assert_eq!(frontend.handle_s3_request(winner).status_code, 200);
             drop(release);
             let response = worker.await.unwrap();
             let (event, (cause, storage_cause, publication, subject)) = observed_rx

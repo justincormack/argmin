@@ -28,23 +28,12 @@ fn contract_buffered_put_headers(path: &str, payload: &[u8], extra: &[(&str, &st
     .unwrap()
 }
 
-async fn contract_collect_buffered_put(
-    response: S3Response,
-    trace: observability::TraceContext,
-    host: &str,
-) -> ContractWireResponse {
+async fn contract_collect_buffered_put(response: DispatchedResponse) -> ContractWireResponse {
     let response = crate::http::s3_response_to_hyper(
         response,
         None,
         4,
         crate::http::ResponseFailureDiagnostics::new(false, false),
-        crate::http::ResponseTraceMeta::new(
-            trace,
-            Arc::from(host),
-            "PUT",
-            "/contract-bucket/key",
-            "",
-        ),
     );
     let (parts, body) = response.into_parts();
     let body = http_body_util::BodyExt::collect(body)
@@ -98,9 +87,7 @@ async fn scoped_buffered_put_actual_observation_retry_budget_is_503_with_and_wit
             b"must stay unpublished",
             conditional,
         );
-        let trace = crate::http::new_request_trace_context();
-        let ids = WireResponseIds::new(trace.request_id(), host.as_str());
-        let response = frontend.handle_s3_request(&request, &ids);
+        let response = frontend.handle_s3_request(request);
         let observation = rx
             .try_recv()
             .expect("real storage retry and cleanup reached dispatcher mapper");
@@ -138,10 +125,7 @@ async fn scoped_buffered_put_actual_observation_retry_budget_is_503_with_and_wit
                 .diagnostic_cause_chain()
                 .contains(">retry_observation>"));
         }
-        assert_contract_retry_pressure_wire(
-            contract_collect_buffered_put(response, trace, &host).await,
-            &host,
-        );
+        assert_contract_retry_pressure_wire(contract_collect_buffered_put(response).await, &host);
         assert!(observation.source.upgrade().is_none());
         drop(fault);
         drop(limit);
@@ -202,11 +186,9 @@ async fn scoped_buffered_put_actual_pending_drain_retry_budget_is_503_after_owne
             b"must stay unpublished",
             conditional,
         );
-        let trace = crate::http::new_request_trace_context();
-        let ids = WireResponseIds::new(trace.request_id(), host.as_str());
         let worker_frontend = Arc::clone(&frontend);
         let worker =
-            tokio::task::spawn_blocking(move || worker_frontend.handle_s3_request(&request, &ids));
+            tokio::task::spawn_blocking(move || worker_frontend.handle_s3_request(request));
         snapshot_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("contender prepared its real payload before winner publication");
@@ -220,11 +202,7 @@ async fn scoped_buffered_put_actual_pending_drain_retry_budget_is_503_after_owne
             b"winner remains committed",
             false,
         );
-        let winner_ids = WireResponseIds::new("winner-request", host.as_str());
-        assert_eq!(
-            frontend.handle_s3_request(&winner, &winner_ids).status_code,
-            200
-        );
+        assert_eq!(frontend.handle_s3_request(winner).status_code, 200);
         drop(snapshot_release);
         drain_rx
             .recv_timeout(Duration::from_secs(30))
@@ -265,10 +243,7 @@ async fn scoped_buffered_put_actual_pending_drain_retry_budget_is_503_after_owne
                 .diagnostic_cause_chain()
                 .contains(">retry_observation>"));
         }
-        assert_contract_retry_pressure_wire(
-            contract_collect_buffered_put(response, trace, &host).await,
-            &host,
-        );
+        assert_contract_retry_pressure_wire(contract_collect_buffered_put(response).await, &host);
         assert!(observation.source.upgrade().is_none());
         drop(snapshot);
         drop(limit);

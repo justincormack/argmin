@@ -141,8 +141,6 @@ pub struct S3Response {
     pub stream: Option<ReadHandle>,
     pub(crate) error_diagnostic: Option<ErrorDiagnostic>,
     pub(crate) include_wire_ids: bool,
-    pub(super) contract: Option<Arc<super::contracts::Contract>>,
-    pub(super) mapped_failure: Option<Arc<super::contracts::MappedFailure>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1562,8 +1560,6 @@ impl S3Response {
             stream: None,
             error_diagnostic: None,
             include_wire_ids: true,
-            contract: None,
-            mapped_failure: None,
         }
     }
 

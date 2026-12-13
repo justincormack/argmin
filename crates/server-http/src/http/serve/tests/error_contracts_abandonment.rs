@@ -15,10 +15,11 @@ async fn scoped_direct_put_nested_abandonment_budget_retains_mutation_and_observ
             create_test_bucket(&frontend, "contract-bucket");
             let bytes = b"same bytes, different committed generation";
             let winner = || {
-                frontend.handle_s3_request(
-                    &contract_buffered_put("/contract-bucket/key", bytes, false),
-                    &WireResponseIds::new("winner", host.as_str()),
-                )
+                frontend.handle_s3_request(contract_buffered_put(
+                    "/contract-bucket/key",
+                    bytes,
+                    false,
+                ))
             };
             let seed = winner();
             assert_eq!(seed.status_code, 200);
@@ -77,11 +78,8 @@ async fn scoped_direct_put_nested_abandonment_budget_retains_mutation_and_observ
                 b"unpublished contender",
                 &conditions,
             );
-            let trace = crate::http::new_request_trace_context();
-            let ids = WireResponseIds::new(trace.request_id(), host.as_str());
             let owner = Arc::clone(&frontend);
-            let worker =
-                tokio::task::spawn_blocking(move || owner.handle_s3_request(&request, &ids));
+            let worker = tokio::task::spawn_blocking(move || owner.handle_s3_request(request));
             entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(receipt.staging_observed().unwrap());
             if mutation {
@@ -95,11 +93,11 @@ async fn scoped_direct_put_nested_abandonment_budget_retains_mutation_and_observ
             // Invalidate the evaluated authorization snapshot without changing
             // object generation or ETag. This also supplies the no-mutation
             // control: tag-only invalidation must not mint conflict evidence.
-            let tagged = frontend.handle_s3_request(&contract_buffered_put(
+            let tagged = frontend.handle_s3_request(contract_buffered_put(
                 "/contract-bucket/key?tagging",
                 b"<Tagging><TagSet><Tag><Key>scope</Key><Value>changed</Value></Tag></TagSet></Tagging>",
                 false,
-            ), &WireResponseIds::new("tagging", host.as_str()));
+            ));
             assert_eq!(tagged.status_code, 200);
             // Install a real, unrelated pending PUT. Its owner remains blocked
             // before apply while the contender's abandonment reply is lost.
@@ -119,16 +117,12 @@ async fn scoped_direct_put_nested_abandonment_budget_retains_mutation_and_observ
                 }),
             );
             let other_frontend = Arc::clone(&frontend);
-            let other_ids = WireResponseIds::new("other", host.as_str());
             let other = tokio::task::spawn_blocking(move || {
-                other_frontend.handle_s3_request(
-                    &contract_buffered_put(
-                        "/contract-bucket/other",
-                        b"unrelated committed bytes",
-                        false,
-                    ),
-                    &other_ids,
-                )
+                other_frontend.handle_s3_request(contract_buffered_put(
+                    "/contract-bucket/other",
+                    b"unrelated committed bytes",
+                    false,
+                ))
             });
             pending_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let fault =
@@ -193,7 +187,7 @@ async fn scoped_direct_put_nested_abandonment_budget_retains_mutation_and_observ
                 diagnostic.contains("observed_put_mutation_conflict"),
                 mutation
             );
-            let response = contract_collect_buffered_put(response, trace, &host).await;
+            let response = contract_collect_buffered_put(response).await;
             if mutation && conditional {
                 assert_eq!(response.status, 409);
                 let request_id = response.assert_xml_headers(&host, None);

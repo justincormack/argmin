@@ -9,11 +9,12 @@ use super::*;
 use crate::http::ErrorDiagnostic;
 
 mod conversion;
-mod shape;
-pub(super) use conversion::failed as conversion_failed;
+mod handoff;
+use conversion::failed as conversion_failed;
 use conversion::ConversionContext;
 pub(in crate::http) use conversion::ConversionFailure;
-use shape::{PayloadBinding, ResponseShape};
+pub use handoff::DispatchedResponse;
+pub(in crate::http) use handoff::{prime, s3_response_to_hyper, ResponseOwner, ResponseTraceMeta};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
@@ -177,7 +178,6 @@ impl InvariantPolicy {
 /// All fields and constructors are private to this mapping boundary.
 pub(in crate::http) struct MappedFailure {
     source: Arc<ServerError>,
-    payload: PayloadBinding,
     _worker_panic: Option<super::super::OutgoingWorkerPanic>,
     _conversion: Option<ConversionContext>,
     _admission_failure: Option<super::AdmissionFailure>,
@@ -185,7 +185,6 @@ pub(in crate::http) struct MappedFailure {
     stage: Stage,
     identity: Identity,
     channel: Channel,
-    wire_ids: WireResponseIds,
     diagnostic: super::super::response::ErrorDiagnostic,
     // Release the source/diagnostic before the context's admission owner.
     contract: Arc<Contract>,
@@ -247,14 +246,15 @@ impl MappedFailure {
         {
             let mut observation = self.test_observation();
             observation.phase = outcome;
-            super::testing::lifecycle(self.wire_ids.host_id(), observation);
+            super::testing::lifecycle(self.contract.context.wire_ids.host_id(), observation);
         }
-        let _ = observability::event(
+        let _ = observability::event_in_context(
+            self.contract.trace(),
             super::super::TRACE_TARGET,
             "mapped_error_lifetime",
             Some(format_args!(
                 "request_id={} profile={:?} stage={:?} identity={:?} channel={:?} status={} cause_label={} outcome={outcome}",
-                self.wire_ids.request_id(), self.contract.profile, self.stage,
+                self.contract.context.wire_ids.request_id(), self.contract.profile, self.stage,
                 self.identity, self.channel, self.diagnostic.status_code,
                 self.source.diagnostic_cause_label(),
             )),
@@ -327,30 +327,31 @@ pub(super) fn aborted(
     };
     let mapped = Arc::new(MappedFailure {
         source: Arc::new(source),
-        payload: PayloadBinding::Abort,
         _worker_panic: worker_panic,
         _conversion: None,
         _admission_failure: None,
         _request_worker: None,
         #[cfg(test)]
-        _release: super::testing::take_mapped_release(signal.contract.wire_ids.host_id()),
+        _release: super::testing::take_mapped_release(signal.contract.context.wire_ids.host_id()),
         stage: Stage::CommittedBody,
         identity,
         channel: Channel::AbortStream,
-        wire_ids: signal.contract.wire_ids.clone(),
         diagnostic,
         contract: Arc::clone(&signal.contract),
     });
     #[cfg(test)]
-    super::testing::mapped_created(mapped.wire_ids.host_id(), mapped.test_observation());
+    super::testing::mapped_created(
+        mapped.contract.context.wire_ids.host_id(),
+        mapped.test_observation(),
+    );
     mapped.observe("body_aborted");
     mapped
 }
 
-pub(super) fn render(authority: &Authority, source: Arc<ServerError>) -> S3Response {
+pub(super) fn render(authority: &Authority, source: Arc<ServerError>) -> DispatchedResponse {
     #[cfg(test)]
     let source = if authority.stage == Stage::Execution {
-        super::testing::take_execution_source(authority.contract.wire_ids.host_id())
+        super::testing::take_execution_source(authority.contract.context.wire_ids.host_id())
             .unwrap_or(source)
     } else {
         source
@@ -358,7 +359,7 @@ pub(super) fn render(authority: &Authority, source: Arc<ServerError>) -> S3Respo
     render_with_policy(
         authority,
         source,
-        policy_for(&authority.contract.wire_ids),
+        policy_for(&authority.contract.context.wire_ids),
         None,
         None,
     )
@@ -379,7 +380,7 @@ fn policy_for(wire_ids: &WireResponseIds) -> InvariantPolicy {
 pub(super) fn admission_failed(
     authority: &Authority,
     failure: super::AdmissionFailure,
-) -> S3Response {
+) -> DispatchedResponse {
     render_with_policy(
         authority,
         Arc::new(ServerError::SlowDown),
@@ -392,13 +393,13 @@ pub(super) fn admission_failed(
 pub(super) fn worker_failed(
     contract: &Arc<Contract>,
     failure: tokio::task::JoinError,
-) -> S3Response {
+) -> DispatchedResponse {
     render_with_policy(
         &contract.authority(Stage::Worker),
         Arc::new(ServerError::InternalError {
             reason: "request worker failed".to_string(),
         }),
-        policy_for(&contract.wire_ids),
+        policy_for(&contract.context.wire_ids),
         None,
         Some(Arc::new(failure)),
     )
@@ -437,8 +438,8 @@ fn render_with_policy(
     policy: InvariantPolicy,
     admission_failure: Option<super::AdmissionFailure>,
     request_worker: Option<Arc<tokio::task::JoinError>>,
-) -> S3Response {
-    let wire_ids = &authority.contract.wire_ids;
+) -> DispatchedResponse {
+    let wire_ids = &authority.contract.context.wire_ids;
     let mut identity = select(authority, &source)
         .unwrap_or_else(|| invariant(authority, &source, policy, "disallowed_identity"));
     let mut response = match (identity, source.as_ref()) {
@@ -558,7 +559,6 @@ fn render_with_policy(
     let mapped = Arc::new(MappedFailure {
         contract: Arc::clone(&authority.contract),
         source,
-        payload: PayloadBinding::Buffered(ResponseShape::capture(&response)),
         _worker_panic: None,
         _conversion: None,
         _admission_failure: admission_failure,
@@ -572,13 +572,10 @@ fn render_with_policy(
         } else {
             Channel::OrdinaryXml
         },
-        wire_ids: wire_ids.clone(),
         diagnostic,
     });
     #[cfg(test)]
     super::testing::mapped_created(wire_ids.host_id(), mapped.test_observation());
     mapped.observe("selected");
-    response.contract = Some(Arc::clone(&authority.contract));
-    response.mapped_failure = Some(mapped);
-    response
+    DispatchedResponse::mapped(response, mapped)
 }

@@ -168,6 +168,17 @@ pub fn preflight_response_headers(
     headers
 }
 
+/// Headers produced by an admitted actual-request CORS lookup.
+#[derive(Default)]
+pub struct ActualCorsHeaders(Vec<(String, String)>);
+
+impl ActualCorsHeaders {
+    #[must_use]
+    pub fn into_headers(self) -> Vec<(String, String)> {
+        self.0
+    }
+}
+
 /// Build CORS response headers for an actual (non-preflight) request.
 ///
 /// `matched_origin` is the origin pattern from the rule that matched the request.
@@ -176,7 +187,7 @@ pub fn actual_response_headers(
     rule: &CorsRule,
     origin: &str,
     matched_origin: &str,
-) -> Vec<(String, String)> {
+) -> ActualCorsHeaders {
     let mut headers = Vec::new();
 
     // Access-Control-Allow-Origin
@@ -211,7 +222,7 @@ pub fn actual_response_headers(
         "Origin, Access-Control-Request-Headers, Access-Control-Request-Method".into(),
     ));
 
-    headers
+    ActualCorsHeaders(headers)
 }
 
 #[cfg(test)]
@@ -456,7 +467,8 @@ mod tests {
     #[test]
     fn actual_headers_basic() {
         let rule = test_rule();
-        let headers = actual_response_headers(&rule, "http://example.com", "http://example.com");
+        let headers = actual_response_headers(&rule, "http://example.com", "http://example.com")
+            .into_headers();
         let h: std::collections::HashMap<&str, &str> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -483,7 +495,8 @@ mod tests {
             expose_headers: vec![],
             max_age_seconds: None,
         };
-        let headers = actual_response_headers(&rule, "http://example.com", "http://example.com");
+        let headers = actual_response_headers(&rule, "http://example.com", "http://example.com")
+            .into_headers();
         let h: std::collections::HashMap<&str, &str> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))

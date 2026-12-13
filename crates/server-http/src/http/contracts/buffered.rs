@@ -9,7 +9,7 @@ pub(super) fn handle(
     req: &S3Request,
     operation: S3Operation,
     contract: Arc<Contract>,
-) -> S3Response {
+) -> DispatchedResponse {
     let bucket = operation.bucket_name().expect("selected object operation");
     let auth = match frontend.authenticate_for_service(req, Some(bucket.as_str()), ServiceKind::S3)
     {
@@ -21,13 +21,12 @@ pub(super) fn handle(
                 .render();
             if let Some(origin) = req.header("origin") {
                 if let Ok(admission) = frontend.coordinator.admit_storage_route_for_request() {
-                    frontend.apply_cors_headers(
+                    response.add_cors(frontend.actual_cors_headers(
                         &admission,
-                        &mut response,
                         bucket,
                         origin,
                         req.method.as_str(),
-                    );
+                    ));
                 }
             }
             return response;
@@ -65,20 +64,16 @@ pub(super) fn handle(
             })
         });
     let mut response = match result {
-        Ok(mut response) => {
-            response.contract = Some(Arc::clone(&contract));
-            response
-        }
+        Ok(response) => DispatchedResponse::success(response, contract),
         Err(error) => error.render(),
     };
     if let Some(origin) = req.header("origin") {
-        frontend.apply_cors_headers(
+        response.add_cors(frontend.actual_cors_headers(
             &admission,
-            &mut response,
             bucket,
             origin,
             req.method.as_str(),
-        );
+        ));
     }
     response
 }

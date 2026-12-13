@@ -5,7 +5,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn actual_dispatch_worker_join_source_survives_body_drop_until_flush_or_cancel() {
-    use crate::http::contracts::{testing, DispatchReceipt};
+    use crate::http::contracts::testing;
     for cancel in [false, true] {
         for put in [false, true] {
             for conditional in [false, true] {
@@ -71,37 +71,28 @@ async fn actual_dispatch_worker_join_source_survives_body_drop_until_flush_or_ca
                                     .await
                                     .unwrap()
                                     .to_bytes();
-                                let mut request = crate::http::S3Request::from_hyper(
+                                let mut request = crate::http::request::RequestIntake::new(
                                     parts,
-                                    bytes,
+                                    Arc::from(HOST),
+                                    crate::http::EndpointKind::S3Only,
                                     crate::http::TransportSecurity::InsecureHttp,
+                                    None,
+                                    None,
                                     0,
                                 )
-                                .unwrap()
-                                .with_http_admission(admission.clone());
-                                let receipt = Arc::new(DispatchReceipt::default());
-                                request.dispatch_receipt = Some(Arc::clone(&receipt));
-                                let trace = crate::http::new_request_trace_context();
-                                let ids =
-                                    crate::http::WireResponseIds::new(trace.request_id(), HOST);
-                                let worker_ids = ids.clone();
+                                .parse(bytes, admission.clone())
+                                .unwrap();
+                                let receipt = request.track_dispatch();
                                 let response = tokio::task::spawn_blocking(move || {
-                                    frontend.handle_s3_request(&request, &worker_ids)
+                                    frontend.handle_service_request(request)
                                 })
                                 .await
-                                .unwrap_or_else(|failure| receipt.worker_failed(failure, &ids));
+                                .unwrap_or_else(|failure| receipt.worker_failed(failure));
                                 let response = crate::http::s3_response_to_hyper(
                                     response,
                                     Some(admission),
                                     4,
                                     crate::http::ResponseFailureDiagnostics::new(false, false),
-                                    crate::http::ResponseTraceMeta::new(
-                                        trace,
-                                        Arc::from(HOST),
-                                        method,
-                                        "/contract-bucket/key",
-                                        "",
-                                    ),
                                 );
                                 assert_eq!(
                                     response.status(),

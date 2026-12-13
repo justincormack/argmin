@@ -154,7 +154,13 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             },
         ] {
             let contract = Contract {
-                wire_ids: WireResponseIds::new("permissions", "host"),
+                context: ResponseTraceMeta::new(
+                    crate::http::new_request_trace_context(),
+                    Arc::from("host"),
+                    "GET",
+                    "/",
+                    "",
+                ),
                 profile,
                 resource: String::new(),
                 conditional_execution: server_core::conditional::ConditionalExecution::new(),
@@ -226,7 +232,13 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
 #[test]
 fn protocol_intake_authority_is_stage_bounded_and_never_operation_authority() {
     use ServerError as E;
-    let protocol = Contract::protocol(&WireResponseIds::new("protocol", "host"));
+    let protocol = Contract::protocol(&ResponseTraceMeta::new(
+        crate::http::new_request_trace_context(),
+        Arc::from("host"),
+        "GET",
+        "/",
+        "",
+    ));
     assert!(protocol.permits(
         Stage::Routing,
         &E::KeyTooLongError {

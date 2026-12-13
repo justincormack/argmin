@@ -8,6 +8,10 @@ use crate::error::ServerError;
 use auth::HeaderSource;
 use storage::ObjectKey;
 
+mod intake;
+pub(super) use intake::RequestIntake;
+pub use intake::ServiceRequest;
+
 /// Maximum body size for the buffered request path.
 ///
 /// The buffered path is used for control-plane style requests (primarily XML
@@ -72,7 +76,6 @@ pub struct S3Request {
     // Not wire input. Installed only after the HTTP server admits the request;
     // the selected runtime contract retains it through synchronous workers.
     pub(super) http_admission: Option<super::HttpRequestAdmission>,
-    pub(super) dispatch_receipt: Option<std::sync::Arc<super::contracts::DispatchReceipt>>,
 }
 
 pub(crate) struct RequestHeaderSource<'a>(&'a http::HeaderMap);
@@ -179,7 +182,6 @@ impl S3Request {
             source_ip,
             request_epoch_seconds,
             http_admission: None,
-            dispatch_receipt: None,
         })
     }
 
@@ -332,7 +334,6 @@ impl S3Request {
             source_ip: self.source_ip,
             request_epoch_seconds: self.request_epoch_seconds,
             http_admission: self.http_admission.clone(),
-            dispatch_receipt: self.dispatch_receipt.clone(),
         }
     }
 
@@ -406,7 +407,6 @@ impl S3Request {
             source_ip: None,
             request_epoch_seconds,
             http_admission: None,
-            dispatch_receipt: None,
         }
     }
 }

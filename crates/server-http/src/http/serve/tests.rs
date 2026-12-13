@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn repeated_transport_close_decisions_add_one_connection_field() {
         let response = internal_error_response(&WireResponseIds::new("request-id", "host-id"));
-        let response = close_response_connection(close_response_connection(response));
+        let response = response.with_connection_close().with_connection_close();
         let connection: Vec<_> = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("connection")).collect();
         assert_eq!(connection.len(), 1);
         assert_eq!(connection[0].1, "close");
@@ -1830,7 +1830,7 @@ Connection: close\r\n\r\n",
         );
         assert!(matches!(
             frontend.prepare_streaming_put(
-                &put_request,
+                put_request,
                 "initial-mutation-put-bucket",
                 "key",
                 false,
@@ -4898,7 +4898,7 @@ Connection: close\r\n\r\n",
         );
         let ctx = Arc::new(
             frontend
-                .prepare_streaming_put(&req, "mybucket", "mykey", false)
+                .prepare_streaming_put(req, "mybucket", "mykey", false)
                 .unwrap(),
         );
         let session_id = frontend.start_streaming_put_session(&ctx).unwrap();
@@ -4957,7 +4957,7 @@ Connection: close\r\n\r\n",
             ],
         );
         let ctx = frontend
-            .prepare_streaming_put(&req, "captured-stream-effect-deadline", "key", false)
+            .prepare_streaming_put(req, "captured-stream-effect-deadline", "key", false)
             .unwrap();
         let session_id = frontend.start_streaming_put_session(&ctx).unwrap();
         frontend
@@ -5106,7 +5106,7 @@ Connection: close\r\n\r\n",
         );
         let ctx = Arc::new(
             frontend
-                .prepare_streaming_put(&req, "mybucket", "mykey", false)
+                .prepare_streaming_put(req, "mybucket", "mykey", false)
                 .unwrap(),
         );
         let state = Arc::new(ServerState {

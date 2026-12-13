@@ -76,9 +76,7 @@ async fn real_get_cancel_retains_admission_until_detached_synchronous_reader_exi
                 )
                 .unwrap()
                 .with_http_admission(admission.clone());
-                let trace = crate::http::new_request_trace_context();
-                let ids = crate::http::WireResponseIds::new(trace.request_id(), HOST);
-                let response = frontend.handle_s3_request(&request, &ids);
+                let response = frontend.handle_s3_request(request);
                 assert_eq!(response.status_code, 200);
                 let response = crate::http::contracts::prime(response, 4);
                 assert_eq!(response.status_code, 200);
@@ -87,13 +85,6 @@ async fn real_get_cancel_retains_admission_until_detached_synchronous_reader_exi
                     Some(admission),
                     4,
                     crate::http::ResponseFailureDiagnostics::new(false, false),
-                    crate::http::ResponseTraceMeta::new(
-                        trace,
-                        Arc::from(HOST),
-                        "GET",
-                        "/contract-bucket/key",
-                        "",
-                    ),
                 );
                 slot.attach_response(response.body());
                 let dropped = dropped_tx.lock().unwrap().take();

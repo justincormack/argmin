@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::operation::{EffectiveRequestKind, SmithyOperationKind};
 use super::response::{S3Response, WireResponseIds};
 use super::router::S3Operation;
-use super::{HttpFrontend, S3Request};
+use super::{HttpFrontend, S3Request, ServiceRequest};
 use crate::error::ServerError;
 use server_core::error::ExecutionCause;
 
@@ -25,7 +25,10 @@ mod permission_tests;
 mod streaming;
 #[cfg(test)]
 pub(super) mod testing;
-pub(super) use mapped::{ConversionFailure, MappedFailure};
+pub use mapped::DispatchedResponse;
+pub(super) use mapped::{
+    prime, s3_response_to_hyper, ConversionFailure, MappedFailure, ResponseOwner, ResponseTraceMeta,
+};
 pub(super) mod transport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +64,7 @@ enum ConditionalRequest {
 #[derive(Debug)]
 pub(super) struct Contract {
     // Bound once at selection. Workers and renderers cannot substitute IDs.
-    wire_ids: WireResponseIds,
+    context: ResponseTraceMeta,
     profile: Profile,
     resource: String,
     conditional_execution: server_core::conditional::ConditionalExecution,
@@ -72,25 +75,31 @@ pub(super) struct Contract {
 
 /// Dispatcher-written receipt. The outer worker owner can retain the actual
 /// selected contract after unwinding, but cannot select an operation from a panic.
-#[derive(Debug, Default)]
-pub(super) struct DispatchReceipt(std::sync::OnceLock<Arc<Contract>>);
+#[derive(Debug)]
+pub(super) struct DispatchReceipt {
+    context: ResponseTraceMeta,
+    selected: std::sync::OnceLock<Arc<Contract>>,
+}
 impl DispatchReceipt {
-    pub(super) fn selected(&self, contract: &Arc<Contract>) {
+    pub(super) fn new(context: ResponseTraceMeta) -> Self {
+        Self {
+            context,
+            selected: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn selected(&self, contract: &Arc<Contract>) {
         assert!(
-            self.0.set(Arc::clone(contract)).is_ok(),
+            self.selected.set(Arc::clone(contract)).is_ok(),
             "request dispatched twice"
         );
     }
-    pub(super) fn worker_failed(
-        &self,
-        failure: tokio::task::JoinError,
-        ids: &WireResponseIds,
-    ) -> S3Response {
+    pub(super) fn worker_failed(&self, failure: tokio::task::JoinError) -> DispatchedResponse {
         let contract = self
-            .0
+            .selected
             .get()
             .cloned()
-            .unwrap_or_else(|| Contract::protocol(ids));
+            .unwrap_or_else(|| Contract::protocol(&self.context));
         worker_failed(&contract, failure)
     }
 }
@@ -141,16 +150,16 @@ impl From<ServerError> for DispatchFailure {
 }
 
 impl Contract {
-    fn protocol(ids: &WireResponseIds) -> Arc<Self> {
-        Self::protocol_context("", None, ids)
+    fn protocol(context: &ResponseTraceMeta) -> Arc<Self> {
+        Self::protocol_context("", None, context)
     }
     fn protocol_context(
         resource: &str,
         admission: Option<super::HttpRequestAdmission>,
-        ids: &WireResponseIds,
+        context: &ResponseTraceMeta,
     ) -> Arc<Self> {
         Arc::new(Self {
-            wire_ids: ids.clone(),
+            context: context.clone(),
             profile: Profile::Protocol,
             resource: resource.to_string(),
             conditional_execution: server_core::conditional::ConditionalExecution::new(),
@@ -159,12 +168,13 @@ impl Contract {
             _http_admission: admission,
         })
     }
-    pub(super) fn selected(
+    fn selected(
         operation: &S3Operation,
-        req: &S3Request,
+        request: &ServiceRequest,
         streaming: bool,
-        ids: &WireResponseIds,
     ) -> Option<Arc<Self>> {
+        let req = request.request();
+        let context = request.context();
         let conditional = req.header("if-match").is_some() || req.header("if-none-match").is_some();
         let profile = match operation.effective_request_kind(&req.headers) {
             EffectiveRequestKind::Smithy(SmithyOperationKind::PutObject) => Profile::Put {
@@ -199,7 +209,7 @@ impl Contract {
             _ => None,
         };
         Some(Arc::new(Self {
-            wire_ids: ids.clone(),
+            context: context.clone(),
             profile,
             resource: req.path().to_string(),
             conditional_execution: server_core::conditional::ConditionalExecution::new(),
@@ -207,6 +217,10 @@ impl Contract {
             first_read: std::sync::Mutex::new(ReadStart::Unprimed),
             _http_admission: req.http_admission.clone(),
         }))
+    }
+
+    pub(super) fn trace(&self) -> &observability::TraceContext {
+        &self.context.context
     }
 
     pub(super) fn has_outgoing_body(&self, status: u16) -> bool {
@@ -513,7 +527,7 @@ impl Failure {
         Arc::try_unwrap(self.error).expect("unrendered failure has a unique source")
     }
 
-    pub(super) fn render(&self) -> S3Response {
+    pub(super) fn render(&self) -> DispatchedResponse {
         mapped::render(&self.authority, Arc::clone(&self.error))
     }
 }
@@ -551,14 +565,6 @@ pub(super) fn conversion_error_document(
     (body, diagnostic)
 }
 
-pub(super) fn conversion_failed(
-    response: S3Response,
-    error: ConversionFailure,
-    wire_ids: &WireResponseIds,
-) -> S3Response {
-    mapped::conversion_failed(response, error, wire_ids)
-}
-
 /// Admission precedes operation classification. This concrete transition mints
 /// a protocol context, never an invented PutObject profile or a caller-selected
 /// allowed set. Both a full queue and closed admission reject new work.
@@ -592,10 +598,10 @@ impl std::error::Error for AdmissionFailure {
 
 pub(super) fn admission_rejected(
     failure: AdmissionFailure,
-    wire_ids: &WireResponseIds,
-) -> S3Response {
+    context: &ResponseTraceMeta,
+) -> DispatchedResponse {
     mapped::admission_failed(
-        &Contract::protocol(wire_ids).authority(Stage::Admission),
+        &Contract::protocol(context).authority(Stage::Admission),
         failure,
     )
 }
@@ -620,60 +626,6 @@ impl FirstRead {
     pub(super) fn into_outcome(self) -> (Option<crate::coordinator::ReadChunk>, bool) {
         (self.chunk, self.complete)
     }
-}
-
-pub(super) fn prime(mut response: S3Response, chunk_size: usize) -> S3Response {
-    if let Some(contract) = response.contract.as_ref() {
-        if contract.has_outgoing_body(response.status_code) {
-            if let Some(stream) = response.stream.as_mut() {
-                let first = stream.next_chunk(chunk_size).and_then(|first| {
-                    if !stream.is_complete()
-                        && first.as_ref().is_none_or(|chunk| chunk.as_ref().is_empty())
-                    {
-                        Err(ServerError::InternalError {
-                            reason: "outgoing preflight made no progress without verified EOF"
-                                .to_string(),
-                        })
-                    } else {
-                        Ok(first)
-                    }
-                });
-                match first {
-                    Ok(first) => {
-                        let mut state = contract
-                            .first_read
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        assert!(
-                            matches!(*state, ReadStart::Unprimed),
-                            "GetObject preflight repeated"
-                        );
-                        *state = ReadStart::Ready(FirstRead {
-                            chunk: first,
-                            complete: stream.is_complete(),
-                        });
-                    }
-                    Err(error) => {
-                        let mut failure = contract
-                            .authority(Stage::OutgoingPreflight)
-                            .failure(error)
-                            .render();
-                        // These values were selected through the request's admitted
-                        // CORS lookup. Preserve only that enrichment, not successful
-                        // object/framing headers, and never start a new lookup here.
-                        failure
-                            .headers
-                            .extend(response.headers.into_iter().filter(|(name, _)| {
-                                name.to_ascii_lowercase().starts_with("access-control-")
-                                    || name.eq_ignore_ascii_case("vary")
-                            }));
-                        return failure;
-                    }
-                }
-            }
-        }
-    }
-    response
 }
 
 pub(super) fn observe_transport(
@@ -731,22 +683,51 @@ pub(super) fn abort_response(
     mapped
 }
 
-pub(super) fn prepare_streaming(
-    frontend: &HttpFrontend,
-    req: &S3Request,
-    bucket: &str,
-    key: &str,
-    uses_aws_chunked_transport: bool,
+/// Keep the selected PUT contract with the request across worker handoff.
+pub(super) struct StreamingPutRequest {
+    request: ServiceRequest,
+    bucket: storage::BucketName,
+    key: String,
     contract: Arc<Contract>,
-) -> Result<super::StreamingPutContext, Failure> {
-    streaming::prepare(
-        frontend,
-        req,
-        bucket,
-        key,
-        uses_aws_chunked_transport,
-        contract,
-    )
+}
+
+impl StreamingPutRequest {
+    pub(super) fn new(request: ServiceRequest, bucket: storage::BucketName, key: String) -> Self {
+        let operation = S3Operation::PutObject { bucket, key };
+        let contract = Contract::selected(&operation, &request, true).expect("ordinary PUT");
+        let S3Operation::PutObject { bucket, key } = operation else {
+            unreachable!()
+        };
+        Self {
+            request,
+            bucket,
+            key,
+            contract,
+        }
+    }
+
+    pub(super) fn request(&self) -> &S3Request {
+        self.request.request()
+    }
+
+    pub(super) fn contract(&self) -> &Arc<Contract> {
+        &self.contract
+    }
+
+    pub(super) fn prepare(
+        self,
+        frontend: &HttpFrontend,
+        chunked: bool,
+    ) -> Result<super::StreamingPutContext, Failure> {
+        streaming::prepare(
+            frontend,
+            self.request.request(),
+            self.bucket.as_str(),
+            &self.key,
+            chunked,
+            self.contract,
+        )
+    }
 }
 
 pub(super) fn execute<T>(
@@ -761,9 +742,9 @@ fn protocol_rejected(
     resource: &str,
     admission: Option<super::HttpRequestAdmission>,
     stage: Stage,
-    ids: &WireResponseIds,
-) -> S3Response {
-    Contract::protocol_context(resource, admission, ids)
+    context: &ResponseTraceMeta,
+) -> DispatchedResponse {
+    Contract::protocol_context(resource, admission, context)
         .authority(stage)
         .failure(error)
         .render()
@@ -772,40 +753,43 @@ pub(super) fn routing_rejected(
     error: ServerError,
     resource: &str,
     admission: Option<super::HttpRequestAdmission>,
-    ids: &WireResponseIds,
-) -> S3Response {
-    protocol_rejected(error, resource, admission, Stage::Routing, ids)
+    context: &ResponseTraceMeta,
+) -> DispatchedResponse {
+    protocol_rejected(error, resource, admission, Stage::Routing, context)
 }
 pub(super) fn parsing_rejected(
     error: ServerError,
     admission: Option<super::HttpRequestAdmission>,
-    ids: &WireResponseIds,
-) -> S3Response {
-    protocol_rejected(error, "", admission, Stage::RequestParsing, ids)
+    context: &ResponseTraceMeta,
+) -> DispatchedResponse {
+    protocol_rejected(error, "", admission, Stage::RequestParsing, context)
 }
 pub(super) fn body_collection_rejected(
     error: ServerError,
     admission: Option<super::HttpRequestAdmission>,
-    ids: &WireResponseIds,
-) -> S3Response {
-    protocol_rejected(error, "", admission, Stage::RequestBody, ids)
+    context: &ResponseTraceMeta,
+) -> DispatchedResponse {
+    protocol_rejected(error, "", admission, Stage::RequestBody, context)
 }
 
 pub(super) fn worker_failed(
     contract: &Arc<Contract>,
     failure: tokio::task::JoinError,
-) -> S3Response {
+) -> DispatchedResponse {
     mapped::worker_failed(contract, failure)
 }
 
-pub(super) fn body_error(ctx: &super::StreamingPutContext, error: ServerError) -> S3Response {
+pub(super) fn body_error(
+    ctx: &super::StreamingPutContext,
+    error: ServerError,
+) -> DispatchedResponse {
     ctx.contract
         .authority(Stage::RequestBody)
         .failure(error)
         .render()
 }
 
-pub(super) fn validation_error(contract: &Arc<Contract>, error: ServerError) -> S3Response {
+pub(super) fn validation_error(contract: &Arc<Contract>, error: ServerError) -> DispatchedResponse {
     contract
         .authority(Stage::Validation)
         .failure(error)
@@ -814,9 +798,32 @@ pub(super) fn validation_error(contract: &Arc<Contract>, error: ServerError) -> 
 
 pub(super) fn handle_buffered(
     frontend: &HttpFrontend,
-    req: &S3Request,
+    request: &ServiceRequest,
     operation: S3Operation,
-    contract: Arc<Contract>,
-) -> S3Response {
-    buffered::handle(frontend, req, operation, contract)
+) -> Result<DispatchedResponse, S3Operation> {
+    let Some(contract) = Contract::selected(&operation, request, false) else {
+        return Err(operation);
+    };
+    if let Some(receipt) = request.receipt() {
+        receipt.selected(&contract);
+    }
+    #[cfg(test)]
+    testing::before_request_worker(
+        &frontend.host_id,
+        testing::RequestWorkerPoint::BufferedDispatch,
+    );
+    Ok(buffered::handle(
+        frontend,
+        request.request(),
+        operation,
+        contract,
+    ))
+}
+
+pub(super) fn execute_put(
+    ctx: &super::StreamingPutContext,
+    action: impl FnOnce(&super::StreamingPutContext) -> Result<S3Response, ServerError>,
+) -> Result<DispatchedResponse, Failure> {
+    execute(ctx, || action(ctx))
+        .map(|response| DispatchedResponse::success(response, Arc::clone(&ctx.contract)))
 }
