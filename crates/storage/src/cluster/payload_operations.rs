@@ -4436,7 +4436,7 @@ impl StorageCluster {
                         stale_generation_id,
                     );
                 }
-                self.delete_complete_multipart_cleanup_best_effort(
+                self.delete_complete_multipart_active_stream_cleanup_best_effort(
                     &Self::complete_multipart_command_cleanup(commit),
                 );
             }

@@ -945,6 +945,7 @@ impl MetadataCommandPayload {
                     || !abort.cleanup.prepared_segments.is_empty()
             }
             Self::CommitStreamPart(commit) => !commit.displaced_segments.is_empty(),
+            Self::CommitMultipartObject(commit) => !commit.omitted_streaming_segments.is_empty(),
             _ => false,
         }
     }

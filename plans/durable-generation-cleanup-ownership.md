@@ -543,6 +543,22 @@ and test matrices are superseded by this section.
   all-feature Clippy passed; full workspace Nextest passed all 9,393 tests
   with zero skips in 272.793 seconds of test execution.
 
+### Retain omitted-part cleanup across completion recovery
+
+- `CommitMultipartObject` now retains its pending envelope while omitted
+  committed segments require physical cleanup. Terminal cleanup uses each
+  part's published cutoff and exact retained placement before retiring the
+  command. A failed participant leaves the applied command for the normal
+  recovery sweep. The delayed-duplicate regression now also injects a failed
+  omitted-part deletion and requires recovery to finish before retirement.
+- Active part streams remain best-effort. Their completion snapshot and
+  command still need publication cutoffs and prepared slots; that is the next
+  safety boundary in this milestone.
+- The focused omitted-part failure, successful omitted-part revocation, and
+  whole-upload abort control regressions passed. Formatting and strict
+  all-target, all-feature Clippy passed; full workspace Nextest passed all
+  9,401 tests with zero skips in 265.728 seconds of test execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

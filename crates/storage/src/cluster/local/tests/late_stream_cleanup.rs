@@ -172,9 +172,7 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
             request.expected_cleanup = snapshot.cleanup;
             request.selected_streaming_segments = snapshot.selected_streaming_segments;
             request.expected_stale_payload_source = snapshot.stale_payload_source;
-            cluster
-                .complete_multipart_upload_commit_serialized(request)
-                .unwrap();
+            cluster.complete_multipart_upload_commit_serialized(request)?;
         } else if matches!(
             target,
             Target::MultipartUpload | Target::FinalizedMultipartPart
@@ -529,16 +527,24 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
         let command = pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket)
             .expect("failed finalized-part cleanup must remain pending");
-        let MetadataCommandPayload::AbortMultipartUpload(pending) = command.payload() else {
-            panic!("expected a pending whole-upload abort");
-        };
-        assert!(pending.cleanup.revokes_stream_shard_writes());
-        assert_eq!(pending.cleanup.parts.len(), 2);
-        assert!(pending
-            .cleanup
-            .parts
-            .iter()
-            .any(|part| part.part_number == 2 && part.published_segment_cutoff.is_some()));
+        match command.payload() {
+            MetadataCommandPayload::AbortMultipartUpload(pending) => {
+                assert!(pending.cleanup.revokes_stream_shard_writes());
+                assert_eq!(pending.cleanup.parts.len(), 2);
+                assert!(pending.cleanup.parts.iter().any(|part| {
+                    part.part_number == 2 && part.published_segment_cutoff.is_some()
+                }));
+            }
+            MetadataCommandPayload::CommitMultipartObject(pending)
+                if matches!(target, Target::OmittedMultipartPart) =>
+            {
+                assert_eq!(pending.omitted_parts.len(), 1);
+                assert_eq!(pending.omitted_streaming_segments.len(), 1);
+                assert_eq!(pending.omitted_parts[0].part_number, 2);
+                assert!(pending.omitted_parts[0].published_segment_cutoff.is_some());
+            }
+            _ => panic!("expected a pending multipart terminal cleanup"),
+        }
         drop(hook);
         assert_eq!(
             cluster
@@ -686,6 +692,14 @@ fn completion_revokes_omitted_finalized_part_before_deleting_shards() {
     assert_abort_fences_delayed_stream_write(
         Target::OmittedMultipartPart,
         PauseAfter::PublishedAppend,
+    );
+}
+
+#[test]
+fn completion_retains_failed_omitted_part_cleanup() {
+    assert_abort_fences_delayed_stream_write(
+        Target::OmittedMultipartPart,
+        PauseAfter::PublishedAppendCleanupFailure,
     );
 }
 

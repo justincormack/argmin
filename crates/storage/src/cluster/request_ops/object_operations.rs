@@ -5065,14 +5065,10 @@ impl super::StorageCluster {
         scan
     }
 
-    pub(super) fn delete_complete_multipart_cleanup_best_effort(
+    pub(super) fn delete_complete_multipart_active_stream_cleanup_best_effort(
         &self,
         cleanup: &CompleteMultipartCommitCleanup,
     ) {
-        let _ = self.delete_multipart_part_segments_at_retained_epoch(
-            &cleanup.omitted_streaming_segments,
-            &cleanup.omitted_parts,
-        );
         self.delete_staged_stream_segment_payload_shards_best_effort(
             &cleanup.stream_upload_segments,
         );
@@ -5112,7 +5108,7 @@ impl super::StorageCluster {
         first_error.map_or(Ok(confirmed), Err)
     }
 
-    fn delete_multipart_part_segments_at_retained_epoch(
+    pub(super) fn delete_multipart_part_segments_at_retained_epoch(
         &self,
         segments: &[MultipartPartSegmentRecord],
         parts: &[MultipartPartRecord],
