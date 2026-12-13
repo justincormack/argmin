@@ -2434,6 +2434,8 @@ fn raft_config(
             broadcast_submitted_on_append: Some(false),
             // Leadership transfer must not inherit a stale target backoff.
             reset_backoff_on_transfer_leader: Some(true),
+            // Keep the full committed-log read barrier and existing follower apply policy.
+            enable_relaxed_read: Some(false),
             enable_tick: timers_enabled,
             enable_heartbeat: timers_enabled,
             enable_elect: timers_enabled,

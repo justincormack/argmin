@@ -3986,6 +3986,86 @@ fn control_plane_raft_unix_peer_network_read_eof_is_unreachable() {
 }
 
 #[test]
+fn control_plane_raft_unix_peer_append_stream_drains_and_reuses_network() {
+    ControlPlaneRaftTypeConfig::run(async {
+        let (_socket_dir, socket_path) = raft_unix_socket_path("append-stream-drain");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let identity = ControlPlaneRaftPeerFrameIdentity::new("append-stream-drain", 1, 2);
+        let limits = ControlPlaneRaftPeerTransportLimits::default();
+        let server = thread::spawn(move || {
+            for index in 1..=4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let frame = read_control_plane_raft_peer_transport_frame(
+                    &mut stream,
+                    limits.max_frame_bytes,
+                )
+                .unwrap();
+                let request =
+                    ControlPlaneRaftPeerRpcRequest::decode_frame_for_peer(&frame, &identity)
+                        .unwrap();
+                let ControlPlaneRaftPeerRpcRequest::AppendEntries(request) = request else {
+                    panic!("expected append request");
+                };
+                assert_eq!(request.prev_log_id, Some(raft_log_id(7, 1, index)));
+                let response =
+                    ControlPlaneRaftPeerRpcResponse::AppendEntries(Ok(request.prev_log_id))
+                        .encode_frame_for_peer(&reverse_raft_peer_frame_identity(&identity))
+                        .unwrap();
+                write_control_plane_raft_peer_transport_frame(&mut stream, &response).unwrap();
+            }
+        });
+        let node = BasicNode::new(socket_path.to_string_lossy());
+        let policy = ControlPlaneRaftPeerTransportPolicy::new(
+            "append-stream-drain",
+            BTreeMap::from([(1, BasicNode::new("local")), (2, node.clone())]),
+            limits,
+        );
+        let mut factory =
+            ControlPlaneRaftPeerNetworkFactory::new(1, policy, Duration::from_secs(5));
+        let mut network = factory.new_client(2, &node).await;
+
+        for first_index in [1, 3] {
+            let requests = (first_index..first_index + 2)
+                .map(|index| AppendEntriesRequest {
+                    vote: Vote::<ControlPlaneRaftLeaderId>::new_committed(7, 1),
+                    prev_log_id: Some(raft_log_id(7, 1, index)),
+                    entries: vec![],
+                    leader_commit: None,
+                })
+                .collect::<Vec<_>>();
+            // OpenRaft 0.10.2 drains replication after closing its input. Our
+            // unary adapter must deliver every pending reply and then finish,
+            // leaving the same network instance usable for the next stream.
+            ControlPlaneRaftTypeConfig::timeout(Duration::from_secs(10), async {
+                let mut responses = network
+                    .stream_append(
+                        futures_util::stream::iter(requests),
+                        RPCOption::new(Duration::from_secs(5)),
+                    )
+                    .await
+                    .unwrap();
+                for index in first_index..first_index + 2 {
+                    assert_eq!(
+                        responses.next().await.unwrap().unwrap().unwrap(),
+                        Some(raft_log_id(7, 1, index))
+                    );
+                }
+                assert!(responses.next().await.is_none());
+            })
+            .await
+            .expect("closed append stream must drain and terminate");
+        }
+        server.join().unwrap();
+    });
+}
+
+#[test]
 fn control_plane_raft_unix_peer_network_stalled_peer_does_not_block_runtime() {
     ControlPlaneRaftTypeConfig::run(async {
         let (_socket_dir, socket_path) = raft_unix_socket_path("vote-stalled");

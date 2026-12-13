@@ -894,6 +894,12 @@ current leader's lease. These fields are peer-only: shared durable value codecs,
 restart artifact v6, WAL frame v2, authentication envelope v1, transport framing,
 and `argmin-raft/1` ALPN do not change.
 
+The 0.10.2 upgrade retains the peer-v5, restart-v6, and WAL-frame-v2 byte-exact
+catalogues. The new timer, apply-worker, and RPC-draining behavior changes no
+encoded adapter values. Relaxed reads remain disabled. Unix and TLS exchanges
+retain transport-owned absolute deadlines; the sequential append adapter drains
+finite inputs and terminates before its network instance is reused.
+
 ### Raft restart and WAL evidence inventory (2026-08-09)
 
 The former combined Raft restart/WAL row contains four self-describing formats. The restart

@@ -810,6 +810,25 @@ complete intersecting membership changes with one entry. Restart, membership,
 durability, and exact-format tests
 remain the acceptance boundary; no old-format reader is introduced.
 
+The 2026-12-13 review upgrades the exact pin from 0.10.0 to 0.10.2,
+including the matching macros and Tokio runtime crates. The intervening releases
+replace periodic ticking with independent election and heartbeat deadlines,
+batch state-machine application, and fix replication recovery, initialization
+flush ordering, and snapshot acknowledgement durability. Production already
+sets election and heartbeat controls separately; relaxed reads remain explicitly
+disabled so the committed-log read barrier and follower apply policy are retained.
+
+OpenRaft now retains heartbeat, vote, pre-vote, and transfer RPCs until the
+transport returns, and drains stopped replication streams. Our Unix and TLS
+transports enforce the smaller of the configured RPC timeout and soft TTL over
+the complete exchange. The default sequential append stream uses those same
+bounded calls; a regression test checks that finite inputs deliver their replies,
+terminate, and allow reuse of the network instance. Existing stalled-peer,
+deadline, leadership, restart, and durability tests remain acceptance checks.
+The adapter needs no source-API conversion. Peer v5, restart v6, and WAL frame v2
+retain their exact fixtures and encodings; no format advancement or compatibility
+reader is introduced. The dependency update also removes OpenRaft's chrono tree.
+
 ### 4.3 Complete Operational Metrics And Resource Bounds
 
 - add bounded runtime counters for storage RPC connection, session, admission,
