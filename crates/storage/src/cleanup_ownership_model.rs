@@ -23,6 +23,7 @@ mod fanout;
 mod introduction;
 mod issuer;
 mod lookahead;
+mod multipart_completion;
 mod preinstall;
 mod prepared_stream;
 mod publication;

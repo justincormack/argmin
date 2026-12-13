@@ -495,6 +495,27 @@ and test matrices are superseded by this section.
 - Formatting, strict all-target and all-feature Clippy, and all 9,392 workspace
   Nextest tests passed with zero skips in 244.476 seconds of test execution.
 
+### Bound multipart completion cleanup ownership
+
+- A bounded state model now treats the selected part, an omitted committed
+  part, and an active prepared part as distinct exact payloads. It explores
+  completion, independent file and acknowledgement delivery and cleanup,
+  finite publication authority, one restart, and owner retirement. The graph
+  is exhausted below a 100,000-state limit with two participants per payload
+  and three logical clock ticks.
+- Safety requires the selected payload to remain present, a cleaned participant
+  to stay absent, and both unselected owners to survive until exclusion and
+  deletion are confirmed. Required reachability includes recovery, rejection
+  of both delayed effects before cutoff, and a path to retirement after both
+  participants confirm cleanup. Seven deliberately broken variants each yield
+  a counterexample: dropped omitted or active ownership, lost restart custody,
+  either missing cutoff, early retirement, and deletion of selected payload.
+- This is a protocol model, not an implementation test. Completion still needs
+  the durable owner handoff and autonomous retry described below; the current
+  active-session completion path remains unsafe for delayed preparation.
+- Formatting, strict all-target and all-feature Clippy, and all 9,393 workspace
+  Nextest tests passed with zero skips in 265.601 seconds of test execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to
