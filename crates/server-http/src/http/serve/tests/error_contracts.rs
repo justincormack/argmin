@@ -251,19 +251,37 @@ async fn scoped_socket_credential_region_uses_real_get_and_streaming_put_dispatc
     let mut frontend = setup_frontend_in_region(tmp.path(), "us-west-2");
     Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
     create_test_bucket(&frontend, "contract-bucket");
+    // Hold the GET in its blocking dispatcher after mapping. Let the streaming
+    // PUT on the same host finish first, including its transport diagnostics.
     let (tx, rx) = std::sync::mpsc::channel();
-    let _observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
-        let _ = tx.send(observation);
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
+        let hold = observation.profile == "Get { conditional: false }";
+        tx.send(observation).unwrap();
+        if hold {
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
     });
+    let (finished, traces) = std::sync::mpsc::channel();
+    observer.observe_completion(move |event| {
+        if let crate::http::contracts::testing::CompletionObservation::Transport {
+            completed: true,
+            ..
+        } = event
+        {
+            finished
+                .send(observability::current_context().unwrap())
+                .unwrap();
+        }
+    });
+
     let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
-    for (method, expected_profile, payload) in [
-        ("GET", "Get { conditional: false }", b"".as_slice()),
-        (
-            "PUT",
-            "Put { conditional: false, body: Streaming }",
-            b"payload".as_slice(),
-        ),
-    ] {
+    let send = move |method: &'static str, payload: &'static [u8]| {
+        let addr = addr.clone();
         let signed = sign_headers(method, "/contract-bucket/key", &addr, payload, &[]);
         let request = format!(
             "{method} /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -272,18 +290,32 @@ async fn scoped_socket_credential_region_uses_real_get_and_streaming_put_dispatc
             signed.amz_content_sha256,
             payload.len()
         );
-        let raw = send_raw_http_request(&addr, &request, payload);
-        ContractWireResponse::from_wire(&raw).assert_credential_region(HOST_ID);
-        // Mapping precedes response handoff, so receiving the whole response
-        // establishes this observation without timing polling.
-        let observation = rx
-            .try_recv()
-            .expect("actual dispatcher mapping observation");
+        tokio::task::spawn_blocking(move || {
+            ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, payload))
+        })
+    };
+    let check_mapping = |expected_profile: &str| {
+        let observation = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(observation.profile, expected_profile);
         assert_eq!(observation.stage, "Authentication");
         assert_eq!(observation.identity, "CredentialRegion");
         assert_eq!(observation.channel, "OrdinaryXml");
-    }
+    };
+    let check_wire = |response: ContractWireResponse| {
+        response.assert_credential_region(HOST_ID);
+        let trace = traces.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(response.headers["x-amz-request-id"], trace.request_id());
+        trace
+    };
+
+    let get = send("GET", b"");
+    check_mapping("Get { conditional: false }");
+    let put = send("PUT", b"payload");
+    check_mapping("Put { conditional: false, body: Streaming }");
+    let put_trace = check_wire(put.await.unwrap());
+    release.send(()).unwrap();
+    let get_trace = check_wire(get.await.unwrap());
+    assert_ne!(get_trace.request_id(), put_trace.request_id());
 }
 
 #[tokio::test(flavor = "multi_thread")]

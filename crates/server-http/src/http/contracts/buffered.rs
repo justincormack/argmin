@@ -9,7 +9,6 @@ pub(super) fn handle(
     req: &S3Request,
     operation: S3Operation,
     contract: Arc<Contract>,
-    wire_ids: &WireResponseIds,
 ) -> S3Response {
     let bucket = operation.bucket_name().expect("selected object operation");
     let auth = match frontend.authenticate_for_service(req, Some(bucket.as_str()), ServiceKind::S3)
@@ -19,7 +18,7 @@ pub(super) fn handle(
             let mut response = contract
                 .authority(Stage::Authentication)
                 .failure(error)
-                .render(wire_ids);
+                .render();
             if let Some(origin) = req.header("origin") {
                 if let Ok(admission) = frontend.coordinator.admit_storage_route_for_request() {
                     frontend.apply_cors_headers(
@@ -36,12 +35,7 @@ pub(super) fn handle(
     };
     let admission = match frontend.coordinator.admit_storage_route_for_request() {
         Ok(admission) => admission,
-        Err(error) => {
-            return contract
-                .authority(Stage::Admission)
-                .failure(error)
-                .render(wire_ids)
-        }
+        Err(error) => return contract.authority(Stage::Admission).failure(error).render(),
     };
     let result = frontend
         .enforce_bucket_region_for_operation(&admission, &operation, &auth)
@@ -75,7 +69,7 @@ pub(super) fn handle(
             response.contract = Some(Arc::clone(&contract));
             response
         }
-        Err(error) => error.render(wire_ids),
+        Err(error) => error.render(),
     };
     if let Some(origin) = req.header("origin") {
         frontend.apply_cors_headers(

@@ -217,7 +217,7 @@ fn scoped_zero_read_budget_is_not_an_eof_proof_or_successful_get() {
     let ids = WireResponseIds::new("zero-budget-request", "zero-budget-host");
     let response = frontend.handle_s3_request(&request, &ids);
     assert_eq!(response.status_code, 200);
-    let response = crate::http::contracts::prime(response, 0, &ids);
+    let response = crate::http::contracts::prime(response, 0);
     assert_eq!(response.status_code, 500);
     assert!(
         response.stream.is_none(),

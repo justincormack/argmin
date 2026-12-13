@@ -882,7 +882,6 @@ async fn handle(
 ) -> Result<http::Response<S3HyperBody>, Infallible> {
     let trace = crate::http::new_request_trace_context();
     let _trace = observability::AttachedTrace::new(trace.clone());
-    let wire_ids = WireResponseIds::new(trace.request_id(), state.host_id.clone());
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
@@ -894,6 +893,7 @@ async fn handle(
         &path,
         &query,
     );
+    let wire_ids = &response_trace.wire_ids;
     #[cfg(feature = "deep-tracing")]
     let query_summary = observability::query_summary(&query);
     #[cfg(feature = "deep-tracing")]
@@ -984,7 +984,7 @@ async fn handle(
                     timeout_us: state.config.request_wait_timeout.as_micros(),
                 },
             );
-            let resp = super::contracts::admission_rejected(failure, &wire_ids);
+            let resp = super::contracts::admission_rejected(failure, wire_ids);
             return Ok(response_to_hyper_with_request_body(
                 &state,
                 resp,
@@ -1015,10 +1015,10 @@ async fn handle(
                         err,
                         "",
                         Some(request_admission.clone()),
-                        &wire_ids,
+                        wire_ids,
                     ),
                     StreamingEntryFailure::Legacy(err) => {
-                        S3Response::error_with_ids(&err, "", &wire_ids)
+                        S3Response::error_with_ids(&err, "", wire_ids)
                     }
                 },
                 body,
@@ -1047,10 +1047,10 @@ async fn handle(
                         super::contracts::parsing_rejected(
                             err,
                             Some(request_admission.clone()),
-                            &wire_ids,
+                            wire_ids,
                         )
                     } else {
-                        S3Response::error_with_ids(&err, "", &wire_ids)
+                        S3Response::error_with_ids(&err, "", wire_ids)
                     },
                     body,
                     Some(request_admission),
@@ -1068,6 +1068,7 @@ async fn handle(
                 },
                 &s3req,
                 true,
+                wire_ids,
             ),
             StreamingWriteOp::UploadPart { .. } => None,
         };
@@ -1077,10 +1078,8 @@ async fn handle(
                 return Ok(response_to_hyper_with_request_body(
                     &state,
                     match streaming_contract.as_ref() {
-                        Some(contract) => {
-                            super::contracts::validation_error(contract, err, &wire_ids)
-                        }
-                        None => S3Response::error_with_ids(&err, "", &wire_ids),
+                        Some(contract) => super::contracts::validation_error(contract, err),
+                        None => S3Response::error_with_ids(&err, "", wire_ids),
                     },
                     body,
                     Some(request_admission),
@@ -1098,7 +1097,6 @@ async fn handle(
                     key,
                     chunked,
                     trace.clone(),
-                    wire_ids.clone(),
                     streaming_contract.expect("ordinary PUT contract"),
                 )
                 .await;
@@ -1171,7 +1169,7 @@ async fn handle(
                 Err(err) => {
                     return Ok(response_to_hyper_with_request_body(
                         &state,
-                        S3Response::error_with_ids(&err, "", &wire_ids),
+                        S3Response::error_with_ids(&err, "", wire_ids),
                         body,
                         Some(request_admission),
                         response_trace,
@@ -1224,7 +1222,7 @@ async fn handle(
             Err(err) => {
                 return Ok(response_to_hyper_with_request_body(
                     &state,
-                    S3Response::error_with_ids(&err, "", &wire_ids),
+                    S3Response::error_with_ids(&err, "", wire_ids),
                     body,
                     Some(request_admission),
                     response_trace,
@@ -1248,7 +1246,7 @@ async fn handle(
             }
         })
         .await
-        .unwrap_or_else(|_| internal_error_response(&wire_ids));
+        .unwrap_or_else(|_| internal_error_response(wire_ids));
         return Ok(response_to_hyper_with_request_body(
             &state,
             resp,
@@ -1280,10 +1278,10 @@ async fn handle(
                     super::contracts::body_collection_rejected(
                         err,
                         Some(request_admission.clone()),
-                        &wire_ids,
+                        wire_ids,
                     )
                 } else {
-                    S3Response::error_with_ids(&err, "", &wire_ids)
+                    S3Response::error_with_ids(&err, "", wire_ids)
                 },
                 body,
                 Some(request_admission),
@@ -1311,10 +1309,10 @@ async fn handle(
                     super::contracts::parsing_rejected(
                         err,
                         Some(request_admission.clone()),
-                        &wire_ids,
+                        wire_ids,
                     )
                 } else {
-                    S3Response::error_with_ids(&err, "", &wire_ids)
+                    S3Response::error_with_ids(&err, "", wire_ids)
                 },
                 body,
                 Some(request_admission),
@@ -1338,14 +1336,10 @@ async fn handle(
                 &wire_ids_for_blocking,
             ),
         };
-        super::contracts::prime(
-            response,
-            state_ref.config.stream_read_chunk_size,
-            &wire_ids_for_blocking,
-        )
+        super::contracts::prime(response, state_ref.config.stream_read_chunk_size)
     })
     .await
-    .unwrap_or_else(|failure| receipt.worker_failed(failure, &wire_ids));
+    .unwrap_or_else(|failure| receipt.worker_failed(failure, wire_ids));
 
     Ok(response_to_hyper_with_request_body(
         &state,
@@ -3327,7 +3321,6 @@ async fn handle_streaming_put(
     key: String,
     chunked: ChunkedMode,
     trace: observability::TraceContext,
-    wire_ids: WireResponseIds,
     contract: Arc<super::contracts::Contract>,
 ) -> S3Response {
     let idle_timeout = state.config.body_idle_timeout;
@@ -3363,7 +3356,7 @@ async fn handle_streaming_put(
         Ok(Ok(ctx)) => ctx,
         Ok(Err(err)) => {
             return finish_streaming_prepare_failure(
-                err.render(&wire_ids),
+                err.render(),
                 err.error(),
                 has_auth_attempt,
                 body,
@@ -3374,7 +3367,7 @@ async fn handle_streaming_put(
         Err(failure) => {
             let err = internal_error();
             return finish_streaming_prepare_failure(
-                super::contracts::worker_failed(&contract, failure, &wire_ids),
+                super::contracts::worker_failed(&contract, failure),
                 &err,
                 has_auth_attempt,
                 body,
@@ -3384,8 +3377,7 @@ async fn handle_streaming_put(
         }
     };
     let ctx = Arc::new(ctx);
-    let error_response =
-        |err: ServerError, ids: &WireResponseIds| super::contracts::body_error(&ctx, err, ids);
+    let error_response = |err| super::contracts::body_error(&ctx, err);
     if ctx.auth_mode == auth::AuthMode::PresignedSigV4 && chunked != ChunkedMode::None {
         let err = presigned_streaming_body_error(
             body,
@@ -3394,12 +3386,12 @@ async fn handle_streaming_put(
             idle_timeout,
         )
         .await;
-        return error_response(err, &wire_ids);
+        return error_response(err);
     }
     // Build chunked decoder if needed.
     let mut decoder = match make_chunked_decoder(&chunked, ctx.streaming_signing.as_ref()) {
         Ok(decoder) => decoder,
-        Err(err) => return error_response(err, &wire_ids),
+        Err(err) => return error_response(err),
     };
     let mut payload_sha256_hasher = claimed_payload_sha256
         .as_ref()
@@ -3446,7 +3438,7 @@ async fn handle_streaming_put(
                                 Ok(p) => p,
                                 Err(err) => {
                                     abort_streaming(&state, &ctx, session_id.clone()).await;
-                                    return error_response(err, &wire_ids);
+                                    return error_response(err);
                                 }
                             };
                             let mut ingest = StreamingPutIngestState {
@@ -3498,29 +3490,23 @@ async fn handle_streaming_put(
             }
             RouteBoundedBodyWait::Ready(Some(Err(_))) => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(
-                    ServerError::InvalidRequest {
-                        reason: "failed to read request body".to_string(),
-                    },
-                    &wire_ids,
-                );
+                return error_response(ServerError::InvalidRequest {
+                    reason: "failed to read request body".to_string(),
+                });
             }
             RouteBoundedBodyWait::Ready(None) => break, // Body complete
             RouteBoundedBodyWait::TimedOut => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(
-                    match ctx.storage_route_admission().require_valid_now() {
-                        Err(error) => ServerError::from_storage_failure(error),
-                        Ok(()) => ServerError::InvalidRequest {
-                            reason: "request body read timed out".to_string(),
-                        },
+                return error_response(match ctx.storage_route_admission().require_valid_now() {
+                    Err(error) => ServerError::from_storage_failure(error),
+                    Ok(()) => ServerError::InvalidRequest {
+                        reason: "request body read timed out".to_string(),
                     },
-                    &wire_ids,
-                );
+                });
             }
             RouteBoundedBodyWait::RouteInvalid(error) => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(error, &wire_ids);
+                return error_response(error);
             }
         }
     }
@@ -3549,7 +3535,7 @@ async fn handle_streaming_put(
     if let Some(dec) = decoder {
         if !dec.is_done() {
             abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(ServerError::IncompleteBody, &wire_ids);
+            return error_response(ServerError::IncompleteBody);
         }
         let trailers = dec.into_trailers();
         if let Err(err) = validate_chunked_post_decode(
@@ -3559,13 +3545,13 @@ async fn handle_streaming_put(
             declared_trailer.as_deref(),
         ) {
             abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(err, &wire_ids);
+            return error_response(err);
         }
         match extract_checksum_trailers(&trailers) {
             Ok(tc) => trailer_checksums = tc,
             Err(err) => {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(err, &wire_ids);
+                return error_response(err);
             }
         }
     }
@@ -3574,13 +3560,10 @@ async fn handle_streaming_put(
         let actual = sha256_hex_from_digest(&h.finalize());
         if &actual != claimed {
             abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(
-                ServerError::XAmzContentSHA256Mismatch {
-                    client_hash: claimed.clone(),
-                    server_hash: actual,
-                },
-                &wire_ids,
-            );
+            return error_response(ServerError::XAmzContentSHA256Mismatch {
+                client_hash: claimed.clone(),
+                server_hash: actual,
+            });
         }
     }
 
@@ -3590,7 +3573,7 @@ async fn handle_streaming_put(
         actual_bytes.copy_from_slice(actual.as_ref());
         if let Err(err) = claim.verify(&actual_bytes) {
             abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(err, &wire_ids);
+            return error_response(err);
         }
     }
 
@@ -3602,10 +3585,7 @@ async fn handle_streaming_put(
             // Inline checksum header: verify against streamed body.
             if *claimed != actual_b64 {
                 abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(
-                    ServerError::ChecksumDigestMismatch { algorithm },
-                    &wire_ids,
-                );
+                return error_response(ServerError::ChecksumDigestMismatch { algorithm });
             }
         } else {
             // Trailing checksum: exactly one trailer expected.
@@ -3613,22 +3593,16 @@ async fn handle_streaming_put(
                 1 => {
                     if trailer_checksums[0].1 != actual_b64 {
                         abort_streaming(&state, &ctx, session_id.clone()).await;
-                        return error_response(
-                            ServerError::ChecksumDigestMismatch { algorithm },
-                            &wire_ids,
-                        );
+                        return error_response(ServerError::ChecksumDigestMismatch { algorithm });
                     }
                 }
                 0 => {} // No checksum trailer in body — nothing to validate.
                 _ => {
                     // Multiple distinct checksum trailers — reject.
                     abort_streaming(&state, &ctx, session_id.clone()).await;
-                    return error_response(
-                        ServerError::InvalidRequest {
-                            reason: "multiple checksum trailers not supported".to_string(),
-                        },
-                        &wire_ids,
-                    );
+                    return error_response(ServerError::InvalidRequest {
+                        reason: "multiple checksum trailers not supported".to_string(),
+                    });
                 }
             }
         }
@@ -3666,8 +3640,8 @@ async fn handle_streaming_put(
         .await
         {
             Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => err.render(&wire_ids),
-            Err(failure) => super::contracts::worker_failed(&ctx.contract, failure, &wire_ids),
+            Ok(Err(err)) => err.render(),
+            Err(failure) => super::contracts::worker_failed(&ctx.contract, failure),
         };
     }
 
@@ -3783,11 +3757,11 @@ async fn handle_streaming_put(
         }
         Ok(Err(err)) => {
             abort_streaming(&state, &ctx, Some(active_session_id.clone())).await;
-            err.render(&wire_ids)
+            err.render()
         }
         Err(failure) => {
             abort_streaming(&state, &ctx, Some(active_session_id)).await;
-            super::contracts::worker_failed(&ctx.contract, failure, &wire_ids)
+            super::contracts::worker_failed(&ctx.contract, failure)
         }
     }
 }
@@ -3856,7 +3830,6 @@ async fn ensure_streaming_put_session(
     body_bytes_received: u64,
     abort_guard: &Arc<StreamingAbortGuard>,
 ) -> Result<(), Box<S3Response>> {
-    let wire_ids = WireResponseIds::new(ctx.trace.request_id(), state.host_id.clone());
     if let Some(existing) = session_id.as_ref() {
         abort_guard.arm_put(ctx, existing);
         abort_guard.start_put_heartbeat(ctx, existing);
@@ -3919,11 +3892,10 @@ async fn ensure_streaming_put_session(
             *session_id = Some(new_session_id);
             Ok(())
         }
-        Ok(Err(err)) => Err(Box::new(err.render(&wire_ids))),
+        Ok(Err(err)) => Err(Box::new(err.render())),
         Err(failure) => Err(Box::new(super::contracts::worker_failed(
             &ctx.contract,
             failure,
-            &wire_ids,
         ))),
     }
 }
@@ -3935,7 +3907,6 @@ async fn append_streaming_put_buffer(
     flush_data: PooledSegmentBuffer,
     body_bytes_received: u64,
 ) -> Result<(), Box<S3Response>> {
-    let wire_ids = WireResponseIds::new(ctx.trace.request_id(), state.host_id.clone());
     ensure_streaming_put_session(
         state,
         ctx,
@@ -4027,14 +3998,13 @@ async fn append_streaming_put_buffer(
         }
         Ok((Err(err), _flush_data)) => {
             abort_streaming(state, ctx, append.session_id.clone()).await;
-            Err(Box::new(err.render(&wire_ids)))
+            Err(Box::new(err.render()))
         }
         Err(failure) => {
             abort_streaming(state, ctx, append.session_id.clone()).await;
             Err(Box::new(super::contracts::worker_failed(
                 &ctx.contract,
                 failure,
-                &wire_ids,
             )))
         }
     }
@@ -4046,9 +4016,7 @@ async fn ingest_streaming_put_payload(
     payload: &[u8],
     ingest: &mut StreamingPutIngestState<'_>,
 ) -> Result<(), Box<S3Response>> {
-    let error_response =
-        |err: ServerError, ids: &WireResponseIds| super::contracts::body_error(ctx, err, ids);
-    let wire_ids = WireResponseIds::new(ctx.trace.request_id(), state.host_id.clone());
+    let error_response = |err| super::contracts::body_error(ctx, err);
     if payload.is_empty() {
         return Ok(());
     }
@@ -4067,13 +4035,10 @@ async fn ingest_streaming_put_payload(
     *ingest.total_size += payload.len() as u64;
     if *ingest.total_size > MAX_OBJECT_SIZE {
         abort_streaming(state, ctx, ingest.session_id.clone()).await;
-        return Err(Box::new(error_response(
-            ServerError::ObjectTooLarge {
-                size: *ingest.total_size,
-                max: MAX_OBJECT_SIZE,
-            },
-            &wire_ids,
-        )));
+        return Err(Box::new(error_response(ServerError::ObjectTooLarge {
+            size: *ingest.total_size,
+            max: MAX_OBJECT_SIZE,
+        })));
     }
     if !*ingest.body_started_emitted {
         *ingest.body_started_emitted = true;

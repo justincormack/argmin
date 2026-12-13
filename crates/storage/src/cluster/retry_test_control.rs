@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::test_support::TestPutSettlementError;
 use std::sync::OnceLock;
 
 mod pending;
@@ -361,7 +362,7 @@ impl HeldDirectPutTerminal {
             command,
         }
     }
-    pub(crate) fn settle(mut self) -> Result<(), ObjectPgActionError> {
+    pub(crate) fn settle(mut self) -> Result<(), TestPutSettlementError> {
         drop(self.hook.take());
         let command = self
             .command
@@ -370,19 +371,8 @@ impl HeldDirectPutTerminal {
             .take()
             .ok_or_else(|| ObjectPgActionError::InvalidRequest {
                 reason: "terminal control did not observe a command".to_string(),
-            })?;
-        match self
-            .cluster
-            .drain_pending_metadata_command_with_authorized_recovery_source(
-                command.id().pg_id(),
-                &command,
-                &command,
-                &self.cluster,
-            )? {
-            PendingMetadataCommandOutcome::Applied => Ok(()),
-            _ => Err(ObjectPgActionError::InvalidRequest {
-                reason: "observed terminal command did not settle".to_string(),
-            }),
-        }
+            })
+            .map_err(TestPutSettlementError::storage)?;
+        pending::settle_observed_put(&self.cluster, &command)
     }
 }

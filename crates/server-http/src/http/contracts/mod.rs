@@ -24,8 +24,6 @@ mod mapped;
 mod permission_tests;
 mod streaming;
 #[cfg(test)]
-mod structure_tests;
-#[cfg(test)]
 pub(super) mod testing;
 pub(super) use mapped::{ConversionFailure, MappedFailure};
 pub(super) mod transport;
@@ -62,6 +60,8 @@ enum ConditionalRequest {
 /// supplied; selection consumes the actual route discriminator and headers.
 #[derive(Debug)]
 pub(super) struct Contract {
+    // Bound once at selection. Workers and renderers cannot substitute IDs.
+    wire_ids: WireResponseIds,
     profile: Profile,
     resource: String,
     conditional_execution: server_core::conditional::ConditionalExecution,
@@ -86,8 +86,12 @@ impl DispatchReceipt {
         failure: tokio::task::JoinError,
         ids: &WireResponseIds,
     ) -> S3Response {
-        let contract = self.0.get().cloned().unwrap_or_else(Contract::protocol);
-        worker_failed(&contract, failure, ids)
+        let contract = self
+            .0
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Contract::protocol(ids));
+        worker_failed(&contract, failure)
     }
 }
 
@@ -137,14 +141,16 @@ impl From<ServerError> for DispatchFailure {
 }
 
 impl Contract {
-    fn protocol() -> Arc<Self> {
-        Self::protocol_context("", None)
+    fn protocol(ids: &WireResponseIds) -> Arc<Self> {
+        Self::protocol_context("", None, ids)
     }
     fn protocol_context(
         resource: &str,
         admission: Option<super::HttpRequestAdmission>,
+        ids: &WireResponseIds,
     ) -> Arc<Self> {
         Arc::new(Self {
+            wire_ids: ids.clone(),
             profile: Profile::Protocol,
             resource: resource.to_string(),
             conditional_execution: server_core::conditional::ConditionalExecution::new(),
@@ -157,6 +163,7 @@ impl Contract {
         operation: &S3Operation,
         req: &S3Request,
         streaming: bool,
+        ids: &WireResponseIds,
     ) -> Option<Arc<Self>> {
         let conditional = req.header("if-match").is_some() || req.header("if-none-match").is_some();
         let profile = match operation.effective_request_kind(&req.headers) {
@@ -192,6 +199,7 @@ impl Contract {
             _ => None,
         };
         Some(Arc::new(Self {
+            wire_ids: ids.clone(),
             profile,
             resource: req.path().to_string(),
             conditional_execution: server_core::conditional::ConditionalExecution::new(),
@@ -505,8 +513,8 @@ impl Failure {
         Arc::try_unwrap(self.error).expect("unrendered failure has a unique source")
     }
 
-    pub(super) fn render(&self, wire_ids: &WireResponseIds) -> S3Response {
-        mapped::render(&self.authority, Arc::clone(&self.error), wire_ids)
+    pub(super) fn render(&self) -> S3Response {
+        mapped::render(&self.authority, Arc::clone(&self.error))
     }
 }
 
@@ -587,9 +595,8 @@ pub(super) fn admission_rejected(
     wire_ids: &WireResponseIds,
 ) -> S3Response {
     mapped::admission_failed(
-        &Contract::protocol().authority(Stage::Admission),
+        &Contract::protocol(wire_ids).authority(Stage::Admission),
         failure,
-        wire_ids,
     )
 }
 
@@ -615,11 +622,7 @@ impl FirstRead {
     }
 }
 
-pub(super) fn prime(
-    mut response: S3Response,
-    chunk_size: usize,
-    wire_ids: &WireResponseIds,
-) -> S3Response {
+pub(super) fn prime(mut response: S3Response, chunk_size: usize) -> S3Response {
     if let Some(contract) = response.contract.as_ref() {
         if contract.has_outgoing_body(response.status_code) {
             if let Some(stream) = response.stream.as_mut() {
@@ -654,7 +657,7 @@ pub(super) fn prime(
                         let mut failure = contract
                             .authority(Stage::OutgoingPreflight)
                             .failure(error)
-                            .render(wire_ids);
+                            .render();
                         // These values were selected through the request's admitted
                         // CORS lookup. Preserve only that enrichment, not successful
                         // object/framing headers, and never start a new lookup here.
@@ -709,9 +712,8 @@ pub(super) fn abort_response(
     signal: &transport::CommitSignal,
     failure: super::ReadWorkerFailure,
     status: u16,
-    wire_ids: WireResponseIds,
 ) -> Arc<MappedFailure> {
-    let mapped = mapped::aborted(signal, failure, status, wire_ids);
+    let mapped = mapped::aborted(signal, failure, status);
     let diagnostic = mapped.diagnostic();
     let contract = &signal.contract;
     let _ = observability::event(
@@ -761,10 +763,10 @@ fn protocol_rejected(
     stage: Stage,
     ids: &WireResponseIds,
 ) -> S3Response {
-    Contract::protocol_context(resource, admission)
+    Contract::protocol_context(resource, admission, ids)
         .authority(stage)
         .failure(error)
-        .render(ids)
+        .render()
 }
 pub(super) fn routing_rejected(
     error: ServerError,
@@ -792,31 +794,22 @@ pub(super) fn body_collection_rejected(
 pub(super) fn worker_failed(
     contract: &Arc<Contract>,
     failure: tokio::task::JoinError,
-    wire_ids: &WireResponseIds,
 ) -> S3Response {
-    mapped::worker_failed(contract, failure, wire_ids)
+    mapped::worker_failed(contract, failure)
 }
 
-pub(super) fn body_error(
-    ctx: &super::StreamingPutContext,
-    error: ServerError,
-    wire_ids: &WireResponseIds,
-) -> S3Response {
+pub(super) fn body_error(ctx: &super::StreamingPutContext, error: ServerError) -> S3Response {
     ctx.contract
         .authority(Stage::RequestBody)
         .failure(error)
-        .render(wire_ids)
+        .render()
 }
 
-pub(super) fn validation_error(
-    contract: &Arc<Contract>,
-    error: ServerError,
-    wire_ids: &WireResponseIds,
-) -> S3Response {
+pub(super) fn validation_error(contract: &Arc<Contract>, error: ServerError) -> S3Response {
     contract
         .authority(Stage::Validation)
         .failure(error)
-        .render(wire_ids)
+        .render()
 }
 
 pub(super) fn handle_buffered(
@@ -824,7 +817,6 @@ pub(super) fn handle_buffered(
     req: &S3Request,
     operation: S3Operation,
     contract: Arc<Contract>,
-    wire_ids: &WireResponseIds,
 ) -> S3Response {
-    buffered::handle(frontend, req, operation, contract, wire_ids)
+    buffered::handle(frontend, req, operation, contract)
 }

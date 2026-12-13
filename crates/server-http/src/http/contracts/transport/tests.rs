@@ -16,7 +16,13 @@ fn signal() -> (Arc<CommitSignal>, mpsc::Receiver<()>) {
         0,
     );
     let operation = crate::http::router::route("GET", req.path(), "").unwrap();
-    let contract = Contract::selected(&operation, &req, false).unwrap();
+    let contract = Contract::selected(
+        &operation,
+        &req,
+        false,
+        &crate::http::WireResponseIds::new("signal", "host"),
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     (CommitSignal::new(contract, tx), rx)
 }

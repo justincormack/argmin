@@ -300,7 +300,6 @@ pub(super) fn aborted(
     signal: &super::transport::CommitSignal,
     failure: super::super::ReadWorkerFailure,
     status: u16,
-    wire_ids: WireResponseIds,
 ) -> Arc<MappedFailure> {
     use super::super::ReadWorkerFailure;
     let (source, worker_panic, identity) = match failure {
@@ -334,11 +333,11 @@ pub(super) fn aborted(
         _admission_failure: None,
         _request_worker: None,
         #[cfg(test)]
-        _release: super::testing::take_mapped_release(wire_ids.host_id()),
+        _release: super::testing::take_mapped_release(signal.contract.wire_ids.host_id()),
         stage: Stage::CommittedBody,
         identity,
         channel: Channel::AbortStream,
-        wire_ids,
+        wire_ids: signal.contract.wire_ids.clone(),
         diagnostic,
         contract: Arc::clone(&signal.contract),
     });
@@ -348,22 +347,18 @@ pub(super) fn aborted(
     mapped
 }
 
-pub(super) fn render(
-    authority: &Authority,
-    source: Arc<ServerError>,
-    wire_ids: &WireResponseIds,
-) -> S3Response {
+pub(super) fn render(authority: &Authority, source: Arc<ServerError>) -> S3Response {
     #[cfg(test)]
     let source = if authority.stage == Stage::Execution {
-        super::testing::take_execution_source(wire_ids.host_id()).unwrap_or(source)
+        super::testing::take_execution_source(authority.contract.wire_ids.host_id())
+            .unwrap_or(source)
     } else {
         source
     };
     render_with_policy(
         authority,
         source,
-        wire_ids,
-        policy_for(wire_ids),
+        policy_for(&authority.contract.wire_ids),
         None,
         None,
     )
@@ -384,12 +379,10 @@ fn policy_for(wire_ids: &WireResponseIds) -> InvariantPolicy {
 pub(super) fn admission_failed(
     authority: &Authority,
     failure: super::AdmissionFailure,
-    wire_ids: &WireResponseIds,
 ) -> S3Response {
     render_with_policy(
         authority,
         Arc::new(ServerError::SlowDown),
-        wire_ids,
         InvariantPolicy::current(),
         Some(failure),
         None,
@@ -399,15 +392,13 @@ pub(super) fn admission_failed(
 pub(super) fn worker_failed(
     contract: &Arc<Contract>,
     failure: tokio::task::JoinError,
-    wire_ids: &WireResponseIds,
 ) -> S3Response {
     render_with_policy(
         &contract.authority(Stage::Worker),
         Arc::new(ServerError::InternalError {
             reason: "request worker failed".to_string(),
         }),
-        wire_ids,
-        policy_for(wire_ids),
+        policy_for(&contract.wire_ids),
         None,
         Some(Arc::new(failure)),
     )
@@ -443,11 +434,11 @@ fn invariant(
 fn render_with_policy(
     authority: &Authority,
     source: Arc<ServerError>,
-    wire_ids: &WireResponseIds,
     policy: InvariantPolicy,
     admission_failure: Option<super::AdmissionFailure>,
     request_worker: Option<Arc<tokio::task::JoinError>>,
 ) -> S3Response {
+    let wire_ids = &authority.contract.wire_ids;
     let mut identity = select(authority, &source)
         .unwrap_or_else(|| invariant(authority, &source, policy, "disallowed_identity"));
     let mut response = match (identity, source.as_ref()) {

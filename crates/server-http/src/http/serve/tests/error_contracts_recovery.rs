@@ -172,3 +172,34 @@ async fn scoped_put_uncertain_and_recovery_owned_work_keeps_exact_command_and_re
         }
     }
 }
+
+#[test]
+fn stale_put_observation_cannot_settle_a_later_put_to_the_same_key() {
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    create_test_bucket(&frontend, "contract-bucket");
+    let cluster = &frontend.test_storage_cluster;
+    let bucket = storage::BucketName::try_from("contract-bucket".to_string()).unwrap();
+    let key = storage::ObjectKey::try_from("key".to_string()).unwrap();
+    let put = |request_id, payload: &[u8]| {
+        let request = contract_buffered_put("/contract-bucket/key", payload, false);
+        let ids = WireResponseIds::new(request_id, "host-id");
+        assert_eq!(frontend.handle_s3_request(&request, &ids).status_code, 200);
+    };
+
+    let stale =
+        storage::test_support::observe_pending_put_recovery(cluster, bucket.clone(), key.clone());
+    put("first", b"first");
+    let current = storage::test_support::hold_direct_put_terminal_cleanup(cluster, bucket, key);
+    put("second", b"second");
+    let rejection = stale.settle().expect_err("stale receipt entered recovery");
+    assert!(
+        matches!(
+            rejection,
+            storage::test_support::TestPutSettlementError::PendingCommandChanged
+        ),
+        "expected rejection before recovery, got {rejection:?}"
+    );
+    // Only the second receipt can release this slot and its reservations.
+    current.settle().unwrap();
+}

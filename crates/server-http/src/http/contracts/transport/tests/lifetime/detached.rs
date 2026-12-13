@@ -80,7 +80,7 @@ async fn real_get_cancel_retains_admission_until_detached_synchronous_reader_exi
                 let ids = crate::http::WireResponseIds::new(trace.request_id(), HOST);
                 let response = frontend.handle_s3_request(&request, &ids);
                 assert_eq!(response.status_code, 200);
-                let response = crate::http::contracts::prime(response, 4, &ids);
+                let response = crate::http::contracts::prime(response, 4);
                 assert_eq!(response.status_code, 200);
                 let response = crate::http::s3_response_to_hyper(
                     response,

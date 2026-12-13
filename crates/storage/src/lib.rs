@@ -2510,6 +2510,20 @@ pub mod test_support {
         DirectPutRetryWorkTestGuard, DirectPutRetryWorkTestPoint, MetadataCommandApplyTestKind,
         PutWorkflowTestGuard, PutWorkflowTestPoint,
     };
+    #[derive(Debug)]
+    pub enum TestPutSettlementError {
+        NoPendingCommand,
+        /// The primary holds a different command. Recovery was never entered.
+        PendingCommandChanged,
+        Storage(TestStorageFailure),
+    }
+
+    impl TestPutSettlementError {
+        pub(crate) fn storage(error: ObjectPgActionError) -> Self {
+            Self::Storage(TestStorageFailure::from_object_pg_action(error))
+        }
+    }
+
     /// Observation of an actual installed PUT and entry to the existing
     /// authorized recovery owner. No command or recovery grant is caller supplied.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2521,10 +2535,8 @@ pub mod test_support {
                 .durable_work_retained()
                 .map_err(TestStorageFailure::from_object_pg_action)
         }
-        pub fn settle(self) -> Result<(), TestStorageFailure> {
-            self.0
-                .settle()
-                .map_err(TestStorageFailure::from_object_pg_action)
+        pub fn settle(self) -> Result<(), TestPutSettlementError> {
+            self.0.settle()
         }
     }
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2610,10 +2622,8 @@ pub mod test_support {
     }
     #[cfg(any(test, feature = "test-hooks"))]
     impl TestHeldDirectPutTerminal {
-        pub fn settle(self) -> Result<(), TestStorageFailure> {
-            self.inner
-                .settle()
-                .map_err(TestStorageFailure::from_object_pg_action)
+        pub fn settle(self) -> Result<(), TestPutSettlementError> {
+            self.inner.settle()
         }
     }
     #[cfg(any(test, feature = "test-hooks"))]

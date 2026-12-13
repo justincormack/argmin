@@ -77,7 +77,7 @@ pub(in crate::http::contracts) fn failed(
         .as_ref()
         .map(|prior| Arc::clone(&prior.contract))
         .or_else(|| response.contract.take())
-        .unwrap_or_else(Contract::protocol);
+        .unwrap_or_else(|| Contract::protocol(wire_ids));
     let source = Arc::new(error);
     let mut cause_chain = format!("response_conversion>{}", source.label());
     if let Some(prior) = prior.as_ref() {

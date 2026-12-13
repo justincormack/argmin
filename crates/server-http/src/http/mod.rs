@@ -733,7 +733,7 @@ struct StreamingHyperBodyState {
 #[derive(Clone)]
 pub struct ResponseTraceMeta {
     context: observability::TraceContext,
-    host_id: Arc<str>,
+    wire_ids: WireResponseIds,
     method: String,
     path: String,
     query: observability::QuerySummary,
@@ -751,8 +751,8 @@ impl ResponseTraceMeta {
     ) -> Self {
         let query = query.into();
         Self {
+            wire_ids: WireResponseIds::new(context.request_id(), host_id),
             context,
-            host_id,
             method: method.into(),
             path: path.into(),
             query: observability::query_summary(&query),
@@ -832,7 +832,7 @@ impl ResponseBodyTrace {
         self.terminal_event_emitted = true;
         #[cfg(test)]
         contracts::testing::completed(
-            &self.meta.host_id,
+            self.meta.wire_ids.host_id(),
             contracts::testing::CompletionObservation::Body {
                 status: self.status_code,
                 outcome,
@@ -985,7 +985,7 @@ impl ResponseLifetime {
         );
         #[cfg(test)]
         contracts::testing::completed(
-            &self.meta.host_id,
+            self.meta.wire_ids.host_id(),
             contracts::testing::CompletionObservation::Transport {
                 status: self.status_code,
                 committed,
@@ -1033,7 +1033,7 @@ impl S3HyperBody {
     ) -> Self {
         let worker_trace = trace.worker_context();
         #[cfg(test)]
-        let worker_host = trace.meta.host_id.clone();
+        let worker_ids = trace.meta.wire_ids.clone();
         let empty_complete = first_read
             .as_ref()
             .is_some_and(contracts::FirstRead::empty_complete);
@@ -1071,7 +1071,7 @@ impl S3HyperBody {
                         Some(first) => Ok(first.into_outcome()),
                         None => {
                             #[cfg(test)]
-                            contracts::testing::before_outgoing_read(&worker_host);
+                            contracts::testing::before_outgoing_read(worker_ids.host_id());
                             body.next_chunk(read_chunk_size)
                                 .map(|chunk| (chunk, body.is_complete()))
                         }
@@ -1123,7 +1123,7 @@ impl S3HyperBody {
             }
             drop(_lifetime);
             #[cfg(test)]
-            contracts::testing::outgoing_worker_finished(&worker_host);
+            contracts::testing::outgoing_worker_finished(worker_ids.host_id());
         });
 
         Self {
@@ -1197,7 +1197,8 @@ impl Body for S3HyperBody {
                 }
                 let message = match Pin::new(&mut streaming.rx).poll_recv(cx) {
                     Poll::Ready(None) => {
-                        let _ = observability::event(
+                        let _ = observability::event_in_context(
+                            &this.lifetime.meta.context,
                             TRACE_TARGET,
                             "response_worker_terminated",
                             Some(format_args!("terminal_outcome=missing")),
@@ -1224,16 +1225,15 @@ impl Body for S3HyperBody {
                     }
                     Err(failure) => {
                         streaming.terminal = true;
+                        // Hyper can poll the body on a different thread from
+                        // the dispatcher. Scope both abort events to this GET.
+                        let _trace =
+                            observability::AttachedTrace::new(this.lifetime.meta.context.clone());
                         let err = if let Some(signal) = this.commit_signal.as_ref() {
-                            let wire_ids = WireResponseIds::new(
-                                this.lifetime.meta.context.request_id(),
-                                this.lifetime.meta.host_id.clone(),
-                            );
                             let mapped = contracts::abort_response(
                                 signal,
                                 failure,
                                 this.lifetime.status_code,
-                                wire_ids,
                             );
                             if let Some(trace) = this.trace.as_mut() {
                                 trace.emit_error_diagnostic(mapped.diagnostic());
@@ -1306,7 +1306,7 @@ impl Drop for S3HyperBody {
         };
         #[cfg(test)]
         contracts::testing::completed(
-            &trace.meta.host_id,
+            trace.meta.wire_ids.host_id(),
             contracts::testing::CompletionObservation::BodyDrop {
                 status: trace.status_code,
                 suppressed_head: self.lifetime.is_head_suppressed(),
@@ -1401,7 +1401,7 @@ impl HttpFrontend {
         };
 
         if let ServiceOperation::S3(ref routed) = operation {
-            if let Some(contract) = contracts::Contract::selected(routed, s3req, false) {
+            if let Some(contract) = contracts::Contract::selected(routed, s3req, false, wire_ids) {
                 if let Some(receipt) = s3req.dispatch_receipt.as_ref() {
                     receipt.selected(&contract);
                 }
@@ -1413,7 +1413,7 @@ impl HttpFrontend {
                 let ServiceOperation::S3(routed) = operation else {
                     unreachable!()
                 };
-                return contracts::handle_buffered(self, s3req, routed, contract, wire_ids);
+                return contracts::handle_buffered(self, s3req, routed, contract);
             }
         }
 
@@ -4793,7 +4793,9 @@ impl HttpFrontend {
             bucket: parse_bucket_name(bucket)?,
             key: key.to_string(),
         };
-        let contract = contracts::Contract::selected(&operation, req, true).expect("ordinary PUT");
+        let ids = WireResponseIds::new(current_trace_context().request_id(), self.host_id.clone());
+        let contract =
+            contracts::Contract::selected(&operation, req, true, &ids).expect("ordinary PUT");
         contracts::prepare_streaming(self, req, bucket, key, uses_aws_chunked_transport, contract)
             .map_err(contracts::Failure::into_error)
     }
@@ -5574,8 +5576,7 @@ pub(crate) fn s3_response_to_hyper(
             trace_meta.path,
             trace_meta.query.has_query()
         );
-        let wire_ids =
-            WireResponseIds::new(trace_meta.context.request_id(), trace_meta.host_id.clone());
+        let wire_ids = trace_meta.wire_ids.clone();
         let replacement = contracts::conversion_failed(prior, error, &wire_ids);
         let mut trace =
             ResponseBodyTrace::new(trace_meta, 500, replacement.body.len() as u64, true);
@@ -5753,17 +5754,10 @@ pub(crate) fn s3_response_to_hyper(
     }
     // Parse actual conversion failures first, then enforce the mapper's sealed
     // operation/stage/document binding before any bytes can reach Hyper.
-    let binding_error = resp.mapped_failure.as_ref().and_then(|mapped| {
-        mapped
-            .validate_response(
-                &resp,
-                &WireResponseIds::new(
-                    trace_meta.context.request_id(),
-                    Arc::clone(&trace_meta.host_id),
-                ),
-            )
-            .err()
-    });
+    let binding_error = resp
+        .mapped_failure
+        .as_ref()
+        .and_then(|mapped| mapped.validate_response(&resp, &trace_meta.wire_ids).err());
     if let Some(reason) = binding_error {
         return internal_error_response(
             contracts::ConversionFailure::Binding { reason },
@@ -5776,14 +5770,14 @@ pub(crate) fn s3_response_to_hyper(
     if resp.include_wire_ids && !has_request_id_header {
         validated_headers.push((
             http::header::HeaderName::from_static("x-amz-request-id"),
-            http::header::HeaderValue::from_str(trace_meta.context.request_id())
+            http::header::HeaderValue::from_str(trace_meta.wire_ids.request_id())
                 .expect("request id is a valid header value"),
         ));
     }
     if resp.include_wire_ids && !has_host_id_header {
         validated_headers.push((
             http::header::HeaderName::from_static("x-amz-id-2"),
-            http::header::HeaderValue::from_str(&trace_meta.host_id)
+            http::header::HeaderValue::from_str(trace_meta.wire_ids.host_id())
                 .expect("host id is a valid header value"),
         ));
     }

@@ -32,7 +32,12 @@ async fn scoped_real_response_worker_panic_aborts_after_payload_and_retains_orig
     let observer = observe_host(HOST_ID, move |observation| {
         let source_alive = observation.source.upgrade().is_some();
         let original_panic_alive = !observed_drop.load(std::sync::atomic::Ordering::Acquire);
-        let _ = tx.send((observation, source_alive, original_panic_alive));
+        let _ = tx.send((
+            observation,
+            observability::current_context(),
+            source_alive,
+            original_panic_alive,
+        ));
     });
     let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
     let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
@@ -51,6 +56,13 @@ async fn scoped_real_response_worker_panic_aborts_after_payload_and_retains_orig
     let raw = send_raw_http_request(&addr, &contract_signed_get(&addr, &[]), b"");
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    let request_id = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-amz-request-id"))
+        .expect("GET response request ID")
+        .1
+        .trim();
     assert!(head
         .to_ascii_lowercase()
         .contains(&format!("content-length: {}\r\n", payload.len())));
@@ -68,8 +80,15 @@ async fn scoped_real_response_worker_panic_aborts_after_payload_and_retains_orig
     assert!(!raw.contains("InternalError"));
     finished_rx.await.unwrap();
     dropped_rx.await.unwrap();
+    let start = observability::flight_recorder_snapshot()
+        .into_iter()
+        .find(|event| event.event == "request_start" && event.request_id == request_id)
+        .expect("request trace at GET intake");
     let mut phases = Vec::new();
-    while let Ok((observation, source_alive, original_panic_alive)) = rx.try_recv() {
+    while let Ok((observation, trace, source_alive, original_panic_alive)) = rx.try_recv() {
+        let trace = trace.unwrap_or_else(|| panic!("missing GET trace at {}", observation.phase));
+        assert_eq!(trace.request_id(), request_id, "{}", observation.phase);
+        assert_eq!(trace.trace_id(), start.trace_id, "{}", observation.phase);
         assert_eq!(observation.profile, "Get { conditional: false }");
         assert_eq!(observation.stage, "CommittedBody");
         assert_eq!(observation.identity, "CommittedWorkerFailure");

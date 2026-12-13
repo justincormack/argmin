@@ -154,6 +154,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             },
         ] {
             let contract = Contract {
+                wire_ids: WireResponseIds::new("permissions", "host"),
                 profile,
                 resource: String::new(),
                 conditional_execution: server_core::conditional::ConditionalExecution::new(),
@@ -220,4 +221,41 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             }
         }
     }
+}
+
+#[test]
+fn protocol_intake_authority_is_stage_bounded_and_never_operation_authority() {
+    use ServerError as E;
+    let protocol = Contract::protocol(&WireResponseIds::new("protocol", "host"));
+    assert!(protocol.permits(
+        Stage::Routing,
+        &E::KeyTooLongError {
+            size: 1025,
+            max_size_allowed: 1024
+        }
+    ));
+    assert!(!protocol.permits(
+        Stage::RequestParsing,
+        &E::KeyTooLongError {
+            size: 1025,
+            max_size_allowed: 1024
+        }
+    ));
+    for stage in [
+        Stage::Routing,
+        Stage::RequestParsing,
+        Stage::RequestBody,
+        Stage::Execution,
+        Stage::OutgoingPreflight,
+    ] {
+        assert!(!protocol.permits(stage, &E::OperationAborted));
+        assert!(!protocol.permits(stage, &E::SlowDown));
+    }
+    assert!(!protocol.permits(
+        Stage::Execution,
+        &E::InvalidRequest {
+            reason: "not a protocol-owned producer".to_string()
+        }
+    ));
+    assert!(protocol.permits(Stage::Admission, &E::SlowDown));
 }

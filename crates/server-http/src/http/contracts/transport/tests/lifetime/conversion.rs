@@ -140,7 +140,7 @@ async fn conversion_owners_survive_transport(cancel: bool) {
                         let mut response = frontend.handle_s3_request(&request, &ids);
                         assert_eq!(response.status_code, if prior_error { 404 } else { 200 });
                         if !matches!(fault, Fault::Unprimed) {
-                            response = crate::http::contracts::prime(response, 4, &ids);
+                            response = crate::http::contracts::prime(response, 4);
                         }
                         match fault {
                             Fault::Status => response.status_code = 99,
