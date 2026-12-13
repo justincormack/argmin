@@ -6721,6 +6721,8 @@ fn unix_object_mutation_client_rejects_malformed_complete_multipart_response() {
             omitted_streaming_segments: Vec::new(),
             stream_uploads: Vec::new(),
             stream_upload_segments: Vec::new(),
+            published_segment_cutoff: None,
+            prepared_segments: Vec::new(),
             write_sequence: 1,
             last_modified_millis: 3,
             stale_payload: None,

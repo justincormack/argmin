@@ -28,7 +28,7 @@ const RETIRED_V33: &str =
     include_str!("testdata/stream_creation_rpc_v33_command_v13_sse_s3_v5.hex");
 const RETIRED_V34: &str =
     include_str!("testdata/stream_creation_rpc_v34_command_v13_sse_s3_v5.hex");
-const FROZEN: &str = include_str!("testdata/stream_creation_rpc_v39_command_v18_sse_s3_v5.hex");
+const FROZEN: &str = include_str!("testdata/stream_creation_rpc_v40_command_v19_sse_s3_v5.hex");
 
 enum Specimen {
     Match(Box<StorageRpcStreamUploadMatchRequest>),
@@ -402,8 +402,8 @@ fn frozen_specimens(input: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-fn stream_creation_rpc_v39_writers_match_frozen_command_v18_sse_s3_v5_evidence() {
-    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 39);
+fn stream_creation_rpc_v40_writers_match_frozen_command_v19_sse_s3_v5_evidence() {
+    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 40);
     let current = specimens();
     let frozen = frozen_specimens(FROZEN);
     assert_eq!(current.len(), 37);
@@ -421,7 +421,7 @@ fn stream_creation_rpc_v39_writers_match_frozen_command_v18_sse_s3_v5_evidence()
 }
 
 #[test]
-fn stream_creation_rpc_v39_readers_decode_frozen_command_v18_sse_s3_v5_evidence() {
+fn stream_creation_rpc_v40_readers_decode_frozen_command_v19_sse_s3_v5_evidence() {
     let current = specimens();
     let frozen = frozen_specimens(FROZEN);
     assert_eq!(
@@ -430,6 +430,20 @@ fn stream_creation_rpc_v39_readers_decode_frozen_command_v18_sse_s3_v5_evidence(
     );
     for (name, bytes) in frozen {
         current[&name].assert_decodes(&bytes);
+    }
+}
+
+#[test]
+fn stream_creation_rpc_v39_command_v18_corpus_is_rejected() {
+    for bytes in frozen_specimens(include_str!(
+        "testdata/stream_creation_rpc_v39_command_v18_sse_s3_v5.hex"
+    ))
+    .into_values()
+    {
+        assert_eq!(
+            decode_storage_rpc_frame(&bytes),
+            Err(StorageRpcFrameError::UnsupportedVersion(39))
+        );
     }
 }
 

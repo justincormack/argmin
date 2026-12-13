@@ -166,6 +166,8 @@ impl SharedStorageNode {
                 &session.session_id,
             )?);
         }
+        let (published_segment_cutoff, prepared_segments) =
+            pg.load_multipart_abort_stream_publication(&stream_uploads, &stream_upload_segments)?;
         let stream_uploads = stream_uploads
             .iter()
             .map(crate::TerminalStreamCleanupRecord::from)
@@ -189,6 +191,8 @@ impl SharedStorageNode {
                 omitted_streaming_segments,
                 stream_uploads,
                 stream_upload_segments,
+                published_segment_cutoff,
+                prepared_segments,
             },
         ))
     }

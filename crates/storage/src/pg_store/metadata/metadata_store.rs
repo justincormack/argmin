@@ -5375,6 +5375,8 @@ impl PgMetadataStore for PgStore {
                 omitted_streaming_segments,
                 stream_uploads: Vec::new(),
                 stream_upload_segments: Vec::new(),
+                published_segment_cutoff: None,
+                prepared_segments: Vec::new(),
             })
         })();
 

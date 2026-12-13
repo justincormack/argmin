@@ -10,6 +10,7 @@ enum Target {
     MultipartUpload,
     FinalizedMultipartPart,
     OmittedMultipartPart,
+    ActiveMultipartPart,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +89,8 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         Target::UploadPart
         | Target::MultipartUpload
         | Target::FinalizedMultipartPart
-        | Target::OmittedMultipartPart => {
+        | Target::OmittedMultipartPart
+        | Target::ActiveMultipartPart => {
             let encrypted = crate::tests::sse_s3_multipart_segment_test_fixture(payload, 2, 0);
             let (completion, selected_segment) =
                 seed_streamed_multipart_completion(&cluster, &bucket, &key, "latestreamcleanup");
@@ -153,7 +155,10 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         )
     };
     let abort = || -> Result<(), crate::ObjectPgActionError> {
-        if matches!(target, Target::OmittedMultipartPart) {
+        if matches!(
+            target,
+            Target::OmittedMultipartPart | Target::ActiveMultipartPart
+        ) {
             let mut request = completion_request.clone().unwrap();
             let upload = cluster
                 .load_in_progress_multipart_upload(&bucket, &key, &request.upload_id)
@@ -322,6 +327,12 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
                 assert_eq!(abort.cleanup.prepared_segments.len(), 1);
                 assert_eq!(abort.cleanup.prepared_segments[0].0, session_id);
                 abort.cleanup.prepared_segments[0].1
+            }
+            MetadataCommandPayload::CommitMultipartObject(commit) => {
+                assert!(commit.stream_upload_segments.is_empty());
+                assert_eq!(commit.prepared_segments.len(), 1);
+                assert_eq!(commit.prepared_segments[0].0, session_id);
+                commit.prepared_segments[0].1
             }
             _ => panic!("expected a prepared abort"),
         };
@@ -594,7 +605,10 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         late.is_err(),
         "an aborted session must reject its delayed write"
     );
-    if matches!(target, Target::OmittedMultipartPart) {
+    if matches!(
+        target,
+        Target::OmittedMultipartPart | Target::ActiveMultipartPart
+    ) {
         let selected = selected_completion_segment.as_ref().unwrap();
         let selected_ec = EcShape {
             k: selected.ec_k,
@@ -703,6 +717,184 @@ fn completion_retains_failed_omitted_part_cleanup() {
     );
 }
 
+#[test]
+fn completion_fences_prepared_active_part_write() {
+    assert_abort_fences_delayed_stream_write(Target::ActiveMultipartPart, PauseAfter::Preparation);
+}
+
+#[test]
+fn completion_recovers_prepared_active_part_cleanup_after_reopen() {
+    assert_abort_fences_delayed_stream_write(
+        Target::ActiveMultipartPart,
+        PauseAfter::PreparedPayloadBeforeRestart,
+    );
+}
+
+#[test]
+fn completion_fences_duplicate_of_published_active_part_append() {
+    assert_abort_fences_delayed_stream_write(
+        Target::ActiveMultipartPart,
+        PauseAfter::PublishedAppend,
+    );
+}
+
+#[test]
+fn completion_rejects_one_published_session_without_cutoff_even_with_another_cutoff() {
+    let tmp = test_util::tempdir();
+    let map = Arc::new(
+        LocalClusterMap::open(
+            tmp.path(),
+            &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
+            &[0, 1, 2, 3],
+            EcShape { k: 2, m: 1 },
+        )
+        .unwrap(),
+    );
+    let (bucket, key, _, _) = bucket_key_with_distinct_object_and_data_pg(
+        map.node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology(),
+    );
+    let cluster = StorageCluster::from_static_local_map(map).unwrap();
+    create_test_bucket(&cluster, &bucket);
+    let (mut completion, _) =
+        seed_streamed_multipart_completion(&cluster, &bucket, &key, "missingcutoff");
+    let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&cluster));
+    let admission = handle.admit_current_route().unwrap();
+    let route = crate::cluster::PutObjectMutationEffectRoute {
+        bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
+        object_pg_id: cluster.object_metadata_pg(&bucket, &key),
+        bucket: &bucket,
+        key: &key,
+        effect_fence: admission.effect_fence(),
+    };
+    let mut published = Vec::new();
+    for part_number in [2, 3] {
+        let session_id =
+            crate::SessionId::try_from(format!("{part_number:02x}").repeat(16)).unwrap();
+        let upload = cluster
+            .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+            .unwrap();
+        cluster
+            .create_upload_part_stream_session(
+                &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+                part_number,
+                &session_id,
+            )
+            .unwrap();
+        let encrypted = crate::tests::sse_s3_multipart_segment_test_fixture(
+            b"live active part",
+            u16::try_from(part_number).unwrap(),
+            0,
+        );
+        let prepared = cluster
+            .test_prepare_admitted_stream_append(
+                route,
+                &crate::PrepareStreamUploadSegmentAppendReq {
+                    session_id: session_id.clone(),
+                    segment_index: 0,
+                    size: encrypted.logical_size,
+                    segment_crc64: encrypted.storage_crc64,
+                    payload_crc64: encrypted.payload_crc64,
+                },
+                || admission.require_valid_now_raw(),
+            )
+            .unwrap();
+        let written = cluster
+            .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+                &prepared,
+                &encrypted.storage_bytes,
+                || admission.require_valid_now_raw(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let batch = written
+            .iter()
+            .map(|shard| (&shard.key, shard.ack))
+            .collect::<Vec<_>>();
+        cluster
+            .commit_stream_segment_append_with_route_validation(
+                &prepared,
+                encrypted.storage_bytes.len() as u64,
+                &batch,
+                || admission.require_valid_now_raw(),
+            )
+            .unwrap();
+        assert!(shard_state(&cluster, &prepared.segment)
+            .iter()
+            .all(|&state| state == (true, true)));
+        published.push((session_id, prepared.segment));
+    }
+
+    let upload = cluster
+        .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+        .unwrap();
+    let selected = completion
+        .part_records
+        .iter()
+        .map(|part| part.part_number)
+        .collect::<Vec<_>>();
+    let snapshot = cluster
+        .load_multipart_completion_snapshot(
+            &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+            &selected,
+        )
+        .unwrap();
+    completion.expected_cleanup = snapshot.cleanup;
+    completion.selected_streaming_segments = snapshot.selected_streaming_segments;
+    completion.expected_stale_payload_source = snapshot.stale_payload_source;
+    assert!(completion
+        .expected_cleanup
+        .published_segment_cutoff
+        .is_some());
+    assert_eq!(completion.expected_cleanup.stream_upload_segments.len(), 2);
+
+    let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
+    for node_id in [NodeId::new(0), NodeId::new(1), NodeId::new(2)] {
+        let pg = cluster
+            .local_map
+            .node(node_id)
+            .unwrap()
+            .storage_node()
+            .get_pg(object_pg.get())
+            .unwrap();
+        pg.test_remove_stream_published_segment_cutoff(&published[0].0);
+        assert!(pg
+            .load_stream_published_segment_cutoff(&published[1].0)
+            .unwrap()
+            .is_some());
+    }
+    let upload = cluster
+        .load_in_progress_multipart_upload(&bucket, &key, &completion.upload_id)
+        .unwrap();
+    let error = cluster
+        .load_multipart_completion_snapshot(
+            &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+            &selected,
+        )
+        .expect_err("completion snapshot must reject the missing per-session cutoff");
+    assert!(
+        matches!(
+            error,
+            crate::ObjectPgActionError::Metadata(crate::MetadataError::InvariantViolation {
+                context: "multipart active stream publication cutoff",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(cluster
+        .complete_multipart_upload_commit_serialized(completion)
+        .is_err());
+    assert!(pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket).is_none());
+    for (_, segment) in &published {
+        assert!(shard_state(&cluster, segment)
+            .iter()
+            .all(|&state| state == (true, true)));
+    }
+}
+
 fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
     target: Target,
     cross_epoch: bool,
@@ -723,7 +915,10 @@ fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
     let source = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
     create_test_bucket(&source, &bucket);
     let session_id = crate::SessionId::try_from("e4".repeat(16)).unwrap();
-    let (encrypted, upload_id) = if matches!(target, Target::MultipartUpload) {
+    let (encrypted, upload_id, completion_request) = if matches!(
+        target,
+        Target::MultipartUpload | Target::ActiveMultipartPart
+    ) {
         let encrypted =
             crate::tests::sse_s3_multipart_segment_test_fixture(b"lost issuer write", 2, 0);
         let (completion, _) =
@@ -738,7 +933,8 @@ fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
                 &session_id,
             )
             .unwrap();
-        (encrypted, Some(completion.upload_id))
+        let upload_id = completion.upload_id.clone();
+        (encrypted, Some(upload_id), Some(completion))
     } else {
         let encrypted = crate::tests::sse_s3_segment_test_fixture(b"lost issuer write", 0);
         source
@@ -749,7 +945,7 @@ fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
                 encrypted.encryption.clone(),
             )
             .unwrap();
-        (encrypted, None)
+        (encrypted, None, None)
     };
     let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&source));
     let admission = handle.admit_current_route().unwrap();
@@ -879,7 +1075,29 @@ fn assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
     };
     let absent = vec![(false, false); usize::from(ec.k + ec.m)];
     assert_eq!(shard_state(&replacement, segment), absent);
-    if let Some(upload_id) = upload_id {
+    if matches!(target, Target::ActiveMultipartPart) {
+        let mut request = completion_request.unwrap();
+        let upload = replacement
+            .load_in_progress_multipart_upload(&bucket, &key, &request.upload_id)
+            .unwrap();
+        let selected = request
+            .part_records
+            .iter()
+            .map(|part| part.part_number)
+            .collect::<Vec<_>>();
+        let snapshot = replacement
+            .load_multipart_completion_snapshot(
+                &crate::AuthorizedMultipartUploadRecord::assume_authorized(upload),
+                &selected,
+            )
+            .unwrap();
+        request.expected_cleanup = snapshot.cleanup;
+        request.selected_streaming_segments = snapshot.selected_streaming_segments;
+        request.expected_stale_payload_source = snapshot.stale_payload_source;
+        replacement
+            .complete_multipart_upload_commit_serialized(request)
+            .unwrap();
+    } else if let Some(upload_id) = upload_id {
         let upload = replacement
             .load_in_progress_multipart_upload(&bucket, &key, &upload_id)
             .unwrap();
@@ -944,6 +1162,15 @@ fn multipart_abort_after_cross_epoch_issuer_replacement_fences_delayed_write() {
         Target::MultipartUpload,
         true,
         NodeId::new(0),
+    );
+}
+
+#[test]
+fn completion_after_cross_epoch_issuer_replacement_fences_delayed_part_write() {
+    assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
+        Target::ActiveMultipartPart,
+        true,
+        NodeId::new(1),
     );
 }
 
@@ -1307,6 +1534,9 @@ fn assert_abort_after_issuer_replacement_at_stream_limit(target: Target) {
         segments.iter().map(|segment| segment.size).sum::<u64>(),
         crate::payload_limits::MAX_SINGLE_WRITE_SIZE
     );
+    let publication_cutoff = crate::clock::current_time_millis()
+        + crate::cluster::STREAM_SEGMENT_EFFECT_MAX_AGE_MS
+        + crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS;
     for node_id in node_ids {
         let pg = map
             .node(node_id)
@@ -1314,7 +1544,7 @@ fn assert_abort_after_issuer_replacement_at_stream_limit(target: Target) {
             .storage_node()
             .get_pg(object_pg.get())
             .unwrap();
-        pg.test_seed_stream_upload_manifest(&session_id, &segments)
+        pg.test_seed_stream_upload_manifest(&session_id, &segments, publication_cutoff)
             .unwrap();
         pg.refresh_metadata_command_state_digest().unwrap();
     }

@@ -5421,15 +5421,33 @@ impl LocalStorageNodeClient {
         let Some(mut cleanup) = cleanup else {
             return Ok(None);
         };
-        let locally_prepared = cleanup
-            .prepared_segments
+        self.augment_terminal_stream_preparations(
+            pg,
+            bucket,
+            key,
+            &cleanup.stream_uploads,
+            &mut cleanup.prepared_segments,
+            expected.map(|snapshot| snapshot.prepared_segments.as_slice()),
+        )?;
+        Ok(Some(cleanup))
+    }
+
+    fn augment_terminal_stream_preparations(
+        &self,
+        pg: &PgStore,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        streams: &[TerminalStreamCleanupRecord],
+        prepared_segments: &mut Vec<(SessionId, crate::types::StreamSegmentPreparation)>,
+        expected: Option<&[(SessionId, crate::types::StreamSegmentPreparation)]>,
+    ) -> Result<(), ObjectPgActionError> {
+        let locally_prepared = prepared_segments
             .iter()
             .map(|(id, _)| id.clone())
             .collect::<std::collections::BTreeSet<_>>();
         let expected_cutoffs = expected
-            .map(|snapshot| {
-                snapshot
-                    .prepared_segments
+            .map(|preparations| {
+                preparations
                     .iter()
                     .filter_map(|(id, preparation)| {
                         preparation
@@ -5439,7 +5457,7 @@ impl LocalStorageNodeClient {
                     .collect::<std::collections::BTreeMap<_, _>>()
             })
             .unwrap_or_default();
-        for stream in &cleanup.stream_uploads {
+        for stream in streams {
             if locally_prepared.contains(&stream.session_id) {
                 continue;
             }
@@ -5452,15 +5470,11 @@ impl LocalStorageNodeClient {
                 cutoff,
             )?;
             if let Some(preparation) = snapshot.preparation {
-                cleanup
-                    .prepared_segments
-                    .push((stream.session_id.clone(), preparation));
+                prepared_segments.push((stream.session_id.clone(), preparation));
             }
         }
-        cleanup
-            .prepared_segments
-            .sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(Some(cleanup))
+        prepared_segments.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(())
     }
 
     fn load_multipart_upload(
@@ -5550,8 +5564,16 @@ impl LocalStorageNodeClient {
             .iter()
             .map(|part| part.part_number)
             .collect::<BTreeSet<_>>();
-        let (selected_streaming_segments, cleanup) =
+        let (selected_streaming_segments, mut cleanup) =
             snapshot_complete_multipart_cleanup_from_pg(&pg, upload_id, &selected_part_numbers)?;
+        self.augment_terminal_stream_preparations(
+            &pg,
+            bucket,
+            key,
+            &cleanup.stream_uploads,
+            &mut cleanup.prepared_segments,
+            None,
+        )?;
         let (stale_payload_source, _) =
             snapshot_direct_put_stale_payload_for_snapshot(&pg, bucket, key, 0)?;
         Ok(MultipartCompletionSnapshot::from_storage(
@@ -6358,12 +6380,20 @@ impl LocalStorageNodeClient {
             });
         }
 
-        let (mut selected_streaming_segments, cleanup) =
+        let (mut selected_streaming_segments, mut cleanup) =
             snapshot_complete_multipart_cleanup_from_pg(
                 &pg,
                 &complete.upload_id,
                 &selected_part_numbers,
             )?;
+        self.augment_terminal_stream_preparations(
+            &pg,
+            &complete.bucket,
+            &complete.key,
+            &cleanup.stream_uploads,
+            &mut cleanup.prepared_segments,
+            Some(&complete.expected_cleanup.prepared_segments),
+        )?;
         if selected_streaming_segments != complete.selected_streaming_segments
             || cleanup != complete.expected_cleanup
         {
@@ -6421,6 +6451,8 @@ impl LocalStorageNodeClient {
                 omitted_streaming_segments: cleanup.omitted_streaming_segments,
                 stream_uploads: cleanup.stream_uploads,
                 stream_upload_segments: cleanup.stream_upload_segments,
+                published_segment_cutoff: cleanup.published_segment_cutoff,
+                prepared_segments: cleanup.prepared_segments,
                 write_sequence,
                 last_modified_millis,
                 stale_payload,

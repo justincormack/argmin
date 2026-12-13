@@ -1386,6 +1386,12 @@ impl PgStore {
             "commit multipart object command (begin txn)",
             "commit multipart object command (commit txn)",
             |store| {
+                if store.multipart_completion_snapshot_conflict(command)? {
+                    return Err(MetadataError::InvariantViolation {
+                        context: "commit multipart object command cleanup snapshot",
+                        reason: "multipart completion cleanup no longer matches the durable upload".into(),
+                    });
+                }
                 let stream_uploads =
                     store.list_stream_uploads_for_multipart_upload(&command.upload_id)?;
                 if !Self::stream_upload_cleanup_records_match(

@@ -27,6 +27,7 @@ impl PgStore {
         &self,
         session_id: &SessionId,
         segments: &[StreamUploadSegmentRecord],
+        publication_cutoff: u64,
     ) -> Result<(), MetadataError> {
         let next_vid = segments
             .last()
@@ -64,8 +65,9 @@ impl PgStore {
                     })?;
                 }
                 let changed = store.conn.execute(
-                    "UPDATE stream_uploads SET next_segment_vid = ?1 WHERE session_id = ?2",
-                    params![next_vid as i64, session_id],
+                    "UPDATE stream_uploads SET next_segment_vid = ?1, published_segment_cutoff = ?2 \
+                     WHERE session_id = ?3",
+                    params![next_vid as i64, i64::try_from(publication_cutoff).unwrap(), session_id],
                 ).map_err(|source| MetadataError::Db {
                     context: "seed stream upload manifest cursor",
                     source: source.into(),

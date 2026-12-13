@@ -913,16 +913,17 @@ fn applied_direct_put_stale_generation_id_from_log(
     Ok(None)
 }
 
+struct ActiveMultipartStreamCleanupSnapshot {
+    stream_uploads: Vec<TerminalStreamCleanupRecord>,
+    stream_upload_segments: Vec<StreamUploadSegmentRecord>,
+    published_segment_cutoff: Option<u64>,
+    prepared_segments: Vec<(SessionId, crate::types::StreamSegmentPreparation)>,
+}
+
 fn snapshot_upload_part_stream_cleanup_from_pg(
     pg: &PgStore,
     upload_id: &UploadId,
-) -> Result<
-    (
-        Vec<TerminalStreamCleanupRecord>,
-        Vec<StreamUploadSegmentRecord>,
-    ),
-    ObjectPgActionError,
-> {
+) -> Result<ActiveMultipartStreamCleanupSnapshot, ObjectPgActionError> {
     let mut stream_uploads = PgMetadataStore::list_all_stream_uploads(pg)?
         .into_iter()
         .filter(|session| {
@@ -944,14 +945,18 @@ fn snapshot_upload_part_stream_cleanup_from_pg(
             &session.session_id,
         )?);
     }
+    let (published_segment_cutoff, prepared_segments) =
+        pg.load_multipart_abort_stream_publication(&stream_uploads, &stream_upload_segments)?;
 
-    Ok((
-        stream_uploads
+    Ok(ActiveMultipartStreamCleanupSnapshot {
+        stream_uploads: stream_uploads
             .iter()
             .map(TerminalStreamCleanupRecord::from)
             .collect(),
         stream_upload_segments,
-    ))
+        published_segment_cutoff,
+        prepared_segments,
+    })
 }
 
 fn snapshot_complete_multipart_cleanup_from_pg(
@@ -989,16 +994,17 @@ fn snapshot_complete_multipart_cleanup_from_pg(
             omitted_streaming_segments.push(segment);
         }
     }
-    let (stream_uploads, stream_upload_segments) =
-        snapshot_upload_part_stream_cleanup_from_pg(pg, upload_id)?;
+    let active = snapshot_upload_part_stream_cleanup_from_pg(pg, upload_id)?;
 
     Ok((
         selected_streaming_segments,
         CompleteMultipartCommitCleanup {
             omitted_parts,
             omitted_streaming_segments,
-            stream_uploads,
-            stream_upload_segments,
+            stream_uploads: active.stream_uploads,
+            stream_upload_segments: active.stream_upload_segments,
+            published_segment_cutoff: active.published_segment_cutoff,
+            prepared_segments: active.prepared_segments,
         },
     ))
 }

@@ -2050,6 +2050,8 @@ impl super::StorageCluster {
             omitted_streaming_segments: command.omitted_streaming_segments.clone(),
             stream_uploads: command.stream_uploads.clone(),
             stream_upload_segments: command.stream_upload_segments.clone(),
+            published_segment_cutoff: command.published_segment_cutoff,
+            prepared_segments: command.prepared_segments.clone(),
         }
     }
 

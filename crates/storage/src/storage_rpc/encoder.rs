@@ -909,6 +909,13 @@ fn put_complete_multipart_commit_cleanup(
     for segment in &cleanup.stream_upload_segments {
         put_stream_upload_segment_record(out, segment);
     }
+    put_optional_u64(out, cleanup.published_segment_cutoff);
+    put_u32(out, u32::try_from(cleanup.prepared_segments.len())
+        .expect("multipart completion preparation count must fit in u32"));
+    for (session_id, preparation) in &cleanup.prepared_segments {
+        put_string(out, session_id.as_str());
+        out.extend_from_slice(&preparation.encode());
+    }
 }
 
 fn put_optional_abort_multipart_upload_cleanup(

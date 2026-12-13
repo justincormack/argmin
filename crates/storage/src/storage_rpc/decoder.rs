@@ -1902,11 +1902,29 @@ impl<'a> StorageRpcDecoder<'a> {
         for _ in 0..stream_upload_segment_count {
             stream_upload_segments.push(self.read_stream_upload_segment_record()?);
         }
+        let published_segment_cutoff = self.read_optional_u64()?;
+        if published_segment_cutoff.is_some_and(|ms| ms == 0 || ms > i64::MAX as u64)
+            || (stream_upload_segments.is_empty() == published_segment_cutoff.is_some())
+        {
+            return Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                "invalid multipart completion publication cutoff",
+            ));
+        }
+        let prepared_count = self.read_bounded_remaining_count(
+            4 + crate::SESSION_ID_LEN + crate::types::StreamSegmentPreparation::ENCODED_LEN,
+            "multipart completion prepared segment count exceeds payload",
+        )?;
+        let mut prepared_segments = Vec::new();
+        for _ in 0..prepared_count {
+            prepared_segments.push((self.read_session_id()?, self.read_required_stream_segment_preparation()?));
+        }
         Ok(CompleteMultipartCommitCleanup {
             omitted_parts,
             omitted_streaming_segments,
             stream_uploads,
             stream_upload_segments,
+            published_segment_cutoff,
+            prepared_segments,
         })
     }
 

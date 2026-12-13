@@ -6356,11 +6356,9 @@ impl StorageCluster {
                 .map(|()| true)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),
             MetadataCommandPayload::CommitMultipartObject(commit) => self
-                .delete_multipart_part_segments_at_retained_epoch(
-                    &commit.omitted_streaming_segments,
-                    &commit.omitted_parts,
+                .delete_complete_multipart_cleanup_at_retained_epoch(
+                    &Self::complete_multipart_command_cleanup(commit),
                 )
-                .map(|()| true)
                 .map_err(object_pg_action_error_to_bucket_snapshot_error),
             _ => Ok(true),
         };

@@ -20,6 +20,24 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Multipart completion cleanup custody
+
+Applied metadata command **19** extends `CommitMultipartObject` after its
+bucket proof with the maximum published cutoff of active UploadPart streams
+and the issued prepared slots with their session identities and historical
+data placements. Pending cleanup retains those placements and the command
+until physical deletion succeeds. Storage RPC **40** carries the same completion
+snapshot and command fields. PG schema **18**, canonical state **13**, and
+checkpoint **11** are unchanged. Command-v18 and RPC-v39 specimens remain
+immutable rejection evidence; command-v19 and RPC-v40 specimens pin the
+current writers and readers. The
+[command-v19 object corpus](../crates/storage/src/metadata_command_v19_sse_s3_v5_object_corpus.hex),
+[command-v19 terminal transfers](../crates/storage/src/metadata_command_v19_terminal_transfers.hex),
+and [command-v19 populated completion](../crates/storage/src/metadata_command_v19_completion_active_cleanup.hex)
+pin both absence and presence of the new cutoff and prepared-slot fields. The
+[RPC-v40 stream corpus](../crates/storage/src/storage_rpc/testdata/stream_creation_rpc_v40_command_v19_sse_s3_v5.hex)
+pins the containing frames.
+
 ## Stream abort after allocation issuer replacement
 
 PG schema **18** extends the pending command route sidecar with up to 4,096

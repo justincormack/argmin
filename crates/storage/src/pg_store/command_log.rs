@@ -4048,6 +4048,7 @@ impl PgStore {
             MetadataCommandPayload::AbortStreamUpload(_)
                 | MetadataCommandPayload::AbortMultipartUpload(_)
                 | MetadataCommandPayload::ReleaseObjectGeneration(_)
+                | MetadataCommandPayload::CommitMultipartObject(_)
         ) {
             return Ok(());
         }
@@ -4071,6 +4072,9 @@ impl PgStore {
             MetadataCommandPayload::ReleaseObjectGeneration(release) => self
                 .load_direct_put_staging(&release.bucket, &release.key, &release.reservation_id)
                 .map(|issued| issued.map(|staging| staging.placement) != release.staging),
+            MetadataCommandPayload::CommitMultipartObject(commit) => {
+                self.multipart_completion_snapshot_conflict(commit)
+            }
             _ => unreachable!("checked cleanup command kind"),
         }
         .map_err(|error| match error {

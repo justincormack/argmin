@@ -5065,13 +5065,35 @@ impl super::StorageCluster {
         scan
     }
 
-    pub(super) fn delete_complete_multipart_active_stream_cleanup_best_effort(
+    pub(super) fn delete_complete_multipart_cleanup_at_retained_epoch(
         &self,
         cleanup: &CompleteMultipartCommitCleanup,
-    ) {
-        self.delete_staged_stream_segment_payload_shards_best_effort(
-            &cleanup.stream_upload_segments,
+    ) -> Result<bool, ObjectPgActionError> {
+        if !cleanup.stream_upload_segments.is_empty() && cleanup.published_segment_cutoff.is_none() {
+            return Err(ObjectPgActionError::Metadata(MetadataError::InvariantViolation {
+                context: "complete multipart active stream publication cutoff",
+                reason: "published stream segment has no publication cutoff".into(),
+            }));
+        }
+        let omitted_cleanup = self.delete_multipart_part_segments_at_retained_epoch(
+            &cleanup.omitted_streaming_segments,
+            &cleanup.omitted_parts,
         );
+        let active_cleanup = self.delete_staged_stream_segment_payload_shards_at_retained_epoch(
+            &cleanup.stream_upload_segments,
+            cleanup.published_segment_cutoff.and_then(super::live_shard_publication_cutoff),
+        );
+        let mut confirmed = true;
+        let mut first_error = None;
+        for (session_id, preparation) in &cleanup.prepared_segments {
+            match self.clean_prepared_stream_payload(session_id, *preparation) {
+                Ok(cleaned) => confirmed &= cleaned,
+                Err(error) => { first_error.get_or_insert(error); }
+            }
+        }
+        omitted_cleanup?;
+        active_cleanup?;
+        first_error.map_or(Ok(confirmed), Err)
     }
 
     pub(super) fn delete_finalize_upload_part_cleanup_at_retained_epoch(

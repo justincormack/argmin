@@ -559,6 +559,39 @@ and test matrices are superseded by this section.
   all-target, all-feature Clippy passed; full workspace Nextest passed all
   9,401 tests with zero skips in 265.728 seconds of test execution.
 
+### Retain active prepared UploadPart cleanup across completion
+
+- Completion snapshots active UploadPart sessions, their published segments,
+  maximum publication cutoff, and issued prepared slots. The command carries
+  that snapshot through apply and recovery. Its pending route dependencies
+  include historical placements of prepared slots.
+- Pending install and transactional apply recheck the completion snapshot.
+  A preparation or append racing with completion forces the issuer to rebuild
+  the command. Replacement issuers reconstruct the next possible slot from
+  the durable allocation origin when the former issuer held the only local
+  preparation record.
+- Every active session with published segments must carry its own cutoff.
+  Snapshot collection fails closed when that cutoff is missing, even if a
+  different session contributes the aggregate maximum. The completion RPC
+  decoder also rejects staged segments with no aggregate cutoff. A two-session
+  regression requires completion to fail before metadata removal or shard
+  deletion when one published cutoff is absent. Physical completion cleanup
+  independently refuses a command with published segments and no cutoff.
+- Terminal cleanup revokes live publication grants before deleting active
+  published or prepared payload. A failed participant leaves the applied
+  completion command pending for recovery. Regressions cover a delayed
+  prepared write, failed cleanup followed by reopen, and a duplicate append
+  for an active published segment. A cross-epoch checkpoint handoff regression
+  also confirms that a replacement issuer reconstructs an unreplicated
+  prepared slot and rejects its delayed write after completion.
+- Applied command 19 and storage RPC 40 carry the added fields. Their frozen
+  fixtures and the format ledger advance together; prior versions remain
+  rejection evidence. Formatting and strict all-target, all-feature Clippy
+  passed. The first full rerun exposed a terminal-limit test fixture that
+  seeded a published manifest without its cutoff; the fixture now seeds the
+  same finite cutoff on each replica. The final full workspace Nextest run
+  passed all 9,412 tests with zero skips in 253.560 seconds of test execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

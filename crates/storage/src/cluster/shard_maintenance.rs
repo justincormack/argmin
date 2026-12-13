@@ -4700,15 +4700,6 @@ impl StorageCluster {
             .collect()
     }
 
-    fn delete_staged_stream_segment_payload_shards_best_effort(
-        &self,
-        segments: &[StreamUploadSegmentRecord],
-    ) {
-        for segment in segments {
-            self.delete_stream_segment_payload_shards_best_effort(segment);
-        }
-    }
-
     fn delete_staged_stream_segment_payload_shards_at_retained_epoch(
         &self,
         segments: &[StreamUploadSegmentRecord],

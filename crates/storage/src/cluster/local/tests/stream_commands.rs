@@ -9286,6 +9286,10 @@ fn upload_part_copy_staged_segments_are_cleaned_when_complete_wins_finalize_slot
                             &active_session,
                         )],
                         stream_upload_segments,
+                        published_segment_cutoff: pg
+                            .load_stream_published_segment_cutoff(&hook_session_id)
+                            .unwrap(),
+                        prepared_segments: Vec::new(),
                         write_sequence,
                         last_modified_millis,
                         stale_payload: None,

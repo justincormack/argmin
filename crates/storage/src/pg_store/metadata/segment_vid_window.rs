@@ -262,6 +262,20 @@ impl PgStore {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_remove_stream_published_segment_cutoff(&self, session_id: &SessionId) {
+        assert_eq!(
+            self.conn
+                .execute(
+                    "UPDATE stream_uploads SET published_segment_cutoff = NULL \
+                     WHERE session_id = ?1 AND published_segment_cutoff IS NOT NULL",
+                    [session_id.as_str()],
+                )
+                .unwrap(),
+            1
+        );
+    }
+
     pub(super) fn advance_stream_segment_vid_floor(
         &self,
         segment: &StreamUploadSegmentRecord,

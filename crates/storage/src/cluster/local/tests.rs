@@ -1647,6 +1647,8 @@ fn pending_multipart_completion_command_for_test(
                 omitted_streaming_segments: Vec::new(),
                 stream_uploads: Vec::new(),
                 stream_upload_segments: Vec::new(),
+                published_segment_cutoff: None,
+                prepared_segments: Vec::new(),
                 write_sequence,
                 last_modified_millis,
                 stale_payload: None,

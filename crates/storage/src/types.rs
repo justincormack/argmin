@@ -8086,6 +8086,8 @@ pub(crate) struct CompleteMultipartCommitCleanup {
     pub(crate) omitted_streaming_segments: Vec<MultipartPartSegmentRecord>,
     pub(crate) stream_uploads: Vec<TerminalStreamCleanupRecord>,
     pub(crate) stream_upload_segments: Vec<StreamUploadSegmentRecord>,
+    pub(crate) published_segment_cutoff: Option<u64>,
+    pub(crate) prepared_segments: Vec<(SessionId, StreamSegmentPreparation)>,
 }
 
 #[derive(Clone)]

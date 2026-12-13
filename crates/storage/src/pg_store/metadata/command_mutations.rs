@@ -9,7 +9,7 @@ struct StreamAppendCommandPreflight {
     matches_local_preparation: bool,
 }
 
-type MultipartAbortStreamPublication = (
+pub(crate) type MultipartAbortStreamPublication = (
     Option<u64>,
     Vec<(SessionId, crate::types::StreamSegmentPreparation)>,
 );
@@ -1346,7 +1346,7 @@ impl PgStore {
         let stream_uploads = self.list_stream_uploads_for_multipart_upload(&upload.upload_id)?;
         let stream_upload_segments = self.list_stream_segments_for_sessions(&stream_uploads)?;
         let (published_segment_cutoff, prepared_segments) =
-            self.load_multipart_abort_stream_publication(&stream_uploads)?;
+            self.load_multipart_abort_stream_publication(&stream_uploads, &stream_upload_segments)?;
         Ok(AbortMultipartUploadCleanup {
             upload,
             parts,
@@ -1358,15 +1358,27 @@ impl PgStore {
         })
     }
 
-    fn load_multipart_abort_stream_publication(
+    pub(crate) fn load_multipart_abort_stream_publication(
         &self,
         sessions: &[StreamUploadRecord],
+        segments: &[StreamUploadSegmentRecord],
     ) -> Result<MultipartAbortStreamPublication, MetadataError> {
+        let published_sessions = segments
+            .iter()
+            .map(|segment| segment.session_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
         let mut published_segment_cutoff = None;
         let mut prepared_segments = Vec::new();
         for session in sessions {
             let id = &session.session_id;
-            published_segment_cutoff = published_segment_cutoff.max(self.load_stream_published_segment_cutoff(id)?);
+            let cutoff = self.load_stream_published_segment_cutoff(id)?;
+            if published_sessions.contains(id.as_str()) && cutoff.is_none() {
+                return Err(MetadataError::InvariantViolation {
+                    context: "multipart active stream publication cutoff",
+                    reason: "published stream segment has no publication cutoff".into(),
+                });
+            }
+            published_segment_cutoff = published_segment_cutoff.max(cutoff);
             if let Some(preparation) = self.load_stream_segment_preparation(id)? {
                 prepared_segments.push((id.clone(), preparation));
             }
@@ -1443,6 +1455,99 @@ impl PgStore {
             }
             let session = self.get_stream_upload(session_id)?;
             let last_segment = current.stream_upload_segments.iter().rev()
+                .find(|segment| segment.session_id == *session_id);
+            if recorded.segment_vid != self.stream_abort_next_possible_vid(&session, last_segment)?
+                || recorded.authority_valid_until_ms.is_none()
+                || self.load_stream_allocation_origin(session_id)?
+                    != (recorded.placement_cluster_epoch, recorded.ec)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn multipart_completion_snapshot_conflict(
+        &self,
+        command: &CommitMultipartObjectCommand,
+    ) -> Result<bool, MetadataError> {
+        let upload = match self.get_multipart_upload(&command.upload_id) {
+            Ok(upload) => upload,
+            Err(MetadataError::NoSuchUpload { .. }) => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        if upload.state != UploadState::InProgress
+            || upload.bucket != command.object.bucket
+            || upload.key != command.object.key
+        {
+            return Ok(true);
+        }
+        let selected = command
+            .parts
+            .iter()
+            .map(|part| part.part_number)
+            .collect::<std::collections::BTreeSet<_>>();
+        let omitted_parts = self
+            .list_multipart_parts(&ListPartsReq {
+                upload_id: command.upload_id.clone(),
+                part_number_marker: None,
+                max_parts: u32::MAX,
+            })?
+            .parts
+            .into_iter()
+            .filter(|part| !selected.contains(&part.part_number))
+            .collect::<Vec<_>>();
+        let omitted_segments = self
+            .get_all_multipart_part_segments_for_upload(&command.upload_id)?
+            .into_iter()
+            .filter(|segment| !selected.contains(&segment.part_number))
+            .collect::<Vec<_>>();
+        if omitted_parts != command.omitted_parts
+            || omitted_segments != command.omitted_streaming_segments
+        {
+            return Ok(true);
+        }
+        let sessions = self.list_stream_uploads_for_multipart_upload(&command.upload_id)?;
+        if !Self::stream_upload_cleanup_records_match(&sessions, &command.stream_uploads) {
+            return Ok(true);
+        }
+        let segments = self.list_stream_segments_for_sessions(&sessions)?;
+        if segments != command.stream_upload_segments {
+            return Ok(true);
+        }
+        let (published_cutoff, local_preparations) =
+            self.load_multipart_abort_stream_publication(&sessions, &segments)?;
+        if published_cutoff != command.published_segment_cutoff {
+            return Ok(true);
+        }
+        for (session_id, local) in &local_preparations {
+            let recorded = command
+                .prepared_segments
+                .binary_search_by(|(id, _)| id.cmp(session_id))
+                .ok()
+                .map(|index| command.prepared_segments[index].1);
+            if !recorded.is_some_and(|recorded| preparation_fits_abort_envelope(*local, recorded)) {
+                return Ok(true);
+            }
+        }
+        for (session_id, recorded) in &command.prepared_segments {
+            if local_preparations
+                .binary_search_by(|(id, _)| id.cmp(session_id))
+                .is_ok()
+            {
+                continue;
+            }
+            if command
+                .stream_uploads
+                .binary_search_by(|stream| stream.session_id.cmp(session_id))
+                .is_err()
+            {
+                return Ok(true);
+            }
+            let session = self.get_stream_upload(session_id)?;
+            let last_segment = segments
+                .iter()
+                .rev()
                 .find(|segment| segment.session_id == *session_id);
             if recorded.segment_vid != self.stream_abort_next_possible_vid(&session, last_segment)?
                 || recorded.authority_valid_until_ms.is_none()
@@ -1567,7 +1672,7 @@ impl PgStore {
                     });
                 }
                 let (published_cutoff, local_preparations) =
-                    store.load_multipart_abort_stream_publication(&stream_uploads)?;
+                    store.load_multipart_abort_stream_publication(&stream_uploads, &stream_upload_segments)?;
                 if published_cutoff != command.cleanup.published_segment_cutoff
                     || local_preparations.iter().any(|(session_id, local)| {
                         !command.cleanup.prepared_segments
