@@ -1030,6 +1030,56 @@ impl MetadataCommandPayload {
         proof.into_iter()
     }
 
+    /// Physical cleanup can outlive the manifest or session rows removed by
+    /// apply. Keep every placed data route until the pending command retires.
+    pub(crate) fn pending_payload_cleanup_route_dependencies(&self) -> Vec<(ClusterEpoch, PgId)> {
+        let mut routes = Vec::new();
+        let mut add = |epoch, pg_id| routes.push((epoch, PgId::new(pg_id)));
+        match self {
+            Self::ReleaseObjectGeneration(release) => {
+                if let Some(staging) = release.staging {
+                    add(staging.placement_cluster_epoch, staging.data_pg_id);
+                }
+            }
+            Self::AbortStreamUpload(abort) => {
+                for segment in &abort.staged_segments {
+                    add(segment.placement_cluster_epoch, segment.data_pg_id);
+                }
+                if let Some(prepared) = abort.prepared_segment {
+                    add(prepared.placement_cluster_epoch, prepared.data_pg_id);
+                }
+            }
+            Self::AbortMultipartUpload(abort) => {
+                for segment in &abort.cleanup.streaming_segments {
+                    add(segment.placement_cluster_epoch, segment.data_pg_id);
+                }
+                for segment in &abort.cleanup.stream_upload_segments {
+                    add(segment.placement_cluster_epoch, segment.data_pg_id);
+                }
+                for (_, prepared) in &abort.cleanup.prepared_segments {
+                    add(prepared.placement_cluster_epoch, prepared.data_pg_id);
+                }
+            }
+            Self::CommitStreamPart(commit) => {
+                for segment in &commit.displaced_segments {
+                    add(segment.placement_cluster_epoch, segment.data_pg_id);
+                }
+            }
+            Self::CommitMultipartObject(commit) => {
+                for segment in &commit.omitted_streaming_segments {
+                    add(segment.placement_cluster_epoch, segment.data_pg_id);
+                }
+                for segment in &commit.stream_upload_segments {
+                    add(segment.placement_cluster_epoch, segment.data_pg_id);
+                }
+            }
+            _ => {}
+        }
+        routes.sort_unstable();
+        routes.dedup();
+        routes
+    }
+
     pub(crate) fn is_ordinary_pending_slot_reissue_of(&self, source: &Self) -> bool {
         if self.kind_id() != source.kind_id() || self.bucket_name() != source.bucket_name() {
             return false;

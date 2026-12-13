@@ -22,6 +22,14 @@ time.
 
 ## Stream abort after allocation issuer replacement
 
+PG schema **18** extends the pending command route sidecar with up to 4,096
+sorted, unique historical data placements. Its checksum binds those placements
+to the pending command identity and bytes. Route-history pruning can retain
+cleanup routes after command apply removes stream and manifest rows, without
+decoding the command during heartbeat collection. Canonical state **13**,
+checkpoint **11**, applied metadata command **18**, and storage RPC **39** are
+unchanged. The schema-17 catalogue remains immutable predecessor evidence.
+
 PG schema **17** records the creation epoch and EC shape with each stream
 allocation issuer. The epoch comes from the creation command envelope; the EC
 shape comes from the storage node's validated cluster configuration. A new

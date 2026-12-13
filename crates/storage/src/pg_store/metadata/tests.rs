@@ -95,7 +95,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v17_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v18_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -103,7 +103,7 @@ fn current_pg_schema_v17_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        17
+        18
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -5503,6 +5503,19 @@ fn pending_command_route_dependencies_are_bounded_and_integrity_bound_without_en
         .execute(
             "UPDATE metadata_command_pending_route_dependencies \
              SET dependency_checksum = dependency_checksum + 1 WHERE singleton = 0",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.cluster_map_history_route_references(&topology),
+        Err(StoreError::MetadataCommandLogConflict { .. })
+    ));
+    store
+        .conn
+        .execute(
+            "UPDATE metadata_command_pending_route_dependencies \
+             SET dependency_checksum = dependency_checksum - 1, \
+                 cleanup_routes = zeroblob(12) WHERE singleton = 0",
             [],
         )
         .unwrap();

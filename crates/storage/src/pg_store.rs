@@ -1574,6 +1574,13 @@ impl PgStore {
                 PgId::new(pg_topology.pg_for_bucket_route_hash(dependency.bucket_route_hash)),
             ))?;
         }
+        for (epoch, pg_id) in command.payload_cleanup_routes {
+            references.insert(PgClusterMapHistoryRouteReference::new(
+                PgClusterMapHistoryRouteReferenceKind::MetadataCommandResource,
+                epoch,
+                pg_id,
+            ))?;
+        }
         Ok(())
     }
 
@@ -1696,6 +1703,9 @@ impl PgStore {
         if let Some(command) = self.pending_metadata_command_route_references(0)? {
             for dependency in command.dependencies {
                 oldest = min_optional_epoch(oldest, Some(dependency.cluster_epoch));
+            }
+            for (epoch, _) in command.payload_cleanup_routes {
+                oldest = min_optional_epoch(oldest, Some(epoch));
             }
         }
         Ok(oldest)

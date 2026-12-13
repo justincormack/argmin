@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 17;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 18;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -810,12 +810,13 @@ CREATE TABLE metadata_command_pending_reclaim_reference_pages (
     FOREIGN KEY (singleton) REFERENCES metadata_command_pending_slot(singleton) ON DELETE CASCADE
 ) STRICT";
 
-/// Integrity-bound, fixed-width route dependencies extracted from the pending command.
+/// Integrity-bound route dependencies extracted from the pending command.
 ///
 /// Heartbeat collection reads this row instead of decoding the command envelope while
 /// holding PG serialization. The singleton foreign key makes slot and sidecar lifetime
 /// transactional; the checksum binds the complete command identity, checksum,
-/// and every dependency field.
+/// and every dependency field. Cleanup routes are sorted unique 12-byte
+/// (epoch, PG) pairs, bounded by the route-history reference limit.
 const CREATE_METADATA_COMMAND_PENDING_ROUTE_DEPENDENCIES_TABLE: &str = "\
 CREATE TABLE metadata_command_pending_route_dependencies (
     singleton          INTEGER PRIMARY KEY CHECK (singleton = 0),
@@ -829,6 +830,7 @@ CREATE TABLE metadata_command_pending_route_dependencies (
         dependency_1_cluster_epoch IS NULL OR dependency_1_cluster_epoch > 0
     ),
     dependency_1_bucket_route_hash INTEGER,
+    cleanup_routes BLOB NOT NULL CHECK (length(cleanup_routes) % 12 = 0 AND length(cleanup_routes) <= 49152),
     dependency_checksum INTEGER NOT NULL,
     CHECK (
         (dependency_count = 0 AND
@@ -1381,6 +1383,10 @@ mod tests {
             version: 17,
             catalogue: include_str!("schema_manifests/pg_schema_v17.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 18,
+            catalogue: include_str!("schema_manifests/pg_schema_v18.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1527,7 +1533,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             frozen_versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
@@ -1657,7 +1663,9 @@ mod tests {
 
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
-        for version in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18] {
+        for version in [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19,
+        ] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
 

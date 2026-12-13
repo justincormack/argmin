@@ -31,7 +31,7 @@ const METADATA_COMMAND_CHECKPOINT_CAPTURE_LIMIT: usize =
 const METADATA_COMMAND_CHECKPOINT_RETAIN_EPOCHS: usize = 4;
 const METADATA_COMMAND_TERMINAL_RECEIPT_RETAIN_PER_EPOCH: u64 = 4096;
 const PENDING_METADATA_COMMAND_ROUTE_DEPENDENCY_DOMAIN: &[u8] =
-    b"argmin.metadata.pending-route-dependencies.v1";
+    b"argmin.metadata.pending-route-dependencies.v2";
 const MAX_PENDING_METADATA_COMMAND_ROUTE_DEPENDENCIES: usize = 2;
 
 #[derive(Debug, Clone)]
@@ -1261,12 +1261,14 @@ pub(crate) struct PendingMetadataCommandRouteReferences {
     pub(crate) id: MetadataCommandId,
     pub(crate) command_checksum: u64,
     pub(crate) dependencies: Vec<PendingMetadataCommandRouteDependency>,
+    pub(crate) payload_cleanup_routes: Vec<(ClusterEpoch, PgId)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingMetadataCommandRouteDependencySidecar {
     command_checksum: u64,
     dependencies: Vec<PendingMetadataCommandRouteDependency>,
+    payload_cleanup_routes: Vec<(ClusterEpoch, PgId)>,
     checksum: u64,
 }
 
@@ -1335,6 +1337,7 @@ impl PgStore {
         command_id: MetadataCommandId,
         command_checksum: u64,
         dependencies: &[PendingMetadataCommandRouteDependency],
+        payload_cleanup_routes: &[(ClusterEpoch, PgId)],
     ) -> u64 {
         let mut hasher = checksum::crc64::Hasher::new();
         hasher.update(PENDING_METADATA_COMMAND_ROUTE_DEPENDENCY_DOMAIN);
@@ -1352,6 +1355,11 @@ impl PgStore {
         for dependency in dependencies {
             digest_u64(&mut hasher, dependency.cluster_epoch.get());
             digest_u64(&mut hasher, dependency.bucket_route_hash);
+        }
+        digest_u64(&mut hasher, payload_cleanup_routes.len() as u64);
+        for (epoch, pg_id) in payload_cleanup_routes {
+            digest_u64(&mut hasher, epoch.get());
+            digest_u64(&mut hasher, u64::from(pg_id.get()));
         }
         hasher.finalize()
     }
@@ -1374,14 +1382,19 @@ impl PgStore {
             "metadata command route dependencies exceeded the schema bound"
         );
         let command_checksum = command.checksum_crc64();
+        let payload_cleanup_routes = command
+            .payload()
+            .pending_payload_cleanup_route_dependencies();
         let checksum = Self::pending_metadata_command_route_dependency_checksum(
             command.id(),
             command_checksum,
             &dependencies,
+            &payload_cleanup_routes,
         );
         PendingMetadataCommandRouteDependencySidecar {
             command_checksum,
             dependencies,
+            payload_cleanup_routes,
             checksum,
         }
     }
@@ -1393,12 +1406,18 @@ impl PgStore {
         let dependency = |index: usize| sidecar.dependencies.get(index).copied();
         let dependency_0 = dependency(0);
         let dependency_1 = dependency(1);
+        let mut cleanup_routes = Vec::with_capacity(sidecar.payload_cleanup_routes.len() * 12);
+        for (epoch, pg_id) in &sidecar.payload_cleanup_routes {
+            cleanup_routes.extend_from_slice(&epoch.get().to_be_bytes());
+            cleanup_routes.extend_from_slice(&pg_id.get().to_be_bytes());
+        }
         self.execute_cached(
             "INSERT INTO metadata_command_pending_route_dependencies \
              (singleton, command_checksum, dependency_count, \
               dependency_0_cluster_epoch, dependency_0_bucket_route_hash, \
-              dependency_1_cluster_epoch, dependency_1_bucket_route_hash, dependency_checksum) \
-             VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+              dependency_1_cluster_epoch, dependency_1_bucket_route_hash, \
+              cleanup_routes, dependency_checksum) \
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(singleton) DO UPDATE SET \
                  command_checksum = excluded.command_checksum, \
                  dependency_count = excluded.dependency_count, \
@@ -1406,6 +1425,7 @@ impl PgStore {
                  dependency_0_bucket_route_hash = excluded.dependency_0_bucket_route_hash, \
                  dependency_1_cluster_epoch = excluded.dependency_1_cluster_epoch, \
                  dependency_1_bucket_route_hash = excluded.dependency_1_bucket_route_hash, \
+                 cleanup_routes = excluded.cleanup_routes, \
                  dependency_checksum = excluded.dependency_checksum",
             params![
                 sidecar.command_checksum as i64,
@@ -1414,6 +1434,7 @@ impl PgStore {
                 dependency_0.map(|dependency| dependency.bucket_route_hash as i64),
                 dependency_1.map(|dependency| dependency.cluster_epoch.get() as i64),
                 dependency_1.map(|dependency| dependency.bucket_route_hash as i64),
+                cleanup_routes,
                 sidecar.checksum as i64,
             ],
             "replace pending metadata command route dependency sidecar",
@@ -1858,7 +1879,13 @@ impl PgStore {
         let route_dependencies = PendingMetadataCommandRouteDependencySidecar {
             command_checksum: checksum,
             dependencies: Vec::new(),
-            checksum: Self::pending_metadata_command_route_dependency_checksum(id, checksum, &[]),
+            payload_cleanup_routes: Vec::new(),
+            checksum: Self::pending_metadata_command_route_dependency_checksum(
+                id,
+                checksum,
+                &[],
+                &[],
+            ),
         };
         self.with_pending_slot_transaction(|| {
             let changed = self.execute_cached(
@@ -3652,7 +3679,8 @@ impl PgStore {
                     sidecar.dependency_count, sidecar.dependency_0_cluster_epoch, \
                     sidecar.dependency_0_bucket_route_hash, \
                     sidecar.dependency_1_cluster_epoch, \
-                    sidecar.dependency_1_bucket_route_hash, sidecar.dependency_checksum \
+                    sidecar.dependency_1_bucket_route_hash, sidecar.cleanup_routes, \
+                    sidecar.dependency_checksum \
              FROM metadata_command_pending_slot AS pending \
              LEFT JOIN metadata_command_pending_route_dependencies AS sidecar \
                ON sidecar.singleton = pending.singleton \
@@ -3671,7 +3699,8 @@ impl PgStore {
                     row.get::<_, Option<i64>>(7)?,
                     row.get::<_, Option<i64>>(8)?,
                     row.get::<_, Option<i64>>(9)?,
-                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, Option<Vec<u8>>>(10)?,
+                    row.get::<_, Option<i64>>(11)?,
                 ))
             },
         )?;
@@ -3686,6 +3715,7 @@ impl PgStore {
             raw_dependency_0_hash,
             raw_dependency_1_epoch,
             raw_dependency_1_hash,
+            raw_cleanup_routes,
             raw_dependency_checksum,
         )) = raw
         else {
@@ -3759,11 +3789,33 @@ impl PgStore {
         let Some(raw_dependency_checksum) = raw_dependency_checksum else {
             return Err(conflict());
         };
+        let Some(raw_cleanup_routes) = raw_cleanup_routes else {
+            return Err(conflict());
+        };
+        if raw_cleanup_routes.len() % 12 != 0
+            || raw_cleanup_routes.len() / 12 > MAX_PG_CLUSTER_MAP_HISTORY_ROUTE_REFERENCES
+        {
+            return Err(conflict());
+        }
+        let mut payload_cleanup_routes = Vec::with_capacity(raw_cleanup_routes.len() / 12);
+        for raw_route in raw_cleanup_routes.as_chunks::<12>().0 {
+            let epoch = ClusterEpoch::new(u64::from_be_bytes(raw_route[..8].try_into().unwrap()))
+                .ok_or_else(conflict)?;
+            let pg_id = PgId::new(u32::from_be_bytes(raw_route[8..].try_into().unwrap()));
+            payload_cleanup_routes.push((epoch, pg_id));
+        }
+        if payload_cleanup_routes
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(conflict());
+        }
         let command_checksum = raw_command_checksum as u64;
         if Self::pending_metadata_command_route_dependency_checksum(
             id,
             command_checksum,
             &dependencies,
+            &payload_cleanup_routes,
         ) != raw_dependency_checksum as u64
         {
             return Err(conflict());
@@ -3772,6 +3824,7 @@ impl PgStore {
             id,
             command_checksum,
             dependencies,
+            payload_cleanup_routes,
         }))
     }
 

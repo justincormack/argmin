@@ -296,6 +296,24 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         let object_pg = cluster.object_metadata_pg(&bucket, &key).pg_id();
         let command = pending_metadata_command_for_test(&cluster.local_map, object_pg, &bucket)
             .expect("applied abort holds prepared payload cleanup");
+        let command_node = cluster
+            .local_map
+            .metadata_pg_primary_node(cluster.operation_epoch(), object_pg)
+            .unwrap();
+        let storage_node = command_node.storage_node();
+        let command_pg = storage_node.get_pg(object_pg.get()).unwrap();
+        let references = command_pg
+            .cluster_map_history_route_references(storage_node.pg_topology())
+            .unwrap();
+        assert!(references.iter().any(|reference| {
+            reference
+                == crate::PgClusterMapHistoryRouteReference::new(
+                    crate::PgClusterMapHistoryRouteReferenceKind::MetadataCommandResource,
+                    segment.placement_cluster_epoch,
+                    PgId::new(segment.data_pg_id),
+                )
+        }));
+        drop(command_pg);
         let placed = match command.payload() {
             MetadataCommandPayload::AbortStreamUpload(abort) => {
                 assert!(abort.staged_segments.is_empty());

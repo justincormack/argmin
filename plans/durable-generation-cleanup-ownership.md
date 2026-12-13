@@ -516,6 +516,33 @@ and test matrices are superseded by this section.
 - Formatting, strict all-target and all-feature Clippy, and all 9,393 workspace
   Nextest tests passed with zero skips in 265.601 seconds of test execution.
 
+### Retain pending physical cleanup placements through route pruning
+
+- Pending command route discovery now reads exact data-PG placement routes
+  from a bounded, checksum-bound sidecar written with the pending slot, without
+  decoding the command during heartbeat collection. It covers staged Direct PUT
+  release, stream and whole-upload abort, displaced UploadPart segments, and
+  completion's omitted committed and active published segments. The same
+  sidecar carries bucket-proof dependencies. Both exact route
+  references and the oldest resource epoch include the cleanup placements.
+- A stream prepared in one epoch is checkpointed onto a replacement issuer;
+  its applied abort removes the session and retains a pending command. The
+  control-plane regression advances beyond the
+  ordinary history window, verifies the separate data-PG route survives
+  pruning and restart, and checks the pending reference disappears on command
+  retirement. Injected partial-cleanup regressions for stream and whole-upload
+  abort also verify that the applied pending command advertises its placed
+  data-PG route after physical deletion fails.
+- The retained multipart part cleanup builds one keyed part lookup before
+  iterating segments, avoiding a scan of all parts for every segment. The
+  durable multipart completion handoff and active prepared-part cleanup remain
+  open.
+- PG schema 18 adds the bounded pending cleanup route sidecar and immutable
+  catalogue. Focused route-pruning, sidecar-integrity, abort-recovery, and
+  omitted-part cleanup regressions passed. Formatting and strict all-target,
+  all-feature Clippy passed; full workspace Nextest passed all 9,393 tests
+  with zero skips in 272.793 seconds of test execution.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

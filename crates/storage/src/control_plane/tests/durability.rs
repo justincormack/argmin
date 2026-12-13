@@ -1694,21 +1694,27 @@ fn exact_old_route_retains_later_pg_introduction_boundary() {
 }
 
 #[test]
-fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_pruning_and_restart() {
+fn pending_abort_stream_command_retains_reservation_and_cleanup_routes_through_pruning_and_restart()
+{
     let tmp = test_util::tempdir();
     let control_store = FileControlPlaneStore::new(tmp.path().join("control-plane.state"));
     let mut authority = SingleAuthorityControlPlane::open(control_store.clone()).unwrap();
     authority
         .set_node_membership(NodeId::new(1), NodeMembershipState::Active)
         .unwrap();
-    for pg_id in [1, 2] {
+    for pg_id in [1, 2, 3] {
         authority
             .set_pg_acting_set(PgId::new(pg_id), vec![NodeId::new(1)])
             .unwrap();
     }
     assert!(heartbeat_until_serving(&mut authority, 1, 20_000).serving());
     let protected_epoch = authority.snapshot().cluster_epoch();
-    let topology = crate::PgTopology::new(&[1, 2]).unwrap();
+    authority
+        .set_node_membership(NodeId::new(9), NodeMembershipState::Active)
+        .unwrap();
+    let command_epoch = authority.snapshot().cluster_epoch();
+    assert!(command_epoch > protected_epoch);
+    let topology = crate::PgTopology::new(&[1, 2, 3]).unwrap();
     let bucket = (0..10_000)
         .find_map(|candidate| {
             let bucket = crate::BucketName::new(format!("released-route-{candidate}")).ok()?;
@@ -1716,10 +1722,11 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
         })
         .expect("test must find a bucket routed to PG 2");
     let key = crate::ObjectKey::new("object").unwrap();
+    let source_path = tmp.path().join("source-pg");
     let command_path = tmp.path().join("command-pg");
     let reservation_path = tmp.path().join("reservation-pg");
-    let command_store =
-        PgStore::open_with_initial_cluster_epoch(&command_path, 1, protected_epoch).unwrap();
+    let source_store =
+        PgStore::open_with_initial_cluster_epoch(&source_path, 1, protected_epoch).unwrap();
     let reservation_store = PgStore::open(&reservation_path, 2).unwrap();
     PgMetadataStore::create_bucket(
         &reservation_store,
@@ -1768,21 +1775,38 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
             ),
         )),
     );
-    command_store
+    source_store
         .apply_metadata_command_and_record(1, &creation)
         .unwrap();
+    let checkpoint = source_store
+        .metadata_command_checkpoint(1, protected_epoch)
+        .unwrap();
+    drop(source_store);
+    let command_store =
+        PgStore::open_with_initial_cluster_epoch(&command_path, 1, command_epoch).unwrap();
+    command_store
+        .install_metadata_transfer_checkpoint_base(1, command_epoch, &checkpoint)
+        .unwrap();
+    let prepared = crate::types::StreamSegmentPreparation {
+        segment_index: 0,
+        segment_vid: crate::GenerationId::MIN,
+        data_pg_id: 3,
+        placement_cluster_epoch: protected_epoch,
+        ec: crate::EcShape { k: 2, m: 1 },
+        authority_valid_until_ms: Some(30_000),
+    };
     let command = MetadataCommandEnvelope::new(
         MetadataCommandId::new(
-            protected_epoch,
+            command_epoch,
             PgId::new(1),
-            MetadataCommandLogIndex::new(2).unwrap(),
+            MetadataCommandLogIndex::new(1).unwrap(),
         ),
         MetadataCommandPayload::AbortStreamUpload(Box::new(AbortStreamUploadCommand {
             bucket: bucket.clone(),
             key,
-            session_id,
+            session_id: session_id.clone(),
             staged_segments: Vec::new(),
-            prepared_segment: None,
+            prepared_segment: Some(prepared),
             published_segment_cutoff: None,
             stream_create_bucket_write_reservation: Some(proof.clone()),
         })),
@@ -1793,9 +1817,20 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
     command_store
         .apply_metadata_command_and_record(1, &command)
         .unwrap();
+    assert!(matches!(
+        crate::PgMetadataStore::get_stream_upload(&command_store, &session_id),
+        Err(crate::MetadataError::StreamSessionNotFound { .. })
+    ));
     let protected_references = command_store
         .cluster_map_history_route_references(&topology)
         .unwrap();
+    assert_eq!(
+        command_store
+            .cluster_map_history_reference_summary()
+            .unwrap()
+            .oldest_metadata_command_resource_epoch,
+        Some(protected_epoch)
+    );
     let reservation_route = PgClusterMapHistoryRouteReference::new(
         PgClusterMapHistoryRouteReferenceKind::MetadataCommandResource,
         protected_epoch,
@@ -1804,10 +1839,18 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
     assert!(protected_references
         .iter()
         .any(|reference| reference == reservation_route));
+    let cleanup_route = PgClusterMapHistoryRouteReference::new(
+        PgClusterMapHistoryRouteReferenceKind::MetadataCommandResource,
+        protected_epoch,
+        PgId::new(3),
+    );
+    assert!(protected_references
+        .iter()
+        .any(|reference| reference == cleanup_route));
     drop(command_store);
     drop(reservation_store);
 
-    let mut heartbeat = heartbeat_from_record(&authority, 1, protected_epoch, 20_100);
+    let mut heartbeat = heartbeat_from_record(&authority, 1, command_epoch, 20_100);
     heartbeat.cluster_map_history_route_references = protected_references;
     assert!(authority.heartbeat(heartbeat, 20_100).unwrap().serving());
     for node_id in 10..(10 + CLUSTER_MAP_HISTORY_LIMIT as u32 + 8) {
@@ -1823,6 +1866,10 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
         .snapshot()
         .reconstructed_pg_route_at_epoch(PgId::new(2), protected_epoch)
         .is_ok());
+    assert!(authority
+        .snapshot()
+        .reconstructed_pg_route_at_epoch(PgId::new(3), protected_epoch)
+        .is_ok());
     drop(authority);
 
     let persisted = SingleAuthorityControlPlane::open(control_store).unwrap();
@@ -1830,12 +1877,21 @@ fn pending_abort_stream_command_retains_auxiliary_reservation_route_through_prun
         .snapshot()
         .reconstructed_pg_route_at_epoch(PgId::new(2), protected_epoch)
         .is_ok());
+    assert!(persisted
+        .snapshot()
+        .reconstructed_pg_route_at_epoch(PgId::new(3), protected_epoch)
+        .is_ok());
     let command_store = PgStore::open(&command_path, 1).unwrap();
     assert!(command_store
         .cluster_map_history_route_references(&topology)
         .unwrap()
         .iter()
         .any(|reference| reference == reservation_route));
+    assert!(command_store
+        .cluster_map_history_route_references(&topology)
+        .unwrap()
+        .iter()
+        .any(|reference| reference == cleanup_route));
     let reservation_store = PgStore::open(&reservation_path, 2).unwrap();
     PgMetadataStore::release_metadata_command_bucket_write_reservation(&reservation_store, &proof)
         .unwrap();

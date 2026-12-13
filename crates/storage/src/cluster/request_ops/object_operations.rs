@@ -5117,11 +5117,17 @@ impl super::StorageCluster {
         segments: &[MultipartPartSegmentRecord],
         parts: &[MultipartPartRecord],
     ) -> Result<(), ObjectPgActionError> {
+        let mut parts_by_identity = std::collections::BTreeMap::new();
+        for part in parts {
+            parts_by_identity
+                .entry((&part.upload_id, part.part_number))
+                .or_insert(part);
+        }
         let mut first_error = None;
         for segment in segments {
             let ec = EcShape { k: segment.ec_k, m: segment.ec_m };
             let keys = Self::payload_shard_set_keys(&segment.segment_okh, segment.segment_vid, ec);
-            let Some(part) = parts.iter().find(|part| part.upload_id == segment.upload_id && part.part_number == segment.part_number) else {
+            let Some(part) = parts_by_identity.get(&(&segment.upload_id, segment.part_number)) else {
                 first_error.get_or_insert(ObjectPgActionError::Metadata(MetadataError::InvariantViolation {
                     context: "multipart segment cleanup part",
                     reason: "committed segment has no matching part publication record".into(),
