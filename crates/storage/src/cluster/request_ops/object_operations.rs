@@ -4521,6 +4521,7 @@ impl super::StorageCluster {
                     for segment in &reclaim.segments {
                         payload_delete_started = true;
                         if let Err(error) = self.delete_payload_shard_set(
+                            segment.placement_cluster_epoch,
                             segment.data_pg_id,
                             segment.ec,
                             &segment.segment_okh,
@@ -4535,6 +4536,7 @@ impl super::StorageCluster {
                         for segment in &part.segments {
                             payload_delete_started = true;
                             if let Err(error) = self.delete_payload_shard_set(
+                                segment.placement_cluster_epoch,
                                 segment.data_pg_id,
                                 segment.ec,
                                 &segment.segment_okh,

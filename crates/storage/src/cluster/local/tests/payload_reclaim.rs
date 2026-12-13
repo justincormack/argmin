@@ -1655,6 +1655,70 @@ fn payload_lease_for_historical_shard_location_uses_retained_route() {
 }
 
 #[test]
+fn reclaim_shard_cleanup_uses_original_placement_after_route_replacement() {
+    let _serial = lock_payload_cleanup_hook_test();
+    let tmp = test_util::tempdir();
+    let node_ids = [
+        NodeId::new(0),
+        NodeId::new(1),
+        NodeId::new(2),
+        NodeId::new(3),
+    ];
+    let ec = EcShape { k: 2, m: 1 };
+    let initial = StorageCluster::open_static_local_nodes(tmp.path(), &node_ids, &[0], ec).unwrap();
+    let committed = write_committed_direct_segment(&initial, b"historical reclaim payload");
+    let next_epoch = ClusterEpoch::new(2).unwrap();
+    let historical = PgRouteSnapshot::reconstructed(
+        ClusterEpoch::INITIAL,
+        PgId::new(0),
+        NodeId::new(0),
+        node_ids.to_vec(),
+        PgState::Active,
+    );
+    let current = PgRouteSnapshot::reconstructed(
+        next_epoch,
+        PgId::new(0),
+        NodeId::new(1),
+        vec![node_ids[1], node_ids[2], node_ids[3]],
+        PgState::Active,
+    );
+    let map = initial
+        .local_map
+        .test_clone_with_pg_routes(next_epoch, [current], [historical])
+        .unwrap();
+    let replacement =
+        StorageCluster::test_from_local_map_with_epoch(Arc::new(map), next_epoch).unwrap();
+    replacement
+        .delete_payload_shard_set(
+            ClusterEpoch::INITIAL,
+            committed.written.data_pg_id,
+            committed.written.ec,
+            &committed.segment_okh,
+            committed.generation_id,
+        )
+        .unwrap();
+    for shard_index in 0..ec.k + ec.m {
+        let key = ShardKey::new(
+            &committed.segment_okh,
+            committed.generation_id.get(),
+            shard_index,
+        );
+        assert!(!initial
+            .test_shard_exists(committed.written.data_pg_id, &key)
+            .unwrap());
+        assert!(!initial
+            .test_payload_shard_file_exists(
+                committed.written.data_pg_id,
+                ec,
+                &committed.segment_okh,
+                committed.generation_id,
+                shard_index,
+            )
+            .unwrap());
+    }
+}
+
+#[test]
 fn payload_lease_for_shard_locations_releases_partial_acquire_on_fence() {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];

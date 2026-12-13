@@ -4219,6 +4219,7 @@ mod tests {
                     segment_okh: [0x33; 16],
                     segment_vid: GenerationId::new(44).unwrap(),
                     data_pg_id: 7,
+                    placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                     ec: EcShape { k: 4, m: 2 },
                 }],
             })
@@ -4593,6 +4594,7 @@ mod tests {
                     segment_okh: okh,
                     segment_vid: GenerationId::new(index as u64 + 1).unwrap(),
                     data_pg_id: 7,
+                    placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                     ec: EcShape { k: 4, m: 2 },
                 }
             })

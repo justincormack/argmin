@@ -3698,6 +3698,7 @@ fn unix_object_mutation_metadata_client_loads_snapshots_and_builds_commands() {
                 segment_okh: segment.segment_okh,
                 segment_vid: segment.segment_vid,
                 data_pg_id: segment.data_pg_id,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape {
                     k: segment.ec_k,
                     m: segment.ec_m,
@@ -5651,6 +5652,7 @@ fn unix_direct_put_metadata_client_builds_commit_command() {
                 segment_okh: [9; 16],
                 segment_vid: GenerationId::new(11).unwrap(),
                 data_pg_id: 0,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 4, m: 2 },
             }],
         },

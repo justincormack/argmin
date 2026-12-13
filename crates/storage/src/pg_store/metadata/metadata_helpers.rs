@@ -784,8 +784,8 @@ impl PgStore {
                 .execute(
                     "INSERT OR REPLACE INTO object_segment_reclaim_segments \
                      (bucket, key, generation_id, segment_index, segment_okh, segment_vid, \
-                      data_pg_id, ec_k, ec_m) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                      data_pg_id, placement_cluster_epoch, ec_k, ec_m) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         reclaim.bucket,
                         reclaim.key,
@@ -794,6 +794,7 @@ impl PgStore {
                         &segment.segment_okh[..],
                         segment.segment_vid.get() as i64,
                         segment.data_pg_id as i64,
+                        segment.placement_cluster_epoch.get() as i64,
                         segment.ec.k,
                         segment.ec.m,
                     ],
@@ -849,8 +850,8 @@ impl PgStore {
                     .execute(
                         "INSERT OR REPLACE INTO multipart_reclaim_part_segments \
                          (bucket, key, generation_id, part_number, segment_index, \
-                          segment_okh, segment_vid, data_pg_id, ec_k, ec_m) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                          segment_okh, segment_vid, data_pg_id, placement_cluster_epoch, ec_k, ec_m) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         params![
                             reclaim.bucket,
                             reclaim.key,
@@ -860,6 +861,7 @@ impl PgStore {
                             &segment.segment_okh[..],
                             segment.segment_vid.get() as i64,
                             segment.data_pg_id as i64,
+                            segment.placement_cluster_epoch.get() as i64,
                             segment.ec.k,
                             segment.ec.m,
                         ],

@@ -20,11 +20,39 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Reclaim historical placement ownership
+
+The current vector is PG schema **19**, canonical state **14**, checkpoint
+**12**, applied metadata command **20**, and storage RPC **41**. Standard and
+multipart reclaim child rows require a positive `placement_cluster_epoch`.
+The command and RPC reclaim segment encodings carry that epoch after
+`data_pg_id`; the canonical digest and checkpoint inventory include the new
+columns. Pending commands retain historical routes from reclaim payloads until
+physical cleanup retires.
+
+The [schema-v19 catalogue](../crates/storage/src/pg_store/schema_manifests/pg_schema_v19.catalogue)
+pins the physical schema. The [checkpoint-v12 populated reclaim specimen](../crates/storage/src/pg_store/testdata/checkpoint_v12_reclaim_rows.hex)
+and [full composite](../crates/storage/src/pg_store/testdata/checkpoint_v12_canonical_v14_pg_v19_sse_s3_v5.hex)
+have literal SHA-256 values `f89e058bddc532121993a4b295fe856896b7bfe836cb995484338b1ca8800fe7`
+and `4eb502d6919114e145706cce574d3599e927a87e38ff1626d9f591ce00bcc0bf`.
+The [command-v20 object corpus](../crates/storage/src/metadata_command_v20_sse_s3_v5_object_corpus.hex)
+and [terminal transfer corpus](../crates/storage/src/metadata_command_v20_terminal_transfers.hex)
+pin reclaim payloads with SHA-256 values
+`fce289a25dcd839b562bca10d7df72294c05849e788e1d0e8102c202a94742aa`
+and `f4b278c515ff8fd522d7fd9ff18d641bda56e91764b2c315b011613a6dbcb4c4`.
+The [RPC-v41 reclaim](../crates/storage/src/storage_rpc/testdata/reclaim_rpc_v41.hex)
+and [optional reclaim](../crates/storage/src/storage_rpc/testdata/reclaim_optional_rpc_v41.hex)
+full-frame corpora have SHA-256 values
+`3b04b08ed22f6318e1a999788a04f09cdb4e277de89f955ba6631c77d7903649`
+and `111765a5d4f44aec353aee1d30d629c6e5f27c2fb30c96a23cbbed8661b06082`.
+The v18/v13/v11/v19/v40 predecessor evidence remains immutable and current
+readers reject it.
+
 ## Reclaim placement epoch predecessor evidence
 
-Before adding placement epochs to durable reclaim segments, the unchanged PG
-schema **18**, canonical state **13**, checkpoint **11**, applied command **19**,
-and storage RPC **40** writers remain the current vector. The
+Before adding placement epochs to durable reclaim segments, PG schema **18**,
+canonical state **13**, checkpoint **11**, applied command **19**, and storage
+RPC **40** formed the predecessor vector. The
 [checkpoint-v11 reclaim specimen](../crates/storage/src/pg_store/testdata/checkpoint_v11_reclaim_rows.hex)
 pins populated standard and multipart reclaim roots and child segments, their
 canonical digests, exact checkpoint bytes, and checkpoint install. Its
@@ -43,9 +71,9 @@ snapshot-load responses. The absent reclaim-load response is pinned too. Its
 literal SHA-256 is
 `e0658e6b93ae5a77c22290599302146dce875ad900695cb7301b2b3aa6481819`.
 The existing command-v19 terminal-transfer corpus pins both reclaim layouts;
-the schema-v18 catalogue pins the current physical table definitions. These
-specimens are predecessor evidence only; no writer, reader, or version changes
-in this slice.
+the schema-v18 catalogue pins the predecessor physical table definitions.
+These specimens were frozen in the evidence-only parent commit before any
+writer, reader, or version change.
 
 ## Multipart completion cleanup custody
 

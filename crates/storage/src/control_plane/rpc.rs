@@ -10147,8 +10147,10 @@ mod proof_format_baseline_tests {
         historical_v12[17] = 12;
         let mut current_v13 = historical_v12;
         current_v13[17] = 13;
-        assert_eq!(bytes, current_v13);
-        for retired in [&historical_v8, &historical_v9, &historical_v10, &historical_v11, &historical_v12] {
+        let mut current_v14 = current_v13;
+        current_v14[17] = 14;
+        assert_eq!(bytes, current_v14);
+        for retired in [&historical_v8, &historical_v9, &historical_v10, &historical_v11, &historical_v12, &current_v13] {
             assert!(read_pg_metadata_proof(&mut PayloadReader::new(retired)).is_err());
         }
         let mut reader = PayloadReader::new(&bytes);

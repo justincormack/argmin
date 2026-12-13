@@ -853,6 +853,7 @@ fn object_overwrite_with_reclaim() {
                 segment_okh: hash1,
                 segment_vid: gen1,
                 data_pg_id: 0,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 1, m: 0 },
             }],
         })

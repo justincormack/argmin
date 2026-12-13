@@ -4576,6 +4576,7 @@ pub(crate) struct ObjectSegmentsReclaimSegmentRecord {
     pub segment_okh: [u8; 16],
     pub segment_vid: GenerationId,
     pub data_pg_id: u32,
+    pub placement_cluster_epoch: ClusterEpoch,
     pub ec: EcShape,
 }
 
@@ -4600,6 +4601,7 @@ pub(crate) struct MultipartReclaimPartSegmentRecord {
     pub segment_okh: [u8; 16],
     pub segment_vid: GenerationId,
     pub data_pg_id: u32,
+    pub placement_cluster_epoch: ClusterEpoch,
     pub ec: EcShape,
 }
 
@@ -4647,6 +4649,7 @@ impl MultipartReclaimRecord {
                     segment_okh: segment.segment_okh,
                     segment_vid: segment.segment_vid,
                     data_pg_id: segment.data_pg_id,
+                    placement_cluster_epoch: segment.placement_cluster_epoch,
                     ec: EcShape {
                         k: segment.ec_k,
                         m: segment.ec_m,

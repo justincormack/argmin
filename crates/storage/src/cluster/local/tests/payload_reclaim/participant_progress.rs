@@ -419,6 +419,7 @@ fn reclaim_invalid_placement_rejects_before_either_cleanup_participant() {
     // route-construction failure is not an independent participant effect error.
     assert!(cluster
         .delete_payload_shard_set(
+            map.epoch(),
             committed.written.data_pg_id,
             EcShape { k: 0, m: 1 },
             &committed.segment_okh,

@@ -508,6 +508,7 @@ fn put_object_segments_reclaim_record(out: &mut Vec<u8>, reclaim: &ObjectSegment
         put_bytes(out, &segment.segment_okh);
         put_u64(out, segment.segment_vid.get());
         put_u32(out, segment.data_pg_id);
+        put_u64(out, segment.placement_cluster_epoch.get());
         put_ec_shape(out, segment.ec);
     }
 }
@@ -526,6 +527,7 @@ fn put_multipart_reclaim_record(out: &mut Vec<u8>, reclaim: &MultipartReclaimRec
             put_bytes(out, &segment.segment_okh);
             put_u64(out, segment.segment_vid.get());
             put_u32(out, segment.data_pg_id);
+            put_u64(out, segment.placement_cluster_epoch.get());
             put_ec_shape(out, segment.ec);
         }
     }

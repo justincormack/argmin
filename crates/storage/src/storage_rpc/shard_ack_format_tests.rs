@@ -166,7 +166,17 @@ fn frozen_text(text: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn frozen() -> BTreeMap<String, Vec<u8>> {
-    frozen_text(include_str!("testdata/shard_ack_rpc_v40.hex"))
+    frozen_text(include_str!("testdata/shard_ack_rpc_v41.hex"))
+}
+
+#[test]
+fn shard_ack_v40_predecessor_frames_are_rejected() {
+    for bytes in frozen_text(include_str!("testdata/shard_ack_rpc_v40.hex")).into_values() {
+        assert_eq!(
+            decode_storage_rpc_frame(&bytes),
+            Err(StorageRpcFrameError::UnsupportedVersion(40))
+        );
+    }
 }
 
 #[test]
@@ -205,7 +215,7 @@ fn retired_shard_ack_v33_frames_are_rejected_unchanged() {
 
 #[test]
 fn shard_ack_v39_writer_and_reader_match_frozen_frames() {
-    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 40);
+    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 41);
     assert_eq!(StorageRpcMessageKind::ShardAckRecord as u16, 12);
     assert_eq!(StorageRpcMessageKind::ShardAckValidate as u16, 13);
     let frozen = frozen();
@@ -257,7 +267,7 @@ fn shard_ack_v39_payloads_reject_truncation_trailing_data_and_invalid_counts() {
             Specimen::Response { .. } => decode_storage_rpc_response_payload(&trailing).is_err(),
         };
         assert!(rejected, "{name}: accepted trailing byte");
-        for version in [34, 35, 36, 37, 38, 39, 41] {
+        for version in [34, 35, 36, 37, 38, 39, 40, 42] {
             let bytes = encode_storage_rpc_frame_with_version_for_test(
                 REQUEST_ID,
                 kind,

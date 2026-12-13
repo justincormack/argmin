@@ -651,6 +651,29 @@ and test matrices are superseded by this section.
   Nextest passed all 9,425 tests with zero skips in 260.530 seconds of test
   execution.
 
+### Carry historical placement through durable reclaim
+
+- Reclaim child records now retain each source segment's placement epoch.
+  Standard and multipart roots persist it in required PG-schema-v19 columns;
+  command-v20 and RPC-v41 carry it through build, replay and recovery. Canonical
+  state-v14 and checkpoint-v12 include both columns. The predecessor fixtures
+  remain immutable rejection evidence, with current catalogues and corpora
+  appended under the new vector.
+- Route-history discovery includes durable reclaim child rows, and pending
+  cleanup route dependencies include reclaim commands, displaced payloads in
+  overwrite/completion/delete-marker commands, and delete-version targets.
+  Physical shard cleanup opens the retained route at the recorded epoch.
+- Focused checks cover standard and multipart SQL round trips, durable route
+  retention until root retirement, pending-command route custody after root
+  removal, and deletion through a historical route after the current acting
+  set changes. The v19 schema catalogue, v14 canonical vectors, v12 checkpoint
+  specimens, v20 command corpora and v41 RPC frames pin the current format.
+  Predecessor fixtures remain immutable and are rejected by current decoders.
+  Formatting, strict all-target/all-feature Clippy and `git diff --check`
+  passed. Full workspace Nextest passed all **9,435** tests with zero skips in
+  **262.236s**. Cross-epoch command replay beyond the focused historical-route
+  cleanup case remains a separate validation target.
+
 ### Test the combinations cheaply
 
 - **Bounded model checking.** Use the existing storage bounded explorer to

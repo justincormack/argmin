@@ -28,7 +28,21 @@ const RETIRED_V33: &str =
     include_str!("testdata/stream_creation_rpc_v33_command_v13_sse_s3_v5.hex");
 const RETIRED_V34: &str =
     include_str!("testdata/stream_creation_rpc_v34_command_v13_sse_s3_v5.hex");
-const FROZEN: &str = include_str!("testdata/stream_creation_rpc_v40_command_v19_sse_s3_v5.hex");
+const FROZEN: &str = include_str!("testdata/stream_creation_rpc_v41_command_v20_sse_s3_v5.hex");
+
+#[test]
+fn stream_creation_rpc_v40_predecessor_frames_are_rejected() {
+    for bytes in frozen_specimens(include_str!(
+        "testdata/stream_creation_rpc_v40_command_v19_sse_s3_v5.hex"
+    ))
+    .into_values()
+    {
+        assert_eq!(
+            decode_storage_rpc_frame(&bytes),
+            Err(StorageRpcFrameError::UnsupportedVersion(40))
+        );
+    }
+}
 
 enum Specimen {
     Match(Box<StorageRpcStreamUploadMatchRequest>),
@@ -402,8 +416,8 @@ fn frozen_specimens(input: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-fn stream_creation_rpc_v40_writers_match_frozen_command_v19_sse_s3_v5_evidence() {
-    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 40);
+fn stream_creation_rpc_v41_writers_match_frozen_command_v20_sse_s3_v5_evidence() {
+    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 41);
     let current = specimens();
     let frozen = frozen_specimens(FROZEN);
     assert_eq!(current.len(), 37);
@@ -421,7 +435,7 @@ fn stream_creation_rpc_v40_writers_match_frozen_command_v19_sse_s3_v5_evidence()
 }
 
 #[test]
-fn stream_creation_rpc_v40_readers_decode_frozen_command_v19_sse_s3_v5_evidence() {
+fn stream_creation_rpc_v41_readers_decode_frozen_command_v20_sse_s3_v5_evidence() {
     let current = specimens();
     let frozen = frozen_specimens(FROZEN);
     assert_eq!(

@@ -95,7 +95,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v18_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v19_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -103,7 +103,7 @@ fn current_pg_schema_v18_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        18
+        19
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -3315,6 +3315,7 @@ fn metadata_txn_commit_failure_recovers_representative_mutators() {
                         segment_okh: [3; 16],
                         segment_vid: GenerationId::new(4).unwrap(),
                         data_pg_id: 1,
+                        placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                         ec: EcShape { k: 2, m: 1 },
                     }],
                 },
@@ -5399,6 +5400,161 @@ fn cluster_map_history_reference_summary_reports_all_durable_route_epochs() {
 }
 
 #[test]
+fn durable_reclaim_segments_retain_historical_data_routes_until_retirement() {
+    let tmp = test_util::tempdir();
+    let store = PgStore::open(tmp.path(), 7).unwrap();
+    let bucket = trusted_bucket_name("reclaim-history");
+    let key = trusted_object_key("object");
+    let standard = ObjectSegmentsReclaimRecord {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        generation_id: GenerationId::new(11).unwrap(),
+        created_at: 1,
+        segments: vec![ObjectSegmentsReclaimSegmentRecord {
+            segment_index: 0,
+            segment_okh: [0x11; 16],
+            segment_vid: GenerationId::new(12).unwrap(),
+            data_pg_id: 8,
+            placement_cluster_epoch: ClusterEpoch::new(2).unwrap(),
+            ec: EcShape { k: 2, m: 1 },
+        }],
+    };
+    let multipart = MultipartReclaimRecord {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        generation_id: GenerationId::new(13).unwrap(),
+        created_at: 2,
+        parts: vec![MultipartReclaimPartRecord {
+            part_number: 1,
+            segments: vec![MultipartReclaimPartSegmentRecord {
+                part_number: 1,
+                segment_index: 0,
+                segment_okh: [0x22; 16],
+                segment_vid: GenerationId::new(14).unwrap(),
+                data_pg_id: 9,
+                placement_cluster_epoch: ClusterEpoch::new(3).unwrap(),
+                ec: EcShape { k: 2, m: 1 },
+            }],
+        }],
+    };
+    store.put_object_segments_reclaim(&standard).unwrap();
+    store.put_multipart_reclaim(&multipart).unwrap();
+    let topology = PgTopology::new(&[7, 8, 9]).unwrap();
+    let expected = [
+        PgClusterMapHistoryRouteReference::new(
+            PgClusterMapHistoryRouteReferenceKind::LivePlacement,
+            ClusterEpoch::new(2).unwrap(),
+            PgId::new(8),
+        ),
+        PgClusterMapHistoryRouteReference::new(
+            PgClusterMapHistoryRouteReferenceKind::LivePlacement,
+            ClusterEpoch::new(3).unwrap(),
+            PgId::new(9),
+        ),
+    ];
+    let references = store
+        .cluster_map_history_route_references(&topology)
+        .unwrap();
+    for reference in expected {
+        assert!(references.iter().any(|actual| actual == reference));
+    }
+    assert_eq!(
+        store
+            .cluster_map_history_reference_summary()
+            .unwrap()
+            .oldest_live_placement_epoch,
+        Some(ClusterEpoch::new(2).unwrap())
+    );
+    store
+        .delete_object_segments_reclaim(&bucket, &key, standard.generation_id)
+        .unwrap();
+    store
+        .delete_multipart_reclaim(&bucket, &key, multipart.generation_id)
+        .unwrap();
+    assert!(store
+        .cluster_map_history_route_references(&topology)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn pending_reclaim_command_retains_historical_route_after_root_removal() {
+    let tmp = test_util::tempdir();
+    let store = PgStore::open(tmp.path(), 7).unwrap();
+    let bucket = trusted_bucket_name("pending-reclaim-history");
+    let key = trusted_object_key("object");
+    let generation_id = GenerationId::new(21).unwrap();
+    let placement_epoch = ClusterEpoch::new(2).unwrap();
+    let reclaim = ObjectSegmentsReclaimRecord {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        generation_id,
+        created_at: 1,
+        segments: vec![ObjectSegmentsReclaimSegmentRecord {
+            segment_index: 0,
+            segment_okh: [0x31; 16],
+            segment_vid: GenerationId::new(22).unwrap(),
+            data_pg_id: 8,
+            placement_cluster_epoch: placement_epoch,
+            ec: EcShape { k: 2, m: 1 },
+        }],
+    };
+    store.put_object_segments_reclaim(&reclaim).unwrap();
+    let command_epoch = ClusterEpoch::new(4).unwrap();
+    let command = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(
+            command_epoch,
+            PgId::new(7),
+            MetadataCommandLogIndex::new(1).unwrap(),
+        ),
+        MetadataCommandPayload::DeleteObjectPayloadReclaim(Box::new(
+            crate::metadata_command::DeleteObjectPayloadReclaimCommand::new(
+                bucket.clone(),
+                key.clone(),
+                generation_id,
+                ObjectPayloadReclaimCommand::Segments(reclaim),
+                crate::metadata_command::ObjectPayloadReclaimClaimProof {
+                    bucket_incarnation_generation: 1,
+                    reclaim_kind: ObjectPayloadReclaimKind::ObjectSegments,
+                    claim_id: "reclaim-claim".into(),
+                    owner_token: "owner".into(),
+                    cluster_epoch: command_epoch,
+                },
+            ),
+        )),
+    );
+    store
+        .try_insert_pending_metadata_command_slot(0, &command, Some(&bucket))
+        .unwrap();
+    // Apply can remove the reclaim root before a failed physical delete is
+    // retried. The pending command then owns the only remaining route reference.
+    store
+        .delete_object_segments_reclaim(&bucket, &key, generation_id)
+        .unwrap();
+    assert!(store
+        .get_object_segments_reclaim(&bucket, &key, generation_id)
+        .unwrap()
+        .is_none());
+    let topology = PgTopology::new(&[7, 8]).unwrap();
+    let references = store
+        .cluster_map_history_route_references(&topology)
+        .unwrap();
+    assert!(references.iter().any(|reference| reference
+        == PgClusterMapHistoryRouteReference::new(
+            PgClusterMapHistoryRouteReferenceKind::MetadataCommandResource,
+            placement_epoch,
+            PgId::new(8),
+        )));
+    assert_eq!(
+        store
+            .cluster_map_history_reference_summary()
+            .unwrap()
+            .oldest_metadata_command_resource_epoch,
+        Some(placement_epoch)
+    );
+}
+
+#[test]
 fn cluster_map_history_route_references_fail_closed_at_collection_bound() {
     let epoch = ClusterEpoch::INITIAL;
     let error = PgClusterMapHistoryRouteReferences::try_from_iter(
@@ -6216,7 +6372,7 @@ fn metadata_command_replica_state_rejects_unsupported_carrier_encodings() {
         (
             "state_digest_encoding_version",
             "state-digest",
-            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 14_u8][..],
+            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 15_u8][..],
         ),
     ] {
         for &version in versions {
@@ -7470,7 +7626,7 @@ fn recovery_rejects_resealed_unsupported_abandoned_command_versions_before_mutat
 
 #[test]
 fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -7563,7 +7719,7 @@ fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutatio
 
 #[test]
 fn recovery_rejects_resealed_unsupported_applied_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -8892,13 +9048,14 @@ fn metadata_state_digest_covers_reclaim_and_reservation_state() {
                 .execute(
                     "INSERT INTO object_segment_reclaim_segments \
                      (bucket, key, generation_id, segment_index, segment_okh, segment_vid, \
-                      data_pg_id, ec_k, ec_m) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                      data_pg_id, placement_cluster_epoch, ec_k, ec_m) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         bucket.as_str(),
                         key.as_str(),
                         1_i64,
                         0_i64,
                         okh.as_slice(),
+                        1_i64,
                         1_i64,
                         1_i64,
                         4_i64,
@@ -8975,8 +9132,8 @@ fn metadata_state_digest_covers_reclaim_and_reservation_state() {
                 .execute(
                     "INSERT INTO multipart_reclaim_part_segments \
                      (bucket, key, generation_id, part_number, segment_index, segment_okh, \
-                      segment_vid, data_pg_id, ec_k, ec_m) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                      segment_vid, data_pg_id, placement_cluster_epoch, ec_k, ec_m) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         bucket.as_str(),
                         key.as_str(),
@@ -8984,6 +9141,7 @@ fn metadata_state_digest_covers_reclaim_and_reservation_state() {
                         1_i64,
                         0_i64,
                         segment_okh.as_slice(),
+                        1_i64,
                         1_i64,
                         1_i64,
                         4_i64,
@@ -9613,6 +9771,7 @@ fn recovered_object_delete_commands_reject_mismatched_reclaim_roots_before_mutat
         segment_okh: live_segment.segment_okh,
         segment_vid: live_segment.segment_vid,
         data_pg_id: live_segment.data_pg_id,
+        placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
         ec: EcShape {
             k: live_segment.ec_k,
             m: live_segment.ec_m,

@@ -2149,8 +2149,8 @@ impl PgMetadataStore for PgStore {
                     .execute(
                         "INSERT OR REPLACE INTO object_segment_reclaim_segments \
                          (bucket, key, generation_id, segment_index, segment_okh, segment_vid, \
-                          data_pg_id, ec_k, ec_m) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                          data_pg_id, placement_cluster_epoch, ec_k, ec_m) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                         params![
                             reclaim.bucket,
                             reclaim.key,
@@ -2159,6 +2159,7 @@ impl PgMetadataStore for PgStore {
                             &segment.segment_okh[..],
                             segment.segment_vid.get() as i64,
                             segment.data_pg_id as i64,
+                            segment.placement_cluster_epoch.get() as i64,
                             segment.ec.k,
                             segment.ec.m,
                         ],
@@ -2218,7 +2219,7 @@ impl PgMetadataStore for PgStore {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT segment_index, segment_okh, segment_vid, data_pg_id, ec_k, ec_m \
+                "SELECT segment_index, segment_okh, segment_vid, data_pg_id, placement_cluster_epoch, ec_k, ec_m \
                  FROM object_segment_reclaim_segments \
                  WHERE bucket = ?1 AND key = ?2 AND generation_id = ?3 \
                  ORDER BY segment_index ASC",
@@ -2245,9 +2246,10 @@ impl PgMetadataStore for PgStore {
                         "segment_vid",
                     )?,
                     data_pg_id: row.get::<_, i64>(3)? as u32,
+                    placement_cluster_epoch: Self::parse_cluster_epoch(row.get::<_, i64>(4)?, 4, "placement_cluster_epoch")?,
                     ec: EcShape {
-                        k: row.get(4)?,
-                        m: row.get(5)?,
+                        k: row.get(5)?,
+                        m: row.get(6)?,
                     },
                 })
             })
@@ -2329,8 +2331,8 @@ impl PgMetadataStore for PgStore {
                         .execute(
                             "INSERT OR REPLACE INTO multipart_reclaim_part_segments \
                                      (bucket, key, generation_id, part_number, segment_index, \
-                                      segment_okh, segment_vid, data_pg_id, ec_k, ec_m) \
-                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                      segment_okh, segment_vid, data_pg_id, placement_cluster_epoch, ec_k, ec_m) \
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                             params![
                                 reclaim.bucket,
                                 reclaim.key,
@@ -2340,6 +2342,7 @@ impl PgMetadataStore for PgStore {
                                 &segment.segment_okh[..],
                                 segment.segment_vid.get() as i64,
                                 segment.data_pg_id as i64,
+                                segment.placement_cluster_epoch.get() as i64,
                                 segment.ec.k,
                                 segment.ec.m,
                             ],
@@ -2428,7 +2431,7 @@ impl PgMetadataStore for PgStore {
             let mut segment_stmt = self
                         .conn
                         .prepare_cached(
-                            "SELECT part_number, segment_index, segment_okh, segment_vid, data_pg_id, ec_k, ec_m \
+                            "SELECT part_number, segment_index, segment_okh, segment_vid, data_pg_id, placement_cluster_epoch, ec_k, ec_m \
                              FROM multipart_reclaim_part_segments \
                              WHERE bucket = ?1 AND key = ?2 AND generation_id = ?3 AND part_number = ?4 \
                              ORDER BY segment_index ASC",
@@ -2453,9 +2456,10 @@ impl PgMetadataStore for PgStore {
                                 "segment_vid",
                             )?,
                             data_pg_id: row.get::<_, i64>(4)? as u32,
+                            placement_cluster_epoch: Self::parse_cluster_epoch(row.get::<_, i64>(5)?, 5, "placement_cluster_epoch")?,
                             ec: EcShape {
-                                k: row.get(5)?,
-                                m: row.get(6)?,
+                                k: row.get(6)?,
+                                m: row.get(7)?,
                             },
                         })
                     },

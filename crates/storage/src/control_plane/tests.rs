@@ -1471,8 +1471,8 @@ fn runtime_map_current_state_digest_v3_is_stable() {
     assert_eq!(
         runtime_map_current_state_digest(&control_snapshot, runtime_map.pg_routes()).as_bytes(),
         [
-            224, 98, 18, 32, 66, 249, 90, 80, 34, 206, 23, 5, 110, 208, 121, 208, 38, 64, 197, 48,
-            138, 134, 10, 6, 136, 121, 225, 212, 238, 84, 252, 85
+            6, 214, 102, 52, 164, 106, 186, 0, 36, 45, 83, 241, 25, 213, 65, 98, 255, 21, 59, 190,
+            82, 136, 70, 34, 230, 213, 67, 111, 155, 45, 147, 40
         ],
     );
 }
@@ -2453,7 +2453,7 @@ fn canonical_control_plane_state_v32_representative_aggregate_is_stable() {
         evidence,
         (
             11_085,
-            "f1a9c65dd20ab6bafcb07efa3028211c5d45f5bfb63833911310a10ca019fbbb".to_owned()
+            "e0ca12d78af4b00b51afa13a96f7dc2314fbcd5bf7c3d7877cfd57e73c11e990".to_owned()
         )
     );
 }

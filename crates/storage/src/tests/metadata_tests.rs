@@ -5766,6 +5766,7 @@ fn object_segments_reclaim_round_trip() {
                 segment_okh: [0x11; 16],
                 segment_vid: GenerationId::new(11).unwrap(),
                 data_pg_id: 1,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 4, m: 2 },
             },
             ObjectSegmentsReclaimSegmentRecord {
@@ -5773,6 +5774,7 @@ fn object_segments_reclaim_round_trip() {
                 segment_okh: [0x22; 16],
                 segment_vid: GenerationId::new(12).unwrap(),
                 data_pg_id: 2,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 6, m: 3 },
             },
         ],
@@ -5810,6 +5812,7 @@ fn next_generation_id_skips_object_segments_reclaim_generation() {
                 segment_okh: [0x33; 16],
                 segment_vid: GenerationId::new(13).unwrap(),
                 data_pg_id: 0,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 4, m: 2 },
             }],
         })
@@ -5921,6 +5924,7 @@ fn multipart_reclaim_round_trip() {
                     segment_okh: [0x44; 16],
                     segment_vid: GenerationId::new(21).unwrap(),
                     data_pg_id: 3,
+                    placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                     ec: EcShape { k: 4, m: 2 },
                 }],
             },
@@ -5933,6 +5937,7 @@ fn multipart_reclaim_round_trip() {
                         segment_okh: [0x55; 16],
                         segment_vid: GenerationId::new(22).unwrap(),
                         data_pg_id: 4,
+                        placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                         ec: EcShape { k: 6, m: 3 },
                     },
                     MultipartReclaimPartSegmentRecord {
@@ -5941,6 +5946,7 @@ fn multipart_reclaim_round_trip() {
                         segment_okh: [0x66; 16],
                         segment_vid: GenerationId::new(23).unwrap(),
                         data_pg_id: 5,
+                        placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                         ec: EcShape { k: 5, m: 2 },
                     },
                 ],
@@ -6017,6 +6023,7 @@ fn get_bucket_payload_reclaim_root_returns_first_root() {
                 segment_okh: [0x22; 16],
                 segment_vid: GenerationId::new(21).unwrap(),
                 data_pg_id: 0,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 4, m: 2 },
             }],
         })
@@ -6058,6 +6065,7 @@ fn get_payload_reclaim_root_rotates_across_layouts_and_wraps() {
                 segment_okh: [0x22; 16],
                 segment_vid: GenerationId::new(21).unwrap(),
                 data_pg_id: 0,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 4, m: 2 },
             }],
         })
@@ -6166,6 +6174,7 @@ fn payload_reclaim_exists_checks_segment_and_multipart_reclaims() {
                 segment_okh: [0x12; 16],
                 segment_vid: GenerationId::new(21).unwrap(),
                 data_pg_id: 0,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: EcShape { k: 4, m: 2 },
             }],
         })

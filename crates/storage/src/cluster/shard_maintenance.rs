@@ -4468,6 +4468,7 @@ impl StorageCluster {
 
     fn delete_payload_shard_set(
         &self,
+        placement_cluster_epoch: ClusterEpoch,
         data_pg_id: u32,
         ec: EcShape,
         okh: &[u8; 16],
@@ -4491,7 +4492,7 @@ impl StorageCluster {
         let shard_keys = Self::payload_shard_set_keys(okh, generation_id, ec);
         let cleanup = self
             .open_retained_payload_cleanup_for_shard_keys(
-                self.operation_epoch(), data_pg_id, ec, okh, generation_id, shard_keys,
+                placement_cluster_epoch, data_pg_id, ec, okh, generation_id, shard_keys,
             )
             .map_err(ObjectPgActionError::Store)?;
         self.finish_retained_payload_cleanup(cleanup, live_shard_publication_cutoff(cutoff))

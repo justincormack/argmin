@@ -2091,7 +2091,13 @@ fn placed_payload_delete_propagates_missing_pg_route() {
             .unwrap();
 
     let err = cluster
-        .delete_payload_shard_set(99, ec_shape, &[17; 16], crate::GenerationId::MIN)
+        .delete_payload_shard_set(
+            crate::ClusterEpoch::INITIAL,
+            99,
+            ec_shape,
+            &[17; 16],
+            crate::GenerationId::MIN,
+        )
         .unwrap_err();
 
     assert!(matches!(

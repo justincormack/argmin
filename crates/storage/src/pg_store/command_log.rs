@@ -782,6 +782,7 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "segment_okh",
             "segment_vid",
             "data_pg_id",
+            "placement_cluster_epoch",
             "ec_k",
             "ec_m",
         ],
@@ -900,6 +901,7 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "segment_okh",
             "segment_vid",
             "data_pg_id",
+            "placement_cluster_epoch",
             "ec_k",
             "ec_m",
         ],
@@ -8011,31 +8013,31 @@ mod canonical_format_baseline_tests {
         bytes
     }
 
-    fn frozen_checkpoint_v11() -> Vec<u8> {
+    fn frozen_checkpoint_v12() -> Vec<u8> {
         let bytes = crate::tests::frozen_hex_fixture(include_str!(
-            "testdata/checkpoint_v11_canonical_v13_pg_v17_sse_s3_v5.hex"
+            "testdata/checkpoint_v12_canonical_v14_pg_v19_sse_s3_v5.hex"
         ));
-        assert_eq!(bytes.len(), 8210);
+        assert_eq!(bytes.len(), 8264);
         assert_eq!(
             checksum::sha256::digest(&bytes),
             [
-                75, 156, 243, 176, 127, 141, 167, 94, 177, 181, 200, 126, 253, 6, 81, 31, 157, 149,
-                179, 242, 124, 96, 255, 144, 99, 161, 60, 25, 46, 128, 255, 70
+                102, 105, 237, 206, 86, 78, 21, 164, 224, 107, 57, 135, 60, 225, 14, 241, 193, 87,
+                119, 249, 186, 216, 128, 89, 165, 150, 230, 41, 135, 206, 66, 233
             ]
         );
         bytes
     }
 
     #[test]
-    fn checkpoint_v11_predecessor_reclaim_rows_match_frozen_bytes() {
-        let frozen_text = include_str!("testdata/checkpoint_v11_reclaim_rows.hex");
+    fn checkpoint_v12_reclaim_rows_match_frozen_bytes() {
+        let frozen_text = include_str!("testdata/checkpoint_v12_reclaim_rows.hex");
         let fixture_sha256 = checksum::sha256::digest(frozen_text.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
             fixture_sha256,
-            "784712241982dfe58d0c1c69627b9ea22a9be908891b732028d7a2a0b3af9da5"
+            "f89e058bddc532121993a4b295fe856896b7bfe836cb995484338b1ca8800fe7"
         );
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8053,6 +8055,7 @@ mod canonical_format_baseline_tests {
                 segment_okh: [0x5a; 16],
                 segment_vid,
                 data_pg_id: 9,
+                placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                 ec: crate::EcShape { k: 2, m: 1 },
             }],
         };
@@ -8069,6 +8072,7 @@ mod canonical_format_baseline_tests {
                     segment_okh: [0xa5; 16],
                     segment_vid,
                     data_pg_id: 10,
+                    placement_cluster_epoch: crate::ClusterEpoch::INITIAL,
                     ec: crate::EcShape { k: 2, m: 1 },
                 }],
             }],
@@ -8113,6 +8117,22 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
+    fn checkpoint_v11_reclaim_predecessor_is_rejected() {
+        let frozen_text = include_str!("testdata/checkpoint_v11_reclaim_rows.hex");
+        let sha256 = checksum::sha256::digest(frozen_text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            sha256,
+            "784712241982dfe58d0c1c69627b9ea22a9be908891b732028d7a2a0b3af9da5"
+        );
+        let bytes = crate::tests::frozen_hex_fixture(frozen_text);
+        assert!(matches!(decode_metadata_command_checkpoint_payload(&bytes),
+            Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 11 })));
+    }
+
+    #[test]
     fn frozen_checkpoint_v8_is_rejected_independently_of_current_builders() {
         assert!(matches!(decode_metadata_command_checkpoint_payload(&frozen_checkpoint_v8()),
             Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 8 })));
@@ -8146,8 +8166,24 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v11_decodes_and_verifies_independently_of_current_builders() {
-        let bytes = frozen_checkpoint_v11();
+    fn frozen_checkpoint_v11_composite_is_rejected_by_current_reader() {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v11_canonical_v13_pg_v17_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 8210);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                75, 156, 243, 176, 127, 141, 167, 94, 177, 181, 200, 126, 253, 6, 81, 31, 157, 149,
+                179, 242, 124, 96, 255, 144, 99, 161, 60, 25, 46, 128, 255, 70
+            ]
+        );
+        assert!(matches!(decode_metadata_command_checkpoint_payload(&bytes), Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 11 })));
+    }
+
+    #[test]
+    fn frozen_checkpoint_v12_decodes_and_verifies_independently_of_current_builders() {
+        let bytes = frozen_checkpoint_v12();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         checkpoint.verify().unwrap();
         assert_eq!(checkpoint.cluster_epoch, ClusterEpoch::INITIAL);
@@ -8171,8 +8207,8 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v11_installs_and_reopens_with_exact_materialized_state() {
-        let bytes = frozen_checkpoint_v11();
+    fn frozen_checkpoint_v12_installs_and_reopens_with_exact_materialized_state() {
+        let bytes = frozen_checkpoint_v12();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8356,11 +8392,11 @@ mod canonical_format_baseline_tests {
                 5_623_325_047_351_608_253,
             )
         );
-        assert_eq!(state_digest, 2747401130640238763);
+        assert_eq!(state_digest, 17117687978001285248);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v13_checkpoint_v11_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v14_checkpoint_v12_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8436,8 +8472,8 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 13);
-        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 11);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 14);
+        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 12);
 
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8535,7 +8571,7 @@ mod canonical_format_baseline_tests {
         );
 
         let encoded = encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
-        assert_eq!(encoded, frozen_checkpoint_v11());
+        assert_eq!(encoded, frozen_checkpoint_v12());
         let encoded_sha256 = checksum::compute_checksum(ChecksumAlgorithm::Sha256, &encoded);
         let current_evidence = (
             checkpoint.state_digest.value(),
@@ -8558,12 +8594,12 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                14744648351832408853,
-                13156922904821873818,
-                8210,
+                7354854880960219259,
+                3788337384503720340,
+                8264,
                 [
-                    75, 156, 243, 176, 127, 141, 167, 94, 177, 181, 200, 126, 253, 6, 81, 31, 157,
-                    149, 179, 242, 124, 96, 255, 144, 99, 161, 60, 25, 46, 128, 255, 70
+                    102, 105, 237, 206, 86, 78, 21, 164, 224, 107, 57, 135, 60, 225, 14, 241, 193,
+                    87, 119, 249, 186, 216, 128, 89, 165, 150, 230, 41, 135, 206, 66, 233
                 ],
             )
         );

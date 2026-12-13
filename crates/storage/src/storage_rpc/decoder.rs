@@ -1017,7 +1017,7 @@ impl<'a> StorageRpcDecoder<'a> {
     fn read_object_segments_reclaim_record(
         &mut self,
     ) -> Result<ObjectSegmentsReclaimRecord, StorageRpcPayloadError> {
-        const MIN_SEGMENT_LEN: usize = 4 + 4 + 16 + 8 + 4 + 2;
+        const MIN_SEGMENT_LEN: usize = 4 + 4 + 16 + 8 + 4 + 8 + 2;
 
         let bucket = self.read_bucket_name()?;
         let key = self.read_object_key()?;
@@ -1034,6 +1034,7 @@ impl<'a> StorageRpcDecoder<'a> {
                 segment_okh: self.read_fixed_16_bytes("object segment reclaim OKH")?,
                 segment_vid: self.read_generation_id()?,
                 data_pg_id: self.read_u32()?,
+                placement_cluster_epoch: self.read_cluster_epoch()?,
                 ec: self.read_ec_shape()?,
             });
         }
@@ -1050,7 +1051,7 @@ impl<'a> StorageRpcDecoder<'a> {
         &mut self,
     ) -> Result<MultipartReclaimRecord, StorageRpcPayloadError> {
         const MIN_PART_LEN: usize = 4;
-        const MIN_SEGMENT_LEN: usize = 4 + 4 + 16 + 8 + 4 + 2;
+        const MIN_SEGMENT_LEN: usize = 4 + 4 + 16 + 8 + 4 + 8 + 2;
 
         let bucket = self.read_bucket_name()?;
         let key = self.read_object_key()?;
@@ -1075,6 +1076,7 @@ impl<'a> StorageRpcDecoder<'a> {
                     segment_okh: self.read_fixed_16_bytes("multipart reclaim segment OKH")?,
                     segment_vid: self.read_generation_id()?,
                     data_pg_id: self.read_u32()?,
+                    placement_cluster_epoch: self.read_cluster_epoch()?,
                     ec: self.read_ec_shape()?,
                 });
             }

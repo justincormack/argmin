@@ -1534,6 +1534,7 @@ impl super::StorageCluster {
                     .local_map
                     .object_generation_segment_data_pg(bucket, key, generation_id, 0)
                     .get(),
+                placement_cluster_epoch: self.local_map.epoch(),
                 ec: self.default_payload_ec_shape(),
             }],
         };
@@ -1606,6 +1607,7 @@ impl super::StorageCluster {
                         .local_map
                         .object_generation_multipart_part_data_pg(bucket, key, generation_id, 1)
                         .get(),
+                    placement_cluster_epoch: self.local_map.epoch(),
                     ec: self.default_payload_ec_shape(),
                 }],
             }],

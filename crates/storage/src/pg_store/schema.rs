@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 18;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 19;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -441,6 +441,7 @@ CREATE TABLE object_segment_reclaim_segments (
     segment_okh     BLOB NOT NULL,
     segment_vid     INTEGER NOT NULL CHECK (segment_vid > 0),
     data_pg_id   INTEGER NOT NULL,
+    placement_cluster_epoch INTEGER NOT NULL CHECK (placement_cluster_epoch > 0),
     ec_k          INTEGER NOT NULL,
     ec_m          INTEGER NOT NULL,
     PRIMARY KEY (bucket, key, generation_id, segment_index),
@@ -498,6 +499,7 @@ CREATE TABLE multipart_reclaim_part_segments (
     segment_okh     BLOB NOT NULL,
     segment_vid     INTEGER NOT NULL CHECK (segment_vid > 0),
     data_pg_id   INTEGER NOT NULL,
+    placement_cluster_epoch INTEGER NOT NULL CHECK (placement_cluster_epoch > 0),
     ec_k          INTEGER NOT NULL,
     ec_m          INTEGER NOT NULL,
     PRIMARY KEY (bucket, key, generation_id, part_number, segment_index),
@@ -855,8 +857,8 @@ CREATE TABLE metadata_command_replica_state (
     applied_log_hash_encoding_version INTEGER NOT NULL DEFAULT 1 \
         CHECK (applied_log_hash_encoding_version = 1),
     applied_log_hash  INTEGER NOT NULL DEFAULT 0,
-    state_digest_encoding_version INTEGER NOT NULL DEFAULT 13 \
-        CHECK (state_digest_encoding_version = 13),
+    state_digest_encoding_version INTEGER NOT NULL DEFAULT 14 \
+        CHECK (state_digest_encoding_version = 14),
     state_digest      INTEGER NOT NULL DEFAULT 0
 ) STRICT";
 
@@ -1387,6 +1389,10 @@ mod tests {
             version: 18,
             catalogue: include_str!("schema_manifests/pg_schema_v18.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 19,
+            catalogue: include_str!("schema_manifests/pg_schema_v19.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1533,7 +1539,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             frozen_versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
@@ -1664,7 +1670,7 @@ mod tests {
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
         for version in [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20,
         ] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();
