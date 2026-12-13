@@ -996,6 +996,7 @@ impl LocalShardNodeClient<'_> {
         read_result
     }
 
+    #[cfg(test)]
     fn delete_shard(&self) -> Result<(), ShardIoError> {
         self.route
             .delete_placed_shard()
@@ -1324,6 +1325,7 @@ impl LocalPlacedSegmentShardDeleter<'_> {
         Ok(location)
     }
 
+    #[cfg(test)]
     pub(super) fn delete_matching_key(&self, key: &ShardKey) -> Result<(), ShardIoError> {
         self.delete_matching_key_with_revocation(key, None)
     }
@@ -1335,6 +1337,7 @@ impl LocalPlacedSegmentShardDeleter<'_> {
     ) -> Result<(), ShardIoError> {
         let location = self.require_matching_key(key)?;
         match self.route_kind {
+            #[cfg(test)]
             LocalPlacedSegmentShardDeleteRouteKind::Current => {
                 self.cluster_map.delete_payload_shard_for_current_route(
                     self.subject.operation_epoch,
@@ -1399,6 +1402,7 @@ impl LocalRetainedPayloadCleanupEntry<'_, '_> {
 }
 
 enum LocalPlacedSegmentShardDeleteRouteKind {
+    #[cfg(test)]
     Current,
     Retained,
 }
@@ -6523,6 +6527,7 @@ impl LocalClusterMap {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn open_placed_segment_shard_deleter(
         &self,
         operation_epoch: ClusterEpoch,
@@ -6940,6 +6945,7 @@ impl LocalClusterMap {
         Ok(handle_set)
     }
 
+    #[cfg(test)]
     fn delete_payload_shard_for_current_route(
         &self,
         operation_epoch: ClusterEpoch,

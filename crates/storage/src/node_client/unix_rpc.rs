@@ -236,6 +236,7 @@ impl UnixStorageNodeClient {
         })
     }
 
+    #[cfg(test)]
     fn delete_placed_shard(&self, data_pg_id: DataPgId, key: &ShardKey) -> Result<(), StoreError> {
         self.delete_placed_shard_at_location(self.shard_location(data_pg_id, key), key, None)
     }
@@ -350,6 +351,7 @@ impl UnixStorageNodeClient {
         Ok(item.ack)
     }
 
+    #[cfg(test)]
     pub(crate) fn delete_written_shard_ack(
         &self,
         data_pg_id: DataPgId,
@@ -1214,6 +1216,7 @@ impl PlacedShardRoute for UnixPlacedShardRoute<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn delete_placed_shard(&self) -> Result<(), StoreError> {
         UnixStorageNodeClient::delete_placed_shard(
             self.client,
@@ -1350,6 +1353,7 @@ impl ShardAckRoute for UnixShardAckRoute<'_> {
         UnixStorageNodeClient::load_written_shard_ack(self.client, self.data_pg_id, key)
     }
 
+    #[cfg(test)]
     fn delete_shard_ack(&self, key: &ShardKey) -> Result<(), StoreError> {
         UnixStorageNodeClient::delete_written_shard_ack(self.client, self.data_pg_id, key)
     }

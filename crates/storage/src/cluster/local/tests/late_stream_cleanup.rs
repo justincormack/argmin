@@ -1175,6 +1175,158 @@ fn completion_after_cross_epoch_issuer_replacement_fences_delayed_part_write() {
 }
 
 #[test]
+fn streamed_put_overwrite_reclaim_fences_original_append_grant() {
+    let _time = crate::clock::test_time_override_guard(1_000);
+    let tmp = test_util::tempdir();
+    let map = Arc::new(
+        LocalClusterMap::open(
+            tmp.path(),
+            &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
+            &[0, 1, 2, 3],
+            EcShape { k: 2, m: 1 },
+        )
+        .unwrap(),
+    );
+    let (bucket, key, object_pg, _) = bucket_key_with_distinct_object_and_data_pg(
+        map.node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology(),
+    );
+    let cluster = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    create_test_bucket(&cluster, &bucket);
+    let session_id = crate::SessionId::try_from("b4".repeat(16)).unwrap();
+    let encrypted = crate::tests::sse_s3_segment_test_fixture(b"old streamed payload", 0);
+    cluster
+        .create_put_object_stream_session_record(
+            &bucket,
+            &key,
+            &session_id,
+            encrypted.encryption.clone(),
+        )
+        .unwrap();
+    let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&cluster));
+    let admission = handle.admit_current_route().unwrap();
+    let route = crate::cluster::PutObjectMutationEffectRoute {
+        bucket_pg_id: cluster.bucket_metadata_pg(&bucket),
+        object_pg_id: cluster.object_metadata_pg(&bucket, &key),
+        bucket: &bucket,
+        key: &key,
+        effect_fence: admission.effect_fence(),
+    };
+    let prepared = cluster
+        .test_prepare_admitted_stream_append(
+            route,
+            &crate::PrepareStreamUploadSegmentAppendReq {
+                session_id: session_id.clone(),
+                segment_index: 0,
+                size: encrypted.logical_size,
+                segment_crc64: encrypted.storage_crc64,
+                payload_crc64: encrypted.payload_crc64,
+            },
+            || admission.require_valid_now_raw(),
+        )
+        .unwrap();
+    let written = cluster
+        .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+            &prepared,
+            &encrypted.storage_bytes,
+            || admission.require_valid_now_raw(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let batch = written
+        .iter()
+        .map(|shard| (&shard.key, shard.ack))
+        .collect::<Vec<_>>();
+    let witness = StorageCluster::build_payload_shard_integrity_witness(
+        prepared.segment.data_pg_id,
+        EcShape {
+            k: prepared.segment.ec_k,
+            m: prepared.segment.ec_m,
+        },
+        &prepared.segment.segment_okh,
+        prepared.segment.segment_vid,
+        encrypted.storage_bytes.len() as u64,
+        prepared.segment.segment_crc64,
+        &batch,
+    )
+    .unwrap();
+    cluster
+        .commit_stream_segment_append_with_route_validation(
+            &prepared,
+            encrypted.storage_bytes.len() as u64,
+            &batch,
+            || admission.require_valid_now_raw(),
+        )
+        .unwrap();
+    let committed_encryption =
+        committed_stream_test_encryption(&cluster, &bucket, &key, &session_id, &encrypted);
+    cluster
+        .finalize_put_object_stream(&bucket, &key, &session_id, encrypted.logical_size, |_| {
+            Ok::<_, ()>(crate::PreparedStreamPutCommit {
+                value: (),
+                versioning: crate::BucketVersioningState::Disabled,
+                owner: crate::OwnerIdentity::from_principal("owner"),
+                acl_grants: crate::AclGrants::default(),
+                public_read: false,
+                etag_crc64: encrypted.payload_crc64,
+                tags: None,
+                metadata_blob: crate::SerializedMetadataBlob::default(),
+                system_metadata_blob: crate::SerializedSystemMetadataBlob::default(),
+                object_lock: crate::ObjectLockState::default(),
+                encryption: committed_encryption.clone(),
+            })
+        })
+        .unwrap()
+        .unwrap();
+    let object_pg = PgId::new(object_pg);
+    let primary = map
+        .metadata_pg_primary_node(cluster.operation_epoch(), object_pg)
+        .unwrap();
+    let pg = primary.storage_node().get_pg(object_pg.get()).unwrap();
+    let old_generation = crate::PgMetadataStore::get_object_meta(&*pg, &bucket, &key)
+        .unwrap()
+        .as_live()
+        .unwrap()
+        .generation_id;
+    drop(pg);
+    let _new = write_committed_direct_segment_for_with_versioning(
+        &cluster,
+        &bucket,
+        &key,
+        crate::BucketVersioningState::Disabled,
+        [0xb5; 16],
+        [0xb6; 16],
+        b"replacement payload",
+    );
+    assert!(cluster
+        .payload_reclaim_exists(&bucket, &key, old_generation)
+        .unwrap());
+    assert!(cluster
+        .reclaim_object_payload_if_unleased(&bucket, &key, old_generation)
+        .unwrap());
+    let absent = vec![(false, false); usize::from(prepared.segment.ec_k + prepared.segment.ec_m)];
+    assert_eq!(shard_state(&cluster, &prepared.segment), absent);
+    prepared
+        .effect_fence
+        .require_valid_for(cluster.operation_epoch())
+        .unwrap();
+    assert!(cluster
+        .write_stream_segment_payload_shards_with_route_validation::<StoreError>(
+            &prepared,
+            &encrypted.storage_bytes,
+            || admission.require_valid_now_raw(),
+            &mut || Ok(()),
+        )
+        .is_err());
+    assert!(cluster
+        .register_fresh_payload_shard_acks(&witness, prepared.effect_fence)
+        .is_err());
+    assert_eq!(shard_state(&cluster, &prepared.segment), absent);
+}
+
+#[test]
 fn stream_abort_after_cross_epoch_replica_checkpoint_fences_delayed_write() {
     assert_abort_after_issuer_replacement_fences_unrecorded_preparation(
         Target::PutObject,

@@ -1277,6 +1277,7 @@ pub(crate) trait PlacedShardRoute: Send {
         dst: &mut [u8],
     ) -> Result<(), StoreError>;
 
+    #[cfg(test)]
     fn delete_placed_shard(&self) -> Result<(), StoreError>;
 }
 
@@ -1467,6 +1468,7 @@ pub(crate) trait ShardAckRoute: Send {
 
     fn load_shard_ack(&self, key: &ShardKey) -> Result<WriteAck, StoreError>;
 
+    #[cfg(test)]
     fn delete_shard_ack(&self, key: &ShardKey) -> Result<(), StoreError>;
 
     fn record_placed_segment_shard_repair(

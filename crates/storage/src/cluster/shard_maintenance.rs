@@ -4473,38 +4473,29 @@ impl StorageCluster {
         okh: &[u8; 16],
         generation_id: GenerationId,
     ) -> Result<(), ObjectPgActionError> {
-        // Validate placement before either participant can mutate. Only effect
-        // failures, not an invalid cleanup subject, permit independent progress.
-        let deleter = self
-            .local_map
-            .open_placed_segment_shard_deleter(
-                self.operation_epoch(),
-                self.validated_data_pg(PgId::new(data_pg_id))?,
-                ec,
-                okh,
-                generation_id,
-            )
-            .map_err(|error| ObjectPgActionError::Store(cluster_build_error_to_store(error)))?;
+        // A stale object can still have an outstanding shard publication grant.
+        // Every stream grant issued before this point expires within the maximum
+        // grant age, allowing for the issuer's clock being ahead of this node.
+        // Fence the old VID before retiring the durable reclaim root.
+        let cutoff = crate::clock::current_time_millis()
+            .checked_add(STREAM_SEGMENT_EFFECT_MAX_AGE_MS)
+            .and_then(|value| {
+                value.checked_add(
+                    crate::control_plane_lease::CONTROL_PLANE_CLOCK_SKEW_BUDGET_MS,
+                )
+            })
+            .filter(|value| *value <= i64::MAX as u64)
+            .ok_or_else(|| ObjectPgActionError::InvalidRequest {
+                reason: "object reclaim publication cutoff exhausted".into(),
+            })?;
         let shard_keys = Self::payload_shard_set_keys(okh, generation_id, ec);
-        let mut first_error = None;
-        for shard_key in &shard_keys {
-            let result = self
-                .maybe_run_before_placed_payload_shard_delete_hook(shard_key)
-                .and_then(|()| {
-                    deleter.delete_matching_key(shard_key).map_err(shard_io_error_to_store)
-                });
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
-            }
-        }
-        // File and acknowledgement owners are independent participants. A
-        // failed file must not prevent acknowledgement cleanup, but either
-        // failure still prevents the caller from retiring the reclaim root.
-        let ack_cleanup = self.delete_metadata_primary_payload_shard_keys(data_pg_id, &shard_keys);
-        if let Some(error) = first_error {
-            return Err(ObjectPgActionError::Store(error));
-        }
-        ack_cleanup
+        let cleanup = self
+            .open_retained_payload_cleanup_for_shard_keys(
+                self.operation_epoch(), data_pg_id, ec, okh, generation_id, shard_keys,
+            )
+            .map_err(ObjectPgActionError::Store)?;
+        self.finish_retained_payload_cleanup(cleanup, live_shard_publication_cutoff(cutoff))
+            .map_err(ObjectPgActionError::Store)
     }
 
     fn delete_payload_shard_set_best_effort_at_epoch(
@@ -4645,6 +4636,7 @@ impl StorageCluster {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(test)]
     fn delete_metadata_primary_payload_shard_keys(
         &self,
         data_pg_id: u32,

@@ -623,6 +623,7 @@ impl PlacedShardRoute for LocalPlacedShardRoute {
             .read_shard_file_into(self.location.data_pg_id().get(), &self.key, dst)
     }
 
+    #[cfg(test)]
     fn delete_placed_shard(&self) -> Result<(), StoreError> {
         self.storage_node
             .delete_shard_file(self.location.data_pg_id().get(), &self.key)
@@ -961,6 +962,7 @@ impl ShardAckRoute for LocalShardAckRoute {
         })
     }
 
+    #[cfg(test)]
     fn delete_shard_ack(&self, key: &ShardKey) -> Result<(), StoreError> {
         let pg = self.storage_node.get_pg(self.data_pg_id.get())?;
         pg.delete_shard_record(key)
