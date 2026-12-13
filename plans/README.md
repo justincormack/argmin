@@ -1,6 +1,7 @@
 # Plans and Current Roadmap
 
 Last reviewed: 2026-12-14.
+S3 error matching revised 2026-12-13.
 
 This file is the authoritative entry point for repository plans. It records
 which work is current, what should happen next, and why other proposals are
@@ -50,12 +51,11 @@ documents.
 
 ### P1: AWS-facing correctness and production control
 
-1. Implement [S3 error matching](s3-error-matching-plan.md) in bounded slices.
-   Approved sequencing revision: retain classification,
-   Smithy and renderer evidence; next prove an integrated buffered/streaming runtime
-   path with dispatcher-owned context, closed causes and contract-aware rendering.
-   Close the finite renderer/exit checklist alongside it, rather than completing
-   open-ended snapshot expansion first.
+1. Simplify [S3 error matching](s3-error-matching-plan.md) on ordinary PUT,
+   GET and protocol intake. Restore the storage boundary check and remove the
+   source scanner. Preserve request identity through one owned context while
+   removing runtime response fingerprinting. Finish typed results and private
+   rendering before expanding to more operations.
 2. Refresh [endpoint routing](endpoint-routing-compat-plan.md) to remove work
    that has already landed, then implement virtual-hosted-style addressing.
 3. Turn [persistent account and credential management](persistent-account-and-credential-management.md)
@@ -88,7 +88,7 @@ documents.
 | Active | [Bounded model checking](bounded-model-checking-plan.md) | Model the remaining multihost and durability transitions and their restart/transport interleavings. | Companion to production fixes. |
 | Active | [Background worker throttling](background-worker-throttling-plan.md) | Bound node/prefix/file work within one PG and expose worker metrics. | Required input to capacity policy. |
 | Active | [Distributed correctness testing](distributed-correctness-testing-plan.md) | Exercise repeated outage and return on the same disks and track accumulated recovery work. | The [process harness](../crates/s3-history/README.md#transfer-authority-during-storage-recovery) covers frontend exit, intact-disk return and spare activation with stable or transferred authority. Historical backfill can stall when the original payload primary is down. |
-| Active | [S3 error matching](s3-error-matching-plan.md) | Integrated PutObject buffered/streaming runtime contract plus GetObject committed-body lifetime proof; close finite renderer/exit checklist in parallel. | Retain classification, Smithy/applicability and 41 scoped identities. Runtime contracts are not yet enforced; standalone snapshot families are no longer the next milestone. |
+| Active | [S3 error matching](s3-error-matching-plan.md) | Enforce error contracts through Rust types, ownership and module privacy. | Ordinary PUT, GET and selected protocol paths are integrated. Remove the scanner and response fingerprints, consolidate dispatch and narrow producer results. |
 | Next | [Endpoint routing compatibility](endpoint-routing-compat-plan.md) | Refresh current-state claims and isolate virtual-hosted-style routing. | Trusted endpoint families and S3 Control routing already exist. |
 | Next | [Persistent accounts and credentials](persistent-account-and-credential-management.md) | Replace the introductory sketch with the durable account, credential, rotation, and administration model. | Precedes broad STS/account-policy expansion. |
 | Next | [AWS auth compatibility](aws-auth-compat-plan.md) | Remove completed/stale scope and define account-level BPA and missing policy-context slices. | Some work depends on the persistent account model. |
