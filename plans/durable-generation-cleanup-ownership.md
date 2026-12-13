@@ -673,6 +673,15 @@ and test matrices are superseded by this section.
   passed. Full workspace Nextest passed all **9,435** tests with zero skips in
   **262.236s**. Cross-epoch command replay beyond the focused historical-route
   cleanup case remains a separate validation target.
+- The historical-route regression now retires an actual object, transfers its
+  metadata checkpoint to the replacement primary, and runs the durable reclaim
+  command rather than calling physical deletion directly. A streamed PUT
+  regression keeps the original append grant live across the same route
+  replacement and verifies that reclaim rejects delayed file and acknowledgement
+  writes. The four original live-grant variants and this new cross-epoch variant
+  pass in the focused run. Formatting, strict all-target/all-feature Clippy and
+  `git diff --check` passed; full workspace Nextest passed all **9,436** tests
+  with zero skips in **255.429s**.
 
 ### Test the combinations cheaply
 

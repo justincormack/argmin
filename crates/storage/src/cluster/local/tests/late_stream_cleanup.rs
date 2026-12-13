@@ -1176,17 +1176,31 @@ fn completion_after_cross_epoch_issuer_replacement_fences_delayed_part_write() {
 
 #[test]
 fn streamed_put_overwrite_reclaim_fences_original_append_grant() {
-    assert_streamed_put_reclaim_fences_original_append_grant(ReclaimRetirement::Overwrite);
+    assert_streamed_put_reclaim_fences_original_append_grant(ReclaimRetirement::Overwrite, false);
 }
 
 #[test]
 fn streamed_put_delete_reclaim_fences_original_append_grant() {
-    assert_streamed_put_reclaim_fences_original_append_grant(ReclaimRetirement::DeleteCurrent);
+    assert_streamed_put_reclaim_fences_original_append_grant(
+        ReclaimRetirement::DeleteCurrent,
+        false,
+    );
 }
 
 #[test]
 fn streamed_put_delete_version_reclaim_fences_original_append_grant() {
-    assert_streamed_put_reclaim_fences_original_append_grant(ReclaimRetirement::DeleteVersion);
+    assert_streamed_put_reclaim_fences_original_append_grant(
+        ReclaimRetirement::DeleteVersion,
+        false,
+    );
+}
+
+#[test]
+fn streamed_put_reclaim_after_route_replacement_fences_original_append_grant() {
+    assert_streamed_put_reclaim_fences_original_append_grant(
+        ReclaimRetirement::DeleteCurrent,
+        true,
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -1196,17 +1210,25 @@ enum ReclaimRetirement {
     DeleteVersion,
 }
 
-fn assert_streamed_put_reclaim_fences_original_append_grant(retirement: ReclaimRetirement) {
+fn assert_streamed_put_reclaim_fences_original_append_grant(
+    retirement: ReclaimRetirement,
+    replace_route: bool,
+) {
     let _time = crate::clock::test_time_override_guard(1_000);
     let tmp = test_util::tempdir();
+    let node_ids = if replace_route {
+        vec![
+            NodeId::new(0),
+            NodeId::new(1),
+            NodeId::new(2),
+            NodeId::new(3),
+        ]
+    } else {
+        vec![NodeId::new(0), NodeId::new(1), NodeId::new(2)]
+    };
     let map = Arc::new(
-        LocalClusterMap::open(
-            tmp.path(),
-            &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
-            &[0, 1, 2, 3],
-            EcShape { k: 2, m: 1 },
-        )
-        .unwrap(),
+        LocalClusterMap::open(tmp.path(), &node_ids, &[0, 1, 2, 3], EcShape { k: 2, m: 1 })
+            .unwrap(),
     );
     let (bucket, key, object_pg, _) = bucket_key_with_distinct_object_and_data_pg(
         map.node(NodeId::new(0))
@@ -1353,8 +1375,67 @@ fn assert_streamed_put_reclaim_fences_original_append_grant(retirement: ReclaimR
     assert!(cluster
         .payload_reclaim_exists(&bucket, &key, old_generation)
         .unwrap());
-    assert!(cluster
+    let reclaim_cluster = if replace_route {
+        let next_epoch = ClusterEpoch::new(2).unwrap();
+        for pg_id in 0..4 {
+            let checkpoint = map
+                .node(node_ids[0])
+                .unwrap()
+                .storage_node()
+                .get_pg(pg_id)
+                .unwrap()
+                .metadata_command_checkpoint(node_ids[0].as_u32(), ClusterEpoch::INITIAL)
+                .unwrap();
+            for node_id in &node_ids {
+                map.node(*node_id)
+                    .unwrap()
+                    .storage_node()
+                    .get_pg(pg_id)
+                    .unwrap()
+                    .install_metadata_transfer_checkpoint_base(
+                        node_id.as_u32(),
+                        next_epoch,
+                        &checkpoint,
+                    )
+                    .unwrap();
+            }
+        }
+        let historical = (0..4).map(|pg_id| {
+            PgRouteSnapshot::reconstructed(
+                ClusterEpoch::INITIAL,
+                PgId::new(pg_id),
+                node_ids[0],
+                node_ids.clone(),
+                PgState::Active,
+            )
+        });
+        let current = (0..4).map(|pg_id| {
+            let replaced = pg_id == prepared.segment.data_pg_id;
+            PgRouteSnapshot::reconstructed(
+                next_epoch,
+                PgId::new(pg_id),
+                if replaced { node_ids[1] } else { node_ids[0] },
+                if replaced {
+                    node_ids[1..].to_vec()
+                } else {
+                    node_ids.clone()
+                },
+                PgState::Active,
+            )
+        });
+        let replacement_map = map
+            .test_clone_with_pg_routes(next_epoch, current, historical)
+            .unwrap();
+        StorageCluster::test_from_local_map_with_epoch(Arc::new(replacement_map), next_epoch)
+            .unwrap()
+    } else {
+        Arc::clone(&cluster)
+    };
+    assert!(reclaim_cluster
         .reclaim_object_payload_if_unleased(&bucket, &key, old_generation)
+        .unwrap());
+    assert!(!reclaim_cluster
+        .payload_reclaim_exists(&bucket, &key, old_generation)
         .unwrap());
     let absent = vec![(false, false); usize::from(prepared.segment.ec_k + prepared.segment.ec_m)];
     assert_eq!(shard_state(&cluster, &prepared.segment), absent);

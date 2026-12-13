@@ -1667,7 +1667,36 @@ fn reclaim_shard_cleanup_uses_original_placement_after_route_replacement() {
     let ec = EcShape { k: 2, m: 1 };
     let initial = StorageCluster::open_static_local_nodes(tmp.path(), &node_ids, &[0], ec).unwrap();
     let committed = write_committed_direct_segment(&initial, b"historical reclaim payload");
+    let bucket = BucketName::try_from("bucket").unwrap();
+    let key = ObjectKey::try_from("key".to_string()).unwrap();
+    initial
+        .delete_current_object_if(&bucket, &key, |_| Ok::<(), ()>(()))
+        .unwrap()
+        .unwrap();
+    assert!(initial
+        .payload_reclaim_exists(&bucket, &key, committed.generation_id)
+        .unwrap());
+    let checkpoint = initial
+        .local_map
+        .node(node_ids[0])
+        .unwrap()
+        .storage_node()
+        .get_pg(0)
+        .unwrap()
+        .metadata_command_checkpoint(node_ids[0].as_u32(), ClusterEpoch::INITIAL)
+        .unwrap();
     let next_epoch = ClusterEpoch::new(2).unwrap();
+    for node_id in &node_ids[1..] {
+        initial
+            .local_map
+            .node(*node_id)
+            .unwrap()
+            .storage_node()
+            .get_pg(0)
+            .unwrap()
+            .install_metadata_transfer_checkpoint_base(node_id.as_u32(), next_epoch, &checkpoint)
+            .unwrap();
+    }
     let historical = PgRouteSnapshot::reconstructed(
         ClusterEpoch::INITIAL,
         PgId::new(0),
@@ -1688,15 +1717,12 @@ fn reclaim_shard_cleanup_uses_original_placement_after_route_replacement() {
         .unwrap();
     let replacement =
         StorageCluster::test_from_local_map_with_epoch(Arc::new(map), next_epoch).unwrap();
-    replacement
-        .delete_payload_shard_set(
-            ClusterEpoch::INITIAL,
-            committed.written.data_pg_id,
-            committed.written.ec,
-            &committed.segment_okh,
-            committed.generation_id,
-        )
-        .unwrap();
+    assert!(replacement
+        .reclaim_object_payload_if_unleased(&bucket, &key, committed.generation_id)
+        .unwrap());
+    assert!(!replacement
+        .payload_reclaim_exists(&bucket, &key, committed.generation_id)
+        .unwrap());
     for shard_index in 0..ec.k + ec.m {
         let key = ShardKey::new(
             &committed.segment_okh,
