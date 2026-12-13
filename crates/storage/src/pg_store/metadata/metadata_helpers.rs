@@ -748,7 +748,7 @@ impl PgStore {
         let rusqlite::Error::SqliteFailure(err, _) = source else {
             return None;
         };
-        match err.extended_code {
+        match err.extended_code.get() {
             rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
                 Some(ObjectGenerationReservationConstraint::ReservationId)
             }

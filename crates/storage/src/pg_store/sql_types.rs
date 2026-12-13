@@ -7,13 +7,13 @@
 //! storage types do not depend on the selected metadata database backend.
 
 use crate::types::{BucketName, ObjectKey, SessionId, UploadId};
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 
 macro_rules! sqlite_validated_string {
     ($type:ty) => {
         impl ToSql for $type {
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                self.as_str().to_sql()
+            fn to_sql(&self, assignment: Assign<'_>) -> rusqlite::Result<()> {
+                self.as_str().to_sql(assignment)
             }
         }
 
@@ -34,6 +34,29 @@ sqlite_validated_string!(SessionId);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_text_round_trip<T: ToSql + FromSql + PartialEq + std::fmt::Debug>(value: T) {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE test_value (value TEXT NOT NULL) STRICT", [])
+            .unwrap();
+        conn.execute("INSERT INTO test_value VALUES (?1)", [&value])
+            .unwrap();
+        let (storage_class, restored): (String, T) = conn
+            .query_row("SELECT typeof(value), value FROM test_value", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(storage_class, "text");
+        assert_eq!(restored, value);
+    }
+
+    #[test]
+    fn storage_identifiers_round_trip_as_sqlite_text() {
+        assert_text_round_trip(BucketName::try_from("codec-test-bucket").unwrap());
+        assert_text_round_trip(ObjectKey::try_from("directory/日本語 'quoted' key").unwrap());
+        assert_text_round_trip(UploadId::for_test("sqlite-codec"));
+        assert_text_round_trip(SessionId::try_from("ab".repeat(16)).unwrap());
+    }
 
     fn assert_invalid_text_row<T: FromSql + std::fmt::Debug>(column: &str, value: &str) {
         let conn = rusqlite::Connection::open_in_memory().unwrap();

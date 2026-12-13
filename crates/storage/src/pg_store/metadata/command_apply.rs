@@ -107,7 +107,7 @@ impl PgStore {
                 ) {
                     Ok(_) => Ok(()),
                     Err(rusqlite::Error::SqliteFailure(err, _))
-                        if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+                        if err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
                     {
                         Err(MetadataError::BucketAlreadyExists)
                     }
@@ -209,7 +209,7 @@ impl PgStore {
                 ) {
                     Ok(_) => Ok(()),
                     Err(rusqlite::Error::SqliteFailure(err, _))
-                        if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+                        if err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
                     {
                         Err(MetadataError::BucketAlreadyExists)
                     }

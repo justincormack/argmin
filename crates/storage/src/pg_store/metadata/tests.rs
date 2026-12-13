@@ -10035,40 +10035,30 @@ fn already_recorded_direct_put_command_cleans_terminal_staging_and_digest() {
 
 #[test]
 fn object_generation_reservation_conflict_filter_only_accepts_uniqueness_constraints() {
-    fn sqlite_failure(code: rusqlite::ffi::ErrorCode, extended_code: i32) -> rusqlite::Error {
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code,
-                extended_code,
-            },
-            None,
-        )
+    fn sqlite_failure(extended_code: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(extended_code), None)
     }
 
     assert_eq!(
         PgStore::object_generation_reservation_constraint_kind(&sqlite_failure(
-            rusqlite::ffi::ErrorCode::ConstraintViolation,
             rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
         )),
         Some(ObjectGenerationReservationConstraint::ReservationId)
     );
     assert_eq!(
         PgStore::object_generation_reservation_constraint_kind(&sqlite_failure(
-            rusqlite::ffi::ErrorCode::ConstraintViolation,
             rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
         )),
         Some(ObjectGenerationReservationConstraint::Generation)
     );
     assert_eq!(
         PgStore::object_generation_reservation_constraint_kind(&sqlite_failure(
-            rusqlite::ffi::ErrorCode::ConstraintViolation,
             rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
         )),
         None
     );
     assert_eq!(
         PgStore::object_generation_reservation_constraint_kind(&sqlite_failure(
-            rusqlite::ffi::ErrorCode::DatabaseBusy,
             rusqlite::ffi::SQLITE_BUSY
         )),
         None
