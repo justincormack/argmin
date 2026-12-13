@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | Request selection | 61 Smithy operations plus CORS OPTIONS and REST POST Object. Copy and part-copy are distinct effective operations. | Make dispatch exhaustive over typed handlers as each operation moves off the legacy path. |
 | Model and wire evidence | 112 operations in the pinned model. Of 17 modeled error associations on routed operations, 12 are applicable and five unsupported. 41 local response identities cover 35 ordinary XML, five pre-commit completion XML and one headers-only response. | Add independent wire cases alongside changed paths. These counts measure different things and give no percentage of error coverage. |
-| Production paths | Ordinary PutObject (buffered and streaming), GetObject and selected pre-operation intake failures reach the new mapper. | Remove duplicate dispatch and broad error inputs. Other operations still use legacy paths, including CopyObject, UploadPart and POST Object. |
+| Production paths | Ordinary PutObject (buffered and streaming), GetObject and selected pre-operation intake failures reach the new mapper. | Narrow the remaining broad error inputs. Other operations still use legacy paths, including CopyObject, UploadPart and POST Object. |
 | Storage and transport | Conditional evaluation, mutation evidence, retry pressure, publication recovery, GET preflight and committed aborts have production-path regressions. | Check remote pressure propagation, retain recovery and lifetime guarantees, and measure GET overhead. |
 
 The rebased branch passed formatting, Clippy and 9,557 local tests. The
@@ -69,11 +69,16 @@ result and test the bytes a client receives.
   IDs before dispatch, swapping the owner and modifying the rendered document.
   Keep real conversion failures, request signatures, object checksums, verified
   EOF, framing and the Smithy pin.
-- [ ] Consolidate ordinary buffered PUT/GET in `http/contracts/buffered.rs` and
-  `dispatch_routed_on_admitted_route` in `http/mod.rs`. Route tests through
-  production dispatch, remove the duplicate branches and retain distinct
-  CopyObject selection. Make the legacy entry point accept only the remaining
-  operations so a migrated handler cannot fall back to it.
+- [x] Route ordinary buffered PUT and GET exclusively through
+  `http/contracts/buffered.rs`. The router binds the request to its operation.
+  `LegacyOperation` excludes ordinary PUT and GET and carries the source header
+  for CopyObject. Signed dispatch tests cover successful copies and verify that
+  empty or malformed copy sources leave the destination unwritten.
+- [x] Bind streaming PUT to its request target in the
+  [router](../crates/server-http/src/http/router/streaming.rs). Selection and
+  parsing consume the same intake. Contract construction and preparation
+  take the bound PUT. Signed fixtures use the listener's selection path and
+  cover root requests, copy-source headers and UploadPart separately.
 
 ### 2. Finish typed PUT, GET and protocol intake
 
@@ -224,7 +229,8 @@ XML, part order, ETag, checksum, conditions and expected size on completion.
   Check that the intended type or visibility rule causes the failure. An
   inaccessible parent module alone proves little about sibling callers.
 - **Request identity.** Compile-fail tests cover the production dispatch
-  signature and private request and response fields. The
+  signature, streaming PUT target substitution and private request and response
+  fields. The
   [conversion regressions](../crates/server-http/src/http/contracts/transport/tests/lifetime/conversion.rs)
   dispatch two missing-bucket GETs in reverse order and verify the complete
   404 documents after repeated close decisions. They check emitted lifecycle
@@ -284,8 +290,8 @@ covering the production entry points.
 
 | Source consumer group | Owner/profile/channel | Runtime evidence |
 | --- | --- | --- |
-| `Contract::selected`, dispatcher receipt, buffered `handle`/`put`/`get` | Actual effective PutObject/GetObject selection; checked Authentication/Admission/Validation/Execution; ordinary XML or checked empty 304 | `error_contracts{,_conditions,_write_conditions,_cors,_admission,_pressure,_mutation,_mutation_retry,_publication,_recovery,_shard_failures}.rs` |
-| Streaming preparation and `serve` ordinary PUT preparation/session/append/finalize helpers | Selected ordinary PUT streaming body mode; preparation's checked Authentication/Admission/Validation consumers, RequestBody, Execution or actual Worker failure; ordinary XML | `error_contracts_{preparation,request_workers,stream_pressure,write_conditions,recovery,shard_failures}.rs` |
+| `route_buffered`, `Contract::put`/`get`, dispatcher receipt, buffered `handle`/`put`/`get` | Actual effective PutObject/GetObject selection; checked Authentication/Admission/Validation/Execution; ordinary XML or checked empty 304 | `error_contracts{,_conditions,_write_conditions,_cors,_admission,_pressure,_mutation,_mutation_retry,_publication,_recovery,_shard_failures}.rs` |
+| `route_streaming`, `StreamingPutRequest` and `serve` ordinary PUT preparation/session/append/finalize helpers | Selected ordinary PUT streaming body mode; preparation's checked Authentication/Admission/Validation consumers, RequestBody, Execution or actual Worker failure; ordinary XML | `error_contracts_{preparation,request_workers,stream_pressure,write_conditions,recovery,shard_failures}.rs` |
 | `mapped`/`execution` and source selectors | Private checked authority, retained cause/publication/evaluation; ordinary XML/empty 304, legacy compatibility separately bounded | contract tests plus the producer cases above; existing conditional/region/chunk AWS oracles remain compatibility evidence only |
 | Priming, outgoing body/transport, conversion helpers | GetObject OutgoingPreflight versus irreversible CommittedBody; ordinary XML before commit, AbortStream after commit; ResponseConversion and intentional HEAD suppression distinct | `error_contracts_{workers,head}.rs`, `contracts/transport/tests/lifetime/{conversion,detached,request_worker}.rs` and transport tests |
 | Preselection intake and buffered dispatcher route rejection | Neutral Protocol Admission/Routing/RequestParsing/RequestBody; explicit sources, ordinary XML; actual router classification is not an operation receipt | `error_contracts_{admission,protocol}.rs`; protocol tests run the actual production connection/handler and both final flush/cancel paths |

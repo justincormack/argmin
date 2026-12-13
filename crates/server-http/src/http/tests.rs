@@ -172,6 +172,13 @@ mod tests {
                 SecretKey::new(TEST_SIGV4_SECRET.to_string()),
             )
             .unwrap();
+        // Match create_test_bucket and the coordinator's test requester.
+        credentials
+            .add(
+                "testuser".to_string(),
+                SecretKey::new(TEST_SIGV4_SECRET.to_string()),
+            )
+            .unwrap();
         HttpFrontend {
             coordinator: Arc::new(coordinator),
             identity_provider: auth::IdentityProvider::in_memory(credentials)
@@ -445,6 +452,7 @@ mod tests {
         secret_key: &SecretKey,
         security_token: Option<&str>,
     ) -> S3Request {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let (date, amz_date) = current_sigv4_timestamp();
         let body_hash = sha256_hex(body);
         let mut headers = vec![
@@ -472,7 +480,7 @@ mod tests {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         let canonical_headers = canonical_headers(&canonical_headers_input);
-        let canonical_query = canonical_query_string("");
+        let canonical_query = canonical_query_string(query);
         let canonical_req = canonical_request(
             method.as_str(),
             path,
@@ -498,26 +506,35 @@ mod tests {
                 access_key_id, scope, signed_headers_str, signature
             ),
         ));
-        new_req(method, path, "", headers, body.to_vec())
+        new_req(method, path, query, headers, body.to_vec())
     }
 
-    fn signed_v4_req_with_credentials(
+    fn signed_object_request(
         method: http::Method,
+        path: &str,
+        headers: Vec<(String, String)>,
         body: &[u8],
-        extra_headers: Vec<(String, String)>,
-        access_key_id: &str,
-        secret_key: &SecretKey,
-        security_token: Option<&str>,
     ) -> S3Request {
         signed_v4_req_for_path_with_credentials(
             method,
-            "/",
+            path,
             body,
-            extra_headers,
-            access_key_id,
-            secret_key,
-            security_token,
+            headers,
+            "testuser",
+            &SecretKey::new(TEST_SIGV4_SECRET.to_string()),
+            None,
         )
+    }
+
+    fn assert_object_error(response: DispatchedResponse, status: u16, code: &str) -> String {
+        assert!(
+            response.owner().mapped_failure().is_some(),
+            "expected mapped object failure"
+        );
+        assert_eq!(response.status_code(), status);
+        let body = String::from_utf8(response.into_test_body_bytes().unwrap()).unwrap();
+        assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
+        body
     }
 
     fn signed_v4_put_req_with_credentials(
@@ -527,8 +544,9 @@ mod tests {
         secret_key: &SecretKey,
         security_token: Option<&str>,
     ) -> S3Request {
-        signed_v4_req_with_credentials(
+        signed_v4_req_for_path_with_credentials(
             http::Method::PUT,
+            "/mybucket/mykey",
             body,
             extra_headers,
             access_key_id,
@@ -973,12 +991,9 @@ mod tests {
         };
         let storage_route_admission = fe.coordinator.admit_storage_route_for_request().unwrap();
 
-        match fe.enforce_bucket_region_for_operation(
+        match fe.enforce_bucket_region(
             &storage_route_admission,
-            &S3Operation::PutObject {
-                bucket: test_bucket_name("mybucket"),
-                key: "key".to_string(),
-            },
+            &test_bucket_name("mybucket"),
             &auth,
         ) {
             Err(ServerError::WrongRegion {
@@ -1012,12 +1027,9 @@ mod tests {
         };
         let storage_route_admission = fe.coordinator.admit_storage_route_for_request().unwrap();
 
-        match fe.enforce_bucket_region_for_operation(
+        match fe.enforce_bucket_region(
             &storage_route_admission,
-            &S3Operation::PutObject {
-                bucket: test_bucket_name("missing"),
-                key: "key".to_string(),
-            },
+            &test_bucket_name("missing"),
             &auth,
         ) {
             Err(ServerError::WrongRegion {
@@ -1095,7 +1107,7 @@ mod tests {
             streaming: None,
         };
         let resp = fe
-            .dispatch_routed(&make_req(""), &auth, S3Operation::ListBuckets)
+            .dispatch_routed(&make_req(""), &auth, LegacyOperation::ListBuckets)
             .unwrap();
         let body = String::from_utf8(resp.into_test_body_bytes().unwrap()).unwrap();
         assert!(body.contains(owner_canonical_id.as_str()));
@@ -1114,7 +1126,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::GetBucketLocation {
+                LegacyOperation::GetBucketLocation {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -1895,23 +1907,13 @@ mod tests {
         let fe = setup_frontend_with_sse_s3(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let put_req = new_req(
+        let put_req = signed_object_request(
             http::Method::PUT,
-            "",
-            "",
+            "/mybucket/mykey",
             vec![(SSE_HEADER.to_string(), "AES256".to_string())],
-            b"hello world".to_vec(),
+            b"hello world",
         );
-        let put_resp = fe
-            .dispatch_routed(
-                &put_req,
-                &test_auth(),
-                S3Operation::PutObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: "mykey".to_string(),
-                },
-            )
-            .unwrap();
+        let put_resp = fe.handle_s3_request(put_req);
         assert_eq!(put_resp.status_code, 200);
         assert_eq!(
             find_header(&put_resp, "x-amz-server-side-encryption"),
@@ -1923,7 +1925,7 @@ mod tests {
             .dispatch_routed(
                 &head_req,
                 &test_auth(),
-                S3Operation::HeadObject {
+                LegacyOperation::HeadObject {
                     bucket: test_bucket_name("mybucket"),
                     key: "mykey".to_string(),
                 },
@@ -1941,29 +1943,19 @@ mod tests {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
-        let payload: Vec<u8> =
-            (0..(2 * argmin_crypto::cobblestone::COBBLESTONE_CHUNK_LEN + 37))
-                .map(|index| u8::try_from(index % 251).unwrap())
-                .collect();
+        let payload: Vec<u8> = (0..(2 * argmin_crypto::cobblestone::COBBLESTONE_CHUNK_LEN + 37))
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
 
-        let put_req = new_req(
+        let put_req = signed_object_request(
             http::Method::PUT,
             "/mybucket/source",
-            "",
             vec![(SSE_HEADER.to_string(), "AES256".to_string())],
-            payload.clone(),
+            &payload,
         );
-        let put_resp = fe
-            .dispatch_routed(
-                &put_req,
-                &test_auth(),
-                S3Operation::PutObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: "source".to_string(),
-                },
-            )
-            .unwrap();
+        let put_resp = fe.handle_s3_request(put_req);
         assert_eq!(put_resp.status_code, 200);
+        assert!(matches!(put_resp.owner(), ResponseOwner::Success(_)));
         assert_eq!(
             find_header(&put_resp, "x-amz-server-side-encryption"),
             Some("AES256")
@@ -1978,10 +1970,9 @@ mod tests {
             .unwrap();
         assert!(source_codec.is_cobblestone_256_segment_v1());
 
-        let copy_req = new_req(
+        let copy_req = signed_object_request(
             http::Method::PUT,
             "/mybucket/destination",
-            "",
             vec![
                 (
                     "x-amz-copy-source".to_string(),
@@ -1989,19 +1980,12 @@ mod tests {
                 ),
                 (SSE_HEADER.to_string(), "AES256".to_string()),
             ],
-            Vec::new(),
+            b"",
         );
-        let copy_resp = fe
-            .dispatch_routed(
-                &copy_req,
-                &test_auth(),
-                S3Operation::PutObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: "destination".to_string(),
-                },
-            )
-            .unwrap();
+        let copy_resp = fe.handle_s3_request(copy_req);
         assert_eq!(copy_resp.status_code, 200);
+        let copy_body = String::from_utf8(copy_resp.into_test_body_bytes().unwrap()).unwrap();
+        assert!(copy_body.contains("<CopyObjectResult"), "{copy_body}");
         let destination_codec = fe
             .test_storage_cluster
             .test_observe_object_payload_codec(
@@ -2012,25 +1996,39 @@ mod tests {
             .unwrap();
         assert!(destination_codec.is_cobblestone_256_segment_v1());
 
-        let get_req = new_req(
-            http::Method::GET,
-            "/mybucket/destination",
-            "",
-            Vec::new(),
-            Vec::new(),
-        );
-        let get_resp = fe
-            .dispatch_routed(
-                &get_req,
-                &test_auth(),
-                S3Operation::GetObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: "destination".to_string(),
-                },
-            )
-            .unwrap();
+        let get_req =
+            signed_object_request(http::Method::GET, "/mybucket/destination", Vec::new(), b"");
+        let get_resp = fe.handle_s3_request(get_req);
         assert_eq!(get_resp.status_code, 200);
+        assert!(matches!(get_resp.owner(), ResponseOwner::Success(_)));
         assert_eq!(get_resp.into_test_body_bytes().unwrap(), payload);
+    }
+
+    #[test]
+    fn malformed_copy_source_cannot_fall_through_to_buffered_put() {
+        let tmp = test_util::tempdir();
+        let fe = setup_frontend(tmp.path());
+        create_test_bucket(&fe.coordinator, "mybucket");
+        let destination = "/mybucket/destination";
+        for source in ["", "no-key-separator", "/source/%80"] {
+            let req = signed_object_request(
+                http::Method::PUT,
+                destination,
+                vec![("x-amz-copy-source".to_string(), source.to_string())],
+                b"",
+            );
+            let response = fe.handle_s3_request(req);
+            assert_eq!(response.status_code(), 400, "source {source:?}");
+            let body = String::from_utf8(response.into_test_body_bytes().unwrap()).unwrap();
+            assert!(body.contains("<Code>InvalidArgument</Code>"), "{body}");
+            assert!(
+                body.contains("<Message>Invalid copy source object key</Message>"),
+                "{body}"
+            );
+
+            let get = signed_object_request(http::Method::GET, destination, vec![], b"");
+            assert_object_error(fe.handle_s3_request(get), 404, "NoSuchKey");
+        }
     }
 
     #[test]
@@ -2042,10 +2040,9 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let key_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
-        let req = new_req(
+        let req = signed_object_request(
             http::Method::PUT,
-            "",
-            "",
+            "/mybucket/mykey",
             vec![
                 (SSE_HEADER.to_string(), "AES256".to_string()),
                 (
@@ -2058,22 +2055,13 @@ mod tests {
                     "cLyPS3KoaSFGi/joRB3OUQ==".to_string(),
                 ),
             ],
-            b"hello world".to_vec(),
+            b"hello world",
         );
-
-        match fe.dispatch_routed(
-            &req,
-            &test_auth(),
-            S3Operation::PutObject {
-                bucket: test_bucket_name("mybucket"),
-                key: "mykey".to_string(),
-            },
-        ) {
-            Err(ServerError::InvalidArgument { reason })
-                if reason == "x-amz-server-side-encryption may not be used with SSE-C headers" => {}
-            Err(err) => panic!("expected InvalidArgument, got {err:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let body = assert_object_error(fe.handle_s3_request(req), 400, "InvalidArgument");
+        assert!(
+            body.contains("x-amz-server-side-encryption may not be used with SSE-C headers"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -2082,10 +2070,9 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let req = new_req(
+        let req = signed_object_request(
             http::Method::PUT,
-            "",
-            "",
+            "/mybucket/mykey",
             vec![
                 (SSE_HEADER.to_string(), "AES256".to_string()),
                 (
@@ -2093,23 +2080,10 @@ mod tests {
                     "arn:aws:kms:us-east-1:111122223333:key/example".to_string(),
                 ),
             ],
-            b"hello world".to_vec(),
+            b"hello world",
         );
-
-        match fe.dispatch_routed(
-            &req,
-            &test_auth(),
-            S3Operation::PutObject {
-                bucket: test_bucket_name("mybucket"),
-                key: "mykey".to_string(),
-            },
-        ) {
-            Err(ServerError::InvalidArgument { reason })
-                if reason
-                    == "x-amz-server-side-encryption-aws-kms-key-id may not be used with x-amz-server-side-encryption: AES256" => {}
-            Err(err) => panic!("expected InvalidArgument, got {err:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let body = assert_object_error(fe.handle_s3_request(req), 400, "InvalidArgument");
+        assert!(body.contains("x-amz-server-side-encryption-aws-kms-key-id may not be used with x-amz-server-side-encryption: AES256"), "{body}");
     }
 
     #[test]
@@ -2118,16 +2092,9 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let put_req = new_req(http::Method::PUT, "", "", vec![], b"hello world".to_vec());
-        fe.dispatch_routed(
-            &put_req,
-            &test_auth(),
-            S3Operation::PutObject {
-                bucket: test_bucket_name("mybucket"),
-                key: "mykey".to_string(),
-            },
-        )
-        .unwrap();
+        let put_req =
+            signed_object_request(http::Method::PUT, "/mybucket/mykey", vec![], b"hello world");
+        assert_eq!(fe.handle_s3_request(put_req).status_code(), 200);
 
         let head_req = new_req(
             http::Method::HEAD,
@@ -2139,7 +2106,7 @@ mod tests {
         match fe.dispatch_routed(
             &head_req,
             &test_auth(),
-            S3Operation::HeadObject {
+            LegacyOperation::HeadObject {
                 bucket: test_bucket_name("mybucket"),
                 key: "mykey".to_string(),
             },
@@ -2373,7 +2340,7 @@ mod tests {
         fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketAcl {
+            LegacyOperation::PutBucketAcl {
                 bucket: test_bucket_name("mybucket"),
             },
         )
@@ -2384,7 +2351,7 @@ mod tests {
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetBucketAcl {
+                LegacyOperation::GetBucketAcl {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2412,7 +2379,7 @@ mod tests {
             .dispatch_routed(
                 &put_req,
                 &test_auth(),
-                S3Operation::PutBucketPolicy {
+                LegacyOperation::PutBucketPolicy {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2424,7 +2391,7 @@ mod tests {
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetBucketPolicy {
+                LegacyOperation::GetBucketPolicy {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2441,7 +2408,7 @@ mod tests {
             .dispatch_routed(
                 &delete_req,
                 &test_auth(),
-                S3Operation::DeleteBucketPolicy {
+                LegacyOperation::DeleteBucketPolicy {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2451,7 +2418,7 @@ mod tests {
         match fe.dispatch_routed(
             &get_req,
             &test_auth(),
-            S3Operation::GetBucketPolicy {
+            LegacyOperation::GetBucketPolicy {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2477,7 +2444,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketPolicy {
+            LegacyOperation::PutBucketPolicy {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2505,7 +2472,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketPolicy {
+            LegacyOperation::PutBucketPolicy {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2546,7 +2513,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketPolicy {
+            LegacyOperation::PutBucketPolicy {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2582,7 +2549,7 @@ mod tests {
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetBucketPolicyStatus {
+                LegacyOperation::GetBucketPolicyStatus {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2623,7 +2590,7 @@ mod tests {
             .dispatch_routed(
                 &put_req,
                 &test_auth(),
-                S3Operation::PutBucketLifecycle {
+                LegacyOperation::PutBucketLifecycle {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2635,7 +2602,7 @@ mod tests {
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetBucketLifecycle {
+                LegacyOperation::GetBucketLifecycle {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2652,7 +2619,7 @@ mod tests {
             .dispatch_routed(
                 &delete_req,
                 &test_auth(),
-                S3Operation::DeleteBucketLifecycle {
+                LegacyOperation::DeleteBucketLifecycle {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2662,7 +2629,7 @@ mod tests {
         match fe.dispatch_routed(
             &get_req,
             &test_auth(),
-            S3Operation::GetBucketLifecycle {
+            LegacyOperation::GetBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2705,7 +2672,7 @@ mod tests {
             .dispatch_routed(
                 &put_req,
                 &test_auth(),
-                S3Operation::PutBucketLifecycle {
+                LegacyOperation::PutBucketLifecycle {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2717,7 +2684,7 @@ mod tests {
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetBucketLifecycle {
+                LegacyOperation::GetBucketLifecycle {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -2745,7 +2712,7 @@ mod tests {
         match fe.dispatch_routed(
             &get_req,
             &test_auth(),
-            S3Operation::GetBucketLifecycle {
+            LegacyOperation::GetBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2779,7 +2746,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2811,7 +2778,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2843,7 +2810,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2880,7 +2847,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2915,7 +2882,7 @@ mod tests {
         match fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -2949,29 +2916,20 @@ mod tests {
         fe.dispatch_routed(
             &put_lifecycle_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         )
         .unwrap();
 
-        let put_req = new_req(
+        let put_req = signed_object_request(
             http::Method::PUT,
-            "/",
-            "",
+            "/mybucket/logs/app.txt",
             vec![],
-            b"hello lifecycle".to_vec(),
+            b"hello lifecycle",
         );
-        let put_resp = fe
-            .dispatch_routed(
-                &put_req,
-                &test_auth(),
-                S3Operation::PutObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: "logs/app.txt".to_string(),
-                },
-            )
-            .unwrap();
+        let put_resp = fe.handle_s3_request(put_req);
+        assert_eq!(put_resp.status_code(), 200);
         let expiration = find_header(&put_resp, "x-amz-expiration").unwrap();
         assert!(expiration.contains("expiry-date=\""));
         assert!(expiration.contains("rule-id=\"expire-current\""));
@@ -3007,50 +2965,32 @@ mod tests {
         fe.dispatch_routed(
             &put_lifecycle_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         )
         .unwrap();
 
-        let put_req = new_req(
+        let put_req = signed_object_request(
             http::Method::PUT,
-            "/",
-            "",
+            "/mybucket/logs/app.txt",
             vec![],
-            b"hello lifecycle".to_vec(),
+            b"hello lifecycle",
         );
-        let put_resp = fe
-            .dispatch_routed(
-                &put_req,
-                &test_auth(),
-                S3Operation::PutObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: "logs/app.txt".to_string(),
-                },
-            )
-            .unwrap();
+        let put_resp = fe.handle_s3_request(put_req);
+        assert_eq!(put_resp.status_code(), 200);
         let version_id = find_header(&put_resp, "x-amz-version-id")
             .expect("versioned put should return version id")
             .to_string();
 
-        let get_req = new_req(
+        let get_req = signed_object_request(
             http::Method::GET,
-            "/",
-            &format!("versionId={version_id}"),
+            &format!("/mybucket/logs/app.txt?versionId={version_id}"),
             vec![],
-            vec![],
+            b"",
         );
-        let get_resp = fe
-            .dispatch_routed(
-                &get_req,
-                &test_auth(),
-                S3Operation::GetObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: "logs/app.txt".to_string(),
-                },
-            )
-            .unwrap();
+        let get_resp = fe.handle_s3_request(get_req);
+        assert_eq!(get_resp.status_code(), 200);
         assert!(find_header(&get_resp, "x-amz-expiration").is_none());
     }
 
@@ -3078,35 +3018,26 @@ mod tests {
         fe.dispatch_routed(
             &put_lifecycle_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         )
         .unwrap();
 
-        let put_req = new_req(
+        let put_req = signed_object_request(
             http::Method::PUT,
-            "/",
-            "",
+            "/mybucket/logs/app.txt",
             vec![],
-            b"hello lifecycle".to_vec(),
+            b"hello lifecycle",
         );
-        fe.dispatch_routed(
-            &put_req,
-            &test_auth(),
-            S3Operation::PutObject {
-                bucket: test_bucket_name("mybucket"),
-                key: "logs/app.txt".to_string(),
-            },
-        )
-        .unwrap();
+        assert_eq!(fe.handle_s3_request(put_req).status_code(), 200);
 
         let head_req = new_req(http::Method::HEAD, "/", "versionId=null", vec![], vec![]);
         let head_resp = fe
             .dispatch_routed(
                 &head_req,
                 &test_auth(),
-                S3Operation::HeadObject {
+                LegacyOperation::HeadObject {
                     bucket: test_bucket_name("mybucket"),
                     key: "logs/app.txt".to_string(),
                 },
@@ -3139,7 +3070,7 @@ mod tests {
         fe.dispatch_routed(
             &put_lifecycle_req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         )
@@ -3150,7 +3081,7 @@ mod tests {
             .dispatch_routed(
                 &create_req,
                 &test_auth(),
-                S3Operation::CreateMultipartUpload {
+                LegacyOperation::CreateMultipartUpload {
                     bucket: test_bucket_name("mybucket"),
                     key: "uploads/archive.bin".to_string(),
                 },
@@ -3179,7 +3110,7 @@ mod tests {
             .dispatch_routed(
                 &list_req,
                 &test_auth(),
-                S3Operation::ListParts {
+                LegacyOperation::ListParts {
                     bucket: test_bucket_name("mybucket"),
                     key: "uploads/archive.bin".to_string(),
                 },
@@ -3208,32 +3139,23 @@ mod tests {
             .unwrap();
         let canonical_id = s3_types::CanonicalUserId::from_principal("grantee-a");
 
-        let put_req = new_req(
+        let put_req = signed_object_request(
             http::Method::PUT,
-            "/",
-            "",
+            "/mybucket/mykey",
             vec![(
                 "x-amz-grant-read-acp".to_string(),
                 format!("id=\"{}\"", canonical_id.as_str()),
             )],
-            b"data".to_vec(),
+            b"data",
         );
-        fe.dispatch_routed(
-            &put_req,
-            &test_auth(),
-            S3Operation::PutObject {
-                bucket: test_bucket_name("mybucket"),
-                key: "mykey".to_string(),
-            },
-        )
-        .unwrap();
+        assert_eq!(fe.handle_s3_request(put_req).status_code(), 200);
 
         let get_req = new_req(http::Method::GET, "/", "acl", vec![], vec![]);
         let resp = fe
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetObjectAcl {
+                LegacyOperation::GetObjectAcl {
                     bucket: test_bucket_name("mybucket"),
                     key: "mykey".to_string(),
                 },
@@ -3269,7 +3191,7 @@ mod tests {
         fe.dispatch_routed(
             &put_req,
             &test_auth(),
-            S3Operation::PutBucketAcl {
+            LegacyOperation::PutBucketAcl {
                 bucket: test_bucket_name("mybucket"),
             },
         )
@@ -3280,7 +3202,7 @@ mod tests {
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetBucketAcl {
+                LegacyOperation::GetBucketAcl {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -3308,7 +3230,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::CreateBucket {
+                LegacyOperation::CreateBucket {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -3347,7 +3269,7 @@ mod tests {
         fe.dispatch_routed(
             &create_req,
             &test_auth(),
-            S3Operation::CreateBucket {
+            LegacyOperation::CreateBucket {
                 bucket: test_bucket_name("mybucket"),
             },
         )
@@ -3393,7 +3315,7 @@ mod tests {
             .dispatch_routed(
                 &put_req,
                 &test_auth(),
-                S3Operation::PutBucketObjectLockConfiguration {
+                LegacyOperation::PutBucketObjectLockConfiguration {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -3411,7 +3333,7 @@ mod tests {
             .dispatch_routed(
                 &get_req,
                 &test_auth(),
-                S3Operation::GetBucketObjectLockConfiguration {
+                LegacyOperation::GetBucketObjectLockConfiguration {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -3463,7 +3385,7 @@ mod tests {
             .dispatch_routed(
                 &put_req,
                 &test_auth(),
-                S3Operation::PutObjectAcl {
+                LegacyOperation::PutObjectAcl {
                     bucket: test_bucket_name("mybucket"),
                     key: "mykey".to_string(),
                 },
@@ -3518,7 +3440,7 @@ mod tests {
         query: &str,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
-        op: S3Operation,
+        op: LegacyOperation<'_>,
         expected_reason: &str,
     ) {
         let tmp = test_util::tempdir();
@@ -3540,7 +3462,7 @@ mod tests {
         query: &str,
         mut headers: Vec<(String, String)>,
         body: Vec<u8>,
-        op: S3Operation,
+        op: LegacyOperation<'_>,
     ) {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
@@ -3571,7 +3493,7 @@ mod tests {
             vec![("x-amz-copy-source".to_string(), "/src/key".to_string())],
             vec![],
         );
-        let op = S3Operation::UploadPart {
+        let op = LegacyOperation::UploadPart {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -3590,7 +3512,7 @@ mod tests {
 
         let invalid_upload_id = storage::UploadId::overlong_for_test();
         let req = make_req(&format!("partNumber=1&uploadId={invalid_upload_id}"));
-        let op = S3Operation::UploadPart {
+        let op = LegacyOperation::UploadPart {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -3610,7 +3532,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("partNumber=abc&uploadId=xyz");
-        let op = S3Operation::UploadPart {
+        let op = LegacyOperation::UploadPart {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -3660,22 +3582,13 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let req = new_req(
+        let req = signed_object_request(
             http::Method::PUT,
-            "",
-            "",
-            vec![("Content-MD5".to_string(), "not-base64".to_string())],
-            b"hello world".to_vec(),
+            "/mybucket/mykey",
+            vec![("content-md5".to_string(), "not-base64".to_string())],
+            b"hello world",
         );
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "mykey".to_string(),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::InvalidDigest) => {}
-            Err(e) => panic!("expected InvalidDigest, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        assert_object_error(fe.handle_s3_request(req), 400, "InvalidDigest");
     }
 
     #[test]
@@ -3684,25 +3597,16 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let req = new_req(
+        let req = signed_object_request(
             http::Method::PUT,
-            "",
-            "",
+            "/mybucket/mykey",
             vec![(
-                "Content-MD5".to_string(),
+                "content-md5".to_string(),
                 "AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
             )],
-            b"hello world".to_vec(),
+            b"hello world",
         );
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "mykey".to_string(),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::ContentMd5Mismatch) => {}
-            Err(e) => panic!("expected ContentMd5Mismatch, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        assert_object_error(fe.handle_s3_request(req), 400, "BadDigest");
     }
 
     #[test]
@@ -3711,12 +3615,9 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let req = new_req(http::Method::PUT, "", "", vec![], b"hello world".to_vec());
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "mykey".to_string(),
-        };
-        let resp = fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req =
+            signed_object_request(http::Method::PUT, "/mybucket/mykey", vec![], b"hello world");
+        let resp = fe.handle_s3_request(req);
         assert_eq!(resp.status_code, 200);
     }
 
@@ -3732,7 +3633,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketVersioning {
+                LegacyOperation::PutBucketVersioning {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -3757,7 +3658,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutBucketObjectLockConfiguration {
+            LegacyOperation::PutBucketObjectLockConfiguration {
                 bucket: test_bucket_name("mybucket"),
             },
             "Missing required header for this request: Content-MD5 OR x-amz-checksum-*",
@@ -3782,7 +3683,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketEncryption {
+                LegacyOperation::PutBucketEncryption {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -3804,7 +3705,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutBucketCors {
+            LegacyOperation::PutBucketCors {
                 bucket: test_bucket_name("mybucket"),
             },
             "Missing required header for this request: Content-MD5 OR x-amz-checksum-*",
@@ -3821,7 +3722,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutBucketTagging {
+            LegacyOperation::PutBucketTagging {
                 bucket: test_bucket_name("mybucket"),
             },
             "Missing required header for this request: Content-MD5 OR x-amz-checksum-*",
@@ -3836,7 +3737,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutBucketAbac {
+            LegacyOperation::PutBucketAbac {
                 bucket: test_bucket_name("mybucket"),
             },
             "Missing required header for this request: Content-MD5 OR x-amz-checksum-*",
@@ -3851,7 +3752,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutBucketAbac {
+            LegacyOperation::PutBucketAbac {
                 bucket: test_bucket_name("mybucket"),
             },
         );
@@ -3875,7 +3776,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketAbac {
+                LegacyOperation::PutBucketAbac {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -3895,7 +3796,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutObjectRetention {
+            LegacyOperation::PutObjectRetention {
                 bucket: test_bucket_name("mybucket"),
                 key: "mykey".to_string(),
             },
@@ -3911,7 +3812,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutObjectLegalHold {
+            LegacyOperation::PutObjectLegalHold {
                 bucket: test_bucket_name("mybucket"),
                 key: "mykey".to_string(),
             },
@@ -3948,7 +3849,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutObjectTagging {
+                LegacyOperation::PutObjectTagging {
                     bucket: test_bucket_name("mybucket"),
                     key: "mykey".to_string(),
                 },
@@ -3992,7 +3893,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutObjectAcl {
+                LegacyOperation::PutObjectAcl {
                     bucket: test_bucket_name("mybucket"),
                     key: "mykey".to_string(),
                 },
@@ -4034,7 +3935,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutObjectAcl {
+                LegacyOperation::PutObjectAcl {
                     bucket: test_bucket_name("mybucket"),
                     key: "mykey".to_string(),
                 },
@@ -4069,7 +3970,7 @@ mod tests {
         match fe.dispatch_routed(
             &req,
             &test_auth(),
-            S3Operation::PutObjectAcl {
+            LegacyOperation::PutObjectAcl {
                 bucket: test_bucket_name("mybucket"),
                 key: "mykey".to_string(),
             },
@@ -4099,7 +4000,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketPublicAccessBlock {
+                LegacyOperation::PutBucketPublicAccessBlock {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -4119,7 +4020,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketOwnershipControls {
+                LegacyOperation::PutBucketOwnershipControls {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -4138,7 +4039,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketPolicy {
+                LegacyOperation::PutBucketPolicy {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -4165,7 +4066,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketAcl {
+                LegacyOperation::PutBucketAcl {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -4190,7 +4091,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::PutBucketAcl {
+                LegacyOperation::PutBucketAcl {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -4214,7 +4115,7 @@ mod tests {
         match fe.dispatch_routed(
             &req,
             &auth::AuthContext::anonymous(),
-            S3Operation::PutBucketAcl {
+            LegacyOperation::PutBucketAcl {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -4240,7 +4141,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         );
@@ -4254,7 +4155,7 @@ mod tests {
             "",
             vec![],
             body,
-            S3Operation::PutBucketPolicy {
+            LegacyOperation::PutBucketPolicy {
                 bucket: test_bucket_name("mybucket"),
             },
         );
@@ -4267,7 +4168,7 @@ mod tests {
             "",
             vec![("x-amz-acl".to_string(), "private".to_string())],
             vec![],
-            S3Operation::PutBucketAcl {
+            LegacyOperation::PutBucketAcl {
                 bucket: test_bucket_name("mybucket"),
             },
         );
@@ -4292,7 +4193,7 @@ mod tests {
         match fe.dispatch_routed(
             &req,
             &test_auth(),
-            S3Operation::PutBucketLifecycle {
+            LegacyOperation::PutBucketLifecycle {
                 bucket: test_bucket_name("mybucket"),
             },
         ) {
@@ -4308,6 +4209,34 @@ mod tests {
     }
 
     #[test]
+    fn streaming_put_selection_excludes_root_copy_and_upload_part() {
+        let tmp = test_util::tempdir();
+        let fe = setup_frontend(tmp.path());
+        let put = |path, headers| signed_object_request(http::Method::PUT, path, headers, b"");
+
+        let root = put("/", vec![]);
+        assert!(matches!(
+            fe.streaming_route_for_test(root),
+            Ok(router::StreamingRoute::Buffered(_))
+        ));
+        for source in ["", "missing-key", "/source/key"] {
+            let copy = put(
+                "/mybucket/mykey",
+                vec![("x-amz-copy-source".to_string(), source.to_string())],
+            );
+            assert!(matches!(
+                fe.streaming_route_for_test(copy),
+                Ok(router::StreamingRoute::Buffered(_))
+            ));
+        }
+        let part = put("/mybucket/mykey?partNumber=1&uploadId=abc", vec![]);
+        assert!(matches!(
+            fe.streaming_route_for_test(part),
+            Ok(router::StreamingRoute::UploadPart { .. })
+        ));
+    }
+
+    #[test]
     fn prepare_streaming_put_with_object_lock_requires_checksum() {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
@@ -4315,7 +4244,7 @@ mod tests {
 
         let req = new_req(
             http::Method::PUT,
-            "",
+            "/mybucket/mykey",
             "",
             vec![
                 (
@@ -4329,7 +4258,7 @@ mod tests {
             ],
             b"hello world".to_vec(),
         );
-        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, false) {
             Err(ServerError::InvalidRequest { reason }) => {
                 assert_eq!(
                     reason,
@@ -4349,7 +4278,7 @@ mod tests {
 
         let req = new_req(
             http::Method::PUT,
-            "",
+            "/mybucket/mykey",
             "",
             vec![
                 (
@@ -4360,7 +4289,7 @@ mod tests {
             ],
             b"hello world".to_vec(),
         );
-        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, false) {
             Err(ServerError::InvalidRequest { reason }) => {
                 assert_eq!(
                     reason,
@@ -4380,7 +4309,7 @@ mod tests {
 
         let req = new_req(
             http::Method::PUT,
-            "",
+            "/mybucket/mykey",
             "",
             vec![(
                 "x-amz-content-sha256".to_string(),
@@ -4388,7 +4317,7 @@ mod tests {
             )],
             Vec::new(),
         );
-        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, false) {
             Err(ServerError::MissingContentLength) => {}
             Err(e) => panic!("expected MissingContentLength, got {e:?}"),
             Ok(_) => panic!("expected MissingContentLength, got Ok"),
@@ -4403,12 +4332,12 @@ mod tests {
 
         let req = new_req(
             http::Method::PUT,
-            "",
+            "/mybucket/mykey",
             "",
             vec![("content-length".to_string(), "11".to_string())],
             b"hello world".to_vec(),
         );
-        match fe.prepare_streaming_put(req, "mybucket", "mykey", false) {
+        match fe.prepare_streaming_put(req, false) {
             Err(ServerError::AccessDenied) => {}
             Err(err) => panic!("expected AccessDenied, got {err:?}"),
             Ok(_) => panic!("expected AccessDenied, got Ok"),
@@ -4657,9 +4586,8 @@ mod tests {
         ];
         headers.extend(checksum_header_pairs(&body));
         let req = signed_v4_put_req(&body, headers);
-        let ctx = fe
-            .prepare_streaming_put(req, "mybucket", "mykey", false)
-            .unwrap();
+        let ctx = fe.prepare_streaming_put(req, false).unwrap();
+        assert_eq!(ctx.bucket().as_str(), "mybucket");
         assert_eq!(ctx.key().as_str(), "mykey");
     }
 
@@ -4671,9 +4599,9 @@ mod tests {
 
         let body = b"hello world".to_vec();
         let req = signed_v4_put_req(&body, vec![]);
-        let ctx = fe
-            .prepare_streaming_put(req, "mybucket", "mykey", false)
-            .unwrap();
+        let ctx = fe.prepare_streaming_put(req, false).unwrap();
+        assert_eq!(ctx.bucket().as_str(), "mybucket");
+        assert_eq!(ctx.key().as_str(), "mykey");
 
         fe.coordinator
             .put_bucket_policy(&crate::coordinator::PutBucketPolicyRequest {
@@ -4699,25 +4627,16 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let req = new_req(
+        let req = signed_object_request(
             http::Method::PUT,
-            "",
-            "",
+            "/mybucket/mykey",
             vec![(
                 "x-amz-acl".to_string(),
                 "definitely-not-a-real-acl".to_string(),
             )],
-            b"hello world".to_vec(),
+            b"hello world",
         );
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "mykey".to_string(),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::InvalidArgument { .. }) => {}
-            Err(e) => panic!("expected InvalidArgument, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        assert_object_error(fe.handle_s3_request(req), 400, "InvalidArgument");
     }
 
     // ── CompleteMultipartUpload validation ────────────────────────────
@@ -4729,7 +4648,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("");
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -4748,7 +4667,7 @@ mod tests {
 
         let invalid_upload_id = storage::UploadId::overlong_for_test();
         let req = make_req(&format!("uploadId={invalid_upload_id}"));
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -4787,7 +4706,7 @@ mod tests {
             ],
             xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -4821,7 +4740,7 @@ mod tests {
             ],
             xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -4849,7 +4768,7 @@ mod tests {
             ],
             xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -4885,7 +4804,7 @@ mod tests {
             ],
             xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -4928,7 +4847,7 @@ mod tests {
             )],
             xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -4966,7 +4885,7 @@ mod tests {
             )],
             xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -4988,7 +4907,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("");
-        let op = S3Operation::AbortMultipartUpload {
+        let op = LegacyOperation::AbortMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5007,7 +4926,7 @@ mod tests {
 
         let invalid_upload_id = storage::UploadId::overlong_for_test();
         let req = make_req(&format!("uploadId={invalid_upload_id}"));
-        let op = S3Operation::AbortMultipartUpload {
+        let op = LegacyOperation::AbortMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5029,7 +4948,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("");
-        let op = S3Operation::ListParts {
+        let op = LegacyOperation::ListParts {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5048,7 +4967,7 @@ mod tests {
         let upload_id = create_upload_with_checksum(&fe, "mybucket", "mykey", None);
 
         let req = make_req(&format!("uploadId={upload_id}&part-number-marker=xyz"));
-        let op = S3Operation::ListParts {
+        let op = LegacyOperation::ListParts {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5078,7 +4997,7 @@ mod tests {
         let upload_id = create_upload_with_checksum(&fe, "mybucket", "mykey", None);
 
         let req = make_req(&format!("uploadId={upload_id}&max-parts=notanumber"));
-        let op = S3Operation::ListParts {
+        let op = LegacyOperation::ListParts {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5108,7 +5027,7 @@ mod tests {
         let upload_id = create_upload_with_checksum(&fe, "mybucket", "mykey", None);
 
         let req = make_req(&format!("uploadId={upload_id}&max-parts=2147483647"));
-        let op = S3Operation::ListParts {
+        let op = LegacyOperation::ListParts {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5132,7 +5051,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("uploadId=abc");
-        let op = S3Operation::ListParts {
+        let op = LegacyOperation::ListParts {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5164,7 +5083,7 @@ mod tests {
             ],
             vec![],
         );
-        let op = S3Operation::GetObjectAttributes {
+        let op = LegacyOperation::GetObjectAttributes {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5194,7 +5113,7 @@ mod tests {
             ],
             vec![],
         );
-        let op = S3Operation::GetObjectAttributes {
+        let op = LegacyOperation::GetObjectAttributes {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5226,7 +5145,7 @@ mod tests {
             ],
             vec![],
         );
-        let op = S3Operation::GetObjectAttributes {
+        let op = LegacyOperation::GetObjectAttributes {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5249,7 +5168,7 @@ mod tests {
 
         // 1. CreateMultipartUpload
         let req = make_req("uploads");
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5286,7 +5205,7 @@ mod tests {
             vec![],
             complete_xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5311,7 +5230,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("uploads&max-uploads=abc");
-        let op = S3Operation::ListMultipartUploads {
+        let op = LegacyOperation::ListMultipartUploads {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -5339,7 +5258,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("uploads&max-uploads=2147483647");
-        let op = S3Operation::ListMultipartUploads {
+        let op = LegacyOperation::ListMultipartUploads {
             bucket: test_bucket_name("mybucket"),
         };
         let resp = fe.dispatch_routed(&req, &test_auth(), op).unwrap();
@@ -5362,7 +5281,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("uploads&key-marker=mykey&upload-id-marker=bad");
-        let op = S3Operation::ListMultipartUploads {
+        let op = LegacyOperation::ListMultipartUploads {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -5387,7 +5306,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("versions&max-keys=abc");
-        let op = S3Operation::ListObjectVersions {
+        let op = LegacyOperation::ListObjectVersions {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -5404,7 +5323,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("versions&max-keys=5000");
-        let op = S3Operation::ListObjectVersions {
+        let op = LegacyOperation::ListObjectVersions {
             bucket: test_bucket_name("mybucket"),
         };
         let resp = fe.dispatch_routed(&req, &test_auth(), op).unwrap();
@@ -5424,7 +5343,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("versions&version-id-marker=abc");
-        let op = S3Operation::ListObjectVersions {
+        let op = LegacyOperation::ListObjectVersions {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -5447,7 +5366,7 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = make_req("versions&version-id-marker=1");
-        let op = S3Operation::ListObjectVersions {
+        let op = LegacyOperation::ListObjectVersions {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -5474,20 +5393,13 @@ mod tests {
             vec![],
             vec![],
         );
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "key".to_string(),
-        };
-        match fe.dispatch_routed(&req, &auth::AuthContext::anonymous(), op) {
-            Err(ServerError::InvalidRequest { reason }) => {
-                assert_eq!(
-                    reason,
-                    "Request specific response headers cannot be used for anonymous GET requests."
-                );
-            }
-            Err(e) => panic!("expected InvalidRequest, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let body = assert_object_error(fe.handle_s3_request(req), 400, "InvalidRequest");
+        assert!(
+            body.contains(
+                "Request specific response headers cannot be used for anonymous GET requests."
+            ),
+            "{body}"
+        );
     }
 
     // ── CreateMultipartUpload checksum validation ───────────────────
@@ -5513,7 +5425,7 @@ mod tests {
             vec![("x-amz-acl".to_string(), "public-read".to_string())],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -5537,7 +5449,7 @@ mod tests {
             vec![("x-amz-checksum-algorithm".to_string(), "BOGUS".to_string())],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -5566,7 +5478,7 @@ mod tests {
             ],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -5592,7 +5504,7 @@ mod tests {
             vec![("x-amz-checksum-type".to_string(), "COMPOSITE".to_string())],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -5624,7 +5536,7 @@ mod tests {
             ],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "k".to_string(),
         };
@@ -5656,7 +5568,7 @@ mod tests {
             ],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5700,7 +5612,7 @@ mod tests {
             ],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5726,7 +5638,7 @@ mod tests {
             vec![("x-amz-checksum-algorithm".to_string(), "SHA256".to_string())],
             vec![],
         );
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name("mybucket"),
             key: "mykey".to_string(),
         };
@@ -5753,7 +5665,7 @@ mod tests {
             headers.push(("x-amz-checksum-algorithm".to_string(), a.to_string()));
         }
         let req = new_req(http::Method::GET, "", "uploads", headers, vec![]);
-        let op = S3Operation::CreateMultipartUpload {
+        let op = LegacyOperation::CreateMultipartUpload {
             bucket: test_bucket_name(bucket),
             key: key.to_string(),
         };
@@ -5995,7 +5907,7 @@ mod tests {
             vec![],
             xml.into_bytes(),
         );
-        let op = S3Operation::CompleteMultipartUpload {
+        let op = LegacyOperation::CompleteMultipartUpload {
             bucket: test_bucket_name(bucket),
             key: key.to_string(),
         };
@@ -6022,12 +5934,8 @@ mod tests {
         );
 
         // GET partNumber=2
-        let req = make_req("partNumber=2");
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        let resp = fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req = signed_object_request(http::Method::GET, "/mybucket/k?partNumber=2", vec![], b"");
+        let resp = fe.handle_s3_request(req);
         assert_eq!(resp.status_code, 206);
 
         // Verify Content-Range
@@ -6069,24 +5977,12 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         // PUT a simple object
-        let req = new_req(http::Method::GET, "", "", vec![], b"hello".to_vec());
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req = signed_object_request(http::Method::PUT, "/mybucket/k", vec![], b"hello");
+        assert_eq!(fe.handle_s3_request(req).status_code(), 200);
 
         // partNumber=0 → InvalidArgument
-        let req = make_req("partNumber=0");
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::InvalidArgument { .. }) => {}
-            Err(e) => panic!("expected InvalidArgument, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let req = signed_object_request(http::Method::GET, "/mybucket/k?partNumber=0", vec![], b"");
+        assert_object_error(fe.handle_s3_request(req), 400, "InvalidArgument");
     }
 
     #[test]
@@ -6107,19 +6003,17 @@ mod tests {
         );
 
         // partNumber=99 on a 3-part object → 416 InvalidPartNumber
-        let req = make_req("partNumber=99");
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::InvalidPartNumber {
-                part_number: 99,
-                parts_count: 3,
-            }) => {}
-            Err(e) => panic!("expected InvalidPartNumber, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let req =
+            signed_object_request(http::Method::GET, "/mybucket/k?partNumber=99", vec![], b"");
+        let body = assert_object_error(fe.handle_s3_request(req), 416, "InvalidPartNumber");
+        assert!(
+            body.contains("<PartNumberRequested>99</PartNumberRequested>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<ActualPartCount>3</ActualPartCount>"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -6132,27 +6026,17 @@ mod tests {
         let part2 = vec![0xBB; 100];
         do_multipart_upload(&fe, "mybucket", "k", &[(1, part1), (2, part2)], None);
 
-        let req = new_req(
+        let req = signed_object_request(
             http::Method::GET,
-            "",
-            "partNumber=2",
-            vec![("Range".to_string(), "bytes=0-1".to_string())],
-            vec![],
+            "/mybucket/k?partNumber=2",
+            vec![("range".to_string(), "bytes=0-1".to_string())],
+            b"",
         );
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::InvalidRequest { reason }) => {
-                assert_eq!(
-                    reason,
-                    "Cannot specify both Range header and partNumber query parameter"
-                );
-            }
-            Err(e) => panic!("expected InvalidRequest, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let body = assert_object_error(fe.handle_s3_request(req), 400, "InvalidRequest");
+        assert!(
+            body.contains("Cannot specify both Range header and partNumber query parameter"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -6162,20 +6046,12 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         let data = b"hello world";
-        let req = new_req(http::Method::GET, "", "", vec![], data.to_vec());
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req = signed_object_request(http::Method::PUT, "/mybucket/k", vec![], data);
+        assert_eq!(fe.handle_s3_request(req).status_code(), 200);
 
         // partNumber=1 on inline object → 206 with full data
-        let req = make_req("partNumber=1");
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        let resp = fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req = signed_object_request(http::Method::GET, "/mybucket/k?partNumber=1", vec![], b"");
+        let resp = fe.handle_s3_request(req);
         assert_eq!(resp.status_code, 206);
 
         assert!(
@@ -6205,27 +6081,20 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let req = new_req(http::Method::GET, "", "", vec![], b"hello".to_vec());
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req = signed_object_request(http::Method::PUT, "/mybucket/k", vec![], b"hello");
+        assert_eq!(fe.handle_s3_request(req).status_code(), 200);
 
         // partNumber=2 on non-multipart → 416 InvalidPartNumber
-        let req = make_req("partNumber=2");
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::InvalidPartNumber {
-                part_number: 2,
-                parts_count: 1,
-            }) => {}
-            Err(e) => panic!("expected InvalidPartNumber, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let req = signed_object_request(http::Method::GET, "/mybucket/k?partNumber=2", vec![], b"");
+        let body = assert_object_error(fe.handle_s3_request(req), 416, "InvalidPartNumber");
+        assert!(
+            body.contains("<PartNumberRequested>2</PartNumberRequested>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<ActualPartCount>1</ActualPartCount>"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -6245,12 +6114,8 @@ mod tests {
         );
 
         // GET partNumber=1 — checksum always emitted for part GETs
-        let req = make_req("partNumber=1");
-        let op = S3Operation::GetObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        let resp = fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req = signed_object_request(http::Method::GET, "/mybucket/k?partNumber=1", vec![], b"");
+        let resp = fe.handle_s3_request(req);
         assert_eq!(resp.status_code, 206);
 
         // Should have per-part checksum header (always, not just with ENABLED)
@@ -6292,7 +6157,7 @@ mod tests {
 
         // Buffered S3.
         assert!(matches!(
-            frontend.dispatch_routed(&make_req(""), &auth, S3Operation::ListBuckets),
+            frontend.dispatch_routed(&make_req(""), &auth, LegacyOperation::ListBuckets),
             Err(ServerError::AccessDenied)
         ));
 
@@ -6341,7 +6206,7 @@ mod tests {
             Err(ServerError::AccessDenied)
         ));
         assert!(matches!(
-            frontend.prepare_streaming_put(request, "mybucket", "mykey", false),
+            frontend.prepare_streaming_put(request, false),
             Err(ServerError::AccessDenied)
         ));
 
@@ -6518,7 +6383,7 @@ mod tests {
             vec![("Content-MD5".to_string(), content_md5_value(xml))],
             xml.to_vec(),
         );
-        let op = S3Operation::DeleteObjects {
+        let op = LegacyOperation::DeleteObjects {
             bucket: test_bucket_name("mybucket"),
         };
         let resp = fe.dispatch_routed(&req, &test_auth(), op).unwrap();
@@ -6544,7 +6409,7 @@ mod tests {
             vec![("Content-MD5".to_string(), content_md5_value(xml))],
             xml.to_vec(),
         );
-        let op = S3Operation::DeleteObjects {
+        let op = LegacyOperation::DeleteObjects {
             bucket: test_bucket_name("mybucket"),
         };
         // "null" is a valid version ID — should not error on parsing
@@ -6560,29 +6425,18 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
         for key in ["first", "second"] {
-            let req = new_req(
-                http::Method::GET,
-                "",
-                "",
+            let req = signed_object_request(
+                http::Method::PUT,
+                &format!("/mybucket/{key}"),
                 vec![],
-                format!("body-{key}").into_bytes(),
+                format!("body-{key}").as_bytes(),
             );
-            fe.dispatch_routed(
-                &req,
-                &test_auth(),
-                S3Operation::PutObject {
-                    bucket: test_bucket_name("mybucket"),
-                    key: key.to_string(),
-                },
-            )
-            .unwrap();
+            assert_eq!(fe.handle_s3_request(req).status_code(), 200);
         }
 
         let clock = storage::test_support::test_time_override_guard(1_000);
-        fe.test_storage_cluster.test_store_route_map_lease(
-            RouteMapValidity::until_ms(5_000).unwrap(),
-            Some(4_000),
-        );
+        fe.test_storage_cluster
+            .test_store_route_map_lease(RouteMapValidity::until_ms(5_000).unwrap(), Some(4_000));
         let hook_clock = clock.control();
         let hook_cluster = Arc::clone(&fe.test_storage_cluster);
         let hook_calls = Arc::new(AtomicUsize::new(0));
@@ -6620,7 +6474,7 @@ mod tests {
             .dispatch_routed(
                 &req,
                 &test_auth(),
-                S3Operation::DeleteObjects {
+                LegacyOperation::DeleteObjects {
                     bucket: test_bucket_name("mybucket"),
                 },
             )
@@ -6649,7 +6503,7 @@ mod tests {
             vec![],
             xml.to_vec(),
         );
-        let op = S3Operation::DeleteObjects {
+        let op = LegacyOperation::DeleteObjects {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -6676,7 +6530,7 @@ mod tests {
             vec![("Content-MD5".to_string(), "not-base64".to_string())],
             xml.to_vec(),
         );
-        let op = S3Operation::DeleteObjects {
+        let op = LegacyOperation::DeleteObjects {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -6706,7 +6560,7 @@ mod tests {
             )],
             xml.to_vec(),
         );
-        let op = S3Operation::DeleteObjects {
+        let op = LegacyOperation::DeleteObjects {
             bucket: test_bucket_name("mybucket"),
         };
         match fe.dispatch_routed(&req, &test_auth(), op) {
@@ -6728,30 +6582,17 @@ mod tests {
         create_test_bucket(&fe.coordinator, "mybucket");
 
         // First put succeeds.
-        let req = new_req(http::Method::GET, "", "", vec![], b"hello".to_vec());
-        let op = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        fe.dispatch_routed(&req, &test_auth(), op).unwrap();
+        let req = signed_object_request(http::Method::PUT, "/mybucket/k", vec![], b"hello");
+        assert_eq!(fe.handle_s3_request(req).status_code(), 200);
 
         // Second put with If-None-Match:* must fail.
-        let req2 = new_req(
-            http::Method::GET,
-            "",
-            "",
+        let req2 = signed_object_request(
+            http::Method::PUT,
+            "/mybucket/k",
             vec![("if-none-match".to_string(), "*".to_string())],
-            b"world".to_vec(),
+            b"world",
         );
-        let op2 = S3Operation::PutObject {
-            bucket: test_bucket_name("mybucket"),
-            key: "k".to_string(),
-        };
-        match fe.dispatch_routed(&req2, &test_auth(), op2) {
-            Err(ServerError::PreconditionFailed { .. }) => {}
-            Err(e) => panic!("expected PreconditionFailed, got {e:?}"),
-            Ok(_) => panic!("expected PreconditionFailed, got Ok"),
-        }
+        assert_object_error(fe.handle_s3_request(req2), 412, "PreconditionFailed");
 
         // No leaked streaming sessions.
         assert_eq!(

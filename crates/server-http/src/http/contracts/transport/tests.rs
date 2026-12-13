@@ -15,9 +15,9 @@ fn signal() -> (Arc<CommitSignal>, mpsc::Receiver<()>) {
         Vec::new(),
         0,
     );
-    let operation = crate::http::router::route("GET", req.path(), "").unwrap();
+    let bucket = storage::BucketName::try_from("bucket".to_string()).unwrap();
     let request = crate::http::ServiceRequest::direct(req, Arc::from("host"));
-    let contract = Contract::selected(&operation, &request, false).unwrap();
+    let contract = Contract::get(&request, &bucket, "key");
     let (tx, rx) = mpsc::channel();
     (CommitSignal::new(contract, tx), rx)
 }

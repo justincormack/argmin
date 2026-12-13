@@ -9,9 +9,8 @@
 
 use std::sync::Arc;
 
-use super::operation::{EffectiveRequestKind, SmithyOperationKind};
 use super::response::{S3Response, WireResponseIds};
-use super::router::S3Operation;
+use super::router::{ObjectMethod, StreamingPut};
 use super::{HttpFrontend, S3Request, ServiceRequest};
 use crate::error::ServerError;
 use server_core::error::ExecutionCause;
@@ -168,55 +167,53 @@ impl Contract {
             _http_admission: admission,
         })
     }
-    fn selected(
-        operation: &S3Operation,
+    fn put(
         request: &ServiceRequest,
-        streaming: bool,
-    ) -> Option<Arc<Self>> {
+        bucket: &storage::BucketName,
+        key: &str,
+        body: BodyMode,
+    ) -> Arc<Self> {
         let req = request.request();
-        let context = request.context();
         let conditional = req.header("if-match").is_some() || req.header("if-none-match").is_some();
-        let profile = match operation.effective_request_kind(&req.headers) {
-            EffectiveRequestKind::Smithy(SmithyOperationKind::PutObject) => Profile::Put {
-                conditional,
-                body: if streaming {
-                    BodyMode::Streaming
-                } else {
-                    BodyMode::Buffered
-                },
-            },
-            EffectiveRequestKind::Smithy(SmithyOperationKind::GetObject) => Profile::Get {
-                conditional: conditional
-                    || req.header("if-modified-since").is_some()
-                    || req.header("if-unmodified-since").is_some(),
-            },
-            _ => return None,
-        };
-        let conditional_request = match operation {
-            S3Operation::PutObject { bucket, key } => super::write_condition_from_headers(req)
-                .ok()
-                .map(|condition| ConditionalRequest::Write {
-                    bucket: bucket.to_string(),
-                    key: key.clone(),
-                    condition,
-                }),
-            S3Operation::GetObject { bucket, key } => Some(ConditionalRequest::Read {
+        let predicate = super::write_condition_from_headers(req)
+            .ok()
+            .map(|condition| ConditionalRequest::Write {
                 bucket: bucket.to_string(),
-                key: key.clone(),
-                version: super::parse_version_id(req).ok().flatten(),
-                condition: super::read_condition_from_headers(req),
-            }),
-            _ => None,
+                key: key.to_owned(),
+                condition,
+            });
+        Self::object(request, Profile::Put { conditional, body }, predicate)
+    }
+
+    fn get(request: &ServiceRequest, bucket: &storage::BucketName, key: &str) -> Arc<Self> {
+        let req = request.request();
+        let conditional = req.header("if-match").is_some()
+            || req.header("if-none-match").is_some()
+            || req.header("if-modified-since").is_some()
+            || req.header("if-unmodified-since").is_some();
+        let predicate = ConditionalRequest::Read {
+            bucket: bucket.to_string(),
+            key: key.to_owned(),
+            version: super::parse_version_id(req).ok().flatten(),
+            condition: super::read_condition_from_headers(req),
         };
-        Some(Arc::new(Self {
-            context: context.clone(),
+        Self::object(request, Profile::Get { conditional }, Some(predicate))
+    }
+
+    fn object(
+        request: &ServiceRequest,
+        profile: Profile,
+        conditional_request: Option<ConditionalRequest>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            context: request.context().clone(),
             profile,
-            resource: req.path().to_string(),
+            resource: request.request().path().to_string(),
             conditional_execution: server_core::conditional::ConditionalExecution::new(),
             conditional_request,
             first_read: std::sync::Mutex::new(ReadStart::Unprimed),
-            _http_admission: req.http_admission.clone(),
-        }))
+            _http_admission: request.request().http_admission.clone(),
+        })
     }
 
     pub(super) fn trace(&self) -> &observability::TraceContext {
@@ -684,30 +681,34 @@ pub(super) fn abort_response(
 }
 
 /// Keep the selected PUT contract with the request across worker handoff.
-pub(super) struct StreamingPutRequest {
-    request: ServiceRequest,
-    bucket: storage::BucketName,
-    key: String,
+///
+/// An independent request and target cannot enter streaming preparation.
+///
+/// ```compile_fail,E0061
+/// use server_http::http::{request::ServiceRequest, StreamingPutRequest};
+/// fn substitute(request: ServiceRequest, bucket: storage::BucketName, key: String) {
+///     let _ = StreamingPutRequest::new(request, bucket, key);
+/// }
+/// ```
+pub struct StreamingPutRequest {
+    selected: StreamingPut,
     contract: Arc<Contract>,
 }
 
 impl StreamingPutRequest {
-    pub(super) fn new(request: ServiceRequest, bucket: storage::BucketName, key: String) -> Self {
-        let operation = S3Operation::PutObject { bucket, key };
-        let contract = Contract::selected(&operation, &request, true).expect("ordinary PUT");
-        let S3Operation::PutObject { bucket, key } = operation else {
-            unreachable!()
-        };
-        Self {
-            request,
-            bucket,
-            key,
-            contract,
-        }
+    #[must_use]
+    pub fn new(selected: StreamingPut) -> Self {
+        let contract = Contract::put(
+            selected.request(),
+            selected.bucket(),
+            selected.key(),
+            BodyMode::Streaming,
+        );
+        Self { selected, contract }
     }
 
     pub(super) fn request(&self) -> &S3Request {
-        self.request.request()
+        self.selected.request().request()
     }
 
     pub(super) fn contract(&self) -> &Arc<Contract> {
@@ -719,14 +720,7 @@ impl StreamingPutRequest {
         frontend: &HttpFrontend,
         chunked: bool,
     ) -> Result<super::StreamingPutContext, Failure> {
-        streaming::prepare(
-            frontend,
-            self.request.request(),
-            self.bucket.as_str(),
-            &self.key,
-            chunked,
-            self.contract,
-        )
+        streaming::prepare(frontend, self, chunked)
     }
 }
 
@@ -796,29 +790,7 @@ pub(super) fn validation_error(contract: &Arc<Contract>, error: ServerError) -> 
         .render()
 }
 
-pub(super) fn handle_buffered(
-    frontend: &HttpFrontend,
-    request: &ServiceRequest,
-    operation: S3Operation,
-) -> Result<DispatchedResponse, S3Operation> {
-    let Some(contract) = Contract::selected(&operation, request, false) else {
-        return Err(operation);
-    };
-    if let Some(receipt) = request.receipt() {
-        receipt.selected(&contract);
-    }
-    #[cfg(test)]
-    testing::before_request_worker(
-        &frontend.host_id,
-        testing::RequestWorkerPoint::BufferedDispatch,
-    );
-    Ok(buffered::handle(
-        frontend,
-        request.request(),
-        operation,
-        contract,
-    ))
-}
+pub(super) use buffered::handle as handle_buffered;
 
 pub(super) fn execute_put(
     ctx: &super::StreamingPutContext,

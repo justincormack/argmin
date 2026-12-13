@@ -23,8 +23,8 @@
 pub mod chunked;
 pub mod conditional;
 mod contracts;
-pub use contracts::DispatchedResponse;
 use contracts::{s3_response_to_hyper, ResponseOwner, ResponseTraceMeta};
+pub use contracts::{DispatchedResponse, StreamingPutRequest};
 pub mod multipart;
 pub mod operation;
 pub mod request;
@@ -71,8 +71,8 @@ use conditional::{
 use request::{S3Request, ServiceRequest, TransportSecurity};
 use response::{ErrorDiagnostic, S3Response, WireResponseIds};
 use router::{
-    route_service, EndpointKind, S3ControlOperation, S3ControlRouteError, S3Operation, ServiceKind,
-    ServiceOperation, ServiceRouteError,
+    route_buffered, BufferedRoute, EndpointKind, LegacyOperation, Routed, S3ControlOperation,
+    S3ControlRouteError, ServiceKind, ServiceOperation, ServiceRouteError,
 };
 use s3_types::{
     parse_account_regional_bucket_name, requires_sigv4, BucketLifecycleConfiguration,
@@ -1347,12 +1347,7 @@ impl HttpFrontend {
                 query.param_count(),
                 query.has_sigv4_params()
             );
-            match route_service(
-                endpoint,
-                s3req.method.as_str(),
-                s3req.path(),
-                s3req.query_string(),
-            ) {
+            match route_buffered(&request) {
                 Ok(op) => op,
                 Err(ServiceRouteError::S3(err)) => {
                     return contracts::routing_rejected(
@@ -1383,30 +1378,24 @@ impl HttpFrontend {
             }
         };
 
-        let operation = match operation {
-            ServiceOperation::S3(routed) => {
-                match contracts::handle_buffered(self, &request, routed) {
-                    Ok(response) => return response,
-                    Err(legacy) => ServiceOperation::S3(legacy),
-                }
+        match operation {
+            BufferedRoute::Object(object) => contracts::handle_buffered(self, object),
+            BufferedRoute::Legacy(legacy) => {
+                DispatchedResponse::legacy(self.handle_legacy_service_request(legacy), context)
             }
-            other => other,
-        };
-
-        DispatchedResponse::legacy(
-            self.handle_legacy_service_request(s3req, operation, wire_ids),
-            context,
-        )
+        }
     }
 
     fn handle_legacy_service_request(
         &self,
-        s3req: &S3Request,
-        operation: ServiceOperation,
-        wire_ids: &WireResponseIds,
+        routed: Routed<'_, ServiceOperation<LegacyOperation<'_>>>,
     ) -> S3Response {
+        let (request, operation) = routed.into_parts();
+        let s3req = request.request();
+        let wire_ids = &request.context().wire_ids;
         // OPTIONS (preflight CORS) bypasses authentication.
-        if let ServiceOperation::S3(S3Operation::OptionsRequest { ref bucket, .. }) = operation {
+        if let ServiceOperation::S3(LegacyOperation::OptionsRequest { ref bucket, .. }) = operation
+        {
             let storage_route_admission = match self.coordinator.admit_storage_route_for_request() {
                 Ok(admission) => admission,
                 Err(err) => {
@@ -1442,7 +1431,7 @@ impl HttpFrontend {
 
         let is_s3_control = matches!(&operation, ServiceOperation::S3Control(_));
         let s3_operation = operation.s3();
-        let actual_cors_bucket = s3_operation.and_then(S3Operation::bucket_name).cloned();
+        let actual_cors_bucket = s3_operation.and_then(LegacyOperation::bucket_name).cloned();
         // AWS reveals the bucket region on the pinned header/presigned
         // credential errors for bucket-scoped requests to existing buckets.
         // A valid account-regional suffix also supplies the region hint for a
@@ -1450,7 +1439,7 @@ impl HttpFrontend {
         // scoped requests and POST/streaming writes omit the header.
         let auth_error_bucket_region_bucket = if s3_operation
             .is_some_and(|operation| operation.object_key().is_none())
-            && !matches!(s3_operation, Some(S3Operation::PostObject { .. }))
+            && !matches!(s3_operation, Some(LegacyOperation::PostObject { .. }))
         {
             actual_cors_bucket.clone()
         } else {
@@ -1461,13 +1450,13 @@ impl HttpFrontend {
         // (probed anonymous and cross-account); bucket subresources and
         // other bucket-scoped writes omit it.
         let denied_bucket_region_bucket = match s3_operation {
-            Some(S3Operation::HeadBucket { bucket })
-            | Some(S3Operation::ListObjectsV1 { bucket })
-            | Some(S3Operation::ListObjectsV2 { bucket }) => Some(bucket.clone()),
+            Some(LegacyOperation::HeadBucket { bucket })
+            | Some(LegacyOperation::ListObjectsV1 { bucket })
+            | Some(LegacyOperation::ListObjectsV2 { bucket }) => Some(bucket.clone()),
             _ => None,
         };
         let auth_bucket = s3_operation
-            .and_then(S3Operation::bucket_name)
+            .and_then(LegacyOperation::bucket_name)
             .map(BucketName::as_str);
         let service_kind = operation.service_kind();
         let auth = {
@@ -1483,29 +1472,12 @@ impl HttpFrontend {
         let (result, mut storage_route_admission) = match auth {
             Ok(auth) => match self.coordinator.admit_storage_route_for_request() {
                 Ok(admission) => {
-                    let pre_dispatch = if let Some(s3_operation) = s3_operation {
-                        if auth_bucket.is_some() {
-                            if let Err(err) = self.enforce_bucket_region_for_operation(
-                                &admission,
-                                s3_operation,
-                                &auth,
-                            ) {
-                                Err(err)
-                            } else if let Err(err) = self.reject_streaming_fallthrough(s3req) {
-                                Err(err)
-                            } else {
-                                Ok(())
-                            }
-                        } else if let Err(err) = self.reject_streaming_fallthrough(s3req) {
-                            Err(err)
-                        } else {
-                            Ok(())
-                        }
-                    } else if let Err(err) = self.reject_streaming_fallthrough(s3req) {
-                        Err(err)
-                    } else {
-                        Ok(())
-                    };
+                    let pre_dispatch = s3_operation
+                        .and_then(LegacyOperation::bucket_name)
+                        .map_or(Ok(()), |bucket| {
+                            self.enforce_bucket_region(&admission, bucket, &auth)
+                        })
+                        .and_then(|()| self.reject_streaming_fallthrough(s3req));
                     match pre_dispatch {
                         Ok(()) => self.dispatch_service_with_owned_admission(
                             s3req, &auth, admission, operation,
@@ -1959,13 +1931,13 @@ impl HttpFrontend {
         req: &S3Request,
         auth: &AuthContext,
         storage_route_admission: storage::StorageClusterRouteAdmission,
-        operation: ServiceOperation,
+        operation: ServiceOperation<LegacyOperation<'_>>,
     ) -> (
         Result<S3Response, ServerError>,
         Option<storage::StorageClusterRouteAdmission>,
     ) {
         match operation {
-            ServiceOperation::S3(S3Operation::DeleteObjects { bucket }) => {
+            ServiceOperation::S3(LegacyOperation::DeleteObjects { bucket }) => {
                 drop(storage_route_admission);
                 (self.dispatch_delete_objects(req, auth, &bucket), None)
             }
@@ -2120,7 +2092,7 @@ impl HttpFrontend {
         &self,
         req: &S3Request,
         auth: &AuthContext,
-        operation: S3Operation,
+        operation: LegacyOperation<'_>,
     ) -> Result<S3Response, ServerError> {
         let storage_route_admission = self.coordinator.admit_storage_route_for_request()?;
         self.dispatch_service_with_owned_admission(
@@ -2209,7 +2181,7 @@ impl HttpFrontend {
         req: &S3Request,
         auth: &AuthContext,
         storage_route_admission: &storage::StorageClusterRouteAdmission,
-        operation: S3Operation,
+        operation: LegacyOperation<'_>,
     ) -> Result<S3Response, ServerError> {
         observability::trace_scope!(
             TRACE_TARGET,
@@ -2223,7 +2195,7 @@ impl HttpFrontend {
         let expected_bucket_owner = expected_bucket_owner(req);
         // Dispatch to coordinator
         match operation {
-            S3Operation::ListBuckets => {
+            LegacyOperation::ListBuckets => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let owner_account = Self::authenticated_account(auth)?;
                 let prefix = req.query_param_lossy("prefix");
@@ -2241,7 +2213,7 @@ impl HttpFrontend {
                     prefix.as_deref(),
                 ))
             }
-            S3Operation::CreateBucket { bucket } => {
+            LegacyOperation::CreateBucket { bucket } => {
                 let acl = parse_create_bucket_acl(req)?;
                 let object_lock_enabled = parse_bucket_object_lock_enabled(
                     req.header("x-amz-bucket-object-lock-enabled"),
@@ -2262,7 +2234,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::create_bucket(bucket.as_str()))
             }
-            S3Operation::DeleteBucket { bucket } => {
+            LegacyOperation::DeleteBucket { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.delete_bucket_on_admitted_route(
                     storage_route_admission,
@@ -2270,7 +2242,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::delete_bucket())
             }
-            S3Operation::HeadBucket { bucket } => {
+            LegacyOperation::HeadBucket { bucket } => {
                 let conceal_account_regional_missing =
                     if let Some(name) = parse_account_regional_bucket_name(bucket.as_str()) {
                         if name.region() != self.coordinator.region() {
@@ -2294,7 +2266,7 @@ impl HttpFrontend {
                 };
                 Ok(S3Response::head_bucket(&info, self.coordinator.region()))
             }
-            S3Operation::GetBucketLocation { bucket } => {
+            LegacyOperation::GetBucketLocation { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.get_bucket_location_on_admitted_route(
                     storage_route_admission,
@@ -2302,7 +2274,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::get_bucket_location(self.coordinator.region()))
             }
-            S3Operation::ListObjectsV1 { bucket } => {
+            LegacyOperation::ListObjectsV1 { bucket } => {
                 let prefix = req.query_param_lossy("prefix");
                 let delimiter = req.query_param_lossy("delimiter").filter(|d| !d.is_empty());
                 let marker = req.query_param_lossy("marker");
@@ -2343,7 +2315,7 @@ impl HttpFrontend {
                     &result,
                 ))
             }
-            S3Operation::ListObjectsV2 { bucket } => {
+            LegacyOperation::ListObjectsV2 { bucket } => {
                 let prefix = req.query_param_lossy("prefix");
                 let delimiter = req.query_param_lossy("delimiter").filter(|d| !d.is_empty());
                 let encoding_type = req.query_param_lossy("encoding-type");
@@ -2403,147 +2375,69 @@ impl HttpFrontend {
                     &result,
                 ))
             }
-            S3Operation::PutObject { bucket, key } => {
+            LegacyOperation::CopyObject {
+                bucket,
+                key,
+                source,
+            } => {
                 reject_directory_bucket_only_object_features(req)?;
-                if let Some(copy_source) = req.header("x-amz-copy-source") {
-                    // CopyObject path
-                    let (src_bucket, src_key, src_version_id) =
-                        parse_copy_source_header(copy_source)?;
-                    let requester = self.requester_from_auth(auth, req)?;
-                    let source_sse_customer = parse_sse_customer_copy_source_request(req)?;
-                    let dst_sse_customer = parse_sse_customer_request(req)?;
-                    let destination_managed_encryption =
-                        parse_managed_encryption_request(req, dst_sse_customer.is_some())?;
-                    let object_lock = parse_object_lock_headers(req)?;
-                    let acl = parse_put_object_write_acl(req)?;
-                    let src_cond = copy_source_condition_from_headers(req);
-                    let dst_cond = write_condition_from_headers(req)?;
-                    let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
-                    validate_write_request_header_section_size(&request_headers)?;
-                    let website_redirect_location = req
-                        .header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME)
-                        .map(parse_website_redirect_location)
-                        .transpose()?;
-                    // Parse metadata and checksum algorithm at the HTTP boundary
-                    // so the coordinator never sees raw headers.
-                    let replace_metadata;
-                    let replace_system_metadata;
-                    let replace_checksum_algo;
-                    let directive = match req.header("x-amz-metadata-directive") {
-                        Some(d) if d.eq_ignore_ascii_case("REPLACE") => {
-                            let (blob, system_metadata) =
-                                parse_request_metadata_without_checksum_headers(
-                                    request_headers.iter().copied(),
-                                )?;
-                            replace_metadata = blob;
-                            replace_system_metadata = system_metadata;
-
-                            // Parse checksum algorithm if present.
-                            replace_checksum_algo = match req.header("x-amz-checksum-algorithm") {
-                                None => None,
-                                Some(v) => Some(parse_checksum_algorithm_header_value(v)?),
-                            };
-
-                            MetadataDirective::Replace {
-                                metadata: &replace_metadata,
-                                system_metadata: &replace_system_metadata,
-                                checksum_algorithm: replace_checksum_algo,
-                            }
-                        }
-                        Some(d) if d.eq_ignore_ascii_case("COPY") => {
-                            MetadataDirective::CopyExplicit
-                        }
-                        Some(other) => {
-                            return Err(ServerError::InvalidArgument {
-                                reason: format!("invalid x-amz-metadata-directive value: {other}"),
-                            });
-                        }
-                        None => MetadataDirective::Copy,
-                    };
-                    // Parse inline tags before writing so invalid tags don't leave orphan objects
-                    let replace_tags = if req
-                        .header("x-amz-tagging-directive")
-                        .is_some_and(|d| d.eq_ignore_ascii_case("REPLACE"))
-                    {
-                        if let Some(tagging_header) = req.header("x-amz-tagging") {
-                            let tags = xml::TagSet::new(
-                                xml::parse_url_encoded_tags(tagging_header)?,
-                                s3_types::MAX_OBJECT_TAGS,
+                let copy_source = source.value();
+                let (src_bucket, src_key, src_version_id) = parse_copy_source_header(copy_source)?;
+                let requester = self.requester_from_auth(auth, req)?;
+                let source_sse_customer = parse_sse_customer_copy_source_request(req)?;
+                let dst_sse_customer = parse_sse_customer_request(req)?;
+                let destination_managed_encryption =
+                    parse_managed_encryption_request(req, dst_sse_customer.is_some())?;
+                let object_lock = parse_object_lock_headers(req)?;
+                let acl = parse_put_object_write_acl(req)?;
+                let src_cond = copy_source_condition_from_headers(req);
+                let dst_cond = write_condition_from_headers(req)?;
+                let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
+                validate_write_request_header_section_size(&request_headers)?;
+                let website_redirect_location = req
+                    .header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME)
+                    .map(parse_website_redirect_location)
+                    .transpose()?;
+                // Parse metadata and checksum algorithm at the HTTP boundary
+                // so the coordinator never sees raw headers.
+                let replace_metadata;
+                let replace_system_metadata;
+                let replace_checksum_algo;
+                let directive = match req.header("x-amz-metadata-directive") {
+                    Some(d) if d.eq_ignore_ascii_case("REPLACE") => {
+                        let (blob, system_metadata) =
+                            parse_request_metadata_without_checksum_headers(
+                                request_headers.iter().copied(),
                             )?;
-                            if tags.is_empty() {
-                                None
-                            } else {
-                                Some(tags)
-                            }
-                        } else {
-                            None
+                        replace_metadata = blob;
+                        replace_system_metadata = system_metadata;
+
+                        // Parse checksum algorithm if present.
+                        replace_checksum_algo = match req.header("x-amz-checksum-algorithm") {
+                            None => None,
+                            Some(v) => Some(parse_checksum_algorithm_header_value(v)?),
+                        };
+
+                        MetadataDirective::Replace {
+                            metadata: &replace_metadata,
+                            system_metadata: &replace_system_metadata,
+                            checksum_algorithm: replace_checksum_algo,
                         }
-                    } else {
-                        None
-                    };
-                    let tagging = if req
-                        .header("x-amz-tagging-directive")
-                        .is_some_and(|d| d.eq_ignore_ascii_case("REPLACE"))
-                    {
-                        TaggingDirective::Replace(
-                            replace_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                        )
-                    } else {
-                        TaggingDirective::Copy
-                    };
-                    let policy_context = put_object_policy_context_from_request(
-                        req,
-                        replace_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                        Some(copy_source),
-                        directive.policy_condition_value(),
-                        acl.policy_condition_value(),
-                        destination_managed_encryption,
-                    );
-                    let result = self.coordinator.copy_object_on_admitted_route(
-                        storage_route_admission,
-                        &CopyObjectRequest {
-                            source: CopySource::new(
-                                src_bucket,
-                                src_key,
-                                src_version_id,
-                                &src_cond,
-                                expected_source_bucket_owner(req),
-                            ),
-                            destination: object_request(
-                                &bucket,
-                                &key,
-                                requester,
-                                expected_bucket_owner,
-                            )?,
-                            dst_condition: &dst_cond,
-                            directive,
-                            website_redirect_location,
-                            tagging,
-                            acl,
-                            policy_context,
-                            source_sse_customer: source_sse_customer.as_ref(),
-                            destination_encryption:
-                                crate::coordinator::WriteEncryptionRequest::from_request_parts(
-                                    dst_sse_customer.as_ref(),
-                                    destination_managed_encryption,
-                                )?,
-                            object_lock,
-                        },
-                    )?;
-                    Ok(S3Response::copy_object(&result))
-                } else {
-                    // Normal PutObject — use streaming upload path directly.
-                    let object_lock = parse_object_lock_headers(req)?;
-                    let checksum_requirement = if object_lock.retention.is_some() {
-                        RequestChecksumRequirement::PutObjectWithObjectLock
-                    } else {
-                        RequestChecksumRequirement::Optional
-                    };
-                    require_request_checksum(req, checksum_requirement)?;
-                    let sse_customer = parse_sse_customer_request(req)?;
-                    let sse_s3 =
-                        parse_managed_encryption_request(req, sse_customer.is_some())?.is_some();
-                    let inline_tags = if let Some(tagging_header) = req.header("x-amz-tagging") {
+                    }
+                    Some(d) if d.eq_ignore_ascii_case("COPY") => MetadataDirective::CopyExplicit,
+                    Some(other) => {
+                        return Err(ServerError::InvalidArgument {
+                            reason: format!("invalid x-amz-metadata-directive value: {other}"),
+                        });
+                    }
+                    None => MetadataDirective::Copy,
+                };
+                // Parse inline tags before writing so invalid tags don't leave orphan objects
+                let replace_tags = if req
+                    .header("x-amz-tagging-directive")
+                    .is_some_and(|d| d.eq_ignore_ascii_case("REPLACE"))
+                {
+                    if let Some(tagging_header) = req.header("x-amz-tagging") {
                         let tags = xml::TagSet::new(
                             xml::parse_url_encoded_tags(tagging_header)?,
                             s3_types::MAX_OBJECT_TAGS,
@@ -2555,191 +2449,62 @@ impl HttpFrontend {
                         }
                     } else {
                         None
-                    };
-                    let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
-                    validate_write_request_header_section_size(&request_headers)?;
-                    let (metadata_blob, system_metadata) =
-                        parse_put_object_request_metadata(request_headers.iter().copied())?;
-                    let cond = write_condition_from_headers(req)?;
-                    let requester = self.requester_from_auth(auth, req)?;
-                    let acl = parse_put_object_write_acl(req)?;
-                    let policy_context = put_object_policy_context_from_request(
-                        req,
-                        inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                        None,
-                        None,
-                        acl.policy_condition_value(),
-                        sse_s3.then_some(ManagedEncryptionAlgorithm::Aes256),
-                    );
-                    let result = self.coordinator.put_object_on_admitted_route(
-                        storage_route_admission,
-                        &crate::coordinator::PutObjectRequest {
-                            object: object_request(
-                                &bucket,
-                                &key,
-                                requester,
-                                expected_bucket_owner,
-                            )?,
-                            data: &req.body,
-                            metadata: &metadata_blob,
-                            system_metadata: &system_metadata,
-                            tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                            cond: &cond,
-                            acl,
-                            policy_context,
-                            object_lock,
-                            encryption:
-                                crate::coordinator::WriteEncryptionRequest::from_request_parts(
-                                    sse_customer.as_ref(),
-                                    sse_s3.then_some(storage::ManagedEncryptionAlgorithm::Aes256),
-                                )?,
-                        },
-                    )?;
-                    let mut resp = S3Response::put_object(&result);
-                    apply_sse_customer_write_response_headers(&mut resp, sse_customer.as_ref());
-                    for (_, header) in checksum_headers() {
-                        if let Some(value) = req.header(header) {
-                            resp.headers.push((header.to_string(), value.to_string()));
-                        }
-                    }
-                    Ok(resp)
-                }
-            }
-            S3Operation::GetObject { bucket, key } => {
-                reject_managed_encryption_read_headers(
-                    req,
-                    ManagedEncryptionReadHeaderContext::StandardObjectRead,
-                )?;
-                reject_anonymous_response_overrides(req, auth)?;
-                let sse_customer = parse_sse_customer_request(req)?;
-                let cond = read_condition_from_headers(req);
-                let vid = parse_version_id(req)?;
-                let requester = self.requester_from_auth(auth, req)?;
-                #[cfg(feature = "deep-tracing")]
-                let trace = current_trace_context();
-                if let Some(pn_str) = req.query_param_lossy("partNumber") {
-                    if req.header("range").is_some() {
-                        return Err(ServerError::InvalidRequest {
-                            reason:
-                                "Cannot specify both Range header and partNumber query parameter"
-                                    .to_string(),
-                        });
-                    }
-                    let part_number = request::parse_part_number(pn_str.as_ref())?;
-                    #[cfg(feature = "deep-tracing")]
-                    let _ = observability::event_in_context(
-                        &trace,
-                        TRACE_TARGET,
-                        "get_object_part_request",
-                        Some(format_args!(
-                            "bucket={:?} key={:?} version_id={:?} part_number={}",
-                            bucket, key, vid, part_number
-                        )),
-                    );
-                    let result = self.coordinator.get_object_part_on_admitted_route(
-                        storage_route_admission,
-                        &crate::coordinator::GetObjectPartRequest {
-                            object: object_version_request(
-                                &bucket,
-                                &key,
-                                vid,
-                                requester,
-                                expected_bucket_owner,
-                            )?,
-                            part_number,
-                            cond: &cond,
-                            sse_customer: sse_customer.as_ref(),
-                        },
-                    )?;
-                    let mut resp = S3Response::get_object_part(result);
-                    apply_response_overrides(&mut resp, req);
-                    Ok(resp)
-                } else if let Some(range_header) = req.header("range") {
-                    match crate::range::ByteRange::parse(range_header) {
-                        Ok(byte_range) => {
-                            #[cfg(feature = "deep-tracing")]
-                            let _ = observability::event_in_context(
-                                &trace,
-                                TRACE_TARGET,
-                                "get_object_range_request",
-                                Some(format_args!(
-                                    "bucket={:?} key={:?} version_id={:?} raw_range={:?} parsed_range={}",
-                                    bucket, key, vid, range_header, byte_range
-                                )),
-                            );
-                            let result = self.coordinator.get_object_range_on_admitted_route(
-                                storage_route_admission,
-                                &crate::coordinator::GetObjectRangeRequest {
-                                    object: object_version_request(
-                                        &bucket,
-                                        &key,
-                                        vid,
-                                        requester,
-                                        expected_bucket_owner,
-                                    )?,
-                                    range: byte_range,
-                                    cond: &cond,
-                                    sse_customer: sse_customer.as_ref(),
-                                },
-                            )?;
-                            Ok(S3Response::get_object_range(result))
-                        }
-                        Err(_) => {
-                            #[cfg(feature = "deep-tracing")]
-                            let _ = observability::event_in_context(
-                                &trace,
-                                TRACE_TARGET,
-                                "get_object_range_ignored",
-                                Some(format_args!(
-                                    "bucket={:?} key={:?} version_id={:?} raw_range={:?} reason=invalid_header",
-                                    bucket,
-                                    key,
-                                    vid,
-                                    range_header
-                                )),
-                            );
-                            let result = self.coordinator.get_object_on_admitted_route(
-                                storage_route_admission,
-                                &crate::coordinator::GetObjectRequest {
-                                    object: object_version_request(
-                                        &bucket,
-                                        &key,
-                                        vid,
-                                        requester,
-                                        expected_bucket_owner,
-                                    )?,
-                                    cond: &cond,
-                                    sse_customer: sse_customer.as_ref(),
-                                },
-                            )?;
-                            let checksum_mode = req.header("x-amz-checksum-mode");
-                            let mut resp = S3Response::get_object(result, checksum_mode);
-                            apply_response_overrides(&mut resp, req);
-                            Ok(resp)
-                        }
                     }
                 } else {
-                    let result = self.coordinator.get_object_on_admitted_route(
-                        storage_route_admission,
-                        &crate::coordinator::GetObjectRequest {
-                            object: object_version_request(
-                                &bucket,
-                                &key,
-                                vid,
-                                requester,
-                                expected_bucket_owner,
+                    None
+                };
+                let tagging = if req
+                    .header("x-amz-tagging-directive")
+                    .is_some_and(|d| d.eq_ignore_ascii_case("REPLACE"))
+                {
+                    TaggingDirective::Replace(
+                        replace_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
+                    )
+                } else {
+                    TaggingDirective::Copy
+                };
+                let policy_context = put_object_policy_context_from_request(
+                    req,
+                    replace_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
+                    Some(copy_source),
+                    directive.policy_condition_value(),
+                    acl.policy_condition_value(),
+                    destination_managed_encryption,
+                );
+                let result = self.coordinator.copy_object_on_admitted_route(
+                    storage_route_admission,
+                    &CopyObjectRequest {
+                        source: CopySource::new(
+                            src_bucket,
+                            src_key,
+                            src_version_id,
+                            &src_cond,
+                            expected_source_bucket_owner(req),
+                        ),
+                        destination: object_request(
+                            &bucket,
+                            &key,
+                            requester,
+                            expected_bucket_owner,
+                        )?,
+                        dst_condition: &dst_cond,
+                        directive,
+                        website_redirect_location,
+                        tagging,
+                        acl,
+                        policy_context,
+                        source_sse_customer: source_sse_customer.as_ref(),
+                        destination_encryption:
+                            crate::coordinator::WriteEncryptionRequest::from_request_parts(
+                                dst_sse_customer.as_ref(),
+                                destination_managed_encryption,
                             )?,
-                            cond: &cond,
-                            sse_customer: sse_customer.as_ref(),
-                        },
-                    )?;
-                    let checksum_mode = req.header("x-amz-checksum-mode");
-                    let mut resp = S3Response::get_object(result, checksum_mode);
-                    apply_response_overrides(&mut resp, req);
-                    Ok(resp)
-                }
+                        object_lock,
+                    },
+                )?;
+                Ok(S3Response::copy_object(&result))
             }
-            S3Operation::DeleteObject { bucket, key } => {
+            LegacyOperation::DeleteObject { bucket, key } => {
                 let cond = delete_condition_from_headers(req)?;
                 let vid = parse_version_id(req)?;
                 let bypass_governance = parse_bypass_governance_retention(req);
@@ -2767,7 +2532,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::delete_object(&result))
             }
-            S3Operation::HeadObject { bucket, key } => {
+            LegacyOperation::HeadObject { bucket, key } => {
                 reject_managed_encryption_read_headers(
                     req,
                     ManagedEncryptionReadHeaderContext::StandardObjectRead,
@@ -2825,7 +2590,7 @@ impl HttpFrontend {
                     Ok(S3Response::head_object(&result, checksum_mode))
                 }
             }
-            S3Operation::GetObjectAttributes { bucket, key } => {
+            LegacyOperation::GetObjectAttributes { bucket, key } => {
                 reject_managed_encryption_read_headers(
                     req,
                     ManagedEncryptionReadHeaderContext::ObjectAttributes,
@@ -2914,10 +2679,10 @@ impl HttpFrontend {
                     result.version_id,
                 ))
             }
-            S3Operation::DeleteObjects { .. } => Err(ServerError::InternalError {
+            LegacyOperation::DeleteObjects { .. } => Err(ServerError::InternalError {
                 reason: "DeleteObjects reached the borrowed route dispatcher".to_string(),
             }),
-            S3Operation::PutBucketVersioning { bucket } => {
+            LegacyOperation::PutBucketVersioning { bucket } => {
                 validate_request_checksum_headers(req, true, false, true)?;
                 let versioning_state = xml::parse_versioning_config_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -2930,7 +2695,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_bucket_versioning())
             }
-            S3Operation::GetBucketVersioning { bucket } => {
+            LegacyOperation::GetBucketVersioning { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let state = self.coordinator.get_bucket_versioning_on_admitted_route(
                     storage_route_admission,
@@ -2938,7 +2703,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::get_bucket_versioning(state))
             }
-            S3Operation::PutBucketObjectLockConfiguration { bucket } => {
+            LegacyOperation::PutBucketObjectLockConfiguration { bucket } => {
                 require_request_checksum(
                     req,
                     RequestChecksumRequirement::ContentMd5OrChecksumHeader,
@@ -2955,7 +2720,7 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::put_bucket_object_lock_configuration())
             }
-            S3Operation::GetBucketObjectLockConfiguration { bucket } => {
+            LegacyOperation::GetBucketObjectLockConfiguration { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let config = self
                     .coordinator
@@ -2965,7 +2730,7 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::get_bucket_object_lock_configuration(config))
             }
-            S3Operation::PutBucketEncryption { bucket } => {
+            LegacyOperation::PutBucketEncryption { bucket } => {
                 validate_request_checksum_headers(req, true, false, true)?;
                 let config = xml::parse_bucket_encryption_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -2978,7 +2743,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_bucket_encryption())
             }
-            S3Operation::GetBucketEncryption { bucket } => {
+            LegacyOperation::GetBucketEncryption { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let config = self.coordinator.get_bucket_encryption_on_admitted_route(
                     storage_route_admission,
@@ -2986,7 +2751,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::get_bucket_encryption(config))
             }
-            S3Operation::DeleteBucketEncryption { bucket } => {
+            LegacyOperation::DeleteBucketEncryption { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator
                     .delete_bucket_encryption_on_admitted_route(
@@ -2995,14 +2760,14 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::delete_bucket_encryption())
             }
-            S3Operation::PostObject { .. } => {
+            LegacyOperation::PostObject { .. } => {
                 // POST Object is handled by the streaming path in serve.rs.
                 // If it reaches dispatch_routed, something is wrong.
                 Err(ServerError::InvalidRequest {
                     reason: "POST Object must use the streaming path".to_string(),
                 })
             }
-            S3Operation::PutBucketCors { bucket } => {
+            LegacyOperation::PutBucketCors { bucket } => {
                 require_request_checksum(
                     req,
                     RequestChecksumRequirement::ContentMd5OrChecksumHeader,
@@ -3019,7 +2784,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_bucket_cors())
             }
-            S3Operation::GetBucketCors { bucket } => {
+            LegacyOperation::GetBucketCors { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 match self.coordinator.get_bucket_cors_on_admitted_route(
                     storage_route_admission,
@@ -3031,7 +2796,7 @@ impl HttpFrontend {
                     }),
                 }
             }
-            S3Operation::DeleteBucketCors { bucket } => {
+            LegacyOperation::DeleteBucketCors { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.delete_bucket_cors_on_admitted_route(
                     storage_route_admission,
@@ -3039,7 +2804,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::delete_bucket_cors())
             }
-            S3Operation::PutBucketTagging { bucket } => {
+            LegacyOperation::PutBucketTagging { bucket } => {
                 require_request_checksum(
                     req,
                     RequestChecksumRequirement::ContentMd5OrChecksumHeader,
@@ -3055,7 +2820,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_bucket_tagging())
             }
-            S3Operation::GetBucketTagging { bucket } => {
+            LegacyOperation::GetBucketTagging { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 match self.coordinator.get_bucket_tags_on_admitted_route(
                     storage_route_admission,
@@ -3067,7 +2832,7 @@ impl HttpFrontend {
                     }),
                 }
             }
-            S3Operation::DeleteBucketTagging { bucket } => {
+            LegacyOperation::DeleteBucketTagging { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.delete_bucket_tags_on_admitted_route(
                     storage_route_admission,
@@ -3075,7 +2840,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::delete_bucket_tagging())
             }
-            S3Operation::PutBucketAbac { bucket } => {
+            LegacyOperation::PutBucketAbac { bucket } => {
                 require_request_checksum(
                     req,
                     RequestChecksumRequirement::ContentMd5OrChecksumHeader,
@@ -3091,7 +2856,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_bucket_abac())
             }
-            S3Operation::GetBucketAbac { bucket } => {
+            LegacyOperation::GetBucketAbac { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let enabled = self.coordinator.get_bucket_abac_on_admitted_route(
                     storage_route_admission,
@@ -3101,7 +2866,7 @@ impl HttpFrontend {
                     enabled,
                 )))
             }
-            S3Operation::PutBucketLifecycle { bucket } => {
+            LegacyOperation::PutBucketLifecycle { bucket } => {
                 require_request_checksum(req, RequestChecksumRequirement::PutBucketLifecycle)?;
                 let config = ensure_lifecycle_rule_ids(
                     xml::parse_bucket_lifecycle_configuration_xml(&req.body)?,
@@ -3117,7 +2882,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_bucket_lifecycle())
             }
-            S3Operation::GetBucketLifecycle { bucket } => {
+            LegacyOperation::GetBucketLifecycle { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 match self.coordinator.get_bucket_lifecycle_on_admitted_route(
                     storage_route_admission,
@@ -3129,7 +2894,7 @@ impl HttpFrontend {
                     }),
                 }
             }
-            S3Operation::DeleteBucketLifecycle { bucket } => {
+            LegacyOperation::DeleteBucketLifecycle { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.delete_bucket_lifecycle_on_admitted_route(
                     storage_route_admission,
@@ -3137,7 +2902,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::delete_bucket_lifecycle())
             }
-            S3Operation::PutObjectRetention { bucket, key } => {
+            LegacyOperation::PutObjectRetention { bucket, key } => {
                 require_request_checksum(
                     req,
                     RequestChecksumRequirement::ContentMd5OrChecksumHeader,
@@ -3164,7 +2929,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_object_retention(version_id))
             }
-            S3Operation::GetObjectRetention { bucket, key } => {
+            LegacyOperation::GetObjectRetention { bucket, key } => {
                 let vid = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 let retention = self.coordinator.get_object_retention_on_admitted_route(
@@ -3173,7 +2938,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::get_object_retention(retention))
             }
-            S3Operation::PutObjectLegalHold { bucket, key } => {
+            LegacyOperation::PutObjectLegalHold { bucket, key } => {
                 require_request_checksum(
                     req,
                     RequestChecksumRequirement::ContentMd5OrChecksumHeader,
@@ -3196,7 +2961,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_object_legal_hold(version_id))
             }
-            S3Operation::GetObjectLegalHold { bucket, key } => {
+            LegacyOperation::GetObjectLegalHold { bucket, key } => {
                 let vid = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 let legal_hold = self.coordinator.get_object_legal_hold_on_admitted_route(
@@ -3205,7 +2970,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::get_object_legal_hold(legal_hold))
             }
-            S3Operation::PutObjectTagging { bucket, key } => {
+            LegacyOperation::PutObjectTagging { bucket, key } => {
                 validate_request_checksum_headers(req, true, false, true)?;
                 let vid = parse_version_id(req)?;
                 let tags = xml::TagSet::parse_tagging_xml(&req.body, s3_types::MAX_OBJECT_TAGS)?;
@@ -3225,7 +2990,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_object_tagging())
             }
-            S3Operation::GetObjectTagging { bucket, key } => {
+            LegacyOperation::GetObjectTagging { bucket, key } => {
                 let vid = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 if let Some(mut tags) = self.coordinator.get_object_tags_on_admitted_route(
@@ -3240,7 +3005,7 @@ impl HttpFrontend {
                     Ok(S3Response::get_object_tagging(&empty))
                 }
             }
-            S3Operation::DeleteObjectTagging { bucket, key } => {
+            LegacyOperation::DeleteObjectTagging { bucket, key } => {
                 let vid = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.delete_object_tags_on_admitted_route(
@@ -3249,7 +3014,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::delete_object_tagging())
             }
-            S3Operation::GetObjectAcl { bucket, key } => {
+            LegacyOperation::GetObjectAcl { bucket, key } => {
                 let version_id = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 let result = self.coordinator.get_object_acl_on_admitted_route(
@@ -3273,7 +3038,7 @@ impl HttpFrontend {
                     &grants,
                 ))
             }
-            S3Operation::PutObjectAcl { bucket, key } => {
+            LegacyOperation::PutObjectAcl { bucket, key } => {
                 validate_request_checksum_headers(req, true, false, true)?;
                 let version_id = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -3328,7 +3093,7 @@ impl HttpFrontend {
                 };
                 Ok(S3Response::put_object_acl(result_version_id))
             }
-            S3Operation::PutBucketPublicAccessBlock { bucket } => {
+            LegacyOperation::PutBucketPublicAccessBlock { bucket } => {
                 validate_request_checksum_headers(req, true, false, true)?;
                 let config = xml::parse_public_access_block_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -3342,7 +3107,7 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::put_bucket_public_access_block())
             }
-            S3Operation::GetBucketPublicAccessBlock { bucket } => {
+            LegacyOperation::GetBucketPublicAccessBlock { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 match self
                     .coordinator
@@ -3358,7 +3123,7 @@ impl HttpFrontend {
                     }),
                 }
             }
-            S3Operation::DeleteBucketPublicAccessBlock { bucket } => {
+            LegacyOperation::DeleteBucketPublicAccessBlock { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator
                     .delete_bucket_public_access_block_on_admitted_route(
@@ -3367,7 +3132,7 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::delete_bucket_public_access_block())
             }
-            S3Operation::PutBucketOwnershipControls { bucket } => {
+            LegacyOperation::PutBucketOwnershipControls { bucket } => {
                 validate_request_checksum_headers(req, true, false, true)?;
                 let value = xml::parse_ownership_controls_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -3381,7 +3146,7 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::put_bucket_ownership_controls())
             }
-            S3Operation::GetBucketOwnershipControls { bucket } => {
+            LegacyOperation::GetBucketOwnershipControls { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 match self
                     .coordinator
@@ -3397,7 +3162,7 @@ impl HttpFrontend {
                     }),
                 }
             }
-            S3Operation::DeleteBucketOwnershipControls { bucket } => {
+            LegacyOperation::DeleteBucketOwnershipControls { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator
                     .delete_bucket_ownership_controls_on_admitted_route(
@@ -3406,7 +3171,7 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::delete_bucket_ownership_controls())
             }
-            S3Operation::PutBucketPolicy { bucket } => {
+            LegacyOperation::PutBucketPolicy { bucket } => {
                 validate_request_checksum_headers(req, true, false, true)?;
                 let policy =
                     std::str::from_utf8(&req.body).map_err(|_| ServerError::InvalidArgument {
@@ -3431,7 +3196,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::put_bucket_policy())
             }
-            S3Operation::GetBucketPolicy { bucket } => {
+            LegacyOperation::GetBucketPolicy { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 match self.coordinator.get_bucket_policy_on_admitted_route(
                     storage_route_admission,
@@ -3443,7 +3208,7 @@ impl HttpFrontend {
                     }),
                 }
             }
-            S3Operation::GetBucketPolicyStatus { bucket } => {
+            LegacyOperation::GetBucketPolicyStatus { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let is_public = self
                     .coordinator
@@ -3453,7 +3218,7 @@ impl HttpFrontend {
                     )?;
                 Ok(S3Response::get_bucket_policy_status(is_public))
             }
-            S3Operation::DeleteBucketPolicy { bucket } => {
+            LegacyOperation::DeleteBucketPolicy { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.delete_bucket_policy_on_admitted_route(
                     storage_route_admission,
@@ -3461,7 +3226,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::delete_bucket_policy())
             }
-            S3Operation::GetBucketAcl { bucket } => {
+            LegacyOperation::GetBucketAcl { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let result = self.coordinator.get_bucket_acl_on_admitted_route(
                     storage_route_admission,
@@ -3478,7 +3243,7 @@ impl HttpFrontend {
                     &grants,
                 ))
             }
-            S3Operation::PutBucketAcl { bucket } => {
+            LegacyOperation::PutBucketAcl { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
                 let acl = if req.header("x-amz-acl").is_some() {
                     if !req.body.is_empty() {
@@ -3530,7 +3295,7 @@ impl HttpFrontend {
                     .put_bucket_acl_on_admitted_route(storage_route_admission, &acl_req)?;
                 Ok(S3Response::put_bucket_acl())
             }
-            S3Operation::CreateMultipartUpload { bucket, key } => {
+            LegacyOperation::CreateMultipartUpload { bucket, key } => {
                 let sse_customer = parse_sse_customer_request(req)?;
                 let sse_s3 =
                     parse_managed_encryption_request(req, sse_customer.is_some())?.is_some();
@@ -3640,7 +3405,7 @@ impl HttpFrontend {
                     },
                 ))
             }
-            S3Operation::UploadPart { bucket, key } => {
+            LegacyOperation::UploadPart { bucket, key } => {
                 let (upload_id_raw, part_number_raw) = request::parse_upload_part_query_raw(
                     req.query_string(),
                     ServerError::UploadPartCopyMissingUploadId,
@@ -3649,11 +3414,12 @@ impl HttpFrontend {
                 // Normal UploadPart requests are intercepted in serve.rs and
                 // streamed before they reach dispatch_routed(). Only copy-source
                 // variants should remain on this buffered path.
-                let Some(copy_source) = req.header("x-amz-copy-source") else {
+                let Some(source) = router::CopySourceHeader::find(req) else {
                     return Err(ServerError::InternalError {
                         reason: "buffered dispatcher reached non-copy UploadPart".to_string(),
                     });
                 };
+                let copy_source = source.value();
 
                 let requester = self.requester_from_auth(auth, req)?;
                 let upload_request = multipart_object_request(
@@ -3718,7 +3484,7 @@ impl HttpFrontend {
                     })?;
                 Ok(S3Response::upload_part_copy(&result))
             }
-            S3Operation::CompleteMultipartUpload { bucket, key } => {
+            LegacyOperation::CompleteMultipartUpload { bucket, key } => {
                 reject_managed_encryption_read_headers(
                     req,
                     ManagedEncryptionReadHeaderContext::Multipart,
@@ -3854,7 +3620,7 @@ impl HttpFrontend {
                     &result,
                 ))
             }
-            S3Operation::AbortMultipartUpload { bucket, key } => {
+            LegacyOperation::AbortMultipartUpload { bucket, key } => {
                 let upload_id =
                     parse_required_upload_id(req.query_param_lossy("uploadId").as_deref())?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -3870,7 +3636,7 @@ impl HttpFrontend {
                 )?;
                 Ok(S3Response::abort_multipart_upload())
             }
-            S3Operation::ListMultipartUploads { bucket } => {
+            LegacyOperation::ListMultipartUploads { bucket } => {
                 let prefix = req.query_param_lossy("prefix");
                 let delimiter = req.query_param_lossy("delimiter");
                 let key_marker = req.query_param_lossy("key-marker");
@@ -3912,7 +3678,7 @@ impl HttpFrontend {
                     &rendered,
                 ))
             }
-            S3Operation::ListParts { bucket, key } => {
+            LegacyOperation::ListParts { bucket, key } => {
                 let max_parts =
                     parse_s3_list_limit(req.query_param_lossy("max-parts"), "max-parts")?;
                 let part_number_marker = parse_optional_s3_list_integer(
@@ -3958,10 +3724,10 @@ impl HttpFrontend {
                 ))
             }
             // OptionsRequest is handled before auth in handle_s3_request
-            S3Operation::OptionsRequest { .. } => {
+            LegacyOperation::OptionsRequest { .. } => {
                 unreachable!("OPTIONS handled before dispatch")
             }
-            S3Operation::ListObjectVersions { bucket } => {
+            LegacyOperation::ListObjectVersions { bucket } => {
                 let prefix = req.query_param_lossy("prefix");
                 let delimiter = req.query_param_lossy("delimiter").filter(|d| !d.is_empty());
                 let key_marker = req.query_param_lossy("key-marker");
@@ -4171,18 +3937,6 @@ impl HttpFrontend {
         Ok(())
     }
 
-    fn enforce_bucket_region_for_operation(
-        &self,
-        storage_route_admission: &storage::StorageClusterRouteAdmission,
-        operation: &S3Operation,
-        auth: &AuthContext,
-    ) -> Result<(), ServerError> {
-        let Some(bucket) = operation.bucket_name() else {
-            return Ok(());
-        };
-        self.enforce_bucket_region(storage_route_admission, bucket, auth)
-    }
-
     fn enforce_bucket_region(
         &self,
         storage_route_admission: &storage::StorageClusterRouteAdmission,
@@ -4240,7 +3994,7 @@ impl HttpFrontend {
         self.enforce_bucket_region(storage_route_admission, &bucket, auth)
     }
 
-    /// Reject streaming requests that fell through `is_streaming_write` in serve.rs.
+    /// Reject streaming requests that fell through `route_streaming`.
     ///
     /// Valid streaming requests are handled by the streaming path in serve.rs.
     /// If a request with `x-amz-content-sha256: STREAMING-*` reaches the
@@ -4759,28 +4513,44 @@ impl HttpFrontend {
         }
     }
 
-    /// Prepare a streaming `PutObject`: authenticate and validate the request.
-    ///
-    /// Returns a context struct that the async streaming loop uses to drive
-    /// either the direct single-segment fast path or a promoted streaming
-    /// session once the body exceeds one internal segment.
+    /// Rebuild the wire head so test fixtures pass through listener selection
+    /// and parsing before preparation. Streaming bodies arrive separately.
+    #[cfg(test)]
+    fn streaming_route_for_test(
+        &self,
+        req: S3Request,
+    ) -> Result<router::StreamingRoute, ServerError> {
+        let (mut parts, ()) = http::Request::new(()).into_parts();
+        parts.method = req.method;
+        parts.uri = req.uri;
+        parts.headers = req.headers;
+        let intake = request::RequestIntake::new(
+            parts,
+            self.host_id.clone(),
+            EndpointKind::S3Only,
+            req.transport_security,
+            req.tls_version,
+            req.source_ip,
+            req.request_epoch_seconds,
+        );
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        router::route_streaming(intake, &HttpRequestAdmission::new(permit))
+            .map_err(router::StreamingEntryFailure::into_error)
+    }
+
     #[cfg(test)]
     fn prepare_streaming_put(
         &self,
         req: S3Request,
-        bucket: &str,
-        key: &str,
         uses_aws_chunked_transport: bool,
     ) -> Result<StreamingPutContext, ServerError> {
-        observability::trace_scope!(
-            TRACE_TARGET,
-            "HttpFrontend::prepare_streaming_put",
-            "bucket={:?} key={:?}",
-            bucket,
-            key
-        );
-        let request = ServiceRequest::direct(req, self.host_id.clone());
-        contracts::StreamingPutRequest::new(request, parse_bucket_name(bucket)?, key.to_string())
+        let router::StreamingRoute::PutObject(selected) = self.streaming_route_for_test(req)?
+        else {
+            panic!("streaming PUT fixture must target an ordinary PutObject");
+        };
+        StreamingPutRequest::new(selected)
             .prepare(self, uses_aws_chunked_transport)
             .map_err(contracts::Failure::into_error)
     }

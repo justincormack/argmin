@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::router::StreamingWriteOp;
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream as StdTcpStream};
     use std::panic::{self, AssertUnwindSafe};
@@ -1829,12 +1830,7 @@ Connection: close\r\n\r\n",
             ],
         );
         assert!(matches!(
-            frontend.prepare_streaming_put(
-                put_request,
-                "initial-mutation-put-bucket",
-                "key",
-                false,
-            ),
+            frontend.prepare_streaming_put(put_request, false),
             Err(error) if error.is_slow_down()
         ));
         assert!(frontend
@@ -4896,11 +4892,7 @@ Connection: close\r\n\r\n",
                 ("content-length", &content_length),
             ],
         );
-        let ctx = Arc::new(
-            frontend
-                .prepare_streaming_put(req, "mybucket", "mykey", false)
-                .unwrap(),
-        );
+        let ctx = Arc::new(frontend.prepare_streaming_put(req, false).unwrap());
         let session_id = frontend.start_streaming_put_session(&ctx).unwrap();
         let state = Arc::new(ServerState {
             pool: vec![Arc::clone(&frontend)],
@@ -4956,9 +4948,7 @@ Connection: close\r\n\r\n",
                 ("content-length", &content_length),
             ],
         );
-        let ctx = frontend
-            .prepare_streaming_put(req, "captured-stream-effect-deadline", "key", false)
-            .unwrap();
+        let ctx = frontend.prepare_streaming_put(req, false).unwrap();
         let session_id = frontend.start_streaming_put_session(&ctx).unwrap();
         frontend
             .streaming_append_segment(&ctx, &session_id, 0, body)
@@ -5104,11 +5094,7 @@ Connection: close\r\n\r\n",
                 ("content-length", &content_length),
             ],
         );
-        let ctx = Arc::new(
-            frontend
-                .prepare_streaming_put(req, "mybucket", "mykey", false)
-                .unwrap(),
-        );
+        let ctx = Arc::new(frontend.prepare_streaming_put(req, false).unwrap());
         let state = Arc::new(ServerState {
             pool: vec![Arc::clone(&frontend)],
             host_id: frontend.host_id.clone(),

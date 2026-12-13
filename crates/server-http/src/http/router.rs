@@ -3,309 +3,211 @@
 
 /// S3 operation routing from HTTP method + path + query.
 use crate::error::ServerError;
-use crate::http::request::{query_has_key, query_has_param};
+use crate::http::request::{query_has_key, query_has_param, S3Request, ServiceRequest};
 use storage::{BucketName, ObjectKey};
 
-/// Recognized S3 operations.
-#[derive(Debug, PartialEq, Eq)]
-pub enum S3Operation {
-    ListBuckets,
-    CreateBucket {
-        bucket: BucketName,
-    },
-    DeleteBucket {
-        bucket: BucketName,
-    },
-    HeadBucket {
-        bucket: BucketName,
-    },
-    GetBucketLocation {
-        bucket: BucketName,
-    },
-    ListObjectsV1 {
-        bucket: BucketName,
-    },
-    ListObjectsV2 {
-        bucket: BucketName,
-    },
-    PutObject {
-        bucket: BucketName,
-        key: String,
-    },
-    GetObject {
-        bucket: BucketName,
-        key: String,
-    },
-    DeleteObject {
-        bucket: BucketName,
-        key: String,
-    },
-    HeadObject {
-        bucket: BucketName,
-        key: String,
-    },
-    PostObject {
-        bucket: BucketName,
-    },
-    DeleteObjects {
-        bucket: BucketName,
-    },
-    ListObjectVersions {
-        bucket: BucketName,
-    },
-    PutBucketVersioning {
-        bucket: BucketName,
-    },
-    GetBucketVersioning {
-        bucket: BucketName,
-    },
-    PutBucketObjectLockConfiguration {
-        bucket: BucketName,
-    },
-    GetBucketObjectLockConfiguration {
-        bucket: BucketName,
-    },
-    PutBucketEncryption {
-        bucket: BucketName,
-    },
-    GetBucketEncryption {
-        bucket: BucketName,
-    },
-    DeleteBucketEncryption {
-        bucket: BucketName,
-    },
-    PutBucketCors {
-        bucket: BucketName,
-    },
-    GetBucketCors {
-        bucket: BucketName,
-    },
-    DeleteBucketCors {
-        bucket: BucketName,
-    },
-    PutBucketTagging {
-        bucket: BucketName,
-    },
-    GetBucketTagging {
-        bucket: BucketName,
-    },
-    DeleteBucketTagging {
-        bucket: BucketName,
-    },
-    PutBucketAbac {
-        bucket: BucketName,
-    },
-    GetBucketAbac {
-        bucket: BucketName,
-    },
-    PutBucketLifecycle {
-        bucket: BucketName,
-    },
-    GetBucketLifecycle {
-        bucket: BucketName,
-    },
-    DeleteBucketLifecycle {
-        bucket: BucketName,
-    },
-    PutObjectTagging {
-        bucket: BucketName,
-        key: String,
-    },
-    GetObjectTagging {
-        bucket: BucketName,
-        key: String,
-    },
-    DeleteObjectTagging {
-        bucket: BucketName,
-        key: String,
-    },
-    PutObjectRetention {
-        bucket: BucketName,
-        key: String,
-    },
-    GetObjectRetention {
-        bucket: BucketName,
-        key: String,
-    },
-    PutObjectLegalHold {
-        bucket: BucketName,
-        key: String,
-    },
-    GetObjectLegalHold {
-        bucket: BucketName,
-        key: String,
-    },
-    PutObjectAcl {
-        bucket: BucketName,
-        key: String,
-    },
-    GetObjectAcl {
-        bucket: BucketName,
-        key: String,
-    },
-    PutBucketPublicAccessBlock {
-        bucket: BucketName,
-    },
-    GetBucketPublicAccessBlock {
-        bucket: BucketName,
-    },
-    DeleteBucketPublicAccessBlock {
-        bucket: BucketName,
-    },
-    GetBucketAcl {
-        bucket: BucketName,
-    },
-    PutBucketAcl {
-        bucket: BucketName,
-    },
-    PutBucketOwnershipControls {
-        bucket: BucketName,
-    },
-    GetBucketOwnershipControls {
-        bucket: BucketName,
-    },
-    DeleteBucketOwnershipControls {
-        bucket: BucketName,
-    },
-    GetObjectAttributes {
-        bucket: BucketName,
-        key: String,
-    },
-    CreateMultipartUpload {
-        bucket: BucketName,
-        key: String,
-    },
-    UploadPart {
-        bucket: BucketName,
-        key: String,
-    },
-    CompleteMultipartUpload {
-        bucket: BucketName,
-        key: String,
-    },
-    AbortMultipartUpload {
-        bucket: BucketName,
-        key: String,
-    },
-    ListMultipartUploads {
-        bucket: BucketName,
-    },
-    ListParts {
-        bucket: BucketName,
-        key: String,
-    },
-    PutBucketPolicy {
-        bucket: BucketName,
-    },
-    GetBucketPolicy {
-        bucket: BucketName,
-    },
-    GetBucketPolicyStatus {
-        bucket: BucketName,
-    },
-    DeleteBucketPolicy {
-        bucket: BucketName,
-    },
-    OptionsRequest {
-        bucket: BucketName,
-        key: Option<String>,
-    },
+mod streaming;
+pub use streaming::StreamingPut;
+#[cfg(test)]
+pub(super) use streaming::StreamingWriteOp;
+pub(super) use streaming::{
+    is_streaming_write, route_streaming, StreamingEntryFailure, StreamingRoute,
+};
+
+/// Only the router can pair a selected operation with its originating request.
+pub(super) struct Routed<'a, Op> {
+    request: &'a ServiceRequest,
+    operation: Op,
 }
 
-impl S3Operation {
-    /// The object key for object-scoped operations. `None` for bucket-scoped
-    /// and account-scoped operations.
-    pub fn object_key(&self) -> Option<&str> {
-        match self {
-            Self::PutObject { key, .. }
-            | Self::GetObject { key, .. }
-            | Self::DeleteObject { key, .. }
-            | Self::HeadObject { key, .. }
-            | Self::GetObjectAcl { key, .. }
-            | Self::PutObjectAcl { key, .. }
-            | Self::GetObjectAttributes { key, .. }
-            | Self::GetObjectTagging { key, .. }
-            | Self::PutObjectTagging { key, .. }
-            | Self::DeleteObjectTagging { key, .. }
-            | Self::GetObjectRetention { key, .. }
-            | Self::PutObjectRetention { key, .. }
-            | Self::GetObjectLegalHold { key, .. }
-            | Self::PutObjectLegalHold { key, .. }
-            | Self::CreateMultipartUpload { key, .. }
-            | Self::UploadPart { key, .. }
-            | Self::CompleteMultipartUpload { key, .. }
-            | Self::AbortMultipartUpload { key, .. }
-            | Self::ListParts { key, .. } => Some(key),
-            Self::OptionsRequest { key, .. } => key.as_deref(),
-            _ => None,
-        }
+impl<'a, Op> Routed<'a, Op> {
+    pub(super) fn into_parts(self) -> (&'a ServiceRequest, Op) {
+        (self.request, self.operation)
+    }
+}
+
+pub(super) enum BufferedRoute<'a> {
+    Object(Routed<'a, BufferedObject>),
+    Legacy(Routed<'a, ServiceOperation<LegacyOperation<'a>>>),
+}
+
+pub(super) struct BufferedObject {
+    pub(super) method: ObjectMethod,
+    pub(super) bucket: BucketName,
+    pub(super) key: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ObjectMethod {
+    Put,
+    Get,
+}
+
+/// Header presence selects the copy path before parsing its value. Keep the
+/// source out of operation debug output, which is used in request tracing.
+pub(super) struct CopySourceHeader<'a>(&'a str);
+
+impl<'a> CopySourceHeader<'a> {
+    const NAME: &'static str = "x-amz-copy-source";
+
+    pub(super) fn present_in(headers: &http::HeaderMap) -> bool {
+        headers.contains_key(Self::NAME)
     }
 
-    pub fn bucket_name(&self) -> Option<&BucketName> {
-        match self {
-            Self::ListBuckets => None,
-            Self::CreateBucket { bucket }
-            | Self::DeleteBucket { bucket }
-            | Self::HeadBucket { bucket }
-            | Self::GetBucketLocation { bucket }
-            | Self::ListObjectsV1 { bucket }
-            | Self::ListObjectsV2 { bucket }
-            | Self::PostObject { bucket }
-            | Self::DeleteObjects { bucket }
-            | Self::ListObjectVersions { bucket }
-            | Self::PutBucketVersioning { bucket }
-            | Self::GetBucketVersioning { bucket }
-            | Self::PutBucketObjectLockConfiguration { bucket }
-            | Self::GetBucketObjectLockConfiguration { bucket }
-            | Self::PutBucketEncryption { bucket }
-            | Self::GetBucketEncryption { bucket }
-            | Self::DeleteBucketEncryption { bucket }
-            | Self::PutBucketCors { bucket }
-            | Self::GetBucketCors { bucket }
-            | Self::DeleteBucketCors { bucket }
-            | Self::PutBucketTagging { bucket }
-            | Self::GetBucketTagging { bucket }
-            | Self::DeleteBucketTagging { bucket }
-            | Self::PutBucketAbac { bucket }
-            | Self::GetBucketAbac { bucket }
-            | Self::PutBucketLifecycle { bucket }
-            | Self::GetBucketLifecycle { bucket }
-            | Self::DeleteBucketLifecycle { bucket }
-            | Self::PutBucketPublicAccessBlock { bucket }
-            | Self::GetBucketPublicAccessBlock { bucket }
-            | Self::DeleteBucketPublicAccessBlock { bucket }
-            | Self::GetBucketAcl { bucket }
-            | Self::PutBucketAcl { bucket }
-            | Self::PutBucketOwnershipControls { bucket }
-            | Self::GetBucketOwnershipControls { bucket }
-            | Self::DeleteBucketOwnershipControls { bucket }
-            | Self::ListMultipartUploads { bucket }
-            | Self::PutBucketPolicy { bucket }
-            | Self::GetBucketPolicy { bucket }
-            | Self::GetBucketPolicyStatus { bucket }
-            | Self::DeleteBucketPolicy { bucket }
-            | Self::OptionsRequest { bucket, .. } => Some(bucket),
-            Self::PutObject { bucket, .. }
-            | Self::GetObject { bucket, .. }
-            | Self::DeleteObject { bucket, .. }
-            | Self::HeadObject { bucket, .. }
-            | Self::PutObjectTagging { bucket, .. }
-            | Self::GetObjectTagging { bucket, .. }
-            | Self::DeleteObjectTagging { bucket, .. }
-            | Self::PutObjectRetention { bucket, .. }
-            | Self::GetObjectRetention { bucket, .. }
-            | Self::PutObjectLegalHold { bucket, .. }
-            | Self::GetObjectLegalHold { bucket, .. }
-            | Self::PutObjectAcl { bucket, .. }
-            | Self::GetObjectAcl { bucket, .. }
-            | Self::GetObjectAttributes { bucket, .. }
-            | Self::CreateMultipartUpload { bucket, .. }
-            | Self::UploadPart { bucket, .. }
-            | Self::CompleteMultipartUpload { bucket, .. }
-            | Self::AbortMultipartUpload { bucket, .. }
-            | Self::ListParts { bucket, .. } => Some(bucket),
-        }
+    pub(super) fn find(request: &'a S3Request) -> Option<Self> {
+        request.header(Self::NAME).map(Self)
     }
+
+    pub(super) fn value(self) -> &'a str {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for CopySourceHeader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CopySourceHeader")
+    }
+}
+
+// Keep one declaration of the shared routes. Moving an operation out of these
+// groups removes its variant from the legacy dispatcher at compile time.
+macro_rules! s3_routes {
+    (bucket: [$($bucket:ident,)*], object: [$($object:ident,)*]) => {
+        /// Recognized S3 operations before header discrimination.
+        #[derive(Debug, PartialEq, Eq)]
+        pub enum S3Operation {
+            ListBuckets,
+            PutObject { bucket: BucketName, key: String },
+            GetObject { bucket: BucketName, key: String },
+            $( $bucket { bucket: BucketName }, )*
+            $( $object { bucket: BucketName, key: String }, )*
+            OptionsRequest { bucket: BucketName, key: Option<String> },
+        }
+
+        #[derive(Debug)]
+        pub(super) enum LegacyOperation<'a> {
+            ListBuckets,
+            CopyObject { bucket: BucketName, key: String, source: CopySourceHeader<'a> },
+            $( $bucket { bucket: BucketName }, )*
+            $( $object { bucket: BucketName, key: String }, )*
+            OptionsRequest { bucket: BucketName, key: Option<String> },
+        }
+
+        impl S3Operation {
+            route_accessors!([$($bucket,)*], [PutObject, GetObject, $($object,)*]);
+
+            fn into_buffered(self, request: &ServiceRequest) -> BufferedRoute<'_> {
+                use LegacyOperation as Legacy;
+                let object = |method, bucket, key| BufferedRoute::Object(Routed {
+                    request,
+                    operation: BufferedObject { method, bucket, key },
+                });
+                let operation = match self {
+                    Self::PutObject { bucket, key } => match CopySourceHeader::find(request.request()) {
+                        Some(source) => Legacy::CopyObject { bucket, key, source },
+                        None => return object(ObjectMethod::Put, bucket, key),
+                    },
+                    Self::GetObject { bucket, key } => return object(ObjectMethod::Get, bucket, key),
+                    Self::ListBuckets => Legacy::ListBuckets,
+                    $( Self::$bucket { bucket } => Legacy::$bucket { bucket }, )*
+                    $( Self::$object { bucket, key } => Legacy::$object { bucket, key }, )*
+                    Self::OptionsRequest { bucket, key } => Legacy::OptionsRequest { bucket, key },
+                };
+                BufferedRoute::Legacy(Routed { request, operation: ServiceOperation::S3(operation) })
+            }
+        }
+
+        impl LegacyOperation<'_> {
+            route_accessors!([$($bucket,)*], [CopyObject, $($object,)*]);
+        }
+    };
+}
+
+macro_rules! route_accessors {
+    ([$($bucket:ident,)*], [$($object:ident,)*]) => {
+        #[must_use]
+        pub fn object_key(&self) -> Option<&str> {
+            match self {
+                $(Self::$object { key, .. } => Some(key),)*
+                Self::OptionsRequest { key, .. } => key.as_deref(),
+                Self::ListBuckets $(| Self::$bucket { .. })* => None,
+            }
+        }
+
+        #[must_use]
+        pub fn bucket_name(&self) -> Option<&BucketName> {
+            match self {
+                Self::ListBuckets => None,
+                $(Self::$bucket { bucket } => Some(bucket),)*
+                $(Self::$object { bucket, .. } => Some(bucket),)*
+                Self::OptionsRequest { bucket, .. } => Some(bucket),
+            }
+        }
+    };
+}
+
+s3_routes! {
+    bucket: [
+        CreateBucket,
+        DeleteBucket,
+        HeadBucket,
+        GetBucketLocation,
+        ListObjectsV1,
+        ListObjectsV2,
+        PostObject,
+        DeleteObjects,
+        ListObjectVersions,
+        PutBucketVersioning,
+        GetBucketVersioning,
+        PutBucketObjectLockConfiguration,
+        GetBucketObjectLockConfiguration,
+        PutBucketEncryption,
+        GetBucketEncryption,
+        DeleteBucketEncryption,
+        PutBucketCors,
+        GetBucketCors,
+        DeleteBucketCors,
+        PutBucketTagging,
+        GetBucketTagging,
+        DeleteBucketTagging,
+        PutBucketAbac,
+        GetBucketAbac,
+        PutBucketLifecycle,
+        GetBucketLifecycle,
+        DeleteBucketLifecycle,
+        PutBucketPublicAccessBlock,
+        GetBucketPublicAccessBlock,
+        DeleteBucketPublicAccessBlock,
+        GetBucketAcl,
+        PutBucketAcl,
+        PutBucketOwnershipControls,
+        GetBucketOwnershipControls,
+        DeleteBucketOwnershipControls,
+        ListMultipartUploads,
+        PutBucketPolicy,
+        GetBucketPolicy,
+        GetBucketPolicyStatus,
+        DeleteBucketPolicy,
+    ],
+    object: [
+        DeleteObject,
+        HeadObject,
+        PutObjectTagging,
+        GetObjectTagging,
+        DeleteObjectTagging,
+        PutObjectRetention,
+        GetObjectRetention,
+        PutObjectLegalHold,
+        GetObjectLegalHold,
+        PutObjectAcl,
+        GetObjectAcl,
+        GetObjectAttributes,
+        CreateMultipartUpload,
+        UploadPart,
+        CompleteMultipartUpload,
+        AbortMultipartUpload,
+        ListParts,
+    ]
 }
 
 /// Trusted local endpoint configuration. This value is selected by the
@@ -376,12 +278,12 @@ pub(crate) enum ServiceRouteError {
 
 /// Service-level operation selected before authentication.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ServiceOperation {
-    S3(S3Operation),
+pub enum ServiceOperation<S3 = S3Operation> {
+    S3(S3),
     S3Control(S3ControlOperation),
 }
 
-impl ServiceOperation {
+impl<S3> ServiceOperation<S3> {
     #[must_use]
     pub(crate) const fn service_kind(&self) -> ServiceKind {
         match self {
@@ -391,7 +293,7 @@ impl ServiceOperation {
     }
 
     #[must_use]
-    pub const fn s3(&self) -> Option<&S3Operation> {
+    pub const fn s3(&self) -> Option<&S3> {
         match self {
             Self::S3(operation) => Some(operation),
             Self::S3Control(_) => None,
@@ -511,6 +413,25 @@ fn route_s3_control(method: &str, path: &str) -> Result<S3ControlOperation, S3Co
             method: method.to_string(),
         }),
     }
+}
+
+pub(super) fn route_buffered(
+    request: &ServiceRequest,
+) -> Result<BufferedRoute<'_>, ServiceRouteError> {
+    let req = request.request();
+    let operation = route_service(
+        request.endpoint(),
+        req.method.as_str(),
+        req.path(),
+        req.query_string(),
+    )?;
+    Ok(match operation {
+        ServiceOperation::S3(s3) => s3.into_buffered(request),
+        ServiceOperation::S3Control(control) => BufferedRoute::Legacy(Routed {
+            request,
+            operation: ServiceOperation::S3Control(control),
+        }),
+    })
 }
 
 /// Route a request using only trusted listener configuration and its request

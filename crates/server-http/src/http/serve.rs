@@ -26,13 +26,13 @@ use tokio_rustls::TlsAcceptor;
 #[cfg(any(test, feature = "local-debug-endpoints"))]
 use super::request::percent_decode_strict;
 use super::request::{
-    parse_upload_part_query_raw, RequestIntake, S3Request, ServiceRequest, TlsProtocolVersion,
-    TransportSecurity, MAX_BUFFERED_CONTROL_BODY_SIZE,
+    RequestIntake, S3Request, ServiceRequest, TlsProtocolVersion, TransportSecurity,
+    MAX_BUFFERED_CONTROL_BODY_SIZE,
 };
 use super::response::{S3Response, WireResponseIds};
 use super::router::{
-    route, route_service, EndpointKind, S3ControlOperation, S3Operation, ServiceOperation,
-    ServiceRouteError,
+    is_streaming_write, route, route_service, route_streaming, EndpointKind, S3ControlOperation,
+    S3Operation, ServiceOperation, StreamingEntryFailure, StreamingRoute,
 };
 use super::{s3_response_to_hyper, DispatchedResponse};
 use super::{HttpFrontend, HttpRequestAdmission, S3HyperBody};
@@ -133,7 +133,6 @@ impl TrailingChecksumHasher {
     }
 }
 
-/// Identifies which streaming write operation a request maps to.
 /// Whether the request body uses aws-chunked encoding.
 #[derive(Debug, PartialEq, Clone)]
 pub(super) enum ChunkedMode {
@@ -174,21 +173,6 @@ impl ChunkedMode {
             | ChunkedMode::UnsignedTrailer { expected_len } => Some(*expected_len),
         }
     }
-}
-
-/// Identifies which streaming write operation a request maps to.
-#[derive(Debug, PartialEq)]
-enum StreamingWriteOp {
-    PutObject {
-        bucket: BucketName,
-        key: String,
-    },
-    UploadPart {
-        bucket: BucketName,
-        key: String,
-        upload_id: String,
-        part_number: String,
-    },
 }
 
 /// Tunable timeouts for the HTTP serve layer.
@@ -890,6 +874,7 @@ async fn handle(
         source_ip,
         storage::clock::current_time_millis() / 1_000,
     );
+    #[cfg(any(test, feature = "local-debug-endpoints", feature = "deep-tracing"))]
     let parts = intake.parts();
     let response_trace = intake.context().clone();
     let trace = &response_trace.context;
@@ -997,10 +982,10 @@ async fn handle(
     let request_admission = HttpRequestAdmission::new(req_permit);
 
     // Check if this request should use the streaming write path.
-    let streaming_op = match is_streaming_write_for_endpoint(state.endpoint_kind, parts) {
-        Ok(op) => op,
+    let intake = match route_streaming(intake, &request_admission) {
+        Ok(StreamingRoute::Buffered(intake)) => intake,
         Err(failure) => {
-            // Routing has rejected a request whose body has not been
+            // Intake has rejected a request whose body has not been
             // consumed. The connection cannot be reused safely: a client may
             // still be sending the declared body. Keep the unread Incoming
             // alive until Hyper has delivered the response body; dropping it
@@ -1014,6 +999,11 @@ async fn handle(
                         Some(request_admission.clone()),
                         &response_trace,
                     ),
+                    StreamingEntryFailure::Parsing(err) => super::contracts::parsing_rejected(
+                        err,
+                        Some(request_admission.clone()),
+                        &response_trace,
+                    ),
                     StreamingEntryFailure::Legacy(err) => DispatchedResponse::legacy(
                         S3Response::error_with_ids(&err, "", wire_ids),
                         &response_trace,
@@ -1023,115 +1013,93 @@ async fn handle(
                 Some(request_admission),
             ));
         }
-    };
-    if let Some(op) = streaming_op {
-        let scoped_put = matches!(&op, StreamingWriteOp::PutObject { .. });
-        let s3req = match intake.parse(Bytes::new(), request_admission.clone()) {
-            Ok(req) => req,
-            Err(err) => {
-                return Ok(response_to_hyper_with_request_body(
-                    &state,
-                    if scoped_put {
-                        super::contracts::parsing_rejected(
-                            err,
-                            Some(request_admission.clone()),
-                            &response_trace,
-                        )
-                    } else {
+        Ok(StreamingRoute::PutObject(selected)) => {
+            let bucket = selected.bucket().clone();
+            let put = super::StreamingPutRequest::new(selected);
+            let origin = put.request().header("origin").map(str::to_string);
+            let chunked = match parse_chunked_mode(put.request()) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    return Ok(response_to_hyper_with_request_body(
+                        &state,
+                        super::contracts::validation_error(put.contract(), err),
+                        body,
+                        Some(request_admission),
+                    ))
+                }
+            };
+            let mut resp = handle_streaming_put(Arc::clone(&state), put, &mut body, chunked).await;
+            append_actual_cors_headers(
+                &state,
+                &mut resp,
+                &bucket,
+                origin.as_deref(),
+                method,
+                &request_admission,
+            )
+            .await;
+            return Ok(response_to_hyper_with_request_body(
+                &state,
+                resp,
+                body,
+                Some(request_admission),
+            ));
+        }
+        Ok(StreamingRoute::UploadPart {
+            request: s3req,
+            bucket,
+            key,
+            upload_id,
+            part_number,
+        }) => {
+            let origin = s3req.request().header("origin").map(str::to_string);
+            let chunked = match parse_chunked_mode(s3req.request()) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    return Ok(response_to_hyper_with_request_body(
+                        &state,
                         DispatchedResponse::legacy(
-                            S3Response::error_with_ids(&err, "", wire_ids),
-                            &response_trace,
-                        )
-                    },
-                    body,
-                    Some(request_admission),
-                ))
-            }
-        };
-        let origin = s3req.request().header("origin").map(str::to_string);
-        let method = s3req.request().method.as_str().to_string();
-        let chunked = parse_chunked_mode(s3req.request());
-        let resp = match op {
-            StreamingWriteOp::PutObject { bucket, key } => {
-                let put = super::contracts::StreamingPutRequest::new(s3req, bucket.clone(), key);
-                let chunked = match chunked {
-                    Ok(mode) => mode,
-                    Err(err) => {
-                        return Ok(response_to_hyper_with_request_body(
-                            &state,
-                            super::contracts::validation_error(put.contract(), err),
-                            body,
-                            Some(request_admission),
-                        ))
-                    }
-                };
-                let mut resp =
-                    handle_streaming_put(Arc::clone(&state), put, &mut body, chunked).await;
-                append_actual_cors_headers(
-                    &state,
-                    &mut resp,
-                    &bucket,
-                    origin.as_deref(),
-                    &method,
-                    &request_admission,
+                            error_response(&err, &s3req.context().wire_ids),
+                            s3req.context(),
+                        ),
+                        body,
+                        Some(request_admission),
+                    ))
+                }
+            };
+            let context = s3req.context().clone();
+            let mut resp = DispatchedResponse::legacy(
+                handle_streaming_part(
+                    Arc::clone(&state),
+                    s3req,
+                    &mut body,
+                    bucket.clone(),
+                    key,
+                    upload_id,
+                    part_number,
+                    chunked,
                 )
-                .await;
-                resp
-            }
-            StreamingWriteOp::UploadPart {
-                bucket,
-                key,
-                upload_id,
-                part_number,
-            } => {
-                let chunked = match chunked {
-                    Ok(mode) => mode,
-                    Err(err) => {
-                        return Ok(response_to_hyper_with_request_body(
-                            &state,
-                            DispatchedResponse::legacy(
-                                error_response(&err, &s3req.context().wire_ids),
-                                s3req.context(),
-                            ),
-                            body,
-                            Some(request_admission),
-                        ))
-                    }
-                };
-                let context = s3req.context().clone();
-                let mut resp = DispatchedResponse::legacy(
-                    handle_streaming_part(
-                        Arc::clone(&state),
-                        s3req,
-                        &mut body,
-                        bucket.clone(),
-                        key,
-                        upload_id,
-                        part_number,
-                        chunked,
-                    )
-                    .await,
-                    &context,
-                );
-                append_actual_cors_headers(
-                    &state,
-                    &mut resp,
-                    &bucket,
-                    origin.as_deref(),
-                    &method,
-                    &request_admission,
-                )
-                .await;
-                resp
-            }
-        };
-        return Ok(response_to_hyper_with_request_body(
-            &state,
-            resp,
-            body,
-            Some(request_admission),
-        ));
-    }
+                .await,
+                &context,
+            );
+            append_actual_cors_headers(
+                &state,
+                &mut resp,
+                &bucket,
+                origin.as_deref(),
+                method,
+                &request_admission,
+            )
+            .await;
+            return Ok(response_to_hyper_with_request_body(
+                &state,
+                resp,
+                body,
+                Some(request_admission),
+            ));
+        }
+    };
+    let parts = intake.parts();
 
     if state.endpoint_kind != EndpointKind::StsOnly {
         if let Some(bucket) = post_object_bucket(parts) {
@@ -1790,81 +1758,6 @@ async fn append_actual_cors_headers(
     .unwrap_or_default();
 
     resp.add_cors(headers);
-}
-
-/// Check if a PUT request should use the streaming write path.
-///
-/// Returns a `StreamingWriteOp` target for `PutObject` and `UploadPart`
-/// requests that are not `CopyObject` (no `x-amz-copy-source` header).
-///
-fn is_streaming_write(
-    parts: &http::request::Parts,
-) -> Result<Option<StreamingWriteOp>, ServerError> {
-    is_streaming_write_for_endpoint(EndpointKind::S3Only, parts).map_err(|failure| match failure {
-        StreamingEntryFailure::Protocol(error) | StreamingEntryFailure::Legacy(error) => error,
-    })
-}
-
-// Provenance comes from the actual router, not a method/path operation guess.
-// UploadPart preparation errors remain in the unrelated legacy channel.
-enum StreamingEntryFailure {
-    Protocol(ServerError),
-    Legacy(ServerError),
-}
-
-fn is_streaming_write_for_endpoint(
-    endpoint_kind: EndpointKind,
-    parts: &http::request::Parts,
-) -> Result<Option<StreamingWriteOp>, StreamingEntryFailure> {
-    if endpoint_kind == EndpointKind::StsOnly {
-        return Ok(None);
-    }
-    if parts.method != http::Method::PUT {
-        return Ok(None);
-    }
-
-    let path = parts.uri.path();
-    let query = parts.uri.query().unwrap_or("");
-    let method = parts.method.as_str();
-
-    let op = match route_service(endpoint_kind, method, path, query) {
-        Ok(ServiceOperation::S3(op)) => op,
-        Ok(ServiceOperation::S3Control(_)) | Err(ServiceRouteError::S3Control(_)) => {
-            return Ok(None);
-        }
-        Err(ServiceRouteError::S3(
-            err @ (ServerError::PutMultipartUploadMethodNotAllowed
-            | ServerError::KeyTooLongError { .. }),
-        )) => {
-            return Err(StreamingEntryFailure::Protocol(err));
-        }
-        Err(ServiceRouteError::S3(_)) => return Ok(None),
-    };
-
-    // Check headers via hyper types (not yet parsed into S3Request). Do this
-    // after routing so request-shape errors known from the URI can be returned
-    // without collecting a CopyObject/UploadPartCopy body.
-    let has_copy_source = parts.headers.contains_key("x-amz-copy-source");
-    if has_copy_source {
-        return Ok(None);
-    }
-    match op {
-        S3Operation::PutObject { bucket, key } => {
-            Ok(Some(StreamingWriteOp::PutObject { bucket, key }))
-        }
-        S3Operation::UploadPart { bucket, key } => {
-            let (upload_id, part_number) =
-                parse_upload_part_query_raw(query, ServerError::UploadPartMissingUploadId)
-                    .map_err(StreamingEntryFailure::Legacy)?;
-            Ok(Some(StreamingWriteOp::UploadPart {
-                bucket,
-                key,
-                upload_id,
-                part_number,
-            }))
-        }
-        _ => Ok(None),
-    }
 }
 
 fn is_scoped_buffered_get(endpoint: EndpointKind, parts: &http::request::Parts) -> bool {
@@ -3236,7 +3129,7 @@ async fn presigned_streaming_body_error(
 #[allow(clippy::too_many_arguments)]
 async fn handle_streaming_put(
     state: Arc<ServerState>,
-    put: super::contracts::StreamingPutRequest,
+    put: super::StreamingPutRequest,
     body: &mut TrackedIncoming,
     chunked: ChunkedMode,
 ) -> DispatchedResponse {

@@ -2,15 +2,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::http::router::{BufferedObject, Routed};
 use crate::http::*;
 
-pub(super) fn handle(
+pub(in crate::http) fn handle(
     frontend: &HttpFrontend,
-    req: &S3Request,
-    operation: S3Operation,
-    contract: Arc<Contract>,
+    routed: Routed<'_, BufferedObject>,
 ) -> DispatchedResponse {
-    let bucket = operation.bucket_name().expect("selected object operation");
+    let (request, object) = routed.into_parts();
+    let BufferedObject {
+        method,
+        ref bucket,
+        ref key,
+    } = object;
+    let req = request.request();
+    let contract = match method {
+        ObjectMethod::Put => Contract::put(request, bucket, key, BodyMode::Buffered),
+        ObjectMethod::Get => Contract::get(request, bucket, key),
+    };
+    if let Some(receipt) = request.receipt() {
+        receipt.selected(&contract);
+    }
+    #[cfg(test)]
+    testing::before_request_worker(
+        &frontend.host_id,
+        testing::RequestWorkerPoint::BufferedDispatch,
+    );
     let auth = match frontend.authenticate_for_service(req, Some(bucket.as_str()), ServiceKind::S3)
     {
         Ok(auth) => auth,
@@ -37,7 +54,7 @@ pub(super) fn handle(
         Err(error) => return contract.authority(Stage::Admission).failure(error).render(),
     };
     let result = frontend
-        .enforce_bucket_region_for_operation(&admission, &operation, &auth)
+        .enforce_bucket_region(&admission, bucket, &auth)
         .map_err(|error| contract.authority(Stage::Admission).failure(error))
         .and_then(|()| {
             frontend
@@ -45,14 +62,9 @@ pub(super) fn handle(
                 .map_err(|error| contract.authority(Stage::Validation).failure(error))
         })
         .and_then(|()| {
-            let result = match &operation {
-                S3Operation::PutObject { bucket, key } => {
-                    put(frontend, req, &auth, &admission, bucket, key, &contract)
-                }
-                S3Operation::GetObject { bucket, key } => {
-                    get(frontend, req, &auth, &admission, bucket, key, &contract)
-                }
-                _ => unreachable!("dispatcher selected an unsupported contract"),
+            let result = match method {
+                ObjectMethod::Put => put(frontend, req, &auth, &admission, bucket, key, &contract),
+                ObjectMethod::Get => get(frontend, req, &auth, &admission, bucket, key, &contract),
             };
             result.map_err(|error| match error {
                 DispatchFailure::Validation(error) => {
@@ -196,6 +208,15 @@ fn get(
             .into());
         }
         let part_number = request::parse_part_number(part.as_ref())?;
+        #[cfg(feature = "deep-tracing")]
+        let _ = observability::event_in_context(
+            contract.trace(),
+            TRACE_TARGET,
+            "get_object_part_request",
+            Some(format_args!(
+                "bucket={bucket:?} key={key:?} version_id={version_id:?} part_number={part_number}"
+            )),
+        );
         let result = frontend
             .coordinator
             .get_object_part_on_admitted_route(
@@ -209,10 +230,25 @@ fn get(
             )
             .map_err(DispatchFailure::Execution)?;
         S3Response::get_object_part(result)
-    } else if let Some(range) = req
-        .header("range")
-        .and_then(|raw| crate::range::ByteRange::parse(raw).ok())
-    {
+    } else if let Some(range) = req.header("range").and_then(|raw| {
+        let parsed = crate::range::ByteRange::parse(raw).ok();
+        #[cfg(feature = "deep-tracing")]
+        let _ = match &parsed {
+            Some(range) => observability::event_in_context(
+                contract.trace(), TRACE_TARGET, "get_object_range_request",
+                Some(format_args!(
+                    "bucket={bucket:?} key={key:?} version_id={version_id:?} raw_range={raw:?} parsed_range={range}"
+                )),
+            ),
+            None => observability::event_in_context(
+                contract.trace(), TRACE_TARGET, "get_object_range_ignored",
+                Some(format_args!(
+                    "bucket={bucket:?} key={key:?} version_id={version_id:?} raw_range={raw:?} reason=invalid_header"
+                )),
+            ),
+        };
+        parsed
+    }) {
         let result = frontend
             .coordinator
             .get_object_range_on_admitted_route(

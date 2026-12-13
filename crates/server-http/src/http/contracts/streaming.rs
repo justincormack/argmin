@@ -6,15 +6,15 @@ use crate::http::*;
 
 pub(super) fn prepare(
     frontend: &HttpFrontend,
-    req: &S3Request,
-    bucket: &str,
-    key: &str,
+    put: StreamingPutRequest,
     uses_aws_chunked_transport: bool,
-    contract: Arc<Contract>,
 ) -> Result<StreamingPutContext, Failure> {
+    let StreamingPutRequest { selected, contract } = put;
+    let req = selected.request().request();
+    let bucket = selected.bucket();
     let auth = (|| {
         HttpFrontend::require_content_sha256_for_sigv4_header_auth(req)?;
-        frontend.authenticate_with_payload_check(req, false, Some(bucket))
+        frontend.authenticate_with_payload_check(req, false, Some(bucket.as_str()))
     })()
     .map_err(|error| contract.authority(Stage::Authentication).failure(error))?;
     let storage_route_admission = frontend
@@ -22,7 +22,7 @@ pub(super) fn prepare(
         .admit_storage_route_for_request()
         .map_err(|error| contract.authority(Stage::Admission).failure(error))?;
     frontend
-        .enforce_bucket_region_raw(&storage_route_admission, bucket, &auth)
+        .enforce_bucket_region(&storage_route_admission, bucket, &auth)
         .map_err(|error| contract.authority(Stage::Admission).failure(error))?;
 
     let validated = (|| {
@@ -57,17 +57,15 @@ pub(super) fn prepare(
         if req.header("x-amz-acl").is_some() && acl_grants.is_some() {
             return Err(ServerError::InvalidArgument { reason: "x-amz-acl cannot be combined with x-amz-grant-* headers".to_string() });
         }
-        let bucket = parse_bucket_name(bucket)?;
-        let key = parse_object_key(key)?;
+        let key = parse_object_key(selected.key())?;
         let requester = frontend.requester_from_auth(&auth, req)?;
         let acl = put_object_write_acl_from_components(req.header("x-amz-acl"), acl_grants.as_ref());
         let response_headers = checksum_headers().filter_map(|(_, header)| req.header(header)
             .map(|value| (header.to_string(), value.to_string()))).collect();
-        Ok((bucket, key, requester, acl, object_lock, inline_tags,
+        Ok((key, requester, acl, object_lock, inline_tags,
             managed_encryption, metadata_blob, system_metadata, cond, content_md5, response_headers, sse_customer))
     })().map_err(|error| contract.authority(Stage::Validation).failure(error))?;
     let (
-        bucket,
         key,
         requester,
         acl,
@@ -109,7 +107,7 @@ pub(super) fn prepare(
     .map_err(|error| contract.authority(Stage::Validation).failure(error))?;
     let stream_cleanup = frontend
         .coordinator
-        .retained_stream_upload_cleanup(&storage_route_admission, &bucket, &key)
+        .retained_stream_upload_cleanup(&storage_route_admission, bucket, &key)
         .map_err(|error| contract.authority(Stage::Execution).failure(error))?;
     #[cfg(test)]
     super::testing::before_preparation(&frontend.host_id);
@@ -143,7 +141,7 @@ pub(super) fn prepare(
         contract,
         storage_route_admission,
         stream_cleanup,
-        bucket,
+        bucket: bucket.clone(),
         key,
         metadata_blob,
         system_metadata,

@@ -50,6 +50,10 @@ impl RequestIntake {
         }
     }
 
+    pub(in crate::http) fn endpoint(&self) -> EndpointKind {
+        self.endpoint
+    }
+
     pub(in crate::http) fn parts(&self) -> &http::request::Parts {
         &self.parts
     }

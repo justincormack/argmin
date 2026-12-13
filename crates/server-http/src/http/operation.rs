@@ -7,7 +7,7 @@
 //! uploads. This module classifies identities only; it does not yet enforce
 //! error contracts or establish validation precedence.
 
-use super::router::S3Operation;
+use super::router::{CopySourceHeader, S3Operation};
 
 /// An S3 request surface after route and header discrimination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,12 +84,12 @@ macro_rules! smithy_operations {
                 use SmithyOperationKind as S;
                 match self {
                     $(Self::$route { .. } => Smithy(S::$smithy),)+
-                    Self::PutObject { .. } => Smithy(if headers.contains_key("x-amz-copy-source") {
+                    Self::PutObject { .. } => Smithy(if CopySourceHeader::present_in(headers) {
                         S::CopyObject
                     } else {
                         S::PutObject
                     }),
-                    Self::UploadPart { .. } => Smithy(if headers.contains_key("x-amz-copy-source") {
+                    Self::UploadPart { .. } => Smithy(if CopySourceHeader::present_in(headers) {
                         S::UploadPartCopy
                     } else {
                         S::UploadPart
