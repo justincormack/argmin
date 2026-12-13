@@ -9,7 +9,7 @@
 ///
 /// Each test sends a raw HTTP request with a deliberately broken XML body
 /// and asserts the expected error response.
-use ring::hmac;
+use aws_lc_rs::hmac;
 use s3_tests::{shape::expected_error, unique_bucket, CTX};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,7 +55,7 @@ fn assert_complete_multipart_error_status(status: u16, expected_status: u16, bod
 // ── SigV4 signing ──────────────────────────────────────────────────────
 
 fn sha256_hex(data: &[u8]) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 

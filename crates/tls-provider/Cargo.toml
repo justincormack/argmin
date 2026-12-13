@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["ring"]
-ring = ["rustls/ring"]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["rustls/aws_lc_rs"]
 openssl = ["dep:rustls-openssl"]
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-openssl = { version = "0.4.2", default-features = false, features = ["tls12"], optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
+rustls-openssl = { version = "0.4.2", default-features = false, features = ["tls12", "prefer-post-quantum"], optional = true }

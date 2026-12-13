@@ -201,7 +201,7 @@ distributed operations use its scoped interfaces without raw implementation acce
   stale path-based checks that silently scan the wrong crate.
 - [ ] Verify default-feature and all-feature builds separately. Forward crypto
   provider selection without accidentally linking both providers, and retain
-  the documented ring/OpenSSL build and test paths.
+  the documented AWS-LC/OpenSSL build and test paths.
 - [ ] Update crate documentation, the format ledger, invariant guides, and test
   commands to use the new owners. Keep historical completed plans historical.
 

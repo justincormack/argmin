@@ -12,8 +12,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aws_lc_rs::hmac;
 use aws_smithy_types::{date_time::Format as DateTimeFormat, DateTime};
-use ring::hmac;
 use s3_tests::{
     build_test_agent, post_object_raw_to_test_endpoint_with_headers,
     presign_url_for_service_with_credentials,

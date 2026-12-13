@@ -44,17 +44,17 @@ pub fn sha256<const N: usize>(
         }
     }
 
-    #[cfg(all(feature = "ring", not(feature = "openssl")))]
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
     {
         struct OutputLength(usize);
 
-        impl ring::hkdf::KeyType for OutputLength {
+        impl aws_lc_rs::hkdf::KeyType for OutputLength {
             fn len(&self) -> usize {
                 self.0
             }
         }
 
-        let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt);
+        let salt = aws_lc_rs::hkdf::Salt::new(aws_lc_rs::hkdf::HKDF_SHA256, salt);
         let pseudorandom_key = salt.extract(input_key_material);
         let info = [info];
         pseudorandom_key
@@ -105,24 +105,24 @@ pub fn expand_sha512<const N: usize>(
         }
     }
 
-    #[cfg(all(feature = "ring", not(feature = "openssl")))]
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
     {
-        struct OutputLength(usize);
-
-        impl ring::hkdf::KeyType for OutputLength {
-            fn len(&self) -> usize {
-                self.0
+        // AWS-LC's HKDF Prk constructor panics above 64 bytes. Preserve the
+        // existing arbitrary-key-length API using RFC 5869 section 2.3:
+        // T(i) = HMAC(PRK, T(i-1) || info || i), with T(0) empty.
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA512, pseudorandom_key);
+        let mut previous: Option<aws_lc_rs::hmac::Tag> = None;
+        for (counter, chunk) in (1_u8..=255).zip(result.chunks_mut(SHA512_LEN)) {
+            let mut context = aws_lc_rs::hmac::Context::with_key(&key);
+            if let Some(tag) = previous.as_ref() {
+                context.update(tag.as_ref());
             }
+            context.update(info);
+            context.update(&[counter]);
+            let tag = context.sign();
+            chunk.copy_from_slice(&tag.as_ref()[..chunk.len()]);
+            previous = Some(tag);
         }
-
-        let pseudorandom_key =
-            ring::hkdf::Prk::new_less_safe(ring::hkdf::HKDF_SHA512, pseudorandom_key);
-        let info = [info];
-        pseudorandom_key
-            .expand(&info, OutputLength(N))
-            .map_err(|_| CryptoError)?
-            .fill(&mut result)
-            .map_err(|_| CryptoError)?;
     }
     Ok(result)
 }
@@ -166,5 +166,82 @@ mod tests {
                 0x76, 0x08, 0x93, 0x81, 0x3d, 0x94, 0xf9, 0x3f, 0x96, 0x6a, 0xf1, 0xc2, 0x45, 0xf9,
             ]
         );
+    }
+
+    #[test]
+    fn sha512_expand_key_length_boundaries() {
+        // Independent Python hashlib/hmac RFC 5869 expansion, pinned by
+        // SHA-256 to keep the multi-block vectors compact. Exercise AWS-LC's
+        // 64-byte Prk limit and SHA-512 HMAC's 128-byte key block boundary.
+        for (length, expected) in [
+            (
+                0,
+                "82ed3e82967b77fa5c4793df4373f32083a9c9051159b22da184ac7104175f8e",
+            ),
+            (
+                32,
+                "e850628ff73c67d4a22a1ea6a0b767a6831054238b95779a1737292f7349e705",
+            ),
+            (
+                64,
+                "db14d071797194bf78083d37d72efbe57811ae332b3232ddf0fd2af580821a8d",
+            ),
+            (
+                65,
+                "d50a191f50e3c39bf3a1136074189d2f8dc8341bb59865f6a58e2338a900f372",
+            ),
+            (
+                128,
+                "06bad85262feb08800d3fa6fa7a699be10bcbe70d6a7fd2969a64b41ac52f31d",
+            ),
+            (
+                129,
+                "91565740b400d39ff628fafb7375336cd2281a5c926d0fc6f4e28de8145142c5",
+            ),
+            (
+                1024,
+                "b78b00e6ca3d5709b20f6fce26f985dea383850db772140d6e29425b8f3dc67c",
+            ),
+        ] {
+            let key: Vec<_> = (0_u8..=255).cycle().take(length).collect();
+            let output = expand_sha512::<76>(&key, b"provider interop info").unwrap();
+            assert_eq!(
+                hex::encode(crate::sha256::digest(&output)),
+                expected,
+                "key length {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn sha512_expand_output_length_boundaries() {
+        let key: Vec<_> = (0_u8..65).collect();
+        let info = b"provider interop info";
+        let expected = hex::decode(concat!(
+            "73ccaa13004a8f76254e5be70921f9a64fccaa97cfb7c2ab164a4d08b6fc512fba",
+            "966e670a8aa434442a7c0e80afb6594905308954c705d1ae166bb78fe41c70e4",
+            "d9a5d0230b0b4ac2c97afb"
+        ))
+        .unwrap();
+        macro_rules! check_length {
+            ($length:literal) => {
+                assert_eq!(
+                    expand_sha512::<$length>(&key, info).unwrap().as_slice(),
+                    &expected[..$length]
+                );
+            };
+        }
+        check_length!(0);
+        check_length!(1);
+        check_length!(63);
+        check_length!(64);
+        check_length!(65);
+        check_length!(76);
+        let maximum = expand_sha512::<{ 255 * SHA512_LEN }>(&key, info).unwrap();
+        assert_eq!(
+            hex::encode(crate::sha256::digest(&maximum)),
+            "62f501cd456dbe876bd1dc5098715835f3362d0b94a42a84a5c0156ec7109914"
+        );
+        assert!(expand_sha512::<{ 255 * SHA512_LEN + 1 }>(&key, info).is_err());
     }
 }

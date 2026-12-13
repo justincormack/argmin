@@ -4,11 +4,11 @@
 //! Backend-neutral cryptographic primitives used by Argmin.
 //!
 //! Production crates should use this crate rather than depending on a concrete
-//! cryptographic implementation. Ring is the default provider; the `openssl`
+//! cryptographic implementation. AWS-LC is the default provider; the `openssl`
 //! feature selects dynamically linked OpenSSL for every primitive.
 
-#[cfg(not(any(feature = "ring", feature = "openssl")))]
-compile_error!("argmin-crypto requires either the `ring` or `openssl` feature");
+#[cfg(not(any(feature = "aws-lc-rs", feature = "openssl")))]
+compile_error!("argmin-crypto requires either the `aws-lc-rs` or `openssl` feature");
 
 pub mod aead;
 pub mod cobblestone;
@@ -28,9 +28,9 @@ pub const fn provider_name() -> &'static str {
     {
         "openssl"
     }
-    #[cfg(all(feature = "ring", not(feature = "openssl")))]
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
     {
-        "ring"
+        "aws-lc-rs"
     }
 }
 

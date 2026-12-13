@@ -3369,7 +3369,7 @@ fn test_terminal_completion_replay_header_matrix() {
             raw_create_upload(&bucket, key, &[("x-amz-checksum-algorithm", "SHA256")]);
         let part_body = b"terminal replay header body";
         let part_checksum = base64::engine::general_purpose::STANDARD
-            .encode(ring::digest::digest(&ring::digest::SHA256, part_body).as_ref());
+            .encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, part_body).as_ref());
         let (_, part_etag) = raw_upload_part(
             &bucket,
             key,
@@ -10016,7 +10016,7 @@ fn test_complete_multipart_validation_precedence() {
             raw_create_upload(&bucket, key, &[("x-amz-checksum-algorithm", "SHA256")]);
         let part_body = [b'a'; 100];
         let part_checksum = base64::engine::general_purpose::STANDARD
-            .encode(ring::digest::digest(&ring::digest::SHA256, &part_body).as_ref());
+            .encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &part_body).as_ref());
         let (_, etag_one) = raw_upload_part(
             &bucket,
             key,
@@ -10980,7 +10980,7 @@ fn test_complete_multipart_checksum_mismatch_error_shape() {
 
         let part_body = b"checksum mismatch multipart part";
         let part_checksum = base64::engine::general_purpose::STANDARD
-            .encode(ring::digest::digest(&ring::digest::SHA256, part_body).as_ref());
+            .encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, part_body).as_ref());
         let (_, etag) = raw_upload_part(
             &bucket,
             key,
@@ -11047,7 +11047,7 @@ fn test_complete_multipart_missing_part_checksum_error_shape() {
 
         let part_body = b"missing part checksum multipart part";
         let part_checksum = base64::engine::general_purpose::STANDARD
-            .encode(ring::digest::digest(&ring::digest::SHA256, part_body).as_ref());
+            .encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, part_body).as_ref());
         let (_, etag) = raw_upload_part(
             &bucket,
             key,

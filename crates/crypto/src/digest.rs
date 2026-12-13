@@ -56,10 +56,10 @@ openssl_digest!(
 openssl_digest!(Sha512, sha512, 64, "Incremental SHA-512 hasher.");
 
 /// Incremental MD5 hasher for S3 compatibility.
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 pub struct Md5(md5_legacy::Md5);
 
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 impl Md5 {
     #[must_use]
     pub fn new() -> Self {
@@ -79,7 +79,7 @@ impl Md5 {
     }
 }
 
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 impl Default for Md5 {
     fn default() -> Self {
         Self::new()
@@ -87,15 +87,15 @@ impl Default for Md5 {
 }
 
 /// Incremental SHA-1 hasher for legacy S3 checksum compatibility.
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
-pub struct Sha1(ring::digest::Context);
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
+pub struct Sha1(aws_lc_rs::digest::Context);
 
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 impl Sha1 {
     #[must_use]
     pub fn new() -> Self {
-        Self(ring::digest::Context::new(
-            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        Self(aws_lc_rs::digest::Context::new(
+            &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
         ))
     }
 
@@ -113,7 +113,7 @@ impl Sha1 {
     }
 }
 
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 impl Default for Sha1 {
     fn default() -> Self {
         Self::new()
@@ -121,14 +121,14 @@ impl Default for Sha1 {
 }
 
 /// Incremental SHA-512 hasher.
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
-pub struct Sha512(ring::digest::Context);
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
+pub struct Sha512(aws_lc_rs::digest::Context);
 
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 impl Sha512 {
     #[must_use]
     pub fn new() -> Self {
-        Self(ring::digest::Context::new(&ring::digest::SHA512))
+        Self(aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA512))
     }
 
     pub fn update(&mut self, data: &[u8]) {
@@ -145,7 +145,7 @@ impl Sha512 {
     }
 }
 
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 impl Default for Sha512 {
     fn default() -> Self {
         Self::new()

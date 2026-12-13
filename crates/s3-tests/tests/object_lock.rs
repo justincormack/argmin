@@ -3,6 +3,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::hmac;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::{ByteStream, DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{
@@ -12,7 +13,6 @@ use aws_sdk_s3::types::{
     ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging, VersioningConfiguration,
 };
 use base64::Engine;
-use ring::hmac;
 use s3_tests::{
     assert_s3_err_code, content_md5_header, err_status,
     eventually_raw_alt_object_status as eventually_raw_object_status, raw_bucket, raw_object,
@@ -523,7 +523,7 @@ fn md5_b64(data: &[u8]) -> String {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 

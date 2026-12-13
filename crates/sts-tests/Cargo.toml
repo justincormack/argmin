@@ -5,14 +5,14 @@ edition = "2021"
 publish = false
 
 [features]
-default = ["ring"]
-ring = ["auth/ring", "s3-tests/ring"]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["auth/aws-lc-rs", "s3-tests/aws-lc-rs"]
 openssl = ["auth/openssl", "s3-tests/openssl"]
 
 [dependencies]
 s3-tests = { path = "../s3-tests", default-features = false }
 auth = { path = "../auth", default-features = false }
 aws-smithy-types = "1"
-ring = "0.17"
+aws-lc-rs = "1.20.0"
 serde_json = "1"
 url = "2.5.8"

@@ -8,12 +8,12 @@ name = "crypto_bench"
 required-features = ["crypto-bench"]
 
 [features]
-default = ["ring"]
-ring = [
-    "argmin-crypto/ring",
-    "checksum/ring",
-    "s3-types/ring",
-    "tls-provider?/ring",
+default = ["aws-lc-rs"]
+aws-lc-rs = [
+    "argmin-crypto/aws-lc-rs",
+    "checksum/aws-lc-rs",
+    "s3-types/aws-lc-rs",
+    "tls-provider?/aws-lc-rs",
 ]
 openssl = [
     "argmin-crypto/openssl",
@@ -40,5 +40,5 @@ aws-credential-types = "1"
 aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
 proptest = "1"
-ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+aws-lc-rs = "1.20.0"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

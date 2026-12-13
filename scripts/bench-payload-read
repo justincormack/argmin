@@ -25,7 +25,7 @@ case "$EC_SHAPE" in
 esac
 
 FEATURE_ARGS=(--features payload-read-bench)
-PROVIDER="ring"
+PROVIDER="aws-lc-rs"
 if [[ "${1:-}" == "--openssl" ]]; then
   FEATURE_ARGS=(--no-default-features --features openssl,payload-read-bench)
   PROVIDER="openssl"

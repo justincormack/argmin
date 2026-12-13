@@ -4,7 +4,7 @@
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 use crate::helpers::{is_retryable_operation_contention_response, SignedRequestCredentials};
 use crate::{build_test_agent, sse_c_header_values, RawResponse};

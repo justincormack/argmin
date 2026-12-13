@@ -371,7 +371,7 @@ cargo run --offline -p checksum --example crc_bench --release \
 
 ## Cryptography and peer TLS
 
-Run the default ring build with:
+Run the default AWS-LC build with:
 
 ```bash
 ./scripts/bench-crypto
@@ -384,7 +384,7 @@ Run the compile-time OpenSSL alternative with:
 ```
 
 The default invocation of [`bench-crypto`](../scripts/bench-crypto) uses the
-ring-based provider for cryptographic primitives and TLS, with the project's
+AWS-LC-based provider for cryptographic primitives and TLS, with the project's
 Rust MD5 compatibility implementation. The OpenSSL invocation disables default
 features and selects the same dynamically linked `openssl` provider used by a
 production OpenSSL build for both primitives and TLS. OpenSSL 3.0 or later is
@@ -424,7 +424,7 @@ SSE-C uses the same segment operation with different fixed associated data. The
 benchmark does not individually measure every provider primitive, such as MD5,
 HKDF, or random-number generation.
 
-When comparing ring with OpenSSL, verify the printed `crypto_provider` and
+When comparing AWS-LC with OpenSSL, verify the printed `crypto_provider` and
 `tls_crypto_provider` rather than inferring the provider from the command. For
 OpenSSL results, also record `openssl version -a`: distribution patches,
 compile options, and detected CPU capabilities can materially affect results.
@@ -439,7 +439,7 @@ rustls paths.
 Checksum runtime selection can use PCLMULQDQ, VPCLMULQDQ, and AVX-512 variants;
 EC can select AVX2 or AVX-512. Virtual-machine CPU models commonly hide some of
 these features. Use `backend_selected` to distinguish a real accelerated run
-from a scalar fallback. Benchmark ring and OpenSSL on the intended deployment
+from a scalar fallback. Benchmark AWS-LC and OpenSSL on the intended deployment
 CPU rather than assuming that either provider is universally faster.
 
 ### arm64
@@ -458,10 +458,9 @@ length of at least 256 bits and, on Linux, vector state enabled for the calling
 thread. A CPU advertising vectors can therefore still report `scalar` if the
 kernel or thread policy does not permit their use.
 
-The default ring provider currently lacks comparable RISC-V cryptographic
-acceleration. OpenSSL is therefore the recommended production provider on
-RISC-V, provided the installed OpenSSL build detects and uses the machine's
-crypto and vector extensions. Confirm this with both `openssl version -a` and
+OpenSSL remains the recommended production provider on RISC-V, provided the
+installed OpenSSL build detects and uses the machine's crypto and vector
+extensions. Confirm this with both `openssl version -a` and
 the provider/backend fields printed by `bench-crypto`; do not assume that every
 distribution OpenSSL build has the same RISC-V assembly support.
 

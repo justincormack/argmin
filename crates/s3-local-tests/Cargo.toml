@@ -5,8 +5,8 @@ edition = "2021"
 publish = false
 
 [features]
-default = ["ring"]
-ring = ["s3-tests/ring"]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["s3-tests/aws-lc-rs"]
 openssl = ["s3-tests/openssl"]
 deep-tracing = ["s3-tests/deep-tracing"]
 

@@ -18,7 +18,7 @@ mod tests {
     };
     use auth::sigv4::derive_signing_key;
     use hyper_util::rt::TokioIo;
-    use ring::hmac;
+    use aws_lc_rs::hmac;
     use server_core::sse::{ManagedWrappingKeyConfig, StaticManagedKeyProvider};
     use storage::test_support::StorageClusterObjectTestSupport as _;
     use storage::{StorageCluster, StorageClusterRouteHandle, StorageClusterRuntimeMapHandle};
@@ -4232,7 +4232,7 @@ Connection: close\r\n\r\n",
     #[test]
     fn sha256_streaming_matches_canonical() {
         let data = b"123456789";
-        let expected = ring::digest::digest(&ring::digest::SHA256, data);
+        let expected = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
 
         let mut hasher =
             TrailingChecksumHasher::from_trailer_header("x-amz-checksum-sha256").unwrap();
@@ -4245,7 +4245,7 @@ Connection: close\r\n\r\n",
     #[test]
     fn sha1_streaming_matches_canonical() {
         let data = b"123456789";
-        let expected = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+        let expected = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
 
         let mut hasher =
             TrailingChecksumHasher::from_trailer_header("x-amz-checksum-sha1").unwrap();
@@ -4284,7 +4284,7 @@ Connection: close\r\n\r\n",
     #[test]
     fn sha256_streaming_incremental_matches_canonical() {
         let data = b"hello world!";
-        let expected = ring::digest::digest(&ring::digest::SHA256, data);
+        let expected = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
 
         let mut hasher =
             TrailingChecksumHasher::from_trailer_header("x-amz-checksum-sha256").unwrap();

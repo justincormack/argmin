@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use auth::canonical::{canonical_query_string, canonical_request, string_to_sign};
 use auth::credential::SecretKey;
+use aws_lc_rs::hmac;
 use aws_sdk_s3::primitives::ByteStream;
-use ring::hmac;
 use s3_tests::{
     create_public_bucket, object_url, presign_url_with_credentials,
     presign_url_without_host_signed_header, raw_fetch_url,

@@ -163,7 +163,7 @@ pub struct TestServer {
     endpoint: String,
     sts_endpoint: Option<String>,
     tls_ca_pem: Option<&'static [u8]>,
-    control_coordinator: server_core::coordinator::Coordinator,
+    control_coordinator: test_util::ProcessResource<server_core::coordinator::Coordinator>,
     _temp_dir: test_util::TempDir,
     _server_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -243,7 +243,6 @@ impl TestServer {
         storage_config: TestServerStorageConfig,
     ) -> Self {
         configure_local_tracing();
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         // Bind to port 0 to get a random free port (sync bind avoids TOCTOU).
         let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind to random port");
@@ -522,7 +521,7 @@ impl TestServer {
             endpoint,
             sts_endpoint,
             tls_ca_pem: (transport == TestServerTransport::Https).then_some(TEST_TLS_CA_CERT_PEM),
-            control_coordinator,
+            control_coordinator: test_util::ProcessResource::new(control_coordinator),
             _temp_dir: temp_dir,
             _server_tasks: server_tasks,
         }
@@ -541,12 +540,14 @@ impl TestServer {
         bucket: &str,
         key: &str,
     ) -> Result<storage::SegmentPayloadCodec, String> {
-        server_core::coordinator::test_helpers::observe_current_object_payload_codec(
-            &self.control_coordinator,
-            bucket,
-            key,
-        )
-        .map_err(|error| error.to_string())
+        self.control_coordinator.with(|coordinator| {
+            server_core::coordinator::test_helpers::observe_current_object_payload_codec(
+                coordinator,
+                bucket,
+                key,
+            )
+            .map_err(|error| error.to_string())
+        })
     }
 
     pub fn tls_ca_pem(&self) -> Option<&'static [u8]> {
@@ -564,7 +565,7 @@ impl TestServer {
         now_millis: u64,
     ) -> Result<(), server_core::error::ServerError> {
         self.control_coordinator
-            .run_lifecycle_sweep_for_test(now_millis)
+            .with(|coordinator| coordinator.run_lifecycle_sweep_for_test(now_millis))
     }
 }
 
@@ -659,10 +660,13 @@ fn trace_file_in_dir(dir: &str, binary_name: &str) -> PathBuf {
 fn make_test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
     let certs = load_certs_from_pem(TEST_TLS_CERT_PEM).expect("valid test TLS cert");
     let key = load_private_key_from_pem(TEST_TLS_KEY_PEM).expect("valid test TLS key");
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("build test TLS config");
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(tls_provider::configured_provider())
+            .with_safe_default_protocol_versions()
+            .expect("select test TLS protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("build test TLS config");
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     tokio_rustls::TlsAcceptor::from(Arc::new(config))
 }
@@ -841,21 +845,28 @@ mod tests {
         }
         let roots = Arc::new(roots);
         let mut config = if fixed_certificate_name {
-            let verifier = WebPkiServerVerifier::builder(roots)
-                .build()
-                .expect("build test TLS verifier");
+            let verifier = WebPkiServerVerifier::builder_with_provider(
+                roots,
+                tls_provider::configured_provider(),
+            )
+            .build()
+            .expect("build test TLS verifier");
             let verifier = FixedCertificateNameVerifier {
                 inner: verifier,
                 certificate_name: ServerName::try_from("localhost")
                     .expect("valid certificate DNS name")
                     .to_owned(),
             };
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(tls_provider::configured_provider())
+                .with_safe_default_protocol_versions()
+                .expect("select test TLS protocol versions")
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
                 .with_no_client_auth()
         } else {
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(tls_provider::configured_provider())
+                .with_safe_default_protocol_versions()
+                .expect("select test TLS protocol versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         };

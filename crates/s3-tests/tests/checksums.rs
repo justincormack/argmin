@@ -1,6 +1,7 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+use aws_lc_rs::hmac;
 use aws_sdk_s3::operation::{RequestId, RequestIdExt};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
@@ -8,7 +9,6 @@ use aws_sdk_s3::types::{
     CompletedMultipartUpload, CompletedPart, ObjectAttributes, VersioningConfiguration,
 };
 use checksum::ChecksumAlgorithm as LocalChecksumAlgorithm;
-use ring::hmac;
 use s3_tests::{
     assert_complete_multipart_sdk_error, assert_s3_err_code, cleanup_versioned_bucket, err_status,
     raw_object_with, retrying_operation_aborted, retrying_operation_aborted_result,
@@ -134,7 +134,7 @@ fn assert_auth_error_response_shape(body: &str) {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 

@@ -4,9 +4,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use auth::canonical::{canonical_query_string, uri_encode};
+use aws_lc_rs::{digest, hmac};
 use aws_sdk_s3::primitives::ByteStream;
 use base64::Engine;
-use ring::{digest, hmac};
 use s3_tests::{
     assert_s3_err_code,
     shape::{assert_shape, error_response_headers, expected_error, shape},

@@ -10,8 +10,8 @@ const DIGEST_LEN: usize = 32;
 pub struct Sha256(openssl::hash::Hasher);
 
 /// Incremental SHA-256 hasher.
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
-pub struct Sha256(ring::digest::Context);
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
+pub struct Sha256(aws_lc_rs::digest::Context);
 
 impl Sha256 {
     #[must_use]
@@ -23,16 +23,16 @@ impl Sha256 {
                     .expect("OpenSSL SHA-256 context creation failed"),
             )
         }
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         {
-            Self(ring::digest::Context::new(&ring::digest::SHA256))
+            Self(aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256))
         }
     }
 
     pub fn update(&mut self, data: &[u8]) {
         #[cfg(feature = "openssl")]
         self.0.update(data).expect("OpenSSL SHA-256 update failed");
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         self.0.update(data);
     }
 
@@ -45,7 +45,7 @@ impl Sha256 {
                 .finish()
                 .expect("OpenSSL SHA-256 finalization failed")
         };
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         let digest = self.0.finish();
         digest
             .as_ref()

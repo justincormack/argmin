@@ -1,8 +1,8 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+use aws_lc_rs::{digest, hmac};
 use aws_sdk_s3::primitives::ByteStream;
-use ring::{digest, hmac};
 use s3_tests::{
     assert_s3_err_code, delete_all_and_bucket, err_status, raw_object, raw_object_with,
     send_signed_request,

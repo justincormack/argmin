@@ -9,7 +9,7 @@ mod tests {
         canonical_headers, canonical_query_string, canonical_request, sha256_hex, string_to_sign,
     };
     use auth::SecretKey;
-    use ring::hmac;
+    use aws_lc_rs::hmac;
     use server_core::sse::{ManagedWrappingKeyConfig, StaticManagedKeyProvider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

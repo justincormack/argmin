@@ -93,13 +93,9 @@ fn commitments_equal(left: &[u8], right: &[u8]) -> bool {
     openssl::memcmp::eq(left, right)
 }
 
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
-#[allow(deprecated)]
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
 fn commitments_equal(left: &[u8], right: &[u8]) -> bool {
-    // Ring has not yet exposed a replacement constant-time byte comparison.
-    // Keep this isolated so replacing the deprecated provider API does not
-    // affect the persisted construction.
-    ring::constant_time::verify_slices_are_equal(left, right).is_ok()
+    aws_lc_rs::constant_time::verify_slices_are_equal(left, right).is_ok()
 }
 
 /// Canonical plaintext/ciphertext geometry for one complete message.

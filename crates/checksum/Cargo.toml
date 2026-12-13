@@ -8,8 +8,8 @@ missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [features]
-default = ["ring"]
-ring = ["argmin-crypto/ring"]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["argmin-crypto/aws-lc-rs"]
 openssl = ["argmin-crypto/openssl"]
 bench-select = []
 

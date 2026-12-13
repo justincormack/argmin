@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auth::canonical::canonical_query_string;
 use aws_credential_types::Credentials;
+use aws_lc_rs::hmac;
 use aws_sdk_s3::client::customize::CustomizableOperation;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::delete_objects::builders::DeleteObjectsFluentBuilder;
@@ -39,7 +40,6 @@ use quick_xml::escape::unescape;
 use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
-use ring::hmac;
 use s3_types::is_legacy_create_bucket_region;
 use xmlparser::{Tokenizer, XmlCharExt};
 
@@ -3733,7 +3733,7 @@ fn crc32_b64(data: &[u8]) -> String {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     digest
         .as_ref()
         .iter()

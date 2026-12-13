@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["ring"]
-ring = ["checksum/ring"]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["checksum/aws-lc-rs"]
 openssl = ["checksum/openssl"]
 
 [dependencies]

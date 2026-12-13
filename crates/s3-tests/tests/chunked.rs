@@ -4,12 +4,12 @@
 /// Integration tests for aws-chunked transfer encoding.
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::{digest, hmac};
 use aws_sdk_s3::{
     primitives::ByteStream,
     types::{CompletedMultipartUpload, CompletedPart},
     Client,
 };
-use ring::{digest, hmac};
 use s3_tests::{
     assert_s3_err_code, build_client_with_ca, build_test_agent,
     shape::{expected_error, xml_tag_text},
@@ -3098,7 +3098,7 @@ fn test_streaming_inline_checksum_sha256_valid() {
         let path = format!("/{}/inline-sha256-ok", bucket);
 
         use base64::Engine;
-        let digest = ring::digest::digest(&ring::digest::SHA256, data);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
         let sha_b64 = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
 
         let (status, body_str) = unsigned_payload_put_with_checksum(
@@ -3120,7 +3120,7 @@ fn test_streaming_inline_checksum_sha256_bad_digest() {
         let path = format!("/{}/inline-sha256-bad", bucket);
 
         use base64::Engine;
-        let digest = ring::digest::digest(&ring::digest::SHA256, b"");
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"");
         let sha_b64 = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
 
         let (status, body_str) = unsigned_payload_put_with_checksum(
@@ -3162,7 +3162,7 @@ fn test_inline_plus_trailing_checksum_rejected() {
 
         // Also include a bogus inline SHA256 header.
         let bogus_sha256 = base64::engine::general_purpose::STANDARD
-            .encode(ring::digest::digest(&ring::digest::SHA256, b"wrong").as_ref());
+            .encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"wrong").as_ref());
 
         let sign = sign_streaming_request(
             "PUT",
@@ -3222,7 +3222,7 @@ fn test_inline_plus_trailing_checksum_rejected_mixed_case() {
         let trailer = format!("x-amz-checksum-crc32:{}", crc_b64);
 
         let bogus_sha256 = base64::engine::general_purpose::STANDARD
-            .encode(ring::digest::digest(&ring::digest::SHA256, b"wrong").as_ref());
+            .encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"wrong").as_ref());
 
         // Use mixed-case trailer name to try to bypass conflict detection.
         let sign = sign_streaming_request(

@@ -15,7 +15,7 @@
 use argmin_crypto::hmac::Sha256Key;
 use auth::StreamingSigningContext;
 #[cfg(test)]
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 use crate::error::ServerError;
 

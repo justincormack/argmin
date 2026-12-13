@@ -3149,13 +3149,13 @@ fn send_signed_put(url_str: &str, body: &[u8], extra_headers: &[(&str, &str)]) -
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    use ring::digest;
+    use aws_lc_rs::digest;
     let d = digest::digest(&digest::SHA256, data);
     hex_encode(d.as_ref())
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    use ring::hmac;
+    use aws_lc_rs::hmac;
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
     hmac::sign(&k, data).as_ref().to_vec()
 }

@@ -88,7 +88,6 @@ pub struct FlushedResponse {
 
 impl Agent {
     pub fn new(endpoint: &str, tls_ca_pem: Option<&[u8]>, timeout: Duration) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = build_hyper_client(
             endpoint,
             tls_ca_pem.filter(|_| endpoint.starts_with("https://")),
@@ -380,7 +379,6 @@ async fn open_flushed_partial_request_with_timeout(
         let mut stream: Box<dyn AsyncReadWrite + Send> = match parsed.scheme() {
             "http" => Box::new(stream),
             "https" => {
-                let _ = rustls::crypto::ring::default_provider().install_default();
                 let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
                     .map_err(|err| Error::new(format!("invalid TLS server name: {err}")))?;
                 let connector = TlsConnector::from(Arc::new(build_tls_client_config(tls_ca_pem)));
@@ -755,13 +753,13 @@ fn build_hyper_client(endpoint: &str, tls_ca_pem: Option<&[u8]>) -> RawHyperClie
             .enable_http1()
             .wrap_connector(http),
         None if endpoint.starts_with("https://") => HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(tls_provider::configured_provider())
             .expect("load native trust roots for raw HTTP test client")
             .https_or_http()
             .enable_http1()
             .wrap_connector(http),
         None => HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(tls_provider::configured_provider())
             .expect("load native trust roots for raw HTTP test client")
             .https_or_http()
             .enable_http1()
@@ -787,7 +785,9 @@ fn build_tls_config_with_custom_ca(tls_ca_pem: &[u8]) -> ClientConfig {
         invalid, 0,
         "custom trust store contains invalid CA certificates"
     );
-    ClientConfig::builder()
+    ClientConfig::builder_with_provider(tls_provider::configured_provider())
+        .with_safe_default_protocol_versions()
+        .expect("select test TLS protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
 }
@@ -809,7 +809,9 @@ fn build_tls_client_config(tls_ca_pem: Option<&[u8]>) -> ClientConfig {
         invalid, 0,
         "native trust store contains invalid CA certificates"
     );
-    ClientConfig::builder()
+    ClientConfig::builder_with_provider(tls_provider::configured_provider())
+        .with_safe_default_protocol_versions()
+        .expect("select test TLS protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
 }

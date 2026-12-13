@@ -1217,7 +1217,7 @@ fn test_copy_object_replace_checksum_algorithm_recomputes() {
         let sha256_val = get
             .checksum_sha256()
             .expect("expected SHA256 on copied object");
-        let digest = ring::digest::digest(&ring::digest::SHA256, data);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
         let expected_b64 = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
         assert_eq!(sha256_val, expected_b64);
 

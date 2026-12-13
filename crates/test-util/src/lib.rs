@@ -29,6 +29,11 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 
+#[cfg(unix)]
+mod process_resource;
+#[cfg(unix)]
+pub use process_resource::ProcessResource;
+
 /// Base directory under the system temp dir for all test data.
 const BASE_DIR_NAME: &str = "argmin-tests";
 const INIT_LOCK_FILE_NAME: &str = ".init.lock";

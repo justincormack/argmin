@@ -42,17 +42,27 @@ Do not use `--all-features` for production artifacts. The normal production
 release build uses the default feature set. There is a single alternative
 production feature, `openssl`, which dynamically links every cryptographic
 primitive and TLS connection against the system OpenSSL library rather than
-the default ring-based implementation. This alternative requires OpenSSL 3.0
+the default AWS-LC-based implementation. This alternative requires OpenSSL 3.0
 or later:
 
 ```bash
 cargo build -p argmin-s3 --release --no-default-features --features openssl
 ```
 
-The `--no-default-features` flag prevents the default ring implementation from
+The `--no-default-features` flag prevents the default AWS-LC implementation from
 also being linked into the OpenSSL binary. OpenSSL is the recommended provider
-on RISC-V because ring does not currently provide comparable acceleration
-there.
+on RISC-V; benchmark AWS-LC on the intended hardware before switching providers.
+
+TLS prefers hybrid post-quantum key exchange when supported by the selected
+provider and peer. The OpenSSL provider needs an OpenSSL runtime with hybrid
+key exchange support (normally 3.5 or later); older runtimes and classical-only
+peers continue to work. MD5 remains implemented by `md-5` in the default build
+and by OpenSSL in the OpenSSL build.
+
+Ring is not enabled in either build or in the test harness. Cargo still records
+WebPKI's disabled optional ring dependency in the lockfiles because of
+[Cargo's weak dependency lockfile behavior](https://github.com/rust-lang/cargo/issues/10801).
+Use `cargo tree` to inspect the dependencies actually enabled for a build.
 
 ## Run
 
@@ -120,7 +130,7 @@ yet implemented, hence the "do not use in production" notice.
 
 Focused checksum, erasure-coding, SigV4, and peer TLS benchmarks are documented
 in the [performance guide](guides/performance.md). The guide covers comparable
-benchmark environments, ring and OpenSSL builds, backend-selection checks, and
+benchmark environments, AWS-LC and OpenSSL builds, backend-selection checks, and
 architecture-specific notes for amd64, arm64, and riscv64.
 
 ## Testing

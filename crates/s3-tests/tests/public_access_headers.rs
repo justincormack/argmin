@@ -4,9 +4,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use auth::canonical::canonical_query_string;
+use aws_lc_rs::{digest, hmac};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::ObjectCannedAcl;
-use ring::{digest, hmac};
 use s3_tests::CTX;
 
 fn agent() -> s3_tests::Agent {

@@ -3,8 +3,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::{digest, hmac};
 use aws_sdk_s3::types::ObjectOwnership;
-use ring::{digest, hmac};
 use s3_tests::{create_acl_enabled_bucket, object_url, send_signed_request, unique_bucket, CTX};
 
 fn agent() -> s3_tests::Agent {

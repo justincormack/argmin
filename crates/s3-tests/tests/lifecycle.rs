@@ -4,6 +4,7 @@
 use base64::Engine;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::hmac;
 use aws_sdk_s3::primitives::{ByteStream, DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{
     AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, BucketLocationConstraint,
@@ -11,7 +12,6 @@ use aws_sdk_s3::types::{
     ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleAndOperator,
     LifecycleRuleFilter, NoncurrentVersionExpiration, Tag, VersioningConfiguration,
 };
-use ring::hmac;
 use s3_tests::{
     cleanup_versioned_bucket, content_md5_header, delete_all_and_bucket, err_status,
     put_bucket_lifecycle_with_md5, raw_bucket, retrying_operation_aborted, send_signed_request,
@@ -348,7 +348,7 @@ async fn assert_lifecycle_deleted_eventually(bucket: &str) {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     digest
         .as_ref()
         .iter()

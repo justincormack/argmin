@@ -20,7 +20,7 @@ use crate::{
     MAX_SIGNED_HEADER_COUNT,
 };
 #[cfg(test)]
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 const TRACE_TARGET: &str = "auth";
 

@@ -38,7 +38,6 @@ pub(crate) struct TestHttpClient {
 
 impl TestHttpClient {
     pub(crate) fn new(tls_ca_pem: Option<&[u8]>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         Self {
             tls_ca_pem: tls_ca_pem.map(|pem| pem.to_vec()),
             connectors: Mutex::new(HashMap::new()),
@@ -124,7 +123,7 @@ fn build_hyper_client(
             .enable_http1()
             .wrap_connector(http),
         None => HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(tls_provider::configured_provider())
             .expect("load native trust roots for AWS test client")
             .https_or_http()
             .enable_http1()
@@ -150,7 +149,9 @@ fn build_tls_config_with_custom_ca(tls_ca_pem: &[u8]) -> ClientConfig {
         invalid, 0,
         "custom trust store contains invalid CA certificates"
     );
-    ClientConfig::builder()
+    ClientConfig::builder_with_provider(tls_provider::configured_provider())
+        .with_safe_default_protocol_versions()
+        .expect("select test TLS protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
 }

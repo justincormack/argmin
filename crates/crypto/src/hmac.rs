@@ -167,8 +167,8 @@ mod openssl_hmac {
 pub struct Sha256Key(openssl_hmac::Context);
 
 /// A reusable HMAC-SHA256 key.
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
-pub struct Sha256Key(ring::hmac::Key);
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
+pub struct Sha256Key(aws_lc_rs::hmac::Key);
 
 impl Sha256Key {
     #[must_use]
@@ -177,9 +177,9 @@ impl Sha256Key {
         {
             Self(openssl_hmac::Context::new(key))
         }
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         {
-            Self(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key))
+            Self(aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key))
         }
     }
 
@@ -191,9 +191,9 @@ impl Sha256Key {
             context.update(data);
             context.finalize()
         }
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         {
-            ring::hmac::sign(&self.0, data)
+            aws_lc_rs::hmac::sign(&self.0, data)
                 .as_ref()
                 .try_into()
                 .expect("HMAC-SHA256 produces a 32-byte tag")
@@ -206,9 +206,9 @@ impl Sha256Key {
         {
             tag.len() == 32 && openssl::memcmp::eq(&self.sign(data), tag)
         }
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         {
-            ring::hmac::verify(&self.0, data, tag).is_ok()
+            aws_lc_rs::hmac::verify(&self.0, data, tag).is_ok()
         }
     }
 
@@ -218,9 +218,9 @@ impl Sha256Key {
         {
             Sha256Context(self.0.duplicate())
         }
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         {
-            Sha256Context(ring::hmac::Context::with_key(&self.0))
+            Sha256Context(aws_lc_rs::hmac::Context::with_key(&self.0))
         }
     }
 }
@@ -230,14 +230,14 @@ impl Sha256Key {
 pub struct Sha256Context(openssl_hmac::Context);
 
 /// Incremental HMAC-SHA256 computation.
-#[cfg(all(feature = "ring", not(feature = "openssl")))]
-pub struct Sha256Context(ring::hmac::Context);
+#[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
+pub struct Sha256Context(aws_lc_rs::hmac::Context);
 
 impl Sha256Context {
     pub fn update(&mut self, data: &[u8]) {
         #[cfg(feature = "openssl")]
         self.0.update(data);
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         self.0.update(data);
     }
 
@@ -245,7 +245,7 @@ impl Sha256Context {
     pub fn finalize(self) -> [u8; 32] {
         #[cfg(feature = "openssl")]
         return self.0.finalize();
-        #[cfg(all(feature = "ring", not(feature = "openssl")))]
+        #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
         {
             self.0
                 .sign()
@@ -264,7 +264,7 @@ pub fn sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         context.update(data);
         context.finalize()
     }
-    #[cfg(all(feature = "ring", not(feature = "openssl")))]
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "openssl")))]
     {
         Sha256Key::new(key).sign(data)
     }

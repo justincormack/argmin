@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["ring"]
-ring = [
-    "argmin-crypto/ring",
-    "checksum/ring",
-    "s3-types/ring",
-    "tls-provider/ring",
+default = ["aws-lc-rs"]
+aws-lc-rs = [
+    "argmin-crypto/aws-lc-rs",
+    "checksum/aws-lc-rs",
+    "s3-types/aws-lc-rs",
+    "tls-provider/aws-lc-rs",
 ]
 openssl = [
     "argmin-crypto/openssl",
@@ -31,7 +31,7 @@ openraft = { version = "=0.10.2", default-features = false, features = ["tokio-r
 placement = { path = "../placement" }
 s3-types = { path = "../s3-types", default-features = false }
 rapidhash = "4.4"
-rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["logging", "std", "tls12"] }
 rusqlite = { version = "0.41", features = ["bundled", "functions", "trace", "fallible_uint"] }
 thiserror = "2"
 tls-provider = { path = "../tls-provider", default-features = false }
@@ -40,4 +40,4 @@ tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
 [dev-dependencies]
 test-util = { path = "../test-util" }
 proptest = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs"] }

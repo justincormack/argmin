@@ -1123,6 +1123,80 @@ mod tests {
         assert_ne!(server_error.kind(), io::ErrorKind::TimedOut);
     }
 
+    fn negotiated_group(
+        client_provider: Arc<rustls::crypto::CryptoProvider>,
+        server_provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> rustls::NamedGroup {
+        let server_config = storage_rpc_tls_server_config_with_provider(
+            test_certified_key_with_provider(Arc::clone(&server_provider)),
+            server_provider,
+        )
+        .unwrap();
+        let client_config =
+            storage_rpc_tls_client_config_with_provider(test_trust_roots(), client_provider)
+                .unwrap();
+        let mut client = rustls::ClientConnection::new(
+            client_config,
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(server_config).unwrap();
+        for _ in 0..8 {
+            let mut flight = Vec::new();
+            client.write_tls(&mut flight).unwrap();
+            server.read_tls(&mut flight.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            flight.clear();
+            server.write_tls(&mut flight).unwrap();
+            client.read_tls(&mut flight.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+            if !client.is_handshaking() && !server.is_handshaking() {
+                let group = client.negotiated_key_exchange_group().unwrap().name();
+                assert_eq!(
+                    server.negotiated_key_exchange_group().unwrap().name(),
+                    group
+                );
+                return group;
+            }
+        }
+        panic!("TLS handshake did not complete");
+    }
+
+    #[test]
+    fn selected_tls_provider_prefers_hybrid_post_quantum_when_available() {
+        let provider = tls_provider::configured_provider();
+        // Older OpenSSL runtimes filter out unavailable hybrid groups.
+        let supports_hybrid = provider
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
+        #[cfg(not(feature = "openssl"))]
+        assert!(supports_hybrid, "AWS-LC must offer hybrid key exchange");
+        let group = negotiated_group(Arc::clone(&provider), provider);
+        if supports_hybrid {
+            assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+        }
+    }
+
+    #[test]
+    fn selected_tls_provider_interoperates_with_classical_only_peers() {
+        let provider = tls_provider::configured_provider();
+        let mut classical = (*provider).clone();
+        classical
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        assert_eq!(classical.kx_groups.len(), 1);
+        let classical = Arc::new(classical);
+        assert_eq!(
+            negotiated_group(Arc::clone(&provider), Arc::clone(&classical)),
+            rustls::NamedGroup::X25519,
+        );
+        assert_eq!(
+            negotiated_group(classical, provider),
+            rustls::NamedGroup::X25519,
+        );
+    }
+
     #[cfg(feature = "openssl")]
     fn assert_tls_provider_interoperability(
         client_provider: Arc<rustls::crypto::CryptoProvider>,
@@ -1172,13 +1246,29 @@ mod tests {
 
     #[cfg(feature = "openssl")]
     #[test]
-    fn openssl_and_ring_tls_providers_interoperate_in_both_directions() {
+    fn openssl_and_aws_lc_tls_providers_interoperate_in_both_directions() {
+        let openssl = tls_provider::configured_provider();
+        if openssl
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768)
+        {
+            let aws_lc = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            assert_eq!(
+                negotiated_group(Arc::clone(&openssl), Arc::clone(&aws_lc)),
+                rustls::NamedGroup::X25519MLKEM768,
+            );
+            assert_eq!(
+                negotiated_group(aws_lc, openssl),
+                rustls::NamedGroup::X25519MLKEM768,
+            );
+        }
         assert_tls_provider_interoperability(
             tls_provider::configured_provider(),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         );
         assert_tls_provider_interoperability(
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             tls_provider::configured_provider(),
         );
     }

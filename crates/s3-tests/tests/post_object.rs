@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use auth::canonical::{canonical_request, sha256_hex, string_to_sign};
+use aws_lc_rs::hmac;
 use aws_sdk_s3::{primitives::ByteStream, types::ServerSideEncryption};
-use ring::hmac;
 use s3_tests::{
     assert_s3_err_code, err_status, is_retryable_operation_contention_response,
     post_object_raw_to_test_endpoint_with_headers, send_signed_request_with_credentials,
@@ -3897,7 +3897,7 @@ fn test_post_object_upload_checksum() {
         let file_data = b"checksum test data";
 
         use base64::Engine;
-        let digest = ring::digest::digest(&ring::digest::SHA256, file_data);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, file_data);
         let checksum_b64 = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
 
         // Valid checksum → 204

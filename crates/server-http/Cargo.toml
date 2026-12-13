@@ -8,14 +8,14 @@ name = "server_http"
 path = "src/lib.rs"
 
 [features]
-default = ["ring"]
-ring = [
-    "argmin-crypto/ring",
-    "auth/ring",
-    "checksum/ring",
-    "server-core/ring",
-    "s3-types/ring",
-    "storage/ring",
+default = ["aws-lc-rs"]
+aws-lc-rs = [
+    "argmin-crypto/aws-lc-rs",
+    "auth/aws-lc-rs",
+    "checksum/aws-lc-rs",
+    "server-core/aws-lc-rs",
+    "s3-types/aws-lc-rs",
+    "storage/aws-lc-rs",
 ]
 openssl = [
     "argmin-crypto/openssl",
@@ -52,7 +52,7 @@ quick-xml = "0.42"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 
 [dev-dependencies]
-ring = "0.17"
+aws-lc-rs = "1.20.0"
 test-util = { path = "../test-util" }
 server-core = { path = "../server-core", default-features = false, features = ["test-utils"] }
 tokio = { version = "1", features = ["test-util"] }

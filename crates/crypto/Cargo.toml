@@ -8,20 +8,20 @@ missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [features]
-default = ["ring"]
-ring = ["dep:md5_legacy", "dep:ring"]
+default = ["aws-lc-rs"]
+aws-lc-rs = ["dep:md5_legacy", "dep:aws-lc-rs"]
 openssl = ["dep:openssl", "dep:openssl-sys"]
 
 [dependencies]
 md5_legacy = { package = "md-5", version = "0.11", optional = true }
 openssl = { version = "0.10", optional = true }
 openssl-sys = { version = "0.9", optional = true }
-ring = { version = "0.17", optional = true }
+aws-lc-rs = { version = "1.20.0", optional = true }
 
 [dev-dependencies]
 flate2 = "1"
 hex = "0.4"
 md5_legacy = { package = "md-5", version = "0.11" }
 proptest = "1"
-ring = "0.17"
+aws-lc-rs = "1.20.0"
 serde_json = "1"

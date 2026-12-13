@@ -75,8 +75,31 @@ use s3_types::is_legacy_create_bucket_region;
 ///
 /// All tests must use `RT.block_on(async { ... })` rather than `#[tokio::test]`
 /// to ensure the AWS SDK client's connection pool stays on a single runtime.
-pub static RT: LazyLock<tokio::runtime::Runtime> =
-    LazyLock::new(|| tokio::runtime::Runtime::new().expect("create tokio runtime"));
+pub static RT: LazyLock<SharedTestRuntime> = LazyLock::new(|| {
+    // Register native crypto cleanup before the test resource cleanup, so
+    // runtimes and storage workers shut down while crypto is still available.
+    let _ = tls_provider::build_provider();
+    SharedTestRuntime(test_util::ProcessResource::new(
+        tokio::runtime::Runtime::new().expect("create tokio runtime"),
+    ))
+});
+
+/// Shared runtime with orderly process-exit cleanup for static test contexts.
+pub struct SharedTestRuntime(test_util::ProcessResource<tokio::runtime::Runtime>);
+
+impl SharedTestRuntime {
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.0.with(|runtime| runtime.block_on(future))
+    }
+
+    pub fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.0.with(|runtime| runtime.spawn(future))
+    }
+}
 
 /// Shared test context for all tests in a binary.
 ///
