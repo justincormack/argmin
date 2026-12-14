@@ -149,6 +149,80 @@ failed. A missing final result cannot pass. A successful `recorder_passed`
 on its own covers only the recorded workload. Participant logs are in
 `$out/logs/`.
 
+## Stop and return a storage replica
+
+Run the paired process trial on Linux with Bash and Python 3.10 or newer
+with SQLite support. Use a fresh output directory. Keep the cluster private
+to this test. Other S3 requests invalidate the request counts.
+
+```sh
+out=$(mktemp -d)
+./scripts/uat-s3-tests --smoke history-storage-return --data-dir "$out" --repeat 3
+python3 -B scripts/_history_storage_test.py "$out"
+cargo run -q -p s3-history -- "$out/history-1-quiet/history.json"
+cargo run -q -p s3-history -- "$out/history-1-traffic/history.json"
+```
+
+Each iteration uses two fresh unversioned buckets on one local authority,
+one HTTPS frontend and three storage processes. Node 2 holds one of the
+two EC 1+1 shards for the affected payload on PG 0. Its metadata PG 1,
+the control object's payload PG 2 and metadata PG 3, and the bucket PG
+all use nodes 0 and 1. The harness retains the buckets and disks for
+inspection. Use the saved snapshots for earlier iterations.
+
+The [recorder](../s3-tests/src/bin/history_record/storage_return.rs) and
+[supervisor](../../scripts/_history-storage-return.sh) synchronize between
+requests. Each `history-N-quiet/` and `history-N-traffic/` contains
+`scenario.json`, `history.json`, `run.json`, the stopped process log and
+seven [read-only snapshots](../../scripts/_history_storage.py).
+
+| Snapshots | What happens between them |
+| --- | --- |
+| `before` and `down` | After two PUTs, terminate node 2 and verify its exit. |
+| `down` and `outage` | In quiet mode, issue no S3 requests. In traffic mode, GET both objects and PUT and GET an independent key. Allow one second for background work. |
+| `outage` and `returned` | Start node 2 with its original disk and wait for its listener. |
+| `returned` and `quiet_end` | Sample serving counts without S3 traffic for at least two seconds. Allow up to 15 seconds including the closing snapshot. |
+| `quiet_end` and `after_reads` | GET and HEAD both original keys. In traffic mode also GET the independent key written during the outage. |
+| `after_reads` and `after_writes` | PUT and GET fresh keys on both payload PGs. |
+
+Snapshots include request counters, process identity, control-plane epochs,
+acting sets, durable commands and maintenance work, replica progress and
+physical shard hashes. Each snapshot spans multiple read-only observations
+with recorded start and end times. A stopped disk remains locally observable.
+The initial data PG primary is identified by the node holding the fresh
+[shard acknowledgements](../storage/src/cluster/payload_operations.rs).
+It can differ between clusters. When that primary stops, its previous
+lease can delay activation. `quiet_end.json` preserves the serving samples
+and diagnostic errors during this interval.
+
+The return gate requires a newer serving incarnation and epoch, the expected
+acting sets, intact shards, matching replica state and no outstanding work
+before validation. Later progress cannot rescue a failed quiet interval.
+Every snapshot must retain the shard locations, acknowledgements and file
+hashes observed when each key first appeared. Each replica's applied index
+must advance or hold within an epoch. Only a newer epoch permits an index
+reset. The same PG, epoch and index must always yield the same log hash
+and state digest, even across replicas.
+
+Each snapshot samples frontend metrics before the control-plane and disk
+observations (`metrics_start`) and again after them (`metrics`). A change in
+repair or backfill write counters during collection invalidates convergence
+even if the durable queue is already empty. The supervisor records these
+deltas by phase in `snapshot_maintenance_changes`.
+
+Reads can queue work that remains pending or finishes after writes resume.
+The gate checks both samples of the queue depths and the durable repair
+and backfill rows. It reports newly pending work in `post_validation_pending`
+and completed writes in `post_validation_changes`. Either leaves autonomous
+convergence unconfirmed and read assistance unresolved. The observations
+end at the final metrics sample.
+
+Only `result.json` from the supervisor can pass the scenario. It includes
+the final participant checks and links outage attempts by ID to intervals
+in `run.json`. A missing result is incomplete evidence. The Python test
+command changes copies of the first pair in memory to check that missed
+boundaries and recovery gaps fail. Offline Rust replay checks S3 safety alone.
+
 ## Trace contract
 
 Use `s3-unversioned-empty-v2` only for a fresh namespace with versioning never

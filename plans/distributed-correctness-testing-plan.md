@@ -4,9 +4,9 @@
 # Distributed correctness testing
 
 Roadmap status **Active**, 2026-12-14. The [checker and recorder](../crates/s3-history/README.md)
-have passed a multi-process baseline and verified a frontend exit after
-PUT publication. Next, exercise a storage replica outage and return with
-its disk, including a separate quiet recovery trial, in milestone 3.
+have verified frontend exit after PUT publication and a short storage
+outage with the original disk. Next in milestone 3, measure spare selection
+and activation during a storage-only outage under stable authority leadership.
 This work proceeds independently of replacement and automatic rejoin.
 
 ## Decision
@@ -307,6 +307,45 @@ within 24–31 ms of the lost reply, rounded to milliseconds. Metadata and
 payload routes and shard locations matched across the exit for both keys.
 This measures continued service with intact storage. No placement change,
 repair, automatic rejoin or authority clock recovery was exercised.
+
+### Storage replica return with its original disk
+
+The [paired trial](../crates/s3-history/README.md#stop-and-return-a-storage-replica)
+stops one storage process between requests and verifies exit before releasing
+any outage traffic. A single local authority stays up. The outage is shorter
+than the configured ten-second lease. Restarting the same disk is the only
+environmental restoration. The gate requires the authority to observe a new
+incarnation and all eight PGs to serve on their original acting sets before
+reads resume. No operator command changes placement during the trial.
+
+Exploratory two-second and six-second observations each found seven of
+eight PGs serving after the listener returned. In both quiet trials the
+stopped node had been the payload primary. Attempt 13, a PUT targeting
+that PG, returned `503 SlowDown`. The histories were inconclusive.
+The [activation fence](../crates/storage/src/control_plane_lease.rs)
+protects a previous primary until its lease deadline plus clock skew
+allowance. The trial now records the original primary and samples the
+serving map throughout a quiet window of at least two seconds, allowing
+15 seconds including the closing snapshot. This covers the ten-second
+lease, skew allowance and time to peer. A missed deadline still fails.
+
+Three consecutive paired iterations produced legal, reproducible histories
+of ten attempts in quiet mode and fifteen under traffic. The latter included
+an affected GET and an independent PUT and GET while the replica was down,
+then a second GET of that write after restart. The gate verifies continuous
+shard evidence and monotonic replica log positions across snapshots.
+Repair and backfill counters must stay stable while each snapshot reads
+the control plane and disks. Newly pending or completed repair or backfill
+work during validation or after writes resume leaves autonomous convergence
+unconfirmed and read assistance unresolved.
+In a separate pair the stopped node initially held the payload primary.
+The first quiet sample with all eight PGs serving in a new epoch arrived
+about 11 seconds after the return snapshot. In the next trial the primary
+stayed on the survivor and the closing observation began after 2.3 seconds.
+The initial shards were intact, no durable catch-up work was observed, and
+validation reads showed no repair or backfill writes. This covers ordinary
+peering after a brief restart. Outage beyond lease expiry, replacement, missing shards,
+re-admission after removal and leadership changes remain separate cases.
 
 ## 4. Deterministic publication and recovery pilot
 

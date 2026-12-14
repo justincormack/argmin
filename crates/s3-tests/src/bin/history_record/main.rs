@@ -5,6 +5,8 @@
 
 mod frontend_exit;
 mod record;
+#[cfg(feature = "uat-pg-topology")]
+mod storage_return;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -24,7 +26,7 @@ use serde_json::{json, Value};
 use wire::Frontend;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY]";
+const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic]";
 
 struct Config {
     dir: PathBuf,
@@ -33,6 +35,8 @@ struct Config {
     seed: u64,
     bytes: usize,
     frontend_exit: Option<PathBuf>,
+    #[cfg(feature = "uat-pg-topology")]
+    storage_return: Option<storage_return::Mode>,
 }
 
 fn origin(input: &str) -> Result<String, Error> {
@@ -60,9 +64,13 @@ impl Config {
         let mut seed = 1;
         let mut bytes = 4096;
         let mut frontend_exit = None;
+        #[cfg(feature = "uat-pg-topology")]
+        let mut storage_return = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or(USAGE)?;
             match flag.as_str() {
+                #[cfg(feature = "uat-pg-topology")]
+                "--storage-return" => storage_return = Some(storage_return::Mode::parse(&value)?),
                 "--frontend-exit" => frontend_exit = Some(PathBuf::from(value)),
                 "--seed" => seed = value.parse()?,
                 "--bytes" => bytes = value.parse()?,
@@ -90,6 +98,10 @@ impl Config {
         {
             return Err(USAGE.into());
         }
+        #[cfg(feature = "uat-pg-topology")]
+        if storage_return.is_some() && endpoints.len() != 1 {
+            return Err(USAGE.into());
+        }
         Ok(Self {
             dir,
             endpoints,
@@ -97,6 +109,8 @@ impl Config {
             seed,
             bytes,
             frontend_exit,
+            #[cfg(feature = "uat-pg-topology")]
+            storage_return,
         })
     }
 }
@@ -123,6 +137,8 @@ fn binary_digest() -> Result<String, Error> {
 enum ReportKind {
     Healthy,
     FrontendExit,
+    #[cfg(feature = "uat-pg-topology")]
+    StorageReturn,
 }
 
 fn persist(
@@ -150,6 +166,8 @@ fn persist(
     // For a process trial the parent still has to check its own children.
     let (format, verdict) = match kind {
         ReportKind::Healthy => ("s3-healthy-run-v1", "passed"),
+        #[cfg(feature = "uat-pg-topology")]
+        ReportKind::StorageReturn => ("s3-storage-return-run-v1", "recorder_passed"),
         ReportKind::FrontendExit => ("s3-frontend-exit-run-v2", "recorder_passed"),
     };
     run["format"] = json!(format);
@@ -246,11 +264,20 @@ async fn run(mut config: Config) -> Result<(), Error> {
             .map_err(|_| format!("could not create test bucket {bucket}"))?;
         Ok(())
     };
+    #[cfg(feature = "uat-pg-topology")]
+    let storage_trial = config
+        .storage_return
+        .map(storage_return::Trial::new)
+        .transpose()?;
+    #[cfg(feature = "uat-pg-topology")]
+    let bucket = storage_trial
+        .as_ref()
+        .map(|t| t.bucket.clone())
+        .unwrap_or_else(s3_tests::unique_bucket);
+    #[cfg(not(feature = "uat-pg-topology"))]
     let bucket = s3_tests::unique_bucket();
     create_bucket(&bucket).await?;
     let recorder = make_recorder(&bucket);
-    recorder.workload().await;
-    let (history, observations) = recorder.finish();
     let mut run = json!({
         "run_id": bucket,
         "initial_state": "fresh unversioned bucket",
@@ -265,6 +292,12 @@ async fn run(mut config: Config) -> Result<(), Error> {
         "interventions": [],
         "recovery": "unmeasured",
     });
+    #[cfg(feature = "uat-pg-topology")]
+    if let Some(storage_trial) = storage_trial {
+        return storage_trial.run(&config.dir, recorder, run).await;
+    }
+    recorder.workload().await;
+    let (history, observations) = recorder.finish();
     if let Some(trial) = &trial {
         run["topology"] = trial.topology.clone();
     }
