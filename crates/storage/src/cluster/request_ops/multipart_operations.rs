@@ -15,6 +15,12 @@ fn inconclusive_multipart_apply_failure_requires_uncertainty(
         || metadata_command_apply_error_requires_exact_confirmation(error)
 }
 
+enum StreamPutCommit {
+    NewlyInstalled,
+    ExactPending,
+    Published,
+}
+
 impl super::StorageCluster {
     fn release_upload_part_stream_create_resources(
         &self,
@@ -436,6 +442,63 @@ impl super::StorageCluster {
         )
     }
 
+    // A definitive conflict leaves the contender for the session retry loop.
+    // Once dispatch is uncertain, never go back through predicate evaluation
+    // on the strength of a timeout or an empty slot.
+    fn install_stream_put_commit(
+        &self,
+        _publisher: impl crate::metadata_command::TerminalSessionRetryMetadataCommandPublisher,
+        command: &mut MetadataCommandEnvelope,
+        effect_fence: AdmittedRouteEffectFence,
+        deadline: Instant,
+    ) -> Result<Option<StreamPutCommit>, ObjectPgActionError> {
+        let pg_id = command.id().pg_id();
+        let bucket = command.bucket_name().clone();
+        match self.try_install_pending_metadata_command_for_bucket_with_effect_fence_until(
+            pg_id,
+            &bucket,
+            command,
+            Some(effect_fence),
+            deadline,
+        ) {
+            Ok(true) => Ok(Some(StreamPutCommit::NewlyInstalled)),
+            Ok(false) => Ok(None),
+            Err(error) if error.kind() == MetadataCommandApplyErrorKind::MayHaveApplied => {
+                let confirmation_deadline =
+                    Instant::now() + METADATA_COMMAND_PUBLICATION_CONFIRM_BUDGET;
+                #[cfg(any(test, feature = "test-hooks"))]
+                let confirmation_deadline = if super::retry_test_control::put_command_work_action(
+                    self,
+                    command,
+                    super::PutWorkflowTestPoint::ObjectBeforeConfirmation,
+                ) {
+                    Instant::now()
+                } else {
+                    confirmation_deadline
+                };
+                match self.observe_put_pending_install_until(
+                    command,
+                    deadline,
+                    confirmation_deadline,
+                )? {
+                    super::PutInstallObservation::Published => Ok(Some(StreamPutCommit::Published)),
+                    super::PutInstallObservation::ExactPending => {
+                        Ok(Some(StreamPutCommit::ExactPending))
+                    }
+                    super::PutInstallObservation::InstallationExcluded => {
+                        Err(Self::object_metadata_command_outcome_unconfirmed_error(command))
+                    }
+                }
+            }
+            Err(error)
+                if matches!(error.source(), StoreError::MetadataCommandLogConflict { .. }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(ObjectPgActionError::Store(error.into_source())),
+        }
+    }
+
     pub(super) fn finalize_put_object_stream_with_route_validation<
         T,
         E,
@@ -468,6 +531,15 @@ impl super::StorageCluster {
             mut validate_committed_encryption,
             mut action,
         } = callbacks;
+        // Observe the callback itself on both preparation and reinspection.
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut action = |snapshot| {
+            let _ = super::retry_test_control::put_workflow_action(
+                self,
+                super::PutWorkflowTestPoint::StreamEvaluation,
+            );
+            action(snapshot)
+        };
         let publisher =
             crate::metadata_command::metadata_command_publisher!(FinalizePutObjectStream);
         let super::PutObjectMutationEffectRoute {
@@ -524,7 +596,7 @@ impl super::StorageCluster {
             }};
         }
 
-        let (command, new_pending_command, prepared) = loop {
+        let (mut command, commit_state, prepared) = loop {
             let mut projected_same_object_command = None;
             require_valid_route().map_err(ObjectPgActionError::Store)?;
             finalization_work_budget
@@ -781,8 +853,8 @@ impl super::StorageCluster {
                 same_object_publication_already_projected = Some(projected_same_object_command);
             }
 
-            let (command, new_pending_command) = match pending_command {
-                Some(command) => (command, false),
+            let (command, commit_state) = match pending_command {
+                Some(command) => (command, StreamPutCommit::ExactPending),
                 None => {
                     let version_id = if prepared.versioning == BucketVersioningState::Enabled {
                         self.reserve_next_object_version_for_completion_with_effect_fence(
@@ -815,7 +887,7 @@ impl super::StorageCluster {
                         self.metadata_command_apply_test_hook_scope_id(),
                     );
                     require_valid_route().map_err(ObjectPgActionError::Store)?;
-                    let command = match finalization_route.build_commit_command(
+                    let mut command = match finalization_route.build_commit_command(
                         BuildStreamPutCommitCommandReq {
                             total_size,
                             expected_snapshot: &storage_snapshot,
@@ -915,60 +987,66 @@ impl super::StorageCluster {
                         Err(error) => return Err(error),
                     };
                     require_valid_route().map_err(ObjectPgActionError::Store)?;
-                    match self.install_terminal_session_retry_metadata_command(
+                    let Some(state) = self.install_stream_put_commit(
                         publisher,
-                        pg_id,
-                        bucket,
-                        &command,
-                        Some(effect_fence),
-                        |pending| {
-                            matches!(
-                                pending.payload(),
-                                MetadataCommandPayload::CommitDirectPutObject(commit)
-                                if commit.matches_stream_session(bucket, key, session_id)
-                            )
-                        },
-                    )? {
-                        super::TerminalSessionRetryInstallOutcome::Installed => {}
-                        super::TerminalSessionRetryInstallOutcome::MatchingContenderVisible(_)
-                        | super::TerminalSessionRetryInstallOutcome::UnrelatedContenderVisible
-                        | super::TerminalSessionRetryInstallOutcome::ContentionWithoutVisibleCommand => {
-                            continue;
-                        }
-                    }
-                    (command, true)
+                        &mut command,
+                        effect_fence,
+                        finalization_work_budget.deadline(),
+                    )? else {
+                        continue;
+                    };
+                    (command, state)
                 }
             };
-            break (command, new_pending_command, prepared);
+            break (command, commit_state, prepared);
         };
 
-        let apply_outcome = if new_pending_command {
-            match self.apply_new_object_metadata_command_for_bucket_or_reinspect(
-                pg_id,
-                bucket,
-                &command,
-                &mut finalization_work_budget,
-            )? {
-                NewObjectMetadataCommandApplyOutcome::Applied
-                | NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery
-                | NewObjectMetadataCommandApplyOutcome::TerminalCleanupPending => {
-                    super::ExactPendingObjectMetadataCommandOutcome::Applied
-                }
-                NewObjectMetadataCommandApplyOutcome::Reinspect(_) => {
-                    super::ExactPendingObjectMetadataCommandOutcome::Reinspect
-                }
-                NewObjectMetadataCommandApplyOutcome::Abandoned(error) => {
-                    return Err(error);
+        use super::ExactPendingObjectMetadataCommandOutcome as Outcome;
+        let apply = match commit_state {
+            StreamPutCommit::Published => Ok(Outcome::Applied),
+            StreamPutCommit::NewlyInstalled => {
+                match self.apply_new_object_metadata_command_for_bucket_or_reinspect(
+                    pg_id,
+                    bucket,
+                    &command,
+                    &mut finalization_work_budget,
+                ) {
+                    Ok(NewObjectMetadataCommandApplyOutcome::Applied
+                        | NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery
+                        | NewObjectMetadataCommandApplyOutcome::TerminalCleanupPending) => {
+                        Ok(Outcome::Applied)
+                    }
+                    Ok(NewObjectMetadataCommandApplyOutcome::Reinspect(_)) => Ok(Outcome::Reinspect),
+                    Ok(NewObjectMetadataCommandApplyOutcome::Abandoned(error)) => return Err(error),
+                    Err(error) => Err(error),
                 }
             }
-        } else {
-            self.apply_exact_pending_object_metadata_command_or_reinspect_with_work_budget(
-                pg_id,
-                super::ExactPendingObjectMetadataCommand::for_checked_request(&command),
-                &mut finalization_work_budget,
-            )?
+            StreamPutCommit::ExactPending => self
+                .apply_exact_pending_object_metadata_command_or_reinspect_with_work_budget(
+                    pg_id,
+                    super::ExactPendingObjectMetadataCommand::for_checked_request(&command),
+                    &mut finalization_work_budget,
+                ),
         };
-        if apply_outcome == super::ExactPendingObjectMetadataCommandOutcome::Reinspect {
+        // The request budget can run out between installation and apply. A
+        // retained command may still publish even when apply reports pressure.
+        let apply_outcome = match apply {
+            Err(error) if object_pg_action_error_is_retryable_command_observation(&error) => {
+                match self.observe_put_pending_install_until(
+                    &mut command,
+                    finalization_work_budget.deadline(),
+                    Instant::now() + METADATA_COMMAND_PUBLICATION_CONFIRM_BUDGET,
+                )? {
+                    super::PutInstallObservation::Published => Outcome::Applied,
+                    super::PutInstallObservation::ExactPending
+                    | super::PutInstallObservation::InstallationExcluded => {
+                        return Err(Self::object_metadata_command_outcome_unconfirmed_error(&command));
+                    }
+                }
+            }
+            result => result?,
+        };
+        if apply_outcome == Outcome::Reinspect {
             #[cfg(test)]
             maybe_run_snapshot_reinspection_hook(
                 self.metadata_command_apply_test_hook_scope_id(),

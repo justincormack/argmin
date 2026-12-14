@@ -139,6 +139,26 @@ mod pending_command_terminal_cleanup_tests {
     }
 
     #[test]
+    fn node_deadline_reply_and_lost_apply_reply_have_different_retry_evidence() {
+        let expired = StoreError::StorageRpcDeadlineExceeded {
+            node_id: 7,
+            operation: "test metadata command apply",
+            detail: crate::error::StorageNodeFailureDetail::new("test deadline"),
+        };
+        assert!(expired.is_operation_deadline_exhaustion());
+        let expired = BucketSnapshotLoadError::Store(expired);
+        assert!(metadata_command_apply_error_is_contention(&expired));
+        assert!(metadata_command_apply_transport_error_is_retryable(&expired));
+        let lost = remote_failure(StorageRpcErrorCode::TransportTimeout);
+        assert!(!metadata_command_apply_error_is_contention(&lost));
+        assert!(metadata_command_apply_transport_error_is_retryable(&lost));
+        let local = StoreError::OperationDeadlineExceeded {
+            context: "test caller deadline",
+        };
+        assert!(!metadata_command_apply_error_is_contention(&local.into()));
+    }
+
+    #[test]
     fn metadata_command_apply_retries_only_remote_transient_failures() {
         assert!(metadata_command_apply_transport_error_is_retryable(
             &remote_failure(StorageRpcErrorCode::TransportTimeout)

@@ -233,6 +233,15 @@ fn check_rejected_commit(fault: Fault, stage: RejectionStage) {
                 ))
             }))
     });
+    let evaluations = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&evaluations);
+    let _evaluation = fixture.cluster.test_put_workflow_action(
+        crate::cluster::PutWorkflowTestPoint::DirectEvaluation,
+        Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+    );
     let action_calls = AtomicUsize::new(0);
     let result = route.commit_direct_object(payload, &prepared, |snapshot| {
         assert_eq!(snapshot.existing_etag.is_some(), with_contender);
@@ -243,6 +252,10 @@ fn check_rejected_commit(fault: Fault, stage: RejectionStage) {
             Err("condition rejected")
         }
     });
+    assert_eq!(
+        evaluations.load(Ordering::SeqCst),
+        action_calls.load(Ordering::SeqCst)
+    );
     if abandon {
         assert_eq!(installed.load(Ordering::SeqCst), 1);
         assert_eq!(

@@ -905,6 +905,8 @@ fn store_error_response(error: StoreError) -> StorageRpcErrorResponse {
             code: StorageRpcErrorCode::NotFound,
             message: "not found".to_string(),
         },
+        // PUT retry budgets live on the owning cluster. Moving a budget to a node
+        // would require a wire representation for publication and mutation evidence.
         StoreError::MetadataCommandContention { context } | StoreError::MetadataCommandRetryWorkExhausted { context, .. } => StorageRpcErrorResponse {
             code: StorageRpcErrorCode::MetadataCommandContention,
             message: format!("metadata command contention during {context}"),
@@ -1007,15 +1009,11 @@ fn bucket_snapshot_error_response(error: BucketSnapshotLoadError) -> StorageRpcE
             code: StorageRpcErrorCode::BucketWriteReservationNotFound,
             message: reservation_id,
         },
-        BucketSnapshotLoadError::Store(StoreError::MetadataCommandContention { context } | StoreError::MetadataCommandRetryWorkExhausted { context, .. }) => {
-            StorageRpcErrorResponse {
-                code: StorageRpcErrorCode::MetadataCommandContention,
-                message: format!("metadata command contention during {context}"),
-            }
-        }
-        BucketSnapshotLoadError::Store(error @ StoreError::OperationDeadlineExceeded { .. }) => {
-            store_error_response(error)
-        }
+        BucketSnapshotLoadError::Store(error @ (
+            StoreError::MetadataCommandContention { .. }
+            | StoreError::MetadataCommandRetryWorkExhausted { .. }
+            | StoreError::OperationDeadlineExceeded { .. }
+        )) => store_error_response(error),
         BucketSnapshotLoadError::Store(error @ StoreError::RouteMapExpired { .. }) => {
             store_error_response(error)
         }
@@ -1059,12 +1057,11 @@ fn object_pg_error_response(error: ObjectPgActionError) -> StorageRpcErrorRespon
             message: "multipart completion current object differs from initiation identity"
                 .to_string(),
         },
-        ObjectPgActionError::Store(StoreError::MetadataCommandContention { context } | StoreError::MetadataCommandRetryWorkExhausted { context, .. }) => {
-            StorageRpcErrorResponse {
-                code: StorageRpcErrorCode::MetadataCommandContention,
-                message: format!("metadata command contention during {context}"),
-            }
-        }
+        ObjectPgActionError::Store(error @ (
+            StoreError::MetadataCommandContention { .. }
+            | StoreError::MetadataCommandRetryWorkExhausted { .. }
+            | StoreError::OperationDeadlineExceeded { .. }
+        )) => store_error_response(error),
         ObjectPgActionError::Store(error @ (StoreError::RouteMapExpired { .. }
         | StoreError::PgAllocationLifetimeUnavailable { .. })) => {
             store_error_response(error)

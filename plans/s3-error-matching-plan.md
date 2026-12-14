@@ -138,13 +138,38 @@ result and test the bytes a client receives.
   same key and condition. The mapper checks execution identity at runtime.
   Generic validation errors, including the 501 adapter, still use the
   permission table above.
-- [ ] Trace lock-wait expiry and retry exhaustion through `admission.rs` and
-  `session.rs` in `crates/storage/src/storage_node_server/` to the final caller.
-  Remote paths can collapse pressure into
-  `MetadataCommandContention` or lose `MetadataCommandRetryWorkExhausted` detail.
-  Exercise local and remote retries through to the wire before claiming parity.
-  Preserve publication knowledge. Review any necessary storage protocol change
-  separately.
+- [x] Trace ordinary PUT lock expiry and retry exhaustion through local and
+  remote storage. [Lock admission](../crates/storage/src/storage_node_server/admission.rs)
+  and [PG operations](../crates/storage/src/storage_node_server/session.rs)
+  report expiry with the existing deadline reply. The
+  [client](../crates/storage/src/node_client.rs) distinguishes an explicit node
+  deadline from generic contention and from a lost reply after dispatch.
+  [HTTP tests](../crates/server-http/src/http/serve/tests/error_contracts_pressure.rs)
+  cover a held Unix-socket node lock, buffered and streaming retry exhaustion,
+  `SlowDown`/503 with `Retry-After`, cleanup and a subsequent conditional PUT.
+  [Streaming finalization](../crates/storage/src/cluster/request_ops/multipart_operations.rs)
+  preserves `MayHaveApplied` on pending installation. Both PUT paths check
+  publication and exact command identity before interpreting a lost reply.
+  [Unix RPC regressions](../crates/server-http/src/http/serve/tests/error_contracts_recovery.rs)
+  discard a successful install reply. Streaming PUT returns 200 after completing
+  the exact pending command or confirming another writer already published it.
+  An expired confirmation returns opaque `InternalError`/500 and leaves the
+  exact command and stream session for recovery. The tests count evaluation
+  callbacks during preparation and reinspection. They allow retries before
+  installation and require zero reevaluations after the lost reply.
+  If publication races slot inspection, the [PUT owner](../crates/storage/src/cluster/payload_operations.rs)
+  checks the acting set and primary log under the same primary critical
+  section as the slot. Buffered cleanup requires a durable abandonment or
+  proof that the log has not reached the candidate and installation is
+  blocked by expiry or a disjoint owner of that index. Inconclusive evidence
+  retains recovery ownership. Both body modes exercise a second writer
+  completing the command between the first observation and the slot read,
+  with GET checks before and after the original request returns.
+  The [owning cluster](../crates/storage/src/cluster/core.rs) retains the PUT
+  retry budget, publication knowledge and mutation observations in both
+  deployments. RPC v41 would reduce node-originated
+  `MetadataCommandRetryWorkExhausted` to contention. Review a separate protocol
+  change before moving budget ownership onto a node.
 - [ ] Measure the cost of the shared HTTP/1 framing observer and flush barrier in
   `http/contracts/transport.rs` on successful GETs. Compare latency, throughput
   and admission lifetime under load and cancellation. Preserve the observed

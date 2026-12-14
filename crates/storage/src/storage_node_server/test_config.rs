@@ -4529,7 +4529,30 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
     }
 
     #[test]
-    fn metadata_command_lock_wait_times_out_with_contention_error() {
+    fn storage_node_deadline_responses_are_distinct_from_generic_contention() {
+        let check = |source: fn() -> StoreError, expected| {
+            assert_eq!(store_error_response(source()).code, expected);
+            assert_eq!(
+                bucket_snapshot_error_response(BucketSnapshotLoadError::Store(source())).code,
+                expected
+            );
+            assert_eq!(
+                object_pg_error_response(ObjectPgActionError::Store(source())).code,
+                expected
+            );
+        };
+        check(
+            || StoreError::OperationDeadlineExceeded { context: "test" },
+            StorageRpcErrorCode::TransportTimeout,
+        );
+        check(
+            || StoreError::MetadataCommandContention { context: "test" },
+            StorageRpcErrorCode::MetadataCommandContention,
+        );
+    }
+
+    #[test]
+    fn metadata_command_lock_wait_times_out_with_deadline_error() {
         let locks = StorageNodeMetadataCommandLocks::default();
         let pg_id = PgId::new(0);
         let first = locks.acquire(NodeId::new(7), pg_id, None).unwrap();
@@ -4547,9 +4570,9 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
 
         assert!(
             started.elapsed() < Duration::from_secs(1),
-            "metadata-command lock wait should return a bounded contention error"
+            "metadata-command lock wait should return a bounded deadline error"
         );
-        assert_eq!(err.code, StorageRpcErrorCode::MetadataCommandContention);
+        assert_eq!(err.code, StorageRpcErrorCode::TransportTimeout);
         assert!(err.message.contains("metadata command lock wait"));
         assert_eq!(
             locks.waiting_for_test(pg_id),
@@ -4584,7 +4607,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             Instant::now() < deadline + Duration::from_millis(250),
             "metadata-command lock wait should not use its independent default timeout"
         );
-        assert_eq!(err.code, StorageRpcErrorCode::MetadataCommandContention);
+        assert_eq!(err.code, StorageRpcErrorCode::TransportTimeout);
         assert!(err.message.contains("metadata command lock wait"));
     }
 
@@ -9180,6 +9203,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             matches!(
                 error,
                 BucketSnapshotLoadError::Store(StoreError::OperationDeadlineExceeded { .. })
+                    | BucketSnapshotLoadError::Store(StoreError::StorageRpcDeadlineExceeded { .. })
                     | BucketSnapshotLoadError::Store(StoreError::StorageRpc {
                         failure: StorageRpcErrorCode::TransportTimeout,
                         ..
@@ -10040,12 +10064,8 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
                 }
                 assert!(matches!(
                     source,
-                    BucketSnapshotLoadError::Store(StoreError::StorageRpc {
-                        failure,
-                        ..
-                    }) if failure.wire_code()
-                        == crate::storage_rpc::StorageRpcWireErrorCode::MetadataCommandContention
-                ), "retry must follow authenticated RPC contention, got {source:?}");
+                    BucketSnapshotLoadError::Store(StoreError::StorageRpcDeadlineExceeded { node_id: 0, .. })
+                ), "retry must follow an authenticated node deadline reply, got {source:?}");
                 retry_hook_ran_for_hook.store(true, Ordering::Release);
                 drop(
                     held_witness_lock_for_hook

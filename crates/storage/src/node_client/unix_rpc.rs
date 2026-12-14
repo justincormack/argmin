@@ -3715,7 +3715,20 @@ impl UnixStorageNodeClient {
             })
             .map_err(MetadataCommandPendingSlotInsertError::may_have_applied)?;
         match response.outcome {
-            StorageRpcMetadataCommandPendingSlotInsertOutcome::Inserted => Ok(()),
+            StorageRpcMetadataCommandPendingSlotInsertOutcome::Inserted => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if self
+                    .endpoint
+                    .unix_socket_path()
+                    .is_some_and(|path| crate::test_support::lose_put_install_reply(path, command))
+                {
+                    return Err(StorageRpcRequestDispatchFailure::MayHaveApplied(
+                        storage_rpc_endpoint_deadline_expired(self.node_id, kind.operation_name()),
+                    )
+                    .into_metadata_command_pending_slot_insert_error());
+                }
+                Ok(())
+            }
             StorageRpcMetadataCommandPendingSlotInsertOutcome::PendingConflict {
                 pg_id,
                 cluster_epoch,

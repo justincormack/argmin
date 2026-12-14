@@ -28,7 +28,8 @@ pub(super) fn store_cause(error: &StoreError) -> StorageExecutionCause {
         StoreError::ShardStore { source, .. } => store_cause(source),
         StoreError::ClusterMapHistoryReferenceLimitExceeded { .. }
         | StoreError::StorageRpcResourceExhausted { .. } => C::Pressure(P::Capacity),
-        StoreError::OperationDeadlineExceeded { .. } => C::Pressure(P::Deadline),
+        StoreError::OperationDeadlineExceeded { .. }
+        | StoreError::StorageRpcDeadlineExceeded { .. } => C::Pressure(P::Deadline),
         StoreError::MetadataCommandRetryWorkExhausted {
             observed_put_mutation: true,
             ..

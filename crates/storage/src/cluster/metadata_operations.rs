@@ -4508,10 +4508,11 @@ impl StorageCluster {
         match result {
             Ok(()) => Ok(Some(())),
             Err(error)
-                if matches!(
-                    error.source(),
-                    StoreError::MetadataCommandPendingConflict { .. }
-                ) =>
+                if error.kind() == MetadataCommandApplyErrorKind::Definitive
+                    && matches!(
+                        error.source(),
+                        StoreError::MetadataCommandPendingConflict { .. }
+                    ) =>
             {
                 self.emit_metadata_command_conflict(
                     Some(primary.node_id()),
@@ -4796,10 +4797,12 @@ impl StorageCluster {
                     SnapshotSensitiveCandidateTerminalState::Exact => {
                         return Ok(SnapshotSensitiveInstallOutcome::Installed);
                     }
-                    SnapshotSensitiveCandidateTerminalState::Different => {
+                    SnapshotSensitiveCandidateTerminalState::Different if !*install_may_have_applied => {
                         return Ok(SnapshotSensitiveInstallOutcome::ReinspectSnapshot);
                     }
-                    SnapshotSensitiveCandidateTerminalState::NotTerminal => {}
+                    // A later conflict cannot undo an earlier lost reply.
+                    SnapshotSensitiveCandidateTerminalState::Different
+                    | SnapshotSensitiveCandidateTerminalState::NotTerminal => {}
                 }
                 if *install_may_have_applied {
                     if self
@@ -4855,6 +4858,16 @@ impl StorageCluster {
                         self.metadata_command_apply_test_hook_scope_id(),
                         work_budget,
                     );
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                if *install_may_have_applied
+                    && retry_test_control::put_command_work_action(
+                        self,
+                        command,
+                        PutWorkflowTestPoint::DirectInstallUncertain,
+                    )
+                {
+                    work_budget.expire_for_test();
                 }
                 if *install_may_have_applied
                     && self

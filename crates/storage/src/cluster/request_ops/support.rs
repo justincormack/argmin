@@ -105,6 +105,7 @@ fn metadata_command_terminal_cleanup_error_is_retryable(error: &StoreError) -> b
         StoreError::Io { .. }
             | StoreError::MetadataCommandTerminalEntryPending { .. }
             | StoreError::OperationDeadlineExceeded { .. }
+            | StoreError::StorageRpcDeadlineExceeded { .. }
             | StoreError::StorageRpcResourceExhausted { .. }
             | StoreError::MetadataCommandContention { .. }
             | StoreError::MetadataCommandRetryWorkExhausted { .. }
@@ -132,6 +133,7 @@ pub(super) fn metadata_command_apply_transport_error_is_retryable(
         error,
         BucketSnapshotLoadError::Store(
             StoreError::StorageRpcResourceExhausted { .. }
+                | StoreError::StorageRpcDeadlineExceeded { .. }
                 | StoreError::StorageRpc {
                     failure: StorageRpcErrorCode::TransportTimeout
                         | StorageRpcErrorCode::TransportClosed
@@ -142,10 +144,14 @@ pub(super) fn metadata_command_apply_transport_error_is_retryable(
     )
 }
 
-pub(super) fn store_error_is_metadata_command_contention(error: &StoreError) -> bool {
+// Retry an explicit node-side lock rejection on the same bounded path as
+// contention. A transport timeout has separate publication and recovery rules.
+pub(super) fn store_error_is_command_contention_or_deadline(error: &StoreError) -> bool {
     matches!(
         error,
-        StoreError::MetadataCommandContention { .. } | StoreError::MetadataCommandRetryWorkExhausted { .. }
+        StoreError::MetadataCommandContention { .. }
+            | StoreError::MetadataCommandRetryWorkExhausted { .. }
+            | StoreError::StorageRpcDeadlineExceeded { .. }
             | StoreError::StorageRpc {
                 failure: StorageRpcErrorCode::MetadataCommandContention,
                 ..
@@ -159,7 +165,7 @@ pub(super) fn metadata_command_apply_error_is_contention(
     matches!(
         error,
         BucketSnapshotLoadError::Store(error)
-            if store_error_is_metadata_command_contention(error)
+            if store_error_is_command_contention_or_deadline(error)
     )
 }
 
@@ -334,6 +340,7 @@ fn store_error_is_retryable_command_observation(error: &StoreError) -> bool {
         | StoreError::PgNotActive { .. }
         | StoreError::ShardPgNotActive { .. }
         | StoreError::MetadataCommandTerminalEntryPending { .. }
+        | StoreError::StorageRpcDeadlineExceeded { .. }
         | StoreError::OperationDeadlineExceeded { .. } => true,
         StoreError::ShardStore { source, .. } => {
             store_error_is_retryable_command_observation(source)

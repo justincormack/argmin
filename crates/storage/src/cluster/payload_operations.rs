@@ -35,7 +35,7 @@ fn object_version_allocator_command_contention(error: &ObjectPgActionError) -> b
     matches!(
         error,
         ObjectPgActionError::Store(error)
-            if request_ops::store_error_is_metadata_command_contention(error)
+            if request_ops::store_error_is_command_contention_or_deadline(error)
     )
 }
 
@@ -2461,21 +2461,15 @@ impl StorageCluster {
         )
     }
 
-    fn finish_direct_put_after_pending_install_uncertainty(
+    // An initial positive observation is sufficient. A negative observation
+    // cannot transfer cleanup authority across the gap before reading the slot.
+    fn observe_put_pending_install_until(
         &self,
-        pg_id: PgId,
-        bucket: &BucketName,
         command: &mut MetadataCommandEnvelope,
-        fallback_error: ObjectPgActionError,
-    ) -> Result<
-        (
-            request_ops::NewObjectMetadataCommandApplyOutcome,
-            bool,
-        ),
-        ObjectPgActionError,
-    > {
-        let confirmation_deadline =
-            Instant::now() + request_ops::METADATA_COMMAND_PUBLICATION_CONFIRM_BUDGET;
+        install_deadline: Instant,
+        confirmation_deadline: Instant,
+    ) -> Result<PutInstallObservation, ObjectPgActionError> {
+        let pg_id = command.id().pg_id();
         let mut observation_retries = 0;
         let publication = loop {
             let publication = match self.metadata_command_publication_state_on_acting_set_until(
@@ -2486,7 +2480,7 @@ impl StorageCluster {
             ) {
                 Ok(publication) => publication,
                 Err(error) => {
-                    return Err(Self::direct_put_pending_install_confirmation_error(
+                    return Err(Self::put_pending_install_confirmation_error(
                         command,
                         bucket_snapshot_error_to_object_pg_action_error(error),
                     ));
@@ -2496,142 +2490,188 @@ impl StorageCluster {
                 break publication;
             }
             if !sleep_after_metadata_contention_retry_until(
-                "confirm_direct_put_pending_install",
+                "confirm_put_pending_install",
                 Some(pg_id),
-                "direct PUT pending install publication observation blocked",
+                "PUT pending install publication observation blocked",
                 &mut observation_retries,
                 confirmation_deadline,
             ) {
-                let id = command.id();
-                return Err(ObjectPgActionError::Store(
-                    StoreError::MetadataCommandOutcomeUnconfirmed {
-                        pg_id: id.pg_id().get(),
-                        cluster_epoch: id.cluster_epoch(),
-                        log_index: id.log_index().get(),
-                    },
+                return Err(Self::object_metadata_command_outcome_unconfirmed_error(
+                    command,
                 ));
             }
         };
         match publication {
-            MetadataCommandPublicationState::Published => Ok((
-                request_ops::NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery,
-                true,
-            )),
+            MetadataCommandPublicationState::Published => Ok(PutInstallObservation::Published),
             MetadataCommandPublicationState::PublicationStarted
             | MetadataCommandPublicationState::Witnessed
             | MetadataCommandPublicationState::PublicationUnconfirmed => {
-                let id = command.id();
-                Err(ObjectPgActionError::Store(
-                    StoreError::MetadataCommandIrrevocableConvergencePending {
-                        pg_id: id.pg_id().get(),
-                        cluster_epoch: id.cluster_epoch(),
-                        log_index: id.log_index().get(),
-                    },
-                ))
+                Err(Self::object_metadata_command_irrevocable_error(command))
             }
-            MetadataCommandPublicationState::IrrevocableUnconfirmed => {
-                let id = command.id();
-                Err(ObjectPgActionError::Store(
-                    StoreError::MetadataCommandOutcomeUnconfirmed {
-                        pg_id: id.pg_id().get(),
-                        cluster_epoch: id.cluster_epoch(),
-                        log_index: id.log_index().get(),
-                    },
-                ))
-            }
+            MetadataCommandPublicationState::IrrevocableUnconfirmed => Err(
+                Self::object_metadata_command_outcome_unconfirmed_error(command),
+            ),
             MetadataCommandPublicationState::NotPublished => {
-                // Re-read the slot after publication inspection. The inspection
-                // serializes with pending installation on the primary; an insert
-                // that was already in flight must therefore be visible here.
-                let pending = self
-                    .pending_metadata_command_for_bucket_with_route_mode_until(
-                        pg_id,
-                        bucket,
-                        MetadataCommandRouteMode::Normal,
-                        command.id().cluster_epoch(),
-                        confirmation_deadline,
-                    )
-                    .map_err(|error| {
-                        Self::direct_put_pending_install_confirmation_error(
-                            command,
-                            ObjectPgActionError::Store(error),
-                        )
-                    })?;
-                if pending.as_ref() == Some(&*command) {
-                    let outcome = self
-                        .finish_new_object_metadata_command_after_uncertainty_until(
-                            pg_id,
-                            bucket,
-                            command,
-                            fallback_error,
-                            None,
-                            confirmation_deadline,
-                        )
-                        .map_err(|error| {
-                            Self::direct_put_pending_install_confirmation_error(command, error)
-                        })?;
-                    return Ok((outcome, true));
-                }
-                let Some(current) = pending else {
-                    return Ok((
-                        request_ops::NewObjectMetadataCommandApplyOutcome::Reinspect(
-                            fallback_error,
-                        ),
-                        false,
-                    ));
-                };
-                let certified_reissue = self
-                    .pending_metadata_command_is_certified_reissue_until(
-                        pg_id,
-                        command,
-                        &current,
-                        confirmation_deadline,
-                    )
-                    .map_err(|error| {
-                        Self::direct_put_pending_install_confirmation_error(
-                            command,
-                            bucket_snapshot_error_to_object_pg_action_error(error),
-                        )
-                    })?;
-                if !certified_reissue {
-                    return Ok((
-                        request_ops::NewObjectMetadataCommandApplyOutcome::Reinspect(
-                            fallback_error,
-                        ),
-                        false,
-                    ));
-                }
-                *command = current;
-                let outcome = self
-                    .finish_new_object_metadata_command_after_uncertainty_until(
-                        pg_id,
-                        bucket,
-                        command,
-                        fallback_error,
-                        None,
-                        confirmation_deadline,
-                    )
-                    .map_err(|error| {
-                        Self::direct_put_pending_install_confirmation_error(command, error)
-                    })?;
-                Ok((outcome, true))
+                #[cfg(any(test, feature = "test-hooks"))]
+                let _ = retry_test_control::put_command_work_action(
+                    self,
+                    command,
+                    PutWorkflowTestPoint::PutAfterUnpublishedObservation,
+                );
+                self.resolve_put_install_under_primary_lock(
+                    command,
+                    install_deadline,
+                    confirmation_deadline,
+                )
+                .map_err(|error| Self::put_pending_install_confirmation_error(command, error))
             }
         }
     }
 
-    fn direct_put_pending_install_confirmation_error(
+    fn resolve_put_install_under_primary_lock(
+        &self,
+        command: &mut MetadataCommandEnvelope,
+        install_deadline: Instant,
+        deadline: Instant,
+    ) -> Result<PutInstallObservation, ObjectPgActionError> {
+        let pg_id = command.id().pg_id();
+        let epoch = command.id().cluster_epoch();
+        let pg_lock = self
+            .local_map
+            .runtime_state()
+            .metadata_command_pg_lock(pg_id);
+        let install_expired = Instant::now() >= install_deadline;
+        let current = {
+            let _guard = lock_metadata_command_pg_until(&pg_lock, deadline)
+                .ok_or_else(|| Self::object_metadata_command_outcome_unconfirmed_error(command))?;
+            let primary = self.local_map.metadata_pg_primary_node(epoch, pg_id)?;
+            let section = primary
+                .metadata_command_recovery_client()
+                .open_metadata_command_recovery_critical_section_until(pg_id, epoch, deadline)?;
+            let pending = section.pending_metadata_command_envelope_until(deadline)?;
+            if pending.as_ref() == Some(command) {
+                // Resume the exact owner. Any subsequent abandonment must
+                // still fence publication and durably record its tombstone.
+                return Ok(PutInstallObservation::ExactPending);
+            }
+
+            // The primary section excludes publication, abandonment, replacement
+            // and slot removal across both observations, including other frontends.
+            let state = self
+                .reconstruct_metadata_command_publication_state_with_held_primary_until(
+                    pg_id,
+                    command,
+                    MetadataCommandRouteMode::Normal,
+                    HeldPrimaryMetadataCommandObservation {
+                        node_id: primary.node_id(),
+                        result: section
+                            .applied_metadata_command_log_entry_hashes_until(command, deadline),
+                        abandonment: section
+                            .metadata_command_abandon_acceptance_until(command, deadline),
+                        publication_started: section
+                            .pending_metadata_command_publication_started_until(command, deadline),
+                    },
+                    deadline,
+                )
+                .map_err(bucket_snapshot_error_to_object_pg_action_error)?;
+            match state {
+                MetadataCommandPublicationState::Published => {
+                    return Ok(PutInstallObservation::Published)
+                }
+                MetadataCommandPublicationState::PublicationStarted
+                | MetadataCommandPublicationState::Witnessed
+                | MetadataCommandPublicationState::PublicationUnconfirmed => {
+                    return Err(Self::object_metadata_command_irrevocable_error(command));
+                }
+                MetadataCommandPublicationState::IrrevocableUnconfirmed => {
+                    return Err(Self::object_metadata_command_outcome_unconfirmed_error(
+                        command,
+                    ));
+                }
+                MetadataCommandPublicationState::NotPublished => {}
+            }
+            // A command can leave its slot only after a terminal record or
+            // reissue. The primary watermark includes checkpointed entries.
+            // An empty slot also needs the original dispatch deadline to
+            // have expired before this section was acquired, so a delayed
+            // insertion cannot succeed after we release it.
+            let installation_blocked = match &pending {
+                None => install_expired,
+                // An unrelated owner of this same index fences it until a
+                // durable terminal entry does. A later slot proves nothing.
+                Some(current) => {
+                    current.id() == command.id()
+                        && Self::put_contender_has_disjoint_ownership(command, current)
+                }
+            };
+            if installation_blocked
+                && section.max_metadata_command_log_index_until(deadline)?
+                    < command.id().log_index().get()
+            {
+                return Ok(PutInstallObservation::InstallationExcluded);
+            }
+            pending
+                .ok_or_else(|| Self::object_metadata_command_outcome_unconfirmed_error(command))?
+        };
+        // Certification performs its own RPCs outside the critical section.
+        // It may only retain command ownership, never hand it to the caller.
+        if !self
+            .pending_metadata_command_is_certified_reissue_until(pg_id, command, &current, deadline)
+            .map_err(bucket_snapshot_error_to_object_pg_action_error)?
+        {
+            return Err(Self::object_metadata_command_outcome_unconfirmed_error(
+                command,
+            ));
+        }
+        *command = current;
+        Ok(PutInstallObservation::ExactPending)
+    }
+
+    fn put_contender_has_disjoint_ownership(
+        command: &MetadataCommandEnvelope,
+        other: &MetadataCommandEnvelope,
+    ) -> bool {
+        let MetadataCommandPayload::CommitDirectPutObject(put) = command.payload() else {
+            return false;
+        };
+        if other
+            .payload()
+            .bucket_write_reservation_route_dependencies()
+            .any(|proof| proof.reservation_id == put.bucket_write_reservation.reservation_id)
+        {
+            return false;
+        }
+        // Only a buffered PUT can reclaim a single staged payload here.
+        let [segment] = put.segments.as_slice() else {
+            return false;
+        };
+        match other.payload() {
+            MetadataCommandPayload::ReserveObjectGeneration(reserve) => {
+                reserve.reservation_id != put.generation_reservation_id
+            }
+            MetadataCommandPayload::ReleaseObjectGeneration(release) => {
+                release.reservation_id != put.generation_reservation_id
+            }
+            MetadataCommandPayload::CommitDirectPutObject(contender) => {
+                contender.generation_reservation_id != put.generation_reservation_id
+                    && !contender.segments.iter().any(|other| {
+                        segment.data_pg_id == other.data_pg_id
+                            && segment.segment_okh == other.segment_okh
+                            && segment.segment_vid == other.segment_vid
+                    })
+            }
+            _ => true,
+        }
+    }
+
+    fn put_pending_install_confirmation_error(
         command: &MetadataCommandEnvelope,
         error: ObjectPgActionError,
     ) -> ObjectPgActionError {
         if !request_ops::object_pg_action_error_is_retryable_command_observation(&error) {
             return error;
         }
-        let id = command.id();
-        ObjectPgActionError::Store(StoreError::MetadataCommandOutcomeUnconfirmed {
-            pg_id: id.pg_id().get(),
-            cluster_epoch: id.cluster_epoch(),
-            log_index: id.log_index().get(),
-        })
+        Self::object_metadata_command_outcome_unconfirmed_error(command)
     }
 
     fn finish_pending_metadata_command_with_recovery_leader(
@@ -4821,6 +4861,11 @@ impl StorageCluster {
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
         mut action: impl FnMut(DirectPutCommitSnapshot) -> Result<(), E>,
     ) -> Result<Result<FinalizeDirectPutObjectOutcome, E>, ObjectPgActionError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut action = |snapshot| {
+            let _ = retry_test_control::put_workflow_action(self, PutWorkflowTestPoint::DirectEvaluation);
+            action(snapshot)
+        };
         let publisher = crate::metadata_command::metadata_command_publisher!(
             CommitDirectPutObjectFromPayloadShards
         );
@@ -5852,8 +5897,8 @@ impl StorageCluster {
                     "direct PUT command install retry budget exhausted"
                 );
                 self.maybe_run_before_metadata_command_pending_install_hook();
+                let install_deadline = work_budget.deadline();
                 let mut install_may_have_applied = false;
-                let mut install_confirmation_found_applied = false;
                 let install = loop {
                     match self
                         .install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified(
@@ -5912,38 +5957,44 @@ impl StorageCluster {
                                 ) {
                                     Ok(()) => continue,
                                     Err(budget_error) if install_may_have_applied => {
-                                        let (outcome, command_owned) = self
-                                            .finish_direct_put_after_pending_install_uncertainty(
+                                        let deadline = Instant::now()
+                                            + request_ops::METADATA_COMMAND_PUBLICATION_CONFIRM_BUDGET;
+                                        match self.observe_put_pending_install_until(
+                                            &mut command,
+                                            install_deadline,
+                                            deadline,
+                                        )? {
+                                            PutInstallObservation::Published => {
+                                                return self.direct_put_outcome_from_published_command(&command).map(Ok);
+                                            }
+                                            PutInstallObservation::InstallationExcluded => {
+                                                bucket_write_proof_command_owned = false;
+                                                payload_ownership = DirectPutPayloadOwnership::Caller;
+                                                cleanup_direct_put_attempt_before_command_ownership!();
+                                                return Err(direct_put_snapshot_failure!());
+                                            }
+                                            PutInstallObservation::ExactPending => {}
+                                        }
+                                        let outcome = self
+                                            .finish_new_object_metadata_command_after_uncertainty_until(
                                                 pg_id,
                                                 &req.bucket,
-                                                &mut command,
+                                                &command,
                                                 ObjectPgActionError::Store(budget_error),
-                                            )?;
+                                                None,
+                                                deadline,
+                                            )
+                                            .map_err(|error| Self::put_pending_install_confirmation_error(&command, error))?;
                                         match outcome {
                                             request_ops::NewObjectMetadataCommandApplyOutcome::Applied
                                             | request_ops::NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery
                                             | request_ops::NewObjectMetadataCommandApplyOutcome::TerminalCleanupPending => {
-                                                install_confirmation_found_applied = true;
-                                                break SnapshotSensitiveInstallOutcome::Installed;
+                                                return self.direct_put_outcome_from_published_command(&command).map(Ok);
                                             }
                                             request_ops::NewObjectMetadataCommandApplyOutcome::Reinspect(_) => {
-                                                if !command_owned {
-                                                    bucket_write_proof_command_owned = false;
-                                                    payload_ownership =
-                                                        DirectPutPayloadOwnership::Caller;
-                                                    cleanup_direct_put_attempt_before_command_ownership!();
-                                                    return Err(direct_put_snapshot_failure!());
-                                                }
                                                 finish_direct_put_after_safe_abandonment!();
                                             }
                                             request_ops::NewObjectMetadataCommandApplyOutcome::Abandoned(error) => {
-                                                if !command_owned {
-                                                    bucket_write_proof_command_owned = false;
-                                                    payload_ownership =
-                                                        DirectPutPayloadOwnership::Caller;
-                                                    cleanup_direct_put_attempt_before_command_ownership!();
-                                                    return Err(error);
-                                                }
                                                 cleanup_abandoned_direct_put_attempt!();
                                                 return Err(error);
                                             }
@@ -5968,13 +6019,11 @@ impl StorageCluster {
                         payload_ownership = DirectPutPayloadOwnership::DurableCommand;
                         disarm_payload_cleanup();
                         #[cfg(test)]
-                        if !install_confirmation_found_applied {
-                            request_ops::maybe_run_direct_put_pending_installed_hook(
-                                self.metadata_command_apply_test_hook_scope_id(),
-                                &command,
-                                &mut work_budget,
-                            );
-                        }
+                        request_ops::maybe_run_direct_put_pending_installed_hook(
+                            self.metadata_command_apply_test_hook_scope_id(),
+                            &command,
+                            &mut work_budget,
+                        );
                     }
                     SnapshotSensitiveInstallOutcome::ReinspectSnapshot => {
                         continue;
@@ -5986,9 +6035,6 @@ impl StorageCluster {
                         // loop checks the same absolute work deadline before doing more work.
                         continue;
                     }
-                }
-                if install_confirmation_found_applied {
-                    break (command, false);
                 }
             }
             break (command, matches!(preparation, DirectPutPreparation::Fresh(_)));

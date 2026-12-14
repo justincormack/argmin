@@ -2142,6 +2142,10 @@ pub mod test_support {
     mod retained_read;
     pub use retained_read::{TestRetainedReadPgMoveScenario, TestRetainedReadPgMoveScenarioError};
 
+    mod unix_put;
+    pub(crate) use unix_put::lose_put_install_reply;
+    pub use unix_put::TestUnixPutCluster;
+
     mod payload_write;
     pub use payload_write::{
         install_payload_shard_write_attempt_hook, payload_shard_write_capacity_failure,

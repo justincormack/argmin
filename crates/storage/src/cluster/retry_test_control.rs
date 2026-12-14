@@ -110,9 +110,13 @@ pub(super) fn limit_direct_put_retry_work(
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum PutWorkflowTestPoint {
     DirectBeforeBuild,
+    DirectInstallUncertain,
+    PutAfterUnpublishedObservation,
     DirectSnapshotLoaded,
+    DirectEvaluation,
     StreamBeforeBuild,
     StreamSnapshotLoaded,
+    StreamEvaluation,
     ObjectBeforeApply,
     ObjectBeforeConfirmation,
     ObjectBeforeAbandon,

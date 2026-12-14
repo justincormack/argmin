@@ -1,6 +1,30 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+async fn contract_stream_pressure_put(addr: &str, conditional: bool) -> ContractWireResponse {
+    // Require durable stream staging/finalization, not small-body direct PUT.
+    let payload = vec![b'p'; storage::INTERNAL_SEGMENT_SIZE + 17];
+    let extras = if conditional {
+        vec![("if-none-match", "*")]
+    } else {
+        vec![]
+    };
+    let signed = sign_headers("PUT", "/contract-bucket/key", addr, &payload, &extras);
+    let condition = if conditional {
+        "If-None-Match: *\r\n"
+    } else {
+        ""
+    };
+    let request = format!("PUT /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{condition}Content-Length: {}\r\nConnection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256, payload.len());
+    let request_addr = addr.to_owned();
+    let raw = tokio::task::spawn_blocking(move || {
+        send_raw_http_request_until_transport_end(&request_addr, &request, &payload)
+    })
+    .await
+    .unwrap();
+    ContractWireResponse::from_wire(std::str::from_utf8(&raw).unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_stream_put_unrelated_retry_work_remains_503_for_both_conditional_profiles() {
     use server_core::error::{ExecutionCause, UnconditionalCause};
@@ -38,27 +62,7 @@ async fn scoped_stream_put_unrelated_retry_work_remains_503_for_both_conditional
             let _ = tx.send((event, facts));
         });
         let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
-        // Require durable stream staging/finalization, not small-body direct PUT.
-        let payload = vec![b'p'; storage::INTERNAL_SEGMENT_SIZE + 17];
-        let extras = if conditional {
-            vec![("if-none-match", "*")]
-        } else {
-            vec![]
-        };
-        let signed = sign_headers("PUT", "/contract-bucket/key", &addr, &payload, &extras);
-        let condition = if conditional {
-            "If-None-Match: *\r\n"
-        } else {
-            ""
-        };
-        let request = format!("PUT /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{condition}Content-Length: {}\r\nConnection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256, payload.len());
-        let request_addr = addr.clone();
-        let raw = tokio::task::spawn_blocking(move || {
-            send_raw_http_request_until_transport_end(&request_addr, &request, &payload)
-        })
-        .await
-        .unwrap();
-        let response = ContractWireResponse::from_wire(std::str::from_utf8(&raw).unwrap());
+        let response = contract_stream_pressure_put(&addr, conditional).await;
         assert_contract_retry_pressure_wire(response, &host);
         let (event, (cause, storage_cause, publication)) = rx
             .try_recv()

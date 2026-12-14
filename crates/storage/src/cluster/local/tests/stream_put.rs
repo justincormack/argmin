@@ -2141,6 +2141,15 @@ fn stream_put_finalize_retries_definitive_command_contention_before_publication(
 
 #[test]
 fn stream_put_finalize_budget_expiry_after_safe_abandonment_is_pressure() {
+    assert_stream_put_reinspection_after_safe_abandonment(true);
+}
+
+#[test]
+fn stream_put_evaluation_observer_counts_reinspection_after_safe_abandonment() {
+    assert_stream_put_reinspection_after_safe_abandonment(false);
+}
+
+fn assert_stream_put_reinspection_after_safe_abandonment(expire_before_evaluation: bool) {
     let _serial = lock_metadata_command_apply_hook_test();
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
@@ -2177,16 +2186,37 @@ fn stream_put_finalize_budget_expiry_after_safe_abandonment_is_pressure() {
                 && !hook_expired.swap(true, Ordering::SeqCst)
             )
         }));
-    let _reinspection_hook =
-        cluster.test_install_snapshot_reinspection_hook(Arc::new(|| Duration::from_millis(250)));
-    let _before_action_hook =
+    let _reinspection_hook = cluster.test_install_snapshot_reinspection_hook(Arc::new(move || {
+        if expire_before_evaluation {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        }
+    }));
+    let _before_action_hook = expire_before_evaluation.then(|| {
         cluster.test_install_before_snapshot_reinspection_action_hook(Arc::new(|| {
             thread::sleep(Duration::from_millis(300))
-        }));
+        }))
+    });
+    let evaluations = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&evaluations);
+    let _evaluation = cluster.test_put_workflow_action(
+        crate::cluster::PutWorkflowTestPoint::StreamEvaluation,
+        Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+    );
     let action_calls = AtomicUsize::new(0);
-    let error = cluster
-        .finalize_put_object_stream(&bucket, &key, &session_id, encrypted.logical_size, |_| {
-            action_calls.fetch_add(1, Ordering::SeqCst);
+    let result = cluster.finalize_put_object_stream(
+        &bucket,
+        &key,
+        &session_id,
+        encrypted.logical_size,
+        |_| {
+            if action_calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Err(());
+            }
             Ok::<_, ()>(crate::PreparedStreamPutCommit {
                 value: (),
                 versioning: crate::BucketVersioningState::Enabled,
@@ -2200,19 +2230,28 @@ fn stream_put_finalize_budget_expiry_after_safe_abandonment_is_pressure() {
                 object_lock: crate::ObjectLockState::default(),
                 encryption: encrypted.encryption.clone(),
             })
-        })
-        .unwrap_err();
+        },
+    );
     assert!(expired.load(Ordering::SeqCst));
-    let failure = crate::StreamUploadFailure::from_object_pg_action(error);
+    if expire_before_evaluation {
+        let failure = crate::StreamUploadFailure::from_object_pg_action(result.unwrap_err());
+        assert_eq!(
+            failure.execution_cause(),
+            crate::StorageExecutionCause::Pressure(crate::StoragePressureCause::RetryWorkExhausted)
+        );
+        assert_eq!(
+            failure.publication_knowledge(),
+            crate::PutPublicationKnowledge::PublicationExcluded
+        );
+        assert_eq!(action_calls.load(Ordering::SeqCst), 1);
+    } else {
+        assert!(matches!(result, Ok(Err(()))));
+        assert_eq!(action_calls.load(Ordering::SeqCst), 2);
+    }
     assert_eq!(
-        failure.execution_cause(),
-        crate::StorageExecutionCause::Pressure(crate::StoragePressureCause::RetryWorkExhausted)
+        evaluations.load(Ordering::SeqCst),
+        action_calls.load(Ordering::SeqCst)
     );
-    assert_eq!(
-        failure.publication_knowledge(),
-        crate::PutPublicationKnowledge::PublicationExcluded
-    );
-    assert_eq!(action_calls.load(Ordering::SeqCst), 1);
     assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
     for node_id in node_ids {
         let pg = map

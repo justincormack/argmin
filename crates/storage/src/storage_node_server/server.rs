@@ -837,7 +837,7 @@ impl StorageNodeServer {
         Self::bind_with_rpc_auth(config, None, None)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn test_storage_node(&self) -> Arc<SharedStorageNode> {
         Arc::clone(&self._node)
     }

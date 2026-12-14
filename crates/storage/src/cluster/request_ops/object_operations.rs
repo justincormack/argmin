@@ -1823,7 +1823,7 @@ impl super::StorageCluster {
         }
     }
 
-    fn object_metadata_command_irrevocable_error(
+    pub(super) fn object_metadata_command_irrevocable_error(
         command: &MetadataCommandEnvelope,
     ) -> ObjectPgActionError {
         let id = command.id();
@@ -1834,7 +1834,7 @@ impl super::StorageCluster {
         })
     }
 
-    fn object_metadata_command_outcome_unconfirmed_error(
+    pub(super) fn object_metadata_command_outcome_unconfirmed_error(
         command: &MetadataCommandEnvelope,
     ) -> ObjectPgActionError {
         let id = command.id();

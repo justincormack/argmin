@@ -46,7 +46,7 @@ impl std::error::Error for TestRetainedReadPgMoveScenarioError {}
 
 type ScenarioResult<T> = Result<T, TestRetainedReadPgMoveScenarioError>;
 
-fn long_lived_route_map_validity() -> RouteMapValidity {
+pub(super) fn long_lived_route_map_validity() -> RouteMapValidity {
     RouteMapValidity::until_ms(crate::clock::current_time_millis().saturating_add(3_600_000))
         .expect("one-hour test route-map validity must be in the future")
 }
@@ -66,16 +66,16 @@ fn make_private_socket_dir(path: &Path) -> ScenarioResult<()> {
     })
 }
 
-struct TestUnixStorageNodeRuntime {
+pub(super) struct TestUnixStorageNodeRuntime {
     stop: Arc<AtomicBool>,
     wake_socket_paths: Vec<PathBuf>,
     threads: Vec<JoinHandle<Result<(), String>>>,
-    servers: Vec<Arc<StorageNodeServer>>,
-    client_configs: Vec<LocalUnixStorageNodeClientConfig>,
+    pub(super) servers: Vec<Arc<StorageNodeServer>>,
+    pub(super) client_configs: Vec<LocalUnixStorageNodeClientConfig>,
 }
 
 impl TestUnixStorageNodeRuntime {
-    fn start(
+    pub(super) fn start(
         socket_dir: &Path,
         configs: &[LocalNodeStoreConfig],
         pg_ids: &[u32],

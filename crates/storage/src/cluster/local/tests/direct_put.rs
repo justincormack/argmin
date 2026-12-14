@@ -1859,7 +1859,7 @@ fn direct_put_transferred_contender_exits_without_retrying_drain() {
 }
 
 #[test]
-fn direct_put_pending_install_uncertainty_without_durable_command_reinspects() {
+fn direct_put_empty_slot_requires_expired_install_and_unadvanced_log_for_cleanup() {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
     let pg_ids = [0, 1, 2, 3];
@@ -1904,31 +1904,65 @@ fn direct_put_pending_install_uncertainty_without_durable_command_reinspects() {
     let pg_lock = map.runtime_state().metadata_command_pg_lock(pg_id);
     let pg_guard = pg_lock.lock();
     let finish_cluster = Arc::clone(&cluster);
-    let finish_bucket = bucket.clone();
+    let mut expired_candidate = command.clone();
     let worker = std::thread::spawn(move || {
-        finish_cluster.finish_direct_put_after_pending_install_uncertainty(
-            pg_id,
-            &finish_bucket,
+        let confirmation = Instant::now() + Duration::from_secs(5);
+        let active = finish_cluster.observe_put_pending_install_until(
             &mut command,
-            crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention {
-                context: "test pending install uncertainty",
-            }),
-        )
+            confirmation,
+            confirmation,
+        );
+        assert!(matches!(
+            active,
+            Err(crate::ObjectPgActionError::Store(
+                StoreError::MetadataCommandOutcomeUnconfirmed { .. }
+            ))
+        ));
+        finish_cluster.observe_put_pending_install_until(&mut command, Instant::now(), confirmation)
     });
     observed_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("publication inspection must observe the busy PG serialization boundary");
     drop(pg_guard);
-    let (outcome, command_owned) = worker.join().unwrap().unwrap();
-
-    assert!(!command_owned);
     assert!(matches!(
-        outcome,
-        crate::cluster::request_ops::NewObjectMetadataCommandApplyOutcome::Reinspect(
-            crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention { .. })
-        )
+        worker.join().unwrap().unwrap(),
+        crate::cluster::PutInstallObservation::InstallationExcluded
     ));
     assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_none());
+    // A different terminal entry at this index moves the log beyond
+    // what an empty slot can tell us about the original owner's payload.
+    let other = MetadataCommandEnvelope::new(
+        expired_candidate.id(),
+        MetadataCommandPayload::ReserveObjectGeneration(ReserveObjectGenerationCommand::new(
+            bucket.clone(),
+            key_for_object_pg(
+                map.node(NodeId::new(0))
+                    .unwrap()
+                    .storage_node()
+                    .pg_topology(),
+                &bucket,
+                2,
+                "winner-",
+            ),
+            crate::SessionId::try_from("68".repeat(16)).unwrap(),
+            GenerationId::new(102).unwrap(),
+            crate::clock::current_time_millis(),
+        )),
+    );
+    cluster
+        .test_apply_metadata_command_to_acting_set_from_origin(NodeId::new(1), &other)
+        .unwrap();
+    let expired = Instant::now();
+    assert!(matches!(
+        cluster.observe_put_pending_install_until(
+            &mut expired_candidate,
+            expired,
+            expired + Duration::from_secs(5)
+        ),
+        Err(crate::ObjectPgActionError::Store(
+            StoreError::MetadataCommandOutcomeUnconfirmed { .. }
+        ))
+    ));
     assert_clean_metadata_command_stream(&map, &[pg_id.get()]);
 }
 

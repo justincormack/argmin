@@ -137,9 +137,11 @@ impl StorageNodeMetadataCommandLocks {
         let mut next_diagnostic_at = started_at + METADATA_COMMAND_LOCK_WAIT_DIAGNOSTIC_AFTER;
         let mut waited = false;
         let mut table = self.state.table.lock().unwrap_or_else(|e| e.into_inner());
+        // The node can positively report expiry before acquiring the guard.
+        // Use the same deadline reply as a bounded local PG operation.
         if started_at >= deadline {
             return Err(StorageRpcErrorResponse {
-                code: StorageRpcErrorCode::MetadataCommandContention,
+                code: StorageRpcErrorCode::TransportTimeout,
                 message: format!(
                     "metadata command lock deadline for PG {} has expired",
                     pg_id.get()
@@ -164,7 +166,7 @@ impl StorageNodeMetadataCommandLocks {
                     remove_metadata_command_lock_waiter(&mut table, pg_id, ticket);
                     self.state.available.notify_all();
                     return Err(StorageRpcErrorResponse {
-                        code: StorageRpcErrorCode::MetadataCommandContention,
+                        code: StorageRpcErrorCode::TransportTimeout,
                         message: format!(
                             "metadata command lock deadline for PG {} has expired",
                             pg_id.get()
@@ -199,7 +201,7 @@ impl StorageNodeMetadataCommandLocks {
                     );
                 }
                 return Err(StorageRpcErrorResponse {
-                    code: StorageRpcErrorCode::MetadataCommandContention,
+                    code: StorageRpcErrorCode::TransportTimeout,
                     message: format!(
                         "metadata command lock wait for PG {} exceeded its {}ms deadline",
                         pg_id.get(),

@@ -122,6 +122,12 @@ enum MetadataCommandPublicationState {
     Published,
 }
 
+enum PutInstallObservation {
+    Published,
+    ExactPending,
+    InstallationExcluded,
+}
+
 struct HeldPrimaryMetadataCommandObservation {
     node_id: NodeId,
     result: Result<Option<(u64, u64)>, StoreError>,

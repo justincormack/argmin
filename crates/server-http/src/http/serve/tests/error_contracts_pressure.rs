@@ -265,3 +265,126 @@ async fn scoped_buffered_put_actual_pending_drain_retry_budget_is_503_after_owne
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_put_remote_metadata_lock_expiry_is_pressure() {
+    let tmp = test_util::tempdir();
+    let cluster = storage::test_support::TestUnixPutCluster::new(tmp.path());
+    let mut frontend = setup_frontend_with_storage_handle(cluster.route_handle());
+    let host = "contract-remote-lock";
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(host, move |event| {
+        let source = event.source.upgrade().unwrap();
+        let _ = tx.send((event, source));
+    });
+    let path = "/contract-bucket/key";
+    let lock = cluster.hold_metadata_lock();
+    let put = contract_buffered_put(path, b"must stay unpublished", true);
+    let response = contract_collect_buffered_put(frontend.handle_s3_request(put)).await;
+    drop(lock);
+    let (event, source) = rx.try_recv().unwrap();
+    assert_eq!(event.identity, "ExecutionPressure", "{source:?}");
+    let server_core::error::ServerError::Execution(failure) = source.as_ref() else {
+        panic!("lost remote lock expiry: {source:?}");
+    };
+    assert_eq!(
+        failure.storage_cause(),
+        storage::StorageExecutionCause::Pressure(storage::StoragePressureCause::Deadline)
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::Unspecified
+    );
+    assert_contract_retry_pressure_wire(response, host);
+    let again = contract_buffered_put(path, b"winner", true);
+    assert_eq!(frontend.handle_s3_request(again).status_code(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_put_remote_retry_budget_exhaustion_keeps_owner_evidence() {
+    use storage::test_support::{DirectPutRetryWorkTestPoint, PutWorkflowTestPoint};
+    let tmp = test_util::tempdir();
+    let cluster = Arc::new(storage::test_support::TestUnixPutCluster::new(tmp.path()));
+    let mut frontend = setup_frontend_with_storage_handle(cluster.route_handle());
+    let host = "contract-remote-budget";
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(host, move |event| {
+        if event.profile.starts_with("Put ") {
+            let source = event.source.upgrade().unwrap();
+            let _ = tx.send((event, source));
+        }
+    });
+    let path = "/contract-bucket/key";
+    for streaming in [false, true] {
+        let exhausted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&exhausted);
+        let response = if streaming {
+            let _limit = frontend.test_storage_cluster.test_put_workflow_action(
+                PutWorkflowTestPoint::StreamSnapshotLoaded,
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    true
+                }),
+            );
+            contract_stream_pressure_put(&addr, true).await
+        } else {
+            // Block installation after snapshot validation. Release the lock
+            // only when the owner retries, so caller cleanup can proceed.
+            let held = Arc::new(Mutex::new(None));
+            let holder = Arc::clone(&held);
+            let node = Arc::clone(&cluster);
+            let _block = frontend.test_storage_cluster.test_put_workflow_action(
+                PutWorkflowTestPoint::DirectBeforeBuild,
+                Arc::new(move || {
+                    let mut lock = holder.lock().unwrap();
+                    assert!(lock.is_none());
+                    *lock = Some(node.hold_metadata_lock());
+                    false
+                }),
+            );
+            let _limit = frontend
+                .test_storage_cluster
+                .test_limit_direct_put_retry_work_with_action(
+                    DirectPutRetryWorkTestPoint::PendingInstall,
+                    Arc::new(move || {
+                        drop(
+                            held.lock()
+                                .unwrap()
+                                .take()
+                                .expect("lock held during install"),
+                        );
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }),
+                );
+            let request = contract_buffered_put(path, b"must stay unpublished", true);
+            contract_collect_buffered_put(frontend.handle_s3_request(request)).await
+        };
+        let (event, source) = rx.try_recv().unwrap();
+        assert_eq!(event.identity, "ExecutionPressure", "{source:?}");
+        assert_eq!(exhausted.load(Ordering::SeqCst), 1);
+        let server_core::error::ServerError::Execution(failure) = source.as_ref() else {
+            panic!("lost remote retry failure: {source:?}");
+        };
+        assert_eq!(
+            failure.storage_cause(),
+            storage::StorageExecutionCause::Pressure(
+                storage::StoragePressureCause::RetryWorkExhausted
+            )
+        );
+        assert_eq!(
+            failure.publication_knowledge(),
+            storage::PutPublicationKnowledge::PublicationExcluded
+        );
+        assert_contract_retry_pressure_wire(response, host);
+        assert_eq!(cluster.stream_upload_session_count(), 0);
+        let read = send_raw_http_request(&addr, &contract_signed_get(&addr, &[]), b"");
+        assert_eq!(ContractWireResponse::from_wire(&read).status, 404);
+    }
+    let again = contract_buffered_put(path, b"winner", true);
+    assert_eq!(frontend.handle_s3_request(again).status_code(), 200);
+}

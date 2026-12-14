@@ -2828,9 +2828,9 @@ fn unix_pending_slot_install_cannot_commit_after_its_operation_deadline() {
         matches!(
             &error,
             StoreError::OperationDeadlineExceeded { .. }
+                | StoreError::StorageRpcDeadlineExceeded { .. }
                 | StoreError::StorageRpc {
-                    failure: StorageRpcErrorCode::TransportTimeout
-                        | StorageRpcErrorCode::MetadataCommandContention,
+                    failure: StorageRpcErrorCode::TransportTimeout,
                     ..
                 }
         ),
@@ -2914,9 +2914,9 @@ fn unix_bucket_control_pending_slot_cannot_commit_after_its_operation_deadline()
         matches!(
             &error,
             StoreError::OperationDeadlineExceeded { .. }
+                | StoreError::StorageRpcDeadlineExceeded { .. }
                 | StoreError::StorageRpc {
-                    failure: StorageRpcErrorCode::TransportTimeout
-                        | StorageRpcErrorCode::MetadataCommandContention,
+                    failure: StorageRpcErrorCode::TransportTimeout,
                     ..
                 }
         ),
@@ -4400,12 +4400,11 @@ fn unix_storage_node_metadata_session_lock_contention_returns_typed_error() {
     );
     assert!(matches!(
         err,
-        StoreError::StorageRpc {
+        StoreError::StorageRpcDeadlineExceeded {
             node_id: 7,
             operation: "metadata command PG lock acquire",
-            failure: StorageRpcErrorCode::MetadataCommandContention,
-            ..
-        }
+            ref detail,
+        } if detail.as_str().contains("metadata command lock wait")
     ));
     waiter_thread.join().unwrap();
     drop(owner);

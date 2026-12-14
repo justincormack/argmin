@@ -399,6 +399,15 @@ pub(crate) enum StoreError {
     #[error("shard publication or deletion in progress")]
     ShardMutationInProgress,
 
+    /// The node replied that its deadline expired. A transport timeout while
+    /// awaiting a reply has different command publication and retry semantics.
+    #[error("storage-node {operation} on node {node_id} reached its deadline: {detail}")]
+    StorageRpcDeadlineExceeded {
+        node_id: u32,
+        operation: &'static str,
+        detail: StorageNodeFailureDetail,
+    },
+
     #[error("storage-node {operation} on node {node_id} exhausted resources: {detail}")]
     StorageRpcResourceExhausted {
         node_id: u32,
@@ -821,7 +830,9 @@ impl StoreError {
     #[must_use]
     pub(crate) fn is_operation_deadline_exhaustion(&self) -> bool {
         match self {
-            Self::OperationDeadlineExceeded { .. } => true,
+            Self::OperationDeadlineExceeded { .. } | Self::StorageRpcDeadlineExceeded { .. } => {
+                true
+            }
             Self::StorageRpc { failure, .. } => {
                 failure.wire_code() == StorageRpcWireErrorCode::TransportTimeout
             }
@@ -880,6 +891,7 @@ impl StoreError {
             | Self::ShardPgNotActive { .. }
             | Self::MetadataCommandTerminalEntryPending { .. }
             | Self::PgAllocationLifetimeUnavailable { .. }
+            | Self::StorageRpcDeadlineExceeded { .. }
             | Self::OperationDeadlineExceeded { .. } => {
                 StoreOperationFailureClass::RetryableConvergence
             }
@@ -1100,7 +1112,7 @@ impl StoreError {
             Self::PgSchemaInvalid { .. } | Self::MetadataDigestBootstrapInvalid { .. } => {
                 StoreFailureDiagnosticCategory::Schema
             }
-            Self::OperationDeadlineExceeded { .. } => {
+            Self::OperationDeadlineExceeded { .. } | Self::StorageRpcDeadlineExceeded { .. } => {
                 StoreFailureDiagnosticCategory::MetadataContention
             }
             Self::Io { .. } => StoreFailureDiagnosticCategory::Io,
@@ -1134,6 +1146,10 @@ impl StoreError {
     pub(crate) fn storage_node_failure_class(&self) -> Option<StorageNodeFailureClass> {
         match self {
             Self::ShardStore { source, .. } => source.storage_node_failure_class(),
+            // Preserve the metadata retry policy for node-side lock expiry.
+            Self::StorageRpcDeadlineExceeded { .. } => {
+                Some(StorageNodeFailureClass::MetadataCommandContention)
+            }
             Self::StaleMetadataReadProof { .. } => {
                 Some(StorageNodeFailureClass::ShardLocationStale)
             }
@@ -1228,6 +1244,7 @@ impl StoreError {
             Self::StorageRpc { .. } => "storage_node_failure",
             Self::ShardReadInProgress => "shard_read_in_progress",
             Self::ShardMutationInProgress => "shard_mutation_in_progress",
+            Self::StorageRpcDeadlineExceeded { .. } => "storage_rpc_deadline_exceeded",
             Self::StorageRpcResourceExhausted { .. } => "storage_rpc_resource_exhausted",
             Self::StorageRpcShardDeleteInProgress { .. } => "storage_rpc_shard_delete_in_progress",
             Self::StalePayloadOperation { .. } => "stale_payload_operation",

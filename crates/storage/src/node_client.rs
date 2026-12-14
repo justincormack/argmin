@@ -467,6 +467,14 @@ fn storage_rpc_response_error(
     error: StorageRpcErrorResponse,
 ) -> StoreError {
     match error.code {
+        // A decoded deadline reply is a node-side rejection. A client-side
+        // timeout waiting for a reply stays a transport failure and may have
+        // followed dispatch of a mutation.
+        StorageRpcErrorCode::TransportTimeout => StoreError::StorageRpcDeadlineExceeded {
+            node_id: node_id.as_u32(),
+            operation: kind.operation_name(),
+            detail: crate::StorageNodeFailureDetail::new(error.message),
+        },
         StorageRpcErrorCode::ShardDeleteInProgress => StoreError::StorageRpcShardDeleteInProgress {
             node_id: node_id.as_u32(),
             operation: kind.operation_name(),
