@@ -74,7 +74,19 @@ fn configured_credential(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestServerTransport {
     Http,
+    DedicatedHttp { pair: bool },
     Https,
+}
+
+impl TestServerTransport {
+    fn serve_config(self) -> server_http::http::serve::ServeConfig {
+        server_http::http::serve::ServeConfig {
+            // The history recorder shares this process and must save the 500.
+            #[cfg(debug_assertions)]
+            abort_on_500: !matches!(self, Self::DedicatedHttp { .. }),
+            ..server_http::http::serve::ServeConfig::default()
+        }
+    }
 }
 
 /// Local EC layouts supported by the end-to-end payload-read benchmark.
@@ -161,6 +173,7 @@ struct LocalTraceEnvInputs {
 /// is aborted when the TestServer is dropped.
 pub struct TestServer {
     endpoint: String,
+    second_endpoint: Option<String>,
     sts_endpoint: Option<String>,
     tls_ca_pem: Option<&'static [u8]>,
     control_coordinator: test_util::ProcessResource<server_core::coordinator::Coordinator>,
@@ -199,6 +212,15 @@ impl TestServer {
 
     pub async fn start_http() -> Self {
         Self::start_http_in_region(TEST_REGION).await
+    }
+
+    /// Give each coordinator a separate address on the same storage cluster.
+    pub async fn start_http_for_history(pair: bool) -> Self {
+        Self::start_with_transport(TestServerTransport::DedicatedHttp { pair }, TEST_REGION).await
+    }
+
+    pub fn second_endpoint(&self) -> Option<&str> {
+        self.second_endpoint.as_deref()
     }
 
     pub async fn start_https() -> Self {
@@ -248,7 +270,9 @@ impl TestServer {
         let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind to random port");
         let port = std_listener.local_addr().unwrap().port();
         let endpoint = match transport {
-            TestServerTransport::Http => format!("http://127.0.0.1:{port}"),
+            TestServerTransport::Http | TestServerTransport::DedicatedHttp { .. } => {
+                format!("http://127.0.0.1:{port}")
+            }
             TestServerTransport::Https => format!("https://localhost:{port}"),
         };
         std_listener.set_nonblocking(true).expect("set nonblocking");
@@ -441,7 +465,11 @@ impl TestServer {
         let frontend_storage_handle =
             storage::StorageClusterRouteHandle::from_static_cluster(Arc::clone(&storage_cluster))
                 .unwrap();
-        let frontends: Vec<server_http::http::HttpFrontend> = (0..POOL_SIZE)
+        let count = match transport {
+            TestServerTransport::DedicatedHttp { pair } => 1 + usize::from(pair),
+            _ => POOL_SIZE,
+        };
+        let mut frontends: Vec<server_http::http::HttpFrontend> = (0..count)
             .map(|_| {
                 let sse_c_validator = server_core::sse::SseCustomerValidatorConfig::from_base64(
                     1,
@@ -474,20 +502,30 @@ impl TestServer {
             .collect();
 
         // Spawn the server as a background task
-        let serve_config = server_http::http::serve::ServeConfig {
-            #[cfg(debug_assertions)]
-            abort_on_500: true,
-            ..server_http::http::serve::ServeConfig::default()
-        };
-        let sts_frontends = sts_listener.as_ref().map(|_| frontends.clone());
-        let server_task = match transport {
-            TestServerTransport::Http => tokio::spawn(server_http::http::serve::serve(
-                listener,
-                frontends,
+        let mut server_tasks = Vec::new();
+        let mut second_endpoint = None;
+        if matches!(transport, TestServerTransport::DedicatedHttp { pair: true }) {
+            let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            second_endpoint = Some(format!("http://{}", second.local_addr().unwrap()));
+            server_tasks.push(tokio::spawn(server_http::http::serve::serve(
+                second,
+                vec![frontends.pop().unwrap()],
                 TEST_MAX_CONNECTIONS,
                 TEST_MAX_INFLIGHT_REQUESTS,
-                serve_config,
-            )),
+                transport.serve_config(),
+            )));
+        }
+        let sts_frontends = sts_listener.as_ref().map(|_| frontends.clone());
+        let server_task = match transport {
+            TestServerTransport::Http | TestServerTransport::DedicatedHttp { .. } => {
+                tokio::spawn(server_http::http::serve::serve(
+                    listener,
+                    frontends,
+                    TEST_MAX_CONNECTIONS,
+                    TEST_MAX_INFLIGHT_REQUESTS,
+                    transport.serve_config(),
+                ))
+            }
             TestServerTransport::Https => {
                 let tls_acceptor = make_test_tls_acceptor();
                 tokio::spawn(server_http::http::serve::serve_tls(
@@ -496,11 +534,11 @@ impl TestServer {
                     frontends,
                     TEST_MAX_CONNECTIONS,
                     TEST_MAX_INFLIGHT_REQUESTS,
-                    serve_config,
+                    transport.serve_config(),
                 ))
             }
         };
-        let mut server_tasks = vec![server_task];
+        server_tasks.push(server_task);
         if let (Some(listener), Some(frontends)) = (sts_listener, sts_frontends) {
             let tls_acceptor = make_test_tls_acceptor();
             server_tasks.push(tokio::spawn(server_http::http::serve::serve_sts_tls(
@@ -519,6 +557,7 @@ impl TestServer {
 
         TestServer {
             endpoint,
+            second_endpoint,
             sts_endpoint,
             tls_ca_pem: (transport == TestServerTransport::Https).then_some(TEST_TLS_CA_CERT_PEM),
             control_coordinator: test_util::ProcessResource::new(control_coordinator),
@@ -705,6 +744,18 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_history_listeners_return_internal_errors_without_aborting() {
+        use TestServerTransport::*;
+        for pair in [false, true] {
+            let config = DedicatedHttp { pair }.serve_config();
+            assert!(!config.abort_on_500 && !config.panic_on_500);
+        }
+        assert!(Http.serve_config().abort_on_500);
+        assert!(Https.serve_config().abort_on_500);
+    }
 
     const ROUTING_BOUNDARY_TARGET: &str =
         "/v20180820/tags/arn%3Aaws%3As3%3A%3A%3Aauthority-probe?tagKeys=probe";

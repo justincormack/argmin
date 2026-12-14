@@ -298,6 +298,7 @@ fn incomplete_or_unsupported_responses_never_pass() {
         json!({"kind":"http","status":200,"body":"","length":1,"etag":"x"}),
         json!({"kind":"http","status":200,"body":"","length":0}),
         json!({"kind":"truncated"}),
+        json!({"kind":"invalid_response"}),
         json!({"kind":"lost"}),
     ] {
         assert!(matches!(

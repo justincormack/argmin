@@ -3,10 +3,10 @@
 
 # Distributed correctness testing
 
-Roadmap status **Active**, 2026-12-14. The [offline checker](../crates/s3-history/README.md)
-and replay corpus are implemented. Next, record histories from healthy
-frontends in milestone 2. This work proceeds independently of replacement
-and automatic rejoin.
+Roadmap status **Active**, 2026-12-14. The [checker and recorder](../crates/s3-history/README.md)
+have passed the healthy local baseline. Next, establish the same baseline
+with separate storage processes and exercise the first verified fault in milestone 3.
+This work proceeds independently of replacement and automatic rejoin.
 
 ## Decision
 
@@ -132,7 +132,7 @@ The v2 trace uses padded Base64 for exact request and response bytes.
 In three debug replays of a single 4 MiB PUT containing the byte sequence
 0–255 repeated, peak RSS measured with `/usr/bin/time -f %M` fell from
 134–135 MiB with JSON arrays to 17–20 MiB. Replay still holds all decoded
-payloads in memory. Measure aggregate memory on the milestone 2 workload.
+payloads in memory. See milestone 2 for aggregate measurements.
 
 The focused suite (`cargo nextest run -p s3-history`) includes CLI replay of
 nine fixtures and an independent permutation comparison of 15,000 tiny
@@ -167,6 +167,44 @@ against a controlled endpoint that drops a response and counts requests.
 overlap, cross-frontend operations, ambiguity counts and search cost. Require
 the intended operations to have run successfully in the healthy baseline.
 Demonstrate that changing a body or inserting a stale read is detected.
+
+### Healthy local evidence
+
+The [recorder](../crates/s3-tests/src/bin/history_record) uses a dedicated
+listener per coordinator, with shared storage and one PG in the local test
+process. [Run and replay instructions](../crates/s3-history/README.md#record-a-healthy-baseline)
+also cover targeting external endpoints. These local runs exercise HTTP
+and cross-coordinator visibility. Placement independence, process failures
+and recovery remain unmeasured.
+
+| Local frontends | Attempts | Overlapping pairs | Ordered reads after another frontend's uncontested PUT | Ambiguous mutations | Search states in sample |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 27 | 4 | 0 | 0 | 27 |
+| 2 | 33 | 4 | 9 | 0 | 33 |
+
+Both 4 KiB runs were legal and replayed identically. Overlap counts client
+intervals. Search work can vary with the race order. In a two-frontend
+debug run with 4 MiB values, the 21 retained payloads occupied 84 MiB
+decoded and the trace occupied about 112 MiB on disk. Peak RSS measured
+with `/usr/bin/time -f %M` was 202,008 KiB for the recorder with its local
+server and 101,076 KiB for standalone replay. The reports matched.
+
+The external endpoint path also passed against a separate all-in-one
+`argmin-s3` process on loopback HTTPS with the test CA and 16 PGs. All
+27 attempts received the expected response, with four overlapping pairs
+and identical standalone replay. This run used a single endpoint.
+
+The [recorder tests](../crates/s3-tests/src/bin/history_record/tests.rs)
+count one complete signed PUT when the peer drops the reply. The result is
+an uncertain write and a failed healthy gate. Substituting stale bytes and
+their original ETag after both overwrites complete, or changing one byte
+of a successful GET, produces a violation. Malformed framing or error XML
+cannot satisfy the gate.
+
+A refused DELETE is unsent. A missing-object read after a successful PUT
+and that refused DELETE must fail the safety check. Progress requires
+the expected status and operation-specific response shape. The recorder
+retains unexpected S3 errors, including HTTP 500, in the saved history.
 
 ## 3. Failures and recovery on real processes
 

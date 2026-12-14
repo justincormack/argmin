@@ -34,6 +34,59 @@ The checker assesses safety only. It can accept a run of entirely unsent
 requests. Workload coverage, wire-level validation and recovery progress need
 separate evidence as described in the [testing plan](../../plans/distributed-correctness-testing-plan.md).
 
+## Record a healthy baseline
+
+The [test driver](../s3-tests/src/bin/history_record) starts one or two
+coordinators on separate loopback listeners sharing one local storage
+cluster and a single PG. The default is two. Each run needs a new directory.
+
+```sh
+out=$(mktemp -d)
+cargo run -q -p s3-tests --bin history_record -- "$out/one" --local 1
+cargo run -q -p s3-tests --bin history_record -- "$out/two" --local 2 --seed 7 --bytes 4096
+cargo run -q -p s3-history -- "$out/two/history.json"
+cargo nextest run -p s3-tests --bin history_record
+```
+
+For a dedicated external test cluster, replace `--local 2` with one or two
+`--endpoint https://host:port` arguments. Use direct origins serving the same
+namespace. Distinct URLs alone cannot establish which coordinator handled
+each request. Supply `AWS_TEST_ACCESS_KEY`, `AWS_TEST_SECRET_KEY` and
+`S3_HISTORY_SERVER_BUILD` (a nonsecret build identifier). Set `AWS_TEST_REGION`
+if outside `us-east-1`, `S3_TEST_BUCKET_PREFIX` for the test account and
+`S3_TEST_TLS_CA_CERT_PATH` for a private CA. The driver creates a fresh bucket,
+writes and deletes objects and removes the bucket after saving the run.
+Bucket setup and teardown use the SDK outside the measured interval.
+
+The workload uses signed path-style requests with transport retries disabled
+and a 30-second deadline per attempt. It races overwrites on two keys,
+checks absence after deletes, reads a separate control key during deletes
+and finishes with GET and HEAD on all keys through every frontend.
+`--bytes` accepts 64 through 4194304, default 4096. The first 32 bytes
+are SHA-256 of `run_id:seed:key:write_sequence` in UTF-8, with decimal
+integers. Hash each previous block to produce the next and trim to length.
+The seed defaults to 1. Each new bucket supplies a distinct run ID.
+
+Keep both files together. The recorder checks the in-memory history and
+replays `history.json` from disk. The companion `run.json` contains build and
+topology information, attempt timings in monotonic nanoseconds, request and
+host IDs when available, payload digests, transport diagnostics, coverage,
+and the checker report. Join attempts on `id`, the one-based invocation
+position. The end position is `finish_event`. No signing headers are saved.
+The longest gap spans time without an expected response within the workload,
+including the first and last intervals. Progress requires the expected status
+and a valid response for that operation. A missing-object GET needs a 404
+with `NoSuchKey` for the requested key. A 404 with `NoSuchBucket` or a
+200 without a required ETag counts as a failure. The dedicated local
+listeners return HTTP 500 responses so the recorder can save the failure.
+
+A passing run needs a legal history, an identical replay report, all expected
+responses, overlapping PUT intervals on both hot keys and, for two frontends,
+cross-frontend races and ordered reads after another frontend's uncontested
+PUT. Overlap is measured at the client. A lost PUT may be legal and still
+fail the healthy gate. The driver buffers events until the workload finishes,
+so keep it outside any process being stopped. Recovery is unmeasured here.
+
 ## Trace contract
 
 Use `s3-unversioned-empty-v2` only for a fresh namespace with versioning never
@@ -71,11 +124,15 @@ These projections follow the repository's [object CRUD compatibility tests](../s
 A zero-byte object is present. No checksum or identity is inferred from an
 ETag. Two values can share an ETag, so GET still compares the complete bytes.
 
-- `unsent` requires proof of no dispatch. Include it as a no-op.
+- `unsent` requires proof of no dispatch. The recorder uses Hyper's
+  `is_connect()` for connection failures such as refusal. Include these
+  attempts as no-ops. The recorder's own timeout cannot prove non-dispatch.
 - `lost` on PUT or DELETE means the effect is optional and may occur once
   at any point after invocation. Its finish records client uncertainty.
   Bind an unknown PUT ETag to the first successful observation of that value.
-- `truncated`, lost reads, other HTTP outcomes and missing finishes are
+- `invalid_response` records invalid headers or malformed S3 error XML.
+  `truncated` records a failure consuming the body after receiving headers.
+  Both, along with lost reads, other HTTP outcomes and missing finishes, are
   inconclusive. Do not label a returned error as a lost reply.
 
 ## Bounds and evidence

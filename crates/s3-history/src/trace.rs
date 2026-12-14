@@ -80,6 +80,7 @@ pub enum Outcome {
     Unsent {},
     Lost {},
     Truncated {},
+    InvalidResponse {},
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,11 +109,20 @@ pub(super) struct Operation<'a> {
     pub action: Action<'a>,
 }
 
+impl Request {
+    /// Check the complete HTTP response shape independently of object state.
+    /// A recorder must also check which status its workload expected.
+    pub fn accepts_http_response(&self, outcome: &Outcome) -> bool {
+        matches!(outcome, Outcome::Http { .. }) && classify(self, outcome).is_ok()
+    }
+}
+
 fn classify<'a>(request: &'a Request, outcome: &'a Outcome) -> Result<Action<'a>, &'static str> {
     use Action::*;
     let (status, body, length, etag, error) = match outcome {
         Outcome::Unsent {} => return Ok(NoEffect),
         Outcome::Truncated {} => return Err("truncated response"),
+        Outcome::InvalidResponse {} => return Err("invalid response headers or error XML"),
         Outcome::Lost {} => {
             return match request {
                 Request::Put { body } => Ok(Put { body, etag: None }),

@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 type HyperHttpsConnector = HttpsConnector<HyperHttpConnector>;
-type RawHyperClient = HyperClient<HyperHttpsConnector, SdkBody>;
+pub type RawHyperClient = HyperClient<HyperHttpsConnector, SdkBody>;
 
 #[derive(Clone, Debug)]
 pub struct Agent {
@@ -743,10 +743,24 @@ async fn execute_request(
 }
 
 fn build_hyper_client(endpoint: &str, tls_ca_pem: Option<&[u8]>) -> RawHyperClient {
+    HyperClient::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .build(connector(endpoint, tls_ca_pem))
+}
+
+/// Record one physical attempt even when a pooled connection closes.
+pub fn single_attempt_http_client(endpoint: &str, tls_ca_pem: Option<&[u8]>) -> RawHyperClient {
+    HyperClient::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .retry_canceled_requests(false)
+        .build(connector(endpoint, tls_ca_pem))
+}
+
+fn connector(endpoint: &str, tls_ca_pem: Option<&[u8]>) -> HyperHttpsConnector {
     let mut http = HyperHttpConnector::new();
     http.enforce_http(false);
 
-    let https = match tls_ca_pem {
+    match tls_ca_pem {
         Some(pem) => HttpsConnectorBuilder::new()
             .with_tls_config(build_tls_config_with_custom_ca(pem))
             .https_or_http()
@@ -764,11 +778,7 @@ fn build_hyper_client(endpoint: &str, tls_ca_pem: Option<&[u8]>) -> RawHyperClie
             .https_or_http()
             .enable_http1()
             .wrap_connector(http),
-    };
-
-    HyperClient::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .build(https)
+    }
 }
 
 fn build_tls_config_with_custom_ca(tls_ca_pem: &[u8]) -> ClientConfig {

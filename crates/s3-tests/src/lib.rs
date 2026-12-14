@@ -59,8 +59,8 @@ pub use post_form::{
     sigv4_post_fields_for_service_with_credentials, sigv4_post_sse_c_fields_for_credentials,
 };
 pub use raw_http_client::{
-    open_flushed_partial_request, write_partial_request_and_disconnect, Agent,
-    FlushedPartialRequest, FlushedResponse, Response,
+    open_flushed_partial_request, single_attempt_http_client, write_partial_request_and_disconnect,
+    Agent, FlushedPartialRequest, FlushedResponse, RawHyperClient, Response,
 };
 pub use server::TestServer;
 
@@ -766,7 +766,7 @@ async fn create_bucket_in_region_accepting_verified_lost_success(
     }
 }
 
-fn create_bucket_request_in_region(
+pub fn create_bucket_request_in_region(
     client: &Client,
     bucket: &str,
     region: &str,

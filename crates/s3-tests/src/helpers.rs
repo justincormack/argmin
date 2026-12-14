@@ -330,7 +330,7 @@ pub fn is_retryable_operation_contention_response(status: u16, body: &str) -> bo
     )
 }
 
-fn top_level_embedded_error_code(body: &str) -> Option<String> {
+pub fn top_level_error_field(body: &str, field: &str) -> Option<String> {
     if Tokenizer::from(body).any(|token| token.is_err()) {
         return None;
     }
@@ -343,9 +343,9 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
     let mut saw_declaration = false;
     let mut declaration_allowed = true;
     let mut xml_version = XmlVersion::Implicit1_0;
-    let mut code = None;
-    let mut code_text = String::new();
-    let mut in_code = false;
+    let mut value = None;
+    let mut value_text = String::new();
+    let mut in_field = false;
 
     loop {
         match reader.read_event().ok()? {
@@ -361,13 +361,13 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
                     saw_root = true;
                 } else if root_closed {
                     return None;
-                } else if depth == 1 && element.name().as_ref() == "Code" {
-                    if code.is_some() || in_code {
+                } else if depth == 1 && element.name().as_ref() == field {
+                    if value.is_some() || in_field {
                         return None;
                     }
-                    code_text.clear();
-                    in_code = true;
-                } else if in_code {
+                    value_text.clear();
+                    in_field = true;
+                } else if in_field {
                     return None;
                 }
                 depth = depth.checked_add(1)?;
@@ -384,12 +384,12 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
                     saw_root = true;
                     root_closed = true;
                 } else {
-                    if root_closed || in_code {
+                    if root_closed || in_field {
                         return None;
                     }
                     if depth == 1
-                        && element.name().as_ref() == "Code"
-                        && code.replace(String::new()).is_some()
+                        && element.name().as_ref() == field
+                        && value.replace(String::new()).is_some()
                     {
                         return None;
                     }
@@ -400,9 +400,9 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
                 if depth == 0 {
                     return None;
                 }
-                if in_code && depth == 2 && element.name().as_ref() == "Code" {
-                    code = Some(std::mem::take(&mut code_text));
-                    in_code = false;
+                if in_field && depth == 2 && element.name().as_ref() == field {
+                    value = Some(std::mem::take(&mut value_text));
+                    in_field = false;
                 }
                 depth -= 1;
                 if depth == 0 {
@@ -419,8 +419,8 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
                 if !xml_decoded_text_is_well_formed(&text, xml_version) {
                     return None;
                 }
-                if in_code {
-                    code_text.push_str(&text);
+                if in_field {
+                    value_text.push_str(&text);
                 } else if depth == 0 && !text.trim().is_empty() {
                     return None;
                 }
@@ -433,8 +433,8 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
                 if !xml_decoded_text_is_well_formed(&text, xml_version) {
                     return None;
                 }
-                if in_code {
-                    code_text.push_str(&text);
+                if in_field {
+                    value_text.push_str(&text);
                 } else if depth == 0 && !text.trim().is_empty() {
                     return None;
                 }
@@ -445,8 +445,8 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
                 if !xml_literal_text_is_well_formed(text, xml_version) {
                     return None;
                 }
-                if in_code {
-                    code_text.push_str(text);
+                if in_field {
+                    value_text.push_str(text);
                 } else if depth == 0 && !text.bytes().all(|byte| byte.is_ascii_whitespace()) {
                     return None;
                 }
@@ -477,7 +477,7 @@ fn top_level_embedded_error_code(body: &str) -> Option<String> {
                     return None;
                 }
             }
-            Event::Eof if saw_root && root_closed && depth == 0 => return code,
+            Event::Eof if saw_root && root_closed && depth == 0 => return value,
             Event::Eof => return None,
         }
     }
@@ -617,7 +617,7 @@ pub fn is_retryable_complete_multipart_contention_response(status: u16, body: &s
     is_retryable_operation_contention_response(status, body)
         || (status == 200
             && matches!(
-                top_level_embedded_error_code(body).as_deref(),
+                top_level_error_field(body, "Code").as_deref(),
                 Some("OperationAborted" | "SlowDown")
             ))
 }
@@ -626,7 +626,7 @@ pub fn is_retryable_copy_object_contention_response(status: u16, body: &str) -> 
     is_retryable_operation_contention_response(status, body)
         || (status == 200
             && matches!(
-                top_level_embedded_error_code(body).as_deref(),
+                top_level_error_field(body, "Code").as_deref(),
                 Some("OperationAborted" | "SlowDown")
             ))
 }
