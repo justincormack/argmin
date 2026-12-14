@@ -52,8 +52,8 @@ documents.
 ### P1: AWS-facing correctness and production control
 
 1. Simplify [S3 error matching](s3-error-matching-plan.md) on ordinary PUT,
-   GET and protocol intake. Narrow producer results, starting with GET
-   encryption header validation, before expanding to more operations.
+   GET and protocol intake. Continue narrowing producer results and separate
+   conditional outcomes before expanding to more operations.
 2. Refresh [endpoint routing](endpoint-routing-compat-plan.md) to remove work
    that has already landed, then implement virtual-hosted-style addressing.
 3. Turn [persistent account and credential management](persistent-account-and-credential-management.md)
@@ -86,7 +86,7 @@ documents.
 | Active | [Bounded model checking](bounded-model-checking-plan.md) | Model the remaining multihost and durability transitions and their restart/transport interleavings. | Companion to production fixes. |
 | Active | [Background worker throttling](background-worker-throttling-plan.md) | Bound node/prefix/file work within one PG and expose worker metrics. | Required input to capacity policy. |
 | Active | [Distributed correctness testing](distributed-correctness-testing-plan.md) | Exercise repeated outage and return on the same disks and track accumulated recovery work. | The [process harness](../crates/s3-history/README.md#transfer-authority-during-storage-recovery) covers frontend exit, intact-disk return and spare activation with stable or transferred authority. Historical backfill can stall when the original payload primary is down. |
-| Active | [S3 error matching](s3-error-matching-plan.md) | Enforce error contracts through Rust types, ownership and module privacy. | Ordinary PUT, GET and selected protocol paths are integrated. The typed HTTP handoff has replaced response fingerprints. Buffered dispatch is consolidated. Narrow GET encryption header validation next. |
+| Active | [S3 error matching](s3-error-matching-plan.md) | Enforce error contracts through Rust types, ownership and module privacy. | Ordinary PUT, GET and selected protocol paths are integrated. The typed HTTP handoff has replaced response fingerprints. Buffered dispatch is consolidated. GET encryption validation is typed. Narrow the remaining producers and conditional outcomes. |
 | Next | [Endpoint routing compatibility](endpoint-routing-compat-plan.md) | Refresh current-state claims and isolate virtual-hosted-style routing. | Trusted endpoint families and S3 Control routing already exist. |
 | Next | [Persistent accounts and credentials](persistent-account-and-credential-management.md) | Replace the introductory sketch with the durable account, credential, rotation, and administration model. | Precedes broad STS/account-policy expansion. |
 | Next | [AWS auth compatibility](aws-auth-compat-plan.md) | Remove completed/stale scope and define account-level BPA and missing policy-context slices. | Some work depends on the persistent account model. |

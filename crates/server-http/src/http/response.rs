@@ -12,7 +12,7 @@ use crate::coordinator::{
     LifecycleAbortHeaders, LifecycleExpirationHeader, ListObjectVersionsResult, ListObjectsResult,
     ListPartsResult, PutObjectResult, ReadHandle, UploadPartCopyResult,
 };
-use crate::error::{ManagedEncryptionReadHeader, ManagedEncryptionReadHeaderContext, ServerError};
+use crate::error::{ManagedEncryptionReadHeader, ServerError};
 use auth::canonical::uri_encode;
 use checksum::{ChecksumAlgorithm, ChecksumType, RawChecksum};
 use s3_types::{
@@ -360,8 +360,8 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
         ServerError::UploadPartMissingUploadId | ServerError::UploadPartCopyMissingUploadId => {
             "This operation does not accept partNumber without uploadId".to_string()
         }
-        ServerError::InvalidManagedEncryptionReadHeader { context, header } => {
-            managed_encryption_read_header_details(*context, header).message.to_string()
+        ServerError::InvalidManagedEncryptionReadHeader { header } => {
+            managed_encryption_read_header_details(ReadHeaderFormat::Standard, header).message.to_string()
         }
         ServerError::InvalidVersionId { .. } => "Invalid version id specified".to_string(),
         ServerError::MalformedXML { .. } => {
@@ -580,10 +580,10 @@ struct ManagedEncryptionReadHeaderDetails<'a> {
 }
 
 fn managed_encryption_read_header_details(
-    context: ManagedEncryptionReadHeaderContext,
+    context: ReadHeaderFormat,
     header: &ManagedEncryptionReadHeader,
 ) -> ManagedEncryptionReadHeaderDetails<'_> {
-    use ManagedEncryptionReadHeaderContext::{Multipart, StandardObjectRead};
+    use ReadHeaderFormat::{Multipart, Standard};
     match header {
         ManagedEncryptionReadHeader::ServerSideEncryption { value } => ManagedEncryptionReadHeaderDetails {
             message: "x-amz-server-side-encryption header is not supported for this operation.",
@@ -591,7 +591,7 @@ fn managed_encryption_read_header_details(
             argument_value: Some(value),
             xml_declaration: context != Multipart,
         },
-        ManagedEncryptionReadHeader::KmsKeyId { value } if context == StandardObjectRead => ManagedEncryptionReadHeaderDetails {
+        ManagedEncryptionReadHeader::KmsKeyId { value } if context == Standard => ManagedEncryptionReadHeaderDetails {
             message: "x-amz-server-side-encryption-aws-kms-key-id header is not supported for this operation.",
             argument_name: "x-amz-server-side-encryption-aws-kms-key-id",
             argument_value: Some(value),
@@ -603,6 +603,89 @@ fn managed_encryption_read_header_details(
             argument_value: None,
             xml_declaration: false,
         },
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ReadHeaderFormat {
+    Standard,
+    ObjectAttributes,
+    Multipart,
+}
+
+/// Legacy read-header rendering retains the format and IDs of one routed request.
+///
+/// ```
+/// use server_http::http::{response::{LegacyReadHeaderXml, S3Response}, router::LegacyRoute};
+/// use server_core::error::ManagedEncryptionReadHeader;
+/// fn render(route: &LegacyRoute<'_>, header: ManagedEncryptionReadHeader) -> S3Response {
+///     LegacyReadHeaderXml::for_route(route).render(header)
+/// }
+/// ```
+///
+/// The ordinary GET handler receives a `BufferedObject`. It cannot use that
+/// route to select legacy XML, even with a valid header diagnostic.
+///
+/// ```compile_fail,E0308
+/// use server_http::http::{response::{LegacyReadHeaderXml, S3Response}, router::BufferedObject};
+/// use server_core::error::ManagedEncryptionReadHeader;
+/// fn substitute(get: BufferedObject<'_>, header: ManagedEncryptionReadHeader) -> S3Response {
+///     LegacyReadHeaderXml::for_route(&get).render(header)
+/// }
+/// ```
+///
+/// The handler cannot choose the multipart format directly either.
+///
+/// ```compile_fail,E0599
+/// use server_http::http::response::{LegacyReadHeaderXml, S3Response, WireResponseIds};
+/// use server_core::error::ManagedEncryptionReadHeader;
+/// fn substitute(header: ManagedEncryptionReadHeader, ids: &WireResponseIds) -> S3Response {
+///     LegacyReadHeaderXml::Multipart.render(header, ids)
+/// }
+/// ```
+pub struct LegacyReadHeaderXml<'a> {
+    format: ReadHeaderFormat,
+    wire_ids: &'a WireResponseIds,
+}
+
+impl<'a> LegacyReadHeaderXml<'a> {
+    #[must_use]
+    pub fn for_route(route: &super::router::LegacyRoute<'a>) -> Self {
+        use super::LegacyOperation;
+        let (request, operation) = route.parts();
+        let format = match operation.s3() {
+            Some(LegacyOperation::GetObjectAttributes { .. }) => ReadHeaderFormat::ObjectAttributes,
+            Some(
+                LegacyOperation::UploadPart { .. }
+                | LegacyOperation::CompleteMultipartUpload { .. },
+            ) => ReadHeaderFormat::Multipart,
+            _ => ReadHeaderFormat::Standard,
+        };
+        Self {
+            format,
+            wire_ids: &request.context().wire_ids,
+        }
+    }
+
+    #[must_use]
+    pub fn render(self, header: ManagedEncryptionReadHeader) -> S3Response {
+        let Self { format, wire_ids } = self;
+        let details = managed_encryption_read_header_details(format, &header);
+        let xml = if details.xml_declaration {
+            xml::invalid_argument_error_xml
+        } else {
+            xml::invalid_argument_error_xml_no_decl
+        };
+        let body = xml(
+            details.message,
+            details.argument_name,
+            details.argument_value,
+            wire_ids.request_id(),
+            wire_ids.host_id(),
+        );
+        S3Response::new(400)
+            .chunked_xml_body(body)
+            .with_error_diagnostic(&ServerError::InvalidManagedEncryptionReadHeader { header })
     }
 }
 
@@ -1027,23 +1110,16 @@ impl S3Response {
                 );
                 Self::new(400).chunked_xml_body(body)
             }
-            ServerError::InvalidManagedEncryptionReadHeader {
-                context, header, ..
-            } => {
-                let details = managed_encryption_read_header_details(*context, header);
-                let format_error = if details.xml_declaration {
-                    xml::invalid_argument_error_xml
-                } else {
-                    xml::invalid_argument_error_xml_no_decl
-                };
-                let body = format_error(
+            ServerError::InvalidManagedEncryptionReadHeader { header } => {
+                let details =
+                    managed_encryption_read_header_details(ReadHeaderFormat::Standard, header);
+                Self::new(400).chunked_xml_body(xml::invalid_argument_error_xml(
                     details.message,
                     details.argument_name,
                     details.argument_value,
                     request_id,
                     host_id,
-                );
-                Self::new(400).chunked_xml_body(body)
+                ))
             }
             ServerError::InvalidVersionId {
                 argument_name,

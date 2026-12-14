@@ -87,12 +87,16 @@ result and test the bytes a client receives.
   with exhaustive conversions from narrow results. Carry the underlying diagnostic
   separately. Remove each old permission check as its callers migrate. Avoid a
   second runtime table or a generic arm that turns unhandled S3 errors into 500s.
-- [ ] Close the concrete GET validation gap. The current producer supplies
-  `StandardObjectRead` but the mapper also accepts `Multipart` for
-  `InvalidManagedEncryptionReadHeader`. For `KmsKeyId` that changes the XML
-  declaration. Give GET a result that cannot carry a multipart context and pin
-  the two wire shapes independently. Review demonstrated the gap by calling
-  the mapper directly. The normal GET producer supplied the correct context.
+- [x] GET encryption header validation produces a narrow result tied to the
+  selected GET. The raw mapper no longer accepts
+  `InvalidManagedEncryptionReadHeader`. The diagnostic carries the offending
+  header only. The [legacy renderer](../crates/server-http/src/http/response.rs)
+  requires a router-issued `LegacyRoute` and retains its wire IDs. Compile-fail
+  examples cover context substitution, direct multipart selection and passing
+  the GET handler's `BufferedObject` to the legacy renderer.
+  [Socket tests](../crates/server-http/src/http/serve/tests/error_contracts.rs)
+  pin the GET and multipart completion documents independently, including
+  validation precedence, framing and IDs.
 - [ ] Use separate conditional and unconditional result types where the legal
   outcomes differ. Bind evaluation and conflict evidence to the actual execution,
   subject and predicate. Preserve real parsing, comparison and storage decisions.
@@ -292,6 +296,7 @@ covering the production entry points.
 | --- | --- | --- |
 | `route_buffered`, `Contract::put`/`get`, dispatcher receipt, buffered `handle`/`put`/`get` | Actual effective PutObject/GetObject selection; checked Authentication/Admission/Validation/Execution; ordinary XML or checked empty 304 | `error_contracts{,_conditions,_write_conditions,_cors,_admission,_pressure,_mutation,_mutation_retry,_publication,_recovery,_shard_failures}.rs` |
 | `route_streaming`, `StreamingPutRequest` and `serve` ordinary PUT preparation/session/append/finalize helpers | Selected ordinary PUT streaming body mode; preparation's checked Authentication/Admission/Validation consumers, RequestBody, Execution or actual Worker failure; ordinary XML | `error_contracts_{preparation,request_workers,stream_pressure,write_conditions,recovery,shard_failures}.rs` |
+| `validate_read_encryption_headers` and `get_encryption_failed` | GET validation retains duplicate or unsupported header evidence. Standard InvalidArgument XML includes the declaration. | `error_contracts.rs` and the managed encryption request header cases in `object_crud.rs`, `object_attributes.rs` and `multipart.rs` |
 | `mapped`/`execution` and source selectors | Private checked authority, retained cause/publication/evaluation; ordinary XML/empty 304, legacy compatibility separately bounded | contract tests plus the producer cases above; existing conditional/region/chunk AWS oracles remain compatibility evidence only |
 | Priming, outgoing body/transport, conversion helpers | GetObject OutgoingPreflight versus irreversible CommittedBody; ordinary XML before commit, AbortStream after commit; ResponseConversion and intentional HEAD suppression distinct | `error_contracts_{workers,head}.rs`, `contracts/transport/tests/lifetime/{conversion,detached,request_worker}.rs` and transport tests |
 | Preselection intake and buffered dispatcher route rejection | Neutral Protocol Admission/Routing/RequestParsing/RequestBody; explicit sources, ordinary XML; actual router classification is not an operation receipt | `error_contracts_{admission,protocol}.rs`; protocol tests run the actual production connection/handler and both final flush/cancel paths |
@@ -409,7 +414,8 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | `malformed_policy_error_xml`; `invalid_tag_error_xml`; InvalidTaggingHeader | Pending | Detail/argument fields and individual operation profiles |
 | `headers_not_signed_error_xml`; `presigned_request_expired_error_xml`; `request_not_yet_valid_error_xml`; `signature_does_not_match_error_xml`; `invalid_access_key_error_xml`; `invalid_token_error_xml`; `expired_token_error_xml` | Pending | UnsignedHeaders, PresignedRequestExpired, RequestNotYetValid, SignatureMismatch, UnknownAccessKey, UnexpectedSecurityToken and ExpiredSessionToken; auth stage and diagnostics |
 | Auth MissingQueryParam/InvalidQueryParam, MalformedAuthComponents/MalformedSignedHeaders, InvalidHeaderCredentialService, DuplicateAuthorizationHeader, MultipleAuthMechanisms; query/scope region/service inline shapes | Pending | Every individual auth selector, request credential mode and semantic header/body field; no common-auth wildcard |
-| HeaderNotImplemented, QueryParameterNotImplemented, InvalidManagedEncryptionReadHeader, InvalidVersionId | Pending | Individual header/query/version profiles and specialized field sets |
+| InvalidManagedEncryptionReadHeader | GET validation and duplicate headers covered. Multipart completion KMS response pinned independently. | Migrate HEAD, object attributes, part copy and completion with their respective operations. |
+| HeaderNotImplemented, QueryParameterNotImplemented, InvalidVersionId | Pending | Individual header/query/version profiles and specialized field sets |
 | `invalid_chunk_size_error_xml`; UnsupportedStreamingToken; PresignedStreamingIncompleteBody | Pending | Incoming body failure points, fields and retained preparation context |
 | PostPolicyAccessDenied, PostPolicyConditionAccessDenied, PostObjectNoAccessKeyPresented, PostObjectHeaderAuthUnsupported | Pending | REST POST Object protocol contract, policy/auth distinctions and streamed rejection |
 | `cors_bucket_not_found`, `cors_not_enabled`, `cors_request_not_allowed`; `cors_preflight_error_xml` | Covered: three scoped ordinary S3 OPTIONS cases | Other requested methods/headers/paths, missing Origin/method, dispatcher ownership |

@@ -28,6 +28,7 @@ enum Identity {
     ExecutionPressure,
     ConditionalConflict,
     ExecutionInternal,
+    GetEncryptionHeader,
     CredentialRegion,
     BucketRegion,
     Auth(AuthIdentity),
@@ -74,7 +75,6 @@ source_identities! {
     InvalidRequestHostId => ServerError::InvalidRequestHostId { .. },
     InvalidArgument => ServerError::InvalidArgument { .. },
     InvalidArgumentValue => ServerError::InvalidArgumentValue { .. },
-    InvalidManagedEncryptionReadHeader => ServerError::InvalidManagedEncryptionReadHeader { .. },
     InvalidVersionId => ServerError::InvalidVersionId { .. },
     DuplicateChecksumHeader => ServerError::DuplicateChecksumHeader { .. },
     InvalidRedirectLocation => ServerError::InvalidRedirectLocation { .. },
@@ -432,6 +432,25 @@ fn invariant(
     Identity::InvariantInternal
 }
 
+pub(super) fn get_encryption_failed(
+    failure: super::buffered::GetEncryptionFailure,
+) -> DispatchedResponse {
+    use crate::http::ReadEncryptionError;
+    let (contract, error) = failure.into_parts();
+    let identity = match &error {
+        ReadEncryptionError::Duplicate(_) => Identity::Xml(XmlIdentity::InvalidRequest),
+        ReadEncryptionError::Unsupported(_) => Identity::GetEncryptionHeader,
+    };
+    render_selected(
+        &contract.authority(Stage::Validation),
+        Arc::new(error.into_source()),
+        identity,
+        policy_for(&contract.context.wire_ids),
+        None,
+        None,
+    )
+}
+
 fn render_with_policy(
     authority: &Authority,
     source: Arc<ServerError>,
@@ -439,9 +458,27 @@ fn render_with_policy(
     admission_failure: Option<super::AdmissionFailure>,
     request_worker: Option<Arc<tokio::task::JoinError>>,
 ) -> DispatchedResponse {
-    let wire_ids = &authority.contract.context.wire_ids;
-    let mut identity = select(authority, &source)
+    let identity = select(authority, &source)
         .unwrap_or_else(|| invariant(authority, &source, policy, "disallowed_identity"));
+    render_selected(
+        authority,
+        source,
+        identity,
+        policy,
+        admission_failure,
+        request_worker,
+    )
+}
+
+fn render_selected(
+    authority: &Authority,
+    source: Arc<ServerError>,
+    mut identity: Identity,
+    policy: InvariantPolicy,
+    admission_failure: Option<super::AdmissionFailure>,
+    request_worker: Option<Arc<tokio::task::JoinError>>,
+) -> DispatchedResponse {
+    let wire_ids = &authority.contract.context.wire_ids;
     let mut response = match (identity, source.as_ref()) {
         (
             Identity::ExecutionPressure
@@ -485,6 +522,7 @@ fn render_with_policy(
         ),
         (
             Identity::Xml(_)
+            | Identity::GetEncryptionHeader
             | Identity::Auth(_)
             | Identity::CredentialRegion
             | Identity::BucketRegion,

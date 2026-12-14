@@ -424,7 +424,7 @@ impl Contract {
                 stage == Stage::Validation
                     || (stage == Stage::Execution && matches!(self.profile, Profile::Put { .. }))
             }
-            E::InvalidManagedEncryptionReadHeader { .. } | E::InvalidVersionId { .. } => {
+            E::InvalidVersionId { .. } => {
                 stage == Stage::Validation && matches!(self.profile, Profile::Get { .. })
             }
             // reject_streaming_fallthrough also runs on buffered GET: these

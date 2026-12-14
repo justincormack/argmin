@@ -2,19 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::http::router::{BufferedObject, Routed};
+use crate::http::router::BufferedObject;
 use crate::http::*;
+
+/// Only the selected GET branch can bind this validator's result to its
+/// request. The mapper receives both together and owns the validation stage.
+pub(super) struct GetEncryptionFailure {
+    contract: Arc<Contract>,
+    error: ReadEncryptionError,
+}
+
+impl GetEncryptionFailure {
+    pub(super) fn into_parts(self) -> (Arc<Contract>, ReadEncryptionError) {
+        (self.contract, self.error)
+    }
+}
 
 pub(in crate::http) fn handle(
     frontend: &HttpFrontend,
-    routed: Routed<'_, BufferedObject>,
+    routed: BufferedObject<'_>,
 ) -> DispatchedResponse {
-    let (request, object) = routed.into_parts();
-    let BufferedObject {
-        method,
-        ref bucket,
-        ref key,
-    } = object;
+    let (request, method, bucket, key) = routed.parts();
     let req = request.request();
     let contract = match method {
         ObjectMethod::Put => Contract::put(request, bucket, key, BodyMode::Buffered),
@@ -60,24 +68,24 @@ pub(in crate::http) fn handle(
             frontend
                 .reject_streaming_fallthrough(req)
                 .map_err(|error| contract.authority(Stage::Validation).failure(error))
-        })
-        .and_then(|()| {
-            let result = match method {
-                ObjectMethod::Put => put(frontend, req, &auth, &admission, bucket, key, &contract),
-                ObjectMethod::Get => get(frontend, req, &auth, &admission, bucket, key, &contract),
-            };
-            result.map_err(|error| match error {
-                DispatchFailure::Validation(error) => {
-                    contract.authority(Stage::Validation).failure(error)
-                }
-                DispatchFailure::Execution(error) => {
-                    contract.authority(Stage::Execution).failure(error)
-                }
-            })
         });
     let mut response = match result {
-        Ok(response) => DispatchedResponse::success(response, contract),
         Err(error) => error.render(),
+        Ok(()) => match method {
+            ObjectMethod::Put => finish(
+                put(frontend, req, &auth, &admission, bucket, key, &contract),
+                contract,
+            ),
+            ObjectMethod::Get => match validate_read_encryption_headers(req) {
+                Ok(()) => finish(
+                    get(frontend, req, &auth, &admission, bucket, key, &contract),
+                    contract,
+                ),
+                Err(error) => {
+                    mapped::get_encryption_failed(GetEncryptionFailure { contract, error })
+                }
+            },
+        },
     };
     if let Some(origin) = req.header("origin") {
         response.add_cors(frontend.actual_cors_headers(
@@ -88,6 +96,22 @@ pub(in crate::http) fn handle(
         ));
     }
     response
+}
+
+fn finish(
+    result: Result<S3Response, DispatchFailure>,
+    contract: Arc<Contract>,
+) -> DispatchedResponse {
+    match result {
+        Ok(response) => DispatchedResponse::success(response, contract),
+        Err(DispatchFailure::Validation(error)) => contract
+            .authority(Stage::Validation)
+            .failure(error)
+            .render(),
+        Err(DispatchFailure::Execution(error)) => {
+            contract.authority(Stage::Execution).failure(error).render()
+        }
+    }
 }
 
 fn put(
@@ -180,10 +204,6 @@ fn get(
     key: &str,
     contract: &Contract,
 ) -> Result<S3Response, DispatchFailure> {
-    reject_managed_encryption_read_headers(
-        req,
-        ManagedEncryptionReadHeaderContext::StandardObjectRead,
-    )?;
     reject_anonymous_response_overrides(req, auth)?;
     let sse_customer = parse_sse_customer_request(req)?;
     let condition = read_condition_from_headers(req);

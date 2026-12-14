@@ -61,7 +61,7 @@ use crate::coordinator::PutObjectPolicyContext;
 use crate::coordinator::TaggingDirective;
 use crate::coordinator::UploadPartCopyRequest;
 use crate::coordinator::{AuthorizePutObjectRequest, AuthorizedPutObjectWrite};
-use crate::error::{ManagedEncryptionReadHeader, ManagedEncryptionReadHeaderContext, ServerError};
+use crate::error::{ManagedEncryptionReadHeader, ServerError};
 use crate::metadata_blob::{MetadataBlob, USER_METADATA_SIZE_LIMIT};
 use checksum::{ChecksumAlgorithm, ChecksumType, MultipartChecksumConfig, RawChecksum};
 use conditional::{
@@ -71,7 +71,7 @@ use conditional::{
 use request::{S3Request, ServiceRequest, TransportSecurity};
 use response::{ErrorDiagnostic, S3Response, WireResponseIds};
 use router::{
-    route_buffered, BufferedRoute, EndpointKind, LegacyOperation, Routed, S3ControlOperation,
+    route_buffered, BufferedRoute, EndpointKind, LegacyOperation, LegacyRoute, S3ControlOperation,
     S3ControlRouteError, ServiceKind, ServiceOperation, ServiceRouteError,
 };
 use s3_types::{
@@ -1386,10 +1386,8 @@ impl HttpFrontend {
         }
     }
 
-    fn handle_legacy_service_request(
-        &self,
-        routed: Routed<'_, ServiceOperation<LegacyOperation<'_>>>,
-    ) -> S3Response {
+    fn handle_legacy_service_request(&self, routed: LegacyRoute<'_>) -> S3Response {
+        let read_header_xml = response::LegacyReadHeaderXml::for_route(&routed);
         let (request, operation) = routed.into_parts();
         let s3req = request.request();
         let wire_ids = &request.context().wire_ids;
@@ -1553,6 +1551,9 @@ impl HttpFrontend {
                     resp.headers
                         .push(("x-amz-delete-marker".to_string(), "true".to_string()));
                     resp
+                }
+                Err(ServerError::InvalidManagedEncryptionReadHeader { header }) => {
+                    read_header_xml.render(header)
                 }
                 Err(err) if is_s3_control => S3Response::s3_control_error_with_ids(&err, wire_ids),
                 Err(err) => {
@@ -2533,10 +2534,7 @@ impl HttpFrontend {
                 Ok(S3Response::delete_object(&result))
             }
             LegacyOperation::HeadObject { bucket, key } => {
-                reject_managed_encryption_read_headers(
-                    req,
-                    ManagedEncryptionReadHeaderContext::StandardObjectRead,
-                )?;
+                validate_read_encryption_headers(req).map_err(ReadEncryptionError::into_source)?;
                 let sse_customer = parse_sse_customer_request(req)?;
                 let cond = read_condition_from_headers(req);
                 let vid = parse_version_id(req)?;
@@ -2591,10 +2589,7 @@ impl HttpFrontend {
                 }
             }
             LegacyOperation::GetObjectAttributes { bucket, key } => {
-                reject_managed_encryption_read_headers(
-                    req,
-                    ManagedEncryptionReadHeaderContext::ObjectAttributes,
-                )?;
+                validate_read_encryption_headers(req).map_err(ReadEncryptionError::into_source)?;
                 let sse_customer = parse_sse_customer_request(req)?;
                 // Parse x-amz-object-attributes header (required, comma-separated).
                 // The AWS Rust SDK may send one header per list element; accept both
@@ -3439,10 +3434,7 @@ impl HttpFrontend {
                 let (src_bucket, src_key, src_version_id) = parse_copy_source_header(copy_source)?;
                 let source_sse_customer = parse_sse_customer_copy_source_request(req)?;
                 let sse_customer = parse_sse_customer_request(req)?;
-                reject_managed_encryption_read_headers(
-                    req,
-                    ManagedEncryptionReadHeaderContext::Multipart,
-                )?;
+                validate_read_encryption_headers(req).map_err(ReadEncryptionError::into_source)?;
                 let src_cond = copy_source_condition_from_headers(req);
                 let copy_source_range =
                     if let Some(range_header) = req.header("x-amz-copy-source-range") {
@@ -3485,10 +3477,7 @@ impl HttpFrontend {
                 Ok(S3Response::upload_part_copy(&result))
             }
             LegacyOperation::CompleteMultipartUpload { bucket, key } => {
-                reject_managed_encryption_read_headers(
-                    req,
-                    ManagedEncryptionReadHeaderContext::Multipart,
-                )?;
+                validate_read_encryption_headers(req).map_err(ReadEncryptionError::into_source)?;
                 let wire_ids = WireResponseIds::new(
                     current_trace_context().request_id(),
                     self.host_id.clone(),
@@ -5660,32 +5649,42 @@ fn parse_managed_encryption_form_fields(
     }
 }
 
-fn reject_managed_encryption_read_headers(
-    req: &S3Request,
-    context: ManagedEncryptionReadHeaderContext,
-) -> Result<(), ServerError> {
+/// Header validation has no knowledge of operation-specific XML formats.
+enum ReadEncryptionError {
+    Duplicate(&'static str),
+    Unsupported(ManagedEncryptionReadHeader),
+}
+
+impl ReadEncryptionError {
+    fn into_source(self) -> ServerError {
+        match self {
+            Self::Duplicate(header) => ServerError::InvalidRequest {
+                reason: format!("duplicate header: {header}"),
+            },
+            Self::Unsupported(header) => ServerError::InvalidManagedEncryptionReadHeader { header },
+        }
+    }
+}
+
+fn validate_read_encryption_headers(req: &S3Request) -> Result<(), ReadEncryptionError> {
     for header in [SSE_HEADER, SSE_KMS_KEY_ID_HEADER] {
         if header_count(req, header) > 1 {
-            return Err(ServerError::InvalidRequest {
-                reason: format!("duplicate header: {header}"),
-            });
+            return Err(ReadEncryptionError::Duplicate(header));
         }
     }
     if let Some(value) = req.header(SSE_HEADER) {
-        return Err(ServerError::InvalidManagedEncryptionReadHeader {
-            context,
-            header: ManagedEncryptionReadHeader::ServerSideEncryption {
+        return Err(ReadEncryptionError::Unsupported(
+            ManagedEncryptionReadHeader::ServerSideEncryption {
                 value: value.to_string(),
             },
-        });
+        ));
     }
     if let Some(value) = req.header(SSE_KMS_KEY_ID_HEADER) {
-        return Err(ServerError::InvalidManagedEncryptionReadHeader {
-            context,
-            header: ManagedEncryptionReadHeader::KmsKeyId {
+        return Err(ReadEncryptionError::Unsupported(
+            ManagedEncryptionReadHeader::KmsKeyId {
                 value: value.to_string(),
             },
-        });
+        ));
     }
     Ok(())
 }

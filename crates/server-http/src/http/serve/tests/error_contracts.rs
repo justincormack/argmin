@@ -156,6 +156,118 @@ impl ContractWireResponse {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scoped_get_encryption_headers_keep_standard_read_xml_and_precedence() {
+    const HOST: &str = "contract-get-read-encryption";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST, move |observation| {
+        tx.send(observation).unwrap();
+    });
+    let (addr, _server) = start_test_server(frontend).await;
+    // Header validation takes precedence over looking up the missing key.
+    for (header, value, message) in [
+        (
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            "example-key-id",
+            "x-amz-server-side-encryption-aws-kms-key-id header is not supported for this operation.",
+        ),
+        (
+            "x-amz-server-side-encryption",
+            "AES256",
+            "x-amz-server-side-encryption header is not supported for this operation.",
+        ),
+    ] {
+        let request = contract_signed_get(&addr, &[(header, value), ("range", "bytes=99-")]);
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+        assert_eq!(response.status, 400, "{}", response.body);
+        assert_eq!(response.headers["transfer-encoding"], "chunked");
+        assert!(!response.headers.contains_key("content-length"));
+        let id = response.assert_xml_headers(HOST, None);
+        assert_eq!(
+            response.body,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+                 <Message>{message}</Message><ArgumentName>{header}</ArgumentName>\
+                 <ArgumentValue>{value}</ArgumentValue><RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+            )
+        );
+        let observation = rx.try_recv().expect("GET validation mapping");
+        assert_eq!(observation.identity, "GetEncryptionHeader");
+        assert_eq!(observation.profile, "Get { conditional: false }");
+        assert_eq!(observation.stage, "Validation");
+        assert_eq!(observation.channel, "OrdinaryXml");
+        assert_eq!(observation.source_code, "InvalidArgument");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_get_duplicate_managed_encryption_read_header_precedes_unsupported_headers() {
+    const HOST: &str = "contract-get-duplicate-read-encryption";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let (addr, _server) = start_test_server(frontend).await;
+    for duplicate in [
+        "x-amz-server-side-encryption",
+        "x-amz-server-side-encryption-aws-kms-key-id",
+    ] {
+        let request = format!(
+            "GET /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\n\
+             x-amz-server-side-encryption: AES256\r\n\
+             x-amz-server-side-encryption-aws-kms-key-id: first\r\n\
+             {duplicate}: second\r\nConnection: close\r\n\r\n"
+        );
+        let response =
+            ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+        assert_eq!(response.status, 400, "{}", response.body);
+        let id = response.assert_xml_headers(HOST, None);
+        assert_eq!(
+            response.body,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code>\
+                 <Message>duplicate header: {duplicate}</Message><Resource>/contract-bucket/key</Resource>\
+                 <RequestId>{id}</RequestId></Error>"
+            )
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_completion_kms_header_omits_declaration_before_upload_and_body_validation() {
+    const HOST: &str = "contract-complete-read-encryption";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (addr, _server) = start_test_server(frontend).await;
+    let path = "/contract-bucket/key?uploadId=missing";
+    let header = "x-amz-server-side-encryption-aws-kms-key-id";
+    let signed = sign_headers("POST", path, &addr, b"", &[(header, "never-echo-this-id")]);
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\n\
+         x-amz-content-sha256: {}\r\n{header}: never-echo-this-id\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        signed.authorization, signed.amz_date, signed.amz_content_sha256
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(response.headers["transfer-encoding"], "chunked");
+    assert!(!response.headers.contains_key("content-length"));
+    let id = response.assert_xml_headers(HOST, None);
+    assert_eq!(
+        response.body,
+        format!(
+            "<Error><Code>InvalidArgument</Code>\
+             <Message>Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms</Message>\
+             <ArgumentName>x-amz-server-side-encryption</ArgumentName>\
+             <RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scoped_buffered_credential_region_keeps_authentication_owner_and_source() {
     const HOST_ID: &str = "contract-credential-buffered";
     let tmp = test_util::tempdir();

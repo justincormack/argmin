@@ -14,27 +14,40 @@ pub(super) use streaming::{
     is_streaming_write, route_streaming, StreamingEntryFailure, StreamingRoute,
 };
 
-/// Only the router can pair a selected operation with its originating request.
-pub(super) struct Routed<'a, Op> {
-    request: &'a ServiceRequest,
-    operation: Op,
+pub(super) enum BufferedRoute<'a> {
+    Object(BufferedObject<'a>),
+    Legacy(LegacyRoute<'a>),
 }
 
-impl<'a, Op> Routed<'a, Op> {
-    pub(super) fn into_parts(self) -> (&'a ServiceRequest, Op) {
-        (self.request, self.operation)
+/// The router binds ordinary PUT and GET to their originating request.
+pub struct BufferedObject<'a> {
+    request: &'a ServiceRequest,
+    method: ObjectMethod,
+    bucket: BucketName,
+    key: String,
+}
+
+impl<'a> BufferedObject<'a> {
+    pub(super) fn parts(&self) -> (&'a ServiceRequest, ObjectMethod, &BucketName, &str) {
+        (self.request, self.method, &self.bucket, &self.key)
     }
 }
 
-pub(super) enum BufferedRoute<'a> {
-    Object(Routed<'a, BufferedObject>),
-    Legacy(Routed<'a, ServiceOperation<LegacyOperation<'a>>>),
+/// Only routing can bind a legacy operation to a request. An operation
+/// assembled by a handler cannot authorize legacy error rendering.
+pub struct LegacyRoute<'a> {
+    request: &'a ServiceRequest,
+    operation: ServiceOperation<LegacyOperation<'a>>,
 }
 
-pub(super) struct BufferedObject {
-    pub(super) method: ObjectMethod,
-    pub(super) bucket: BucketName,
-    pub(super) key: String,
+impl<'a> LegacyRoute<'a> {
+    pub(super) fn parts(&self) -> (&'a ServiceRequest, &ServiceOperation<LegacyOperation<'a>>) {
+        (self.request, &self.operation)
+    }
+
+    pub(super) fn into_parts(self) -> (&'a ServiceRequest, ServiceOperation<LegacyOperation<'a>>) {
+        (self.request, self.operation)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -98,9 +111,8 @@ macro_rules! s3_routes {
 
             fn into_buffered(self, request: &ServiceRequest) -> BufferedRoute<'_> {
                 use LegacyOperation as Legacy;
-                let object = |method, bucket, key| BufferedRoute::Object(Routed {
-                    request,
-                    operation: BufferedObject { method, bucket, key },
+                let object = |method, bucket, key| BufferedRoute::Object(BufferedObject {
+                    request, method, bucket, key,
                 });
                 let operation = match self {
                     Self::PutObject { bucket, key } => match CopySourceHeader::find(request.request()) {
@@ -113,7 +125,7 @@ macro_rules! s3_routes {
                     $( Self::$object { bucket, key } => Legacy::$object { bucket, key }, )*
                     Self::OptionsRequest { bucket, key } => Legacy::OptionsRequest { bucket, key },
                 };
-                BufferedRoute::Legacy(Routed { request, operation: ServiceOperation::S3(operation) })
+                BufferedRoute::Legacy(LegacyRoute { request, operation: ServiceOperation::S3(operation) })
             }
         }
 
@@ -427,7 +439,7 @@ pub(super) fn route_buffered(
     )?;
     Ok(match operation {
         ServiceOperation::S3(s3) => s3.into_buffered(request),
-        ServiceOperation::S3Control(control) => BufferedRoute::Legacy(Routed {
+        ServiceOperation::S3Control(control) => BufferedRoute::Legacy(LegacyRoute {
             request,
             operation: ServiceOperation::S3Control(control),
         }),

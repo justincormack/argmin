@@ -2111,13 +2111,10 @@ mod tests {
                 key: "mykey".to_string(),
             },
         ) {
-            Err(ServerError::InvalidManagedEncryptionReadHeader { context, header })
-                if context == ManagedEncryptionReadHeaderContext::StandardObjectRead
-                    && header
-                        == (ManagedEncryptionReadHeader::ServerSideEncryption {
-                            value: "AES256".to_string(),
-                        }) => {}
-            Err(err) => panic!("expected InvalidRequest, got {err:?}"),
+            Err(ServerError::InvalidManagedEncryptionReadHeader {
+                header: ManagedEncryptionReadHeader::ServerSideEncryption { value },
+            }) => assert_eq!(value, "AES256"),
+            Err(err) => panic!("expected InvalidManagedEncryptionReadHeader, got {err:?}"),
             Ok(_) => panic!("expected error, got Ok"),
         }
     }

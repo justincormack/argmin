@@ -13,17 +13,36 @@ use storage::{
 mod execution;
 pub use execution::{ExecutionCause, ExecutionFailure, LegacyExecutionDisposition};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ManagedEncryptionReadHeaderContext {
-    StandardObjectRead,
-    ObjectAttributes,
-    Multipart,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The offending header is the complete diagnostic. A caller cannot change
+/// the XML format by attaching a multipart context to a GET failure.
+///
+/// ```compile_fail,E0559
+/// use server_core::error::{ManagedEncryptionReadHeader, ServerError};
+/// fn substitute(source: ServerError) -> ServerError {
+///     match source {
+///         ServerError::InvalidManagedEncryptionReadHeader { context, .. } =>
+///             ServerError::InvalidManagedEncryptionReadHeader {
+///                 header: ManagedEncryptionReadHeader::KmsKeyId { value: "key-id".into() },
+///                 context,
+///             },
+///         other => other,
+///     }
+/// }
+/// ```
+#[derive(Clone, PartialEq, Eq)]
 pub enum ManagedEncryptionReadHeader {
     ServerSideEncryption { value: String },
     KmsKeyId { value: String },
+}
+
+// Header values belong to the operation-specific wire response only.
+impl std::fmt::Debug for ManagedEncryptionReadHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ServerSideEncryption { .. } => "ServerSideEncryption",
+            Self::KmsKeyId { .. } => "KmsKeyId",
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -134,10 +153,7 @@ pub enum ServerError {
     },
 
     #[error("invalid managed encryption read header: {header:?}")]
-    InvalidManagedEncryptionReadHeader {
-        context: ManagedEncryptionReadHeaderContext,
-        header: ManagedEncryptionReadHeader,
-    },
+    InvalidManagedEncryptionReadHeader { header: ManagedEncryptionReadHeader },
 
     #[error("invalid version id specified: {argument_name}={argument_value}")]
     InvalidVersionId {

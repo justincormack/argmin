@@ -53,18 +53,10 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             token: String::new(),
         },
     ];
-    let read_headers = [
-        E::InvalidVersionId {
-            argument_name: String::new(),
-            argument_value: String::new(),
-        },
-        E::InvalidManagedEncryptionReadHeader {
-            context: crate::http::ManagedEncryptionReadHeaderContext::StandardObjectRead,
-            header: crate::http::ManagedEncryptionReadHeader::ServerSideEncryption {
-                value: String::new(),
-            },
-        },
-    ];
+    let read_headers = [E::InvalidVersionId {
+        argument_name: String::new(),
+        argument_value: String::new(),
+    }];
     let checksums = [
         E::ContentMd5Mismatch,
         E::ChecksumDigestMismatch {
@@ -119,7 +111,13 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             name: String::new(),
         },
     ];
-    let legacy_aliases = [
+    let excluded_raw_errors = [
+        // The raw mapper cannot mint a GET header validation outcome.
+        E::InvalidManagedEncryptionReadHeader {
+            header: crate::http::ManagedEncryptionReadHeader::KmsKeyId {
+                value: "key-id".into(),
+            },
+        },
         E::BadDigest,
         E::MetadataTooLarge,
         E::InvalidArgumentValue {
@@ -214,7 +212,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                         common_authorization.as_slice(),
                         matches!(stage, Admission | Execution),
                     ),
-                    (legacy_aliases.as_slice(), false),
+                    (excluded_raw_errors.as_slice(), false),
                 ] {
                     for error in errors {
                         assert_eq!(
