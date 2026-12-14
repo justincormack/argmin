@@ -6,16 +6,16 @@
 > privacy and exhaustive matches. Use wire tests and selected AWS observations
 > to establish behavior the compiler cannot prove.
 
-## Status after the 32 rebased commits
+## Current status
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
 | Request selection | 61 Smithy operations plus CORS OPTIONS and REST POST Object. Copy and part-copy are distinct effective operations. | Make dispatch exhaustive over typed handlers as each operation moves off the legacy path. |
 | Model and wire evidence | 112 operations in the pinned model. Of 17 modeled error associations on routed operations, 12 are applicable and five unsupported. 41 local response identities cover 35 ordinary XML, five pre-commit completion XML and one headers-only response. | Add independent wire cases alongside changed paths. These counts measure different things and give no percentage of error coverage. |
 | Production paths | Ordinary PutObject (buffered and streaming), GetObject and selected pre-operation intake failures reach the new mapper. | Narrow the remaining broad error inputs. Other operations still use legacy paths, including CopyObject, UploadPart and POST Object. |
-| Storage and transport | Conditional evaluation, mutation evidence, retry pressure, publication recovery, GET preflight and committed aborts have production-path regressions. | Check remote pressure propagation, retain recovery and lifetime guarantees, and measure GET overhead. |
+| Storage and transport | Conditional evaluation, mutation evidence, retry pressure, publication recovery, GET preflight and committed aborts have production-path regressions. | Retain recovery and lifetime guarantees as more producers move to typed results. |
 
-The rebased branch passed formatting, Clippy and 9,557 local tests. The
+The 32-commit baseline passed formatting, Clippy and 9,557 local tests. The
 storage boundary failure found in review is resolved in slice 1.
 
 ## Problem
@@ -170,14 +170,53 @@ result and test the bytes a client receives.
   deployments. RPC v41 would reduce node-originated
   `MetadataCommandRetryWorkExhausted` to contention. Review a separate protocol
   change before moving budget ownership onto a node.
-- [ ] Measure the cost of the shared HTTP/1 framing observer and flush barrier in
-  `http/contracts/transport.rs` on successful GETs. Compare latency, throughput
-  and admission lifetime under load and cancellation. Preserve the observed
-  commit point and worker lifetime if simplifying the implementation.
+- [x] Measure successful GET latency, throughput and admission lifetime with
+  the [HTTP/1 observer](../crates/server-http/src/http/contracts/transport.rs)
+  and first payload flush barrier. Keep both. The [measurements](#get-transport-cost)
+  include concurrent requests and client cancellation.
 
 Use the [acceptance checks](#acceptance-checks) before widening the migration.
 The decision to keep a new type should be explainable by a specific invalid
 construction it prevents or an ownership obligation it preserves.
+
+#### GET transport cost
+
+Keep the observer and flush barrier. In three local release runs on a Ryzen 7
+255 with Rust 1.99.1, the median throughput at eight clients changed by −1.1%
+for 4 KiB and +0.6% for 256 KiB against the untracked control. The direction
+varied between runs. Replaying each captured response 50,000 times in 16 KiB
+writes with a flush per write on a reused registry isolated framing and slot
+bookkeeping at 0.49 and 0.67 µs per response respectively.
+
+The [benchmark](../crates/server-http/src/http/contracts/transport/tests/get_cost.rs)
+uses signed GETs, local storage, preflight, the synchronous reader and Hyper
+over a 16 KiB in-memory connection per request. A 64 KiB read size exercises
+single and multiple frames. These results exclude sockets and TLS. Both test
+controls resume the reader on the next body poll. Plain bypasses tracking.
+Observe retains framing and transport ownership. Production also requires
+the first payload flush before the next read.
+
+Each cell gives the median across runs in **Plain / Observe / Production**
+order. Each run rotates the modes over 12 measured rounds of 64 requests per
+client after warmup. Client time ends at EOF or disconnect. Admission time
+ends when a waiter reacquires the request permit.
+
+| GET | Clients | Requests/s | Client p50 (µs) | Client p95 (µs) | Admission p50 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 1 | 4331 / 4321 / 4264 | 211 / 216 / 216 | 267 / 290 / 292 | 215 / 219 / 219 |
+| 4 KiB | 8 | 6181 / 6113 / 6111 | 1231 / 1251 / 1241 | 1921 / 1969 / 1966 | 1237 / 1257 / 1245 |
+| 256 KiB | 1 | 1992 / 2008 / 2033 | 383 / 390 / 383 | 1105 / 923 / 977 | 382 / 392 / 384 |
+| 256 KiB | 8 | 4170 / 4192 / 4193 | 1870 / 1867 / 1855 | 2563 / 2568 / 2619 | 1796 / 1850 / 1837 |
+| 256 KiB cancelled | 8 | 4129 / 4092 / 4069 | 1688 / 1702 / 1740 | 2422 / 2435 / 2715 | 1885 / 1897 / 1892 |
+
+Disconnecting after 4096 wire bytes left a median 166 / 160 / 30 µs until
+permit reacquisition. Total admission p50 was similar and p95 was higher
+with the barrier (2762 / 2817 / 3006 µs). Keep the deterministic lifetime
+tests as the correctness checks. Timing differences are workload dependent.
+
+```sh
+cargo test --release -p server-http --lib get_transport_cost -- --ignored --nocapture
+```
 
 ### 3. Migrate the next operations by risk
 

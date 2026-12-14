@@ -4,6 +4,7 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod get_cost;
 mod lifetime;
 
 fn signal() -> (Arc<CommitSignal>, mpsc::Receiver<()>) {
