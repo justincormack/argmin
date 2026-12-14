@@ -1,7 +1,8 @@
 # Unified Staged Write Publication Plan
 
-> Roadmap status: **Blocked** as of 2026-10-28. Resume only after the shared
-> durable cleanup ownership and late-write fencing contract is fixed; see
+> Roadmap status: **Next** as of 2026-12-14. The shared cleanup contract is
+> complete. Reconcile this proposal with the delivered implementation before
+> changing publication or adding the small-UploadPart fast path; see
 > [`plans/README.md`](README.md#active-plan-inventory).
 
 Design status: proposed.
@@ -51,23 +52,27 @@ their metadata commands with each other.
 
 ### Shared cleanup investigation before further implementation
 
-The [2026-10-29 design evaluation](durable-generation-cleanup-ownership.md#design-evaluation--2026-10-29)
+The design notes in this section predate the completed
+[durable cleanup implementation](completed/durable-generation-cleanup-ownership.md#closeout-findings--2026-12-14).
+They are comparison material, not a statement of current production behavior.
+
+The [2026-10-29 design evaluation](completed/durable-generation-cleanup-ownership.md#design-evaluation--2026-10-29)
 compares extending existing ownership records against a dedicated staging owner,
 and bounded write cutoffs against explicit data-node revocation. Its initial
 safety model is abstract only. Select the common contract before treating the
 multipart-root design below as an implementation prescription; publication
 unification and the small-part optimization remain outside the first fix slice.
 
-The later [concrete cleanup contract proposal](durable-generation-cleanup-ownership.md#proposed-production-contract--2026-10-29)
+The later [concrete cleanup contract proposal](completed/durable-generation-cleanup-ownership.md#proposed-production-contract--2026-10-29)
 uses common object-PG owner/grant/segment-intent records, finite staging cutoffs,
 and closure of both file-writing and acknowledgement-registration participants.
 It also retains writer-closure provenance through successful publication and
 subsequent reclaim. It is for review, not an implemented or approved protocol.
-The [minimum-contract transaction review](durable-generation-cleanup-ownership.md#minimum-contract-and-transaction-review--2026-10-29)
+The [minimum-contract transaction review](completed/durable-generation-cleanup-ownership.md#minimum-contract-and-transaction-review--2026-10-29)
 now prioritizes sharing existing durability barriers. Replicated per-segment
 intents and additional renewal/progress publishers are comparison options, not
 selected prerequisites; discovery and idle-renewal feasibility remain open.
-The subsequent [window/transaction candidate](durable-generation-cleanup-ownership.md#concrete-window-and-transaction-candidate--2026-10-29)
+The subsequent [window/transaction candidate](completed/durable-generation-cleanup-ownership.md#concrete-window-and-transaction-candidate--2026-10-29)
 proposes a retained owner independent of session lifetime, bounded replicated
 retry windows, and separate local allocation cursors. It reuses reserve/create/
 append/terminal apply transactions and initially retains windows with published
@@ -78,11 +83,10 @@ The multipart-root/state-machine subsections below remain blocked optimization
 candidates: reconcile them with the accepted shared contract before resuming,
 rather than introducing a second owner or physical exclusion protocol.
 
-The [durable cleanup findings](durable-generation-cleanup-ownership.md) must be resolved through
-this plan rather than a direct-PUT-only physical write lifecycle. The unfinished metadata-owner
-and node-ticket prototypes have been removed. Only issue documentation and permanent regression
-tests remain; the known-failing tests are explicitly ignored pending a separately reviewed fix.
-No prototype format changes or production cleanup behavior are part of that evidence slice.
+The [durable cleanup findings](completed/durable-generation-cleanup-ownership.md) were resolved
+in the separate production workstream. Its six original regressions are enabled.
+Publication unification must preserve the delivered exclusion and cleanup
+contract rather than introduce a second physical ownership protocol.
 
 Keep two separate obligations explicit:
 

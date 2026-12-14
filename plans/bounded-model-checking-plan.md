@@ -3,8 +3,9 @@
 
 # Bounded Distributed Model-Checking Plan
 
-> Roadmap status: **Active companion work** as of 2026-10-28. Apply it to the
-> selected cleanup ownership protocol and multihost convergence work; see
+> Roadmap status: **Active companion work** as of 2026-12-14. The cleanup
+> ownership workstream is complete; apply this plan to the remaining multihost
+> and durability transitions; see
 > [`plans/README.md`](README.md#active-plan-inventory).
 
 Status: local explorer selected; Stateright and the temporary comparison adapter
@@ -19,7 +20,7 @@ remain open; overlapping payloads and concurrent recovery are not yet modelled.
 
 ## Goal
 
-2026-10-29: the [cleanup ownership design evaluation](durable-generation-cleanup-ownership.md#initial-safety-model)
+2026-10-29: the [cleanup ownership design evaluation](completed/durable-generation-cleanup-ownership.md#initial-safety-model)
 adds an independent abstract comparison of bounded-cutoff and durable-revocation
 protocols using this explorer. It includes per-delivery physical write phases,
 restart, pending ownership, and independent unsafe mutations. It does not execute
@@ -46,7 +47,7 @@ refinement proof for all interleavings or production clock semantics. The cleanu
 plan now maps its assumed boundaries to current source and identifies missing
 durable horizon, write-exclusion, and cleanup-handoff contracts.
 
-The independent [bounded-lookahead model](durable-generation-cleanup-ownership.md#bounded-lookahead-model--2026-10-29)
+The independent [bounded-lookahead model](completed/durable-generation-cleanup-ownership.md#bounded-lookahead-model--2026-10-29)
 tests the lower-barrier candidate against separate primary/replica allocation
 state. It covers preserved retry scopes, late old-issuer allocation, append
 replication and file/ack exclusion. It assumes fresh-publication fencing and a
@@ -1253,7 +1254,7 @@ durable representation must follow the versioning evidence/advancement rules.
 The unfinished durable fix was subsequently removed to separate issue evidence
 from implementation. The unresolved findings, delayed-write reproductions, and
 shared-design requirements are tracked in
-[durable-generation-cleanup-ownership.md](durable-generation-cleanup-ownership.md).
+[durable-generation-cleanup-ownership.md](completed/durable-generation-cleanup-ownership.md).
 Production retains its existing formats and cleanup behavior. The discovery test
 and delayed-write regressions are explicitly ignored, with the healthy control
 still enabled. A fix must converge with the unified staged-write publication plan.

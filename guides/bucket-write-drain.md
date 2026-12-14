@@ -51,7 +51,7 @@ imported coordination table is therefore not evidence that the former primary
 had no reservations, nor proof that a release on that former owner succeeded.
 An in-flight PUT or part attempt may fail and be retried when this coordination
 is lost; session continuity is not a durability guarantee. The pending
-[cleanup-only contract](../plans/durable-generation-cleanup-ownership.md#selected-scope-ephemeral-attempts-durable-cleanup--2026-11-02)
+[cleanup-only contract](../plans/completed/durable-generation-cleanup-ownership.md#selected-scope-ephemeral-attempts-durable-cleanup--2026-11-02)
 must retain cleanup ownership and accepted-publication evidence independently
 before authorizing physical writes. Reservation absence alone is not permission
 to delete payload or abandon accepted commands. Preserving or replicating these

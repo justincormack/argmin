@@ -1,9 +1,12 @@
 <!-- Copyright The Argmin Authors. -->
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 
-# Durable Cleanup Ownership — Unresolved Findings
+# Durable Cleanup Ownership — Completed Implementation
 
-## Active implementation plan — 2026-12-10
+Status: completed on 2026-12-14. The implementation ledger and earlier design
+proposals below remain historical evidence.
+
+## Completed implementation plan — 2026-12-10
 
 The goal is to enable the [six original regressions](#retained-regressions) on
 ordinary production paths. A cancelled write must eventually give up its resources
@@ -267,7 +270,7 @@ and test matrices are superseded by this section.
   Static reopen in a different epoch rejects an applied abort with prepared
   payload cleanup still pending when the historical placement is unavailable.
   Recovery after issuer loss before abort remains open.
-- The [prepared-stream model](../crates/storage/src/cleanup_ownership_model/prepared_stream.rs)
+- The [prepared-stream model](../../crates/storage/src/cleanup_ownership_model/prepared_stream.rs)
   checks one issued slot, one delivery per participant, three clock values and
   one issuer restart, with a 2,000-state exploration limit. Recording the
   shorter issuer cutoff, dropping the slot at abort or losing the pending
@@ -337,7 +340,7 @@ and test matrices are superseded by this section.
   after applying release and checks that recovery retires the command only
   after deleting the remaining file and acknowledgement rows. A release
   built from the retired grant cannot install in the now-empty pending slot.
-- The [format ledger](../guides/storage-format-ledger.md#direct-put-staging-and-release)
+- The [format ledger](../../guides/storage-format-ledger.md#direct-put-staging-and-release)
   records the new schema, checkpoint, command and RPC evidence. Static
   startup requires a retained placement route to finish an applied release
   before replacing the map. Primary replacement and the remaining multipart
@@ -813,6 +816,42 @@ Nextest passed all **9,441** tests with zero skips in **257.346s**.
   a case from the WIP branch, demonstrate that the cheaper check still catches
   its fault. Follow the repository's usual final validation order.
 
+### Closeout findings — 2026-12-14
+
+- All six original Direct PUT and streamed-write cleanup regressions are enabled
+  and pass through the production storage paths. The live HTTP write paths use
+  the same cleanup and exclusion boundaries exercised by the tests. Multipart
+  completion, part replacement, reclaim and recovery have focused coverage for
+  their ownership handoffs.
+- The soak failure at `35ad66d2` was reproduced deterministically: preparing a
+  replacement part after a completion command was installed caused completion
+  to return `metadata_failure`. Commit `c25728d3` closes that preparation path.
+  The completion-installation model now records rejection before apply and
+  during cleanup separately. Commit `938d942b` adds a mutation check proving
+  that removing the cleanup-phase replacement opportunity removes its witness.
+- A normal new-epoch startup attempt with unfinished prepared-part cleanup is
+  rejected with `RetryableConvergence`; the retained epoch then reopens and
+  completes cleanup. The artificially advanced replica state used by the
+  separate fail-closed startup test has no demonstrated production transition.
+  Recovery from that forced state remains unproved and is not a completion
+  claim of this plan.
+- Historical-placement discovery scans and decodes every outstanding Direct
+  PUT staging reservation during heartbeat route-reference collection. A
+  one-PG, warm-cache local scan measured medians of 0.04 ms with no staged
+  reservations, 1.89 ms at 1,000 and 19.48 ms at 10,000. This is a linear cost
+  to monitor under contention; the measurement does not establish production
+  heartbeat latency or justify a redesign now.
+- The paired ordinary-write sample above shows no added logical metadata
+  command or sync in the quietest 4 KiB Direct PUT and 8 MiB UploadPart runs.
+  Formatting and strict Clippy passed, and the final workspace Nextest run at
+  `938d942b` passed all **9,442** tests in **256.950s**. Independent review
+  reran five relevant tests, all passing in **0.937s**. Suite runtime remained
+  close to the 240–270 second restart baseline.
+
+Follow-up work on capacity exhaustion, multihost operations and heartbeat
+performance remains in its own roadmap entries. The restarted remote soak run
+is operational validation; its result was not available at this closeout.
+
 ## Coordinated Integration Checklist — 2026-11-03
 
 Historical design proposal. Its records, transaction inventory and failure
@@ -936,8 +975,8 @@ All source paths below are under `crates/storage/src/`.
   records the verified baseline and closes the identified shared-record branch
   gaps; compare the actual implementation diff with that inventory, rather than
   starting another isolated evidence patch by default.
-- [ ] Follow [versioning](../guides/versioning.md) and the
-  [format ledger](../guides/storage-format-ledger.md): freeze any missing exact
+- [ ] Follow [versioning](../../guides/versioning.md) and the
+  [format ledger](../../guides/storage-format-ledger.md): freeze any missing exact
   current evidence in a separately validated parent commit before changing its
   writer. Keep existing schema catalogues, command/RPC corpora and composite
   checkpoint/transfer/authentication specimens immutable. Advance affected
@@ -1346,7 +1385,7 @@ participants, including lost replies and worker restart without durable receipts
 It assumes settled ownership and closed write authority; it does not implement
 the retained owner/window state or replace production integration evidence.
 The shared cleanup fix is coordinated with
-[unified-staged-write-publication-plan.md](unified-staged-write-publication-plan.md#shared-cleanup-investigation-before-further-implementation).
+[unified-staged-write-publication-plan.md](../unified-staged-write-publication-plan.md#shared-cleanup-investigation-before-further-implementation).
 
 ## Selected Scope: Ephemeral Attempts, Durable Cleanup — 2026-11-02
 
@@ -1430,7 +1469,7 @@ required; none is waived by allowing request failure.
 
 ## Lost Direct-PUT Reservation Cleanup
 
-The [discovery experiment](bounded-model-checking-plan.md#discovery-experiment--cleanup-without-a-model-supplied-retry)
+The [discovery experiment](../bounded-model-checking-plan.md#discovery-experiment--cleanup-without-a-model-supplied-retry)
 found that cancellation can lose the obligation to release a generation reservation:
 
 1. Two admitted direct PUTs reserve generations and stage payload.
@@ -1609,7 +1648,7 @@ the shared contract; its multipart-root design is not an implemented prerequisit
 ## Initial Safety Model
 
 The storage-owned, test-only
-[`cleanup_ownership_model.rs`](../crates/storage/src/cleanup_ownership_model.rs)
+[`cleanup_ownership_model.rs`](../../crates/storage/src/cleanup_ownership_model.rs)
 uses the existing bounded explorer to compare cutoff and explicit-revocation
 protocols. This is an **independent abstract model**, not an implementation test
 or evidence that either protocol is production-ready. The six production bug
@@ -1698,7 +1737,7 @@ to the explicit assumptions and bounds above, not production safety or liveness.
 
 ## Data-Node Fanout and Clock Extension — 2026-10-29
 
-[`cleanup_ownership_model/fanout.rs`](../crates/storage/src/cleanup_ownership_model/fanout.rs)
+[`cleanup_ownership_model/fanout.rs`](../../crates/storage/src/cleanup_ownership_model/fanout.rs)
 is a separate abstract submodel starting with a cancelled durable owner and one
 already-dispatched write for each of two shard locations. It explores two
 different shard locations, not a metadata replication quorum. The parent model
@@ -1786,7 +1825,7 @@ declared abstraction, not comparative production performance measurements.
 
 ## Owner Renewal and Clock-Health Extension — 2026-10-29
 
-[`cleanup_ownership_model/renewal.rs`](../crates/storage/src/cleanup_ownership_model/renewal.rs)
+[`cleanup_ownership_model/renewal.rs`](../../crates/storage/src/cleanup_ownership_model/renewal.rs)
 is a separate cutoff-candidate submodel with one durable owner, one data node,
 one old write and one potentially renewed write. It starts before cancellation
 with no pending or committed metadata command. It does not compose the parent
@@ -1865,10 +1904,10 @@ all-features Clippy with `-D warnings`, formatting, and `git diff --check` passe
 
 ## Publication/Recovery Composition — 2026-10-29
 
-[`cleanup_ownership_model/publication.rs`](../crates/storage/src/cleanup_ownership_model/publication.rs)
+[`cleanup_ownership_model/publication.rs`](../../crates/storage/src/cleanup_ownership_model/publication.rs)
 reuses the initial model's actual physical-transition generator, replacing only
 its atomic install/apply abstraction. It adds the publication ordering described
-in [metadata-command-stream.md](../guides/metadata-command-stream.md#normal-flow).
+in [metadata-command-stream.md](../../guides/metadata-command-stream.md#normal-flow).
 This remains an **abstract design model**, not execution of the production
 publisher or the separate production-connected publication pilots.
 
@@ -1955,7 +1994,7 @@ all-features Clippy with `-D warnings`, formatting, and `git diff --check` passe
 
 ## Renewal / All-Target / Publication Interface Composition — 2026-10-29
 
-[`publication/composition.rs`](../crates/storage/src/cleanup_ownership_model/publication/composition.rs)
+[`publication/composition.rs`](../../crates/storage/src/cleanup_ownership_model/publication/composition.rs)
 executes the publication model's existing transitions alongside two physical data
 targets and one durable horizon extension. Both targets initially hold the same
 already-staged payload's respective shards. Target 0 has an old duplicate write in
@@ -2043,15 +2082,15 @@ The six ignored production regressions remain the acceptance gate.
 
 | Required boundary | Current owner / source | What exists and what is still needed |
 | --- | --- | --- |
-| Durable owner before dispatch; maximum issued horizon | [`pg_store/schema.rs`](../crates/storage/src/pg_store/schema.rs), `object_generation_reservations` and `stream_uploads` | Reservations retain ID, bucket/key, generation and creation time; sessions additionally retain `cleanup_after` and bucket-write proof fields. Neither is the modeled common maximum-issued-shard-cutoff/cancellation/closure record. Specify the owner incarnation, grant ordering, renewal serialization, and cleanup state before changing schema. |
-| Effect deadline at append preparation | [`node_client/local.rs`](../crates/storage/src/node_client/local.rs), `prepare_stream_segment_append_inner`; [`cluster/payload_operations.rs`](../crates/storage/src/cluster/payload_operations.rs), `prepare_stream_segment_append_with_route_validation` | Session/generation authority is compared under the object-PG guard and the effect fence precedes segment-ID allocation. This does not persist an outstanding shard-write horizon or provide data-node exclusion for the later IO. |
-| Portable request deadline | [`types.rs`](../crates/storage/src/types.rs), `AdmittedRouteEffectFence`; [`storage_node_server/session.rs`](../crates/storage/src/storage_node_server/session.rs), `admitted_route_effect_fence` | Absolute conservative wall cutoffs are rebound to receiver-local monotonic deadlines. Reuse that representation; do not send durations or monotonic timestamps. Production clock health/re-establishment must be tested against the proposed cleanup eligibility rule, not assumed from the abstract barriers. |
-| Data-node write admission through acknowledgement persistence | [`node_client/local.rs`](../crates/storage/src/node_client/local.rs), `LocalPlacedShardRoute::write_placed_shard_with_effect_fence`; [`storage_node_server/routes.rs`](../crates/storage/src/storage_node_server/routes.rs), `StorageNodeActiveShardRoute::write_if_absent`; [`node.rs`](../crates/storage/src/node.rs), shard-file writers | Current paths check route/effect validity before physical IO. They do not acquire the modeled attempt-bound staging exclusion guard lasting through file and acknowledgement persistence. A route permit is not proof that cleanup cannot delete this attempt. |
-| Exact remote staging authority and all-target closure | [`storage_rpc/types.rs`](../crates/storage/src/storage_rpc/types.rs), `StorageRpcShardWriteRequest`; [`node.rs`](../crates/storage/src/node.rs), `try_begin_object_payload_reclaim` | Shard writes carry location, key, expected bytes/checksum and optional route deadline, not the proposed durable staging-owner authority. Existing generation read leases/reclaim fences protect reads and cannot be assumed to fence prepared writes; their registry is process-local. Define the write guard/closure RPC and restart contract, not an unfenced cross-PG lookup. |
-| Terminal installation versus cleanup adoption | [`node_client/local.rs`](../crates/storage/src/node_client/local.rs), fenced pending-slot insertion; [`pg_store/command_log.rs`](../crates/storage/src/pg_store/command_log.rs) | Exact pending slots and effect checks under the PG guard exist. The proposed owner-state check and cleanup-claim transition must share serialization with insertion; adding a coordinator precheck alone cannot implement this modeled boundary. |
-| Irrevocable publication and abandonment handoff | [`pg_store/command_log.rs`](../crates/storage/src/pg_store/command_log.rs), `mark_pending_metadata_command_publication_started` and `record_metadata_command_abandoned`; [`guides/metadata-command-stream.md`](../guides/metadata-command-stream.md) | Exact durable publication marking and transactional abandonment records exist. The common cancelled-owner handoff does not. Specify its transaction/replication relationship to abandonment and pending-slot removal; only authoritatively unstarted commands may take that path. |
-| Retryable deletion and reservation release | [`cluster/operation_routes.rs`](../crates/storage/src/cluster/operation_routes.rs), `DirectPutPayloadWrite::cleanup_on_owner` and `DirectPutGenerationReservation::release_on_owner` | Cleanup currently disarms its process-local handle before deletion/release and ignores release failure. Retain a discoverable durable obligation through all target replies and exact release. This is the existing lost-cleanup finding, not a newly fixed path. |
-| Historical route ownership | [`pg_store.rs`](../crates/storage/src/pg_store.rs), `cluster_map_history_reference_summary` and `cluster_map_history_route_references` | Current retention covers live segments, backfill, pending command resources, bucket reservations and reclaim claims. A future cleanup owner must retain its exact object/data/bucket-PG route dependencies after session/pending-state removal until cleanup and reservation release converge. The abstract fixed topology cannot prove this. |
+| Durable owner before dispatch; maximum issued horizon | [`pg_store/schema.rs`](../../crates/storage/src/pg_store/schema.rs), `object_generation_reservations` and `stream_uploads` | Reservations retain ID, bucket/key, generation and creation time; sessions additionally retain `cleanup_after` and bucket-write proof fields. Neither is the modeled common maximum-issued-shard-cutoff/cancellation/closure record. Specify the owner incarnation, grant ordering, renewal serialization, and cleanup state before changing schema. |
+| Effect deadline at append preparation | [`node_client/local.rs`](../../crates/storage/src/node_client/local.rs), `prepare_stream_segment_append_inner`; [`cluster/payload_operations.rs`](../../crates/storage/src/cluster/payload_operations.rs), `prepare_stream_segment_append_with_route_validation` | Session/generation authority is compared under the object-PG guard and the effect fence precedes segment-ID allocation. This does not persist an outstanding shard-write horizon or provide data-node exclusion for the later IO. |
+| Portable request deadline | [`types.rs`](../../crates/storage/src/types.rs), `AdmittedRouteEffectFence`; [`storage_node_server/session.rs`](../../crates/storage/src/storage_node_server/session.rs), `admitted_route_effect_fence` | Absolute conservative wall cutoffs are rebound to receiver-local monotonic deadlines. Reuse that representation; do not send durations or monotonic timestamps. Production clock health/re-establishment must be tested against the proposed cleanup eligibility rule, not assumed from the abstract barriers. |
+| Data-node write admission through acknowledgement persistence | [`node_client/local.rs`](../../crates/storage/src/node_client/local.rs), `LocalPlacedShardRoute::write_placed_shard_with_effect_fence`; [`storage_node_server/routes.rs`](../../crates/storage/src/storage_node_server/routes.rs), `StorageNodeActiveShardRoute::write_if_absent`; [`node.rs`](../../crates/storage/src/node.rs), shard-file writers | Current paths check route/effect validity before physical IO. They do not acquire the modeled attempt-bound staging exclusion guard lasting through file and acknowledgement persistence. A route permit is not proof that cleanup cannot delete this attempt. |
+| Exact remote staging authority and all-target closure | [`storage_rpc/types.rs`](../../crates/storage/src/storage_rpc/types.rs), `StorageRpcShardWriteRequest`; [`node.rs`](../../crates/storage/src/node.rs), `try_begin_object_payload_reclaim` | Shard writes carry location, key, expected bytes/checksum and optional route deadline, not the proposed durable staging-owner authority. Existing generation read leases/reclaim fences protect reads and cannot be assumed to fence prepared writes; their registry is process-local. Define the write guard/closure RPC and restart contract, not an unfenced cross-PG lookup. |
+| Terminal installation versus cleanup adoption | [`node_client/local.rs`](../../crates/storage/src/node_client/local.rs), fenced pending-slot insertion; [`pg_store/command_log.rs`](../../crates/storage/src/pg_store/command_log.rs) | Exact pending slots and effect checks under the PG guard exist. The proposed owner-state check and cleanup-claim transition must share serialization with insertion; adding a coordinator precheck alone cannot implement this modeled boundary. |
+| Irrevocable publication and abandonment handoff | [`pg_store/command_log.rs`](../../crates/storage/src/pg_store/command_log.rs), `mark_pending_metadata_command_publication_started` and `record_metadata_command_abandoned`; [`guides/metadata-command-stream.md`](../../guides/metadata-command-stream.md) | Exact durable publication marking and transactional abandonment records exist. The common cancelled-owner handoff does not. Specify its transaction/replication relationship to abandonment and pending-slot removal; only authoritatively unstarted commands may take that path. |
+| Retryable deletion and reservation release | [`cluster/operation_routes.rs`](../../crates/storage/src/cluster/operation_routes.rs), `DirectPutPayloadWrite::cleanup_on_owner` and `DirectPutGenerationReservation::release_on_owner` | Cleanup currently disarms its process-local handle before deletion/release and ignores release failure. Retain a discoverable durable obligation through all target replies and exact release. This is the existing lost-cleanup finding, not a newly fixed path. |
+| Historical route ownership | [`pg_store.rs`](../../crates/storage/src/pg_store.rs), `cluster_map_history_reference_summary` and `cluster_map_history_route_references` | Current retention covers live segments, backfill, pending command resources, bucket reservations and reclaim claims. A future cleanup owner must retain its exact object/data/bucket-PG route dependencies after session/pending-state removal until cleanup and reservation release converge. The abstract fixed topology cannot prove this. |
 
 ### Next design decision
 
@@ -2494,10 +2533,10 @@ DUR-5 recovery headroom remain requirements, not costs waived by this review.
 
 This is a source audit, not a measured syscall count. The common
 `apply_metadata_command_and_record_with_commit_guard` in
-[`command_apply.rs`](../crates/storage/src/pg_store/metadata/command_apply.rs)
+[`command_apply.rs`](../../crates/storage/src/pg_store/metadata/command_apply.rs)
 opens one `BEGIN IMMEDIATE`, applies the payload and records its log/digest state,
 then commits. `with_immediate_txn` in
-[`support.rs`](../crates/storage/src/pg_store/metadata/support.rs)
+[`support.rs`](../../crates/storage/src/pg_store/metadata/support.rs)
 reuses an already-open transaction; nested mutation helpers do not imply a
 second commit. A replicated command still has other durable phases such as
 pending-slot install, publication-start and terminal slot removal.
@@ -2518,17 +2557,17 @@ pending-slot install, publication-start and terminal slot removal.
 
 Relevant implementation anchors:
 
-- [`metadata_helpers.rs`](../crates/storage/src/pg_store/metadata/metadata_helpers.rs):
+- [`metadata_helpers.rs`](../../crates/storage/src/pg_store/metadata/metadata_helpers.rs):
   reservation insertion and durable generation high-water advancement.
-- [`command_mutations.rs`](../crates/storage/src/pg_store/metadata/command_mutations.rs):
+- [`command_mutations.rs`](../../crates/storage/src/pg_store/metadata/command_mutations.rs):
   create, append, abort and part-commit transactions; abort/commit currently remove
   the stream session.
-- [`local.rs`](../crates/storage/src/node_client/local.rs):
+- [`local.rs`](../../crates/storage/src/node_client/local.rs):
   `prepare_stream_segment_append_inner` validates the captured session/generation
   under the PG lock, then performs the primary-local allocator update.
-- [`payload_operations.rs`](../crates/storage/src/cluster/payload_operations.rs):
+- [`payload_operations.rs`](../../crates/storage/src/cluster/payload_operations.rs):
   reserve/install/fanout and append flows; ack registration precedes append apply.
-- [`shards.rs`](../crates/storage/src/pg_store/shards.rs):
+- [`shards.rs`](../../crates/storage/src/pg_store/shards.rs):
   file durability and separate acknowledgement SQL transactions.
 
 ### Preferred low-barrier candidate, and its unresolved part
@@ -2596,7 +2635,7 @@ its own security design. Neither is approved merely to finish this document.
 - **Idle renewal:** there is no append to carry a horizon extension during a long
   body pause. The existing PUT heartbeat updates the bucket reservation and then
   the object-PG primary's proof separately
-  ([`bucket_delete.rs`](../crates/storage/src/cluster/request_ops/bucket_delete.rs),
+  ([`bucket_delete.rs`](../../crates/storage/src/cluster/request_ops/bucket_delete.rs),
   `heartbeat_put_object_stream_session_with_route_validation`). It is not an
   already-replicated owner-horizon update. Either choose a finite lifetime with
   justified timeout behavior, or explicitly budget occasional durable renewal.
@@ -2665,9 +2704,9 @@ not merely frontend failure after a completed append:
   session row. A replacement cannot treat its own lower floor as proof that no
   later segment identity was prepared or written.
 - The shard filename encodes a 16-byte segment hash, segment VID and shard index
-  ([`ShardKey`](../crates/storage/src/types.rs)); the stream hash is derived from
+  ([`ShardKey`](../../crates/storage/src/types.rs)); the stream hash is derived from
   session ID and segment index
-  ([`shard_key_hash.rs`](../crates/storage/src/shard_key_hash.rs)). It does not
+  ([`shard_key_hash.rs`](../../crates/storage/src/shard_key_hash.rs)). It does not
   directly expose the session or segment index. Known candidate indices can be
   hashed, but recovery still needs a justified enumeration bound and placement
   scope; it cannot recover these by inverting the hash.
@@ -2686,7 +2725,7 @@ is sufficient.
 ## Replacement-Primary Discovery Evidence — 2026-10-29
 
 The next experiment uses production storage phases in
-[`cleanup_discovery.rs`](../crates/storage/src/cluster/local/tests/cleanup_discovery.rs).
+[`cleanup_discovery.rs`](../../crates/storage/src/cluster/local/tests/cleanup_discovery.rs).
 For each of streamed PUT and UploadPart, it publishes a real encrypted 8 MiB
 first segment, then stops the second segment after preparation, file publication,
 ack registration or append. Two preparations of the second index model a lost
@@ -2810,7 +2849,7 @@ protocol, which is not implemented.
 ## Bounded Lookahead Model — 2026-10-29
 
 The independent, test-only
-[`lookahead.rs`](../crates/storage/src/cleanup_ownership_model/lookahead.rs)
+[`lookahead.rs`](../../crates/storage/src/cleanup_ownership_model/lookahead.rs)
 uses the existing bounded explorer to evaluate the reservation-window candidate.
 It exhausts **26,312 states and 94,554 transitions** under a hard 100,000-state
 cap. Exhaustion and every required witness must succeed; reaching the cap is a
@@ -2934,28 +2973,28 @@ eventual cleanup are costs, not free work. No production formats change here.
 
 ### What the existing transactions actually provide
 
-- [`schema.rs`](../crates/storage/src/pg_store/schema.rs):
+- [`schema.rs`](../../crates/storage/src/pg_store/schema.rs):
   `object_generation_reservations` contains identity, generation and creation
   time, but no placement, finite write horizon or bucket-proof obligation.
   `stream_uploads` has the local `next_segment_vid`, optional `cleanup_after`
   and optional bucket proof; its segment rows cascade on session deletion.
-- [`local.rs`](../crates/storage/src/node_client/local.rs),
+- [`local.rs`](../../crates/storage/src/node_client/local.rs),
   `prepare_stream_segment_append_inner`, validates the loaded session and reserved
   generation under the PG lock, then calls `allocate_stream_segment_vid`.
-  [`metadata_store.rs`](../crates/storage/src/pg_store/metadata/metadata_store.rs)
+  [`metadata_store.rs`](../../crates/storage/src/pg_store/metadata/metadata_store.rs)
   implements that allocation as a local `UPDATE ... RETURNING`. It is neither a
   replicated window reservation nor a bound on the supplied segment index.
-- [`command_mutations.rs`](../crates/storage/src/pg_store/metadata/command_mutations.rs),
+- [`command_mutations.rs`](../../crates/storage/src/pg_store/metadata/command_mutations.rs),
   `apply_append_stream_segment_command`, records the selected segment and raises
   the allocator floor from that selected VID. The floor does not record unused
   or uncertain retries. `apply_commit_stream_part_command` and stream abort delete
-  the session; [`direct_helpers.rs`](../crates/storage/src/pg_store/metadata/direct_helpers.rs),
+  the session; [`direct_helpers.rs`](../../crates/storage/src/pg_store/metadata/direct_helpers.rs),
   `delete_stream_upload_in_open_txn`, also deletes its generation reservation.
-- [`command_apply.rs`](../crates/storage/src/pg_store/metadata/command_apply.rs),
+- [`command_apply.rs`](../../crates/storage/src/pg_store/metadata/command_apply.rs),
   `apply_metadata_command_and_record_with_commit_guard`, surrounds effects and
   the applied command record with one immediate transaction. Nested
   `with_immediate_txn` calls reuse it
-  ([`support.rs`](../crates/storage/src/pg_store/metadata/support.rs)). Adding owner
+  ([`support.rs`](../../crates/storage/src/pg_store/metadata/support.rs)). Adding owner
   rows **inside that transaction** need not introduce another commit. This does
   not collapse the existing install, publication-start, replica and slot-retirement
   phases into one distributed transaction.
@@ -3114,7 +3153,7 @@ authority, and retain its historical release route until confirmation.
 Route retention must include all window data-PG epochs (even without manifest or
 ack rows), owner/recovery object-PG epochs, and each exact bucket-PG reservation
 epoch until release is confirmed. Update both summary and exact-reference paths
-in [`pg_store.rs`](../crates/storage/src/pg_store.rs), including pending commands
+in [`pg_store.rs`](../../crates/storage/src/pg_store.rs), including pending commands
 which introduce future windows. Existing live-segment and reservation queries
 do not automatically cover this anchor. Migration/backfill/export must preserve
 these rows and their references before a replacement can use them.
@@ -3163,8 +3202,8 @@ before enabling physical writes through these fields. Do not expose dormant
 fields as an already-enforced capability or enable the six ignored regressions
 until the end-to-end exclusion/recovery contract is implemented.
 
-All eventual format work follows [`versioning.md`](../guides/versioning.md) and
-the [format ledger](../guides/storage-format-ledger.md): SQLite catalogue,
+All eventual format work follows [`versioning.md`](../../guides/versioning.md) and
+the [format ledger](../../guides/storage-format-ledger.md): SQLite catalogue,
 affected command and RPC grammars, digest membership, snapshot/export containment,
 and append-only old/new version-vector evidence. Do not preassign version numbers
 in this design. Existing publisher classes remain authoritative; exceptional
@@ -3182,7 +3221,7 @@ remote grant protocol.
 
 Before adding owner/window fields, preserve the current command corpus at a
 separate unchanged-writer commit boundary, following
-[`versioning.md`](../guides/versioning.md#commit-boundaries-are-evidence-boundaries).
+[`versioning.md`](../../guides/versioning.md#commit-boundaries-are-evidence-boundaries).
 The existing checksum guards are valuable evidence, but several historical
 tests reconstruct bytes from current command structs. An incompatible field
 addition cannot use that technique to preserve the predecessor grammar without
@@ -3191,7 +3230,7 @@ retaining a second encoder. Independent bytes avoid that dependency.
 This slice freezes the 30 existing object/session specimens for command v11 /
 SSE-S3 state v5, checks their exact bytes against the unchanged writer and their
 unchanged checksum constants, and independently exercises both decoders on the
-frozen inputs. The [format ledger](../guides/storage-format-ledger.md#cleanup-owner-transition-baseline-2026-10-29)
+frozen inputs. The [format ledger](../../guides/storage-format-ledger.md#cleanup-owner-transition-baseline-2026-10-29)
 records the file digest, scope and future rejection treatment. The current PG
 schema v9 already has its independent complete catalogue; neither its version
 nor the command/RPC/digest versions advance here.
@@ -3213,7 +3252,7 @@ passed. No production schema or encoding changed.
 
 The first production component is deliberately smaller than the complete
 reserve/create/append owner integration. The private
-[`segment_vid_window.rs`](../crates/storage/src/pg_store/metadata/segment_vid_window.rs)
+[`segment_vid_window.rs`](../../crates/storage/src/pg_store/metadata/segment_vid_window.rs)
 implements checked finite local VID intervals and is now used by the existing
 single-VID preparation path. It is **not a replicated window reservation or a
 write capability**. No production block size, issuer grant, cleanup cutoff or
@@ -3305,15 +3344,15 @@ The next transaction audit found a smaller candidate for the stream pre-session
 gap. Today streamed PUT and UploadPart publish a standalone
 `ReserveObjectGeneration` and then `CreateStreamUpload`:
 
-- [`multipart_operations.rs`](../crates/storage/src/cluster/request_ops/multipart_operations.rs)
+- [`multipart_operations.rs`](../../crates/storage/src/cluster/request_ops/multipart_operations.rs)
   calls `reserve_put_object_generation_with_route_validation` before building
   session creation in its PUT and UploadPart workflows;
-- [`payload_operations.rs`](../crates/storage/src/cluster/payload_operations.rs),
+- [`payload_operations.rs`](../../crates/storage/src/cluster/payload_operations.rs),
   `create_put_object_stream_session_record_under_reservation`, does the same;
-- [`local.rs`](../crates/storage/src/node_client/local.rs),
+- [`local.rs`](../../crates/storage/src/node_client/local.rs),
   `build_create_stream_upload_command_for_route`, checks that the reservation
   exists but does not put its exact generation into the creation command; and
-- [`command_mutations.rs`](../crates/storage/src/pg_store/metadata/command_mutations.rs)
+- [`command_mutations.rs`](../../crates/storage/src/pg_store/metadata/command_mutations.rs)
   already reserves an MPU's generation and inserts its upload record inside one
   transaction in `create_multipart_upload_explicit`. Stream creation does not
   yet use that pattern.
@@ -3369,7 +3408,7 @@ carrier, including request-only overhead.
 
 Before either advance, this evidence-only slice freezes 35 complete current frames
 at `(RPC v27, metadata-command v11, SSE-S3 state v5)` in
-[`stream_creation_rpc_v27_command_v11_sse_s3_v5.hex`](../crates/storage/src/storage_rpc/testdata/stream_creation_rpc_v27_command_v11_sse_s3_v5.hex).
+[`stream_creation_rpc_v27_command_v11_sse_s3_v5.hex`](../../crates/storage/src/storage_rpc/testdata/stream_creation_rpc_v27_command_v11_sse_s3_v5.hex).
 The previous exact RPC example pinned only a missing expected command. The new
 corpus pins:
 
@@ -3445,7 +3484,7 @@ Evidence includes:
 - command v12 / RPC v28 append-only format evidence, predecessor rejection,
   and exact-cap admission. The existing SQLite/digest/checkpoint/encryption
   representations do not change. See the
-  [format ledger](../guides/storage-format-ledger.md#atomic-stream-creation-format-vector-2026-10-29).
+  [format ledger](../../guides/storage-format-ledger.md#atomic-stream-creation-format-vector-2026-10-29).
 
 This closes only the generation-only pre-session gap. It does not retain an owner
 after session removal, fence delayed physical writes, discover a lost Direct PUT
@@ -3471,7 +3510,7 @@ The six skipped cleanup regressions are unchanged and remain unresolved.
 
 Before introducing retained owner/window tables, preserve the existing checkpoint
 specimen as literal bytes at a separate commit boundary, as required by the
-[versioning guide](../guides/versioning.md). The current schema-9 catalogue already
+[versioning guide](../../guides/versioning.md). The current schema-9 catalogue already
 has literal evidence; the checkpoint specimen previously retained only its
 state-digest/CRC/length/SHA-256 tuple.
 
@@ -3484,7 +3523,7 @@ tests verify the complete table catalogue, install the checkpoint through the
 storage import path, and reopen it with identical materialized state and encoding.
 This is a metadata-only representative with a populated multipart-upload row,
 not an exhaustive populated-row or payload-read corpus. All previous evidence is
-unchanged. The [format ledger](../guides/storage-format-ledger.md#checkpoint-evidence-before-cleanup-ownership-changes)
+unchanged. The [format ledger](../../guides/storage-format-ledger.md#checkpoint-evidence-before-cleanup-ownership-changes)
 records the complete version vector and retention requirements.
 
 Production behavior and format versions are unchanged. The next implementation
@@ -3515,7 +3554,7 @@ separates three operations before freezing those fields into a schema:
 
 ### Allocation lifetime is not route or node identity
 
-The current [`prepare_stream_segment_append_inner`](../crates/storage/src/node_client/local.rs)
+The current [`prepare_stream_segment_append_inner`](../../crates/storage/src/node_client/local.rs)
 loads the complete session/generation under the object-PG lock and consumes the
 local allocator. Preserve that lock boundary when adding window checks. Neither
 its persisted cursor nor the replicated reserved end proves exclusive authority
@@ -3560,7 +3599,7 @@ confirmed-scope capability.
 The metadata owner must also establish that the window's introducing command is
 usable under the existing exact-command publication/recovery protocol. A pending
 slot, `publication_started`, or an applied witness row alone is insufficient.
-[`metadata_operations.rs`](../crates/storage/src/cluster/metadata_operations.rs)
+[`metadata_operations.rs`](../../crates/storage/src/cluster/metadata_operations.rs)
 already distinguishes `Published`, `Witnessed`, `PublicationUnconfirmed` and
 `IrrevocableUnconfirmed`; do not collapse those outcomes for window confirmation.
 The conservative issuance boundary is completion of the existing successful
@@ -3620,7 +3659,7 @@ claiming the protocol is free.
 
 Two independent owner-local models supplement the prior allocation/fanout models:
 
-- [`confirmation.rs`](../crates/storage/src/cleanup_ownership_model/confirmation.rs)
+- [`confirmation.rs`](../../crates/storage/src/cleanup_ownership_model/confirmation.rs)
   separates publication readiness, request delivery, positive confirmation,
   guarded local admission, physical persistence, sealing, cutoff and cleanup for
   file and acknowledgement effects. It includes authenticated-but-premature
@@ -3628,7 +3667,7 @@ Two independent owner-local models supplement the prior allocation/fanout models
   unsafe variants omit publication readiness, the file cutoff, the ack cutoff,
   the cleanup cutoff, the file guard or the ack guard; each must produce its own
   counterexample. Explicit traces pin both delayed replies and both guards.
-- [`issuer.rs`](../crates/storage/src/cleanup_ownership_model/issuer.rs) separates
+- [`issuer.rs`](../../crates/storage/src/cleanup_ownership_model/issuer.rs) separates
   original issuer A, replacement B, A returning with replica state, and A reopening
   with its own persisted floor. Prepared deliveries survive those transitions,
   but allocation authority does not transfer. Independent node-ID-only and
@@ -3678,7 +3717,7 @@ question. It does not implement the confirmation RPC or a new route capability.
 ### Source-backed reasons
 
 - `compact_metadata_command_log_with_receipt_retention` in
-  [`command_log.rs`](../crates/storage/src/pg_store/command_log.rs) removes
+  [`command_log.rs`](../../crates/storage/src/pg_store/command_log.rs) removes
   checkpoint-covered log rows and bounds terminal receipts. After both are
   pruned, `applied_metadata_command_log_entry_hashes` returns `None`, even though
   the materialized session/reservation still exists. An old exact-command retry
@@ -3775,7 +3814,7 @@ open/transfer hooks only; neither slice asserts that today's allocator is fenced
 
 ### Production-store regression evidence
 
-[`stream_creation_evidence_tests.rs`](../crates/storage/src/pg_store/metadata/stream_creation_evidence_tests.rs)
+[`stream_creation_evidence_tests.rs`](../../crates/storage/src/pg_store/metadata/stream_creation_evidence_tests.rs)
 adds three tests, each covering PUT and UploadPart:
 
 - Apply real creation and a later command, checkpoint, then run the production
@@ -3817,7 +3856,7 @@ The next schema slice needs a concrete source for its issuer binding. Implement
 that process-local source first, separately from durable window issuance, rather
 than encode node ID or a restored cursor as provisional authority.
 
-[`allocation_lifetime.rs`](../crates/storage/src/pg_store/allocation_lifetime.rs)
+[`allocation_lifetime.rs`](../../crates/storage/src/pg_store/allocation_lifetime.rs)
 owns a private 128-bit random identity per writable `PgStore` open. It uses the
 existing crypto provider, not a new dependency, file, row or separately synced
 counter. A cloned local node runtime shares the same PG store and identity;
@@ -4026,7 +4065,7 @@ four/eight speculative VIDs merely because publication has a retry loop:
   another physical candidate under the same segment index.
 
 The new production-workflow tests in
-[`cleanup_discovery.rs`](../crates/storage/src/cluster/local/tests/cleanup_discovery.rs)
+[`cleanup_discovery.rs`](../../crates/storage/src/cluster/local/tests/cleanup_discovery.rs)
 force a command-ID collision after shard preparation for both streamed PUT and
 UploadPart. Each requires at least two command builds but exactly one preparation,
 one consumed VID on the primary and replicas, one identical committed segment,
@@ -4287,21 +4326,21 @@ window. Do not fill them later from whichever runtime map is then current.
 
 Source boundaries:
 
-- [`local.rs`](../crates/storage/src/node_client/local.rs),
+- [`local.rs`](../../crates/storage/src/node_client/local.rs),
   `build_create_stream_upload_command_for_route`, selects the generation after
   checking session/reservation absence. Its client currently holds only node ID
   and `SharedStorageNode`; it has no admitted data-route catalogue.
-- [`routes.rs`](../crates/storage/src/storage_node_server/routes.rs),
+- [`routes.rs`](../../crates/storage/src/storage_node_server/routes.rs),
   `build_create_stream_upload_command`, opens that local route from an already
   validated storage-node primary route. Its captured handler config is the
   installed server's source for placement context.
-- [`config.rs`](../crates/storage/src/storage_node_server/config.rs),
+- [`config.rs`](../../crates/storage/src/storage_node_server/config.rs),
   `from_runtime_map`, copies all current PG routes, not just the object route.
   The context must retain that captured version rather than reload config later.
-- [`local.rs`](../crates/storage/src/cluster/local.rs),
+- [`local.rs`](../../crates/storage/src/cluster/local.rs),
   `place_payload_shards_for_pg_route`, runs the canonical placement algorithm;
   copying acting-set order into shard indices is not equivalent.
-- [`payload_operations.rs`](../crates/storage/src/cluster/payload_operations.rs),
+- [`payload_operations.rs`](../../crates/storage/src/cluster/payload_operations.rs),
   `register_validated_payload_shard_acks`, registers the batch at the data-PG
   metadata primary. That acknowledgement owner is distinct from each file owner.
 
@@ -4369,7 +4408,7 @@ that export guard.
 As a preparatory refactor for the next complete state slice, move the existing
 canonical file-placement computation out of `LocalClusterMap` into the private
 node-runtime implementation at
-[`payload_placement.rs`](../crates/storage/src/payload_placement.rs). Current
+[`payload_placement.rs`](../../crates/storage/src/payload_placement.rs). Current
 active and historical placement, repair, deletion and topology validation now
 use that shared implementation. Storage-node builders can reuse it without
 constructing a frontend cluster or copying the placement algorithm.
@@ -4789,10 +4828,10 @@ work adds a durable issuer identity, not a serializable live guard.
 | Terminal/abort/release | Existing apply paths remove session/reservation rows; command recovery and terminal cleanup have separate resource-release handling. | Retain or transfer owner/window state in those same apply transactions before removing the old rows. Preserve exact selected references and all unused lookahead windows. |
 
 Relevant implementations are in
-[`operation_routes.rs`](../crates/storage/src/cluster/operation_routes.rs),
-[`payload_operations.rs`](../crates/storage/src/cluster/payload_operations.rs),
-[`local.rs`](../crates/storage/src/node_client/local.rs), and
-[`command_mutations.rs`](../crates/storage/src/pg_store/metadata/command_mutations.rs).
+[`operation_routes.rs`](../../crates/storage/src/cluster/operation_routes.rs),
+[`payload_operations.rs`](../../crates/storage/src/cluster/payload_operations.rs),
+[`local.rs`](../../crates/storage/src/node_client/local.rs), and
+[`command_mutations.rs`](../../crates/storage/src/pg_store/metadata/command_mutations.rs).
 
 Moving append construction must preserve its current publication behavior:
 one observed contender per owner-loop retry, the original work budget and effect
@@ -4810,7 +4849,7 @@ when deciding which cleanup state must survive replacement.
 
 The owner records an exact release obligation, not permission to release every
 proof that occurs in an introducing command. In
-[`metadata_operations.rs`](../crates/storage/src/cluster/metadata_operations.rs),
+[`metadata_operations.rs`](../../crates/storage/src/cluster/metadata_operations.rs),
 `release_applied_metadata_command_bucket_write_reservations` currently preserves
 streamed PUT's creation proof but releases UploadPart's creation proof. Direct
 PUT's generation command currently has no proof for that helper to extract.
@@ -4856,7 +4895,7 @@ separate decisions.
    following their actual containment rules. Preserve the committed schema-9,
    command-12, RPC-30 and checkpoint/state composite specimens unchanged; append
    new current evidence. Checkpoint table membership and semantic validation live
-   in [`command_log.rs`](../crates/storage/src/pg_store/command_log.rs), not just
+   in [`command_log.rs`](../../crates/storage/src/pg_store/command_log.rs), not just
    the schema catalogue. Review maximum RPC carrier overhead as well as command
    size. Do not preassign the next versions until the complete diff is known.
 3. Prove complete rows/obligations survive rollback, exact replay, reissue,
@@ -5121,23 +5160,23 @@ coordinated state slice; it does not change production ownership or formats.
 
 ### Current ownership path
 
-- [`put.rs`](../crates/server-core/src/coordinator/put.rs),
+- [`put.rs`](../../crates/server-core/src/coordinator/put.rs),
   `put_object_from_authorized_write_on_admitted_route`, sets
   `proof_transferred_to_command` only immediately before `commit_direct_object`.
   Generation reservation, encryption and shard
   writing occur earlier. Any returned error from those steps selects
   `BucketWriteSnapshotAction::release`.
-- [`bucket_delete.rs`](../crates/storage/src/cluster/request_ops/bucket_delete.rs),
+- [`bucket_delete.rs`](../../crates/storage/src/cluster/request_ops/bucket_delete.rs),
   `with_put_object_bucket_write_snapshot_for_command_with_route_validation`, acts
   on that decision by releasing the durable bucket reservation; the snapshot
   callback does not return exact generation-publication ownership evidence.
-- [`payload_operations.rs`](../crates/storage/src/cluster/payload_operations.rs),
+- [`payload_operations.rs`](../../crates/storage/src/cluster/payload_operations.rs),
   `reserve_put_object_generation_with_route_validation`, returns only a generation
   or `ObjectPgActionError`. It can leave an installed/partially applied command
   for recovery. The error type does not tell the coordinator whether its own
   generation command took custody of the bucket proof, as opposed to an unrelated
   contender blocking progress.
-- [`metadata_operations.rs`](../crates/storage/src/cluster/metadata_operations.rs),
+- [`metadata_operations.rs`](../../crates/storage/src/cluster/metadata_operations.rs),
   `validate_metadata_command_bucket_write_reservation_inner`, validates a
   command-carried primary proof against the durable bucket-PG record. Once the
   reservation command carries that proof, releasing it on the earlier frontend
@@ -5294,7 +5333,7 @@ checker, formatting and `git diff --check` passed.
 ## Owner Introduction And Proof Custody Model — 2026-10-31
 
 Added the independent storage-owned
-[`introduction.rs`](../crates/storage/src/cleanup_ownership_model/introduction.rs)
+[`introduction.rs`](../../crates/storage/src/cleanup_ownership_model/introduction.rs)
 model to cover the introducing-command gap left by the earlier terminal
 publication model, which starts with an owner already durable. This is test-only
 protocol modelling, not a new production command, schema or write grant.
@@ -5468,7 +5507,7 @@ frontend release policy or make a proof-only command change safe on its own.
 
 ### Bounded evidence and remaining implementation tests
 
-[`preinstall.rs`](../crates/storage/src/cleanup_ownership_model/preinstall.rs)
+[`preinstall.rs`](../../crates/storage/src/cleanup_ownership_model/preinstall.rs)
 models two delayed duplicate deliveries, separate bucket proof validation and
 object installation, one immutable cutoff, one restart and one failed exact
 release, with a foreign-proof canary. Installation keeps serialization across
@@ -5536,7 +5575,7 @@ must add those missing records to the same canonical-state machinery.
 
 ### Production-store regression matrix
 
-[`direct_put_introduction_evidence_tests.rs`](../crates/storage/src/pg_store/metadata/direct_put_introduction_evidence_tests.rs)
+[`direct_put_introduction_evidence_tests.rs`](../../crates/storage/src/pg_store/metadata/direct_put_introduction_evidence_tests.rs)
 adds two tests using production pending-slot, apply, checkpoint, compaction,
 import and reopen methods. They are metadata-only: no fabricated encrypted
 payload or physical-write grant is involved.
@@ -5593,7 +5632,7 @@ locations **and** the data-PG acknowledgement primary, which is not inferred
 from a shard index and need not hold any file when there are spare candidates.
 
 The shared resolver in
-[`payload_placement.rs`](../crates/storage/src/payload_placement.rs) now exposes
+[`payload_placement.rs`](../../crates/storage/src/payload_placement.rs) now exposes
 `capture_segment_participants` inside the node runtime. It returns owned
 placement data: the acknowledgement-primary NodeId and the complete canonical
 shard-index-ordered locations, each with its data PG and epoch. The old preflight
@@ -5609,7 +5648,7 @@ record. The extraction does not serialize live route authority or supply
 permission to write/delete at any returned participant. It adds no lookup,
 RPC, mutation, durable format change or fsync.
 
-[`payload_participant_tests.rs`](../crates/storage/src/storage_node_server/payload_participant_tests.rs)
+[`payload_participant_tests.rs`](../../crates/storage/src/storage_node_server/payload_participant_tests.rs)
 exercises both the embedded-map and captured storage-node-config inputs:
 
 - A 2+1 layout on four candidates chooses the unused node as acknowledgement
@@ -5878,7 +5917,7 @@ and authentication containers retain their outer versions and append new nested
 fixtures. Prior exact command, RPC, checkpoint, and proof evidence remains;
 aggregate-only predecessor specimens were captured from `b445ca14` as literal
 bytes rather than rebuilt using today's registry. See the
-[format ledger](../guides/storage-format-ledger.md#stream-allocation-issuer-version-vector--2026-11-01).
+[format ledger](../../guides/storage-format-ledger.md#stream-allocation-issuer-version-vector--2026-11-01).
 
 Retained owner/window records, cutoff confirmation, physical write/cleanup
 exclusion, proof-release obligations, and successor-primary reconciliation are
@@ -6613,7 +6652,7 @@ allow attempt failure, but do not lose cleanup or accepted-publication evidence.
 
 ### Production-store evidence
 
-[`bucket_reservation_transfer_evidence_tests.rs`](../crates/storage/src/pg_store/metadata/bucket_reservation_transfer_evidence_tests.rs)
+[`bucket_reservation_transfer_evidence_tests.rs`](../../crates/storage/src/pg_store/metadata/bucket_reservation_transfer_evidence_tests.rs)
 uses production command apply, acquisition, checkpoint export/import, release,
 rollback and reopen primitives. It keeps the reservation lease live throughout.
 The replicated bucket incarnation, generation reservation, complete checkpoint
@@ -6674,7 +6713,7 @@ preservation as an independent goal, not any of the physical cleanup obligations
 
 ## Ephemeral-attempt Cleanup Model — 2026-11-02
 
-[`ephemeral_attempt.rs`](../crates/storage/src/cleanup_ownership_model/ephemeral_attempt.rs)
+[`ephemeral_attempt.rs`](../../crates/storage/src/cleanup_ownership_model/ephemeral_attempt.rs)
 reuses the original physical-cleanup transitions under the finite-cutoff protocol.
 It separates loss of primary-local attempt coordination from cleanup ownership.
 The failed attempt cannot dispatch new writes, consume a response receipt, or
@@ -6778,7 +6817,7 @@ duration of filesystem work, independently of the client attempt. This slice
 implements the file participant's local serialization, without claiming that a
 missing session or a completed unlink authorizes future cleanup.
 
-[`shard_file_mutations.rs`](../crates/storage/src/pg_store/shard_file_mutations.rs)
+[`shard_file_mutations.rs`](../../crates/storage/src/pg_store/shard_file_mutations.rs)
 provides a private per-opened-PG registry keyed by the full physical `ShardKey`.
 `PgStore` and the node's unlocked file facade share its exact `Arc`; route-map
 views do not mint independent file locks. The raw/fenced rename and hard-link
@@ -6848,7 +6887,7 @@ deletion locks that same PG before deleting its exact row. The existing immutabl
 effect fence is rechecked inside the transaction, after any PG/SQLite wait.
 
 Four tests in
-[`shard_ack_cleanup_tests.rs`](../crates/storage/src/storage_node_server/shard_ack_cleanup_tests.rs)
+[`shard_ack_cleanup_tests.rs`](../../crates/storage/src/storage_node_server/shard_ack_cleanup_tests.rs)
 exercise both orderings through embedded routes and a bound Unix server:
 
 - Pause an admitted two-row batch inside its transaction, then invoke retained
@@ -6900,7 +6939,7 @@ Strict all-target/all-feature Clippy, storage boundary checks, formatting and
 
 ## Installed Unix File Exclusion Evidence — 2026-11-02
 
-[`shard_file_cleanup_tests.rs`](../crates/storage/src/storage_node_server/shard_file_cleanup_tests.rs)
+[`shard_file_cleanup_tests.rs`](../../crates/storage/src/storage_node_server/shard_file_cleanup_tests.rs)
 extends the embedded file-lock evidence to the installed Unix client, codec,
 receiving route and retained-cleanup paths. Two deterministic tests cover:
 
@@ -7063,7 +7102,7 @@ boundary checks, formatting and `git diff --check` passed on the corrected tree.
 
 ## Introduction-to-physical-handoff Model — 2026-11-02
 
-[`physical_handoff.rs`](../crates/storage/src/cleanup_ownership_model/introduction/physical_handoff.rs)
+[`physical_handoff.rs`](../../crates/storage/src/cleanup_ownership_model/introduction/physical_handoff.rs)
 connects two previously separate model boundaries: introduction assumed a live
 proof, while the ephemeral-attempt model started with an already durable owner.
 The new composition calls the introduction model's actual transition function
@@ -8445,7 +8484,7 @@ The user approved one consolidated evidence prerequisite before coordinated
 owner/window integration, rather than continuing a series of isolated branch
 patches. Source inspection confirms PG schema 10, applied command 13, canonical
 state 9, checkpoint 7 and storage RPC 34. The
-[ledger audit](../guides/storage-format-ledger.md#consolidated-ownerwindow-predecessor-evidence-audit--2026-11-04)
+[ledger audit](../../guides/storage-format-ledger.md#consolidated-ownerwindow-predecessor-evidence-audit--2026-11-04)
 records the exact existing evidence and its scope; older per-format inventory
 entries must not be mistaken for current writer values.
 

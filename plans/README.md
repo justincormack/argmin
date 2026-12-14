@@ -1,6 +1,6 @@
 # Plans and Current Roadmap
 
-Last reviewed: 2026-10-28. Cleanup design/model progress updated: 2026-10-29.
+Last reviewed: 2026-12-14.
 
 This file is the authoritative entry point for repository plans. It records
 which work is current, what should happen next, and why other proposals are
@@ -25,10 +25,7 @@ documents.
 
 ### P0: correctness, durability, and production convergence
 
-1. Fix [durable generation cleanup ownership](durable-generation-cleanup-ownership.md).
-   Make the six ignored Direct PUT and stream late-write regressions pass by
-   establishing one storage-owned write/cleanup exclusion contract.
-2. Resolve the remaining independent durability gaps recorded under
+1. Resolve the remaining independent durability gaps recorded under
    [known gaps and required follow-up](../guides/durable-storage.md#known-gaps-and-required-follow-up):
    - [DUR-4](../guides/durable-storage.md#dur-4-mechanical-inventory-enforcement):
      mechanically enforce the persistence inventory.
@@ -37,14 +34,15 @@ documents.
      recovery headroom.
    These are separate planning gaps, not one capacity-exhaustion project.
    [DUR-3](../guides/durable-storage.md#dur-3-shard-unlink-durability-classification)
-   now enforces durable unlink acknowledgement; write exclusion and durable
-   cleanup ownership remain part of item 1, not solved by that barrier.
-3. Refresh and finish the [multihost production release gate](multihost-followup-plan.md):
+   now enforces durable unlink acknowledgement. The separate
+   [durable cleanup ownership](completed/durable-generation-cleanup-ownership.md)
+   workstream is complete.
+2. Refresh and finish the [multihost production release gate](multihost-followup-plan.md):
    outage/replacement/rejoin, historical payload backfill, failure containment,
    terminal convergence, operational diagnostics, and recovery controls.
-4. Use [bounded model checking](bounded-model-checking-plan.md) alongside the
-   cleanup and multihost work. Model expansion supports the production fixes;
-   it does not replace them.
+3. Use [bounded model checking](bounded-model-checking-plan.md) alongside the
+   remaining multihost and durability work. Model expansion supports the
+   production fixes; it does not replace them.
 
 ### P1: AWS-facing correctness and production control
 
@@ -72,18 +70,16 @@ documents.
    from [storage upgrade versioning](storage-upgrade-versioning-plan.md) before
    the first supported release. Rolling compatibility need not precede a
    stable release vector.
-4. Resume [unified staged write publication](unified-staged-write-publication-plan.md)
-   only after the shared cleanup/fencing contract is fixed. Terminal
-   publication convergence comes before the optional small-UploadPart fast
-   path.
+4. Reconcile [unified staged write publication](unified-staged-write-publication-plan.md)
+   with the completed cleanup contract. Terminal publication convergence comes
+   before the optional small-UploadPart fast path.
 
 ## Active plan inventory
 
 | Status | Plan | Next bounded slice | Dependency or note |
 | --- | --- | --- | --- |
-| Active | [Durable generation cleanup ownership](durable-generation-cleanup-ownership.md) | Start with the production fence for prepared UploadPart and streamed PUT writes after abort. Cover combinations with bounded models and property tests. | Enable the six original regressions in slices. Keep full distributed tests for a few real handoffs and recovery paths. Track completion cleanup and ordinary PUT/segment commit cost. |
 | Active | [Multihost follow-up](multihost-followup-plan.md) | Reconcile the plan with landed replacement/capability work, then define the remaining release gate. | Keep outage and rejoin evidence authoritative. |
-| Active | [Bounded model checking](bounded-model-checking-plan.md) | Model the selected cleanup ownership protocol and its restart/transport interleavings. | Companion to production fixes. |
+| Active | [Bounded model checking](bounded-model-checking-plan.md) | Model the remaining multihost and durability transitions and their restart/transport interleavings. | Companion to production fixes. |
 | Active | [Background worker throttling](background-worker-throttling-plan.md) | Bound node/prefix/file work within one PG and expose worker metrics. | Required input to capacity policy. |
 | Next | [S3 error matching](s3-error-matching-plan.md) | Add effective-operation classification and inventory every rendering boundary. | Preserve exact AWS behavior and post-header abort semantics. |
 | Next | [Endpoint routing compatibility](endpoint-routing-compat-plan.md) | Refresh current-state claims and isolate virtual-hosted-style routing. | Trusted endpoint families and S3 Control routing already exist. |
@@ -93,7 +89,7 @@ documents.
 | Next | [Production logging](production-logging-plan.md) | Introduce a small structured event API and deterministic test sink for high-value runtime failures. | Avoid a broad logging-framework migration. |
 | Next | [Shard write group commit](shard-write-group-commit.md) | Measure file and directory synchronization costs on target filesystems. | Prototype only if directory synchronization is material. |
 | Next | [Storage upgrade versioning](storage-upgrade-versioning-plan.md) | Approve compatibility policy and build the generic immutable-evidence/crash harness. | Required before the first supported release. |
-| Blocked | [Unified staged write publication](unified-staged-write-publication-plan.md) | Split cleanup correctness from publication unification and optimization. | Blocked by durable cleanup ownership. |
+| Next | [Unified staged write publication](unified-staged-write-publication-plan.md) | Reconcile the proposed publisher with the delivered cleanup contract before implementing publication unification. | The cleanup prerequisite is complete; optimization still needs workload evidence. |
 
 ## Deferred inventory
 
@@ -122,6 +118,9 @@ them without reconstructing the original reasoning.
 
 ## Recently archived plans
 
+- [Durable generation cleanup ownership](completed/durable-generation-cleanup-ownership.md):
+  all six original regressions are enabled, production cleanup paths are wired,
+  and completion/recovery review findings are closed or scoped as follow-up.
 - [Internal control-plane identity and authentication](completed/control-plane-auth-identity-plan.md):
   the shared authenticated boundary is complete; external secret distribution,
   credential lifecycle, and operator controls belong to production/multihost
