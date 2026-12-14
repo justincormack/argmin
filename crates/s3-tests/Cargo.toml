@@ -47,6 +47,12 @@ test = false
 bench = false
 required-features = ["payload-read-bench"]
 
+[[bin]]
+name = "payload_write_cost_probe"
+path = "src/bin/payload_write_cost_probe.rs"
+test = false
+bench = false
+
 [dependencies]
 # Server (for local TestServer)
 server_http = { package = "server-http", path = "../server-http", default-features = false }

@@ -707,8 +707,49 @@ and test matrices are superseded by this section.
 The four focused checks passed. Formatting, strict all-target/all-feature Clippy
 and `git diff --check` passed; full workspace Nextest passed all **9,441** tests
 with zero skips in **255.369s**. These corrections add no ordinary-path metadata
-command or write transaction. The before/after 4 KiB Direct PUT and 8 MiB part
-command, transaction and fsync measurements remain to be recorded.
+command or write transaction. The first before/after 4 KiB Direct PUT and 8 MiB
+part sample is recorded below; foreground-only attribution remains open.
+
+### Ordinary write cost sample — 2026-12-14
+
+The local `payload_write_cost_probe` drives one 4 KiB Direct PUT and one 8 MiB
+UploadPart through the HTTP server and normal storage cluster. It marks each
+request around the awaited AWS SDK response. The probe uses the server's default
+4+2 EC layout, one PG and six local nodes. For each of the restart base
+`3bdf97be` and current `c25728d3`, three fresh-server runs used an ext4
+`TMPDIR`, `ARGMIN_SQLITE_PROFILE_MS=0` and
+`strace -ff -ttt -e trace=fsync,fdatasync,write`. Counts below are within the
+request markers; command counts are metadata-command-log insert
+executions divided by the six replicas. Explicit commits are PgStore SQLite
+`COMMIT` profile events. Sync counts include all process threads and therefore
+include foreground and any coincident worker effects.
+
+For each revision, build with `cargo build --offline -p s3-tests --bin
+payload_write_cost_probe`, then run the binary three times with an ext4
+`TMPDIR`, `ARGMIN_SQLITE_PROFILE_MS=0` and the `strace` options above. Capture
+stderr for SQL profiles and phase markers; use `strace -o PREFIX` to retain
+timestamped per-thread sync calls. The probe contains no measurement-specific
+server path or production dependency.
+
+| Workload | Revision | Logical commands | Explicit commits, three runs | `fsync` / `fdatasync`, three runs |
+| --- | --- | ---: | --- | --- |
+| 4 KiB Direct PUT | restart base | 2 | 26, 22, 22 | 35 / 6 each |
+| 4 KiB Direct PUT | current | 2 | 26, 22, 22 | 35 / 6 each |
+| 8 MiB UploadPart | restart base | 3 | 43, 38, 40 | 49 / 6, 47 / 6, 47 / 6 |
+| 8 MiB UploadPart | current | 3 | 44, 38, 40 | 49 / 6, 47 / 6, 47 / 6 |
+
+The quietest paired runs show no added command, explicit commit or sync in
+these workloads. Worker SQL also occurs between markers: the varying commit
+counts do not establish an exact foreground transaction count or request
+latency difference. The current quiet runs execute eight more profiled SQL
+statements for Direct PUT and 23 more for UploadPart, primarily ownership and
+cutoff reads. This sample does not measure retained bytes, RPC counts or cleanup
+latency; those remain separate cost gates. The probe and markers are retained
+so later changes can repeat the same physical request comparison.
+
+The probe completed all six measured requests. Formatting, strict
+all-target/all-feature Clippy and `git diff --check` passed; full workspace
+Nextest passed all **9,441** tests with zero skips in **257.346s**.
 
 ### Test the combinations cheaply
 
