@@ -25,6 +25,8 @@ use storage::{EffectiveBucketEncryptionConfig, ManagedEncryptionAlgorithm, Uploa
 
 use super::xml;
 
+const XML_DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+const INVALID_VERSION_MESSAGE: &str = "Invalid version id specified";
 const TEST_REQUEST_ID: &str = "request-id";
 #[cfg(test)]
 const TEST_HOST_ID: &str = "host-id";
@@ -363,7 +365,7 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
         ServerError::InvalidManagedEncryptionReadHeader { header } => {
             managed_encryption_read_header_details(ReadHeaderFormat::Standard, header).message.to_string()
         }
-        ServerError::InvalidVersionId { .. } => "Invalid version id specified".to_string(),
+        ServerError::InvalidVersionId { .. } => INVALID_VERSION_MESSAGE.to_string(),
         ServerError::MalformedXML { .. } => {
             "The XML you provided was not well-formed or did not validate against \
              our published schema"
@@ -613,13 +615,20 @@ enum ReadHeaderFormat {
     Multipart,
 }
 
-/// Legacy read-header rendering retains the format and IDs of one routed request.
+enum VersionErrorFormat {
+    Object,
+    Marker,
+    CopyObject,
+    UploadPartCopy,
+}
+
+/// Legacy XML rendering retains the error formats and IDs of one routed request.
 ///
 /// ```
-/// use server_http::http::{response::{LegacyReadHeaderXml, S3Response}, router::LegacyRoute};
+/// use server_http::http::{response::{LegacyErrorXml, S3Response}, router::LegacyRoute};
 /// use server_core::error::ManagedEncryptionReadHeader;
 /// fn render(route: &LegacyRoute<'_>, header: ManagedEncryptionReadHeader) -> S3Response {
-///     LegacyReadHeaderXml::for_route(route).render(header)
+///     LegacyErrorXml::for_route(route).read_header(header)
 /// }
 /// ```
 ///
@@ -627,49 +636,90 @@ enum ReadHeaderFormat {
 /// route to select legacy XML, even with a valid header diagnostic.
 ///
 /// ```compile_fail,E0308
-/// use server_http::http::{response::{LegacyReadHeaderXml, S3Response}, router::BufferedObject};
+/// use server_http::http::{response::{LegacyErrorXml, S3Response}, router::BufferedObject};
 /// use server_core::error::ManagedEncryptionReadHeader;
 /// fn substitute(get: BufferedObject<'_>, header: ManagedEncryptionReadHeader) -> S3Response {
-///     LegacyReadHeaderXml::for_route(&get).render(header)
+///     LegacyErrorXml::for_route(&get).read_header(header)
 /// }
 /// ```
 ///
 /// The handler cannot choose the multipart format directly either.
 ///
 /// ```compile_fail,E0599
-/// use server_http::http::response::{LegacyReadHeaderXml, S3Response, WireResponseIds};
+/// use server_http::http::response::{LegacyErrorXml, S3Response};
 /// use server_core::error::ManagedEncryptionReadHeader;
-/// fn substitute(header: ManagedEncryptionReadHeader, ids: &WireResponseIds) -> S3Response {
-///     LegacyReadHeaderXml::Multipart.render(header, ids)
+/// fn substitute(header: ManagedEncryptionReadHeader) -> S3Response {
+///     LegacyErrorXml::Multipart.read_header(header)
 /// }
 /// ```
-pub struct LegacyReadHeaderXml<'a> {
+///
+/// A GET handler cannot select a copy-source or listing error document.
+///
+/// ```compile_fail,E0308
+/// use server_http::http::{response::{LegacyErrorXml, S3Response}, router::BufferedObject};
+/// fn substitute(get: BufferedObject<'_>, value: String) -> S3Response {
+///     LegacyErrorXml::for_route(&get).invalid_version(value)
+/// }
+/// ```
+pub struct LegacyErrorXml<'a> {
     format: ReadHeaderFormat,
+    version: VersionErrorFormat,
     wire_ids: &'a WireResponseIds,
 }
 
-impl<'a> LegacyReadHeaderXml<'a> {
+impl<'a> LegacyErrorXml<'a> {
     #[must_use]
     pub fn for_route(route: &super::router::LegacyRoute<'a>) -> Self {
         use super::LegacyOperation;
+        use ReadHeaderFormat::{Multipart, ObjectAttributes, Standard};
+        use VersionErrorFormat::{CopyObject, Marker, Object, UploadPartCopy};
         let (request, operation) = route.parts();
-        let format = match operation.s3() {
-            Some(LegacyOperation::GetObjectAttributes { .. }) => ReadHeaderFormat::ObjectAttributes,
-            Some(
-                LegacyOperation::UploadPart { .. }
-                | LegacyOperation::CompleteMultipartUpload { .. },
-            ) => ReadHeaderFormat::Multipart,
-            _ => ReadHeaderFormat::Standard,
+        let (format, version) = match operation.s3() {
+            Some(LegacyOperation::GetObjectAttributes { .. }) => (ObjectAttributes, Object),
+            Some(LegacyOperation::ListObjectVersions { .. }) => (Standard, Marker),
+            Some(LegacyOperation::CopyObject { .. }) => (Standard, CopyObject),
+            Some(LegacyOperation::UploadPart { .. }) => (Multipart, UploadPartCopy),
+            Some(LegacyOperation::CompleteMultipartUpload { .. }) => (Multipart, Object),
+            _ => (Standard, Object),
         };
         Self {
             format,
+            version,
             wire_ids: &request.context().wire_ids,
         }
     }
 
     #[must_use]
-    pub fn render(self, header: ManagedEncryptionReadHeader) -> S3Response {
-        let Self { format, wire_ids } = self;
+    pub fn invalid_version(self, argument_value: String) -> S3Response {
+        let (prefix, name) = match self.version {
+            VersionErrorFormat::Object => (XML_DECLARATION, "versionId"),
+            VersionErrorFormat::Marker => (XML_DECLARATION, "version-id-marker"),
+            VersionErrorFormat::UploadPartCopy => ("", "x-amz-copy-source"),
+            VersionErrorFormat::CopyObject => {
+                // CopyObject suppresses the rejected value and changes the error code.
+                const CODE: &str = "InvalidRequest";
+                return S3Response::new(400)
+                    .chunked_xml_body(format!(
+                        "<Error><Code>{CODE}</Code><Message>Invalid Request</Message>\
+                         <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+                        xml::xml_escape(self.wire_ids.request_id()),
+                        xml::xml_escape(self.wire_ids.host_id()),
+                    ))
+                    .with_error_code_and_cause(
+                        CODE,
+                        &ServerError::InvalidVersionId { argument_value },
+                    );
+            }
+        };
+        S3Response::invalid_version(prefix, name, &argument_value, self.wire_ids)
+            .with_error_diagnostic(&ServerError::InvalidVersionId { argument_value })
+    }
+
+    #[must_use]
+    pub fn read_header(self, header: ManagedEncryptionReadHeader) -> S3Response {
+        let Self {
+            format, wire_ids, ..
+        } = self;
         let details = managed_encryption_read_header_details(format, &header);
         let xml = if details.xml_declaration {
             xml::invalid_argument_error_xml
@@ -746,6 +796,22 @@ impl S3Response {
             .fixed_body(body.into_bytes());
         response.include_wire_ids = false;
         response
+    }
+
+    fn invalid_version(
+        prefix: &'static str,
+        name: &'static str,
+        value: &str,
+        ids: &WireResponseIds,
+    ) -> Self {
+        let request_id = xml::xml_escape(ids.request_id());
+        let host_id = xml::xml_escape(ids.host_id());
+        let value = xml::escape_version_argument(value);
+        Self::new(400).chunked_xml_body(format!(
+            "{prefix}<Error><Code>InvalidArgument</Code><Message>{INVALID_VERSION_MESSAGE}</Message>\
+             <ArgumentName>{name}</ArgumentName><ArgumentValue>{value}</ArgumentValue>\
+             <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+        ))
     }
 
     fn client_error_response_with_ids(
@@ -1121,18 +1187,8 @@ impl S3Response {
                     host_id,
                 ))
             }
-            ServerError::InvalidVersionId {
-                argument_name,
-                argument_value,
-            } => {
-                let body = xml::invalid_argument_error_xml(
-                    &client_error_message(err),
-                    argument_name,
-                    Some(argument_value),
-                    request_id,
-                    host_id,
-                );
-                Self::new(400).chunked_xml_body(body)
+            ServerError::InvalidVersionId { argument_value } => {
+                Self::invalid_version(XML_DECLARATION, "versionId", argument_value, wire_ids)
             }
             ServerError::WrongRegion {
                 expected_region,
@@ -1639,12 +1695,16 @@ impl S3Response {
         }
     }
 
-    fn with_error_diagnostic(mut self, err: &ServerError) -> Self {
+    fn with_error_diagnostic(self, err: &ServerError) -> Self {
+        self.with_error_code_and_cause(err.s3_error_code(), err)
+    }
+
+    fn with_error_code_and_cause(mut self, error_code: &'static str, cause: &ServerError) -> Self {
         self.error_diagnostic = Some(ErrorDiagnostic {
-            status_code: err.http_status(),
-            error_code: err.s3_error_code(),
-            cause_label: err.diagnostic_cause_label(),
-            cause_chain: err.diagnostic_cause_chain(),
+            status_code: self.status_code,
+            error_code,
+            cause_label: cause.diagnostic_cause_label(),
+            cause_chain: cause.diagnostic_cause_chain(),
         });
         self
     }
@@ -3359,7 +3419,6 @@ mod tests {
     #[test]
     fn invalid_version_id_error_response_matches_aws_shape() {
         let err = ServerError::InvalidVersionId {
-            argument_name: "versionId".to_string(),
             argument_value: "0".to_string(),
         };
         let resp = S3Response::error(&err, "/bucket/key", TEST_HOST_ID);

@@ -7,17 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod lifetime;
 
 fn signal() -> (Arc<CommitSignal>, mpsc::Receiver<()>) {
-    let req = crate::http::S3Request::new_for_test(
-        http::Method::GET,
-        "/bucket/key",
-        "",
-        http::HeaderMap::new(),
-        Vec::new(),
-        0,
-    );
-    let bucket = storage::BucketName::try_from("bucket".to_string()).unwrap();
-    let request = crate::http::ServiceRequest::direct(req, Arc::from("host"));
-    let contract = Contract::get(&request, &bucket, "key");
+    let contract =
+        crate::http::contracts::buffered::get_contract_for_test("", http::HeaderMap::new());
     let (tx, rx) = mpsc::channel();
     (CommitSignal::new(contract, tx), rx)
 }

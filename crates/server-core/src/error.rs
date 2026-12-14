@@ -155,11 +155,17 @@ pub enum ServerError {
     #[error("invalid managed encryption read header: {header:?}")]
     InvalidManagedEncryptionReadHeader { header: ManagedEncryptionReadHeader },
 
-    #[error("invalid version id specified: {argument_name}={argument_value}")]
-    InvalidVersionId {
-        argument_name: String,
-        argument_value: String,
-    },
+    /// Only routes that echo the rejected value need it. Diagnostics omit it.
+    ///
+    /// ```compile_fail,E0559
+    /// use server_core::error::ServerError;
+    /// let _ = ServerError::InvalidVersionId {
+    ///     argument_name: "version-id-marker".to_string(),
+    ///     argument_value: "0".to_string(),
+    /// };
+    /// ```
+    #[error("invalid version id specified")]
+    InvalidVersionId { argument_value: String },
 
     #[error("duplicate checksum header: {header}")]
     DuplicateChecksumHeader { header: String, value: String },
@@ -607,6 +613,7 @@ impl ServerError {
         match self {
             Self::Execution(error) => error.diagnostic_cause_label(),
             Self::EvaluatedCondition(_) => "evaluated_condition",
+            Self::InvalidVersionId { .. } => "invalid_version_id",
             Self::Store(error) => error.diagnostic_cause_label(),
             Self::BucketWriteDrain(error) => error.diagnostic_cause_label(),
             Self::BucketSnapshotLoad(error) => error.diagnostic_cause_label(),
@@ -1131,6 +1138,19 @@ mod tests {
             key: "k".into(),
         };
         assert_eq!(err.s3_error_code(), "NoSuchKey");
+    }
+
+    #[test]
+    fn invalid_version_id_diagnostics_omit_the_rejected_value() {
+        let error = ServerError::InvalidVersionId {
+            argument_value: "private-version".into(),
+        };
+        assert_eq!(error.to_string(), "invalid version id specified");
+        assert_eq!(error.diagnostic_cause_label(), "invalid_version_id");
+        assert_eq!(
+            error.diagnostic_cause_chain(),
+            "server_error>invalid_version_id"
+        );
     }
 
     #[test]

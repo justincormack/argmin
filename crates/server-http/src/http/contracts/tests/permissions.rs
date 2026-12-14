@@ -4,6 +4,45 @@
 use super::*;
 
 #[test]
+fn get_version_id_only_binds_valid_subjects_to_effective_conditions() {
+    use buffered::get_contract_for_test;
+    use s3_types::VersionId;
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::IF_MATCH, "\"etag\"".parse().unwrap());
+    for query in [
+        "versionId=0",
+        "versionId=01",
+        "versionId=%2B1",
+        "versionId=%2B01",
+    ] {
+        let invalid = get_contract_for_test(query, headers.clone());
+        assert!(invalid.conditional_request.is_none(), "{query}");
+    }
+    for (query, expected) in [
+        ("", None),
+        ("versionId=null", Some(VersionId::Null)),
+        ("versionId=42", Some(VersionId::from_u64(42))),
+    ] {
+        let contract = get_contract_for_test(query, headers.clone());
+        assert_eq!(contract.profile, Profile::Get { conditional: true });
+        let Some(ConditionalRequest::Read { version, .. }) = &contract.conditional_request else {
+            panic!("missing conditional subject for {query}");
+        };
+        assert_eq!(*version, expected);
+    }
+
+    let mut ignored = http::HeaderMap::new();
+    ignored.insert(
+        http::header::IF_MODIFIED_SINCE,
+        "not a date".parse().unwrap(),
+    );
+    let contract = get_contract_for_test("versionId=42", ignored);
+    assert_eq!(contract.profile, Profile::Get { conditional: false });
+    assert!(contract.conditional_request.is_none());
+}
+
+#[test]
 fn validation_permissions_are_operation_and_producer_stage_specific() {
     use ServerError as E;
     use Stage::*;
@@ -53,10 +92,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             token: String::new(),
         },
     ];
-    let read_headers = [E::InvalidVersionId {
-        argument_name: String::new(),
-        argument_value: String::new(),
-    }];
     let checksums = [
         E::ContentMd5Mismatch,
         E::ChecksumDigestMismatch {
@@ -112,7 +147,10 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         },
     ];
     let excluded_raw_errors = [
-        // The raw mapper cannot mint a GET header validation outcome.
+        // The raw mapper cannot mint typed GET validation outcomes.
+        E::InvalidVersionId {
+            argument_value: "0".into(),
+        },
         E::InvalidManagedEncryptionReadHeader {
             header: crate::http::ManagedEncryptionReadHeader::KmsKeyId {
                 value: "key-id".into(),
@@ -178,7 +216,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                 for (errors, expected) in [
                     (write_headers.as_slice(), put && stage == Validation),
                     (common_headers.as_slice(), stage == Validation),
-                    (read_headers.as_slice(), !put && stage == Validation),
                     (
                         checksums.as_slice(),
                         put && stage == if streaming { RequestBody } else { Validation },

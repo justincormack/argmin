@@ -182,30 +182,6 @@ fn current_trace_context() -> observability::TraceContext {
     observability::current_context().unwrap_or_else(new_request_trace_context)
 }
 
-/// Parse versionId query parameter from an S3 request.
-/// Returns `Ok(None)` if the parameter is absent, `Ok(Some(id))` if valid,
-/// or `Err` if the value is present but not a valid version ID.
-/// Parse a version-id string into a typed `VersionId`.
-fn parse_version_id_str(v: &str) -> Result<VersionId, ServerError> {
-    parse_version_id_str_with_label(v, "versionId")
-}
-
-fn parse_version_id_str_with_label(v: &str, label: &str) -> Result<VersionId, ServerError> {
-    v.parse::<VersionId>()
-        .map_err(|_| ServerError::InvalidVersionId {
-            argument_name: label.to_string(),
-            argument_value: v.to_string(),
-        })
-}
-
-fn parse_optional_version_id<S: AsRef<str>>(
-    raw: Option<S>,
-    label: &str,
-) -> Result<Option<VersionId>, ServerError> {
-    raw.map(|value| parse_version_id_str_with_label(value.as_ref(), label))
-        .transpose()
-}
-
 fn parse_optional_u32<S: AsRef<str>>(
     raw: Option<S>,
     invalid_reason: &str,
@@ -340,7 +316,7 @@ fn parse_copy_source_header(
         BucketName::try_from(src_bucket_raw.clone()).map_err(|_| ServerError::BucketNotFound {
             name: src_bucket_raw,
         })?;
-    let src_version_id = parse_optional_version_id(src_version_id_str, "versionId in copy source")?;
+    let src_version_id = request::parse_optional_version_id(src_version_id_str)?;
     Ok((src_bucket, src_key, src_version_id))
 }
 
@@ -541,8 +517,8 @@ where
     }))
 }
 
-fn parse_version_id(req: &S3Request) -> Result<Option<VersionId>, ServerError> {
-    parse_optional_version_id(req.query_param_lossy("versionId"), "versionId")
+fn parse_version_id(req: &S3Request) -> Result<Option<VersionId>, request::InvalidVersionId> {
+    request::parse_optional_version_id(req.query_param_lossy("versionId"))
 }
 
 fn ensure_lifecycle_rule_ids(
@@ -1387,7 +1363,7 @@ impl HttpFrontend {
     }
 
     fn handle_legacy_service_request(&self, routed: LegacyRoute<'_>) -> S3Response {
-        let read_header_xml = response::LegacyReadHeaderXml::for_route(&routed);
+        let legacy_xml = response::LegacyErrorXml::for_route(&routed);
         let (request, operation) = routed.into_parts();
         let s3req = request.request();
         let wire_ids = &request.context().wire_ids;
@@ -1553,7 +1529,10 @@ impl HttpFrontend {
                     resp
                 }
                 Err(ServerError::InvalidManagedEncryptionReadHeader { header }) => {
-                    read_header_xml.render(header)
+                    legacy_xml.read_header(header)
+                }
+                Err(ServerError::InvalidVersionId { argument_value }) => {
+                    legacy_xml.invalid_version(argument_value)
                 }
                 Err(err) if is_s3_control => S3Response::s3_control_error_with_ids(&err, wire_ids),
                 Err(err) => {
@@ -2119,9 +2098,9 @@ impl HttpFrontend {
         let mut validation_errors: Vec<crate::coordinator::DeleteError> = Vec::new();
         for e in &xml_entries {
             let version_id = match e.version_id.as_deref() {
-                Some(raw_version_id) => match parse_version_id_str(raw_version_id) {
+                Some(raw_version_id) => match raw_version_id.parse::<VersionId>() {
                     Ok(version_id) => Some(version_id),
-                    Err(ServerError::InvalidVersionId { .. }) => {
+                    Err(s3_types::VersionIdParseError) => {
                         validation_errors.push(crate::coordinator::DeleteError {
                             key: e.key.to_string(),
                             version_id: Some(crate::coordinator::DeleteErrorVersionId::Raw(
@@ -2132,7 +2111,6 @@ impl HttpFrontend {
                         });
                         continue;
                     }
-                    Err(error) => return Err(error),
                 },
                 None => None,
             };
@@ -3721,10 +3699,8 @@ impl HttpFrontend {
                 let delimiter = req.query_param_lossy("delimiter").filter(|d| !d.is_empty());
                 let key_marker = req.query_param_lossy("key-marker");
                 let encoding_type = req.query_param_lossy("encoding-type");
-                let version_id_marker = parse_optional_version_id(
-                    req.query_param_lossy("version-id-marker"),
-                    "version-id-marker",
-                )?;
+                let version_id_marker =
+                    request::parse_optional_version_id(req.query_param_lossy("version-id-marker"))?;
                 if version_id_marker.is_some() && key_marker.is_none() {
                     return Err(ServerError::InvalidArgument {
                         reason: "A version-id marker cannot be specified without a key marker."

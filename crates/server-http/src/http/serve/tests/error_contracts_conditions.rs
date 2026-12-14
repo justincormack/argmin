@@ -2,12 +2,157 @@
 // SPDX-License-Identifier: Apache-2.0
 
 fn contract_signed_get(addr: &str, extra: &[(&str, &str)]) -> String {
-    let signed = sign_headers("GET", "/contract-bucket/key", addr, b"", extra);
+    contract_signed_get_at(addr, "/contract-bucket/key", extra)
+}
+
+fn contract_signed_get_at(addr: &str, target: &str, extra: &[(&str, &str)]) -> String {
+    let signed = sign_headers("GET", target, addr, b"", extra);
     let extra: String = extra
         .iter()
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect();
-    format!("GET /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{extra}Connection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256)
+    format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{extra}Connection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_get_version_validation_precedes_execution_and_preserves_explicit_null() {
+    const HOST: &str = "contract-get-version";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, "contract-bucket");
+    put_test_object(&frontend, "contract-bucket", "key", b"payload");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST, move |observation| {
+        tx.send(observation).unwrap();
+    });
+    let (addr, _server) = start_test_server(frontend).await;
+    let get = |target, headers: &[(&str, &str)]| {
+        let request = contract_signed_get_at(&addr, target, headers);
+        ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""))
+    };
+    let mismatch = [("if-match", "\"different\"")];
+    for (target, argument) in [
+        ("/contract-bucket/key?versionId=0", "0"),
+        ("/contract-bucket/key?versionId=%2B1", "+1"),
+        ("/contract-bucket/key?versionId=%2B01", "+01"),
+        ("/contract-bucket/key?versionId=bad%26%3C", "bad&amp;&lt;"),
+        ("/contract-bucket/key?versionId=bad%00key", "bad&#0;key"),
+        ("/contract-bucket/key?versionId=bad%01key", "bad&#1;key"),
+        ("/contract-bucket/key?versionId=01&partNumber=0", "01"),
+    ] {
+        let response = get(target, &mismatch);
+        assert_eq!(response.status, 400, "{}", response.body);
+        assert_eq!(response.headers["transfer-encoding"], "chunked");
+        assert!(!response.headers.contains_key("content-length"));
+        let id = response.assert_xml_headers(HOST, None);
+        assert_eq!(
+            response.body,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+                 <Message>Invalid version id specified</Message><ArgumentName>versionId</ArgumentName>\
+                 <ArgumentValue>{argument}</ArgumentValue><RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+            )
+        );
+        let observed = rx.try_recv().unwrap();
+        assert_eq!(observed.stage, "Validation");
+        assert_eq!(observed.identity, "GetVersionId");
+        assert_eq!(observed.source_code, "InvalidArgument");
+        assert!(!observed.evaluation_matches);
+    }
+
+    let invalid = "/contract-bucket/key?versionId=0";
+    let encryption = get(invalid, &[("x-amz-server-side-encryption", "AES256")]);
+    assert_eq!(encryption.status, 400);
+    assert!(encryption
+        .body
+        .contains("<ArgumentName>x-amz-server-side-encryption</ArgumentName>"));
+    assert_eq!(rx.try_recv().unwrap().identity, "GetEncryptionHeader");
+
+    let customer = get(
+        invalid,
+        &[("x-amz-server-side-encryption-customer-algorithm", "AES256")],
+    );
+    assert_eq!(customer.status, 400);
+    assert!(customer
+        .body
+        .contains("must provide an appropriate secret key."));
+    assert_eq!(rx.try_recv().unwrap().stage, "Validation");
+
+    let anonymous = format!(
+        "GET {invalid}&response-content-type=text/plain HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    let overrides = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &anonymous, b""));
+    assert_eq!(overrides.status, 400);
+    assert!(overrides
+        .body
+        .contains("cannot be used for anonymous GET requests."));
+    assert_eq!(rx.try_recv().unwrap().stage, "Validation");
+
+    for target in [
+        "/contract-bucket/key",
+        "/contract-bucket/key?versionId=null",
+    ] {
+        let response = get(target, &mismatch);
+        assert_eq!(response.status, 412, "{}", response.body);
+        let observed = rx.try_recv().unwrap();
+        assert_eq!(observed.stage, "Execution");
+        assert!(observed.evaluation_matches);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_source_version_validation_uses_the_selected_copy_operation() {
+    const HOST: &str = "contract-copy-version";
+    const REJECTED: &str = "private-copy-version-canary";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let upload = create_test_bucket_and_upload(&frontend, "contract-bucket", "destination");
+    let (addr, _server) = start_test_server(frontend).await;
+    let path = "/contract-bucket/destination";
+    let part = format!("{path}?partNumber=1&uploadId={upload}");
+    for (path, version, code, fields) in [
+        (path, REJECTED, "InvalidRequest", "<Message>Invalid Request</Message>"),
+        (
+            part.as_str(),
+            "0",
+            "InvalidArgument",
+            "<Message>Invalid version id specified</Message>\
+             <ArgumentName>x-amz-copy-source</ArgumentName><ArgumentValue>0</ArgumentValue>",
+        ),
+    ] {
+        let source = format!("/contract-bucket/source?versionId={version}");
+        let signed = sign_headers("PUT", path, &addr, b"", &[("x-amz-copy-source", &source)]);
+        let request = format!(
+            "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\n\
+             x-amz-content-sha256: {}\r\nx-amz-copy-source: {source}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256
+        );
+        let wire = send_raw_http_request(&addr, &request, b"");
+        assert!(!wire.contains(REJECTED));
+        let response = ContractWireResponse::from_wire(&wire);
+        assert_eq!(response.status, 400, "{}", response.body);
+        let id = response.assert_xml_headers(HOST, None);
+        assert_eq!(
+            response.body,
+            format!(
+                "<Error><Code>{code}</Code>{fields}<RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+            )
+        );
+
+        let records = observability::flight_recorder_snapshot();
+        let error = records
+            .iter()
+            .find(|event| event.request_id == id && event.event == "request_error")
+            .expect("copy request error diagnostic");
+        let diagnostic = format!("error_code={code} cause_label=invalid_version_id");
+        assert!(error.detail.contains(&diagnostic), "{}", error.detail);
+        assert!(records
+            .iter()
+            .filter(|event| event.trace_id == error.trace_id)
+            .all(|event| !event.detail.contains(REJECTED)));
+    }
 }
 
 fn contract_buffered_failed_get(frontend: &HttpFrontend) -> DispatchedResponse {
@@ -206,7 +351,6 @@ async fn scoped_get_rejects_unrelated_operation_and_wrong_stage_sources() {
         // SSE-C parsing is valid for GET validation, but not execution.
         ServerError::MissingSseCustomerKey,
         ServerError::InvalidVersionId {
-            argument_name: "versionId".into(),
             argument_value: "private version".into(),
         },
     ] {

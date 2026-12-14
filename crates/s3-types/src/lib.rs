@@ -613,7 +613,9 @@ impl FromStr for VersionId {
         if value == "null" {
             return Ok(Self::Null);
         }
-        if value.len() > 1 && value.starts_with('0') {
+        // NonZeroU64 also accepts a leading plus. Require a nonzero
+        // decimal first digit before it checks the remaining digits and range.
+        if !matches!(value.as_bytes().first(), Some(b'1'..=b'9')) {
             return Err(VersionIdParseError);
         }
         let parsed = value
@@ -1251,6 +1253,12 @@ mod tests {
         assert_eq!(versioned.to_u64(), 42);
         assert_eq!(versioned.to_string(), "42");
         assert_eq!("42".parse::<VersionId>().unwrap(), versioned);
+        for n in [1, u64::MAX] {
+            assert_eq!(
+                n.to_string().parse::<VersionId>().unwrap(),
+                VersionId::from_u64(n)
+            );
+        }
     }
 
     #[test]
@@ -1263,7 +1271,20 @@ mod tests {
 
     #[test]
     fn version_id_parser_rejects_storage_sentinel_and_invalid_tokens() {
-        for value in ["0", "", "abc", "-1", "01", "01x"] {
+        for value in [
+            "0",
+            "",
+            "abc",
+            "-1",
+            "01",
+            "01x",
+            "+1",
+            "+01",
+            "1+2",
+            " 1",
+            "1 ",
+            "18446744073709551616",
+        ] {
             assert!(
                 value.parse::<VersionId>().is_err(),
                 "unexpectedly parsed {value:?}"

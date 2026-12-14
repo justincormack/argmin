@@ -315,6 +315,93 @@ fn test_version_id_zero_is_not_null_version() {
 }
 
 #[test]
+fn test_invalid_version_id_wire_values() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = setup_versioned_bucket().await;
+        put_object_retrying_operation_aborted(client, &bucket, "key", b"body".to_vec()).await;
+        let create =
+            create_multipart_upload_retrying_operation_aborted(client, &bucket, "copy").await;
+        let upload = create.upload_id().unwrap();
+        let part = format!(
+            "{}/{bucket}/copy?partNumber=1&uploadId={upload}",
+            CTX.endpoint()
+        );
+        // Compare the wire text directly. AWS emits decimal references even
+        // for characters that an XML 1.0 parser must reject.
+        let mut responses = Vec::new();
+        for (raw, expected) in [
+            ("bad%00key", "bad&#0;key"),
+            ("bad%01key", "bad&#1;key"),
+            ("%2B1", "+1"),
+            ("%2B01", "+01"),
+            (
+                "a%09%0A%0D%1F%7F%C2%80%22%27%3E%3C%26z",
+                "a\t\n\r&#31;\u{7f}\u{80}\"'&gt;&lt;&amp;z",
+            ),
+        ] {
+            let get = send_raw_retrying_operation_aborted("get invalid version", || {
+                raw_object_query("GET", &bucket, "key", &format!("versionId={raw}"))
+            });
+            let list = send_raw_retrying_operation_aborted("list invalid marker", || {
+                raw_bucket(
+                    "GET",
+                    &bucket,
+                    Some(&format!("versions=&key-marker=k&version-id-marker={raw}")),
+                )
+            });
+            let source = format!("/{bucket}/key?versionId={raw}");
+            let headers = [("x-amz-copy-source", source.as_str())];
+            let copy = send_raw_retrying_operation_aborted("copy invalid source version", || {
+                s3_tests::raw_object_with("PUT", &bucket, "copy", b"", &headers)
+            });
+            let multipart = send_raw_retrying_operation_aborted(
+                "copy part with invalid source version",
+                || send_signed_request("PUT", &part, b"", headers),
+            );
+            responses.push((raw, expected, get, list, copy, multipart));
+        }
+        s3_tests::retrying_operation_aborted("abort version test upload", || {
+            client
+                .abort_multipart_upload()
+                .bucket(&bucket)
+                .key("copy")
+                .upload_id(upload)
+                .send()
+        })
+        .await;
+        cleanup_versioned_bucket(client, &bucket).await;
+
+        let declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        for (raw, expected, get, list, copy, multipart) in responses {
+            for (operation, response, prefix, name) in [
+                ("GetObject", get, declaration, "versionId"),
+                ("ListObjectVersions", list, declaration, "version-id-marker"),
+                ("UploadPartCopy", multipart, "", "x-amz-copy-source"),
+            ] {
+                assert_shape(
+                    &format!("{operation} invalid version {raw}"),
+                    &response,
+                    &shape().status(400).headers(error_response_headers()).body(format!(
+                        "{prefix}<Error><Code>InvalidArgument</Code><Message>Invalid version id specified</Message>\
+                         <ArgumentName>{name}</ArgumentName><ArgumentValue>{expected}</ArgumentValue>\
+                         <RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+                    )),
+                );
+            }
+            assert_shape(
+                &format!("CopyObject invalid version {raw}"),
+                &copy,
+                &shape().status(400).headers(error_response_headers()).body(
+                    "<Error><Code>InvalidRequest</Code><Message>Invalid Request</Message>\
+                     <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>",
+                ),
+            );
+        }
+    });
+}
+
+#[test]
 fn test_list_object_versions_invalid_version_id_marker_shape() {
     s3_tests::run(async {
         let client = CTX.client();

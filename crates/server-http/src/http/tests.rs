@@ -5339,21 +5339,17 @@ mod tests {
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
 
-        let req = make_req("versions&version-id-marker=abc");
-        let op = LegacyOperation::ListObjectVersions {
-            bucket: test_bucket_name("mybucket"),
-        };
-        match fe.dispatch_routed(&req, &test_auth(), op) {
-            Err(ServerError::InvalidVersionId {
-                argument_name,
-                argument_value,
-            }) => {
-                assert_eq!(argument_name, "version-id-marker");
-                assert_eq!(argument_value, "abc");
-            }
-            Err(e) => panic!("expected InvalidVersionId, got {e:?}"),
-            Ok(_) => panic!("expected error, got Ok"),
-        }
+        let req = signed_object_request(
+            http::Method::GET,
+            "/mybucket?versions=&version-id-marker=abc",
+            vec![],
+            b"",
+        );
+        let response = fe.handle_s3_request(req);
+        assert_eq!(response.status_code(), 400);
+        let body = String::from_utf8(response.into_test_body_bytes().unwrap()).unwrap();
+        assert!(body.contains("<ArgumentName>version-id-marker</ArgumentName>"), "{body}");
+        assert!(body.contains("<ArgumentValue>abc</ArgumentValue>"), "{body}");
     }
 
     #[test]

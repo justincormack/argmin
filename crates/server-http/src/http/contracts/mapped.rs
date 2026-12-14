@@ -29,6 +29,7 @@ enum Identity {
     ConditionalConflict,
     ExecutionInternal,
     GetEncryptionHeader,
+    GetVersionId,
     CredentialRegion,
     BucketRegion,
     Auth(AuthIdentity),
@@ -75,7 +76,6 @@ source_identities! {
     InvalidRequestHostId => ServerError::InvalidRequestHostId { .. },
     InvalidArgument => ServerError::InvalidArgument { .. },
     InvalidArgumentValue => ServerError::InvalidArgumentValue { .. },
-    InvalidVersionId => ServerError::InvalidVersionId { .. },
     DuplicateChecksumHeader => ServerError::DuplicateChecksumHeader { .. },
     InvalidRedirectLocation => ServerError::InvalidRedirectLocation { .. },
     InvalidTag => ServerError::InvalidTag { .. },
@@ -432,18 +432,25 @@ fn invariant(
     Identity::InvariantInternal
 }
 
-pub(super) fn get_encryption_failed(
-    failure: super::buffered::GetEncryptionFailure,
+pub(super) fn get_validation_failed(
+    failure: super::buffered::GetValidationFailure,
 ) -> DispatchedResponse {
+    use super::buffered::GetValidationError;
     use crate::http::ReadEncryptionError;
     let (contract, error) = failure.into_parts();
-    let identity = match &error {
-        ReadEncryptionError::Duplicate(_) => Identity::Xml(XmlIdentity::InvalidRequest),
-        ReadEncryptionError::Unsupported(_) => Identity::GetEncryptionHeader,
+    let (identity, source) = match error {
+        GetValidationError::Encryption(error) => {
+            let identity = match &error {
+                ReadEncryptionError::Duplicate(_) => Identity::Xml(XmlIdentity::InvalidRequest),
+                ReadEncryptionError::Unsupported(_) => Identity::GetEncryptionHeader,
+            };
+            (identity, error.into_source())
+        }
+        GetValidationError::VersionId(error) => (Identity::GetVersionId, error.into()),
     };
     render_selected(
         &contract.authority(Stage::Validation),
-        Arc::new(error.into_source()),
+        Arc::new(source),
         identity,
         policy_for(&contract.context.wire_ids),
         None,
@@ -523,6 +530,7 @@ fn render_selected(
         (
             Identity::Xml(_)
             | Identity::GetEncryptionHeader
+            | Identity::GetVersionId
             | Identity::Auth(_)
             | Identity::CredentialRegion
             | Identity::BucketRegion,

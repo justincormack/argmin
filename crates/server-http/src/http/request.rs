@@ -6,6 +6,7 @@ use std::{borrow::Cow, net::IpAddr};
 
 use crate::error::ServerError;
 use auth::HeaderSource;
+use s3_types::VersionId;
 use storage::ObjectKey;
 
 mod intake;
@@ -97,6 +98,31 @@ impl HeaderSource for RequestHeaderSource<'_> {
             f(name.as_str(), value);
         }
     }
+}
+
+/// Only a failed version parse can produce this value. Its argument name
+/// belongs to the routed operation.
+#[derive(Debug)]
+pub(super) struct InvalidVersionId(String);
+
+impl From<InvalidVersionId> for ServerError {
+    fn from(error: InvalidVersionId) -> Self {
+        Self::InvalidVersionId {
+            argument_value: error.0,
+        }
+    }
+}
+
+pub(super) fn parse_optional_version_id(
+    raw: Option<impl AsRef<str>>,
+) -> Result<Option<VersionId>, InvalidVersionId> {
+    raw.map(|value| {
+        let value = value.as_ref();
+        value
+            .parse()
+            .map_err(|_| InvalidVersionId(value.to_owned()))
+    })
+    .transpose()
 }
 
 pub(crate) fn query_pairs(query_string: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -547,8 +573,16 @@ pub(crate) fn parse_copy_source(
     let (s, version_id) = match s.find('?') {
         Some(pos) => {
             let query = &s[pos + 1..];
+            // In the copy-source query, a literal plus denotes a space.
+            // Decode percent escapes afterwards so %2B remains a plus.
             let vid = query_param_raw(query, "versionId")
-                .map(percent_decode_strict)
+                .map(|raw| {
+                    if raw.contains('+') {
+                        percent_decode_strict(&raw.replace('+', " "))
+                    } else {
+                        percent_decode_strict(raw)
+                    }
+                })
                 .transpose()
                 .map_err(|_| invalid_copy_source())?;
             (&s[..pos], vid)
@@ -718,6 +752,9 @@ mod tests {
         assert_eq!(bucket.as_str(), "bucket");
         assert_eq!(key.as_str(), "key");
         assert_eq!(version_id.as_deref(), Some("abc/def"));
+
+        let (_, _, version_id) = parse_copy_source("/bucket/key?versionId=+%2B1").unwrap();
+        assert_eq!(version_id.as_deref(), Some(" +1"));
     }
 
     #[test]

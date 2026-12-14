@@ -185,21 +185,6 @@ impl Contract {
         Self::object(request, Profile::Put { conditional, body }, predicate)
     }
 
-    fn get(request: &ServiceRequest, bucket: &storage::BucketName, key: &str) -> Arc<Self> {
-        let req = request.request();
-        let conditional = req.header("if-match").is_some()
-            || req.header("if-none-match").is_some()
-            || req.header("if-modified-since").is_some()
-            || req.header("if-unmodified-since").is_some();
-        let predicate = ConditionalRequest::Read {
-            bucket: bucket.to_string(),
-            key: key.to_owned(),
-            version: super::parse_version_id(req).ok().flatten(),
-            condition: super::read_condition_from_headers(req),
-        };
-        Self::object(request, Profile::Get { conditional }, Some(predicate))
-    }
-
     fn object(
         request: &ServiceRequest,
         profile: Profile,
@@ -423,9 +408,6 @@ impl Contract {
             E::InvalidArgument { .. } => {
                 stage == Stage::Validation
                     || (stage == Stage::Execution && matches!(self.profile, Profile::Put { .. }))
-            }
-            E::InvalidVersionId { .. } => {
-                stage == Stage::Validation && matches!(self.profile, Profile::Get { .. })
             }
             // reject_streaming_fallthrough also runs on buffered GET: these
             // describe unsupported streaming input, not write metadata.

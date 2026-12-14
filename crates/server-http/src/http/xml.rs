@@ -3315,6 +3315,26 @@ fn render_list_entry_xml(
     xml.push_str("</Contents>");
 }
 
+/// S3 echoes invalid version arguments with decimal references for C0
+/// controls other than XML whitespace. Even `&#0;` is emitted on the wire,
+/// although a strict XML 1.0 parser will reject that reference.
+pub(super) fn escape_version_argument(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\0'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' => {
+                write!(out, "&#{};", u32::from(c)).expect("writing to a string");
+            }
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Escape special XML characters.
 #[must_use]
 pub fn xml_escape(s: &str) -> String {
