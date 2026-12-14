@@ -30,7 +30,7 @@ struct StreamPayloadCleanupFixture {
     encrypted: crate::tests::SseS3SegmentTestFixture,
 }
 
-fn advance_all_metadata_pgs_for_orphan_recovery(
+pub(super) fn advance_all_metadata_pgs_for_orphan_recovery(
     map: &LocalClusterMap,
     node_ids: &[NodeId],
     pg_ids: &[u32],

@@ -17,6 +17,7 @@
 
 use crate::bounded_explorer::{explore, Checks, Exploration, Termination};
 
+mod completion_installation;
 mod confirmation;
 mod ephemeral_attempt;
 mod fanout;

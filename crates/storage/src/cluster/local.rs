@@ -3942,20 +3942,7 @@ impl LocalClusterMap {
                     }
                 }
                 if applied == route.acting_set().len() {
-                    use crate::metadata_command::MetadataCommandPayload;
-                    let needs_retained_payload_route = match command.payload() {
-                        MetadataCommandPayload::AbortStreamUpload(abort) => {
-                            abort.revokes_stream_shard_writes()
-                        }
-                        MetadataCommandPayload::AbortMultipartUpload(abort) => {
-                            abort.cleanup.revokes_stream_shard_writes()
-                        }
-                        MetadataCommandPayload::ReleaseObjectGeneration(release) => {
-                            release.staging.is_some()
-                        }
-                        _ => false,
-                    };
-                    if needs_retained_payload_route {
+                    if command.payload().has_applied_payload_cleanup() {
                         // Startup in a different static epoch has no historical
                         // placement authority for this still-pending cleanup.
                         return Err(ClusterBuildError::open_local_node(

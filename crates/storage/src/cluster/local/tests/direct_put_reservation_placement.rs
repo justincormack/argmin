@@ -95,6 +95,76 @@ impl Fixture {
     }
 }
 
+#[test]
+fn direct_put_staging_reservation_retains_its_data_route_after_bucket_proof_release() {
+    let fixture = Fixture::new();
+    let handle =
+        crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&fixture.healthy));
+    let admission = handle.admit_current_route().unwrap();
+    let route = admission
+        .active_put_object_route(&fixture.bucket, &fixture.key)
+        .unwrap();
+    let reservation_id = crate::tests::stream_session_id("route-retain");
+    let bucket_reservation = fixture
+        .healthy
+        .acquire_durable_bucket_write_reservation(
+            &fixture.bucket,
+            crate::metadata_command::PUT_OBJECT_DIRECT_COMMIT_BUCKET_WRITE_OPERATION_KIND,
+            Some(fixture.key.as_str()),
+        )
+        .unwrap();
+    let proof = crate::BucketWriteReservationProof::from(&bucket_reservation.record);
+    let generation = route
+        .test_reserve_generation_with_id_and_proof(&reservation_id, &proof)
+        .unwrap();
+    let data_pg = fixture.map.object_generation_segment_data_pg(
+        &fixture.bucket,
+        &fixture.key,
+        generation.generation_id(),
+        0,
+    );
+    fixture
+        .healthy
+        .release_bucket_write_reservation_proof(&proof)
+        .unwrap();
+
+    let expected = crate::PgClusterMapHistoryRouteReference::new(
+        crate::PgClusterMapHistoryRouteReferenceKind::LivePlacement,
+        fixture.map.epoch(),
+        data_pg.into(),
+    );
+    for node in fixture.map.nodes.values() {
+        let references = node
+            .storage_node()
+            .cluster_map_history_route_references()
+            .unwrap();
+        assert!(
+            references.iter().any(|reference| reference == expected),
+            "node {:?} lost the staged Direct PUT data route",
+            node.node_id()
+        );
+        assert_eq!(
+            references.summary().oldest_live_placement_epoch,
+            Some(fixture.map.epoch())
+        );
+    }
+    fixture
+        .healthy
+        .release_object_generation_reservation(&fixture.bucket, &fixture.key, &reservation_id)
+        .unwrap();
+    for node in fixture.map.nodes.values() {
+        let references = node
+            .storage_node()
+            .cluster_map_history_route_references()
+            .unwrap();
+        assert!(
+            !references.iter().any(|reference| reference == expected),
+            "node {:?} retained a released Direct PUT data route",
+            node.node_id()
+        );
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ReservationObservation {
     replica: MetadataCommandReplicaState,

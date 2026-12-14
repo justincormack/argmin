@@ -1447,6 +1447,14 @@ impl PgStore {
             "list live payload cluster-map history route references",
         )?;
         self.extend_stream_allocation_route_references(&mut references, pg_topology)?;
+        self.visit_direct_put_staging_placements(|epoch, pg_id| {
+            references.insert(PgClusterMapHistoryRouteReference::new(
+                PgClusterMapHistoryRouteReferenceKind::LivePlacement,
+                epoch,
+                pg_id,
+            ))?;
+            Ok(())
+        })?;
         self.extend_direct_cluster_map_history_route_references(
             &mut references,
             "SELECT DISTINCT data_pg_id, source_cluster_epoch \
@@ -1552,6 +1560,47 @@ impl PgStore {
                 epoch,
                 data_pg,
             ))?;
+        }
+        Ok(())
+    }
+
+    fn visit_direct_put_staging_placements(
+        &self,
+        mut visit: impl FnMut(ClusterEpoch, PgId) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        const CONTEXT: &str = "list direct PUT staging placement routes";
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT direct_put_staging FROM object_generation_reservations \
+                 WHERE direct_put_staging IS NOT NULL ORDER BY reservation_id",
+            )
+            .map_err(|source| StoreError::Db {
+                context: CONTEXT,
+                source: source.into(),
+            })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|source| StoreError::Db {
+                context: CONTEXT,
+                source: source.into(),
+            })?;
+        for row in rows {
+            let bytes = row.map_err(|source| StoreError::Db {
+                context: CONTEXT,
+                source: source.into(),
+            })?;
+            let staging =
+                crate::metadata_command::DirectPutStaging::decode(&bytes).map_err(|reason| {
+                    StoreError::Db {
+                        context: CONTEXT,
+                        source: crate::error::DatabaseError::new(reason),
+                    }
+                })?;
+            visit(
+                staging.placement.placement_cluster_epoch,
+                PgId::new(staging.placement.data_pg_id),
+            )?;
         }
         Ok(())
     }
@@ -1676,7 +1725,13 @@ impl PgStore {
             "compute oldest live payload placement epoch",
             |row| row.get::<_, Option<i64>>(0),
         )?;
-        parse_optional_cluster_epoch(raw_epoch, "oldest live payload placement epoch")
+        let mut oldest =
+            parse_optional_cluster_epoch(raw_epoch, "oldest live payload placement epoch")?;
+        self.visit_direct_put_staging_placements(|epoch, _| {
+            oldest = min_optional_epoch(oldest, Some(epoch));
+            Ok(())
+        })?;
+        Ok(oldest)
     }
 
     fn oldest_durable_backfill_epoch(&self) -> Result<Option<ClusterEpoch>, StoreError> {

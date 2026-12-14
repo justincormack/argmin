@@ -683,6 +683,33 @@ and test matrices are superseded by this section.
   `git diff --check` passed; full workspace Nextest passed all **9,436** tests
   with zero skips in **255.429s**.
 
+### Completion installation and route custody review — 2026-12-14
+
+- The stream allocation transaction now treats a pending multipart completion
+  for the same upload as a terminal command. A deterministic interleaving pauses
+  UploadPart after its initial pending check, installs completion, then resumes
+  preparation. Preparation must be rejected and completion must apply.
+- Static epoch startup now uses the shared applied-payload-cleanup predicate.
+  A regression leaves prepared part cleanup unfinished, advances the metadata
+  epoch and attempts startup; startup must reject the replacement while the old
+  cleanup command remains pending.
+- Direct PUT staging reservations now retain their recorded data placement in
+  exact route references and the oldest-live epoch summary. A regression releases
+  the bucket proof while keeping the generation reservation, checks all replicas,
+  then verifies the route is released with that reservation.
+- A bounded model separates part preparation, completion installation, apply,
+  delayed delivery, physical cleanup, retirement and epoch replacement. It
+  checks that installation closes preparation, an unfinished command cannot be
+  lost on replacement, and retirement follows cleanup. All three deliberately
+  broken transitions produce counterexamples. The model is abstract; the three
+  focused production regressions cover its corresponding real boundaries.
+
+The four focused checks passed. Formatting, strict all-target/all-feature Clippy
+and `git diff --check` passed; full workspace Nextest passed all **9,441** tests
+with zero skips in **255.369s**. These corrections add no ordinary-path metadata
+command or write transaction. The before/after 4 KiB Direct PUT and 8 MiB part
+command, transaction and fsync measurements remain to be recorded.
+
 ### Test the combinations cheaply
 
 - A production-transition property check now drives both standard and multipart

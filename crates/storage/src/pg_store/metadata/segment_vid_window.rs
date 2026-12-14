@@ -133,7 +133,7 @@ impl PgStore {
                             }
                             // The cluster's pending drain is only a snapshot.
                             // Serialize this last check with pending installation
-                            // so an abort can close allocation for its exact stream.
+                            // so abort or completion can close stream allocation.
                             let pending = store
                                 .pending_metadata_command_envelope_any_epoch(node_id.as_u32())
                                 .map_err(|source| MetadataError::RouteEffectRejected { source })?;
@@ -148,12 +148,18 @@ impl PgStore {
                                         && matches!(session.target, crate::StreamUploadTarget::UploadPart { upload_id, .. }
                                             if upload_id == abort.upload_id)
                                 }
+                                Some(MetadataCommandPayload::CommitMultipartObject(commit)) => {
+                                    let session = store.get_stream_upload(session_id)?;
+                                    commit.object.bucket == session.bucket && commit.object.key == session.key
+                                        && matches!(session.target, crate::StreamUploadTarget::UploadPart { upload_id, .. }
+                                            if upload_id == commit.upload_id)
+                                }
                                 _ => false,
                             };
                             if closes_stream {
                                 return Err(MetadataError::RouteEffectRejected {
                                     source: StoreError::MetadataCommandContention {
-                                        context: "stream append preparation blocked by a pending abort",
+                                        context: "stream append preparation blocked by a pending abort or completion",
                                     },
                                 });
                             }
