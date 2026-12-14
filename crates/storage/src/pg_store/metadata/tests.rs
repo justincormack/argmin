@@ -14,6 +14,9 @@ use crate::PgTopology;
 #[path = "publication_model.rs"]
 mod publication_model;
 
+#[path = "reclaim_route_model.rs"]
+mod reclaim_route_model;
+
 #[path = "atomic_stream_creation_tests.rs"]
 mod atomic_stream_creation;
 

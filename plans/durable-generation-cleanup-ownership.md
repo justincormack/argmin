@@ -685,6 +685,20 @@ and test matrices are superseded by this section.
 
 ### Test the combinations cheaply
 
+- A production-transition property check now drives both standard and multipart
+  reclaim roots through pending-command installation, root removal and SQLite
+  reopen. Thirty-two generated cases vary two placement epochs, placement-PG
+  aliasing and the first reopen point. After each step it compares the exact
+  data-PG route references and oldest retained epochs with an independent
+  two-owner model: the root retains live placement and the pending command
+  retains cleanup placement. The focused run passed in **0.720s**, with one PG
+  setup per case. Temporarily removing cleanup routes from the pending sidecar
+  caused a minimal counterexample on the first case; the mutation was restored.
+  Pending-command retirement requires a matching terminal log entry and is
+  covered by the command/recovery integration path rather than this property
+  check. Formatting, strict all-target/all-feature Clippy and `git diff --check`
+  passed; full workspace Nextest passed all **9,437** tests with zero skips in
+  **269.597s**.
 - **Bounded model checking.** Use the existing storage bounded explorer to
   enumerate legal schedules within stated bounds. Include prepare, accept,
   publish, cancel, release, late or duplicate delivery, ambiguous reply,
