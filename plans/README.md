@@ -43,6 +43,10 @@ documents.
 3. Use [bounded model checking](bounded-model-checking-plan.md) alongside the
    remaining multihost and durability work. Model expansion supports the
    production fixes; it does not replace them.
+4. Start [distributed correctness testing](distributed-correctness-testing-plan.md)
+   independently of the production work above. Build the offline S3 history
+   checker, measure real clusters, then explore publication and recovery
+   schedules deterministically.
 
 ### P1: AWS-facing correctness and production control
 
@@ -81,6 +85,7 @@ documents.
 | Active | [Multihost follow-up](multihost-followup-plan.md) | Reconcile the plan with landed replacement/capability work, then define the remaining release gate. | Keep outage and rejoin evidence authoritative. |
 | Active | [Bounded model checking](bounded-model-checking-plan.md) | Model the remaining multihost and durability transitions and their restart/transport interleavings. | Companion to production fixes. |
 | Active | [Background worker throttling](background-worker-throttling-plan.md) | Bound node/prefix/file work within one PG and expose worker metrics. | Required input to capacity policy. |
+| Next | [Distributed correctness testing](distributed-correctness-testing-plan.md) | Build the independent per-key S3 history checker and offline replay corpus. | Can start now. Measure unassisted and operator-assisted recovery separately. |
 | Next | [S3 error matching](s3-error-matching-plan.md) | Add effective-operation classification and inventory every rendering boundary. | Preserve exact AWS behavior and post-header abort semantics. |
 | Next | [Endpoint routing compatibility](endpoint-routing-compat-plan.md) | Refresh current-state claims and isolate virtual-hosted-style routing. | Trusted endpoint families and S3 Control routing already exist. |
 | Next | [Persistent accounts and credentials](persistent-account-and-credential-management.md) | Replace the introductory sketch with the durable account, credential, rotation, and administration model. | Precedes broad STS/account-policy expansion. |

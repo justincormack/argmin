@@ -1,0 +1,305 @@
+<!-- Copyright The Argmin Authors. -->
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+
+# Distributed correctness testing
+
+Roadmap status **Next**, 2026-12-14. This work can start independently of
+storage cleanup, replacement and automatic rejoin. Baseline reviewed at
+`fec7674a`.
+
+## Decision
+
+Build an independent S3 history checker first. Use it against running servers
+before building a deterministic simulator. Keep the same checker when we
+start generating failure schedules. The first deliverable takes a saved
+history and explains whether the client observations can all be true in one
+legal execution. It needs no cluster, fault injector or production changes.
+
+This plan owns the checker, recorder, workloads, replay corpus and focused
+simulation work for [multihost Phase 5](multihost-followup-plan.md#phase-5-independent-correctness-evidence).
+The [multihost plan](multihost-followup-plan.md) owns production recovery,
+operator procedures and release criteria. The [bounded model checking
+plan](bounded-model-checking-plan.md) owns small protocol models. Continue
+those models and [durability work](../guides/durable-storage.md) in parallel.
+Give each discovered defect to the relevant production workstream with a
+reproducer and an acceptance test. Keep the original failure in the corpus.
+
+## What we need to measure
+
+Report three results separately for every scenario.
+
+| Question | Evidence |
+| --- | --- |
+| Did clients observe a legal S3 history? | Request intervals, responses and returned bytes, checked independently of server state. |
+| Did the system make progress? | Successful operations by phase and frontend, errors, longest period without success, and recovery after faults stop. |
+| Did internal recovery finish safely? | Where observable, exact pending commands, replica progress, cleanup obligations, route references and PG state before and after recovery. |
+
+A cluster that refuses every request can have a legal history. A cluster that
+eventually returns the right value can still have served a stale read earlier.
+An operator can restore availability after automatic recovery stalls. Preserve
+all three distinctions in the result. Mark unavailable evidence as unmeasured.
+
+The current [atomicity tests](../crates/s3-tests/tests/atomic.rs) and
+[multihost soak](../scripts/uat-multihost-raft) provide useful controls.
+The soak reuses one body for its persistent probe keys and can explicitly
+transfer the probe's metadata PG before testing outage writes. Add a distinct
+workload with identifiable writes and an unassisted recovery interval. Keep
+the existing operational drills.
+
+## 1. Offline checker
+
+### Contract
+
+Start with a fresh bucket, versioning never enabled, one authorized principal,
+known absent keys and no outside writers, lifecycle actions or bucket changes.
+Use unconditional whole-object PUT, GET, HEAD and DELETE. Document the
+observable AWS contract for these cases beside the checker fixtures. Reuse
+the [S3 compatibility tests](../crates/s3-tests/tests) and run focused AWS
+comparisons through the project scripts for unclear semantics. Keep injected
+failures on our own clusters.
+
+Check per-key linearizability. Each completed operation must fit at one
+instant between invocation and completion in an ordering that explains all
+observations. Model each key as absent or holding one value. A successful
+PUT sets the value, a successful DELETE leaves the key absent, and GET and
+HEAD must each agree with one
+possible state during their respective intervals. A missing-key response
+observes absence. Validate complete GET bytes and the observable metadata
+for each read. HEAD can only distinguish values its headers distinguish.
+Treat ETags as opaque. Check status, error shape and body completeness
+separately so a wire failure cannot disappear inside a legal ordering.
+
+Keep the model pure and test-only. A module in
+[`test-util`](../crates/test-util) could be shared by storage tests and the
+S3 driver without introducing a server dependency. Keep HTTP decoding,
+artifact encoding and server diagnostics outside the model. Never use
+production metadata apply, routing decisions or logged commit order to
+determine the expected result.
+
+### Attempts and uncertain outcomes
+
+Record one invocation per physical request attempt. Link retries with a
+logical operation ID. Even byte-identical retries can have separate effects.
+Define and test a classification table for each supported operation.
+
+| Observation | Treatment |
+| --- | --- |
+| Complete success or definitive read result | Required operation with its observed result and completion bound. |
+| Proven unsent request or specified rejection that guarantees no effect | No mutation. Check the response contract independently. |
+| Dispatched mutation with lost reply or genuinely uncertain outcome | Allow omission or one effect after invocation. A client timeout alone gives no upper bound on when the server finished. |
+| Truncated read, unexpected error, unsupported outcome or broken trace | Preserve the evidence and report the wire failure or incomplete check explicitly. Never silently discard it. |
+
+For example, PUT A succeeds, then PUT B starts and times out. A later GET
+may return A or B. Once a GET has returned B, a subsequent GET cannot
+return A without another write. The checker must find a *single* explanation
+for both reads. Blanket permission to return either value would miss the bug.
+
+### Search and acceptance
+
+1. Partition the initial workload by bucket and key. Order an operation before
+   another when its completion precedes the other's invocation. Explore legal
+   orders of overlapping operations, including the uncertain effects above.
+2. Use bounded backtracking with memoization of the remaining operations,
+   pending choices and model state. Start with short histories on fresh keys.
+   Never cut across an unresolved write or discard possible states at a
+   window boundary.
+3. Return a legal ordering, an explained violation after exhaustive search,
+   or an inconclusive result with the reason. Record search bounds and work
+   performed. Exhaustion, incomplete input and unsupported semantics cannot
+   pass a gate. For diagnosis, find a failing prefix that includes every
+   invocation up to the cut, treating unfinished attempts as pending.
+   Arbitrarily removing a write can manufacture an impossible read.
+
+**Exit gate.** Compare the checker against a simple exhaustive permutation
+reference on tiny generated histories. Accept legal overlapping writes, both
+possible lost-reply outcomes and deletes of absent keys. Reject stale reads
+after acknowledged writes, impossible reversals, resurrection after delete,
+wrong-key bytes and inconsistent HEAD metadata. Test invalid input and
+budget exhaustion. Commit small passing and failing fixtures with expected
+verdicts and a documented offline replay command.
+
+## 2. Recorder and healthy baseline
+
+Add a driver alongside the [S3 test binaries](../crates/s3-tests/src/bin).
+Use the ordinary signed HTTP path to a configurable set of endpoints. Disable
+hidden retries or instrument every attempt below them. Check the recorder
+against a controlled endpoint that drops a response and counts requests.
+
+- Use one client supervisor with a monotonic clock and a shared event sequence
+  across frontends. Record invocation before dispatch and completion after
+  consuming the response. Record timeouts, disconnects and unfinished attempts.
+  Preserve concurrency. Never order clients by comparing host wall clocks.
+- Save a versioned history with the run ID, build, topology, workload seed,
+  initial state, client, endpoint, attempt IDs, operation, bucket, key, value
+  identity, lengths, digests, relevant headers, status and error code. Include
+  fault and operator events. Keep credentials and signed headers out of artifacts.
+- Generate a distinct reproducible body for each logical write from the run,
+  key and write sequence. Retain exact retry inputs. Check returned bytes
+  against the generated body. Record request IDs and available route, node and
+  command evidence separately for diagnosis.
+- Start on one frontend, then use two frontends concurrently on a few hot keys
+  and independent control keys. Include ordered write/read pairs across
+  frontends, racing overwrites, deletes and final reads from each frontend.
+  Preserve all observations before cleanup.
+
+**Exit gate.** Replay a saved run offline with the same verdict. Report actual
+overlap, cross-frontend operations, ambiguity counts and search cost. Require
+the intended operations to have run successfully in the healthy baseline.
+Demonstrate that changing a body or inserting a stale read is detected.
+
+## 3. Failures and recovery on real processes
+
+Reuse [local process UAT](../scripts/uat-s3-tests) and the multihost harness.
+Keep the recorder outside the failure domain. Run traffic across faults to
+check client histories. Pair those runs with quiet recovery trials to test
+whether workers discover outstanding work themselves. Begin with one fault
+at a time, then combine them.
+
+| Scenario | Additional observation |
+| --- | --- |
+| Frontend exits during PUT, including response loss | Read through a survivor, retain the uncertain attempt and record any explicit retry. |
+| Storage replica stops and returns with its disk | Track affected and independent PGs, pending work, catch-up and subsequent reads and writes. |
+| Storage-only outage with an eligible spare | Stop only the storage process. Verify the same authority leader and term throughout. Observe spare selection and activation while storage is down, without administrative transfer or clock intervention. |
+| Authority leadership changes during recovery | Verify the clock fence in the new term. Record clock reestablishment and measure subsequent automatic convergence separately. Check old-route rejection and acknowledged data. |
+| Repeated outage and return | Check historical payload reads, cleanup backlog and whether each cycle leaves additional work behind. |
+
+For every run declare the supported faults, topology, required participants,
+expected availability, recovery conditions and observation budget up front.
+Distinguish restoring connectivity or starting the original process from
+re-admitting a node, restoring placement, completing backfill and replacing
+lost durable state. A running process alone establishes none of the latter.
+
+### Recovery attribution
+
+A new Raft leadership term requires [explicit authority clock recovery](../guides/control-plane-clock-and-lease-model.md#explicit-authority-recovery).
+As in the [multihost harness](../scripts/uat-multihost-raft), record the
+blocked reason, term, administrative `control-plane-reestablish-authority-clock`
+operation and confirmation of serving clock health. Count this intervention
+even when scripted. Start a separate convergence measurement at confirmation.
+Keep the time spent fenced in the end-to-end availability result. If leadership
+changes during the storage-only trial, repeat it under stable leadership.
+
+1. **Quiet recovery.** Stop and drain all foreground S3 traffic, including
+   health probes, reads and retries. For autonomous discovery trials, do this
+   before injecting the fault so earlier reads cannot queue the repair.
+   Capture outstanding obligations immediately before and after each quiet
+   interval using diagnostics that cannot enqueue or advance recovery.
+   Include affected shards, pending commands, repair and backfill work,
+   cleanup obligations and actual PG placement. An empty queue alone cannot
+   establish that missing work was discovered. Measure the outage and return
+   separately, letting only ordinary discovery and workers run in each.
+2. **Validation reads.** After the closing snapshot, resume reads through
+   each serving frontend and capture the same evidence again. A successful
+   [GET can schedule shard repair](../crates/storage/src/cluster/shard_maintenance.rs).
+   Report read-assisted recovery separately. If progress starts after reads
+   resume and its cause is unclear, leave attribution unresolved. Resume
+   writes and check independent PG progress after the read-only phase.
+3. **Operator assistance.** Preserve the result and last blocker before any
+   manual transfer, rejoin or forced cleanup. Record each intervention in
+   the same history and measure subsequent progress separately. Distinguish
+   safe fencing from a recoverable PG that fails to resume within budget.
+   Track each known gap with an owner.
+
+### Exit gate
+
+Declare the intended fault boundary and its evidence before each run. Only
+count a scenario as exercised when the trace confirms fault activation at
+that boundary. Retain the affected in-flight attempt IDs and intervals for
+traffic runs, or evidence of silence for quiet trials. Verify actual metadata
+and payload placement for affected and control keys. Record observed recovery
+transitions, including epochs, acting sets and any stalled state.
+
+For a lost PUT reply, show that the frontend received the specific attempt,
+exited while it was in flight and the client never received a complete
+reply. For loss after publication, also require durable evidence that
+publication preceded the exit. Keep
+that evidence outside the history checker. A missed or unverified boundary
+is **unexercised** even if the history is legal. A confirmed fault followed
+by stalled recovery is an exercised case with a recorded recovery gap.
+
+Publish a repeatable baseline by scenario, including manual, unresolved and
+unexercised cases. Retain histories, logs, topology, fault timing and replay
+instructions. A passing rerun cannot erase an earlier failure. The checker
+can ship while recovery gaps remain open.
+
+## 4. Deterministic publication and recovery pilot
+
+Start once the checker and real-process baseline are usable. The
+[publication model](../crates/storage/src/cluster/request_ops/publication_model.rs)
+already drives real publisher attempts. The [control-plane lifecycle
+model](../crates/storage/src/control_plane/tests/model_checking.rs) treats
+installation and convergence as atomic events. Explore what can happen
+between those events.
+
+First reconcile the [older all-replica rule](../guides/storage-cluster-invariants.md#invariants)
+with the [metadata publication contract](../guides/metadata-command-stream.md)
+and [Direct PUT implementation](../crates/storage/src/cluster/payload_operations.rs).
+For replicated Direct PUT, confirmed witness and primary publication can
+return success while the exact pending command owns trailing convergence.
+Keep the stricter payload and cross-PG dependency requirements explicit.
+Record each internal invariant's owner, durable evidence, failure assumptions
+and corresponding test in the multihost invariant register.
+
+### First schedule
+
+1. Commit a known value. Overwrite it through frontend A. Confirm the witness
+   and primary, fail the trailing replica apply, and observe success.
+2. Lose frontend A. Delay heartbeat delivery, expire the failed replica's
+   lease and advance the epoch. Have frontend B read and attempt another
+   overwrite while recovery and placement reconciliation compete.
+3. Return the replica, deliver delayed observations and run normal recovery
+   and reclaim. Vary the order. Include a control with a lost client response
+   in place of confirmed success.
+
+Check every client observation. Also check exact command identity after
+publication, rejection of unsafe transfer or stale mutation, retention of
+reachable payloads and cleanup routes, and progress on an independent PG.
+After healing, schedule production maintenance fairly for a stated number
+of rounds. Require the implementation to discover its own work. Preserve
+the [pending transfer and proof-gap cases](../crates/storage/src/control_plane/tests/transitions.rs)
+as controls where safe transfer can be blocked.
+
+### Implementation and expansion gate
+
+- Use the existing single-authority state machine, three storage nodes,
+  two frontend handles, two PGs and real SQLite and shard files. Add a
+  fourth storage node for spare placement and for isolation checks where
+  the control PG must exclude the failed node. Verify actual placement
+  before asserting that a PG is unaffected. Drive real production
+  decisions through existing scheduling hooks and node-client boundaries.
+  Identify which observations are storage-level and replay representative
+  cases through signed HTTP before claiming S3 coverage.
+- Control delivery, reply loss, restart, clock advancement and maintenance
+  steps explicitly. Distinguish a durable effect with a lost reply from a
+  request never sent. Record any uncontrolled scheduling. Thread-local
+  [clock overrides](../crates/storage/src/clock.rs) do not control all
+  [recovery threads](../crates/storage/src/cluster/runtime_map.rs) or Raft.
+- Use the [bounded explorer](../crates/storage/src/bounded_explorer.rs) for
+  small exhaustive schedules and `proptest` for longer generated traces.
+  Require evidence that each intended boundary was reached. Save the actual
+  events and seed, shrink by re-executing schedules, and replay from fresh
+  state. A seed alone cannot reproduce a real process race.
+
+**Exit gate.** Reproduce historical faults using deliberate test mutations,
+including dropped cleanup responsibility and stale route acceptance. Show
+that the corrected paths pass the same schedules. Measure replay stability,
+coverage of fault combinations and cost per run before expanding to multiple
+Raft authorities, independent clocks, broader transport faults or simulated
+disk effects. Avoid a second implementation of the server.
+
+## Further coverage and execution
+
+- Extend the client model to conditionals, versioning and delete markers,
+  then multipart completion, COPY and bucket drains. Check dependencies
+  across keys explicitly. Give LIST separate ordering, continuation,
+  visibility and quiescent pagination checks based on AWS evidence.
+  Do not assume a single snapshot across keys or pages.
+- In parallel, extend the [named crash matrix](multihost-followup-plan.md#53-named-crash-boundary-matrix)
+  around shard persistence, publication, transfer and reclaim. Check capacity
+  exhaustion and recovery headroom under [DUR-5](../guides/durable-storage.md#dur-5-capacity-exhaustion-safety-and-recovery-liveness).
+  Keep SQLite reopen, process death and power loss as distinct experiments.
+- Run the offline corpus and small deterministic regressions per change.
+  Put longer generated histories and process faults in scheduled runs once
+  their cost is known. Feed independent-host evidence into the existing
+  [release gates](multihost-followup-plan.md#phase-6-multihost-release-gates).
+  Record exact commands, bounds, results and remaining gaps at each milestone.

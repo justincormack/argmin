@@ -866,11 +866,17 @@ explicit and authenticated; they must not become autonomous safety overrides.
 
 ## Phase 5: Independent Correctness Evidence
 
+The [distributed correctness testing plan](distributed-correctness-testing-plan.md)
+owns independent execution of the history checker, real-process workloads
+and simulation pilot. Start with the checker in 5.2 while production recovery
+work continues. The scope below describes the longer-term release evidence.
+
 ### 5.1 Deterministic Distributed Simulator
 
 Build a test-only virtual scheduler around existing authority, node-client,
-clock, and store boundaries. Start with three authorities, three storage nodes,
-two frontends, and two PGs. Generate shrinkable schedules containing:
+clock, and store boundaries. Validate a single-authority pilot before expanding
+to three authorities, three storage nodes, two frontends, and two PGs. Add a
+spare for replacement cases. Generate shrinkable schedules containing:
 
 - message drop, duplicate, reorder, delay, asymmetric partition, and reconnect;
 - independent wall and monotonic clocks;
@@ -885,9 +891,11 @@ every failing seed as a regression corpus entry.
 
 ### 5.2 Black-Box S3 History Checker
 
-Record invocation, response, request identity, key/version, route epoch, node,
-and durable command identity for concurrent PUT, GET, HEAD, DELETE, COPY,
-conditionals, multipart, versioning, bucket deletion, and listing.
+Record invocation, response, request identity and key/version for concurrent
+PUT, GET, HEAD, DELETE, COPY, conditionals, multipart, versioning, bucket
+deletion, and listing.
+Correlate route epoch, node and durable command identity separately for
+diagnosis where available. The checker must work without those internals.
 
 Check per-key histories against a small model. LIST checks the AWS-compatible
 contract actually established by differential tests: ordering, continuation,
@@ -1031,8 +1039,8 @@ progress contract.
 1. Complete Phase 0 and the physical-shard fence in Phase 1.
 2. Close DeleteBucket/background convergence and add storage RPC pressure
    metrics while current soaks continue.
-3. Build the deterministic simulator and history recorder incrementally around
-   those active protocols.
+3. Use the independent history checker on real processes and then on focused
+   deterministic schedules. The checker can start in parallel with items 1–2.
 4. Implement automatic unavailable-node placement reconciliation using the
    existing transfer and backfill primitives.
 5. Implement committed topology, membership authorization, and permanent node
