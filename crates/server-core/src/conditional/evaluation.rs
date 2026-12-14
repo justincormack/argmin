@@ -4,7 +4,7 @@
 //! Evaluation evidence, not an HTTP status or an authorization grant. Only the
 //! coordinator's checked object paths can attach a request execution and subject.
 
-use super::{ReadCondition, WriteCondition};
+use super::{ReadCondition, ReadRejection, WriteCondition, WriteRejection};
 use crate::error::ServerError;
 use s3_types::VersionId;
 use std::sync::Arc;
@@ -39,16 +39,27 @@ pub(crate) struct EvaluationSubject<'a> {
 }
 
 #[derive(Debug)]
-enum Predicate {
-    Read(ReadCondition),
-    Write(WriteCondition),
+enum EvaluatedPredicate {
+    Read {
+        condition: ReadCondition,
+        rejection: ReadRejection,
+        etag: String,
+        last_modified: u64,
+    },
+    Write {
+        condition: WriteCondition,
+        rejection: WriteRejection,
+        existing_etag: Option<String>,
+    },
 }
 
+/// A view of a checked evaluation. Only the evaluation itself carries the
+/// subject and execution identity needed to authorize a response.
 #[derive(Debug)]
-enum Outcome {
+pub enum ConditionalOutcome<'a> {
     PreconditionFailed(&'static str),
-    MissingWriteSubject,
-    NotModified { etag: String, last_modified: u64 },
+    MissingWriteSubject { bucket: &'a str, key: &'a str },
+    NotModified { etag: &'a str, last_modified: u64 },
 }
 
 /// An immutable result of actually evaluating a condition against the captured
@@ -56,20 +67,27 @@ enum Outcome {
 /// or execution-identity extractor exists.
 #[derive(Debug)]
 pub struct ConditionalEvaluation {
-    predicate: Predicate,
-    outcome: Outcome,
+    predicate: EvaluatedPredicate,
     execution: ConditionalExecution,
     bucket: BucketName,
     key: ObjectKey,
     version: Option<VersionId>,
-    observed_etag: Option<String>,
-    observed_last_modified: Option<u64>,
 }
 
 impl ConditionalEvaluation {
+    fn failed(subject: EvaluationSubject<'_>, predicate: EvaluatedPredicate) -> ServerError {
+        ServerError::EvaluatedCondition(Box::new(Self {
+            predicate,
+            execution: subject.execution.clone(),
+            bucket: subject.bucket.clone(),
+            key: subject.key.clone(),
+            version: subject.version,
+        }))
+    }
+
     #[must_use]
     pub fn matches_execution(&self, execution: &ConditionalExecution) -> bool {
-        Arc::ptr_eq(&self.execution.0, &execution.0)
+        self.execution.same_execution(execution)
     }
     #[must_use]
     pub fn matches_subject(&self, bucket: &str, key: &str, version: Option<VersionId>) -> bool {
@@ -77,50 +95,67 @@ impl ConditionalEvaluation {
     }
     #[must_use]
     pub fn matches_read(&self, condition: &ReadCondition) -> bool {
-        matches!(&self.predicate, Predicate::Read(evaluated) if evaluated == condition)
+        matches!(&self.predicate, EvaluatedPredicate::Read { condition: evaluated, .. } if evaluated == condition)
     }
     #[must_use]
     pub fn matches_write(&self, condition: &WriteCondition) -> bool {
-        matches!(&self.predicate, Predicate::Write(evaluated) if evaluated == condition)
+        matches!(&self.predicate, EvaluatedPredicate::Write { condition: evaluated, .. } if evaluated == condition)
     }
     #[must_use]
-    pub fn precondition_name(&self) -> Option<&'static str> {
-        match self.outcome {
-            Outcome::PreconditionFailed(name) => Some(name),
-            Outcome::NotModified { .. } | Outcome::MissingWriteSubject => None,
-        }
-    }
-    #[must_use]
-    pub fn not_modified(&self) -> Option<(&str, u64)> {
-        match &self.outcome {
-            Outcome::NotModified {
+    pub fn outcome(&self) -> ConditionalOutcome<'_> {
+        match &self.predicate {
+            EvaluatedPredicate::Read {
+                rejection: ReadRejection::PreconditionFailed(name),
+                ..
+            }
+            | EvaluatedPredicate::Write {
+                rejection: WriteRejection::PreconditionFailed(name),
+                ..
+            } => ConditionalOutcome::PreconditionFailed(name),
+            EvaluatedPredicate::Read {
+                rejection: ReadRejection::NotModified,
                 etag,
                 last_modified,
-            } => Some((etag, *last_modified)),
-            Outcome::PreconditionFailed(_) | Outcome::MissingWriteSubject => None,
+                ..
+            } => ConditionalOutcome::NotModified {
+                etag,
+                last_modified: *last_modified,
+            },
+            EvaluatedPredicate::Write {
+                rejection: WriteRejection::MissingSubject,
+                ..
+            } => ConditionalOutcome::MissingWriteSubject {
+                bucket: self.bucket.as_str(),
+                key: self.key.as_str(),
+            },
         }
-    }
-    #[must_use]
-    pub fn missing_write_subject(&self) -> Option<(&str, &str)> {
-        matches!(self.outcome, Outcome::MissingWriteSubject)
-            .then_some((self.bucket.as_str(), self.key.as_str()))
     }
     #[must_use]
     pub fn observed_etag(&self) -> Option<&str> {
-        self.observed_etag.as_deref()
+        match &self.predicate {
+            EvaluatedPredicate::Read { etag, .. } => Some(etag),
+            EvaluatedPredicate::Write { existing_etag, .. } => existing_etag.as_deref(),
+        }
     }
     #[must_use]
     pub fn observed_last_modified(&self) -> Option<u64> {
-        self.observed_last_modified
+        match self.predicate {
+            EvaluatedPredicate::Read { last_modified, .. } => Some(last_modified),
+            EvaluatedPredicate::Write { .. } => None,
+        }
     }
 }
 
 impl std::fmt::Display for ConditionalEvaluation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.outcome {
-            Outcome::PreconditionFailed(name) => write!(f, "evaluated {name} failed"),
-            Outcome::MissingWriteSubject => f.write_str("evaluated If-Match subject was absent"),
-            Outcome::NotModified { .. } => f.write_str("evaluated read validator was unchanged"),
+        match self.outcome() {
+            ConditionalOutcome::PreconditionFailed(name) => write!(f, "evaluated {name} failed"),
+            ConditionalOutcome::MissingWriteSubject { .. } => {
+                f.write_str("evaluated If-Match subject was absent")
+            }
+            ConditionalOutcome::NotModified { .. } => {
+                f.write_str("evaluated read validator was unchanged")
+            }
         }
     }
 }
@@ -131,31 +166,25 @@ pub(crate) fn check_read_for_execution(
     last_modified: u64,
     subject: Option<EvaluationSubject<'_>>,
 ) -> Result<(), ServerError> {
-    super::check_read_conditions(condition, etag, last_modified).map_err(|error| {
-        let Some(subject) = subject else {
-            return error;
-        };
-        let outcome = match error {
-            ServerError::PreconditionFailed { condition } => Outcome::PreconditionFailed(condition),
-            ServerError::NotModified {
-                etag,
-                last_modified,
-            } => Outcome::NotModified {
-                etag,
+    super::evaluate_read(condition, etag, last_modified).map_err(|rejection| match subject {
+        Some(subject) => ConditionalEvaluation::failed(
+            subject,
+            EvaluatedPredicate::Read {
+                condition: condition.clone(),
+                rejection,
+                etag: etag.to_string(),
                 last_modified,
             },
-            other => return other,
-        };
-        ServerError::EvaluatedCondition(Box::new(ConditionalEvaluation {
-            predicate: Predicate::Read(condition.clone()),
-            outcome,
-            execution: subject.execution.clone(),
-            bucket: subject.bucket.clone(),
-            key: subject.key.clone(),
-            version: subject.version,
-            observed_etag: Some(etag.to_string()),
-            observed_last_modified: Some(last_modified),
-        }))
+        ),
+        None => match rejection {
+            ReadRejection::PreconditionFailed(condition) => {
+                ServerError::PreconditionFailed { condition }
+            }
+            ReadRejection::NotModified => ServerError::NotModified {
+                etag: etag.to_string(),
+                last_modified,
+            },
+        },
     })
 }
 
@@ -164,31 +193,22 @@ pub(crate) fn check_write_for_execution(
     existing_etag: Option<&str>,
     subject: Option<EvaluationSubject<'_>>,
 ) -> Result<(), ServerError> {
-    super::check_write_conditions(condition, existing_etag).map_err(|error| {
-        let Some(subject) = subject else {
-            return error;
-        };
-        let outcome = match error {
-            ServerError::PreconditionFailed {
-                condition: failed_header,
-            } => {
-                if matches!(condition, WriteCondition::IfMatch(_)) && existing_etag.is_none() {
-                    Outcome::MissingWriteSubject
-                } else {
-                    Outcome::PreconditionFailed(failed_header)
-                }
+    super::evaluate_write(condition, existing_etag).map_err(|rejection| match subject {
+        Some(subject) => ConditionalEvaluation::failed(
+            subject,
+            EvaluatedPredicate::Write {
+                condition: condition.clone(),
+                rejection,
+                existing_etag: existing_etag.map(str::to_string),
+            },
+        ),
+        None => match rejection {
+            WriteRejection::PreconditionFailed(condition) => {
+                ServerError::PreconditionFailed { condition }
             }
-            other => return other,
-        };
-        ServerError::EvaluatedCondition(Box::new(ConditionalEvaluation {
-            predicate: Predicate::Write(condition.clone()),
-            outcome,
-            execution: subject.execution.clone(),
-            bucket: subject.bucket.clone(),
-            key: subject.key.clone(),
-            version: subject.version,
-            observed_etag: existing_etag.map(str::to_string),
-            observed_last_modified: None,
-        }))
+            WriteRejection::MissingSubject => ServerError::PreconditionFailed {
+                condition: "If-Match",
+            },
+        },
     })
 }

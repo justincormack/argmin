@@ -13,7 +13,7 @@ use super::response::{S3Response, WireResponseIds};
 use super::router::{ObjectMethod, StreamingPut};
 use super::{HttpFrontend, S3Request, ServiceRequest};
 use crate::error::ServerError;
-use server_core::error::ExecutionCause;
+use server_core::conditional::{ConditionalExecution, WriteCondition};
 
 mod buffered;
 mod execution;
@@ -46,12 +46,14 @@ enum Profile {
 #[derive(Debug)]
 enum ConditionalRequest {
     Read {
+        execution: ConditionalExecution,
         bucket: String,
         key: String,
         version: Option<s3_types::VersionId>,
         condition: server_core::conditional::ReadCondition,
     },
     Write {
+        execution: ConditionalExecution,
         bucket: String,
         key: String,
         condition: server_core::conditional::WriteCondition,
@@ -66,7 +68,6 @@ pub(super) struct Contract {
     context: ResponseTraceMeta,
     profile: Profile,
     resource: String,
-    conditional_execution: server_core::conditional::ConditionalExecution,
     conditional_request: Option<ConditionalRequest>,
     first_read: std::sync::Mutex<ReadStart>,
     _http_admission: Option<super::HttpRequestAdmission>,
@@ -148,6 +149,37 @@ impl From<ServerError> for DispatchFailure {
     }
 }
 
+struct SelectedPut {
+    contract: Arc<Contract>,
+    condition: Result<WriteCondition, super::conditional::UnsupportedWriteCondition>,
+}
+
+impl SelectedPut {
+    fn new(
+        request: &ServiceRequest,
+        bucket: &storage::BucketName,
+        key: &str,
+        body: BodyMode,
+    ) -> Self {
+        let condition = super::conditional::parse_write_condition(request.request());
+        let predicate = match &condition {
+            Ok(condition) if !condition.is_empty() => Some(ConditionalRequest::Write {
+                execution: ConditionalExecution::new(),
+                bucket: bucket.to_string(),
+                key: key.to_owned(),
+                condition: condition.clone(),
+            }),
+            _ => None,
+        };
+        let conditional = !matches!(condition, Ok(WriteCondition::None));
+        let contract = Contract::object(request, Profile::Put { conditional, body }, predicate);
+        Self {
+            contract,
+            condition,
+        }
+    }
+}
+
 impl Contract {
     fn protocol(context: &ResponseTraceMeta) -> Arc<Self> {
         Self::protocol_context("", None, context)
@@ -161,30 +193,11 @@ impl Contract {
             context: context.clone(),
             profile: Profile::Protocol,
             resource: resource.to_string(),
-            conditional_execution: server_core::conditional::ConditionalExecution::new(),
             conditional_request: None,
             first_read: std::sync::Mutex::new(ReadStart::Unprimed),
             _http_admission: admission,
         })
     }
-    fn put(
-        request: &ServiceRequest,
-        bucket: &storage::BucketName,
-        key: &str,
-        body: BodyMode,
-    ) -> Arc<Self> {
-        let req = request.request();
-        let conditional = req.header("if-match").is_some() || req.header("if-none-match").is_some();
-        let predicate = super::write_condition_from_headers(req)
-            .ok()
-            .map(|condition| ConditionalRequest::Write {
-                bucket: bucket.to_string(),
-                key: key.to_owned(),
-                condition,
-            });
-        Self::object(request, Profile::Put { conditional, body }, predicate)
-    }
-
     fn object(
         request: &ServiceRequest,
         profile: Profile,
@@ -194,7 +207,6 @@ impl Contract {
             context: request.context().clone(),
             profile,
             resource: request.request().path().to_string(),
-            conditional_execution: server_core::conditional::ConditionalExecution::new(),
             conditional_request,
             first_read: std::sync::Mutex::new(ReadStart::Unprimed),
             _http_admission: request.request().http_admission.clone(),
@@ -226,33 +238,61 @@ impl Contract {
         }
     }
 
+    fn conditional_execution(&self) -> Option<ConditionalExecution> {
+        self.conditional_request
+            .as_ref()
+            .map(|request| match request {
+                ConditionalRequest::Read { execution, .. }
+                | ConditionalRequest::Write { execution, .. } => execution.clone(),
+            })
+    }
+
     fn matches_evaluation(
         &self,
         evaluation: &server_core::conditional::ConditionalEvaluation,
     ) -> bool {
-        evaluation.matches_execution(&self.conditional_execution)
-            && match self.conditional_request.as_ref() {
-                Some(ConditionalRequest::Read {
-                    bucket,
-                    key,
-                    version,
-                    condition,
-                }) => {
-                    evaluation.matches_subject(bucket, key, *version)
-                        && evaluation.matches_read(condition)
-                }
-                Some(ConditionalRequest::Write {
-                    bucket,
-                    key,
-                    condition,
-                }) => {
-                    evaluation.matches_subject(bucket, key, None)
-                        && evaluation.matches_write(condition)
-                }
-                None => false,
+        match &self.conditional_request {
+            Some(ConditionalRequest::Read {
+                execution,
+                bucket,
+                key,
+                version,
+                condition,
+            }) => {
+                evaluation.matches_execution(execution)
+                    && evaluation.matches_subject(bucket, key, *version)
+                    && evaluation.matches_read(condition)
             }
+            Some(ConditionalRequest::Write {
+                execution,
+                bucket,
+                key,
+                condition,
+            }) => {
+                evaluation.matches_execution(execution)
+                    && evaluation.matches_subject(bucket, key, None)
+                    && evaluation.matches_write(condition)
+            }
+            None => false,
+        }
     }
 
+    fn supports_object_stage(&self, stage: Stage) -> bool {
+        match (self.profile, stage) {
+            (Profile::Protocol, _) => false,
+            (profile, Stage::RequestBody) => matches!(
+                profile,
+                Profile::Put {
+                    body: BodyMode::Streaming,
+                    ..
+                }
+            ),
+            (profile, Stage::OutgoingPreflight) => matches!(profile, Profile::Get { .. }),
+            _ => true,
+        }
+    }
+
+    // Only sources that still use the generic mapper pass through this table.
     fn permits(&self, stage: Stage, error: &ServerError) -> bool {
         use ServerError as E;
         if self.profile == Profile::Protocol {
@@ -276,66 +316,15 @@ impl Contract {
                 _ => false,
             };
         }
-        if stage == Stage::RequestBody
-            && !matches!(
-                self.profile,
-                Profile::Put {
-                    body: BodyMode::Streaming,
-                    ..
-                }
-            )
-        {
-            return false;
-        }
-        if stage == Stage::OutgoingPreflight && !matches!(self.profile, Profile::Get { .. }) {
+        if !self.supports_object_stage(stage) {
             return false;
         }
         match error {
-            E::Execution(failure) => match failure.cause() {
-                ExecutionCause::ConditionalConflict => {
-                    stage == Stage::Execution
-                        && matches!(
-                            self.profile,
-                            Profile::Put {
-                                conditional: true,
-                                ..
-                            }
-                        )
-                        && failure.publication_knowledge()
-                            == storage::PutPublicationKnowledge::PublicationExcluded
-                        && match self.conditional_request.as_ref() {
-                            Some(ConditionalRequest::Write {
-                                bucket,
-                                key,
-                                condition,
-                            }) => failure.matches_write_execution(
-                                &self.conditional_execution,
-                                bucket,
-                                key,
-                                condition,
-                            ),
-                            _ => false,
-                        }
-                }
-                ExecutionCause::Pressure => matches!(
-                    stage,
-                    Stage::Admission
-                        | Stage::Execution
-                        | Stage::RequestBody
-                        | Stage::OutgoingPreflight
-                ),
-                ExecutionCause::OutcomeUnconfirmed
-                | ExecutionCause::RecoveryPending
-                | ExecutionCause::InternalFailure => true,
-            },
             // Legacy cause-sensitive construction is never authority on these
             // migrated execution paths. A condition header cannot grant it.
             E::ConditionalRequestConflict { .. } | E::OperationAborted => false,
             E::SlowDown => self.profile == Profile::Protocol && stage == Stage::Admission,
             E::PreconditionFailed { .. } | E::NotModified { .. } => false,
-            E::EvaluatedCondition(evaluation) => {
-                stage == Stage::Execution && self.matches_evaluation(evaluation)
-            }
             E::ObjectNotFound { .. }
             | E::VersionNotFound { .. }
             | E::DeleteMarkerHit { .. }
@@ -674,19 +663,19 @@ pub(super) fn abort_response(
 /// ```
 pub struct StreamingPutRequest {
     selected: StreamingPut,
-    contract: Arc<Contract>,
+    put: SelectedPut,
 }
 
 impl StreamingPutRequest {
     #[must_use]
     pub fn new(selected: StreamingPut) -> Self {
-        let contract = Contract::put(
+        let put = SelectedPut::new(
             selected.request(),
             selected.bucket(),
             selected.key(),
             BodyMode::Streaming,
         );
-        Self { selected, contract }
+        Self { selected, put }
     }
 
     pub(super) fn request(&self) -> &S3Request {
@@ -694,7 +683,7 @@ impl StreamingPutRequest {
     }
 
     pub(super) fn contract(&self) -> &Arc<Contract> {
-        &self.contract
+        &self.put.contract
     }
 
     pub(super) fn prepare(

@@ -19,6 +19,7 @@ use s3_types::{
     bucket_location_constraint, BucketObjectLockConfig, BucketVersioningState, CanonicalUserId,
     LegalHoldStatus, ObjectLockState, ObjectRetention, VersionId,
 };
+use server_core::conditional::ConditionalOutcome;
 use server_core::sse::{SseCustomerResponseHeaders, SSE_CUSTOMER_ALGORITHM};
 use server_core::system_metadata::SystemMetadata;
 use storage::{EffectiveBucketEncryptionConfig, ManagedEncryptionAlgorithm, UploadId};
@@ -421,11 +422,11 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
                 .to_string()
         }
         ServerError::NotModified { .. } => "not modified".to_string(),
-        ServerError::EvaluatedCondition(evaluation) => if evaluation.missing_write_subject().is_some() {
-            "The specified key does not exist.".to_string()
-        } else if evaluation.precondition_name().is_some() {
-            "At least one of the pre-conditions you specified did not hold".to_string()
-        } else { "not modified".to_string() },
+        ServerError::EvaluatedCondition(evaluation) => match evaluation.outcome() {
+            ConditionalOutcome::MissingWriteSubject { .. } => "The specified key does not exist.".to_string(),
+            ConditionalOutcome::PreconditionFailed(_) => "At least one of the pre-conditions you specified did not hold".to_string(),
+            ConditionalOutcome::NotModified { .. } => "not modified".to_string(),
+        },
         ServerError::SlowDown => "Please reduce your request rate.".to_string(),
         ServerError::BadDigest => "bad digest".to_string(),
         ServerError::ContentMd5Mismatch => {
@@ -1473,25 +1474,23 @@ impl S3Response {
                 let body = xml::precondition_failed_error_xml(condition, request_id, host_id);
                 Self::new(412).chunked_xml_body(body)
             }
-            ServerError::EvaluatedCondition(evaluation) => {
-                if let Some((bucket, key)) = evaluation.missing_write_subject() {
-                    Self::error_with_ids(
-                        &ServerError::ObjectNotFound {
-                            bucket: bucket.to_string(),
-                            key: key.to_string(),
-                        },
-                        resource,
-                        wire_ids,
-                    )
-                } else if let Some(condition) = evaluation.precondition_name() {
+            ServerError::EvaluatedCondition(evaluation) => match evaluation.outcome() {
+                ConditionalOutcome::MissingWriteSubject { bucket, key } => Self::error_with_ids(
+                    &ServerError::ObjectNotFound {
+                        bucket: bucket.to_string(),
+                        key: key.to_string(),
+                    },
+                    resource,
+                    wire_ids,
+                ),
+                ConditionalOutcome::PreconditionFailed(condition) => {
                     Self::precondition_failed_with_ids(condition, wire_ids)
-                } else {
-                    let (etag, last_modified) = evaluation
-                        .not_modified()
-                        .expect("checked conditional outcome");
-                    Self::not_modified(etag, last_modified)
                 }
-            }
+                ConditionalOutcome::NotModified {
+                    etag,
+                    last_modified,
+                } => Self::not_modified(etag, last_modified),
+            },
             ServerError::ConditionalRequestConflict { key, condition } => {
                 let body = xml::conditional_request_conflict_error_xml(
                     key, condition, request_id, host_id,

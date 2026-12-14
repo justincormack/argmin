@@ -4589,6 +4589,59 @@ mod tests {
     }
 
     #[test]
+    fn put_policy_and_execution_share_normalized_conditions_in_both_body_modes() {
+        for name in ["if-match", "if-none-match"] {
+            for streaming in [false, true] {
+                let tmp = test_util::tempdir();
+                let fe = setup_frontend(tmp.path());
+                create_sigv4_test_bucket(&fe.coordinator, "mybucket", false);
+                let (expected, value) = if name == "if-match" {
+                    let seed = signed_v4_put_req(b"original", vec![]);
+                    let ctx = fe.prepare_streaming_put(seed, false).unwrap();
+                    let response = fe.put_single_segment_object(&ctx, b"original", &[]).unwrap();
+                    let etag = find_header(&response, "etag").unwrap();
+                    (etag.trim_matches('"').to_owned(), format!("  {etag}  "))
+                } else {
+                    ("*".to_owned(), "  *  ".to_owned())
+                };
+                let policy = serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Deny",
+                        "Principal": "*",
+                        "Action": "s3:PutObject",
+                        "Resource": "arn:aws:s3:::mybucket/*",
+                        "Condition": {"StringNotEquals": {(format!("s3:{name}")): expected}}
+                    }]
+                }).to_string();
+                fe.coordinator.put_bucket_policy(&crate::coordinator::PutBucketPolicyRequest {
+                    bucket: crate::coordinator::BucketRequest::new(
+                        test_bucket_name("mybucket"),
+                        crate::coordinator::test_helpers::requester(TEST_SIGV4_ACCESS_KEY),
+                        None,
+                    ),
+                    config: &policy,
+                    confirm_remove_self_bucket_access: false,
+                }).unwrap();
+
+                let put = |headers| {
+                    let body = b"replacement";
+                    let request = signed_v4_put_req(body, headers);
+                    if streaming {
+                        fe.prepare_streaming_put(request, false)
+                            .and_then(|ctx| fe.put_single_segment_object(&ctx, body, &[]))
+                            .map_or_else(|error| error.http_status(), |response| response.status_code)
+                    } else {
+                        fe.handle_s3_request(request).status_code()
+                    }
+                };
+                assert_eq!(put(vec![]), 403, "missing {name}, streaming={streaming}");
+                assert_eq!(put(vec![(name.to_owned(), value)]), 200, "{name}, streaming={streaming}");
+            }
+        }
+    }
+
+    #[test]
     fn start_streaming_put_session_uses_prepare_authorization_result() {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());

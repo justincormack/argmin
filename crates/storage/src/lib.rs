@@ -2324,6 +2324,19 @@ pub mod test_support {
         DirectPutFailure::for_test(kind)
     }
 
+    /// Detached failures with the same positive mutation evidence as a racing PUT.
+    /// Neither failure carries the execution identity of the writer.
+    #[must_use]
+    pub fn observed_put_mutation_failures() -> (DirectPutFailure, StreamUploadFailure) {
+        let mutation = || ObjectPgActionError::ObservedPutMutationConflict {
+            work_exhausted: true,
+        };
+        (
+            DirectPutFailure::from_object_pg_action(mutation()),
+            StreamUploadFailure::from_object_pg_action(mutation()),
+        )
+    }
+
     /// Construct an opaque multipart-management failure from its logical outcome.
     #[must_use]
     pub fn multipart_management_failure_for_kind(

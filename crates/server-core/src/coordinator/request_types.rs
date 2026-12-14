@@ -985,18 +985,6 @@ impl<'a> ObjectRequest<'a> {
             })
     }
 
-    pub(super) fn check_write_conditions(
-        &self,
-        condition: &WriteCondition,
-        existing_etag: Option<&str>,
-    ) -> Result<(), ServerError> {
-        crate::conditional::check_write_for_execution(
-            condition,
-            existing_etag,
-            self.evaluation_subject(None),
-        )
-    }
-
     pub fn bucket(&self) -> &BucketRequest<'a> {
         &self.bucket
     }

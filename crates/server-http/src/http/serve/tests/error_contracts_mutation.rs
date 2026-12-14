@@ -4,6 +4,7 @@
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_put_observed_mutation_and_excluded_publication_is_409_only_for_actual_conditional_profile(
 ) {
+    use server_core::error::{ExecutionCause, UnconditionalCause};
     use storage::test_support::PutWorkflowTestPoint as Point;
     for streaming in [false, true] {
         for conditional in [false, true] {
@@ -47,7 +48,7 @@ async fn scoped_put_observed_mutation_and_excluded_publication_is_409_only_for_a
                 }),
             );
             let (observed_tx, observed_rx) = std::sync::mpsc::channel();
-            let _observer = crate::http::contracts::testing::observe_host(&host, move |event| {
+            let observer = crate::http::contracts::testing::observe_host(&host, move |event| {
                 let facts = {
                     let source = event
                         .source
@@ -66,7 +67,9 @@ async fn scoped_put_observed_mutation_and_excluded_publication_is_409_only_for_a
                             .map(|(key, condition)| (key.to_string(), condition.to_string())),
                     )
                 };
-                let _ = observed_tx.send((event, facts));
+                let conflict = (event.identity == "ConditionalConflict")
+                    .then(|| event.source.upgrade().unwrap());
+                let _ = observed_tx.send((event, facts, conflict));
             });
             let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
             let path = "/contract-bucket/key";
@@ -121,7 +124,7 @@ async fn scoped_put_observed_mutation_and_excluded_publication_is_409_only_for_a
             assert_eq!(frontend.handle_s3_request(winner).status_code, 200);
             drop(release);
             let response = worker.await.unwrap();
-            let (event, (cause, storage_cause, publication, subject)) = observed_rx
+            let (event, (cause, storage_cause, publication, subject), conflict) = observed_rx
                 .try_recv()
                 .expect("actual observed mutation maps once");
             assert_eq!(
@@ -144,10 +147,10 @@ async fn scoped_put_observed_mutation_and_excluded_publication_is_409_only_for_a
                 storage::PutPublicationKnowledge::PublicationExcluded
             );
             if conditional {
-                assert_eq!(
-                    cause,
-                    server_core::error::ExecutionCause::ConditionalConflict
-                );
+                let ExecutionCause::ConditionalConflict(proof) = cause else {
+                    panic!("conditional mutation lost its conflict proof");
+                };
+                assert_eq!(proof.subject(), ("key", "If-None-Match"));
                 assert_eq!(event.identity, "ConditionalConflict");
                 assert_eq!(
                     subject,
@@ -157,17 +160,29 @@ async fn scoped_put_observed_mutation_and_excluded_publication_is_409_only_for_a
                 let request_id = response.assert_xml_headers(&host, None);
                 assert_eq!(response.body, format!("<Error><Code>ConditionalRequestConflict</Code><Message>The conditional request cannot succeed due to a conflicting operation against this resource.</Message><Key>key</Key><Condition>If-None-Match</Condition><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"));
             } else {
-                assert_eq!(cause, server_core::error::ExecutionCause::Pressure);
+                assert_eq!(cause, ExecutionCause::Common(UnconditionalCause::Pressure));
                 assert_eq!(event.identity, "ExecutionPressure");
                 assert_eq!(subject, None);
                 assert_contract_retry_pressure_wire(response, &host);
             }
-            assert!(
-                event.source.upgrade().is_none(),
-                "observer must not retain original source after delivery"
-            );
             drop(before);
             drop(after);
+            if let Some(conflict) = conflict {
+                // The same conditional PUT now fails against the committed
+                // winner. Replaying its predecessor's 409 must fail closed.
+                observer.use_production_policy();
+                observer.replace_next_execution_source(conflict);
+                let next = contract_buffered_put(path, b"later writer", true);
+                let replay = contract_collect_buffered_put(frontend.handle_s3_request(next)).await;
+                assert_contract_opaque_invariant(&replay, &host);
+                let (rejected, _, _) = observed_rx.try_recv().unwrap();
+                assert_eq!(rejected.identity, "InvariantInternal");
+                assert!(std::sync::Weak::ptr_eq(&rejected.source, &event.source));
+            }
+            assert!(
+                event.source.upgrade().is_none(),
+                "the original failure must be released after delivery and replay"
+            );
             assert_eq!(
                 snapshots.load(Ordering::SeqCst),
                 if streaming { 2 } else { 3 }

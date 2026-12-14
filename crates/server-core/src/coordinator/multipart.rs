@@ -193,7 +193,7 @@ fn composite_checksum_value_from_complete_parts(
 }
 
 impl Coordinator {
-    pub(super) fn map_stream_upload_failure(error: storage::StreamUploadFailure) -> ServerError {
+    pub(crate) fn map_stream_upload_failure(error: storage::StreamUploadFailure) -> ServerError {
         let diagnostic_label = error.diagnostic_cause_label();
         let _ = observability::event(
             TRACE_TARGET,
@@ -205,11 +205,7 @@ impl Coordinator {
             | storage::StreamUploadFailureKind::ResourceExhausted
             | storage::StreamUploadFailureKind::MetadataCommandContention
             | storage::StreamUploadFailureKind::RetryableConvergence => {
-                ServerError::put_stream_failure(
-                    "",
-                    &crate::conditional::WriteCondition::None,
-                    error,
-                )
+                ServerError::unconditional_stream_failure(error)
             }
             storage::StreamUploadFailureKind::NoSuchUpload => {
                 let Some(upload_id) = error.no_such_upload_id() else {

@@ -1,6 +1,6 @@
 # S3 Operation Error Matching Plan
 
-> **Active · 2026-12-13** · [Roadmap](README.md#active-plan-inventory)
+> **Active · 2026-12-14** · [Roadmap](README.md#active-plan-inventory)
 >
 > **Decision** — Enforce error contracts through Rust types, ownership, module
 > privacy and exhaustive matches. Use wire tests and selected AWS observations
@@ -113,11 +113,31 @@ result and test the bytes a client receives.
   UploadPartCopy names `x-amz-copy-source`. CopyObject returns `InvalidRequest`
   without echoing the version. Both copy errors omit the XML declaration
   and retain the redacted `invalid_version_id` cause alongside the wire code.
-- [ ] Use separate conditional and unconditional result types where the legal
-  outcomes differ. Bind evaluation and conflict evidence to the actual execution,
-  subject and predicate. Preserve real parsing, comparison and storage decisions.
-  Two values of the same Rust type alone cannot establish that they belong to
-  the same request.
+- [x] Ordinary buffered and streaming PUT parse the write condition once at
+  selection. Only a supported, nonempty predicate receives an execution ID.
+  Both paths defer unsupported conditions until their original validation step.
+  [Bucket policy tests](../crates/server-http/src/http/tests.rs) exercise
+  authorization and execution with the same normalized If-Match and
+  If-None-Match values in both modes.
+  [Wire tests](../crates/server-http/src/http/serve/tests/error_contracts_write_conditions.rs)
+  cover precedence, missing If-Match subjects and false preconditions.
+- [x] [Read and write evaluators](../crates/server-core/src/conditional/evaluation.rs)
+  have distinct rejection types. The scoped mapper consumes the evaluated
+  304, 404 or 412 with its payload in one match. It verifies the original
+  execution, subject, version and predicate before rendering.
+- [x] [Ordinary PUT conflict evidence](../crates/server-core/src/error/execution.rs)
+  is created inside the direct commit and stream finalization wrappers.
+  Each obtains the target from the [storage authority](../crates/storage/src/cluster/operation_routes.rs),
+  checks the predicate in the snapshot callback and classifies only that
+  call's failure. A detached failure cannot acquire a conditional execution.
+  A scoped 409 requires publication exclusion, observed mutation and the
+  original conditional execution. Optimistic invalidation alone remains an
+  internal failure even with a valid conditional execution.
+  [Mutation tests](../crates/server-http/src/http/serve/tests/error_contracts_mutation.rs)
+  cover direct and durable writes and replay against a later request for the
+  same key and condition. The mapper checks execution identity at runtime.
+  Generic validation errors, including the 501 adapter, still use the
+  permission table above.
 - [ ] Trace lock-wait expiry and retry exhaustion through `admission.rs` and
   `session.rs` in `crates/storage/src/storage_node_server/` to the final caller.
   Remote paths can collapse pressure into
@@ -310,7 +330,7 @@ covering the production entry points.
 
 | Source consumer group | Owner/profile/channel | Runtime evidence |
 | --- | --- | --- |
-| `route_buffered`, `buffered::Selected`, `Contract::put`, dispatcher receipt, buffered `handle`/`put`/`get` | Actual effective PutObject/GetObject selection; checked Authentication/Admission/Validation/Execution; ordinary XML or checked empty 304 | `error_contracts{,_conditions,_write_conditions,_cors,_admission,_pressure,_mutation,_mutation_retry,_publication,_recovery,_shard_failures}.rs` |
+| `route_buffered`, `buffered::Selected`, `SelectedPut`, dispatcher receipt, buffered `handle`/`put`/`get` | Actual effective PutObject/GetObject selection; checked Authentication/Admission/Validation/Execution; ordinary XML or checked empty 304 | `error_contracts{,_conditions,_write_conditions,_cors,_admission,_pressure,_mutation,_mutation_retry,_publication,_recovery,_shard_failures}.rs` |
 | `route_streaming`, `StreamingPutRequest` and `serve` ordinary PUT preparation/session/append/finalize helpers | Selected ordinary PUT streaming body mode; preparation's checked Authentication/Admission/Validation consumers, RequestBody, Execution or actual Worker failure; ordinary XML | `error_contracts_{preparation,request_workers,stream_pressure,write_conditions,recovery,shard_failures}.rs` |
 | `validate_read_encryption_headers` and `get_validation_failed` | GET validation retains duplicate or unsupported header evidence. Standard InvalidArgument XML includes the declaration. | `error_contracts.rs` and the managed encryption request header cases in `object_crud.rs`, `object_attributes.rs` and `multipart.rs` |
 | `mapped`/`execution` and source selectors | Private checked authority, retained cause/publication/evaluation; ordinary XML/empty 304, legacy compatibility separately bounded | contract tests plus the producer cases above; existing conditional/region/chunk AWS oracles remain compatibility evidence only |

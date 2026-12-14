@@ -240,6 +240,12 @@ impl std::fmt::Debug for DirectPutWriteScope<'_, '_> {
 }
 
 impl DirectPutWriteScope<'_, '_> {
+    /// Logical object fixed by the storage route for this commit.
+    #[must_use]
+    pub fn target(&self) -> (&BucketName, &ObjectKey) {
+        (&self.route.bucket, &self.route.key)
+    }
+
     fn finish<T, E>(self, result: Result<T, E>) -> BucketWriteSnapshotAction<T, E> {
         match self
             .custody
@@ -686,6 +692,12 @@ impl AuthorizedStreamPutSegment<'_, '_> {
 }
 
 impl AuthorizedStreamPutFinalization<'_, '_> {
+    /// Logical object fixed by the storage route for this commit.
+    #[must_use]
+    pub fn target(&self) -> (&BucketName, &ObjectKey) {
+        (&self.route.bucket, &self.route.key)
+    }
+
     #[must_use]
     pub fn encryption(&self) -> &ObjectEncryption {
         &self.session.encryption

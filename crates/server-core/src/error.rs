@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Unified error type for the server crate.
+use crate::conditional::ConditionalOutcome;
 use s3_types::VersionId;
 use storage::{
     BucketListingFailure, BucketSnapshotLoadFailure, BucketWriteDrainFailure, DirectPutFailure,
@@ -11,7 +12,11 @@ use storage::{
 };
 
 mod execution;
-pub use execution::{ExecutionCause, ExecutionFailure, LegacyExecutionDisposition};
+pub(crate) use execution::{commit_direct_put, finalize_stream_put};
+pub use execution::{
+    ConditionalConflict, ExecutionCause, ExecutionFailure, LegacyExecutionDisposition,
+    UnconditionalCause,
+};
 
 /// The offending header is the complete diagnostic. A caller cannot change
 /// the XML format by attaching a multipart context to a GET failure.
@@ -567,35 +572,6 @@ impl ServerError {
         }
     }
 
-    pub(crate) fn with_write_execution(
-        mut self,
-        execution: Option<&crate::conditional::ConditionalExecution>,
-        bucket: &storage::BucketName,
-        key: &storage::ObjectKey,
-        condition: &crate::conditional::WriteCondition,
-    ) -> Self {
-        if let (Some(execution), Self::Execution(failure)) = (execution, &mut self) {
-            failure.bind_write_execution(execution, bucket, key, condition);
-        }
-        self
-    }
-
-    pub(crate) fn put_direct_failure(
-        key: &str,
-        condition: &crate::conditional::WriteCondition,
-        error: storage::DirectPutFailure,
-    ) -> Self {
-        Self::Execution(ExecutionFailure::direct_put(key, condition, error))
-    }
-
-    pub(crate) fn put_stream_failure(
-        key: &str,
-        condition: &crate::conditional::WriteCondition,
-        error: storage::StreamUploadFailure,
-    ) -> Self {
-        Self::Execution(ExecutionFailure::stream_put(key, condition, error))
-    }
-
     pub const UNSUPPORTED_CHECKSUM_ALGORITHM_MESSAGE: &'static str = "Checksum algorithm provided is unsupported. Please try again with any of the valid types: [CRC32, CRC32C, CRC64NVME, MD5, SHA1, SHA256, SHA512, XXHASH128, XXHASH3, XXHASH64]";
 
     pub fn unsupported_checksum_algorithm() -> Self {
@@ -762,15 +738,11 @@ impl ServerError {
             }
             Self::Auth(_) => "AccessDenied",
             Self::PreconditionFailed { .. } => "PreconditionFailed",
-            Self::EvaluatedCondition(evaluation) => {
-                if evaluation.missing_write_subject().is_some() {
-                    "NoSuchKey"
-                } else if evaluation.precondition_name().is_some() {
-                    "PreconditionFailed"
-                } else {
-                    "NotModified"
-                }
-            }
+            Self::EvaluatedCondition(evaluation) => match evaluation.outcome() {
+                ConditionalOutcome::MissingWriteSubject { .. } => "NoSuchKey",
+                ConditionalOutcome::PreconditionFailed(_) => "PreconditionFailed",
+                ConditionalOutcome::NotModified { .. } => "NotModified",
+            },
             Self::ConditionalRequestConflict { .. } => "ConditionalRequestConflict",
             Self::NotModified { .. } => "NotModified",
             Self::InvalidRequest { .. } | Self::InvalidRequestHostId { .. } => "InvalidRequest",
@@ -1029,15 +1001,11 @@ impl ServerError {
             Self::PreconditionFailed { .. } | Self::UploadPartCopyPreconditionFailed { .. } => 412,
             Self::ConditionalRequestConflict { .. } => 409,
             Self::NotModified { .. } => 304,
-            Self::EvaluatedCondition(evaluation) => {
-                if evaluation.missing_write_subject().is_some() {
-                    404
-                } else if evaluation.precondition_name().is_some() {
-                    412
-                } else {
-                    304
-                }
-            }
+            Self::EvaluatedCondition(evaluation) => match evaluation.outcome() {
+                ConditionalOutcome::MissingWriteSubject { .. } => 404,
+                ConditionalOutcome::PreconditionFailed(_) => 412,
+                ConditionalOutcome::NotModified { .. } => 304,
+            },
             Self::SlowDown => 503,
             _ => 500,
         }

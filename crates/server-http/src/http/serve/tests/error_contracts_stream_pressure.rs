@@ -3,6 +3,7 @@
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_stream_put_unrelated_retry_work_remains_503_for_both_conditional_profiles() {
+    use server_core::error::{ExecutionCause, UnconditionalCause};
     for conditional in [false, true] {
         let tmp = test_util::tempdir();
         let mut frontend = setup_frontend(tmp.path());
@@ -69,7 +70,7 @@ async fn scoped_stream_put_unrelated_retry_work_remains_503_for_both_conditional
         assert_eq!(event.stage, "Execution");
         assert_eq!(event.identity, "ExecutionPressure");
         assert_eq!(event.channel, "OrdinaryXml");
-        assert_eq!(cause, server_core::error::ExecutionCause::Pressure);
+        assert_eq!(cause, ExecutionCause::Common(UnconditionalCause::Pressure));
         assert_eq!(
             storage_cause,
             storage::StorageExecutionCause::Pressure(

@@ -8,6 +8,7 @@ use super::test_topology::*;
 use super::*;
 use crate::conditional::{DeleteCondition, SpecificEtag, WriteCondition};
 use crate::coordinator::bucket_handles::{BucketHandleLoader, BucketHandleRequest};
+use crate::error::{ExecutionCause, UnconditionalCause};
 use crate::sse::SSE_CUSTOMER_ALGORITHM;
 use proptest::prelude::*;
 use proptest::test_runner::Config as ProptestConfig;
@@ -11704,60 +11705,30 @@ fn direct_put_failure_kinds_map_exhaustively_to_s3_outcomes() {
 }
 
 #[test]
-fn snapshot_reinspection_label_does_not_prove_conditional_mutation() {
-    let key = "conditional-key";
-    for condition in [
-        WriteCondition::IfMatch(SpecificEtag::new("\"etag\"".to_string()).unwrap()),
-        WriteCondition::IfNoneMatchStar,
+fn detached_put_mutations_cannot_supply_conditional_conflict_evidence() {
+    let (direct, stream) = storage::test_support::observed_put_mutation_failures();
+    for error in [
+        Coordinator::map_direct_put_failure(direct),
+        Coordinator::map_stream_upload_failure(stream),
     ] {
-        let direct = Coordinator::map_put_object_direct_failure(
-            key,
-            &condition,
-            storage::test_support::direct_put_failure_for_kind(
-                storage::DirectPutFailureKind::SnapshotReinspectionConflict,
-            ),
-        );
-        let stream = Coordinator::map_put_object_stream_failure(
-            key,
-            &condition,
-            storage::test_support::stream_upload_failure_for_kind(
-                storage::StreamUploadFailureKind::SnapshotReinspectionConflict,
-            ),
-        );
-        let expected_condition = match condition {
-            WriteCondition::IfMatch(_) => "If-Match",
-            WriteCondition::IfNoneMatchStar => "If-None-Match",
-            WriteCondition::None => unreachable!(),
+        let ServerError::Execution(failure) = error else {
+            panic!("missing execution evidence: {error:?}");
         };
-        for error in [direct, stream] {
-            let ServerError::Execution(failure) = error else {
-                panic!("missing execution evidence: {error:?}")
-            };
-            assert_eq!(
-                failure.cause(),
-                crate::error::ExecutionCause::InternalFailure
-            );
-            assert_eq!(
-                failure.storage_cause(),
-                storage::StorageExecutionCause::OptimisticInvalidation
-            );
-            assert_eq!(
-                failure.publication_knowledge(),
-                storage::PutPublicationKnowledge::PublicationExcluded
-            );
-            assert_eq!(
-                failure.conditional_subject(),
-                Some((key, expected_condition))
-            );
-            assert_eq!(
-                failure.diagnostic_cause_label(),
-                "snapshot_reinspection_conflict"
-            );
-            assert_eq!(
-                failure.legacy_disposition(),
-                crate::error::LegacyExecutionDisposition::ConditionalConflict
-            );
-        }
+        assert_eq!(
+            failure.storage_cause(),
+            storage::StorageExecutionCause::ObservedObjectMutation {
+                work_exhausted: true
+            }
+        );
+        assert_eq!(
+            failure.publication_knowledge(),
+            storage::PutPublicationKnowledge::PublicationExcluded
+        );
+        assert_eq!(failure.conditional_subject(), None);
+        assert_eq!(
+            failure.cause(),
+            ExecutionCause::Common(UnconditionalCause::Pressure)
+        );
     }
 }
 
@@ -12155,7 +12126,10 @@ fn assert_pressure_evidence(error: &ServerError, label: &str) {
     let ServerError::Execution(failure) = error else {
         panic!("missing retained execution evidence: {error:?}")
     };
-    assert_eq!(failure.cause(), crate::error::ExecutionCause::Pressure);
+    assert_eq!(
+        failure.cause(),
+        ExecutionCause::Common(UnconditionalCause::Pressure)
+    );
     assert!(
         matches!(
             failure.storage_cause(),
@@ -12182,7 +12156,7 @@ fn assert_unclassified_busy_evidence(error: &ServerError, label: &str) {
     };
     assert_eq!(
         failure.cause(),
-        crate::error::ExecutionCause::InternalFailure
+        ExecutionCause::Common(UnconditionalCause::InternalFailure)
     );
     assert_eq!(
         failure.storage_cause(),
@@ -12207,7 +12181,7 @@ fn assert_optimistic_busy_evidence(error: &ServerError, label: &str) {
     };
     assert_eq!(
         failure.cause(),
-        crate::error::ExecutionCause::InternalFailure
+        ExecutionCause::Common(UnconditionalCause::InternalFailure)
     );
     assert_eq!(
         failure.storage_cause(),
@@ -12232,7 +12206,7 @@ fn assert_snapshot_invalidation_evidence(error: &ServerError) {
     };
     assert_eq!(
         failure.cause(),
-        crate::error::ExecutionCause::InternalFailure
+        ExecutionCause::Common(UnconditionalCause::InternalFailure)
     );
     assert_eq!(
         failure.storage_cause(),
@@ -12258,7 +12232,7 @@ fn assert_internal_evidence(error: &ServerError, label: &str) {
         ServerError::Execution(failure) => {
             assert_eq!(
                 failure.cause(),
-                crate::error::ExecutionCause::InternalFailure
+                ExecutionCause::Common(UnconditionalCause::InternalFailure)
             );
             assert_eq!(
                 failure.legacy_disposition(),

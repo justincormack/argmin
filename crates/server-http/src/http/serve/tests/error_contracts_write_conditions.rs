@@ -160,3 +160,50 @@ async fn scoped_put_evaluated_conditions_preserve_412_and_missing_if_match_404_i
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_put_unsupported_condition_preserves_validation_order() {
+    const HOST: &str = "contract-invalid-write-condition";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = "/contract-bucket/key";
+    let payload = b"must stay unpublished";
+    for streaming in [false, true] {
+        for incomplete_encryption in [false, true] {
+            let mut headers = vec![("if-match", "*")];
+            if incomplete_encryption {
+                headers.push(("x-amz-server-side-encryption-customer-algorithm", "AES256"));
+            }
+            let response = if streaming {
+                let signed = sign_headers("PUT", path, &addr, payload, &headers);
+                let extras: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+                let request = format!(
+                    "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\n\
+                     x-amz-content-sha256: {}\r\n{extras}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    signed.authorization, signed.amz_date, signed.amz_content_sha256, payload.len()
+                );
+                ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, payload))
+            } else {
+                let request = contract_buffered_put_headers(path, payload, &headers);
+                contract_collect_buffered_put(frontend.handle_s3_request(request)).await
+            };
+            let id = response.assert_xml_headers(HOST, None);
+            if incomplete_encryption {
+                assert_eq!(response.status, 400, "{}", response.body);
+                assert!(response.body.contains("must provide an appropriate secret key."));
+            } else {
+                assert_eq!(response.status, 501, "{}", response.body);
+                assert_eq!(response.body, format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
+                     <Message>A header you provided implies functionality that is not implemented</Message>\
+                     <Resource>{path}</Resource><RequestId>{id}</RequestId></Error>"
+                ));
+            }
+        }
+    }
+    let read = send_raw_http_request(&addr, &contract_signed_get(&addr, &[]), b"");
+    assert_eq!(ContractWireResponse::from_wire(&read).status, 404);
+}

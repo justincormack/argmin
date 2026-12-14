@@ -2449,6 +2449,7 @@ impl HttpFrontend {
                     directive.policy_condition_value(),
                     acl.policy_condition_value(),
                     destination_managed_encryption,
+                    PutObjectConditionalHeaders::legacy(req),
                 );
                 let result = self.coordinator.copy_object_on_admitted_route(
                     storage_route_admission,
@@ -3345,6 +3346,7 @@ impl HttpFrontend {
                     None,
                     acl.policy_condition_value(),
                     sse_s3.then_some(ManagedEncryptionAlgorithm::Aes256),
+                    PutObjectConditionalHeaders::legacy(req),
                 )
                 .with_object_creation_operation(false);
 
@@ -6226,6 +6228,7 @@ fn put_object_policy_context_from_request<'a>(
     metadata_directive: Option<&'a str>,
     canned_acl: Option<&'a str>,
     managed_encryption: Option<ManagedEncryptionAlgorithm>,
+    conditions: PutObjectConditionalHeaders<'a>,
 ) -> crate::coordinator::PutObjectPolicyContext<'a> {
     put_object_policy_context_from_request_fields(PutObjectPolicyContextFields {
         tags,
@@ -6242,10 +6245,7 @@ fn put_object_policy_context_from_request<'a>(
             grant_write_acp: req.header("x-amz-grant-write-acp"),
             grant_full_control: req.header("x-amz-grant-full-control"),
         },
-        conditions: PutObjectConditionalHeaders {
-            if_match: req.header("if-match").map(if_match_header_entity_tag_value),
-            if_none_match: req.header("if-none-match"),
-        },
+        conditions,
     })
 }
 
@@ -6269,6 +6269,22 @@ struct PutObjectGrantHeaders<'a> {
 struct PutObjectConditionalHeaders<'a> {
     if_match: Option<&'a str>,
     if_none_match: Option<&'a str>,
+}
+
+impl<'a> PutObjectConditionalHeaders<'a> {
+    fn for_put(condition: &'a crate::conditional::WriteCondition) -> Self {
+        Self {
+            if_match: condition.if_match_policy_value(),
+            if_none_match: condition.if_none_match_policy_value(),
+        }
+    }
+
+    fn legacy(req: &'a S3Request) -> Self {
+        Self {
+            if_match: req.header("if-match").map(if_match_header_entity_tag_value),
+            if_none_match: req.header("if-none-match"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

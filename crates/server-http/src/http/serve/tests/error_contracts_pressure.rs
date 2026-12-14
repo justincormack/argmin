@@ -64,6 +64,7 @@ fn assert_contract_retry_pressure_wire(mut response: ContractWireResponse, host:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_buffered_put_actual_observation_retry_budget_is_503_with_and_without_condition() {
+    use server_core::error::{ExecutionCause, UnconditionalCause};
     for conditional in [false, true] {
         let tmp = test_util::tempdir();
         let mut frontend = setup_frontend(tmp.path());
@@ -109,7 +110,7 @@ async fn scoped_buffered_put_actual_observation_retry_budget_is_503_with_and_wit
             };
             assert_eq!(
                 failure.cause(),
-                server_core::error::ExecutionCause::Pressure
+                ExecutionCause::Common(UnconditionalCause::Pressure)
             );
             assert_eq!(
                 failure.storage_cause(),

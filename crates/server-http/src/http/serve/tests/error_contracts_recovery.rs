@@ -3,6 +3,7 @@
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_put_uncertain_and_recovery_owned_work_keeps_exact_command_and_resources() {
+    use server_core::error::{ExecutionCause, UnconditionalCause};
     use storage::test_support::{self as support, PutWorkflowTestPoint as P};
     for streaming in [false, true] {
         for conditional in [false, true] {
@@ -125,9 +126,9 @@ async fn scoped_put_uncertain_and_recovery_owned_work_keeps_exact_command_and_re
                 assert_eq!(
                     cause,
                     if unconfirmed {
-                        server_core::error::ExecutionCause::OutcomeUnconfirmed
+                        ExecutionCause::Common(UnconditionalCause::OutcomeUnconfirmed)
                     } else {
-                        server_core::error::ExecutionCause::RecoveryPending
+                        ExecutionCause::Common(UnconditionalCause::RecoveryPending)
                     }
                 );
                 released.await.unwrap();

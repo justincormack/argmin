@@ -9,7 +9,13 @@ pub(super) fn prepare(
     put: StreamingPutRequest,
     uses_aws_chunked_transport: bool,
 ) -> Result<StreamingPutContext, Failure> {
-    let StreamingPutRequest { selected, contract } = put;
+    let StreamingPutRequest {
+        selected,
+        put: SelectedPut {
+            contract,
+            condition,
+        },
+    } = put;
     let req = selected.request().request();
     let bucket = selected.bucket();
     let auth = (|| {
@@ -52,7 +58,7 @@ pub(super) fn prepare(
         validate_write_request_header_section_size(&headers)?;
         let (metadata_blob, mut system_metadata) = parse_put_object_request_metadata(headers.iter().copied())?;
         if uses_aws_chunked_transport { system_metadata.strip_aws_chunked_content_encoding()?; }
-        let cond = write_condition_from_headers(req)?;
+        let cond = condition.map_err(ServerError::from)?;
         let acl_grants = parse_acl_grants_headers(req)?;
         if req.header("x-amz-acl").is_some() && acl_grants.is_some() {
             return Err(ServerError::InvalidArgument { reason: "x-amz-acl cannot be combined with x-amz-grant-* headers".to_string() });
@@ -79,27 +85,15 @@ pub(super) fn prepare(
         response_headers,
         sse_customer,
     ) = validated;
-    let policy_context =
-        put_object_policy_context_from_request_fields(PutObjectPolicyContextFields {
-            tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-            copy_source: None,
-            metadata_directive: None,
-            canned_acl: parse_put_object_acl(req.header("x-amz-acl")).policy_condition_value(),
-            website_redirect_location: req.header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
-            managed_encryption,
-            sse_customer_algorithm: sse_customer.as_ref().map(SseCustomerRequest::algorithm),
-            grants: PutObjectGrantHeaders {
-                grant_read: req.header("x-amz-grant-read"),
-                grant_write: req.header("x-amz-grant-write"),
-                grant_read_acp: req.header("x-amz-grant-read-acp"),
-                grant_write_acp: req.header("x-amz-grant-write-acp"),
-                grant_full_control: req.header("x-amz-grant-full-control"),
-            },
-            conditions: PutObjectConditionalHeaders {
-                if_match: req.header("if-match").map(if_match_header_entity_tag_value),
-                if_none_match: req.header("if-none-match"),
-            },
-        });
+    let policy_context = put_object_policy_context_from_request(
+        req,
+        inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
+        None,
+        None,
+        acl.policy_condition_value(),
+        managed_encryption,
+        PutObjectConditionalHeaders::for_put(&cond),
+    );
     let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
         sse_customer.as_ref(),
         managed_encryption,
@@ -127,7 +121,7 @@ pub(super) fn prepare(
                     requester,
                     expected_bucket_owner(req),
                 )
-                .with_conditional_execution(Some(contract.conditional_execution.clone())),
+                .with_conditional_execution(contract.conditional_execution()),
                 acl,
                 policy_context,
                 object_lock,

@@ -27,55 +27,40 @@ pub fn read_condition_from_headers(req: &S3Request) -> ReadCondition {
     }
 }
 
-/// Extract write conditions from an S3 request's headers.
-///
-/// AWS S3 only supports `If-Match: <etag>` and `If-None-Match: *` on writes.
-/// `If-Match: *` and `If-None-Match: <etag>` return 501 `NotImplemented`.
-pub fn write_condition_from_headers(req: &S3Request) -> Result<WriteCondition, ServerError> {
-    let if_match = req.header("if-match");
-    let if_none_match = req.header("if-none-match");
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UnsupportedWriteCondition;
 
-    // Reject unsupported forms first.
-    if let Some(val) = if_match {
-        if val.trim() == "*" {
-            return Err(ServerError::NotImplemented {
-                feature: "A header you provided implies functionality that is not implemented"
-                    .to_string(),
-            });
-        }
-    }
-    if let Some(val) = if_none_match {
-        if val.trim() != "*" {
-            return Err(ServerError::NotImplemented {
-                feature: "A header you provided implies functionality that is not implemented"
-                    .to_string(),
-            });
-        }
-    }
-
-    // S3 does not support both If-Match and If-None-Match on the same write.
-    if if_match.is_some() && if_none_match.is_some() {
-        return Err(ServerError::NotImplemented {
+impl From<UnsupportedWriteCondition> for ServerError {
+    fn from(_: UnsupportedWriteCondition) -> Self {
+        Self::NotImplemented {
             feature: "A header you provided implies functionality that is not implemented"
-                .to_string(),
-        });
-    }
-
-    if let Some(val) = if_match {
-        // Wildcard already rejected above, so this cannot fail.
-        let etag = SpecificEtag::new(val.to_string()).expect("wildcard already rejected");
-        if etag.as_str() == "*" {
-            return Err(ServerError::NotImplemented {
-                feature: "A header you provided implies functionality that is not implemented"
-                    .to_string(),
-            });
+                .to_owned(),
         }
-        return Ok(WriteCondition::IfMatch(etag));
     }
-    if if_none_match.is_some() {
-        return Ok(WriteCondition::IfNoneMatchStar);
+}
+
+/// Parse once at PUT selection. The dispatcher defers any rejection until
+/// earlier authentication, admission and metadata checks have completed.
+pub(super) fn parse_write_condition(
+    req: &S3Request,
+) -> Result<WriteCondition, UnsupportedWriteCondition> {
+    match (req.header("if-match"), req.header("if-none-match")) {
+        (None, None) => Ok(WriteCondition::None),
+        (None, Some(value)) if value.trim() == "*" => Ok(WriteCondition::IfNoneMatchStar),
+        (Some(value), None) => {
+            let etag =
+                SpecificEtag::new(value.to_string()).map_err(|_| UnsupportedWriteCondition)?;
+            if etag.as_str() == "*" {
+                return Err(UnsupportedWriteCondition);
+            }
+            Ok(WriteCondition::IfMatch(etag))
+        }
+        _ => Err(UnsupportedWriteCondition),
     }
-    Ok(WriteCondition::None)
+}
+
+pub fn write_condition_from_headers(req: &S3Request) -> Result<WriteCondition, ServerError> {
+    parse_write_condition(req).map_err(Into::into)
 }
 
 /// Extract delete conditions from an S3 request's headers.

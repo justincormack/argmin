@@ -262,35 +262,109 @@ impl MappedFailure {
     }
 }
 
-fn select(authority: &Authority, source: &ServerError) -> Option<Identity> {
-    if !authority.contract.permits(authority.stage, source) {
+fn select_execution(
+    authority: &Authority,
+    failure: &server_core::error::ExecutionFailure,
+) -> Option<(Identity, ServerError)> {
+    use server_core::error::{ExecutionCause, UnconditionalCause};
+
+    let contract = &authority.contract;
+    if !contract.supports_object_stage(authority.stage) {
         return None;
     }
-    Some(match source {
-        ServerError::Execution(failure) => match failure.cause() {
-            ExecutionCause::Pressure => Identity::ExecutionPressure,
-            ExecutionCause::ConditionalConflict => Identity::ConditionalConflict,
-            ExecutionCause::OutcomeUnconfirmed
-            | ExecutionCause::RecoveryPending
-            | ExecutionCause::InternalFailure => Identity::ExecutionInternal,
-        },
+    Some(match failure.cause() {
+        ExecutionCause::Common(UnconditionalCause::Pressure) => {
+            if !matches!(
+                authority.stage,
+                Stage::Admission | Stage::Execution | Stage::RequestBody | Stage::OutgoingPreflight
+            ) {
+                return None;
+            }
+            (Identity::ExecutionPressure, ServerError::SlowDown)
+        }
+        ExecutionCause::ConditionalConflict(proof) => {
+            let Some(ConditionalRequest::Write {
+                execution,
+                bucket,
+                key,
+                condition,
+            }) = &contract.conditional_request
+            else {
+                return None;
+            };
+            if authority.stage != Stage::Execution
+                || !proof.matches_execution(execution, bucket, key, condition)
+            {
+                return None;
+            }
+            let (key, condition) = proof.subject();
+            (
+                Identity::ConditionalConflict,
+                ServerError::ConditionalRequestConflict {
+                    key: key.to_owned(),
+                    condition,
+                },
+            )
+        }
+        ExecutionCause::Common(
+            UnconditionalCause::OutcomeUnconfirmed
+            | UnconditionalCause::RecoveryPending
+            | UnconditionalCause::InternalFailure,
+        ) => (
+            Identity::ExecutionInternal,
+            ServerError::InternalError {
+                reason: "execution failure (retained diagnostic source)".to_string(),
+            },
+        ),
+    })
+}
+
+fn select_response(authority: &Authority, source: &ServerError) -> Option<(Identity, S3Response)> {
+    use server_core::conditional::ConditionalOutcome;
+
+    let contract = &authority.contract;
+    let ids = &contract.context.wire_ids;
+    let xml = |error: &ServerError| S3Response::error_with_ids(error, &contract.resource, ids);
+    let identity = match source {
+        ServerError::Execution(failure) => {
+            let (identity, input) = select_execution(authority, failure)?;
+            return Some((identity, xml(&input)));
+        }
+        ServerError::EvaluatedCondition(evaluation) => {
+            if authority.stage != Stage::Execution || !contract.matches_evaluation(evaluation) {
+                return None;
+            }
+            return Some(match evaluation.outcome() {
+                ConditionalOutcome::NotModified {
+                    etag,
+                    last_modified,
+                } => (
+                    Identity::NotModified,
+                    S3Response::not_modified(etag, last_modified),
+                ),
+                ConditionalOutcome::PreconditionFailed(condition) => (
+                    Identity::PreconditionFailed,
+                    S3Response::precondition_failed_with_ids(condition, ids),
+                ),
+                ConditionalOutcome::MissingWriteSubject { bucket, key } => (
+                    Identity::WriteSubjectMissing,
+                    xml(&ServerError::ObjectNotFound {
+                        bucket: bucket.to_owned(),
+                        key: key.to_owned(),
+                    }),
+                ),
+            });
+        }
+        _ if !contract.permits(authority.stage, source) => return None,
         ServerError::WrongRegion { .. } => match authority.stage {
             Stage::Authentication => Identity::CredentialRegion,
             Stage::Admission => Identity::BucketRegion,
             _ => return None,
         },
         ServerError::Auth(error) => Identity::Auth(auth_identity(error)?),
-        ServerError::EvaluatedCondition(evaluation) => {
-            if evaluation.missing_write_subject().is_some() {
-                Identity::WriteSubjectMissing
-            } else if evaluation.precondition_name().is_some() {
-                Identity::PreconditionFailed
-            } else {
-                Identity::NotModified
-            }
-        }
         _ => Identity::Xml(xml_identity(source)?),
-    })
+    };
+    Some((identity, xml(source)))
 }
 
 /// Post-handoff failures have an abort channel, never a replacement document.
@@ -448,10 +522,12 @@ pub(super) fn get_validation_failed(
         }
         GetValidationError::VersionId(error) => (Identity::GetVersionId, error.into()),
     };
-    render_selected(
+    let response =
+        S3Response::error_with_ids(&source, &contract.resource, &contract.context.wire_ids);
+    finish_selected(
         &contract.authority(Stage::Validation),
         Arc::new(source),
-        identity,
+        (identity, response),
         policy_for(&contract.context.wire_ids),
         None,
         None,
@@ -465,79 +541,36 @@ fn render_with_policy(
     admission_failure: Option<super::AdmissionFailure>,
     request_worker: Option<Arc<tokio::task::JoinError>>,
 ) -> DispatchedResponse {
-    let identity = select(authority, &source)
-        .unwrap_or_else(|| invariant(authority, &source, policy, "disallowed_identity"));
-    render_selected(
+    let selected = select_response(authority, &source).unwrap_or_else(|| {
+        let identity = invariant(authority, &source, policy, "disallowed_identity");
+        let response = S3Response::error_with_ids(
+            &ServerError::InternalError {
+                reason: "disallowed stage-bound S3 error".to_string(),
+            },
+            &authority.contract.resource,
+            &authority.contract.context.wire_ids,
+        );
+        (identity, response)
+    });
+    finish_selected(
         authority,
         source,
-        identity,
+        selected,
         policy,
         admission_failure,
         request_worker,
     )
 }
 
-fn render_selected(
+fn finish_selected(
     authority: &Authority,
     source: Arc<ServerError>,
-    mut identity: Identity,
+    (mut identity, mut response): (Identity, S3Response),
     policy: InvariantPolicy,
     admission_failure: Option<super::AdmissionFailure>,
     request_worker: Option<Arc<tokio::task::JoinError>>,
 ) -> DispatchedResponse {
     let wire_ids = &authority.contract.context.wire_ids;
-    let mut response = match (identity, source.as_ref()) {
-        (
-            Identity::ExecutionPressure
-            | Identity::ConditionalConflict
-            | Identity::ExecutionInternal,
-            ServerError::Execution(failure),
-        ) => execution::render_scoped(failure, &authority.contract.resource, wire_ids),
-        (Identity::NotModified, ServerError::EvaluatedCondition(evaluation)) => {
-            let (etag, last_modified) = evaluation
-                .not_modified()
-                .expect("selected not-modified evaluation");
-            S3Response::not_modified(etag, last_modified)
-        }
-        (Identity::PreconditionFailed, ServerError::EvaluatedCondition(evaluation)) => {
-            S3Response::precondition_failed_with_ids(
-                evaluation
-                    .precondition_name()
-                    .expect("selected false precondition"),
-                wire_ids,
-            )
-        }
-        (Identity::WriteSubjectMissing, ServerError::EvaluatedCondition(evaluation)) => {
-            let (bucket, key) = evaluation
-                .missing_write_subject()
-                .expect("selected missing If-Match subject");
-            S3Response::error_with_ids(
-                &ServerError::ObjectNotFound {
-                    bucket: bucket.to_string(),
-                    key: key.to_string(),
-                },
-                &authority.contract.resource,
-                wire_ids,
-            )
-        }
-        (Identity::InvariantInternal, _) => S3Response::error_with_ids(
-            &ServerError::InternalError {
-                reason: "disallowed stage-bound S3 error".to_string(),
-            },
-            &authority.contract.resource,
-            wire_ids,
-        ),
-        (
-            Identity::Xml(_)
-            | Identity::GetEncryptionHeader
-            | Identity::GetVersionId
-            | Identity::Auth(_)
-            | Identity::CredentialRegion
-            | Identity::BucketRegion,
-            error,
-        ) => S3Response::error_with_ids(error, &authority.contract.resource, wire_ids),
-        _ => unreachable!("sealed identity and immutable source disagree"),
-    };
     // XML serialization has already completed. Do not introduce a fallible
     // read worker merely to obtain chunked framing for these known bytes.
     if identity != Identity::NotModified {

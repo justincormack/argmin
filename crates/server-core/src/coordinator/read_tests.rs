@@ -5,6 +5,7 @@ use super::payload::max_stored_segment_size;
 use super::test_helpers;
 use super::test_support::*;
 use super::*;
+use crate::error::{ExecutionCause, UnconditionalCause};
 use ec::EcConfig;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -871,7 +872,7 @@ fn buffered_put_post_publish_error_keeps_committed_shards() {
         matches!(
             err,
             ServerError::Execution(ref failure)
-                if failure.cause() == crate::error::ExecutionCause::InternalFailure
+                if failure.cause() == ExecutionCause::Common(UnconditionalCause::InternalFailure)
                     && failure.storage_cause() == storage::StorageExecutionCause::Unclassified
                     && failure.publication_knowledge() == storage::PutPublicationKnowledge::Unspecified
                     && failure.legacy_disposition() == crate::error::LegacyExecutionDisposition::InternalFailure

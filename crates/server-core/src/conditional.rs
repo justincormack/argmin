@@ -15,7 +15,7 @@ mod evaluation;
 pub(crate) use evaluation::{
     check_read_for_execution, check_write_for_execution, EvaluationSubject,
 };
-pub use evaluation::{ConditionalEvaluation, ConditionalExecution};
+pub use evaluation::{ConditionalEvaluation, ConditionalExecution, ConditionalOutcome};
 
 /// Conditions for read operations (GET, HEAD, Range GET).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -237,12 +237,24 @@ pub fn check_read_conditions(
     etag: &str,
     last_modified: u64,
 ) -> Result<(), ServerError> {
+    check_read_for_execution(cond, etag, last_modified, None)
+}
+
+#[derive(Debug)]
+enum ReadRejection {
+    PreconditionFailed(&'static str),
+    NotModified,
+}
+
+fn evaluate_read(
+    cond: &ReadCondition,
+    etag: &str,
+    last_modified: u64,
+) -> Result<(), ReadRejection> {
     // Step 1: If-Match — `*` always passes, otherwise 412 if no etag in list matches
     if let Some(ref required) = cond.if_match {
         if !required.matches_read(etag) {
-            return Err(ServerError::PreconditionFailed {
-                condition: "If-Match",
-            });
+            return Err(ReadRejection::PreconditionFailed("If-Match"));
         }
     }
 
@@ -251,9 +263,7 @@ pub fn check_read_conditions(
     if cond.if_match.is_none() {
         if let Some(since) = cond.if_unmodified_since {
             if last_modified / 1000 > since / 1000 {
-                return Err(ServerError::PreconditionFailed {
-                    condition: "If-Unmodified-Since",
-                });
+                return Err(ReadRejection::PreconditionFailed("If-Unmodified-Since"));
             }
         }
     }
@@ -261,10 +271,7 @@ pub fn check_read_conditions(
     // Step 3: If-None-Match — `*` always triggers 304, otherwise 304 if any etag matches
     if let Some(ref unwanted) = cond.if_none_match {
         if unwanted.matches_read(etag) {
-            return Err(ServerError::NotModified {
-                etag: etag.to_string(),
-                last_modified,
-            });
+            return Err(ReadRejection::NotModified);
         }
     }
 
@@ -276,10 +283,7 @@ pub fn check_read_conditions(
             if since <= storage::clock::current_time_millis()
                 && last_modified / 1000 <= since / 1000
             {
-                return Err(ServerError::NotModified {
-                    etag: etag.to_string(),
-                    last_modified,
-                });
+                return Err(ReadRejection::NotModified);
             }
         }
     }
@@ -299,31 +303,32 @@ pub fn check_write_conditions(
     cond: &WriteCondition,
     existing_etag: Option<&str>,
 ) -> Result<(), ServerError> {
-    match cond {
-        WriteCondition::None => Ok(()),
-        WriteCondition::IfNoneMatchStar => {
-            if existing_etag.is_some() {
-                Err(ServerError::PreconditionFailed {
-                    condition: "If-None-Match",
-                })
-            } else {
+    check_write_for_execution(cond, existing_etag, None)
+}
+
+#[derive(Debug)]
+enum WriteRejection {
+    PreconditionFailed(&'static str),
+    MissingSubject,
+}
+
+fn evaluate_write(
+    cond: &WriteCondition,
+    existing_etag: Option<&str>,
+) -> Result<(), WriteRejection> {
+    match (cond, existing_etag) {
+        (WriteCondition::None, _) | (WriteCondition::IfNoneMatchStar, None) => Ok(()),
+        (WriteCondition::IfNoneMatchStar, Some(_)) => {
+            Err(WriteRejection::PreconditionFailed("If-None-Match"))
+        }
+        (WriteCondition::IfMatch(_), None) => Err(WriteRejection::MissingSubject),
+        (WriteCondition::IfMatch(required), Some(actual)) => {
+            if etag_matches_one(required.as_str(), actual) {
                 Ok(())
+            } else {
+                Err(WriteRejection::PreconditionFailed("If-Match"))
             }
         }
-        WriteCondition::IfMatch(required_etag) => match existing_etag {
-            None => Err(ServerError::PreconditionFailed {
-                condition: "If-Match",
-            }),
-            Some(obj_etag) => {
-                if etag_matches_one(required_etag.as_str(), obj_etag) {
-                    Ok(())
-                } else {
-                    Err(ServerError::PreconditionFailed {
-                        condition: "If-Match",
-                    })
-                }
-            }
-        },
     }
 }
 

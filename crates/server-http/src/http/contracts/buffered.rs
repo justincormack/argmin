@@ -17,7 +17,7 @@ struct ReadParameters {
 enum Selected<'a> {
     Put {
         routed: &'a BufferedObject<'a>,
-        contract: Arc<Contract>,
+        selected: SelectedPut,
     },
     Get {
         routed: &'a BufferedObject<'a>,
@@ -32,7 +32,7 @@ impl<'a> Selected<'a> {
         match method {
             ObjectMethod::Put => Self::Put {
                 routed,
-                contract: Contract::put(request, bucket, key, BodyMode::Buffered),
+                selected: SelectedPut::new(request, bucket, key, BodyMode::Buffered),
             },
             ObjectMethod::Get => {
                 let req = request.request();
@@ -42,6 +42,7 @@ impl<'a> Selected<'a> {
                     parse_version_id(req).map(|version| ReadParameters { version, condition });
                 let predicate = match &read {
                     Ok(read) if conditional => Some(ConditionalRequest::Read {
+                        execution: ConditionalExecution::new(),
                         bucket: bucket.to_string(),
                         key: key.to_owned(),
                         version: read.version,
@@ -60,7 +61,8 @@ impl<'a> Selected<'a> {
 
     fn contract(&self) -> &Arc<Contract> {
         match self {
-            Self::Put { contract, .. } | Self::Get { contract, .. } => contract,
+            Self::Put { selected, .. } => &selected.contract,
+            Self::Get { contract, .. } => contract,
         }
     }
 
@@ -71,9 +73,10 @@ impl<'a> Selected<'a> {
         admission: &storage::StorageClusterRouteAdmission,
     ) -> DispatchedResponse {
         match self {
-            Self::Put { routed, contract } => {
-                finish(put(frontend, routed, auth, admission, &contract), contract)
-            }
+            Self::Put { routed, selected } => finish(
+                put(frontend, routed, auth, admission, &selected),
+                selected.contract,
+            ),
             Self::Get {
                 routed,
                 contract,
@@ -214,7 +217,7 @@ fn put(
     routed: &BufferedObject<'_>,
     auth: &AuthContext,
     admission: &storage::StorageClusterRouteAdmission,
-    contract: &Contract,
+    selected: &SelectedPut,
 ) -> Result<S3Response, DispatchFailure> {
     let (request, _, bucket, key) = routed.parts();
     let req = request.request();
@@ -243,7 +246,10 @@ fn put(
     let headers: Vec<_> = req.header_iter().collect();
     validate_write_request_header_section_size(&headers)?;
     let (metadata, system_metadata) = parse_put_object_request_metadata(headers.iter().copied())?;
-    let condition = write_condition_from_headers(req)?;
+    let condition = selected
+        .condition
+        .as_ref()
+        .map_err(|error| ServerError::from(*error))?;
     let requester = frontend.requester_from_auth(auth, req)?;
     let acl = parse_put_object_write_acl(req)?;
     let policy_context = put_object_policy_context_from_request(
@@ -253,9 +259,10 @@ fn put(
         None,
         acl.policy_condition_value(),
         managed,
+        PutObjectConditionalHeaders::for_put(condition),
     );
     let object = object_request(bucket, key, requester, expected_bucket_owner(req))?
-        .with_conditional_execution(Some(contract.conditional_execution.clone()));
+        .with_conditional_execution(selected.contract.conditional_execution());
     let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
         sse_customer.as_ref(),
         managed,
@@ -270,7 +277,7 @@ fn put(
                 metadata: &metadata,
                 system_metadata: &system_metadata,
                 tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                cond: &condition,
+                cond: condition,
                 acl,
                 policy_context,
                 object_lock,
@@ -340,11 +347,9 @@ fn get(
         requester,
         expected_bucket_owner(req),
     )?;
-    if !condition.is_empty() {
-        object.object = object
-            .object
-            .with_conditional_execution(Some(contract.conditional_execution.clone()));
-    }
+    object.object = object
+        .object
+        .with_conditional_execution(contract.conditional_execution());
     let mut response = if let Some(part) = req.query_param_lossy("partNumber") {
         if req.header("range").is_some() {
             return Err(ServerError::InvalidRequest {

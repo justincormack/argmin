@@ -13,59 +13,8 @@ use super::{
     AuthorizedWriteTags, Coordinator, FinalizeStreamPutRequest, ObjectRequest, PreparedStreamPut,
     PutObjectPolicyContext, PutObjectRequest, PutObjectResult, INTERNAL_SEGMENT_SIZE, TRACE_TARGET,
 };
-use crate::error::ServerError;
+use crate::error::{commit_direct_put, finalize_stream_put, ServerError};
 use crate::etag::format_etag;
-use crate::system_metadata::SystemMetadata;
-
-trait StreamPutFinalizationRoute {
-    fn finalize(
-        &self,
-        authorization: &AuthorizedStreamPutFinalization<'_, '_>,
-        total_size: u64,
-        action: &mut dyn FnMut(
-            StreamPutFinalizeSnapshot,
-        ) -> Result<
-            storage::PreparedStreamPutCommit<SystemMetadata>,
-            ServerError,
-        >,
-    ) -> Result<
-        Result<storage::FinalizeStreamPutOutcome<SystemMetadata>, ServerError>,
-        storage::StreamUploadFailure,
-    >;
-
-    fn enqueue_object_payload_reclaim(&self, generation_id: storage::GenerationId);
-
-    #[cfg(test)]
-    fn try_probe_object_pg_available(&self) -> Result<bool, storage::DirectPutFailure>;
-}
-
-impl StreamPutFinalizationRoute for storage::ActivePutObjectRoute<'_> {
-    fn finalize(
-        &self,
-        authorization: &AuthorizedStreamPutFinalization<'_, '_>,
-        total_size: u64,
-        action: &mut dyn FnMut(
-            StreamPutFinalizeSnapshot,
-        ) -> Result<
-            storage::PreparedStreamPutCommit<SystemMetadata>,
-            ServerError,
-        >,
-    ) -> Result<
-        Result<storage::FinalizeStreamPutOutcome<SystemMetadata>, ServerError>,
-        storage::StreamUploadFailure,
-    > {
-        self.finalize_stream(authorization, total_size, action)
-    }
-
-    fn enqueue_object_payload_reclaim(&self, generation_id: storage::GenerationId) {
-        storage::ActivePutObjectRoute::enqueue_object_payload_reclaim(self, generation_id);
-    }
-
-    #[cfg(test)]
-    fn try_probe_object_pg_available(&self) -> Result<bool, storage::DirectPutFailure> {
-        storage::ActivePutObjectRoute::try_probe_object_pg_available(self)
-    }
-}
 
 impl Coordinator {
     pub(super) fn map_direct_put_failure(error: storage::DirectPutFailure) -> ServerError {
@@ -75,38 +24,7 @@ impl Coordinator {
             "direct_put_error",
             Some(format_args!("cause_label={diagnostic_label}")),
         );
-        ServerError::put_direct_failure("", &crate::conditional::WriteCondition::None, error)
-    }
-
-    pub(super) fn map_put_object_direct_failure(
-        key: &str,
-        condition: &crate::conditional::WriteCondition,
-        error: storage::DirectPutFailure,
-    ) -> ServerError {
-        ServerError::put_direct_failure(key, condition, error)
-    }
-
-    pub(super) fn map_put_object_stream_failure(
-        key: &str,
-        condition: &crate::conditional::WriteCondition,
-        error: storage::StreamUploadFailure,
-    ) -> ServerError {
-        match error.kind() {
-            storage::StreamUploadFailureKind::SnapshotReinspectionConflict
-            | storage::StreamUploadFailureKind::ResourceExhausted
-            | storage::StreamUploadFailureKind::MetadataCommandContention
-            | storage::StreamUploadFailureKind::RetryableConvergence
-            | storage::StreamUploadFailureKind::InternalError => {
-                ServerError::put_stream_failure(key, condition, error)
-            }
-            storage::StreamUploadFailureKind::NoSuchUpload
-            | storage::StreamUploadFailureKind::SessionNotFound
-            | storage::StreamUploadFailureKind::SessionNotInProgress
-            | storage::StreamUploadFailureKind::SegmentConflict
-            | storage::StreamUploadFailureKind::InvalidRequest => {
-                Self::map_stream_upload_failure(error)
-            }
-        }
+        ServerError::unconditional_direct_failure(error)
     }
 
     /// Put an object, using a direct single-segment commit when possible.
@@ -357,34 +275,13 @@ impl Coordinator {
                         });
                     }
                 }
-                let outcome = scope
-                    .commit(written_payload, &prepared_commit, |snapshot| {
-                        if matches!(req.cond, crate::conditional::WriteCondition::IfMatch(_))
-                            && snapshot.existing_etag.is_none()
-                            && authorized.conditional_execution.is_none()
-                        {
-                            return Err(ServerError::ObjectNotFound {
-                                bucket: authorized.bucket().to_string(),
-                                key: authorized.key().to_string(),
-                            });
-                        }
-                        authorized
-                            .check_write_conditions(req.cond, snapshot.existing_etag.as_deref())?;
-                        Ok(())
-                    })
-                    .map_err(|error| {
-                        Coordinator::map_put_object_direct_failure(
-                            authorized.key(),
-                            req.cond,
-                            error,
-                        )
-                        .with_write_execution(
-                            authorized.conditional_execution.as_ref(),
-                            &authorized.bucket,
-                            &authorized.key,
-                            req.cond,
-                        )
-                    })??;
+                let outcome = commit_direct_put(
+                    scope,
+                    written_payload,
+                    &prepared_commit,
+                    authorized.conditional_execution.as_ref(),
+                    req.cond,
+                )?;
                 let lifecycle_expiration =
                     Self::current_object_write_lifecycle_expiration_for_config(
                         lifecycle.as_ref(),
@@ -806,7 +703,7 @@ impl Coordinator {
 
     fn finalize_stream_put_for_loaded_bucket(
         &self,
-        route: &impl StreamPutFinalizationRoute,
+        route: &storage::ActivePutObjectRoute<'_>,
         bucket_handle: LoadedBucketHandle,
         req: &FinalizeStreamPutRequest,
         finalization: &AuthorizedStreamPutFinalization<'_, '_>,
@@ -814,12 +711,10 @@ impl Coordinator {
     ) -> Result<PutObjectResult, ServerError> {
         let bucket_info = bucket_handle.bucket().clone();
         let lifecycle = self.cached_bucket_lifecycle_for_loaded_handle(&bucket_handle)?;
-        let key = req.object.key();
         let crc64 = req.crc64;
         let total_size = req.total_size;
         let metadata_blob = req.metadata_blob;
         let tags = req.tags;
-        let cond = req.cond;
         let result = (|| {
             Self::ensure_put_object_write_acl_supported(&bucket_info, &req.acl)?;
             let resolved_object_lock =
@@ -837,7 +732,7 @@ impl Coordinator {
                     });
                 }
             }
-            let mut prepare = |snapshot: StreamPutFinalizeSnapshot| {
+            let validate = |snapshot: &StreamPutFinalizeSnapshot| {
                 if snapshot.session.encryption != *finalization.encryption()
                     || snapshot.session.encryption != write_encryption.object_encryption()
                 {
@@ -846,24 +741,14 @@ impl Coordinator {
                             .to_string(),
                     });
                 }
+                Ok(())
+            };
+            let prepare = || {
                 let system_metadata = Self::object_system_metadata_with_default_checksum(
                     req.system_metadata,
                     write_encryption,
                     crc64,
                 );
-                if !cond.is_empty() {
-                    if matches!(cond, crate::conditional::WriteCondition::IfMatch(_))
-                        && snapshot.existing_etag.is_none()
-                        && req.object.conditional_execution.is_none()
-                    {
-                        return Err(ServerError::ObjectNotFound {
-                            bucket: req.object.bucket_name().to_string(),
-                            key: req.object.key().to_string(),
-                        });
-                    }
-                    req.object
-                        .check_write_conditions(cond, snapshot.existing_etag.as_deref())?;
-                }
                 let metadata_blob =
                     storage::SerializedMetadataBlob::from(metadata_blob.serialize()?);
                 let (system_metadata_blob, checksum) =
@@ -894,20 +779,18 @@ impl Coordinator {
                     encryption,
                 })
             };
-            let outcome = route
-                .finalize(finalization, total_size, &mut prepare)
-                .map_err(|error| {
-                    Coordinator::map_put_object_stream_failure(key, cond, error)
-                        .with_write_execution(
-                            req.object.conditional_execution.as_ref(),
-                            req.object.bucket_name_typed(),
-                            req.object.key_typed(),
-                            cond,
-                        )
-                })??;
+            let outcome = finalize_stream_put(
+                route,
+                finalization,
+                total_size,
+                req.object.conditional_execution.as_ref(),
+                req.cond,
+                validate,
+                prepare,
+            )?;
             let lifecycle_expiration = Self::current_object_write_lifecycle_expiration_for_config(
                 lifecycle.as_ref(),
-                key,
+                req.object.key(),
                 outcome.live_tags.as_deref(),
                 outcome.live_size,
                 outcome.live_last_modified,
