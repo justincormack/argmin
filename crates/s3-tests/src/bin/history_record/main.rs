@@ -1,8 +1,9 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Healthy S3 history recorder. See crates/s3-history/README.md.
+//! S3 history recorder. See crates/s3-history/README.md.
 
+mod frontend_exit;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -23,7 +24,7 @@ use serde_json::{json, Value};
 use wire::Frontend;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N]";
+const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY]";
 
 struct Config {
     dir: PathBuf,
@@ -31,6 +32,7 @@ struct Config {
     pair: bool,
     seed: u64,
     bytes: usize,
+    frontend_exit: Option<PathBuf>,
 }
 
 fn origin(input: &str) -> Result<String, Error> {
@@ -57,9 +59,11 @@ impl Config {
         let mut local = None;
         let mut seed = 1;
         let mut bytes = 4096;
+        let mut frontend_exit = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or(USAGE)?;
             match flag.as_str() {
+                "--frontend-exit" => frontend_exit = Some(PathBuf::from(value)),
                 "--seed" => seed = value.parse()?,
                 "--bytes" => bytes = value.parse()?,
                 "--local" => {
@@ -80,6 +84,7 @@ impl Config {
             }
         }
         if endpoints.len() > 2
+            || (frontend_exit.is_some() && endpoints.len() != 2)
             || (!endpoints.is_empty() && local.is_some())
             || !(64..=4 * 1024 * 1024).contains(&bytes)
         {
@@ -91,6 +96,7 @@ impl Config {
             pair: local.unwrap_or(true),
             seed,
             bytes,
+            frontend_exit,
         })
     }
 }
@@ -114,7 +120,13 @@ fn binary_digest() -> Result<String, Error> {
         .collect())
 }
 
+enum ReportKind {
+    Healthy,
+    FrontendExit,
+}
+
 fn persist(
+    kind: ReportKind,
     dir: &Path,
     history: History,
     observations: &record::Observations,
@@ -135,11 +147,17 @@ fn persist(
     let passed = matches!(report.verdict, Verdict::Legal { .. }) && coverage.met && replay_matches;
     run["observations"] = serde_json::to_value(observations)?;
     run["replay_matches"] = json!(replay_matches);
-    run["passed"] = json!(passed);
+    // For a process trial the parent still has to check its own children.
+    let (format, verdict) = match kind {
+        ReportKind::Healthy => ("s3-healthy-run-v1", "passed"),
+        ReportKind::FrontendExit => ("s3-frontend-exit-run-v2", "recorder_passed"),
+    };
+    run["format"] = json!(format);
+    run[verdict] = json!(passed);
     serde_json::to_writer_pretty(File::create_new(dir.join("run.json"))?, &run)?;
     println!(
         "{}: {} attempts, {} overlapping pairs, {} reads after another frontend's PUT, \
-        {} ambiguous mutations, {} states, verdict {}, replay matches {}, passed {}",
+        {} ambiguous mutations, {} states, verdict {}, replay matches {}, {verdict} {}",
         dir.display(),
         replay.events.len() / 2,
         coverage.overlapping_pairs,
@@ -193,7 +211,7 @@ async fn run(mut config: Config) -> Result<(), Error> {
         region: &region,
         tls_ca_pem: ca.as_deref(),
     };
-    let bucket = s3_tests::unique_bucket();
+
     let client = s3_tests::build_client_with_ca(
         &config.endpoints[0],
         &access,
@@ -201,21 +219,39 @@ async fn run(mut config: Config) -> Result<(), Error> {
         &region,
         ca.as_deref(),
     );
-    let frontends = config
-        .endpoints
-        .iter()
-        .map(|url| Frontend::new(url, credentials))
-        .collect();
     fs::create_dir(&config.dir)?;
-    s3_tests::create_bucket_request_in_region(&client, &bucket, &region)
-        .send()
-        .await
-        .map_err(|_| format!("could not create test bucket {bucket}"))?;
-    let recorder = Recorder::new(frontends, &bucket, config.seed, config.bytes);
+    let mut trial = match &config.frontend_exit {
+        Some(binary) => Some(frontend_exit::Trial::start(binary, &config, ca.as_deref()).await?),
+        None => None,
+    };
+    let baseline = if trial.is_some() {
+        let dir = config.dir.join("baseline");
+        fs::create_dir(&dir)?;
+        dir
+    } else {
+        config.dir.clone()
+    };
+    let make_recorder = |bucket| {
+        let frontends = config
+            .endpoints
+            .iter()
+            .map(|url| Frontend::new(url, credentials))
+            .collect();
+        Recorder::new(frontends, bucket, config.seed, config.bytes)
+    };
+    let create_bucket = async |bucket: &str| -> Result<(), Error> {
+        s3_tests::create_bucket_request_in_region(&client, bucket, &region)
+            .send()
+            .await
+            .map_err(|_| format!("could not create test bucket {bucket}"))?;
+        Ok(())
+    };
+    let bucket = s3_tests::unique_bucket();
+    create_bucket(&bucket).await?;
+    let recorder = make_recorder(&bucket);
     recorder.workload().await;
     let (history, observations) = recorder.finish();
-    let run = json!({
-        "format": "s3-healthy-run-v1",
+    let mut run = json!({
         "run_id": bucket,
         "initial_state": "fresh unversioned bucket",
         "recorder_sha256": build,
@@ -229,11 +265,34 @@ async fn run(mut config: Config) -> Result<(), Error> {
         "interventions": [],
         "recovery": "unmeasured",
     });
-    let result = persist(&config.dir, history, &observations, run);
+    if let Some(trial) = &trial {
+        run["topology"] = trial.topology.clone();
+    }
+    let result = persist(
+        ReportKind::Healthy,
+        &baseline,
+        history,
+        &observations,
+        run.clone(),
+    );
     let keys = KEYS.map(String::from);
     s3_tests::delete_all_and_bucket(&client, &bucket, &keys).await;
     if !result? {
-        return Err("healthy history gate failed, see run.json".into());
+        return Err(format!(
+            "healthy history gate failed, see {}",
+            baseline.join("run.json").display()
+        )
+        .into());
+    }
+    if let Some(trial) = trial.as_mut() {
+        create_bucket(&trial.bucket).await?;
+        let fault_bucket = trial.bucket.clone();
+        let result = trial.run(make_recorder(&fault_bucket), run).await;
+        let keys = frontend_exit::KEYS.map(String::from);
+        s3_tests::delete_all_and_bucket(&client, &fault_bucket, &keys).await;
+        if !result? {
+            return Err("frontend exit gate failed, see run.json".into());
+        }
     }
     Ok(())
 }

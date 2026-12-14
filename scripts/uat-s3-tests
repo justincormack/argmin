@@ -21,6 +21,7 @@ Options:
   --topology NAME        Test topology: multihost or local (default: multihost)
   --repeat N            Repeat the selected s3-tests command N times (default: 1)
   --smoke NAME           Run a focused smoke instead of the full suite:
+                         history-frontend-exit (keeps artifacts),
                          storage-node-restart, storage-node-kill-fails-closed,
                          storage-node-primary-kill-fails-closed,
                          control-plane-runtime-map, shard-repair,
@@ -149,10 +150,10 @@ case "$topology" in
         ;;
 esac
 case "$smoke" in
-    ""|storage-node-restart|storage-node-kill-fails-closed|storage-node-primary-kill-fails-closed|control-plane-runtime-map|shard-repair|shard-repair-restart|route-change|route-change-node-restart|route-change-restart|route-change-control-plane-restart|route-change-frontend-restart|route-change-full-restart|pg-backfill-migration|metadata-pg-migration|metadata-pg-migration-failover|cleanup-versioned-stress)
+    ""|history-frontend-exit|storage-node-restart|storage-node-kill-fails-closed|storage-node-primary-kill-fails-closed|control-plane-runtime-map|shard-repair|shard-repair-restart|route-change|route-change-node-restart|route-change-restart|route-change-control-plane-restart|route-change-frontend-restart|route-change-full-restart|pg-backfill-migration|metadata-pg-migration|metadata-pg-migration-failover|cleanup-versioned-stress)
         ;;
     *)
-        die "--smoke must be storage-node-restart, storage-node-kill-fails-closed, storage-node-primary-kill-fails-closed, control-plane-runtime-map, shard-repair, shard-repair-restart, route-change, route-change-node-restart, route-change-restart, route-change-control-plane-restart, route-change-frontend-restart, route-change-full-restart, pg-backfill-migration, metadata-pg-migration, metadata-pg-migration-failover, or cleanup-versioned-stress"
+        die "--smoke must be history-frontend-exit, storage-node-restart, storage-node-kill-fails-closed, storage-node-primary-kill-fails-closed, control-plane-runtime-map, shard-repair, shard-repair-restart, route-change, route-change-node-restart, route-change-restart, route-change-control-plane-restart, route-change-frontend-restart, route-change-full-restart, pg-backfill-migration, metadata-pg-migration, metadata-pg-migration-failover, or cleanup-versioned-stress"
         ;;
 esac
 if [[ -n "$smoke" && "$topology" != "multihost" ]]; then
@@ -203,6 +204,12 @@ if [[ -z "$listen_addr" ]]; then
     echo "== argmin-s3 UAT selected listen address: $listen_addr =="
 fi
 
+if [[ "$smoke" == "history-frontend-exit" ]]; then
+    # A static cluster isolates frontend loss from authority and storage faults.
+    export ARGMIN_EC_K=1 ARGMIN_EC_M=1 ARGMIN_LOCAL_NODE_COUNT=2 ARGMIN_PG_COUNT=16
+    export ARGMIN_ABORT_ON_500=0 ARGMIN_STORAGE_CLUSTER_EPOCH=1
+    cleanup=0
+fi
 if [[ "$smoke" == "storage-node-restart" ]]; then
     export ARGMIN_EC_K=1
     export ARGMIN_EC_M=0
@@ -2363,6 +2370,10 @@ elif [[ "$topology" == "multihost" ]]; then
         build_cmd+=(--features local-debug-endpoints)
         uat_build_variant="${uat_build_variant}-local-debug-endpoints"
     fi
+    if [[ "$smoke" == "history-frontend-exit" ]]; then
+        build_cmd+=(--features test-history-frontend-exit)
+        uat_build_variant="${uat_build_variant}-history"
+    fi
     uat_target_dir="$ROOT/target/uat-s3-tests/$uat_build_variant"
     build_cmd+=(--target-dir "$uat_target_dir")
     if ((release)); then
@@ -2392,7 +2403,9 @@ else
     server_cmd+=(--)
 fi
 
-if [[ "$smoke" == "shard-repair" || "$smoke" == "shard-repair-restart" ]]; then
+if [[ "$smoke" == "history-frontend-exit" ]]; then
+    cargo build -p s3-tests --bin history_record
+elif [[ "$smoke" == "shard-repair" || "$smoke" == "shard-repair-restart" ]]; then
     echo "== argmin-s3 UAT shard repair smoke helper build =="
     print_command cargo build -p s3-tests --bin uat_shard_repair_smoke
     cargo build -p s3-tests --bin uat_shard_repair_smoke
@@ -3328,7 +3341,26 @@ assert_pg_backfill_migration_final_clean() {
     done
 }
 
-if [[ "$smoke" == "storage-node-restart" ]]; then
+if [[ "$smoke" == "history-frontend-exit" ]]; then
+    export S3_HISTORY_SERVER_BUILD
+    S3_HISTORY_SERVER_BUILD="$(sha256sum "$built_binary" | cut -d ' ' -f1)"
+    for ((iteration = 1; iteration <= repeat_count; iteration++)); do
+        second_addr="$(choose_listen_addr)"
+        history_dir="$data_dir/history-$iteration"
+        recorder_status=0
+        ARGMIN_STORAGE_NODE_SOCKETS="$storage_node_sockets" \
+        ARGMIN_DATA_DIR="$data_dir/history-frontend-$iteration" \
+        ARGMIN_LISTEN_ADDR="$second_addr" \
+        S3_HISTORY_SURVIVOR_PID="$frontend_pid" \
+        "$ROOT/target/debug/history_record" "$history_dir" \
+            --endpoint "$endpoint" --endpoint "https://localhost:${second_addr##*:}" \
+            --frontend-exit "$built_binary" || recorder_status=$?
+        # Finalize even on recorder failure, after bucket cleanup and before
+        # the harness stops its children. Inspect all three before deciding.
+        bash "$ROOT/scripts/_history-frontend-result.sh" "$history_dir" "$recorder_status" \
+            "$frontend_pid" "${storage_node_pids[0]}" "${storage_node_pids[1]}"
+    done
+elif [[ "$smoke" == "storage-node-restart" ]]; then
     run_nextest "pre-restart s3-tests smoke" test_object_default_content_type
     restart_storage_node 0
     run_nextest "post-restart s3-tests smoke" test_object_read_not_exist

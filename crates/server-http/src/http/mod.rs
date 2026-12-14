@@ -4744,6 +4744,32 @@ impl HttpFrontend {
                 )
         })?;
 
+        // UAT only. Hold the request open until the supervisor has verified
+        // publication while polling this exact PUT. EOF means it declined.
+        #[cfg(all(debug_assertions, feature = "test-history-frontend-exit"))]
+        if ctx.key().as_str() == "history-exit"
+            && std::env::var("ARGMIN_TEST_HISTORY_EXIT_BUCKET").as_deref()
+                == Ok(ctx.bucket().as_str())
+        {
+            let placement = self
+                .coordinator
+                .object_payload_placement_diagnostic(ctx.bucket(), ctx.key());
+            eprintln!(
+                "history_exit_after_commit pid={} bucket={} key={} sha256={}\n{}history_exit_end",
+                std::process::id(),
+                ctx.bucket().as_str(),
+                ctx.key().as_str(),
+                auth::canonical::sha256_hex(data),
+                placement.into_text(),
+            );
+            let mut release = String::new();
+            if std::io::stdin().read_line(&mut release).is_ok() && release == "exit\n" {
+                eprintln!("history_exit_released");
+                std::process::exit(86);
+            }
+            std::process::exit(87);
+        }
+
         let mut resp = S3Response::put_object(&result);
         apply_sse_customer_write_response_headers(&mut resp, ctx.sse_customer.as_ref());
         Self::apply_streaming_put_checksum_headers(ctx, &mut resp, trailer_checksums);

@@ -40,20 +40,20 @@ struct Log {
 }
 
 #[derive(Serialize)]
-struct Attempt {
-    id: u64,
+pub(super) struct Attempt {
+    pub(super) id: u64,
     client: usize,
     finish_event: usize,
-    start_ns: u64,
-    end_ns: u64,
+    pub(super) start_ns: u64,
+    pub(super) end_ns: u64,
     expected_status: u16,
     status: Option<u16>,
     request_id: Option<String>,
     host_id: Option<String>,
-    issue: Option<&'static str>,
+    pub(super) issue: Option<&'static str>,
     write_sequence: Option<u64>,
     payload_bytes: Option<usize>,
-    payload_sha256: Option<String>,
+    pub(super) payload_sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -70,7 +70,7 @@ pub struct Coverage {
 
 #[derive(Serialize)]
 pub struct Observations {
-    attempts: Vec<Attempt>,
+    pub(super) attempts: Vec<Attempt>,
     pub coverage: Coverage,
 }
 
@@ -114,7 +114,7 @@ impl<'a> Recorder<'a> {
         actor: usize,
         key: &'r str,
         step: Step,
-    ) -> impl std::future::Future<Output = ()> + 'r {
+    ) -> impl std::future::Future<Output = u64> + 'r {
         let frontend = &self.frontends[actor % self.frontends.len()];
         let request = match step {
             Step::Put(sequence) => Request::Put {
@@ -139,9 +139,9 @@ impl<'a> Recorder<'a> {
                 });
                 id
             };
-            let start_ns = self.start.elapsed().as_nanos() as u64;
+            let start_ns = self.elapsed_ns();
             let response = frontend.send(prepared, key).await;
-            let end_ns = self.start.elapsed().as_nanos() as u64;
+            let end_ns = self.elapsed_ns();
             let mut log = self.log.borrow_mut();
             log.events.push(Event::Finish {
                 id,
@@ -167,6 +167,7 @@ impl<'a> Recorder<'a> {
                 payload_bytes: None,
                 payload_sha256: None,
             });
+            id
         }
     }
 
@@ -196,6 +197,38 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn finish(self) -> (History, Observations) {
+        let count = self.frontends.len();
+        let (history, mut observations) = self.summarize();
+        let coverage = &mut observations.coverage;
+        // One control PUT, ten steps per hot key, then GET and HEAD on
+        // every key at every frontend.
+        let expected = 1 + 2 * 10 + 2 * KEYS.len() * count;
+        coverage.met = observations.attempts.len() == expected
+            && coverage.failed_attempts.is_empty()
+            && coverage.racing_keys.len() == 2
+            && (count == 1 || coverage.reads_after_other_frontend_put > 0);
+        (history, observations)
+    }
+
+    pub fn elapsed_ns(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+
+    // The exit trial has exactly one outstanding request. Bind the marker
+    // to its actual invocation bytes before granting the child permission to exit.
+    pub fn pending_put(&self, key: &str) -> Option<(u64, String)> {
+        match self.log.borrow().events.last()? {
+            Event::Invoke {
+                id,
+                key: target,
+                request: Request::Put { body },
+                ..
+            } if target == key => Some((*id, sha256_hex(body))),
+            _ => None,
+        }
+    }
+
+    pub fn summarize(self) -> (History, Observations) {
         let Log {
             events,
             mut attempts,
@@ -343,12 +376,5 @@ impl Coverage {
                 }
             }
         }
-        // One control PUT, ten steps per hot key, then GET and HEAD on
-        // every key at every frontend.
-        let expected = 1 + 2 * 10 + 2 * KEYS.len() * (1 + usize::from(pair));
-        self.met = intervals.len() == expected
-            && self.failed_attempts.is_empty()
-            && self.racing_keys.len() == 2
-            && (!pair || self.reads_after_other_frontend_put > 0);
     }
 }

@@ -4,8 +4,9 @@
 # Distributed correctness testing
 
 Roadmap status **Active**, 2026-12-14. The [checker and recorder](../crates/s3-history/README.md)
-have passed the healthy local baseline. Next, establish the same baseline
-with separate storage processes and exercise the first verified fault in milestone 3.
+have passed a multi-process baseline and verified a frontend exit after
+PUT publication. Next, exercise a storage replica outage and return with
+its disk, including a separate quiet recovery trial, in milestone 3.
 This work proceeds independently of replacement and automatic rejoin.
 
 ## Decision
@@ -280,6 +281,32 @@ Publish a repeatable baseline by scenario, including manual, unresolved and
 unexercised cases. Retain histories, logs, topology, fault timing and replay
 instructions. A passing rerun cannot erase an earlier failure. The checker
 can ship while recovery gaps remain open.
+
+### First real-process evidence
+
+The [frontend exit trial](../crates/s3-history/README.md#lose-a-put-reply-after-publication)
+uses the local UAT harness, two frontend processes and two storage processes
+with static placement, 16 PGs and one data plus one parity shard. The
+[recorder](../crates/s3-tests/src/bin/history_record/frontend_exit.rs)
+owns the exiting child. A debug-only hook takes a placement snapshot after
+the single-segment PUT commits and waits on a private pipe. The supervisor
+verifies the marker against the pending PUT's PID, bucket, key, request
+digest and committed placement. Only while the PUT is still outstanding
+can it release the child to exit before the reply. A late marker cannot
+qualify an earlier disconnect. The supervisor records verification and
+release times and checks acknowledgement, exit status and response loss.
+The parent writes the authoritative `result.json` after the recorder exits
+and all three required participant checks complete. A missing result,
+failed recorder or missing participant cannot pass.
+
+In five consecutive synchronized iterations, all 33-attempt healthy baselines and all
+eight-attempt fault histories were legal and replayed identically. Each
+fault run recorded one ambiguous PUT at attempt 5. The survivor served
+the published value and control key and completed another write and read
+within 24–31 ms of the lost reply, rounded to milliseconds. Metadata and
+payload routes and shard locations matched across the exit for both keys.
+This measures continued service with intact storage. No placement change,
+repair, automatic rejoin or authority clock recovery was exercised.
 
 ## 4. Deterministic publication and recovery pilot
 

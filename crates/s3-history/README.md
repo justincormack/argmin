@@ -87,6 +87,68 @@ PUT. Overlap is measured at the client. A lost PUT may be legal and still
 fail the healthy gate. The driver buffers events until the workload finishes,
 so keep it outside any process being stopped. Recovery is unmeasured here.
 
+## Lose a PUT reply after publication
+
+Run the [local process harness](../../scripts/uat-s3-tests) on a Linux host.
+It builds a debug-only fault hook, starts two storage processes on Unix
+sockets and serves S3 over two loopback HTTPS frontends. Each iteration uses
+a fresh second frontend, a fresh baseline bucket and a fresh fault bucket.
+The first frontend and both storage processes stay up across iterations.
+
+```sh
+out=$(mktemp -d)
+./scripts/uat-s3-tests --smoke history-frontend-exit --data-dir "$out" --repeat 5
+cargo run -q -p s3-history -- "$out/history-1/baseline/history.json"
+cargo run -q -p s3-history -- "$out/history-1/history.json"
+```
+
+The harness keeps the data directory even on failure. Use a new directory
+for every invocation. Each `history-N/` contains the following evidence.
+
+| File | Purpose |
+| --- | --- |
+| `scenario.json` | Fault boundary, topology, participants and budgets declared before traffic. |
+| `baseline/` | Healthy two-frontend run. The harness stops here if its gate fails. |
+| `frontend.log` | Exiting process log with PID, bucket, key, received body digest, committed placement and release acknowledgement. |
+| `history.json` | Eight attempts including the uncertain PUT. Replay takes this file alone. |
+| `run.json` | Recorder report with safety verdict, attempt timings, fault evidence, survivor requests and `recorder_passed`. |
+| `result.json` | Authoritative scenario verdict with recorder exit status and the PID and liveness of each required participant. |
+
+The second frontend exits with status 86 after committing the single-segment
+PUT to `history-exit` and retrieving its committed placement, before building
+the response. The hook requires the `test-history-frontend-exit` feature,
+debug assertions and an exact match on the designated bucket and key.
+Only the child receives that bucket setting. After logging publication, it
+waits on a private pipe. The recorder polls the PUT while waiting up to 20
+seconds for the marker. It verifies the PID, bucket, key, SHA-256 of the
+in-flight request, metadata and payload routes and shard locations. It
+checks that the PUT is still pending before releasing the child to exit.
+The child logs acknowledgement before exiting. An early disconnect, a
+timeout or missing evidence leaves the boundary `unexercised`.
+
+In `run.json`, `faults[0].release` gives the attempt ID and the supervisor's
+verification and release times within that attempt. The client observes a
+lost response and never retries the write. The recorder allows five
+seconds after the client result to observe child exit. `exit_check_ns`
+records when the supervisor checked process status. The handshake
+establishes the ordering. The lost PUT remains in `failed_attempts` even
+on a passing run.
+
+The survivor budget starts when the client detects the lost reply. Within 30
+seconds, the survivor must serve GET and HEAD of the published object,
+GET of the control object, then PUT and GET of a new object. The gate also
+requires the published bytes and stable placement of the target and control.
+The offline checker sees only client evidence, so a legal ordering can
+still fail this scenario.
+
+Use **`result.json` → `passed`** for each iteration. After the recorder
+returns, the [parent harness](../../scripts/_history-frontend-result.sh)
+checks that the surviving frontend and both storage processes are live
+children of the harness. It saves all three checks even if the recorder
+failed. A missing final result cannot pass. A successful `recorder_passed`
+on its own covers only the recorded workload. Participant logs are in
+`$out/logs/`.
+
 ## Trace contract
 
 Use `s3-unversioned-empty-v2` only for a fresh namespace with versioning never

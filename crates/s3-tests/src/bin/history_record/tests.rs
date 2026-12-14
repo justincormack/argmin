@@ -7,7 +7,7 @@ use s3_history::{Event, Outcome, Request};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-fn local_frontend(endpoint: &str) -> Frontend<'_> {
+pub(super) fn local_frontend(endpoint: &str) -> Frontend<'_> {
     Frontend::new(
         endpoint,
         SignedRequestCredentials {
@@ -19,14 +19,18 @@ fn local_frontend(endpoint: &str) -> Frontend<'_> {
     )
 }
 
-async fn receive(listener: &TcpListener, method: &str) -> (TcpStream, Vec<u8>) {
+pub(super) async fn receive(
+    listener: &TcpListener,
+    method: &str,
+    key: &str,
+) -> (TcpStream, Vec<u8>) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut reader = BufReader::new(stream);
     let mut headers = String::new();
     while !headers.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
     }
-    assert!(headers.starts_with(&format!("{method} /bucket/k HTTP/1.1")));
+    assert!(headers.starts_with(&format!("{method} /bucket/{key} HTTP/1.1")));
     let headers = headers.to_ascii_lowercase();
     assert!(headers.contains("authorization: aws4-hmac-sha256"));
     let mut body = Vec::new();
@@ -39,7 +43,7 @@ async fn receive(listener: &TcpListener, method: &str) -> (TcpStream, Vec<u8>) {
 }
 
 async fn reply(listener: &TcpListener, method: &str, status: &str, body: &str) {
-    let (mut stream, _) = receive(listener, method).await;
+    let (mut stream, _) = receive(listener, method, "k").await;
     let response = format!(
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -137,7 +141,14 @@ fn unexpected_errors_and_malformed_successes_do_not_count_as_progress() {
         assert_eq!(coverage.failed_attempts, [1, 3, 5]);
         assert!(coverage.expected_responses_by_frontend.is_empty());
         let dir = tempfile::tempdir().unwrap();
-        assert!(!persist(dir.path(), history, &observations, json!({})).unwrap());
+        assert!(!persist(
+            ReportKind::Healthy,
+            dir.path(),
+            history,
+            &observations,
+            json!({})
+        )
+        .unwrap());
         let run: Value =
             serde_json::from_reader(File::open(dir.path().join("run.json")).unwrap()).unwrap();
         let attempts = &run["observations"]["attempts"];
@@ -165,13 +176,13 @@ fn dropped_put_reply_is_one_signed_attempt() {
         let mut requests = Vec::new();
         let serve = async {
             loop {
-                let (_stream, body) = receive(&listener, "PUT").await;
+                let (_stream, body) = receive(&listener, "PUT", "k").await;
                 requests.push(body);
                 // Drop the connection after receiving the complete signed PUT.
             }
         };
         tokio::select! {
-            () = recorder.attempt(0, "k", Step::Put(0)) => {},
+            _ = recorder.attempt(0, "k", Step::Put(0)) => {},
             () = serve => unreachable!(),
         }
         let (history, observations) = recorder.finish();
@@ -194,7 +205,14 @@ fn dropped_put_reply_is_one_signed_attempt() {
             Verdict::Legal { .. }
         ));
         let dir = tempfile::tempdir().unwrap();
-        assert!(!persist(dir.path(), history, &observations, json!({})).unwrap());
+        assert!(!persist(
+            ReportKind::Healthy,
+            dir.path(),
+            history,
+            &observations,
+            json!({})
+        )
+        .unwrap());
         let run: Value =
             serde_json::from_reader(File::open(dir.path().join("run.json")).unwrap()).unwrap();
         assert_eq!(
@@ -239,7 +257,14 @@ fn local_history_replays_and_detects_corruption_and_stale_reads() {
                 if pair { 9 } else { 0 }
             );
             let dir = tempfile::tempdir().unwrap();
-            assert!(persist(dir.path(), history, &observations, json!({})).unwrap());
+            assert!(persist(
+                ReportKind::Healthy,
+                dir.path(),
+                history,
+                &observations,
+                json!({})
+            )
+            .unwrap());
             let trace = fs::read(dir.path().join("history.json")).unwrap();
             let mut history: History = serde_json::from_slice(&trace).unwrap();
             let verdict = check(&history, DEFAULT_MAX_STATES).verdict;
