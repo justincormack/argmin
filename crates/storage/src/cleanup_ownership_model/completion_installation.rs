@@ -13,6 +13,7 @@ enum Fault {
     PrepareAfterInstall,
     LosePendingOnReplacement,
     RetireBeforeCleanup,
+    SkipReplacementDuringCleanup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,7 +40,8 @@ struct State {
     publication_closed: bool,
     retired: bool,
     replacement_attempted: bool,
-    replacement_rejected: bool,
+    rejected_before_apply: bool,
+    rejected_during_cleanup: bool,
     replacement_accepted: bool,
 }
 
@@ -110,13 +112,18 @@ impl State {
                 },
             ));
         }
-        if self.installed_snapshot.is_some() && !self.retired && !self.replacement_attempted {
+        if self.installed_snapshot.is_some()
+            && !self.retired
+            && !self.replacement_attempted
+            && (fault != Fault::SkipReplacementDuringCleanup || !self.applied)
+        {
             let lost = fault == Fault::LosePendingOnReplacement;
             next.push((
                 Action::ReplaceEpoch,
                 Self {
                     replacement_attempted: true,
-                    replacement_rejected: !lost,
+                    rejected_before_apply: !lost && !self.applied,
+                    rejected_during_cleanup: !lost && self.applied && self.cleanup_pending,
                     replacement_accepted: lost,
                     installed_snapshot: if lost { None } else { self.installed_snapshot },
                     cleanup_pending: if lost { false } else { self.cleanup_pending },
@@ -149,10 +156,10 @@ impl State {
         if self.preparation_rejected {
             witnesses.push("installation closes preparation");
         }
-        if self.replacement_rejected && !self.applied {
+        if self.rejected_before_apply {
             witnesses.push("replacement between install and apply is blocked");
         }
-        if self.replacement_rejected && self.applied && self.cleanup_pending {
+        if self.rejected_during_cleanup {
             witnesses.push("replacement during applied cleanup is blocked");
         }
         if self.retired && self.publication_closed {
@@ -181,6 +188,17 @@ fn run(fault: Fault) -> Exploration<State, Action> {
 #[test]
 fn completion_installation_model_preserves_cleanup_across_epoch_replacement() {
     run(Fault::None).assert_complete();
+    let missing_cleanup_replacement = run(Fault::SkipReplacementDuringCleanup);
+    assert_eq!(
+        missing_cleanup_replacement.termination,
+        Termination::Complete
+    );
+    assert!(missing_cleanup_replacement
+        .witness("replacement between install and apply is blocked")
+        .is_some());
+    assert!(missing_cleanup_replacement
+        .witness("replacement during applied cleanup is blocked")
+        .is_none());
     for fault in [
         Fault::PrepareAfterInstall,
         Fault::LosePendingOnReplacement,

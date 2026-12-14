@@ -20,6 +20,7 @@ enum PauseAfter {
     PublishedAppendCleanupFailure,
     PreparedPayloadBeforeRestart,
     PreparedPayloadBeforeNewEpoch,
+    PreparedPayloadBeforeRejectedNewEpoch,
     MissingPublicationCutoff,
 }
 
@@ -53,7 +54,9 @@ fn shard_state(
 fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAfter) {
     let time = matches!(
         pause_after,
-        PauseAfter::PreparedPayloadBeforeRestart | PauseAfter::PreparedPayloadBeforeNewEpoch
+        PauseAfter::PreparedPayloadBeforeRestart
+            | PauseAfter::PreparedPayloadBeforeNewEpoch
+            | PauseAfter::PreparedPayloadBeforeRejectedNewEpoch
     )
     .then(|| crate::clock::test_time_override_guard(1_000));
     let tmp = test_util::tempdir();
@@ -394,6 +397,35 @@ fn assert_abort_fences_delayed_stream_write(target: Target, pause_after: PauseAf
         drop(admission);
         drop(handle);
         drop(cluster);
+        if matches!(
+            pause_after,
+            PauseAfter::PreparedPayloadBeforeRejectedNewEpoch
+        ) {
+            // A normal epoch attempt must fail without advancing the replicas,
+            // and the retained epoch must still be able to finish cleanup.
+            let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
+            let pg_ids = [0, 1, 2, 3];
+            let configs = node_ids.map(|id| {
+                LocalNodeStoreConfig::new(id, tmp.path().join(format!("node-{:04}", id.as_u32())))
+            });
+            let error = LocalClusterMap::open_with_configs_and_epoch(
+                NodeId::new(0),
+                configs,
+                &pg_ids,
+                ec,
+                ClusterEpoch::new(2).unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    crate::error::ClusterBuildError::OpenLocalNode { failure, .. }
+                        if failure.class()
+                            == crate::error::StoreOperationFailureClass::RetryableConvergence
+                ),
+                "{error:?}"
+            );
+        }
         let map = Arc::new(
             LocalClusterMap::open(
                 tmp.path(),
@@ -772,6 +804,14 @@ fn completion_with_unfinished_prepared_part_cleanup_blocks_new_epoch_startup() {
     assert_abort_fences_delayed_stream_write(
         Target::ActiveMultipartPart,
         PauseAfter::PreparedPayloadBeforeNewEpoch,
+    );
+}
+
+#[test]
+fn completion_recovers_prepared_part_cleanup_after_rejected_new_epoch_startup() {
+    assert_abort_fences_delayed_stream_write(
+        Target::ActiveMultipartPart,
+        PauseAfter::PreparedPayloadBeforeRejectedNewEpoch,
     );
 }
 
