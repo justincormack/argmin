@@ -699,6 +699,24 @@ and test matrices are superseded by this section.
   check. Formatting, strict all-target/all-feature Clippy and `git diff --check`
   passed; full workspace Nextest passed all **9,437** tests with zero skips in
   **269.597s**.
+- The same property check now continues through terminal retirement. It first
+  verifies that pending-slot removal without a terminal log entry is rejected
+  and leaves the historical data routes retained. It then records the matching
+  applied terminal entry, retires the slot, and verifies that both route classes
+  are absent before and after SQLite reopen. This exercises route custody
+  release without treating a missing reclaim root as proof of finished physical
+  cleanup. Formatting, strict all-target/all-feature Clippy and `git diff
+  --check` passed; full workspace Nextest passed all **9,437** tests with zero
+  skips in **253.661s**.
+- The cross-epoch reclaim integration regression now injects a file-delete
+  failure after checkpoint handoff. The durable root and its historical route
+  reference remain available on the replacement primary. Removing the failure
+  lets the real reclaim path retry, delete the old file and acknowledgement
+  participants, retire the root and release its historical route reference.
+  This covers failure and retry while the original placement is outside the
+  replacement acting set. The two focused reclaim checks passed. Formatting,
+  strict all-target/all-feature Clippy and `git diff --check` passed; full
+  workspace Nextest passed all **9,437** tests with zero skips in **253.373s**.
 - **Bounded model checking.** Use the existing storage bounded explorer to
   enumerate legal schedules within stated bounds. Include prepare, accept,
   publish, cancel, release, late or duplicate delivery, ambiguous reply,

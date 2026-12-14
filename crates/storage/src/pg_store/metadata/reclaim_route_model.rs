@@ -167,5 +167,17 @@ proptest! {
         drop(store);
         let store = PgStore::open(tmp.path(), 7).unwrap();
         check_route_owners(&store, &placements, false, true)?;
+        let early_retirement_blocked = matches!(
+            store.remove_pending_metadata_command_slot(0, &command),
+            Err(StoreError::MetadataCommandTerminalEntryPending { .. })
+        );
+        prop_assert!(early_retirement_blocked);
+        check_route_owners(&store, &placements, false, true)?;
+        store.record_metadata_command_applied(0, &command).unwrap();
+        prop_assert!(store.remove_pending_metadata_command_slot(0, &command).unwrap());
+        check_route_owners(&store, &placements, false, false)?;
+        drop(store);
+        let store = PgStore::open(tmp.path(), 7).unwrap();
+        check_route_owners(&store, &placements, false, false)?;
     }
 }

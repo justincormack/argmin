@@ -1715,14 +1715,65 @@ fn reclaim_shard_cleanup_uses_original_placement_after_route_replacement() {
         .local_map
         .test_clone_with_pg_routes(next_epoch, [current], [historical])
         .unwrap();
+    let map = Arc::new(map);
     let replacement =
-        StorageCluster::test_from_local_map_with_epoch(Arc::new(map), next_epoch).unwrap();
+        StorageCluster::test_from_local_map_with_epoch(Arc::clone(&map), next_epoch).unwrap();
+    let failing_key = ShardKey::new(&committed.segment_okh, committed.generation_id.get(), 0);
+    let hook_guard = replacement.test_install_before_placed_payload_shard_delete_hook(Arc::new(
+        move |shard_key| {
+            if *shard_key == failing_key {
+                return Err(StoreError::Io {
+                    context: "injected historical reclaim delete failure",
+                    source: std::io::Error::other("injected historical reclaim delete failure"),
+                });
+            }
+            Ok(())
+        },
+    ));
+    let error = replacement
+        .reclaim_object_payload_if_unleased(&bucket, &key, committed.generation_id)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::ObjectPgActionError::Store(StoreError::Io {
+            context: "injected historical reclaim delete failure",
+            ..
+        })
+    ));
+    assert!(replacement
+        .payload_reclaim_exists(&bucket, &key, committed.generation_id)
+        .unwrap());
+    let references = map
+        .node(node_ids[1])
+        .unwrap()
+        .storage_node()
+        .cluster_map_history_route_references()
+        .unwrap();
+    assert!(references.iter().any(|reference| reference
+        == crate::PgClusterMapHistoryRouteReference::new(
+            crate::PgClusterMapHistoryRouteReferenceKind::LivePlacement,
+            ClusterEpoch::INITIAL,
+            PgId::new(0),
+        )));
+    drop(hook_guard);
     assert!(replacement
         .reclaim_object_payload_if_unleased(&bucket, &key, committed.generation_id)
         .unwrap());
     assert!(!replacement
         .payload_reclaim_exists(&bucket, &key, committed.generation_id)
         .unwrap());
+    let references = map
+        .node(node_ids[1])
+        .unwrap()
+        .storage_node()
+        .cluster_map_history_route_references()
+        .unwrap();
+    assert!(!references.iter().any(|reference| reference
+        == crate::PgClusterMapHistoryRouteReference::new(
+            crate::PgClusterMapHistoryRouteReferenceKind::LivePlacement,
+            ClusterEpoch::INITIAL,
+            PgId::new(0),
+        )));
     for shard_index in 0..ec.k + ec.m {
         let key = ShardKey::new(
             &committed.segment_okh,
