@@ -1,0 +1,11 @@
+{
+  "format": "s3-unversioned-empty-v2",
+  "events": [
+    {"event":"invoke","id":1,"logical":1,"frontend":"east","bucket":"example","key":"a","request":{"method":"PUT","body":"QQ=="}},
+    {"event":"finish","id":1,"outcome":{"kind":"http","status":200,"body":"","etag":"opaque-A"}},
+    {"event":"invoke","id":2,"logical":2,"frontend":"west","bucket":"example","key":"b","request":{"method":"PUT","body":"Qg=="}},
+    {"event":"finish","id":2,"outcome":{"kind":"http","status":200,"body":"","etag":"opaque-A"}},
+    {"event":"invoke","id":3,"logical":3,"frontend":"east","bucket":"example","key":"a","request":{"method":"GET"}},
+    {"event":"finish","id":3,"outcome":{"kind":"http","status":200,"body":"Qg==","length":1,"etag":"opaque-A"}}
+  ]
+}

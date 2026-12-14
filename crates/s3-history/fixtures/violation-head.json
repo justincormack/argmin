@@ -1,0 +1,9 @@
+{
+  "format": "s3-unversioned-empty-v2",
+  "events": [
+    {"event":"invoke","id":1,"logical":1,"frontend":"east","bucket":"example","key":"a","request":{"method":"PUT","body":"QQ=="}},
+    {"event":"finish","id":1,"outcome":{"kind":"http","status":200,"body":"","etag":"opaque-A"}},
+    {"event":"invoke","id":2,"logical":2,"frontend":"west","bucket":"example","key":"a","request":{"method":"HEAD"}},
+    {"event":"finish","id":2,"outcome":{"kind":"http","status":200,"body":"","length":2,"etag":"opaque-A"}}
+  ]
+}

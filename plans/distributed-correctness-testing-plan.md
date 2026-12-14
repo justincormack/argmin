@@ -3,9 +3,10 @@
 
 # Distributed correctness testing
 
-Roadmap status **Next**, 2026-12-14. This work can start independently of
-storage cleanup, replacement and automatic rejoin. Baseline reviewed at
-`fec7674a`.
+Roadmap status **Active**, 2026-12-14. The [offline checker](../crates/s3-history/README.md)
+and replay corpus are implemented. Next, record histories from healthy
+frontends in milestone 2. This work proceeds independently of replacement
+and automatic rejoin.
 
 ## Decision
 
@@ -62,16 +63,16 @@ Check per-key linearizability. Each completed operation must fit at one
 instant between invocation and completion in an ordering that explains all
 observations. Model each key as absent or holding one value. A successful
 PUT sets the value, a successful DELETE leaves the key absent, and GET and
-HEAD must each agree with one
-possible state during their respective intervals. A missing-key response
+HEAD must each agree with one possible state during their respective
+intervals. A missing-key response
 observes absence. Validate complete GET bytes and the observable metadata
 for each read. HEAD can only distinguish values its headers distinguish.
 Treat ETags as opaque. Check status, error shape and body completeness
 separately so a wire failure cannot disappear inside a legal ordering.
 
-Keep the model pure and test-only. A module in
-[`test-util`](../crates/test-util) could be shared by storage tests and the
-S3 driver without introducing a server dependency. Keep HTTP decoding,
+Keep the model pure and test-only. The [`s3-history` crate](../crates/s3-history)
+can be shared by storage tests and the S3 driver without introducing a
+server dependency. Keep HTTP decoding,
 artifact encoding and server diagnostics outside the model. Never use
 production metadata apply, routing decisions or logged commit order to
 determine the expected result.
@@ -106,7 +107,8 @@ for both reads. Blanket permission to return either value would miss the bug.
 3. Return a legal ordering, an explained violation after exhaustive search,
    or an inconclusive result with the reason. Record search bounds and work
    performed. Exhaustion, incomplete input and unsupported semantics cannot
-   pass a gate. For diagnosis, find a failing prefix that includes every
+   pass a gate. Diagnose the first violating bucket/key in lexical order.
+   Another key may have failed earlier. Find a prefix that includes every
    invocation up to the cut, treating unfinished attempts as pending.
    Arbitrarily removing a write can manufacture an impossible read.
 
@@ -117,6 +119,25 @@ after acknowledged writes, impossible reversals, resurrection after delete,
 wrong-key bytes and inconsistent HEAD metadata. Test invalid input and
 budget exhaustion. Commit small passing and failing fixtures with expected
 verdicts and a documented offline replay command.
+
+### Offline evidence
+
+The first implementation uses a versioned JSON event stream, exact bytes,
+opaque ETags and lengths. It accepts up to 64 attempts per key and defaults
+to 100,000 search states across keys and prefix diagnosis. Unsupported HTTP
+outcomes are inconclusive. The recorder must validate HTTP framing and
+decode S3 errors before projecting a complete observation.
+
+The v2 trace uses padded Base64 for exact request and response bytes.
+In three debug replays of a single 4 MiB PUT containing the byte sequence
+0–255 repeated, peak RSS measured with `/usr/bin/time -f %M` fell from
+134–135 MiB with JSON arrays to 17–20 MiB. Replay still holds all decoded
+payloads in memory. Measure aggregate memory on the milestone 2 workload.
+
+The focused suite (`cargo nextest run -p s3-history`) includes CLI replay of
+nine fixtures and an independent permutation comparison of 15,000 tiny
+histories. See the [format and replay instructions](../crates/s3-history/README.md).
+These are synthetic histories. No live cluster behavior was measured.
 
 ## 2. Recorder and healthy baseline
 

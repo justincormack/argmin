@@ -1,0 +1,7 @@
+{
+  "format": "s3-unversioned-empty-v2",
+  "events": [
+    {"event":"invoke","id":1,"logical":1,"frontend":"east","bucket":"example","key":"a","request":{"method":"GET"}},
+    {"event":"finish","id":1,"outcome":{"kind":"truncated"}}
+  ]
+}
