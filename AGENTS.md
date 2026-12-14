@@ -14,8 +14,6 @@ important areas like concurrency.
 The plans/ folder is for work plans. Remember to adjust these if during implementation things change and the
 plan detail needs correcting.
 
-Under tmp/ but not committed to repo are clones of dependencies so we can read code
-
 ## Stability of interfaces and backwards compatibility
 
 We are in pre-release state. That means no code needs to be added to migrate database schemas at present, as
@@ -40,7 +38,8 @@ Use `./scripts/coverage` to measure integration test coverage, which is the main
 not unit test coverage.
 
 Always run the full test suite before comitting in case something unexpected breaks. Use `cargo nextest run`
-fir running tests as it is faster than `cargo test`.
+for running tests as it is faster than `cargo test`. If the change is clearly documentation only you can omit
+this.
 
 Final validation runs cheap checks before the full suite, in this order:
 
