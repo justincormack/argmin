@@ -2177,43 +2177,60 @@ fn control_plane_raft_tls_peer_transport_bounds_handshake_absolutely() {
 
 #[test]
 fn control_plane_raft_tls_peer_transport_bounds_trickled_response_absolutely() {
+    use std::io::BufRead;
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let address = listener.local_addr().unwrap();
+    let endpoint = raft_peer_test_tls_endpoint(address.port());
+    let (resume, resumed) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).unwrap();
         let connection =
             rustls::ServerConnection::new(raft_peer_test_tls_server_config(true)).unwrap();
         let mut stream = rustls::StreamOwned::new(connection, stream);
-        read_control_plane_raft_peer_transport_frame(&mut stream, 1024).unwrap();
-        let mut response = Vec::new();
-        write_raft_u32(&mut response, 8);
-        response.extend_from_slice(b"response");
-        for byte in response {
-            if stream
-                .write_all(std::slice::from_ref(&byte))
-                .and_then(|()| stream.flush())
-                .is_err()
-            {
+        let request = read_control_plane_raft_peer_transport_frame(&mut stream, 1024).unwrap();
+        assert_eq!(request, b"request-frame");
+
+        // Send the header and first payload byte in one TLS record.
+        stream.write_all(b"\x00\x00\x00\x08r").unwrap();
+        stream.flush().unwrap();
+        resumed.recv().unwrap();
+        for byte in b"esponse" {
+            thread::sleep(Duration::from_millis(30));
+            if stream.write_all(std::slice::from_ref(byte)).and_then(|()| stream.flush()).is_err() {
                 break;
             }
-            thread::sleep(Duration::from_millis(30));
         }
     });
-    let endpoint = raft_peer_test_tls_endpoint(port);
-    let transport = raft_peer_test_configured_transport(2, endpoint.clone());
 
-    let error =
-        ControlPlaneRaftTypeConfig::run(transport.exchange(ControlPlaneRaftPeerFrameExchange {
-            target: 2,
-            endpoint: endpoint.advertised_endpoint().to_owned(),
-            request_frame: b"request-frame".to_vec(),
-            max_frame_bytes: 1024,
-            connect_timeout: Duration::from_secs(1),
-            deadline: Instant::now() + Duration::from_millis(80),
-            context_prefix: "",
-        }))
-        .unwrap_err();
-
+    let connection = rustls::ClientConnection::new(
+        endpoint.tls_client_config_for_test(),
+        ServerName::try_from("localhost").unwrap().to_owned(),
+    )
+    .unwrap();
+    let socket = TcpStream::connect(address).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut client = rustls::StreamOwned::new(connection, socket);
+    write_control_plane_raft_peer_transport_frame(&mut client, b"request-frame").unwrap();
+    client.flush().unwrap();
+    // Buffer the prefix without consuming it. The short deadline must test
+    // response progress independently of scheduling and TLS setup.
+    assert_eq!(client.fill_buf().unwrap(), b"\x00\x00\x00\x08r");
+    let deadline = Instant::now() + Duration::from_millis(80);
+    let socket = peer_transport::deadline_tcp_stream_for_test(client.sock, deadline);
+    let mut client = rustls::StreamOwned::new(client.conn, socket);
+    resume.send(()).unwrap();
+    let error = read_control_plane_raft_peer_transport_frame(&mut client, 1024).unwrap_err();
+    drop(client);
+    let ControlPlaneError::Io { diagnostic } = &error else {
+        panic!("expected response read timeout, got {error:?}");
+    };
+    assert_eq!(diagnostic.context(), "read control-plane OpenRaft peer transport frame payload");
+    assert!(matches!(diagnostic.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
+    assert!(Instant::now() >= deadline);
+    let error = ControlPlaneRaftPeerFrameExchangeError::new("read transport", error);
     assert!(matches!(
         raft_peer_transport_rpc_error("TLS/TCP", 2, error),
         RPCError::Unreachable(_)

@@ -2015,6 +2015,14 @@ struct ControlPlaneRaftDeadlineTcpStream {
     deadline: Instant,
 }
 
+#[cfg(test)]
+pub(super) fn deadline_tcp_stream_for_test(
+    stream: TcpStream,
+    deadline: Instant,
+) -> impl Read + Write {
+    ControlPlaneRaftDeadlineTcpStream { stream, deadline }
+}
+
 impl ControlPlaneRaftDeadlineTcpStream {
     fn apply_deadline(&self) -> io::Result<()> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
