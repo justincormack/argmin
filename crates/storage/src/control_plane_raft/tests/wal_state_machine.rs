@@ -1800,9 +1800,13 @@ fn control_plane_raft_checkpoint_refreshes_snapshot_after_state_machine_export()
         state_machine.apply_entry(applied.clone()).unwrap();
         let applied_log_id = applied.log_id;
 
+        // Restoring the seeded leader can append a blank entry at startup
+        // even with election timers disabled. Keep the applied tip fixed.
+        let mut config = test_raft_config("control-plane-raft-checkpoint-refresh-isolation-test");
+        Arc::make_mut(&mut config).enable_leader_restore = Some(false);
         let raft = Raft::<ControlPlaneRaftTypeConfig, ControlPlaneRaftStateMachine>::new(
             1,
-            test_raft_config("control-plane-raft-checkpoint-refresh-isolation-test"),
+            config,
             UnreachableRaftNetworkFactory,
             log_store.clone(),
             state_machine,
