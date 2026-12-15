@@ -27,40 +27,57 @@ pub fn read_condition_from_headers(req: &S3Request) -> ReadCondition {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct UnsupportedWriteCondition;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteConditionError {
+    EmptyIfMatch,
+    IfMatch,
+    IfNoneMatch,
+    Both,
+}
 
-impl From<UnsupportedWriteCondition> for ServerError {
-    fn from(_: UnsupportedWriteCondition) -> Self {
-        Self::NotImplemented {
-            feature: "A header you provided implies functionality that is not implemented"
-                .to_owned(),
+impl WriteConditionError {
+    pub(super) fn header(self) -> &'static str {
+        match self {
+            Self::EmptyIfMatch | Self::IfMatch => "If-Match",
+            Self::IfNoneMatch => "If-None-Match",
+            Self::Both => "If-Match,If-None-Match",
         }
     }
 }
 
-/// Parse once at PUT selection. The dispatcher defers any rejection until
-/// earlier authentication, admission and metadata checks have completed.
-pub(super) fn parse_write_condition(
-    req: &S3Request,
-) -> Result<WriteCondition, UnsupportedWriteCondition> {
+/// Keep the invalid header combination, never its value. In particular an
+/// empty entity tag must not acquire a conditional execution subject.
+pub(super) fn parse_put_condition(req: &S3Request) -> Result<WriteCondition, WriteConditionError> {
+    match parse_write_condition(req)? {
+        WriteCondition::IfMatch(etag) if etag.as_str().is_empty() => {
+            Err(WriteConditionError::EmptyIfMatch)
+        }
+        condition => Ok(condition),
+    }
+}
+
+fn parse_write_condition(req: &S3Request) -> Result<WriteCondition, WriteConditionError> {
+    use WriteConditionError as E;
     match (req.header("if-match"), req.header("if-none-match")) {
         (None, None) => Ok(WriteCondition::None),
         (None, Some(value)) if value.trim() == "*" => Ok(WriteCondition::IfNoneMatchStar),
+        (None, Some(_)) => Err(E::IfNoneMatch),
         (Some(value), None) => {
-            let etag =
-                SpecificEtag::new(value.to_string()).map_err(|_| UnsupportedWriteCondition)?;
+            let etag = SpecificEtag::new(value.to_string()).map_err(|_| E::IfMatch)?;
             if etag.as_str() == "*" {
-                return Err(UnsupportedWriteCondition);
+                return Err(E::IfMatch);
             }
             Ok(WriteCondition::IfMatch(etag))
         }
-        _ => Err(UnsupportedWriteCondition),
+        (Some(_), Some(_)) => Err(E::Both),
     }
 }
 
+/// Copy, multipart completion and POST retain their own validation order.
 pub fn write_condition_from_headers(req: &S3Request) -> Result<WriteCondition, ServerError> {
-    parse_write_condition(req).map_err(Into::into)
+    parse_write_condition(req).map_err(|_| ServerError::NotImplemented {
+        feature: "A header you provided implies functionality that is not implemented".to_owned(),
+    })
 }
 
 /// Extract delete conditions from an S3 request's headers.

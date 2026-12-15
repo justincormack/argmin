@@ -24,7 +24,7 @@ pub mod chunked;
 pub mod conditional;
 mod contracts;
 use contracts::{s3_response_to_hyper, ResponseOwner, ResponseTraceMeta};
-pub use contracts::{DispatchedResponse, StreamingPutRequest};
+pub use contracts::{BufferedPutRequest, DispatchedResponse, StreamingPutRequest};
 pub mod multipart;
 pub mod operation;
 pub mod request;
@@ -622,7 +622,7 @@ fn complete_multipart_write_condition_from_headers(
     write_condition_from_headers(req)
 }
 
-fn reject_directory_bucket_only_object_features(req: &S3Request) -> Result<(), ServerError> {
+fn reject_copy_directory_features(req: &S3Request) -> Result<(), ServerError> {
     const DIRECTORY_BUCKET_ONLY_OBJECT_HEADERS: [&str; 6] = [
         "x-amz-write-offset-bytes",
         "x-amz-rename-source",
@@ -2359,7 +2359,7 @@ impl HttpFrontend {
                 key,
                 source,
             } => {
-                reject_directory_bucket_only_object_features(req)?;
+                reject_copy_directory_features(req)?;
                 let copy_source = source.value();
                 let (src_bucket, src_key, src_version_id) = parse_copy_source_header(copy_source)?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -4773,8 +4773,7 @@ impl HttpFrontend {
                 &upload,
             )?;
 
-        validate_request_checksum_headers(req, false, false, false)?;
-        let content_md5 = ContentMd5Claim::from_request(req)?;
+        let content_md5 = validate_request_checksum_headers(req, false, false, false)?.content_md5;
         let claimed_checksum = extract_checksum_header(req)?;
         let sse_customer_request = parse_sse_customer_request(req)?;
         let mut checksum_response: Vec<(String, String)> = Vec::new();
@@ -5549,15 +5548,33 @@ fn apply_sse_customer_write_response_headers(
     ));
 }
 
+enum ManagedEncryptionError {
+    Duplicate(&'static str),
+    InvalidArgument { reason: String },
+    Kms,
+}
+
+impl From<ManagedEncryptionError> for ServerError {
+    fn from(value: ManagedEncryptionError) -> Self {
+        match value {
+            ManagedEncryptionError::Duplicate(header) => Self::InvalidRequest {
+                reason: format!("duplicate header: {header}"),
+            },
+            ManagedEncryptionError::InvalidArgument { reason } => Self::InvalidArgument { reason },
+            ManagedEncryptionError::Kms => Self::NotImplemented {
+                feature: "SSE-KMS object encryption".to_owned(),
+            },
+        }
+    }
+}
+
 fn parse_managed_encryption_request(
     req: &S3Request,
     sse_customer_present: bool,
-) -> Result<Option<ManagedEncryptionAlgorithm>, ServerError> {
+) -> Result<Option<ManagedEncryptionAlgorithm>, ManagedEncryptionError> {
     for header in [SSE_HEADER, SSE_KMS_KEY_ID_HEADER] {
         if header_count(req, header) > 1 {
-            return Err(ServerError::InvalidRequest {
-                reason: format!("duplicate header: {header}"),
-            });
+            return Err(ManagedEncryptionError::Duplicate(header));
         }
     }
 
@@ -5565,28 +5582,26 @@ fn parse_managed_encryption_request(
     let kms_key_id = req.header(SSE_KMS_KEY_ID_HEADER);
 
     if sse_customer_present && (server_side_encryption.is_some() || kms_key_id.is_some()) {
-        return Err(ServerError::InvalidArgument {
+        return Err(ManagedEncryptionError::InvalidArgument {
             reason: "x-amz-server-side-encryption may not be used with SSE-C headers".to_string(),
         });
     }
 
     match (server_side_encryption, kms_key_id) {
         (None, None) => Ok(None),
-        (None, Some(_)) => Err(ServerError::InvalidArgument {
+        (None, Some(_)) => Err(ManagedEncryptionError::InvalidArgument {
             reason:
                 "x-amz-server-side-encryption-aws-kms-key-id requires x-amz-server-side-encryption: aws:kms"
                     .to_string(),
         }),
         (Some("AES256"), None) => Ok(Some(ManagedEncryptionAlgorithm::Aes256)),
-        (Some("AES256"), Some(_)) => Err(ServerError::InvalidArgument {
+        (Some("AES256"), Some(_)) => Err(ManagedEncryptionError::InvalidArgument {
             reason:
                 "x-amz-server-side-encryption-aws-kms-key-id may not be used with x-amz-server-side-encryption: AES256"
                     .to_string(),
         }),
-        (Some("aws:kms"), _) => Err(ServerError::NotImplemented {
-            feature: "SSE-KMS object encryption".to_string(),
-        }),
-        (Some(other), _) => Err(ServerError::InvalidArgument {
+        (Some("aws:kms"), _) => Err(ManagedEncryptionError::Kms),
+        (Some(other), _) => Err(ManagedEncryptionError::InvalidArgument {
             reason: format!("invalid x-amz-server-side-encryption value: {other}"),
         }),
     }
@@ -5697,27 +5712,15 @@ impl ContentMd5Claim {
     }
 }
 
-fn validate_content_md5(req: &S3Request) -> Result<(), ServerError> {
-    let Some(claim) = ContentMd5Claim::from_request(req)? else {
-        return Ok(());
-    };
-    let actual = argmin_crypto::digest::md5(&req.body);
-    let mut actual_bytes = [0u8; 16];
-    actual_bytes.copy_from_slice(actual.as_ref());
-    claim.verify(&actual_bytes)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestChecksumRequirement {
-    Optional,
     ContentMd5OrChecksumHeader,
     PutBucketLifecycle,
-    PutObjectWithObjectLock,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RequestChecksumState {
-    has_content_md5: bool,
+    content_md5: Option<ContentMd5Claim>,
     has_checksum_header: bool,
     has_trailing_checksum: bool,
 }
@@ -5780,7 +5783,6 @@ fn validate_request_checksum_headers(
     allow_trailing_checksum: bool,
     validate_sdk_algorithm: bool,
 ) -> Result<RequestChecksumState, ServerError> {
-    let has_content_md5 = req.header("content-md5").is_some();
     let checksum_header = extract_encoded_checksum_header(req)?;
     let has_checksum_header = checksum_header.is_some();
     let trailing_checksum_algorithm = allow_trailing_checksum
@@ -5797,15 +5799,17 @@ fn validate_request_checksum_headers(
         )?;
     }
 
-    if verify_body {
-        validate_content_md5(req)?;
-    } else {
-        ContentMd5Claim::from_request(req)?;
+    let content_md5 = ContentMd5Claim::from_request(req)?;
+    if let Some(claim) = content_md5.filter(|_| verify_body) {
+        let actual = argmin_crypto::digest::md5(&req.body);
+        let mut actual_bytes = [0u8; 16];
+        actual_bytes.copy_from_slice(actual.as_ref());
+        claim.verify(&actual_bytes)?;
     }
     validate_checksum_headers(req, verify_body)?;
 
     Ok(RequestChecksumState {
-        has_content_md5,
+        content_md5,
         has_checksum_header,
         has_trailing_checksum,
     })
@@ -5816,35 +5820,20 @@ fn require_request_checksum(
     requirement: RequestChecksumRequirement,
 ) -> Result<RequestChecksumState, ServerError> {
     let state = validate_request_checksum_headers(req, true, false, true)?;
-    match requirement {
-        RequestChecksumRequirement::Optional => Ok(state),
-        RequestChecksumRequirement::ContentMd5OrChecksumHeader => {
-            if !state.has_content_md5 && !state.has_checksum_header {
-                return Err(ServerError::InvalidRequest {
-                    reason:
-                        "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
-                            .to_string(),
-                });
+    if state.content_md5.is_none() && !state.has_checksum_header {
+        let reason = match requirement {
+            RequestChecksumRequirement::ContentMd5OrChecksumHeader => {
+                "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
             }
-            Ok(state)
-        }
-        RequestChecksumRequirement::PutBucketLifecycle => {
-            if !state.has_content_md5 && !state.has_checksum_header {
-                return Err(ServerError::InvalidRequest {
-                    reason: "Missing required header for this request: Content-MD5".to_string(),
-                });
+            RequestChecksumRequirement::PutBucketLifecycle => {
+                "Missing required header for this request: Content-MD5"
             }
-            Ok(state)
-        }
-        RequestChecksumRequirement::PutObjectWithObjectLock => {
-            if !state.has_content_md5 && !state.has_checksum_header {
-                return Err(ServerError::InvalidRequest {
-                    reason: "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters".to_string(),
-                });
-            }
-            Ok(state)
-        }
+        };
+        return Err(ServerError::InvalidRequest {
+            reason: reason.into(),
+        });
     }
+    Ok(state)
 }
 
 /// Map a checksum header name (e.g. `x-amz-checksum-crc32`) to its

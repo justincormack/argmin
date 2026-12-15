@@ -5885,3 +5885,148 @@ fn test_conditional_response_shapes() {
         s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;
     });
 }
+
+#[test]
+fn test_put_object_invalid_condition_wire_and_precedence() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let put =
+            |headers: &[(&str, &str)]| raw_object_with("PUT", &bucket, "obj", b"invalid", headers);
+        let empty = [put(&[("if-match", "")]), put(&[("if-match", "\"\"")])];
+        let invalid_match = [
+            put(&[("if-match", "*")]),
+            put(&[("if-match", "\"*\"")]),
+            put(&[
+                ("if-match", "*"),
+                ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ]),
+            put(&[("if-match", "*"), ("content-md5", "broken")]),
+            put(&[
+                ("if-match", "*"),
+                ("x-amz-website-redirect-location", "bad"),
+            ]),
+            put(&[("if-match", "*"), ("x-amz-object-lock-mode", "bad")]),
+        ];
+        let invalid_none = [
+            put(&[("if-none-match", "\"abc\"")]),
+            put(&[("if-none-match", "")]),
+        ];
+        let multiple = [
+            put(&[("if-match", "\"abc\""), ("if-none-match", "*")]),
+            put(&[("if-match", ""), ("if-none-match", "*")]),
+        ];
+        let read = raw_object_with("GET", &bucket, "obj", b"", &[]);
+        cleanup(&bucket, &["obj"]).await;
+
+        assert_eq!(read.status, 404);
+        for response in empty {
+            let expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+                 <Message>The value provided for the If-Match query parameter cannot be empty for this API.</Message>\
+                 <ArgumentName>If-Match</ArgumentName><RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>";
+            assert_shape(
+                "PutObject empty If-Match",
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(expected),
+            );
+        }
+        for (responses, header, detail) in [
+            (
+                invalid_match.as_slice(),
+                "If-Match",
+                "We don't accept the provided value of If-Match header for this API",
+            ),
+            (
+                invalid_none.as_slice(),
+                "If-None-Match",
+                "We don't accept the provided value of If-None-Match header for this API",
+            ),
+            (
+                multiple.as_slice(),
+                "If-Match,If-None-Match",
+                "Multiple conditional request headers present in the request",
+            ),
+        ] {
+            let expected = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
+                 <Message>A header you provided implies functionality that is not implemented</Message>\
+                 <Header>{header}</Header><additionalMessage>{detail}</additionalMessage>\
+                 <RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+            );
+            let spec = shape()
+                .status(501)
+                .headers(error_response_headers())
+                .header("cache-control", "no-store")
+                .body(expected);
+            for response in responses {
+                assert_shape("PutObject unsupported condition", response, &spec);
+            }
+        }
+    });
+}
+
+#[test]
+fn test_put_object_repeated_condition_wire() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let etag = put_object(&bucket, "obj", b"original").await;
+        let put =
+            |headers: &[(&str, &str)]| raw_object_with("PUT", &bucket, "obj", b"updated", headers);
+        let cases = [
+            (
+                "If-Match",
+                put(&[("If-Match", etag.as_str()), ("If-Match", "\"wrong\"")]),
+            ),
+            (
+                "If-Match",
+                put(&[("If-Match", "*"), ("If-Match", "\"wrong\"")]),
+            ),
+            (
+                "If-None-Match",
+                put(&[("If-None-Match", "*"), ("If-None-Match", "*")]),
+            ),
+            (
+                "If-None-Match",
+                put(&[("If-None-Match", "\"abc\""), ("If-None-Match", "*")]),
+            ),
+            (
+                "If-None-Match",
+                put(&[
+                    ("If-None-Match", "*"),
+                    ("If-None-Match", "*"),
+                    ("If-Match", "*"),
+                ]),
+            ),
+            (
+                "If-Match",
+                put(&[
+                    ("If-Match", "*"),
+                    ("If-Match", "*"),
+                    ("x-amz-rename-source", "/src"),
+                ]),
+            ),
+        ];
+        let read = raw_object_with("GET", &bucket, "obj", b"", &[]);
+        cleanup(&bucket, &["obj"]).await;
+
+        assert_eq!(read.status, 200);
+        assert_eq!(read.body, "original");
+        for (header, response) in cases {
+            let expected = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code>\
+                 <Message>Duplicate header name found: {header}</Message>\
+                 <RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+            );
+            assert_shape(
+                "PutObject duplicate condition",
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(expected),
+            );
+        }
+    });
+}

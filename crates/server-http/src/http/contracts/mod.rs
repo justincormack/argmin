@@ -11,13 +11,16 @@ use std::sync::Arc;
 
 use super::response::{S3Response, WireResponseIds};
 use super::router::{ObjectMethod, StreamingPut};
-use super::{HttpFrontend, S3Request, ServiceRequest};
+use super::{HttpFrontend, ServiceRequest};
 use crate::error::ServerError;
 use server_core::conditional::{ConditionalExecution, WriteCondition};
 
 mod buffered;
 mod execution;
 mod mapped;
+mod put;
+pub use put::{BufferedPutRequest, StreamingPutRequest};
+pub(super) use put::{PutRejection, PutValidationError};
 #[cfg(test)]
 #[path = "tests/permissions.rs"]
 mod permission_tests;
@@ -131,9 +134,11 @@ struct Authority {
     stage: Stage,
 }
 
-pub(super) struct Failure {
-    authority: Authority,
-    error: Arc<ServerError>,
+pub(super) struct Failure(FailureKind);
+
+enum FailureKind {
+    Shared(Authority, Arc<ServerError>),
+    Put(PutRejection),
 }
 
 // This conversion is local to the validation/execution dispatcher below, not
@@ -146,37 +151,6 @@ enum DispatchFailure {
 impl From<ServerError> for DispatchFailure {
     fn from(error: ServerError) -> Self {
         Self::Validation(error)
-    }
-}
-
-struct SelectedPut {
-    contract: Arc<Contract>,
-    condition: Result<WriteCondition, super::conditional::UnsupportedWriteCondition>,
-}
-
-impl SelectedPut {
-    fn new(
-        request: &ServiceRequest,
-        bucket: &storage::BucketName,
-        key: &str,
-        body: BodyMode,
-    ) -> Self {
-        let condition = super::conditional::parse_write_condition(request.request());
-        let predicate = match &condition {
-            Ok(condition) if !condition.is_empty() => Some(ConditionalRequest::Write {
-                execution: ConditionalExecution::new(),
-                bucket: bucket.to_string(),
-                key: key.to_owned(),
-                condition: condition.clone(),
-            }),
-            _ => None,
-        };
-        let conditional = !matches!(condition, Ok(WriteCondition::None));
-        let contract = Contract::object(request, Profile::Put { conditional, body }, predicate);
-        Self {
-            contract,
-            condition,
-        }
     }
 }
 
@@ -409,16 +383,13 @@ impl Contract {
             | E::InvalidTag { .. }
             | E::InvalidTaggingHeader { .. }
             | E::MetadataTooLargeDetailed { .. }
-            | E::RequestHeaderSectionTooLarge
-            | E::HeaderNotImplemented { .. }
-            | E::QueryParameterNotImplemented { .. } => {
+            | E::RequestHeaderSectionTooLarge => {
                 stage == Stage::Validation && matches!(self.profile, Profile::Put { .. })
             }
-            // Managed/SSE-C write encryption setup also runs inside the
-            // coordinator for both PUT body modes.
+            // Missing encryption providers are execution failures. PUT
+            // validation has its own typed unsupported-feature outcomes.
             E::NotImplemented { .. } => {
-                matches!(self.profile, Profile::Put { .. })
-                    && matches!(stage, Stage::Validation | Stage::Execution)
+                matches!(self.profile, Profile::Put { .. }) && stage == Stage::Execution
             }
             E::ContentMd5Mismatch | E::ChecksumDigestMismatch { .. } => {
                 matches!(
@@ -478,25 +449,32 @@ impl Contract {
 
 impl Authority {
     fn failure(self, error: ServerError) -> Failure {
-        Failure {
-            authority: self,
-            error: Arc::new(error),
-        }
+        Failure(FailureKind::Shared(self, Arc::new(error)))
     }
 }
 
 impl Failure {
     pub(super) fn error(&self) -> &ServerError {
-        &self.error
+        match &self.0 {
+            FailureKind::Shared(_, error) => error,
+            FailureKind::Put(rejection) => rejection.source(),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn into_error(self) -> ServerError {
-        Arc::try_unwrap(self.error).expect("unrendered failure has a unique source")
+        let source = match self.0 {
+            FailureKind::Shared(_, source) => source,
+            FailureKind::Put(rejection) => rejection.into_source(),
+        };
+        Arc::try_unwrap(source).expect("unrendered failure has a unique source")
     }
 
     pub(super) fn render(&self) -> DispatchedResponse {
-        mapped::render(&self.authority, Arc::clone(&self.error))
+        match &self.0 {
+            FailureKind::Shared(authority, error) => mapped::render(authority, Arc::clone(error)),
+            FailureKind::Put(rejection) => mapped::put_validation_failed(rejection),
+        }
     }
 }
 
@@ -649,50 +627,6 @@ pub(super) fn abort_response(
         )),
     );
     mapped
-}
-
-/// Keep the selected PUT contract with the request across worker handoff.
-///
-/// An independent request and target cannot enter streaming preparation.
-///
-/// ```compile_fail,E0061
-/// use server_http::http::{request::ServiceRequest, StreamingPutRequest};
-/// fn substitute(request: ServiceRequest, bucket: storage::BucketName, key: String) {
-///     let _ = StreamingPutRequest::new(request, bucket, key);
-/// }
-/// ```
-pub struct StreamingPutRequest {
-    selected: StreamingPut,
-    put: SelectedPut,
-}
-
-impl StreamingPutRequest {
-    #[must_use]
-    pub fn new(selected: StreamingPut) -> Self {
-        let put = SelectedPut::new(
-            selected.request(),
-            selected.bucket(),
-            selected.key(),
-            BodyMode::Streaming,
-        );
-        Self { selected, put }
-    }
-
-    pub(super) fn request(&self) -> &S3Request {
-        self.selected.request().request()
-    }
-
-    pub(super) fn contract(&self) -> &Arc<Contract> {
-        &self.put.contract
-    }
-
-    pub(super) fn prepare(
-        self,
-        frontend: &HttpFrontend,
-        chunked: bool,
-    ) -> Result<super::StreamingPutContext, Failure> {
-        streaming::prepare(frontend, self, chunked)
-    }
 }
 
 pub(super) fn execute<T>(

@@ -161,49 +161,197 @@ async fn scoped_put_evaluated_conditions_preserve_412_and_missing_if_match_404_i
     }
 }
 
+async fn contract_validation_put(
+    frontend: &HttpFrontend,
+    addr: &str,
+    streaming: bool,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> ContractWireResponse {
+    let payload = b"validation payload";
+    if !streaming {
+        let request = contract_buffered_put_headers(path, payload, headers);
+        return contract_collect_buffered_put(frontend.handle_s3_request(request)).await;
+    }
+    let signed = sign_headers("PUT", path, addr, payload, headers);
+    let extras: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\n\
+         x-amz-content-sha256: {}\r\n{extras}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization,
+        signed.amz_date,
+        signed.amz_content_sha256,
+        payload.len()
+    );
+    ContractWireResponse::from_wire(&send_raw_http_request(addr, &request, payload))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_put_unsupported_condition_preserves_validation_order() {
     const HOST: &str = "contract-invalid-write-condition";
+    const PATH: &str = "/contract-bucket/key";
+    const RENAME: &str = "/contract-bucket/key?renameObject";
+    const MATCH: &str = "<Header>If-Match</Header><additionalMessage>We don't accept the provided value of If-Match header for this API</additionalMessage>";
+    const NONE: &str = "<Header>If-None-Match</Header><additionalMessage>We don't accept the provided value of If-None-Match header for this API</additionalMessage>";
+    const BOTH: &str = "<Header>If-Match,If-None-Match</Header><additionalMessage>Multiple conditional request headers present in the request</additionalMessage>";
     let tmp = test_util::tempdir();
     let mut frontend = setup_frontend(tmp.path());
     Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
     create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST, move |observation| {
+        tx.send(observation).unwrap();
+    });
     let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
-    let path = "/contract-bucket/key";
-    let payload = b"must stay unpublished";
+    let cases = [
+        (PATH, vec![("if-match", "*")], "Condition(IfMatch)", MATCH),
+        (
+            PATH,
+            vec![
+                ("if-match", "*"),
+                ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ],
+            "Condition(IfMatch)",
+            MATCH,
+        ),
+        (
+            PATH,
+            vec![("if-match", "*"), ("content-md5", "broken")],
+            "Condition(IfMatch)",
+            MATCH,
+        ),
+        (
+            PATH,
+            vec![("if-none-match", "\"secret\"")],
+            "Condition(IfNoneMatch)",
+            NONE,
+        ),
+        (
+            PATH,
+            vec![("if-match", ""), ("if-none-match", "*")],
+            "Condition(Both)",
+            BOTH,
+        ),
+        (
+            RENAME,
+            vec![("if-match", "*")],
+            "RenameObject",
+            "<QueryParameter>renameObject</QueryParameter>",
+        ),
+        (
+            RENAME,
+            vec![("x-amz-write-offset-bytes", "0")],
+            "WriteOffset",
+            "<Header>x-amz-write-offset-bytes</Header>",
+        ),
+        (
+            RENAME,
+            vec![
+                ("x-amz-write-offset-bytes", "0"),
+                ("x-amz-rename-source", "/src"),
+            ],
+            "RenameSource",
+            "<Header>x-amz-rename-source</Header>",
+        ),
+    ];
     for streaming in [false, true] {
-        for incomplete_encryption in [false, true] {
-            let mut headers = vec![("if-match", "*")];
-            if incomplete_encryption {
-                headers.push(("x-amz-server-side-encryption-customer-algorithm", "AES256"));
+        for (path, headers, kind, fields) in &cases {
+            let mut response =
+                contract_validation_put(&frontend, &addr, streaming, path, headers).await;
+            assert_eq!(response.status, 501, "{}", response.body);
+            assert_eq!(
+                response.headers.remove("cache-control").as_deref(),
+                Some("no-store")
+            );
+            if streaming {
+                assert_eq!(response.headers["transfer-encoding"], "chunked");
+                assert!(!response.headers.contains_key("content-length"));
             }
-            let response = if streaming {
-                let signed = sign_headers("PUT", path, &addr, payload, &headers);
-                let extras: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-                let request = format!(
-                    "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\n\
-                     x-amz-content-sha256: {}\r\n{extras}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    signed.authorization, signed.amz_date, signed.amz_content_sha256, payload.len()
-                );
-                ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, payload))
-            } else {
-                let request = contract_buffered_put_headers(path, payload, &headers);
-                contract_collect_buffered_put(frontend.handle_s3_request(request)).await
-            };
             let id = response.assert_xml_headers(HOST, None);
-            if incomplete_encryption {
-                assert_eq!(response.status, 400, "{}", response.body);
-                assert!(response.body.contains("must provide an appropriate secret key."));
+            let subject = if *kind == "RenameObject" {
+                "query parameter"
             } else {
-                assert_eq!(response.status, 501, "{}", response.body);
-                assert_eq!(response.body, format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
-                     <Message>A header you provided implies functionality that is not implemented</Message>\
-                     <Resource>{path}</Resource><RequestId>{id}</RequestId></Error>"
-                ));
-            }
+                "header"
+            };
+            assert_eq!(response.body, format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
+                 <Message>A {subject} you provided implies functionality that is not implemented</Message>\
+                 {fields}<RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+            ));
+            let observation = rx.try_recv().unwrap();
+            assert_eq!(observation.identity, format!("PutValidation({kind})"));
+            assert_eq!(observation.stage, "Validation");
+            assert_eq!(observation.source_code, "NotImplemented");
+            assert_eq!(observation.channel, "OrdinaryXml");
+            assert!(observation
+                .profile
+                .contains(if streaming { "Streaming" } else { "Buffered" }));
         }
+        for (header, expected, kind) in [
+            ("if-match", "If-Match", "DuplicateIfMatch"),
+            ("if-none-match", "If-None-Match", "DuplicateIfNoneMatch"),
+        ] {
+            let response = contract_validation_put(
+                &frontend,
+                &addr,
+                streaming,
+                PATH,
+                &[(header, "*"), (header, "*")],
+            )
+            .await;
+            assert_eq!(response.status, 400, "{}", response.body);
+            let id = response.assert_xml_headers(HOST, None);
+            assert_eq!(
+                response.body,
+                format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code>\
+                 <Message>Duplicate header name found: {expected}</Message>\
+                 <RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+            )
+            );
+            assert_eq!(
+                rx.try_recv().unwrap().identity,
+                format!("PutValidation({kind})")
+            );
+        }
+
+        let empty =
+            contract_validation_put(&frontend, &addr, streaming, PATH, &[("if-match", "")]).await;
+        let id = empty.assert_xml_headers(HOST, None);
+        assert_eq!(empty.status, 400);
+        assert_eq!(empty.body, format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+             <Message>The value provided for the If-Match query parameter cannot be empty for this API.</Message>\
+             <ArgumentName>If-Match</ArgumentName><RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap().identity,
+            "PutValidation(Condition(EmptyIfMatch))"
+        );
+
+        let kms = contract_validation_put(
+            &frontend,
+            &addr,
+            streaming,
+            PATH,
+            &[("x-amz-server-side-encryption", "aws:kms")],
+        )
+        .await;
+        let id = kms.assert_xml_headers(HOST, None);
+        assert_eq!(kms.status, 501);
+        assert_eq!(kms.body, format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
+             <Message>SSE-KMS object encryption</Message><Resource>{PATH}</Resource><RequestId>{id}</RequestId></Error>"
+        ));
+        assert_eq!(rx.try_recv().unwrap().identity, "PutValidation(Kms)");
     }
     let read = send_raw_http_request(&addr, &contract_signed_get(&addr, &[]), b"");
     assert_eq!(ContractWireResponse::from_wire(&read).status, 404);
+    assert_eq!(
+        storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster).unwrap(),
+        0
+    );
 }

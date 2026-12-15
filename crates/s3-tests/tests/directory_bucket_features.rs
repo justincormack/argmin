@@ -4,45 +4,38 @@
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use s3_tests::{
-    err_status, retrying_operation_aborted, send_signed_request, unique_bucket, RawResponse,
-    SendRetryingOperationAborted, CTX,
+    err_status, retrying_operation_aborted, send_signed_request,
+    shape::{assert_shape, error_response_headers, shape},
+    unique_bucket, RawResponse, SendRetryingOperationAborted, CTX,
 };
 
-fn assert_error_code(body: &str, code: &str) {
-    let expected = format!("<Code>{code}</Code>");
-    assert!(
-        body.contains(&expected),
-        "expected {expected} in body, got {body}"
-    );
-}
-
 fn assert_header_not_implemented(response: &RawResponse, header: &str) {
-    assert_eq!(
-        response.status, 501,
-        "unexpected status: {}",
-        response.status
+    let expected = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
+         <Message>A header you provided implies functionality that is not implemented</Message>\
+         <Header>{header}</Header><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
     );
-    assert_error_code(&response.body, "NotImplemented");
-    let expected = format!("<Header>{header}</Header>");
-    assert!(
-        response.body.contains(&expected),
-        "expected {expected} in body, got {}",
-        response.body
+    assert_directory_rejection(response, &expected);
+}
+
+fn assert_rename_not_implemented(response: &RawResponse) {
+    assert_directory_rejection(response,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
+         <Message>A query parameter you provided implies functionality that is not implemented</Message>\
+         <QueryParameter>renameObject</QueryParameter><RequestId>{request_id}</RequestId>\
+         <HostId>{host_id}</HostId></Error>"
     );
 }
 
-fn assert_query_parameter_not_implemented(response: &RawResponse, query_parameter: &str) {
-    assert_eq!(
-        response.status, 501,
-        "unexpected status: {}",
-        response.status
-    );
-    assert_error_code(&response.body, "NotImplemented");
-    let expected = format!("<QueryParameter>{query_parameter}</QueryParameter>");
-    assert!(
-        response.body.contains(&expected),
-        "expected {expected} in body, got {}",
-        response.body
+fn assert_directory_rejection(response: &RawResponse, expected: &str) {
+    assert_shape(
+        "PutObject directory feature",
+        response,
+        &shape()
+            .status(501)
+            .headers(error_response_headers())
+            .header("cache-control", "no-store")
+            .body(expected),
     );
 }
 
@@ -150,7 +143,7 @@ fn test_put_object_rename_object_query_not_implemented_on_standard_bucket() {
         let url = format!("{}/{}/{}?renameObject", CTX.endpoint(), bucket, key);
 
         let response = send_signed_request("PUT", &url, b"hello", [] as [(&str, &str); 0]);
-        assert_query_parameter_not_implemented(&response, "renameObject");
+        assert_rename_not_implemented(&response);
 
         let get_result = CTX
             .client()
@@ -234,5 +227,56 @@ fn test_delete_object_if_match_size_not_implemented_on_standard_bucket() {
         assert_eq!(err_status(&result), 501);
 
         cleanup_bucket(&bucket, &["obj"]).await;
+    });
+}
+
+#[test]
+fn test_put_object_directory_feature_precedence_and_ignored_rename_conditions() {
+    s3_tests::run(async {
+        let bucket = unique_bucket();
+        create_bucket_in_test_region(&bucket).await;
+        let url = format!("{}/{}/dst", CTX.endpoint(), bucket);
+        let rename = format!("{url}?renameObject");
+        let both = send_signed_request(
+            "PUT",
+            &rename,
+            b"hello",
+            [
+                ("x-amz-write-offset-bytes", "0"),
+                ("x-amz-rename-source", "/src"),
+            ],
+        );
+        let offset = send_signed_request(
+            "PUT",
+            &rename,
+            b"hello",
+            [("x-amz-write-offset-bytes", "0")],
+        );
+        let query = send_signed_request("PUT", &rename, b"hello", [("if-match", "*")]);
+        let standalone = [
+            ("x-amz-rename-source-if-match", "\"abc\""),
+            ("x-amz-rename-source-if-none-match", "*"),
+            (
+                "x-amz-rename-source-if-modified-since",
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+            ),
+            (
+                "x-amz-rename-source-if-unmodified-since",
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+            ),
+        ]
+        .map(|header| send_signed_request("PUT", &url, b"ordinary", [header]));
+        let read = send_signed_request("GET", &url, b"", [] as [(&str, &str); 0]);
+        cleanup_bucket(&bucket, &["dst"]).await;
+
+        assert_eq!(read.status, 200);
+        assert_eq!(read.body, "ordinary");
+        assert_header_not_implemented(&both, "x-amz-rename-source");
+        assert_header_not_implemented(&offset, "x-amz-write-offset-bytes");
+        assert_rename_not_implemented(&query);
+        for response in standalone {
+            assert_eq!(response.status, 200, "{response:?}");
+            assert!(response.body.is_empty());
+        }
     });
 }

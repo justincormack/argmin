@@ -1,6 +1,6 @@
 # S3 Operation Error Matching Plan
 
-> **Active · 2026-12-14** · [Roadmap](README.md#active-plan-inventory)
+> **Active · 2026-12-15** · [Roadmap](README.md#active-plan-inventory)
 >
 > **Decision** — Enforce error contracts through Rust types, ownership, module
 > privacy and exhaustive matches. Use wire tests and selected AWS observations
@@ -115,12 +115,34 @@ result and test the bytes a client receives.
   and retain the redacted `invalid_version_id` cause alongside the wire code.
 - [x] Ordinary buffered and streaming PUT parse the write condition once at
   selection. Only a supported, nonempty predicate receives an execution ID.
-  Both paths defer unsupported conditions until their original validation step.
+  Authentication and route admission precede reporting a write-condition rejection.
   [Bucket policy tests](../crates/server-http/src/http/tests.rs) exercise
   authorization and execution with the same normalized If-Match and
   If-None-Match values in both modes.
   [Wire tests](../crates/server-http/src/http/serve/tests/error_contracts_write_conditions.rs)
   cover precedence, missing If-Match subjects and false preconditions.
+- [x] [Ordinary PUT validation](../crates/server-http/src/http/contracts/put.rs)
+  binds both body modes to their router-selected requests. GET and copy
+  requests cannot enter the PUT validator. The rejection retains the request
+  contract and diagnostic. The generic mapper no longer admits validation
+  501s. SSE-KMS remains a local unsupported capability. Missing encryption
+  providers can still produce 501 during coordinator execution.
+- [x] [Conditional PUT wire tests](../crates/s3-tests/tests/conditional.rs)
+  and [directory feature tests](../crates/s3-tests/tests/directory_bucket_features.rs)
+  pin AWS responses. Repeated If-Match or If-None-Match returns
+  InvalidRequest/400 even when the first value matches. Empty If-Match
+  returns InvalidArgument/400. Neither receives an execution ID.
+  For the competing cases tested, duplicates precede rename source, then
+  write offset, renameObject and unsupported conditions. A conflicting pair
+  of conditions wins over an invalid individual value. Unsupported If-Match
+  wins over malformed Content-MD5, object lock, redirect and incomplete SSE-C.
+  The 501s have Cache-Control no-store, a Header or QueryParameter and both
+  IDs without Resource. Condition errors also have additionalMessage.
+  Standalone rename-source conditions allow an ordinary write.
+- [ ] Continue narrowing shared validation results for checksums, encryption,
+  object lock, tags, metadata and ACLs. Keep body verification distinct from
+  header parsing. Buffered PUT verifies the digest immediately. Streaming
+  PUT retains the parsed Content-MD5 claim for body verification.
 - [x] [Read and write evaluators](../crates/server-core/src/conditional/evaluation.rs)
   have distinct rejection types. The scoped mapper consumes the evaluated
   304, 404 or 412 with its payload in one match. It verifies the original
@@ -136,8 +158,6 @@ result and test the bytes a client receives.
   [Mutation tests](../crates/server-http/src/http/serve/tests/error_contracts_mutation.rs)
   cover direct and durable writes and replay against a later request for the
   same key and condition. The mapper checks execution identity at runtime.
-  Generic validation errors, including the 501 adapter, still use the
-  permission table above.
 - [x] Trace ordinary PUT lock expiry and retry exhaustion through local and
   remote storage. [Lock admission](../crates/storage/src/storage_node_server/admission.rs)
   and [PG operations](../crates/storage/src/storage_node_server/session.rs)
@@ -516,7 +536,7 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | Auth MissingQueryParam/InvalidQueryParam, MalformedAuthComponents/MalformedSignedHeaders, InvalidHeaderCredentialService, DuplicateAuthorizationHeader, MultipleAuthMechanisms; query/scope region/service inline shapes | Pending | Every individual auth selector, request credential mode and semantic header/body field; no common-auth wildcard |
 | InvalidManagedEncryptionReadHeader | GET validation and duplicate headers covered. Multipart completion KMS response pinned independently. | Migrate HEAD, object attributes, part copy and completion with their respective operations. |
 | InvalidVersionId | GET validation, both copy error documents and the version listing marker covered. Bulk deletion retains per-object NoSuchVersion. | Migrate remaining version producers with their operations. |
-| HeaderNotImplemented, QueryParameterNotImplemented | Pending | Individual header and query profiles and specialized field sets |
+| HeaderNotImplemented, QueryParameterNotImplemented | Ordinary PUT covered | Typed validation covers rename source, write offset, renameObject and unsupported conditions. Other operations still need their own evidence. |
 | `invalid_chunk_size_error_xml`; UnsupportedStreamingToken; PresignedStreamingIncompleteBody | Pending | Incoming body failure points, fields and retained preparation context |
 | PostPolicyAccessDenied, PostPolicyConditionAccessDenied, PostObjectNoAccessKeyPresented, PostObjectHeaderAuthUnsupported | Pending | REST POST Object protocol contract, policy/auth distinctions and streamed rejection |
 | `cors_bucket_not_found`, `cors_not_enabled`, `cors_request_not_allowed`; `cors_preflight_error_xml` | Covered: three scoped ordinary S3 OPTIONS cases | Other requested methods/headers/paths, missing Origin/method, dispatcher ownership |

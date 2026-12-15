@@ -4,36 +4,6 @@
 use super::*;
 
 #[test]
-fn put_execution_requires_a_supported_nonempty_condition() {
-    let bucket = storage::BucketName::try_from("bucket".to_owned()).unwrap();
-    for mode in [BodyMode::Buffered, BodyMode::Streaming] {
-        for (value, supported, bound) in [
-            (None, true, false),
-            (Some("*"), false, false),
-            (Some("\"*\""), false, false),
-            (Some("\"etag\""), true, true),
-        ] {
-            let mut headers = http::HeaderMap::new();
-            if let Some(value) = value {
-                headers.insert(http::header::IF_MATCH, value.parse().unwrap());
-            }
-            let req = S3Request::new_for_test(
-                http::Method::PUT,
-                "/bucket/key",
-                "",
-                headers,
-                Vec::new(),
-                0,
-            );
-            let request = ServiceRequest::direct(req, Arc::from("host"));
-            let put = SelectedPut::new(&request, &bucket, "key", mode);
-            assert_eq!(put.condition.is_ok(), supported);
-            assert_eq!(put.contract.conditional_execution().is_some(), bound);
-        }
-    }
-}
-
-#[test]
 fn get_version_id_only_binds_valid_subjects_to_effective_conditions() {
     use buffered::get_contract_for_test;
     use s3_types::VersionId;
@@ -100,12 +70,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             max_size_allowed: 0,
         },
         E::RequestHeaderSectionTooLarge,
-        E::HeaderNotImplemented {
-            header: String::new(),
-        },
-        E::QueryParameterNotImplemented {
-            query_parameter: String::new(),
-        },
     ];
     let common_headers = [
         E::InvalidSseCustomerKeyMd5,
@@ -177,7 +141,13 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         },
     ];
     let excluded_raw_errors = [
-        // The raw mapper cannot mint typed GET validation outcomes.
+        // The raw mapper cannot mint typed PUT or GET validation outcomes.
+        E::HeaderNotImplemented {
+            header: String::new(),
+        },
+        E::QueryParameterNotImplemented {
+            query_parameter: String::new(),
+        },
         E::InvalidVersionId {
             argument_value: "0".into(),
         },
@@ -254,10 +224,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                         size.as_slice(),
                         streaming && matches!(stage, Validation | RequestBody),
                     ),
-                    (
-                        unsupported_encryption.as_slice(),
-                        put && matches!(stage, Validation | Execution),
-                    ),
+                    (unsupported_encryption.as_slice(), put && stage == Execution),
                     (
                         argument.as_slice(),
                         stage == Validation || (put && stage == Execution),

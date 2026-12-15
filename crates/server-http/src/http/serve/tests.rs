@@ -2986,11 +2986,10 @@ Connection: close\r\n\r\n",
         signed_header_pairs.extend_from_slice(extra_headers);
         signed_header_pairs.sort_by_key(|(name, _)| *name);
 
-        let signed_headers = signed_header_pairs
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>()
-            .join(";");
+        // Repeated values share a single canonical header and signed name.
+        let mut names: Vec<_> = signed_header_pairs.iter().map(|(name, _)| *name).collect();
+        names.dedup();
+        let signed_headers = names.join(";");
         let canonical_headers = canonical_headers(&signed_header_pairs);
         let canonical_request = canonical_request(
             method,

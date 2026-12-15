@@ -15,10 +15,7 @@ struct ReadParameters {
 }
 
 enum Selected<'a> {
-    Put {
-        routed: &'a BufferedObject<'a>,
-        selected: SelectedPut,
-    },
+    Put(BufferedPutRequest<'a>),
     Get {
         routed: &'a BufferedObject<'a>,
         contract: Arc<Contract>,
@@ -27,14 +24,11 @@ enum Selected<'a> {
 }
 
 impl<'a> Selected<'a> {
-    fn new(routed: &'a BufferedObject<'a>) -> Self {
-        let (request, method, bucket, key) = routed.parts();
+    fn new(method: &'a ObjectMethod<'a>) -> Self {
         match method {
-            ObjectMethod::Put => Self::Put {
-                routed,
-                selected: SelectedPut::new(request, bucket, key, BodyMode::Buffered),
-            },
-            ObjectMethod::Get => {
+            ObjectMethod::Put(put) => Self::Put(BufferedPutRequest::new(put)),
+            ObjectMethod::Get(routed) => {
+                let (request, bucket, key) = routed.parts();
                 let req = request.request();
                 let condition = read_condition_from_headers(req);
                 let conditional = !condition.is_empty();
@@ -61,7 +55,7 @@ impl<'a> Selected<'a> {
 
     fn contract(&self) -> &Arc<Contract> {
         match self {
-            Self::Put { selected, .. } => &selected.contract,
+            Self::Put(selected) => selected.contract(),
             Self::Get { contract, .. } => contract,
         }
     }
@@ -73,10 +67,12 @@ impl<'a> Selected<'a> {
         admission: &storage::StorageClusterRouteAdmission,
     ) -> DispatchedResponse {
         match self {
-            Self::Put { routed, selected } => finish(
-                put(frontend, routed, auth, admission, &selected),
-                selected.contract,
-            ),
+            Self::Put(selected) => match put(frontend, &selected, auth, admission) {
+                Ok(response) => {
+                    DispatchedResponse::success(response, Arc::clone(selected.contract()))
+                }
+                Err(failure) => failure.render(),
+            },
             Self::Get {
                 routed,
                 contract,
@@ -134,9 +130,9 @@ pub(super) fn get_contract_for_test(query: &str, headers: http::HeaderMap) -> Ar
 
 pub(in crate::http) fn handle(
     frontend: &HttpFrontend,
-    routed: BufferedObject<'_>,
+    routed: ObjectMethod<'_>,
 ) -> DispatchedResponse {
-    let (request, _, bucket, _) = routed.parts();
+    let (request, bucket, _) = routed.parts();
     let req = request.request();
     let selected = Selected::new(&routed);
     let contract = selected.contract();
@@ -214,44 +210,32 @@ fn finish(
 
 fn put(
     frontend: &HttpFrontend,
-    routed: &BufferedObject<'_>,
+    selected: &BufferedPutRequest<'_>,
     auth: &AuthContext,
     admission: &storage::StorageClusterRouteAdmission,
-    selected: &SelectedPut,
-) -> Result<S3Response, DispatchFailure> {
-    let (request, _, bucket, key) = routed.parts();
+) -> Result<S3Response, Failure> {
+    let (request, bucket, key) = selected.route().parts();
     let req = request.request();
-    reject_directory_bucket_only_object_features(req)?;
-    let object_lock = parse_object_lock_headers(req)?;
-    require_request_checksum(
-        req,
-        if object_lock.retention.is_some() {
-            RequestChecksumRequirement::PutObjectWithObjectLock
-        } else {
-            RequestChecksumRequirement::Optional
-        },
-    )?;
-    let sse_customer = parse_sse_customer_request(req)?;
-    let managed = parse_managed_encryption_request(req, sse_customer.is_some())?;
-    let inline_tags = req
-        .header("x-amz-tagging")
-        .map(|value| {
-            xml::TagSet::new(
-                xml::parse_url_encoded_tags(value)?,
-                s3_types::MAX_OBJECT_TAGS,
-            )
-        })
-        .transpose()?
-        .filter(|tags| !tags.is_empty());
-    let headers: Vec<_> = req.header_iter().collect();
-    validate_write_request_header_section_size(&headers)?;
-    let (metadata, system_metadata) = parse_put_object_request_metadata(headers.iter().copied())?;
-    let condition = selected
-        .condition
-        .as_ref()
-        .map_err(|error| ServerError::from(*error))?;
-    let requester = frontend.requester_from_auth(auth, req)?;
-    let acl = parse_put_object_write_acl(req)?;
+    let put::PutHeaders {
+        object_lock,
+        sse_customer,
+        managed,
+        inline_tags,
+        metadata,
+        system_metadata,
+        condition,
+        ..
+    } = selected.validate()?;
+    let validation = |error| {
+        selected
+            .contract()
+            .authority(Stage::Validation)
+            .failure(error)
+    };
+    let requester = frontend
+        .requester_from_auth(auth, req)
+        .map_err(validation)?;
+    let acl = parse_put_object_write_acl(req).map_err(validation)?;
     let policy_context = put_object_policy_context_from_request(
         req,
         inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
@@ -259,14 +243,16 @@ fn put(
         None,
         acl.policy_condition_value(),
         managed,
-        PutObjectConditionalHeaders::for_put(condition),
+        PutObjectConditionalHeaders::for_put(&condition),
     );
-    let object = object_request(bucket, key, requester, expected_bucket_owner(req))?
-        .with_conditional_execution(selected.contract.conditional_execution());
+    let object = object_request(bucket, key, requester, expected_bucket_owner(req))
+        .map_err(validation)?
+        .with_conditional_execution(selected.contract().conditional_execution());
     let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
         sse_customer.as_ref(),
         managed,
-    )?;
+    )
+    .map_err(validation)?;
     let result = frontend
         .coordinator
         .put_object_on_admitted_route(
@@ -277,14 +263,19 @@ fn put(
                 metadata: &metadata,
                 system_metadata: &system_metadata,
                 tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                cond: condition,
+                cond: &condition,
                 acl,
                 policy_context,
                 object_lock,
                 encryption,
             },
         )
-        .map_err(DispatchFailure::Execution)?;
+        .map_err(|error| {
+            selected
+                .contract()
+                .authority(Stage::Execution)
+                .failure(error)
+        })?;
     let mut response = S3Response::put_object(&result);
     apply_sse_customer_write_response_headers(&mut response, sse_customer.as_ref());
     for (_, header) in checksum_headers() {
@@ -330,7 +321,7 @@ fn get(
     contract: &Contract,
     input: ValidatedGet,
 ) -> Result<S3Response, DispatchFailure> {
-    let (request, _, bucket, key) = routed.parts();
+    let (request, bucket, key) = routed.parts();
     let req = request.request();
     let ValidatedGet {
         read: ReadParameters {

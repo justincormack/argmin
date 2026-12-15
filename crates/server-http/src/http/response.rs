@@ -799,6 +799,47 @@ impl S3Response {
         response
     }
 
+    pub(super) fn put_validation_error(rejection: &super::contracts::PutRejection) -> Self {
+        use super::conditional::WriteConditionError;
+        use super::contracts::PutValidationError as E;
+
+        let ids = rejection.wire_ids();
+        let source = rejection.source();
+        let message = client_error_message(source);
+        let fields = match rejection.kind() {
+            E::DuplicateIfMatch | E::DuplicateIfNoneMatch => {
+                let xml = xml::error_xml_with_host_id("InvalidRequest", &message, ids.request_id(), ids.host_id());
+                return Self::new(400).chunked_xml_body(xml).with_error_diagnostic(source);
+            }
+            E::RenameSource => "<Header>x-amz-rename-source</Header>".to_owned(),
+            E::WriteOffset => "<Header>x-amz-write-offset-bytes</Header>".to_owned(),
+            E::RenameObject => "<QueryParameter>renameObject</QueryParameter>".to_owned(),
+            E::Condition(WriteConditionError::EmptyIfMatch) => {
+                let xml = xml::invalid_argument_error_xml(
+                    &message, "If-Match", None, ids.request_id(), ids.host_id(),
+                );
+                return Self::new(400).chunked_xml_body(xml).with_error_diagnostic(source);
+            }
+            E::Condition(error @ (WriteConditionError::IfMatch | WriteConditionError::IfNoneMatch)) => {
+                let header = error.header();
+                format!("<Header>{header}</Header><additionalMessage>We don't accept the provided value of {header} header for this API</additionalMessage>")
+            }
+            E::Condition(WriteConditionError::Both) => "<Header>If-Match,If-None-Match</Header><additionalMessage>Multiple conditional request headers present in the request</additionalMessage>".to_owned(),
+            // KMS is a local unsupported capability, not an AWS-rejected condition.
+            E::Kms => return Self::error_with_ids(source, rejection.resource(), ids),
+        };
+        let request_id = xml::xml_escape(ids.request_id());
+        let host_id = xml::xml_escape(ids.host_id());
+        Self::new(501)
+            .header("Cache-Control", "no-store")
+            .chunked_xml_body(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NotImplemented</Code>\
+             <Message>{message}</Message>{fields}<RequestId>{request_id}</RequestId>\
+             <HostId>{host_id}</HostId></Error>"
+            ))
+            .with_error_diagnostic(source)
+    }
+
     fn invalid_version(
         prefix: &'static str,
         name: &'static str,

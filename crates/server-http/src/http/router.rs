@@ -15,21 +15,20 @@ pub(super) use streaming::{
 };
 
 pub(super) enum BufferedRoute<'a> {
-    Object(BufferedObject<'a>),
+    Object(ObjectMethod<'a>),
     Legacy(LegacyRoute<'a>),
 }
 
 /// The router binds ordinary PUT and GET to their originating request.
 pub struct BufferedObject<'a> {
     request: &'a ServiceRequest,
-    method: ObjectMethod,
     bucket: BucketName,
     key: String,
 }
 
 impl<'a> BufferedObject<'a> {
-    pub(super) fn parts(&self) -> (&'a ServiceRequest, ObjectMethod, &BucketName, &str) {
-        (self.request, self.method, &self.bucket, &self.key)
+    pub(super) fn parts(&self) -> (&'a ServiceRequest, &BucketName, &str) {
+        (self.request, &self.bucket, &self.key)
     }
 }
 
@@ -50,10 +49,35 @@ impl<'a> LegacyRoute<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ObjectMethod {
-    Put,
-    Get,
+/// Only an ordinary PUT can enter write validation. Copy-source requests
+/// and GETs never receive this binding.
+///
+/// ```compile_fail,E0423
+/// use server_http::http::router::{BufferedObject, BufferedPut};
+/// fn substitute(get: BufferedObject<'_>) {
+///     let _ = BufferedPut(get);
+/// }
+/// ```
+pub struct BufferedPut<'a>(BufferedObject<'a>);
+
+impl<'a> BufferedPut<'a> {
+    pub(super) fn parts(&self) -> (&'a ServiceRequest, &BucketName, &str) {
+        self.0.parts()
+    }
+}
+
+pub(super) enum ObjectMethod<'a> {
+    Put(BufferedPut<'a>),
+    Get(BufferedObject<'a>),
+}
+
+impl<'a> ObjectMethod<'a> {
+    pub(super) fn parts(&self) -> (&'a ServiceRequest, &BucketName, &str) {
+        match self {
+            Self::Put(put) => put.parts(),
+            Self::Get(get) => get.parts(),
+        }
+    }
 }
 
 /// Header presence selects the copy path before parsing its value. Keep the
@@ -111,15 +135,13 @@ macro_rules! s3_routes {
 
             fn into_buffered(self, request: &ServiceRequest) -> BufferedRoute<'_> {
                 use LegacyOperation as Legacy;
-                let object = |method, bucket, key| BufferedRoute::Object(BufferedObject {
-                    request, method, bucket, key,
-                });
+                let object = |bucket, key| BufferedObject { request, bucket, key };
                 let operation = match self {
                     Self::PutObject { bucket, key } => match CopySourceHeader::find(request.request()) {
                         Some(source) => Legacy::CopyObject { bucket, key, source },
-                        None => return object(ObjectMethod::Put, bucket, key),
+                        None => return BufferedRoute::Object(ObjectMethod::Put(BufferedPut(object(bucket, key)))),
                     },
-                    Self::GetObject { bucket, key } => return object(ObjectMethod::Get, bucket, key),
+                    Self::GetObject { bucket, key } => return BufferedRoute::Object(ObjectMethod::Get(object(bucket, key))),
                     Self::ListBuckets => Legacy::ListBuckets,
                     $( Self::$bucket { bucket } => Legacy::$bucket { bucket }, )*
                     $( Self::$object { bucket, key } => Legacy::$object { bucket, key }, )*

@@ -9,13 +9,8 @@ pub(super) fn prepare(
     put: StreamingPutRequest,
     uses_aws_chunked_transport: bool,
 ) -> Result<StreamingPutContext, Failure> {
-    let StreamingPutRequest {
-        selected,
-        put: SelectedPut {
-            contract,
-            condition,
-        },
-    } = put;
+    let selected = put.route();
+    let contract = Arc::clone(put.contract());
     let req = selected.request().request();
     let bucket = selected.bucket();
     let auth = (|| {
@@ -31,60 +26,34 @@ pub(super) fn prepare(
         .enforce_bucket_region(&storage_route_admission, bucket, &auth)
         .map_err(|error| contract.authority(Stage::Admission).failure(error))?;
 
-    let validated = (|| {
-        reject_directory_bucket_only_object_features(req)?;
-        let object_lock = parse_object_lock_headers(req)?;
-        let checksum_state = validate_request_checksum_headers(req, false, true, true)?;
-        if object_lock.retention.is_some() && !checksum_state.has_content_md5
-            && !checksum_state.has_checksum_header && !checksum_state.has_trailing_checksum {
-            return Err(ServerError::InvalidRequest {
-                reason: "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters".to_string(),
-            });
-        }
-        if !uses_aws_chunked_transport && req.header("content-length").is_none() {
-            return Err(ServerError::MissingContentLength);
-        }
-        let content_md5 = ContentMd5Claim::from_request(req)?;
-        let sse_customer = parse_sse_customer_request(req)?;
-        let managed_encryption = parse_managed_encryption_request(req, sse_customer.is_some())?;
-        let inline_tags = req.header("x-amz-tagging").map(|value| {
-            xml::TagSet::new(xml::parse_url_encoded_tags(value)?, s3_types::MAX_OBJECT_TAGS)
-        }).transpose()?.filter(|tags| !tags.is_empty());
-        if checksum_state.has_trailing_checksum && ChecksumAlgorithm::ALL.into_iter()
-            .any(|algorithm| req.header(algorithm.header_name()).is_some()) {
-            return Err(ServerError::InvalidRequestHostId { reason: "Expecting a single x-amz-checksum- header".to_string() });
-        }
-        let headers: Vec<_> = req.header_iter().collect();
-        validate_write_request_header_section_size(&headers)?;
-        let (metadata_blob, mut system_metadata) = parse_put_object_request_metadata(headers.iter().copied())?;
-        if uses_aws_chunked_transport { system_metadata.strip_aws_chunked_content_encoding()?; }
-        let cond = condition.map_err(ServerError::from)?;
-        let acl_grants = parse_acl_grants_headers(req)?;
-        if req.header("x-amz-acl").is_some() && acl_grants.is_some() {
-            return Err(ServerError::InvalidArgument { reason: "x-amz-acl cannot be combined with x-amz-grant-* headers".to_string() });
-        }
-        let key = parse_object_key(selected.key())?;
-        let requester = frontend.requester_from_auth(&auth, req)?;
-        let acl = put_object_write_acl_from_components(req.header("x-amz-acl"), acl_grants.as_ref());
-        let response_headers = checksum_headers().filter_map(|(_, header)| req.header(header)
-            .map(|value| (header.to_string(), value.to_string()))).collect();
-        Ok((key, requester, acl, object_lock, inline_tags,
-            managed_encryption, metadata_blob, system_metadata, cond, content_md5, response_headers, sse_customer))
-    })().map_err(|error| contract.authority(Stage::Validation).failure(error))?;
-    let (
-        key,
-        requester,
-        acl,
+    let put::PutHeaders {
+        condition: cond,
         object_lock,
-        inline_tags,
-        managed_encryption,
-        metadata_blob,
-        system_metadata,
-        cond,
         content_md5,
-        response_headers,
         sse_customer,
-    ) = validated;
+        managed: managed_encryption,
+        inline_tags,
+        metadata: metadata_blob,
+        system_metadata,
+    } = put.validate(uses_aws_chunked_transport)?;
+    let validation = |error| contract.authority(Stage::Validation).failure(error);
+    let acl_grants = parse_acl_grants_headers(req).map_err(validation)?;
+    if req.header("x-amz-acl").is_some() && acl_grants.is_some() {
+        return Err(validation(ServerError::InvalidArgument {
+            reason: "x-amz-acl cannot be combined with x-amz-grant-* headers".to_string(),
+        }));
+    }
+    let key = parse_object_key(selected.key()).map_err(validation)?;
+    let requester = frontend
+        .requester_from_auth(&auth, req)
+        .map_err(validation)?;
+    let acl = put_object_write_acl_from_components(req.header("x-amz-acl"), acl_grants.as_ref());
+    let response_headers = checksum_headers()
+        .filter_map(|(_, header)| {
+            req.header(header)
+                .map(|value| (header.to_string(), value.to_string()))
+        })
+        .collect();
     let policy_context = put_object_policy_context_from_request(
         req,
         inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
@@ -98,7 +67,7 @@ pub(super) fn prepare(
         sse_customer.as_ref(),
         managed_encryption,
     )
-    .map_err(|error| contract.authority(Stage::Validation).failure(error))?;
+    .map_err(validation)?;
     let stream_cleanup = frontend
         .coordinator
         .retained_stream_upload_cleanup(&storage_route_admission, bucket, &key)

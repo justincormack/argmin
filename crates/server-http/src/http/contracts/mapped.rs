@@ -30,6 +30,7 @@ enum Identity {
     ExecutionInternal,
     GetEncryptionHeader,
     GetVersionId,
+    PutValidation(PutValidationError),
     CredentialRegion,
     BucketRegion,
     Auth(AuthIdentity),
@@ -95,8 +96,6 @@ source_identities! {
     InvalidDigest => ServerError::InvalidDigest,
     ContentSha256Mismatch => ServerError::XAmzContentSHA256Mismatch { .. },
     NotImplemented => ServerError::NotImplemented { .. },
-    HeaderNotImplemented => ServerError::HeaderNotImplemented { .. },
-    QueryParameterNotImplemented => ServerError::QueryParameterNotImplemented { .. },
     ObjectTooLarge => ServerError::ObjectTooLarge { .. },
     MalformedChunkedBody => ServerError::MalformedChunkedBody { .. },
     IncompleteBody => ServerError::IncompleteBody,
@@ -504,6 +503,20 @@ fn invariant(
         source.s3_error_code()
     );
     Identity::InvariantInternal
+}
+
+pub(super) fn put_validation_failed(rejection: &PutRejection) -> DispatchedResponse {
+    finish_selected(
+        &rejection.contract().authority(Stage::Validation),
+        Arc::clone(rejection.source()),
+        (
+            Identity::PutValidation(rejection.kind()),
+            S3Response::put_validation_error(rejection),
+        ),
+        policy_for(rejection.wire_ids()),
+        None,
+        None,
+    )
 }
 
 pub(super) fn get_validation_failed(
