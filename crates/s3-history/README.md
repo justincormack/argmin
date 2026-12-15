@@ -223,6 +223,82 @@ in `run.json`. A missing result is incomplete evidence. The Python test
 command changes copies of the first pair in memory to check that missed
 boundaries and recovery gaps fail. Offline Rust replay checks S3 safety alone.
 
+## Replace a storage replica while it stays down
+
+```sh
+out=$(mktemp -d)
+./scripts/uat-s3-tests --smoke history-spare --data-dir "$out"
+python3 -B scripts/_history_spare_test.py "$out"
+for mode in quiet traffic; do
+    trial="$out/history-1-$mode/trial"
+    cat "$trial/result.json"
+    cargo run -q -p s3-history -- "$trial/history.json"
+done
+```
+
+The command runs both trials even if the first fails. It exits nonzero on
+any failure, including incomplete historical backfill. Keep both directories.
+The Python regressions accept an exercised pair with legal histories and
+successful activation, including the [known backfill gap](../../plans/distributed-correctness-testing-plan.md#automatic-replacement-during-a-storage-only-outage).
+They change copies of the evidence in memory. Only the saved supervisor
+`result.json` gives the original scenario verdict.
+
+Each trial starts a fresh HTTPS frontend, three OpenRaft voters and four
+storage processes on one machine. A [debug fixture](../argmin-s3/src/history_spare.rs)
+uses the static placement builder with a separate logical host domain per
+storage process. This enables the ordinary automatic replacement worker.
+The trial covers process loss on loopback. It cannot measure physical host
+or network failure isolation.
+
+The supervisor terminates storage 0 between requests and leaves it down.
+The bucket, object metadata and control payload use PGs 6, 3 and 7, all
+on nodes 1, 2 and 3. PG 0 starts on 0, 1 and 2, with node 3 eligible.
+The trial checks all eight PGs, including the other four that lose node 0.
+In quiet mode the recorder issues no S3 requests from before termination
+through `quiet_end`. Traffic mode first runs the same four outage requests
+as the return trial. Both modes then wait without S3 probes.
+
+The [observer](../../scripts/_history_spare.py) records local clock status
+from each voter, the serving routes and unavailable-map diagnostics in
+`transitions.jsonl`. One leader must serve throughout in the same term and
+clock generation. No transfer, clock recovery or rejoin is issued. The
+four-second lease and 30-second replacement grace fit inside a 120-second
+budget starting at the down snapshot. The lease can expire during outage
+requests. The supervisor records temporary loss of a serving map in
+`transient_observations`. It verifies termination against the pre-fault
+placement and checks shard continuity directly on disk throughout peering.
+The S3 availability result still depends on the scheduled responses.
+
+The independent PUT starts after `down` and finishes before `outage`.
+Its committed placement epoch must be at least the latest observed cluster
+epoch before the request and at most the earliest observed epoch afterward.
+Peering diagnostics can supply a bound when the serving map is unavailable.
+If no route was captured at the write epoch, the gate can use the durable
+acknowledgement owner within those bounds because PG 7 keeps the same members.
+
+After two seconds of stable replacement routes the observer attempts a
+closing snapshot. It retries while placement is incomplete, replicas
+disagree, durable work or queue depth remains, or maintenance counters
+advance during collection. It keeps the first clean snapshot or the final
+one at the deadline. Each retried snapshot in `transitions.jsonl` retains
+its blockers and every replica's applied epoch, index, log hash and state
+digest. Replicas may lag each other while catching up. An observed rollback
+or conflicting fingerprint at the same PG, epoch and index fails recovery
+even if a later snapshot is clean. The `quiet_end` blockers identify the
+offending transition by its one-based line number.
+
+Check `activated_before_reads`, `historical_payload_placed` and
+`converged_before_reads` separately. A serving PG can accept a new PUT
+while an old GET still depends on its last two EC 2+1 shards. The gate
+checks all three original shard hashes at their new locations. From the
+first observation of each PUT it also compares each file's CRC-64/NVME
+with its acknowledgement, including parity that GET may never read.
+Snapshots without file checksums cannot establish redundancy.
+The gate ignores retained copies at old locations
+when counting restored redundancy. After the closing snapshot, the recorder
+validates old data and then writes and reads fresh keys on both PGs. The
+same checks for delayed work and read assistance apply as in the return trial.
+
 ## Trace contract
 
 Use `s3-unversioned-empty-v2` only for a fresh namespace with versioning never

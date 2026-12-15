@@ -13,6 +13,11 @@ storage_barrier() {
 }
 
 storage_snapshot() {
+    if [[ "$flag" == --storage-spare ]]; then
+        python3 -B "$ROOT/scripts/_history_spare.py" "$trial_dir" "$1" "$endpoint" "$built_binary" \
+            "$stop_status" "$recorder_status" "$frontend_pid" "${control_plane_pids[@]}" "${storage_node_pids[@]}"
+        return
+    fi
     python3 "$ROOT/scripts/_history_storage.py" "$trial_dir" "$1" \
         "$endpoint" "$built_binary" "$control_plane_socket_path" \
         "$frontend_pid" "$history_control_pid" "${storage_node_pids[@]}" "$stop_status"
@@ -20,15 +25,19 @@ storage_snapshot() {
 
 storage_trial() {
     local trial_dir="$1" mode="$2" stop_status=0 recorder_status=0
-    local old="${storage_node_pids[2]}" index
+    local flag="$3" victim=2
+    if [[ "$flag" == --storage-spare ]]; then
+        victim=0
+    fi
+    local old="${storage_node_pids[victim]}" index
     coproc RECORDER { exec "$ROOT/target/debug/history_record" "$trial_dir" \
-        --endpoint "$endpoint" --storage-return "$mode"; }
+        --endpoint "$endpoint" "$flag" "$mode"; }
     local client_pid="$RECORDER_PID" reader writer
     exec {reader}<&"${RECORDER[0]}" {writer}>&"${RECORDER[1]}"
 
     storage_barrier prepared
     storage_snapshot before
-    wait_for_process "$old" "${storage_node_logs[2]}" storage-node-2
+    wait_for_process "$old" "${storage_node_logs[victim]}" "storage-node-$victim"
     kill -TERM "$old"
     wait "$old" || stop_status=$?
     for index in "${!server_pids[@]}"; do
@@ -36,16 +45,18 @@ storage_trial() {
             server_pids[index]=""
         fi
     done
-    mv "${storage_node_logs[2]}" "$trial_dir/stopped.log"
+    mv "${storage_node_logs[victim]}" "$trial_dir/stopped.log"
     storage_snapshot down
     printf 'prepared\n' >&"$writer"
 
     storage_barrier outage
     sleep 1
     storage_snapshot outage
-    start_storage_node 2
-    wait_for_storage_node_socket 2
-    storage_snapshot returned
+    if [[ "$flag" == --storage-return ]]; then
+        start_storage_node "$victim"
+        wait_for_storage_node_socket "$victim"
+        storage_snapshot returned
+    fi
     storage_snapshot quiet_end
     printf 'outage\n' >&"$writer"
 
@@ -59,17 +70,25 @@ storage_trial() {
     cat <&"$reader"
     exec {reader}<&-
     wait "$client_pid" || recorder_status=$?
+    if [[ "$flag" == --storage-spare ]]; then
+        storage_snapshot result
+        return
+    fi
     python3 "$ROOT/scripts/_history_storage.py" "$trial_dir" result "$recorder_status" \
         "$frontend_pid" "$history_control_pid" "${storage_node_pids[@]}"
 }
 
-run_storage_return() {
+run_storage_trials() {
     export S3_HISTORY_SERVER_BUILD
     S3_HISTORY_SERVER_BUILD="$(sha256sum "$built_binary" | cut -d ' ' -f1)"
+    if [[ "$smoke" == history-spare-* ]]; then
+        storage_trial "$data_dir/trial" "${smoke#history-spare-}" --storage-spare
+        return
+    fi
     local iteration mode
     for ((iteration = 1; iteration <= repeat_count; iteration++)); do
         for mode in quiet traffic; do
-            storage_trial "$data_dir/history-$iteration-$mode" "$mode"
+            storage_trial "$data_dir/history-$iteration-$mode" "$mode" --storage-return
         done
     done
 }

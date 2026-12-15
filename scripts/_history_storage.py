@@ -32,9 +32,9 @@ WORK = {
 }
 
 
-def participants(pids):
+def participants(pids, roles=ROLES):
     result = {}
-    for name, pid in zip(ROLES, pids, strict=True):
+    for name, pid in zip(roles, pids, strict=True):
         status = subprocess.run(["ps", "-o", "ppid=,state=", "-p", pid],
                                 capture_output=True, text=True).stdout.split()
         alive = len(status) == 2 and status[0] == str(os.getppid()) and status[1] in ("R", "S", "D")
@@ -86,28 +86,47 @@ def disk_snapshot(root, trial):
     return stores, shards, [disk.st_dev, disk.st_ino]
 
 
-def shard_evidence(root, pg, okh, vid, data_pg, epoch, k, m):
+def _crc64_entry(value):
+    # Reflected CRC-64/NVME polynomial, as in crates/checksum/src/crc64.rs.
+    for _ in range(8):
+        value = (value >> 1) ^ (0x9A6C9329AC4BC9B5 if value & 1 else 0)
+    return value
+
+
+_CRC64_TABLE = tuple(map(_crc64_entry, range(256)))
+
+
+def crc64_nvme(payload):
+    mask = (1 << 64) - 1
+    crc = mask
+    for byte in payload:
+        crc = (crc >> 8) ^ _CRC64_TABLE[(crc ^ byte) & 255]
+    return crc ^ mask
+
+
+def shard_evidence(root, pg, okh, vid, data_pg, epoch, k, m, owners=None):
     # Match storage::ShardKey::new, including the signed SQLite representation.
     prefix = okh + (vid % 2**64).to_bytes(8, "big")
-    for owner in acting(data_pg):
+    for owner in (acting(data_pg) if owners is None else owners):
         data = root / f"storage-node-{owner:04}/pg-{data_pg:04}"
         with database(data) as db:
-            for index in (0, 1):
+            for index in range(k + m):
                 shard = prefix + bytes([index])
                 row = db.execute("SELECT status, data_size, crc64_nvme FROM shards "
                                  "WHERE shard_key=?", (shard,)).fetchone()
                 path = data / "shards" / shard.hex()[:2] / shard.hex()
                 if not row and not path.exists():
                     continue
-                digest = size = None
+                digest = size = checksum = None
                 if path.is_file():
                     payload = path.read_bytes()
                     digest = hashlib.sha256(payload).hexdigest()
+                    checksum = crc64_nvme(payload)
                     size = len(payload)
                 yield dict(
                     metadata_pg=pg, data_pg=data_pg, epoch=epoch, ec=[k, m],
                     node=owner, index=index, shard=shard.hex(), row=row,
-                    size=size, sha256=digest)
+                    size=size, sha256=digest, crc64_nvme=checksum)
 
 
 def sample_metrics(endpoint):
@@ -116,7 +135,7 @@ def sample_metrics(endpoint):
     counters = {}
     for line in metrics.splitlines():
         name, _, value = line.partition(" ")
-        if name in METRICS:
+        if name in METRICS or name.startswith("shard_backfill_candidate_"):
             counters[name] = int(value)
     return counters
 
@@ -251,8 +270,6 @@ def continuity_checks(snapshots, trial):
     if trial["mode"] == "traffic":
         first_seen["outage"] = {trial["independent_write"]: 2}
     originals = {}
-    last_position = {}
-    fingerprints = {}
     for phase in PHASES:
         snapshot = snapshots[phase]
         for key, pg in first_seen.get(phase, {}).items():
@@ -263,10 +280,22 @@ def continuity_checks(snapshots, trial):
             elif snapshot["shards"][key] != original:
                 issues[phase].append(f"{key} shard evidence changed")
 
+    check_log_progress(snapshots, issues, acting)
+    return issues
+
+
+def check_log_progress(snapshots, issues, owners):
+    last_position = {}
+    fingerprints = {}
+    for phase in issues:
+        snapshot = snapshots[phase]
+        if "stores" not in snapshot:
+            issues[phase].append("missing applied log evidence for all replicas")
+            continue
         for pg in range(8):
-            for node in acting(pg):
+            for node in owners(pg):
                 store = f"{pg}/{node}"
-                applied = snapshot["stores"][store]["applied"]
+                applied = snapshot["stores"].get(store, {}).get("applied")
                 if not applied or len(applied) != 4 or None in applied:
                     issues[phase].append(f"{store} missing applied log evidence")
                     continue
@@ -281,7 +310,6 @@ def continuity_checks(snapshots, trial):
                 fingerprint = (log_hash, digest)
                 if fingerprints.setdefault((pg, position), fingerprint) != fingerprint:
                     issues[phase].append(f"{store} conflicting log hash or state digest at {position}")
-    return issues
 
 
 def phase_attempts(run, events, opening, closing, expected):
@@ -333,10 +361,8 @@ def new_shard_work(previous, current):
     return pending
 
 
-def evaluate(snapshots, scenario, run, events, processes, status):
-    trial = scenario["trial"]
-    before, down, outage, returned, closed, reads, writes = [snapshots[p] for p in PHASES]
-    stopped, restarted, final_ok = process_checks(snapshots, processes)
+def request_checks(snapshots, trial, run, events):
+    before = snapshots["before"]
     outage_calls = []
     validation_calls = [(trial[key], method) for key in ("affected", "control")
                         for method in ("GET", "HEAD")]
@@ -351,22 +377,57 @@ def evaluate(snapshots, scenario, run, events, processes, status):
     through_reads = traffic + len(validation_calls)
     counts = {"before": 0, "down": 0, "outage": traffic, "returned": traffic,
               "quiet_end": traffic, "after_reads": through_reads, "after_writes": through_reads + 4}
-    unexpected = [phase for phase, count in counts.items()
-                  if any(snapshots[phase][sample].get("inflight_requests") != 0
-                         or snapshots[phase][sample].get("request_start_total") != base + count
-                         for sample in SAMPLES)]
-    budget = scenario["budget"]
-    outage_ms = (outage["start_ns"] - down["end_ns"]) / 1e6
-    return_ms = (closed["start_ns"] - returned["end_ns"]) / 1e6
-    continuity = continuity_checks(snapshots, trial)
-    checks = {phase: blockers(snapshots[phase]) + continuity[phase] for phase in PHASES}
+    unexpected = [
+        phase for phase, snapshot in snapshots.items()
+        if any(snapshot[sample].get("inflight_requests") != 0
+               or snapshot[sample].get("request_start_total") != base + counts[phase]
+               for sample in SAMPLES)
+    ]
+    return valid, attempts, validated, read_attempts, unexpected
+
+
+def maintenance_checks(snapshots, checks):
+    closed, reads, writes = [snapshots[p] for p in ("quiet_end", "after_reads", "after_writes")]
     snapshot_changes = {}
-    for phase in PHASES:
+    for phase in snapshots:
         sample = snapshots[phase]
         delta = maintenance_writes(sample["metrics_start"], sample["metrics"])
         if any(delta.values()):
             snapshot_changes[phase] = delta
             checks[phase].append("maintenance counters changed during snapshot")
+    progress = maintenance_writes(closed["metrics"], reads["metrics"])
+    # Reads can queue asynchronous work that finishes only after writes resume.
+    # The aggregate counters cannot establish that a later repair was unrelated.
+    delayed = maintenance_writes(reads["metrics"], writes["metrics"])
+    pending = new_shard_work(reads, writes)
+    late_work = any(delayed.values()) or bool(pending) or "after_writes" in snapshot_changes
+    read_change = (any(progress.values())
+                   or "after_reads" in snapshot_changes
+                   or any(closed["metrics"][k] != reads[sample][k]
+                          for sample in SAMPLES for k in METRICS if k.endswith("_depth"))
+                   or closed["stores"] != reads["stores"] or closed["shards"] != reads["shards"])
+    if read_change:
+        checks["after_reads"].append("unexplained recovery activity during validation")
+    if late_work:
+        checks["after_writes"].append("unexplained maintenance activity after validation")
+    return snapshot_changes, progress, delayed, pending, late_work, read_change
+
+
+def evaluate(snapshots, scenario, run, events, processes, status):
+    trial = scenario["trial"]
+    before, down, outage, returned, closed, reads, writes = [snapshots[p] for p in PHASES]
+    stopped, restarted, final_ok = process_checks(snapshots, processes)
+    valid, attempts, validated, read_attempts, unexpected = request_checks(snapshots, trial, run, events)
+    traffic = trial["mode"] == "traffic"
+    budget = scenario["budget"]
+    outage_ms = (outage["start_ns"] - down["end_ns"]) / 1e6
+    return_ms = (closed["start_ns"] - returned["end_ns"]) / 1e6
+    continuity = continuity_checks(snapshots, trial)
+    checks = {phase: blockers(snapshots[phase]) + continuity[phase] for phase in PHASES}
+    snapshot_changes, progress, delayed, pending, late_work, read_change = maintenance_checks(snapshots, checks)
+    if serving(closed) != serving(reads):
+        checks["after_reads"].append("serving state changed during validation")
+        read_change = True
     stable_outage = all(s["routes"] == before["routes"] and
                         incarnation(s) == incarnation(before) for s in (down, outage))
     independent_write = not traffic or placed(outage, trial["independent_write"], 2)
@@ -383,21 +444,6 @@ def evaluate(snapshots, scenario, run, events, processes, status):
         checks["quiet_end"].append("new serving storage incarnation unconfirmed")
     if (closed["end_ns"] - returned["start_ns"]) / 1e6 > budget["return_deadline_ms"]:
         checks["quiet_end"].append("return observation exceeded deadline")
-    progress = maintenance_writes(closed["metrics"], reads["metrics"])
-    # Reads can queue asynchronous work that finishes only after writes resume.
-    # The aggregate counters cannot establish that a later repair was unrelated.
-    delayed = maintenance_writes(reads["metrics"], writes["metrics"])
-    pending = new_shard_work(reads, writes)
-    late_work = any(delayed.values()) or bool(pending) or "after_writes" in snapshot_changes
-    read_change = (serving(closed) != serving(reads) or any(progress.values())
-                   or "after_reads" in snapshot_changes
-                   or any(closed["metrics"][k] != reads[sample][k]
-                          for sample in SAMPLES for k in METRICS if k.endswith("_depth"))
-                   or closed["stores"] != reads["stores"] or closed["shards"] != reads["shards"])
-    if read_change:
-        checks["after_reads"].append("unexplained recovery activity during validation")
-    if late_work:
-        checks["after_writes"].append("unexplained maintenance activity after validation")
     if not validated:
         checks["after_reads"].append("validation requests did not match the trial")
     # Only serving and outstanding-work blockers may clear during peering.

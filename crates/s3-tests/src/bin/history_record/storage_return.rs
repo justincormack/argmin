@@ -18,6 +18,13 @@ use super::{persist, Error, ReportKind, USAGE};
 
 #[derive(Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
+pub(super) enum Fault {
+    Return,
+    Spare,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Mode {
     Quiet,
     Traffic,
@@ -35,6 +42,7 @@ impl Mode {
 
 #[derive(Serialize)]
 pub(super) struct Trial {
+    fault: Fault,
     mode: Mode,
     pub(super) bucket: String,
     bucket_pg: u32,
@@ -59,13 +67,13 @@ fn barrier(phase: &str, recorder: &Recorder<'_>, cuts: &mut Value) -> Result<(),
 }
 
 impl Trial {
-    pub(super) fn new(mode: Mode) -> Result<Self, Error> {
+    pub(super) fn new((fault, mode): (Fault, Mode)) -> Result<Self, Error> {
         let topology = PgTopology::new(&(0..8).collect::<Vec<_>>())?;
         for _ in 0..100 {
             let bucket = s3_tests::unique_bucket();
             let name = BucketName::try_from(bucket.clone())?;
             let bucket_pg = topology.bucket_pg_for(&name);
-            if bucket_pg < 4 {
+            if bucket_pg < 4 || (fault == Fault::Spare && bucket_pg != 6) {
                 continue;
             }
             // Predictions only. The supervisor verifies the committed routes
@@ -81,15 +89,21 @@ impl Trial {
                     .ok_or("could not place storage trial key")?;
                 Ok(selection.into_key_and_data_pg().0.as_str().to_owned())
             };
+            let (metadata, independent) = match fault {
+                Fault::Return => (1, 2),
+                // PGs 3, 6 and 7 exclude node 0 in the certified fixture.
+                Fault::Spare => (3, 7),
+            };
             return Ok(Self {
                 mode,
+                fault,
                 bucket,
                 bucket_pg,
-                affected: key("affected", 1, 0)?,
-                control: key("control", 3, 2)?,
-                independent_write: key("independent", 3, 2)?,
-                affected_after: key("returned", 1, 0)?,
-                control_after: key("other", 3, 2)?,
+                affected: key("affected", metadata, 0)?,
+                control: key("control", 3, independent)?,
+                independent_write: key("independent", 3, independent)?,
+                affected_after: key("returned", metadata, 0)?,
+                control_after: key("other", 3, independent)?,
             });
         }
         Err("could not place storage trial bucket".into())
@@ -133,14 +147,24 @@ impl Trial {
         recorder: Recorder<'_>,
         mut run: Value,
     ) -> Result<(), Error> {
-        let scenario = json!({
-            "trial": self,
-            "topology": "one local authority, one frontend, EC 1+1, PG 0 on 0,2 and PGs 1..7 on 0,1",
-            "boundary": "terminate storage 2 between requests, observe exit before outage phase, start replacement with the same disk after outage",
-            "availability": "every scheduled request succeeds, including the independent PUT during the outage and GETs of that write before and after restart",
-            "recovery": "intact shards and monotonic replica logs throughout, matching replicas and no pending work before validation, no unexplained recovery during reads",
-            "budget": {"outage_ms": 1000, "return_ms": 2000, "return_deadline_ms": 15000, "lease_ms": 10000},
-        });
+        let scenario = match self.fault {
+            Fault::Spare => json!({
+                "trial": self,
+                "topology": "three local Raft voters, one frontend, four logical host domains, EC 2+1, eight PGs",
+                "boundary": "terminate storage 0 between requests and hold it down, keep every other participant and the same serving authority term",
+                "availability": "all scheduled reads and writes succeed, including degraded GET and independent PUT in traffic mode",
+                "recovery": "automatic replacement on all affected PGs, historical shards on surviving nodes before validation, fresh writes on active placement",
+                "budget": {"lease_ms":4000, "replacement_grace_ms":30000, "settle_ms":2000, "deadline_ms":120000},
+            }),
+            Fault::Return => json!({
+                "trial": self,
+                "topology": "one local authority, one frontend, EC 1+1, PG 0 on 0,2 and PGs 1..7 on 0,1",
+                "boundary": "terminate storage 2 between requests, observe exit before outage phase, start replacement with the same disk after outage",
+                "availability": "every scheduled request succeeds, including the independent PUT during the outage and GETs of that write before and after restart",
+                "recovery": "intact shards and monotonic replica logs throughout, matching replicas and no pending work before validation, no unexplained recovery during reads",
+                "budget": {"outage_ms": 1000, "return_ms": 2000, "return_deadline_ms": 15000, "lease_ms": 10000},
+            }),
+        };
         serde_json::to_writer_pretty(File::create_new(dir.join("scenario.json"))?, &scenario)?;
         let mut cuts = json!({});
         let result = self.workload(&recorder, &mut cuts).await;
@@ -151,12 +175,16 @@ impl Trial {
             && observations.coverage.failed_attempts.is_empty();
         run["topology"] = scenario["topology"].clone();
         run["phase_barriers"] = cuts;
-        run["faults"] = json!(["storage-return"]);
+        let (kind, name) = match self.fault {
+            Fault::Return => (ReportKind::StorageReturn, "storage-return"),
+            Fault::Spare => (ReportKind::StorageSpare, "storage-spare"),
+        };
+        run["faults"] = json!([name]);
         run["recovery"] = json!("see supervisor result.json");
-        let passed = persist(ReportKind::StorageReturn, dir, history, &observations, run)?;
+        let passed = persist(kind, dir, history, &observations, run)?;
         result?;
         if !passed {
-            return Err("storage return history gate failed, see run.json".into());
+            return Err("storage history gate failed, see run.json".into());
         }
         Ok(())
     }

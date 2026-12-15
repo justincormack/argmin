@@ -5,9 +5,10 @@
 
 Roadmap status **Active**, 2026-12-14. The [checker and recorder](../crates/s3-history/README.md)
 have verified frontend exit after PUT publication and a short storage
-outage with the original disk. Next in milestone 3, measure spare selection
-and activation during a storage-only outage under stable authority leadership.
-This work proceeds independently of replacement and automatic rejoin.
+outage with the original disk. A longer storage-only outage demonstrated
+automatic spare activation and exposed incomplete historical backfill.
+Next in milestone 3, measure authority leadership changes during recovery.
+This work proceeds independently of production recovery and automatic rejoin.
 
 ## Decision
 
@@ -44,9 +45,9 @@ all three distinctions in the result. Mark unavailable evidence as unmeasured.
 The current [atomicity tests](../crates/s3-tests/tests/atomic.rs) and
 [multihost soak](../scripts/uat-multihost-raft) provide useful controls.
 The soak reuses one body for its persistent probe keys and can explicitly
-transfer the probe's metadata PG before testing outage writes. Add a distinct
-workload with identifiable writes and an unassisted recovery interval. Keep
-the existing operational drills.
+transfer the probe's metadata PG before testing outage writes. The storage
+trials below use identifiable writes and an unassisted recovery interval
+alongside the existing operational drills.
 
 ## 1. Offline checker
 
@@ -344,8 +345,68 @@ about 11 seconds after the return snapshot. In the next trial the primary
 stayed on the survivor and the closing observation began after 2.3 seconds.
 The initial shards were intact, no durable catch-up work was observed, and
 validation reads showed no repair or backfill writes. This covers ordinary
-peering after a brief restart. Outage beyond lease expiry, replacement, missing shards,
-re-admission after removal and leadership changes remain separate cases.
+peering after a brief restart.
+
+### Automatic replacement during a storage-only outage
+
+The [spare trial](../crates/s3-history/README.md#replace-a-storage-replica-while-it-stays-down)
+uses three Raft voters and four storage processes on one machine. The
+certified topology has eight PGs and EC 2+1. Storage 0 holds shard 0 of
+the affected object on PG 0. The metadata and control payload stay on
+independent PGs. The supervisor stops storage 0 between requests and keeps
+it down through validation and subsequent writes. No operator changes
+placement or reestablishes the clock. Each mode needs fresh disks because
+the first replacement consumes the available spare.
+
+In the first pair, five PGs replaced storage 0 automatically under stable
+authority leadership. All eight PGs served on nodes 1, 2 and 3 after
+56–58 seconds. Both histories were legal. When node 1 held the original
+payload primary in the quiet trial, the worker wrote three shards and
+the new files matched their original hashes before validation. When node
+0 held the primary in the traffic trial, the same routes activated but
+the affected payload still occupied its old locations. The independent
+outage write remained intact. That trial initially closed two seconds
+after activation. The observer now allows the remainder of the 120-second
+budget for historical backfill and outstanding work. A stable map and
+complete shard files can precede retirement of a durable claim. Retry
+the closing snapshot until both the disk and queue evidence are clean
+or the budget expires. Lease expiry during the outage can temporarily
+interrupt serving without invalidating an observed process stop.
+Retain applied positions and fingerprints from every closing attempt.
+Check them in order with the named snapshots so that later catch-up cannot
+hide a rollback or conflicting state. Bound the independent write's placement
+epoch using authority observations before and after its request interval,
+including when peering interrupts the serving map.
+
+**Open recovery gap.** A second pair exercised loss of the original
+payload primary in both modes. Voter 101 stayed leader in term 1. The
+supervisor observed no transfer, clock intervention or additional S3
+traffic. Both histories replayed identically.
+
+| Trial | Scheduled requests successful | All PGs active on survivors | Closing observation | Historical shards reachable |
+| --- | --- | --- | --- | --- |
+| Quiet | 10 of 10 | 55.8 s | 119.7 s | 2 of 3 |
+| Traffic | 15 of 15 | 57.4 s | 119.4 s | 2 of 3 |
+
+The frontend scanned for candidates hundreds of times, enqueued none
+and wrote no backfill shards. The stopped disk retained all three original
+acknowledgements. The two surviving shards were sufficient to read the
+object, and the durable queues were empty. Neither validation nor new
+writes restored the missing redundancy. Losing another shard could make
+the original object unreadable.
+
+The [multihost recovery workstream](multihost-followup-plan.md#33-automatic-unavailable-node-placement-reconciliation)
+owns the production fix. The [backfill planner](../crates/storage/src/cluster/shard_maintenance.rs)
+inspects the original route and loads acknowledgements from its primary
+when evaluating source health. Investigate that dependency when the
+original primary is unavailable. Reproduce with `history-spare` and
+check `initial_payload_primary` because startup can elect different
+primaries. Require quiet and traffic coverage with that primary down.
+Before validation, all three original hashes must appear at the current
+locations with matching acknowledgements, stable replicas and no outstanding
+work. Every new and backfilled shard, including parity, must match its
+acknowledged size and CRC-64/NVME from its first observation. Continue to
+track re-admission and authority failover separately.
 
 ## 4. Deterministic publication and recovery pilot
 

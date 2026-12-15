@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use wire::Frontend;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic]";
+const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic | --storage-spare quiet|traffic]";
 
 struct Config {
     dir: PathBuf,
@@ -36,7 +36,7 @@ struct Config {
     bytes: usize,
     frontend_exit: Option<PathBuf>,
     #[cfg(feature = "uat-pg-topology")]
-    storage_return: Option<storage_return::Mode>,
+    storage_trial: Option<(storage_return::Fault, storage_return::Mode)>,
 }
 
 fn origin(input: &str) -> Result<String, Error> {
@@ -65,12 +65,19 @@ impl Config {
         let mut bytes = 4096;
         let mut frontend_exit = None;
         #[cfg(feature = "uat-pg-topology")]
-        let mut storage_return = None;
+        let mut storage_trial = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or(USAGE)?;
             match flag.as_str() {
                 #[cfg(feature = "uat-pg-topology")]
-                "--storage-return" => storage_return = Some(storage_return::Mode::parse(&value)?),
+                "--storage-return" | "--storage-spare" if storage_trial.is_none() => {
+                    let fault = if flag == "--storage-spare" {
+                        storage_return::Fault::Spare
+                    } else {
+                        storage_return::Fault::Return
+                    };
+                    storage_trial = Some((fault, storage_return::Mode::parse(&value)?));
+                }
                 "--frontend-exit" => frontend_exit = Some(PathBuf::from(value)),
                 "--seed" => seed = value.parse()?,
                 "--bytes" => bytes = value.parse()?,
@@ -99,7 +106,7 @@ impl Config {
             return Err(USAGE.into());
         }
         #[cfg(feature = "uat-pg-topology")]
-        if storage_return.is_some() && endpoints.len() != 1 {
+        if storage_trial.is_some() && endpoints.len() != 1 {
             return Err(USAGE.into());
         }
         Ok(Self {
@@ -110,7 +117,7 @@ impl Config {
             bytes,
             frontend_exit,
             #[cfg(feature = "uat-pg-topology")]
-            storage_return,
+            storage_trial,
         })
     }
 }
@@ -139,6 +146,8 @@ enum ReportKind {
     FrontendExit,
     #[cfg(feature = "uat-pg-topology")]
     StorageReturn,
+    #[cfg(feature = "uat-pg-topology")]
+    StorageSpare,
 }
 
 fn persist(
@@ -166,6 +175,8 @@ fn persist(
     // For a process trial the parent still has to check its own children.
     let (format, verdict) = match kind {
         ReportKind::Healthy => ("s3-healthy-run-v1", "passed"),
+        #[cfg(feature = "uat-pg-topology")]
+        ReportKind::StorageSpare => ("s3-storage-spare-run-v1", "recorder_passed"),
         #[cfg(feature = "uat-pg-topology")]
         ReportKind::StorageReturn => ("s3-storage-return-run-v1", "recorder_passed"),
         ReportKind::FrontendExit => ("s3-frontend-exit-run-v2", "recorder_passed"),
@@ -266,7 +277,7 @@ async fn run(mut config: Config) -> Result<(), Error> {
     };
     #[cfg(feature = "uat-pg-topology")]
     let storage_trial = config
-        .storage_return
+        .storage_trial
         .map(storage_return::Trial::new)
         .transpose()?;
     #[cfg(feature = "uat-pg-topology")]

@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod config;
+#[cfg(all(
+    debug_assertions,
+    feature = "test-unauthenticated-internal-rpc",
+    feature = "local-debug-endpoints"
+))]
+mod history_spare;
 mod static_cluster_config;
 mod static_cluster_state;
 
@@ -341,6 +347,16 @@ async fn async_main() {
             eprintln!("configuration error: {e}");
             std::process::exit(1);
         }
+    };
+    #[cfg(all(
+        debug_assertions,
+        feature = "test-unauthenticated-internal-rpc",
+        feature = "local-debug-endpoints"
+    ))]
+    let config = if std::env::var("ARGMIN_TEST_SPARE_TOPOLOGY").as_deref() == Ok("1") {
+        history_spare::configure(config).expect("invalid local spare fixture")
+    } else {
+        config
     };
     observability::configure_with_options(
         config.trace_enabled,
@@ -1440,6 +1456,23 @@ fn format_control_plane_runtime_map_diagnostics_parts(
         floor_nodes,
         format_optional_epoch(oldest_floor),
     );
+    #[cfg(feature = "local-debug-endpoints")]
+    for route in runtime_map.pg_routes() {
+        let actors = route
+            .acting_set()
+            .iter()
+            .map(|id| id.as_u32().to_string())
+            .collect::<Vec<_>>();
+        output.push_str(&format!(
+            "\npg_id={} epoch={} state={:?} primary={} acting_set={} serving={}",
+            route.pg_id().get(),
+            route.cluster_epoch().get(),
+            route.state(),
+            route.primary_node_id().as_u32(),
+            actors.join(","),
+            route.state() == PgState::Active && route.primary_lease_deadline_ms().is_some()
+        ));
+    }
     for node in runtime_map.nodes() {
         let history_references = history_reference_samples
             .iter()
