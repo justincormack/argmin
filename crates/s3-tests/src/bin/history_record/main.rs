@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use wire::Frontend;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic | --storage-spare quiet|traffic]";
+const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic | --storage-spare quiet|traffic | --storage-leadership quiet|traffic]";
 
 struct Config {
     dir: PathBuf,
@@ -70,8 +70,12 @@ impl Config {
             let value = args.next().ok_or(USAGE)?;
             match flag.as_str() {
                 #[cfg(feature = "uat-pg-topology")]
-                "--storage-return" | "--storage-spare" if storage_trial.is_none() => {
-                    let fault = if flag == "--storage-spare" {
+                "--storage-return" | "--storage-spare" | "--storage-leadership"
+                    if storage_trial.is_none() =>
+                {
+                    let fault = if flag == "--storage-leadership" {
+                        storage_return::Fault::Leadership
+                    } else if flag == "--storage-spare" {
                         storage_return::Fault::Spare
                     } else {
                         storage_return::Fault::Return
@@ -148,6 +152,8 @@ enum ReportKind {
     StorageReturn,
     #[cfg(feature = "uat-pg-topology")]
     StorageSpare,
+    #[cfg(feature = "uat-pg-topology")]
+    StorageLeadership,
 }
 
 fn persist(
@@ -175,6 +181,8 @@ fn persist(
     // For a process trial the parent still has to check its own children.
     let (format, verdict) = match kind {
         ReportKind::Healthy => ("s3-healthy-run-v1", "passed"),
+        #[cfg(feature = "uat-pg-topology")]
+        ReportKind::StorageLeadership => ("s3-storage-leadership-run-v1", "recorder_passed"),
         #[cfg(feature = "uat-pg-topology")]
         ReportKind::StorageSpare => ("s3-storage-spare-run-v1", "recorder_passed"),
         #[cfg(feature = "uat-pg-topology")]

@@ -287,6 +287,10 @@ or conflicting fingerprint at the same PG, epoch and index fails recovery
 even if a later snapshot is clean. The `quiet_end` blockers identify the
 offending transition by its one-based line number.
 
+Report `activation_ms` from the down snapshot to the first observation of
+all PGs serving on the replacement set. `sustained_activation_ms` measures
+to the start of the final uninterrupted interval with the closing routes.
+It stays null unless that interval lasts at least two seconds.
 Check `activated_before_reads`, `historical_payload_placed` and
 `converged_before_reads` separately. A serving PG can accept a new PUT
 while an old GET still depends on its last two EC 2+1 shards. The gate
@@ -298,6 +302,75 @@ The gate ignores retained copies at old locations
 when counting restored redundancy. After the closing snapshot, the recorder
 validates old data and then writes and reads fresh keys on both PGs. The
 same checks for delayed work and read assistance apply as in the return trial.
+
+## Transfer authority during storage recovery
+
+```sh
+out=$(mktemp -d)
+./scripts/uat-s3-tests --smoke history-leadership --data-dir "$out"
+python3 -B scripts/_history_leadership_test.py "$out"
+for mode in quiet traffic; do
+    trial="$out/history-1-$mode/trial"
+    cat "$trial/result.json"
+    cargo run -q -p s3-history -- "$trial/history.json"
+done
+```
+
+This pair uses the spare topology and S3 schedule above. Storage 0 stays
+down. All three voters stay up. Traffic mode drains the degraded reads
+and independent PUT and GET before transfer. Quiet mode sends no S3
+requests from before the stop through the closing snapshot. Neither
+mode sends S3 probes during the clock fence. `availability` covers only
+scheduled attempts. `leadership.end_to_end_ms` includes the whole interval
+from draining the initial PUTs through draining validation reads, including
+the clock fence and deliberate wait for backfill.
+
+The supervisor waits up to 30 seconds from the down snapshot for node 0's
+lease to expire and all PGs to serve with their original acting sets. It
+captures the missing redundancy on PG 0, requests a single transfer, then
+allows 15 seconds to observe a different leader in a newer term. The gate
+requires the three voters to agree on the term, a `RaftLeadershipChanged`
+clock fence and a runtime map refusal naming that term. The requested
+transfer target and the actual election winner can differ.
+
+Check every election poll, including incomplete voter views. While the
+transfer is queued, only the original authority can explain a serving map.
+Conflicting leaders in one term or a map served under a fenced clock fail
+the trial even if a later poll shows a valid refusal. Compare committed
+timestamp high-water marks across serving Raft leaders from the first
+snapshot through validation, including the blocked leader and the clock
+command reply. Followers can lag during replication.
+
+`transitions.jsonl` retains full snapshots immediately before both admin
+commands and at clock confirmation. `interventions.json` records commands,
+targets, monotonic times, exit codes and replies. The recorder includes
+these in `run.json`. The supervisor checks the clock command against the
+observed leader and expects a fresh status confirmation within ten seconds.
+The local generation must advance once and the bound term must match.
+From the recovery reply through the last validation snapshot, a serving
+map requires evidence of that recovered authority. An explicit clock
+refusal invalidates `clock_confirmed` even if a later poll succeeds.
+The diagnostics CLI labels typed clock failures with
+`runtime_map_error=clock_refusal`. This includes committed timestamps
+that regress or exceed the allowed forward jump. The supervisor retains
+the marker alongside the message and recognizes both timestamp errors
+in older captures that contain only the message.
+PG peering can temporarily withhold the map while the clock remains healthy.
+The 120-second replacement budget starts at that confirmation. If the
+replacement was already serving at or before confirmation, the gate fails
+and leaves `post_confirmation_activation_ms` null. Otherwise this field
+measures to first activation, even if the routes later disappear and return.
+
+Inspect `leadership` in `result.json` for the fence, the confirmed term and
+the separate post-confirmation timings. Every surviving lease must advance
+beyond the latest pre-transfer deadline. Before S3 validation, the recorder
+issues a read-only backfill count on the unchanged PG 7 primary. The current
+epoch must succeed and the captured pre-transfer epoch must return
+`StaleShardLocation` identifying both epochs. The gate also requires all
+the spare trial's checks on historical payloads, pending work and new data.
+The regression script can use a pair with incomplete historical backfill.
+It simulates the missing copies in memory to ensure a separate defect can
+independently fail a passing baseline. The captured result stays unchanged.
 
 ## Trace contract
 

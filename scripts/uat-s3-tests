@@ -21,7 +21,7 @@ Options:
   --topology NAME        Test topology: multihost or local (default: multihost)
   --repeat N            Repeat the selected s3-tests command N times (default: 1)
   --smoke NAME           Run a focused smoke instead of the full suite:
-                         history-frontend-exit, history-storage-return, history-spare
+                         history-frontend-exit, history-storage-return, history-spare, history-leadership
                          (quiet and traffic on fresh clusters, keeps artifacts),
                          storage-node-restart, storage-node-kill-fails-closed,
                          storage-node-primary-kill-fails-closed,
@@ -151,10 +151,10 @@ case "$topology" in
         ;;
 esac
 case "$smoke" in
-    ""|history-frontend-exit|history-storage-return|history-spare|history-spare-quiet|history-spare-traffic|storage-node-restart|storage-node-kill-fails-closed|storage-node-primary-kill-fails-closed|control-plane-runtime-map|shard-repair|shard-repair-restart|route-change|route-change-node-restart|route-change-restart|route-change-control-plane-restart|route-change-frontend-restart|route-change-full-restart|pg-backfill-migration|metadata-pg-migration|metadata-pg-migration-failover|cleanup-versioned-stress)
+    ""|history-frontend-exit|history-storage-return|history-spare|history-spare-quiet|history-spare-traffic|history-leadership|history-leadership-quiet|history-leadership-traffic|storage-node-restart|storage-node-kill-fails-closed|storage-node-primary-kill-fails-closed|control-plane-runtime-map|shard-repair|shard-repair-restart|route-change|route-change-node-restart|route-change-restart|route-change-control-plane-restart|route-change-frontend-restart|route-change-full-restart|pg-backfill-migration|metadata-pg-migration|metadata-pg-migration-failover|cleanup-versioned-stress)
         ;;
     *)
-        die "--smoke must be history-frontend-exit, history-storage-return, history-spare, storage-node-restart, storage-node-kill-fails-closed, storage-node-primary-kill-fails-closed, control-plane-runtime-map, shard-repair, shard-repair-restart, route-change, route-change-node-restart, route-change-restart, route-change-control-plane-restart, route-change-frontend-restart, route-change-full-restart, pg-backfill-migration, metadata-pg-migration, metadata-pg-migration-failover, or cleanup-versioned-stress"
+        die "--smoke must be history-frontend-exit, history-storage-return, history-spare, history-leadership, storage-node-restart, storage-node-kill-fails-closed, storage-node-primary-kill-fails-closed, control-plane-runtime-map, shard-repair, shard-repair-restart, route-change, route-change-node-restart, route-change-restart, route-change-control-plane-restart, route-change-frontend-restart, route-change-full-restart, pg-backfill-migration, metadata-pg-migration, metadata-pg-migration-failover, or cleanup-versioned-stress"
         ;;
 esac
 if [[ -n "$smoke" && "$topology" != "multihost" ]]; then
@@ -205,12 +205,14 @@ if [[ -z "$listen_addr" ]]; then
     echo "== argmin-s3 UAT selected listen address: $listen_addr =="
 fi
 
-if [[ "$smoke" == history-spare* ]]; then
-    [[ -z "$server_binary" && "$release" == 0 ]] || die "history-spare requires the local debug UAT build"
+replicated_history=0
+if [[ "$smoke" == history-spare* || "$smoke" == history-leadership* ]]; then
+    [[ -z "$server_binary" && "$release" == 0 ]] || die "$smoke requires the local debug UAT build"
     cleanup=0
 fi
-if [[ "$smoke" == history-spare-* ]]; then
-    [[ "$repeat_count" == 1 ]] || die "use history-spare to repeat on fresh clusters"
+if [[ "$smoke" == history-spare-* || "$smoke" == history-leadership-* ]]; then
+    replicated_history=1
+    [[ "$repeat_count" == 1 ]] || die "use ${smoke%-*} to repeat on fresh clusters"
     export ARGMIN_EC_K=2 ARGMIN_EC_M=1 ARGMIN_LOCAL_NODE_COUNT=4 ARGMIN_PG_COUNT=8
     export ARGMIN_ABORT_ON_500=0 ARGMIN_STORAGE_CLUSTER_EPOCH=1
     export ARGMIN_CONTROL_PLANE_FRONTEND_REFRESH_MS=100 ARGMIN_CONTROL_PLANE_LEASE_SCAN_MS=100
@@ -329,7 +331,7 @@ if [[ "$smoke" == "cleanup-versioned-stress" ]]; then
     export ARGMIN_CONTROL_PLANE_LEASE_SCAN_MS="${ARGMIN_CONTROL_PLANE_LEASE_SCAN_MS:-100}"
     export ARGMIN_CONTROL_PLANE_HEARTBEAT_LEASE_MS="${ARGMIN_CONTROL_PLANE_HEARTBEAT_LEASE_MS:-10000}"
 fi
-if [[ "$smoke" == history-spare-* || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" ]]; then
+if [[ "$replicated_history" == 1 || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" ]]; then
     control_plane_storage_auth_credentials=""
     for ((node_id = 0; node_id < ARGMIN_LOCAL_NODE_COUNT; node_id++)); do
         [[ -z "$control_plane_storage_auth_credentials" ]] ||
@@ -546,7 +548,7 @@ configure_replicated_control_plane() {
     done
     control_plane_socket_path="${control_plane_socket_paths[101]}"
     control_plane_state_path="$data_dir/control-plane-101.state"
-    if [[ "$smoke" == history-spare-* ]]; then
+    if [[ "$replicated_history" == 1 ]]; then
         control_plane_state_path="$data_dir/control-101/control.state"
     fi
     control_plane_client_socket_paths="$(IFS=,; echo "${client_paths[*]}")"
@@ -562,7 +564,7 @@ start_control_plane_node() {
     local peer_socket_path="${control_plane_peer_socket_paths[$raft_node_id]}"
     local control_plane_log="$logs_dir/control-plane-$raft_node_id.log"
     local topology_env=()
-    if [[ "$smoke" == history-spare-* ]]; then
+    if [[ "$replicated_history" == 1 ]]; then
         state_path="$data_dir/control-$raft_node_id/control.state"
         topology_env=(ARGMIN_TEST_SPARE_TOPOLOGY=1)
     fi
@@ -612,7 +614,7 @@ start_control_plane() {
 
 start_frontend() {
     frontend_log="$logs_dir/frontend.log"
-    if [[ "$smoke" == history-spare-* || "$smoke" == "history-storage-return" || "$smoke" == "control-plane-runtime-map" || "$smoke" == "route-change" || "$smoke" == "route-change-node-restart" || "$smoke" == "route-change-restart" || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-frontend-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" || "$smoke" == "metadata-pg-migration" || "$smoke" == "metadata-pg-migration-failover" || "$smoke" == "cleanup-versioned-stress" ]]; then
+    if [[ "$replicated_history" == 1 || "$smoke" == "history-storage-return" || "$smoke" == "control-plane-runtime-map" || "$smoke" == "route-change" || "$smoke" == "route-change-node-restart" || "$smoke" == "route-change-restart" || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-frontend-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" || "$smoke" == "metadata-pg-migration" || "$smoke" == "metadata-pg-migration-failover" || "$smoke" == "cleanup-versioned-stress" ]]; then
         start_process "frontend" "$frontend_log" env \
             -u ARGMIN_STORAGE_NODE_ID \
             -u ARGMIN_STORAGE_NODE_DATA_DIR \
@@ -1650,15 +1652,15 @@ if [[ "$release" -eq 1 ]] && local_debug_endpoint_enabled; then
     die "--release cannot be combined with ARGMIN_LOCAL_DEBUG_ENDPOINT=1"
 fi
 
-if [[ "$smoke" == history-spare ]]; then
+if [[ "$smoke" == history-spare || "$smoke" == history-leadership ]]; then
     # Replacement consumes the only spare. Give each trial its own voters and disks.
-    echo "== spare trial artifacts in $data_dir =="
+    echo "== $smoke trial artifacts in $data_dir =="
     failed=0
     for ((iteration = 1; iteration <= repeat_count; iteration++)); do
         for mode in quiet traffic; do
             trial_dir="$data_dir/history-$iteration-$mode"
             mkdir "$trial_dir"
-            "$ROOT/scripts/uat-s3-tests" --smoke "history-spare-$mode" --repeat 1 \
+            "$ROOT/scripts/uat-s3-tests" --smoke "$smoke-$mode" --repeat 1 \
                 --listen "$listen_addr" --data-dir "$trial_dir" --bucket-prefix "$bucket_prefix" \
                 --timeout-secs "$timeout_secs" || failed=1
         done
@@ -2449,7 +2451,7 @@ fi
 
 if [[ "$smoke" == "history-frontend-exit" ]]; then
     cargo build -p s3-tests --bin history_record
-elif [[ "$smoke" == history-spare-* || "$smoke" == "history-storage-return" ]]; then
+elif [[ "$replicated_history" == 1 || "$smoke" == "history-storage-return" ]]; then
     cargo build -p s3-tests --features uat-pg-topology --bin history_record
 elif [[ "$smoke" == "shard-repair" || "$smoke" == "shard-repair-restart" ]]; then
     echo "== argmin-s3 UAT shard repair smoke helper build =="
@@ -2490,11 +2492,11 @@ else
         echo "${socket_entries[*]}"
     )"
 
-    if [[ "$smoke" == history-spare-* || "$smoke" == "route-change-control-plane-restart" ]]; then
+    if [[ "$replicated_history" == 1 || "$smoke" == "route-change-control-plane-restart" ]]; then
         configure_replicated_control_plane
     fi
 
-    if [[ "$smoke" == history-spare-* || "$smoke" == "history-storage-return" || "$smoke" == "control-plane-runtime-map" || "$smoke" == "route-change" || "$smoke" == "route-change-node-restart" || "$smoke" == "route-change-restart" || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-frontend-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" || "$smoke" == "metadata-pg-migration" || "$smoke" == "metadata-pg-migration-failover" || "$smoke" == "cleanup-versioned-stress" ]]; then
+    if [[ "$replicated_history" == 1 || "$smoke" == "history-storage-return" || "$smoke" == "control-plane-runtime-map" || "$smoke" == "route-change" || "$smoke" == "route-change-node-restart" || "$smoke" == "route-change-restart" || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-frontend-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" || "$smoke" == "metadata-pg-migration" || "$smoke" == "metadata-pg-migration-failover" || "$smoke" == "cleanup-versioned-stress" ]]; then
         start_control_plane
         wait_for_control_plane_socket
         if [[ "$smoke" == "history-storage-return" ]]; then
@@ -2516,9 +2518,9 @@ else
         wait_for_storage_node_socket "$node_id"
     done
 
-    if [[ "$smoke" == history-spare-* || "$smoke" == "history-storage-return" || "$smoke" == "control-plane-runtime-map" || "$smoke" == "route-change" || "$smoke" == "route-change-node-restart" || "$smoke" == "route-change-restart" || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-frontend-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" || "$smoke" == "metadata-pg-migration" || "$smoke" == "metadata-pg-migration-failover" || "$smoke" == "cleanup-versioned-stress" ]]; then
+    if [[ "$replicated_history" == 1 || "$smoke" == "history-storage-return" || "$smoke" == "control-plane-runtime-map" || "$smoke" == "route-change" || "$smoke" == "route-change-node-restart" || "$smoke" == "route-change-restart" || "$smoke" == "route-change-control-plane-restart" || "$smoke" == "route-change-frontend-restart" || "$smoke" == "route-change-full-restart" || "$smoke" == "pg-backfill-migration" || "$smoke" == "metadata-pg-migration" || "$smoke" == "metadata-pg-migration-failover" || "$smoke" == "cleanup-versioned-stress" ]]; then
         startup_budget=10
-        if [[ "$smoke" == history-spare-* ]]; then
+        if [[ "$replicated_history" == 1 ]]; then
             startup_budget=45
         fi
         wait_for_control_plane_runtime_map_ready "$startup_budget"
@@ -3397,7 +3399,7 @@ assert_pg_backfill_migration_final_clean() {
     done
 }
 
-if [[ "$smoke" == history-spare-* || "$smoke" == "history-storage-return" ]]; then
+if [[ "$replicated_history" == 1 || "$smoke" == "history-storage-return" ]]; then
     source "$ROOT/scripts/_history-storage-return.sh"
     run_storage_trials
 elif [[ "$smoke" == "history-frontend-exit" ]]; then

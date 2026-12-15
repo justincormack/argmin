@@ -2150,7 +2150,9 @@ pub mod test_support {
     };
 
     mod pg_topology;
-    pub use pg_topology::{PgTopologyPlacementTestSupport, TestObjectDataPgSelection};
+    pub use pg_topology::{
+        test_reject_previous_pg_route, PgTopologyPlacementTestSupport, TestObjectDataPgSelection,
+    };
 
     mod failure_scheduling;
     pub use failure_scheduling::{StorageClusterFailureTestSupport, TestStorageFailureGuard};

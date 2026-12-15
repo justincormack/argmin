@@ -1326,6 +1326,46 @@ mod tests {
     }
 
     #[test]
+    fn runtime_map_diagnostics_mark_clock_refusals_separately_from_lease_and_peering_waits() {
+        for error in [
+            ControlPlaneError::CommittedTimestampRegression {
+                timestamp_ms: 999,
+                max_committed_timestamp_ms: 1_001,
+            },
+            ControlPlaneError::CommittedTimestampTooFarAhead {
+                timestamp_ms: 3_601_002,
+                max_committed_timestamp_ms: 1_001,
+                max_forward_jump_ms: 3_600_000,
+            },
+            ControlPlaneError::AuthorityClockLeadershipChanged {
+                established_term: None,
+                current_term: 2,
+            },
+            ControlPlaneError::AuthorityClockSourceUnavailable,
+        ] {
+            assert_eq!(
+                format_runtime_map_diagnostics_error(&error),
+                format!("runtime_map_error=clock_refusal\ncontrol-plane runtime map is not ready: {error}")
+            );
+        }
+        for error in [
+            ControlPlaneError::PreviousLeaseGrantHorizonStillActive {
+                authority_now_ms: 1_999,
+                fenced_until_ms: 2_000,
+            },
+            ControlPlaneError::PgHasNoServingPrimary {
+                pg_id: 1,
+                cluster_epoch: ClusterEpoch::new(35).unwrap(),
+            },
+        ] {
+            assert_eq!(
+                format_runtime_map_diagnostics_error(&error),
+                format!("control-plane runtime map is not ready: {error}")
+            );
+        }
+    }
+
+    #[test]
     fn lease_expiry_clock_wait_classifier_covers_committed_timestamp_guards() {
         assert!(control_plane_lease_expiry_error_is_clock_wait(
             &ControlPlaneError::CommittedTimestampRegression {

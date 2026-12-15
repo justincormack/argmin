@@ -13,7 +13,7 @@ storage_barrier() {
 }
 
 storage_snapshot() {
-    if [[ "$flag" == --storage-spare ]]; then
+    if [[ "$flag" != --storage-return ]]; then
         python3 -B "$ROOT/scripts/_history_spare.py" "$trial_dir" "$1" "$endpoint" "$built_binary" \
             "$stop_status" "$recorder_status" "$frontend_pid" "${control_plane_pids[@]}" "${storage_node_pids[@]}"
         return
@@ -26,7 +26,7 @@ storage_snapshot() {
 storage_trial() {
     local trial_dir="$1" mode="$2" stop_status=0 recorder_status=0
     local flag="$3" victim=2
-    if [[ "$flag" == --storage-spare ]]; then
+    if [[ "$flag" != --storage-return ]]; then
         victim=0
     fi
     local old="${storage_node_pids[victim]}" index
@@ -70,7 +70,7 @@ storage_trial() {
     cat <&"$reader"
     exec {reader}<&-
     wait "$client_pid" || recorder_status=$?
-    if [[ "$flag" == --storage-spare ]]; then
+    if [[ "$flag" != --storage-return ]]; then
         storage_snapshot result
         return
     fi
@@ -81,8 +81,9 @@ storage_trial() {
 run_storage_trials() {
     export S3_HISTORY_SERVER_BUILD
     S3_HISTORY_SERVER_BUILD="$(sha256sum "$built_binary" | cut -d ' ' -f1)"
-    if [[ "$smoke" == history-spare-* ]]; then
-        storage_trial "$data_dir/trial" "${smoke#history-spare-}" --storage-spare
+    if [[ "$replicated_history" == 1 ]]; then
+        local scenario="${smoke%-*}"
+        storage_trial "$data_dir/trial" "${smoke##*-}" "--storage-${scenario#history-}"
         return
     fi
     local iteration mode

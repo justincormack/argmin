@@ -3,11 +3,13 @@
 
 # Distributed correctness testing
 
-Roadmap status **Active**, 2026-12-14. The [checker and recorder](../crates/s3-history/README.md)
+Roadmap status **Active**, 2026-12-15. The [checker and recorder](../crates/s3-history/README.md)
 have verified frontend exit after PUT publication and a short storage
 outage with the original disk. A longer storage-only outage demonstrated
 automatic spare activation and exposed incomplete historical backfill.
-Next in milestone 3, measure authority leadership changes during recovery.
+The leadership transfer trial separates the new-term fence and explicit
+clock recovery from later automatic placement recovery. Next in milestone 3,
+repeat outages and returns on the same cluster and track accumulated work.
 This work proceeds independently of production recovery and automatic rejoin.
 
 ## Decision
@@ -406,7 +408,59 @@ Before validation, all three original hashes must appear at the current
 locations with matching acknowledgements, stable replicas and no outstanding
 work. Every new and backfilled shard, including parity, must match its
 acknowledged size and CRC-64/NVME from its first observation. Continue to
-track re-admission and authority failover separately.
+track re-admission separately.
+
+### Authority leadership changes during storage recovery
+
+The [leadership trial](../crates/s3-history/README.md#transfer-authority-during-storage-recovery)
+uses the same storage outage and transfers authority after storage 0 loses
+its lease, while its acting sets still need replacement. Keeping all three
+voters running isolates a single change of leader from the extra term
+changes possible during voter restart. This trial exercises a requested
+transfer. Abrupt voter loss and rejoin remain separate scenarios.
+
+The supervisor records both administrative commands, the actual election
+winner and the last full snapshot before each intervention. An election in
+a newer term exercises the leadership change. Failure to fence the clock
+then fails the gate. Require the specific runtime map refusal, a single
+clock reestablishment and fresh evidence that the clock is bound to that
+term. Reject conflicting leaders within a term and any evidence of serving
+through the clock fence, including during partial election observations.
+After clock recovery, check every poll through validation. Reject a map
+served without the recovered authority or an explicit clock refusal,
+including a timestamp regression or excessive forward jump reported by
+the runtime map RPC between otherwise healthy status observations.
+Temporary map unavailability during PG peering can coexist with a healthy clock.
+The committed timestamp high-water mark must never regress across serving
+leaders, the clock command reply or subsequent validation snapshots.
+Start the 120-second placement budget at confirmation. Require first
+replacement activation after confirmation and time it separately from the
+final uninterrupted interval of stable routes. Count the
+whole wait in the client timeline. Both modes drain S3 before the transfer,
+so scheduled request success cannot establish continuous S3 availability.
+
+Require renewed leases and a read-only control request on PG 7 that succeeds
+on the new epoch and explicitly rejects the captured pre-transfer epoch.
+Check acknowledged data across the interventions and enforce the same
+historical redundancy and outstanding work requirements as in the stable
+authority trial.
+
+In the first complete pair voter 101 transferred leadership to 102 in
+term 2. The clock fence blocked the runtime map. One administrative
+reestablishment advanced the new leader's local clock generation from
+2 to 3 in each trial. Both histories replayed as legal.
+
+| Trial | Scheduled successes | Fence observation to confirmation | Confirmation to all PGs active | Confirmation to closing snapshot | Rejected and current PG 7 epochs |
+| --- | --- | --- | --- | --- | --- |
+| Quiet | 10 of 10 | 220 ms | 45.5 s | 119.2 s | 18 and 33 |
+| Traffic | 15 of 15 | 224 ms | 45.5 s | 119.7 s | 15 and 30 |
+
+Both gates failed on the [same historical backfill gap](#automatic-replacement-during-a-storage-only-outage).
+Storage 0 was the original PG 0 primary. Shard 0 remained on its stopped
+disk. Only shards 1 and 2 were reachable, and the worker wrote no backfill
+shards through the end of validation. The independent outage PUT survived.
+Keep both leadership modes in the production backfill regression alongside
+the stable-authority trials.
 
 ## 4. Deterministic publication and recovery pilot
 

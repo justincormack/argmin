@@ -3,54 +3,19 @@
 """Observe automatic placement replacement without driving peering or S3."""
 
 import json
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 
+import _history_leadership as leadership
+from _history_authority import INITIAL, LIVE, VOTERS, authority, observe, serving
 from _history_storage import (METRICS, SAMPLES, check_log_progress, load, maintenance_checks,
                               maintenance_writes, participants, phase_attempts, read_db,
                               request_checks, sample_metrics, shard_evidence)
 
-VOTERS = ("101", "102", "103")
 ROLES = ("frontend", *VOTERS, "storage0", "storage1", "storage2", "storage3")
 PHASES = ("before", "down", "outage", "quiet_end", "after_reads", "after_writes")
-LIVE = [1, 2, 3]
-# The certified starting topology is deterministic. Primary choice is dynamic.
-INITIAL = [[0, 1, 2], [0, 1, 3], [0, 1, 2], LIVE, [0, 2, 3], [0, 2, 3], LIVE, LIVE]
-
-
-def fields(line):
-    return dict(token.split("=", 1) for token in line.split() if "=" in token)
-
-
-def observe(root, binary):
-    def query(command, voter, env=None):
-        socket = root / "sockets" / f"control-plane-{voter}.sock"
-        try:
-            result = subprocess.run([binary, command, socket], capture_output=True, text=True,
-                                    env=env, timeout=5)
-        except subprocess.TimeoutExpired:
-            return f"{command} timed out on {voter}"
-        return result.stdout if not result.returncode else result.stderr
-
-    local = os.environ.copy()
-    local.pop("ARGMIN_CONTROL_PLANE_CLIENT_SOCKET_PATHS", None)
-    voters = {v: fields(query("control-plane-authority-clock-status", v, local)) for v in VOTERS}
-    raw = query("control-plane-runtime-map-diagnostics", "101").split("control_plane_rpc ")[0]
-    routes = {}
-    nodes = {}
-    for line in raw.splitlines():
-        row = fields(line)
-        if line.startswith("pg_id="):
-            row["acting_set"] = list(map(int, row["acting_set"].split(",")))
-            routes[row["pg_id"]] = row
-        if line.startswith("node_id="):
-            nodes[row["node_id"]] = row
-    return dict(at_ns=time.monotonic_ns(), voters=voters, routes=routes, nodes=nodes,
-                diagnostic=raw if not routes else None)
 
 
 def snapshot(root, binary, endpoint, trial, stop_status, pids):
@@ -73,6 +38,21 @@ def observe_replacement(directory, binary, endpoint, scenario, stop_status, pids
     following = []
     since = previous = None
     with (directory / "transitions.jsonl").open("x") as log:
+        def record(sample):
+            following.append(sample)
+            print(json.dumps(sample, default=bytes.hex), file=log, flush=True)
+
+        if trial["fault"] == "leadership":
+            def collect(full):
+                if full:
+                    return snapshot(directory.parent, binary, endpoint, trial, stop_status, pids)
+                return observe(directory.parent, binary)
+
+            confirmed = leadership.transfer(directory, binary, before, down, budget, collect, record)
+            if confirmed is None:
+                return collect(True)
+            deadline = confirmed + budget["deadline_ms"] * 1_000_000
+
         while True:
             # Reserve time for a final snapshot even when routes never activate.
             final = time.monotonic_ns() + 1_000_000_000 >= deadline
@@ -105,8 +85,7 @@ def observe_replacement(directory, binary, endpoint, scenario, stop_status, pids
             elif since is None or previous != sample["routes"]:
                 since = now
             previous = sample["routes"]
-            following.append(sample)
-            print(json.dumps(sample), file=log, flush=True)
+            record(sample)
             time.sleep(0.5)
 
 
@@ -117,43 +96,6 @@ def disks(root, trial):
     for key, *segment in stores["3/1"]["segments"]:
         shards.setdefault(key, []).extend(shard_evidence(root, 3, *segment, owners=range(4)))
     return stores, shards
-
-
-def authority(sample):
-    voters = sample["voters"]
-    leaders = [v for v in VOTERS if voters[v].get("local_raft_authority_leader") == "true"]
-    if len(leaders) != 1:
-        return None
-    leader = leaders[0]
-    clock = voters[leader]
-    term = clock.get("current_raft_term")
-    generation = clock.get("generation")
-    if not (term and term.isdecimal() and generation and generation.isdecimal()
-            and clock.get("established") == "true" and clock.get("bound_raft_term") == term
-            and clock.get("blocked_reason") == "None"):
-        return None
-    for voter in VOTERS:
-        expected = "true" if voter == leader else "false"
-        if (voters[voter].get("current_raft_term") != term
-                or voters[voter].get("local_raft_authority_leader") != expected
-                or voters[voter].get("local_raft_authority_serving") != expected):
-            return None
-    return dict(leader=leader, term=term, clock_generation=generation)
-
-
-def serving(sample, replaced):
-    routes = sample["routes"]
-    if set(routes) != set(map(str, range(8))) or set(sample["nodes"]) != {"0", "1", "2", "3"}:
-        return False
-    if len({r["epoch"] for r in routes.values()}) != 1:
-        return False
-    for pg, r in routes.items():
-        owners = LIVE if replaced else INITIAL[int(pg)]
-        if (r["state"] != "Active" or r["serving"] != "true"
-                or sorted(r["acting_set"]) != owners or int(r["primary"]) not in owners):
-            return False
-    return all((node["lease_deadline_ms"] == "-") == (replaced and name == "0")
-               for name, node in sample["nodes"].items())
 
 
 def placed(original, items, key, pg, current):
@@ -253,6 +195,12 @@ def check_shards(snapshots, trial, checks, samples):
     before, down, outage, closed, reads, writes = [snapshots[p] for p in PHASES]
     keys = original_shards(trial, before, down, outage, [*samples, closed, reads, writes])
     results = {}
+    for sample in samples:
+        if "stage" in sample and "stores" in sample:
+            for key, (pg, source) in keys.items():
+                if not placed(source, sample["shards"].get(key, []), key, pg,
+                              source["routes"].get(str(pg))):
+                    checks["quiet_end"].append(f"{sample['stage']} {key} original placement lost")
     for phase in PHASES:
         sample = snapshots[phase]
         if phase == "after_writes":
@@ -347,6 +295,24 @@ def blockers(snapshots, trial, samples):
     return checks, placements, transient
 
 
+def activation_times(samples, closed, settle_ms):
+    """Track the first serving replacement even if its routes later disappear."""
+    first = sustained = None
+    for sample in [*samples, closed]:
+        if not serving(sample, True):
+            sustained = None
+            continue
+        if first is None:
+            first = sample["at_ns"]
+        if sample["routes"] != closed["routes"]:
+            sustained = None
+        elif sustained is None:
+            sustained = sample["at_ns"]
+    if sustained is not None and closed["at_ns"] - sustained < settle_ms * 1_000_000:
+        sustained = None
+    return first, sustained
+
+
 def evaluate(snapshots, scenario, run, events, processes, status, samples):
     trial, budget = scenario["trial"], scenario["budget"]
     before, down, outage, closed, reads, writes = [snapshots[p] for p in PHASES]
@@ -361,19 +327,31 @@ def evaluate(snapshots, scenario, run, events, processes, status, samples):
                  and not set(unexpected).intersection(PHASES[:4]))
     start = down["start_ns"]
     duration = (closed["end_ns"] - start) / 1e6
-    active = None
-    for sample in reversed(samples):
-        if not serving(sample, True) or sample["routes"] != closed["routes"]:
-            break
-        active = sample["at_ns"]
+    first, sustained = activation_times([down, outage, *samples], closed, budget["settle_ms"])
     ordered = all(a["at_ns"] < b["at_ns"] for a, b in zip(observed, observed[1:]))
+    details = {}
+    elapsed = duration
+    if trial["fault"] == "leadership":
+        report = leadership.assess(snapshots, samples, scenario, run, checks["quiet_end"], first)
+        details["leadership"] = report
+        elapsed = report["post_confirmation_observation_ms"]
+        for sample in samples:
+            if "start_ns" not in sample:
+                continue
+            if sample["participants"] != down["participants"] or sample["stop_status"] != 143:
+                survivors = False
+            if any(sample[m].get("inflight_requests") != 0 or
+                   sample[m].get("request_start_total") != outage["metrics"]["request_start_total"]
+                   for m in SAMPLES):
+                unexpected.append(sample.get("stage", "transition"))
+        exercised = (stopped and report["transfer_observed"] and ordered and valid and not unexpected
+                     and not checks["before"])
     activated_before_reads = bool(
-        active and ordered and serving(closed, True) and serving(before, False)
-        and closed["at_ns"] - active >= budget["settle_ms"] * 1_000_000
+        sustained is not None and ordered and serving(before, False)
         and int(closed["routes"]["0"]["epoch"]) > int(before["routes"]["0"]["epoch"]))
     if not activated_before_reads:
         checks["quiet_end"].append("spare activation unconfirmed")
-    if duration > budget["deadline_ms"]:
+    if elapsed is not None and elapsed > budget["deadline_ms"]:
         checks["quiet_end"].append("replacement deadline exceeded")
     if any(s["routes"] != closed["routes"] for s in (reads, writes)):
         checks["after_reads"].append("placement changed after validation began")
@@ -389,14 +367,15 @@ def evaluate(snapshots, scenario, run, events, processes, status, samples):
                  not any(checks[p] for p in ("down", "outage", "quiet_end", "after_reads")))
     passed = (converged and survivors and status == 0 and run["recorder_passed"]
               and not checks["after_writes"])
-    return dict(format="s3-storage-spare-result-v1", passed=passed,
+    return dict(format=f"s3-storage-{trial['fault']}-result-v1", passed=passed, **details,
                 fault="exercised" if exercised else "unexercised", stopped=stopped,
                 authority=original, stable_authority=stable, interventions=run["interventions"],
                 participants=processes, participants_ok=survivors, recorder_exit_code=status,
                 outage_attempts=attempts, validation_attempts=read_attempts, write_attempts=write_attempts,
                 unexpected_traffic_phases=unexpected, blockers=checks, transient_observations=transient,
                 activated_before_reads=activated_before_reads, observation_ms=duration,
-                activation_ms=(active - start) / 1e6 if active else None,
+                activation_ms=(first - start) / 1e6 if first is not None else None,
+                sustained_activation_ms=(sustained - start) / 1e6 if sustained is not None else None,
                 initial_payload_primary=before["routes"].get("0", {}).get("primary"),
                 independent_write_placed_during_outage=placements.get(("outage", trial["independent_write"])),
                 expected_traffic=valid and validated and written and not unexpected,
@@ -409,12 +388,17 @@ def evaluate(snapshots, scenario, run, events, processes, status, samples):
 
 
 def result(directory, status, processes):
+    scenario = load(directory, "scenario")
+    fault = scenario["trial"]["fault"]
     try:
         samples = [json.loads(line) for line in (directory / "transitions.jsonl").read_text().splitlines()]
-        return evaluate({p: load(directory, p) for p in PHASES}, load(directory, "scenario"),
-                        load(directory, "run"), load(directory, "history")["events"], processes, status, samples)
+        run = load(directory, "run")
+        if fault == "leadership" and run["interventions"] != load(directory, "interventions"):
+            raise ValueError("recorder intervention history differs from supervisor")
+        return evaluate({p: load(directory, p) for p in PHASES}, scenario,
+                        run, load(directory, "history")["events"], processes, status, samples)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        return dict(format="s3-storage-spare-result-v1", passed=False, fault="unexercised",
+        return dict(format=f"s3-storage-{fault}-result-v1", passed=False, fault="unexercised",
                     participants=processes, recorder_exit_code=status, evidence_error=str(error))
 
 

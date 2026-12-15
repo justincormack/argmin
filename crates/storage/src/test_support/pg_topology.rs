@@ -5,6 +5,55 @@ use std::collections::BTreeSet;
 
 use crate::{BucketName, GenerationId, ObjectKey, PgTopology};
 
+/// Check an active-only read against an unchanged primary at two captured
+/// epochs. A retained historical payload read would allow the older route.
+pub fn test_reject_previous_pg_route(
+    socket: &std::path::Path,
+    primary: u32,
+    pg: u32,
+    previous: u64,
+    current: u64,
+) -> Result<usize, String> {
+    use crate::node_client::UnixStorageNodeClient;
+    use crate::storage_rpc::{
+        decode_placed_segment_shard_backfill_count_response, encode_bucket_pg_request,
+        StorageRpcBucketPgRequest, StorageRpcErrorCode, StorageRpcMessageKind,
+    };
+    use crate::{ClusterEpoch, NodeId, PgId};
+
+    if previous >= current {
+        return Err("route epoch did not advance".into());
+    }
+    let node_id = NodeId::new(primary);
+    let query = |epoch| {
+        let cluster_epoch = ClusterEpoch::new(epoch).ok_or("zero route epoch")?;
+        let client = UnixStorageNodeClient::new(node_id, cluster_epoch, socket);
+        let payload = encode_bucket_pg_request(&StorageRpcBucketPgRequest {
+            node_id,
+            cluster_epoch,
+            pg_id: PgId::new(pg),
+        })
+        .map_err(|e| e.to_string())?;
+        client
+            .rpc_request_result(
+                StorageRpcMessageKind::PlacedSegmentShardBackfillCount,
+                payload,
+            )
+            .map_err(|e| e.to_string())
+    };
+    let response = query(current)?.map_err(|e| format!("current route rejected ({:?})", e.code))?;
+    let count = decode_placed_segment_shard_backfill_count_response(&response)
+        .map_err(|e| e.to_string())?;
+    let error = query(previous)?.err().ok_or("old route accepted")?;
+    if error.code != StorageRpcErrorCode::StaleShardLocation
+        || error.message
+            != format!("request route epoch {previous} does not match storage-node epoch {current}")
+    {
+        return Err(format!("unexpected old route rejection ({:?})", error.code));
+    }
+    Ok(count)
+}
+
 /// A logical key-selection result for topology UATs.
 ///
 /// Storage owns the placement prediction. The UAT receives only the candidate

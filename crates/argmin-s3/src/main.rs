@@ -1381,8 +1381,26 @@ fn control_plane_runtime_map_diagnostics(socket_path: &Path) -> Result<String, S
     let control_plane = build_frontend_control_plane_client_from_runtime_map_auth_env(socket_path)?;
     let diagnostics = control_plane
         .runtime_map_diagnostics()
-        .map_err(|error| format!("control-plane runtime map is not ready: {error}"))?;
+        .map_err(|error| format_runtime_map_diagnostics_error(&error))?;
     Ok(format_control_plane_runtime_map_diagnostics(&diagnostics))
+}
+
+fn format_runtime_map_diagnostics_error(error: &ControlPlaneError) -> String {
+    // Preserve typed clock rejections across the CLI boundary. A wait for a
+    // predecessor lease to expire can also be retryable with a healthy clock.
+    let marker = match error {
+        ControlPlaneError::CommittedTimestampRegression { .. }
+        | ControlPlaneError::CommittedTimestampTooFarAhead { .. }
+        | ControlPlaneError::AuthorityClockLeadershipChanged { .. }
+        | ControlPlaneError::AuthorityClockSourceUnavailable
+        | ControlPlaneError::AuthorityClockNotEstablished { .. }
+        | ControlPlaneError::AuthorityClockSampleWindowTooWide { .. }
+        | ControlPlaneError::AuthorityClockWallBehindCommittedTimestamp { .. } => {
+            "runtime_map_error=clock_refusal\n"
+        }
+        _ => "",
+    };
+    format!("{marker}control-plane runtime map is not ready: {error}")
 }
 
 fn control_plane_pg_runtime_map_ready(
