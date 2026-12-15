@@ -26,4 +26,4 @@ pub mod range;
 pub mod sse;
 pub mod system_metadata;
 
-pub use checksum_claim::{ChecksumClaim, EncodedChecksumClaim};
+pub use checksum_claim::{ChecksumClaim, EncodedChecksumClaim, InvalidChecksum};

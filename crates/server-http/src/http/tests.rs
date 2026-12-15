@@ -723,25 +723,22 @@ mod tests {
     #[test]
     fn parse_put_object_request_metadata_ignores_invalid_checksum_type() {
         let (metadata, system_metadata) =
-            parse_put_object_request_metadata([("x-amz-checksum-type", "BOGUS")]).unwrap();
+            parse_request_metadata_without_checksum_headers([("x-amz-checksum-type", "BOGUS")]).unwrap();
 
         assert_eq!(metadata, MetadataBlob::new());
         assert_eq!(system_metadata, SystemMetadata::EMPTY);
     }
 
     #[test]
-    fn parse_put_object_request_metadata_ignores_checksum_type_with_value() {
-        let (metadata, system_metadata) = parse_put_object_request_metadata([
+    fn put_metadata_excludes_unverified_checksum_values() {
+        let (metadata, system_metadata) = parse_request_metadata_without_checksum_headers([
             ("x-amz-checksum-type", "COMPOSITE"),
             ("x-amz-checksum-crc32", "AAAAAA=="),
         ])
         .unwrap();
 
         assert_eq!(metadata, MetadataBlob::new());
-        let checksum = system_metadata.checksum().expect("checksum metadata");
-        assert_eq!(checksum.algorithm(), ChecksumAlgorithm::Crc32);
-        assert_eq!(checksum.checksum_type(), None);
-        assert_eq!(checksum.value(), "AAAAAA==");
+        assert_eq!(system_metadata, SystemMetadata::EMPTY);
     }
 
     #[test]
@@ -4237,12 +4234,10 @@ mod tests {
     fn prepare_streaming_put_with_object_lock_requires_checksum() {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
-        create_test_bucket(&fe.coordinator, "mybucket");
+        create_sigv4_test_bucket(&fe.coordinator, "mybucket", true);
 
-        let req = new_req(
-            http::Method::PUT,
-            "/mybucket/mykey",
-            "",
+        let req = signed_v4_put_req(
+            b"hello world",
             vec![
                 (
                     "x-amz-object-lock-mode".to_string(),
@@ -4253,10 +4248,9 @@ mod tests {
                     "2099-01-01T00:00:00Z".to_string(),
                 ),
             ],
-            b"hello world".to_vec(),
         );
         match fe.prepare_streaming_put(req, false) {
-            Err(ServerError::InvalidRequest { reason }) => {
+            Err(ServerError::InvalidRequestHostId { reason }) => {
                 assert_eq!(
                     reason,
                     "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters"
@@ -4583,7 +4577,8 @@ mod tests {
         ];
         headers.extend(checksum_header_pairs(&body));
         let req = signed_v4_put_req(&body, headers);
-        let ctx = fe.prepare_streaming_put(req, false).unwrap();
+        let prepared = fe.prepare_streaming_put(req, false).unwrap();
+        let ctx = prepared.context();
         assert_eq!(ctx.bucket().as_str(), "mybucket");
         assert_eq!(ctx.key().as_str(), "mykey");
     }
@@ -4598,7 +4593,8 @@ mod tests {
                 let (expected, value) = if name == "if-match" {
                     let seed = signed_v4_put_req(b"original", vec![]);
                     let ctx = fe.prepare_streaming_put(seed, false).unwrap();
-                    let response = fe.put_single_segment_object(&ctx, b"original", &[]).unwrap();
+                    let ready = serve::put_body::single_for_test(ctx, b"original").unwrap();
+                    let response = fe.put_single_segment_object(ready).unwrap();
                     let etag = find_header(&response, "etag").unwrap();
                     (etag.trim_matches('"').to_owned(), format!("  {etag}  "))
                 } else {
@@ -4629,7 +4625,8 @@ mod tests {
                     let request = signed_v4_put_req(body, headers);
                     if streaming {
                         fe.prepare_streaming_put(request, false)
-                            .and_then(|ctx| fe.put_single_segment_object(&ctx, body, &[]))
+                            .and_then(|ctx| serve::put_body::single_for_test(ctx, body))
+                            .and_then(|ready| fe.put_single_segment_object(ready))
                             .map_or_else(|error| error.http_status(), |response| response.status_code)
                     } else {
                         fe.handle_s3_request(request).status_code()
@@ -4649,7 +4646,8 @@ mod tests {
 
         let body = b"hello world".to_vec();
         let req = signed_v4_put_req(&body, vec![]);
-        let ctx = fe.prepare_streaming_put(req, false).unwrap();
+        let prepared = fe.prepare_streaming_put(req, false).unwrap();
+        let ctx = prepared.context();
         assert_eq!(ctx.bucket().as_str(), "mybucket");
         assert_eq!(ctx.key().as_str(), "mykey");
 
@@ -4665,7 +4663,7 @@ mod tests {
             })
             .unwrap();
 
-        let session_id = fe.start_streaming_put_session(&ctx).unwrap();
+        let session_id = fe.start_streaming_put_session(ctx).unwrap();
         fe.coordinator
             .abort_stream_upload_with_retained_cleanup(&ctx.stream_cleanup, &session_id)
             .unwrap();
@@ -5742,7 +5740,7 @@ mod tests {
                 vec![(algorithm.header_name().to_string(), encoded)],
                 body.to_vec(),
             );
-            validate_checksum_headers(&req, true).unwrap();
+            validate_request_checksum_headers(&req, true, true).unwrap();
         }
     }
 
@@ -5765,7 +5763,7 @@ mod tests {
             body.to_vec(),
         );
 
-        match validate_checksum_headers(&req, true) {
+        match validate_request_checksum_headers(&req, true, true) {
             Err(ServerError::DuplicateChecksumHeader { header, value }) => {
                 assert_eq!(header, "x-amz-checksum-crc32");
                 assert_eq!(value, "AAAAAA==");

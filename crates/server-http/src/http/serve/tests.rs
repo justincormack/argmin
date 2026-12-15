@@ -37,6 +37,7 @@ mod tests {
     include!("tests/error_contracts_request_workers.rs");
     include!("tests/error_contracts_shard_failures.rs");
     include!("tests/error_contracts_write_conditions.rs");
+    include!("tests/error_contracts_checksums.rs");
     include!("tests/error_contracts_cors_worker.rs");
     include!("tests/error_contracts_head.rs");
     include!("tests/error_contracts_pressure.rs");
@@ -473,6 +474,10 @@ Connection: close\r\n\r\n",
     }
 
     fn create_test_bucket(frontend: &HttpFrontend, bucket: &str) {
+        create_bucket_with_lock_setting(frontend, bucket, false);
+    }
+
+    fn create_bucket_with_lock_setting(frontend: &HttpFrontend, bucket: &str, object_lock_enabled: bool) {
         let requester = server_core::coordinator::test_helpers::requester(TEST_ACCESS_KEY);
         frontend
             .coordinator
@@ -482,7 +487,7 @@ Connection: close\r\n\r\n",
                 namespace: s3_types::BucketNamespace::Global,
                 acl: crate::coordinator::CreateBucketAcl::DefaultPrivate,
                 ownership: crate::coordinator::BucketObjectOwnership::ObjectWriter,
-                object_lock_enabled: false,
+                object_lock_enabled,
             })
             .unwrap();
     }
@@ -3031,6 +3036,24 @@ Connection: close\r\n\r\n",
         decoded_content_length: usize,
         extra_headers: &[(&str, &str)],
     ) -> SignedStreamingHeaders {
+        sign_streaming_headers_with_token(
+            method,
+            uri,
+            host,
+            decoded_content_length,
+            extra_headers,
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        )
+    }
+
+    fn sign_streaming_headers_with_token(
+        method: &str,
+        uri: &str,
+        host: &str,
+        decoded_content_length: usize,
+        extra_headers: &[(&str, &str)],
+        content_sha256: &'static str,
+    ) -> SignedStreamingHeaders {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -3046,7 +3069,6 @@ Connection: close\r\n\r\n",
             year, month, day, hour, minute, second
         );
         let date_short = &date_long[..8];
-        let content_sha256 = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
         let decoded_content_length = decoded_content_length.to_string();
         let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
         let mut signed_header_pairs = vec![
@@ -4891,7 +4913,7 @@ Connection: close\r\n\r\n",
                 ("content-length", &content_length),
             ],
         );
-        let ctx = Arc::new(frontend.prepare_streaming_put(req, false).unwrap());
+        let ctx = Arc::clone(frontend.prepare_streaming_put(req, false).unwrap().context());
         let session_id = frontend.start_streaming_put_session(&ctx).unwrap();
         let state = Arc::new(ServerState {
             pool: vec![Arc::clone(&frontend)],
@@ -4928,14 +4950,16 @@ Connection: close\r\n\r\n",
             .test_store_route_map_validity(storage::RouteMapValidity::until_ms(2_000).unwrap());
 
         let body = b"body completed before captured route expiry";
+        let late = b"late";
+        let complete_body = [body.as_slice(), late.as_slice()].concat();
         let signed = sign_headers(
             "PUT",
             "/captured-stream-effect-deadline/key",
             "localhost",
-            body,
+            &complete_body,
             &[],
         );
-        let content_length = body.len().to_string();
+        let content_length = complete_body.len().to_string();
         let req = make_s3req(
             "PUT",
             "/captured-stream-effect-deadline/key",
@@ -4947,10 +4971,11 @@ Connection: close\r\n\r\n",
                 ("content-length", &content_length),
             ],
         );
-        let ctx = frontend.prepare_streaming_put(req, false).unwrap();
-        let session_id = frontend.start_streaming_put_session(&ctx).unwrap();
+        let prepared = frontend.prepare_streaming_put(req, false).unwrap();
+        let ctx = prepared.context();
+        let session_id = frontend.start_streaming_put_session(ctx).unwrap();
         frontend
-            .streaming_append_segment(&ctx, &session_id, 0, body)
+            .streaming_append_segment(ctx, &session_id, 0, body)
             .unwrap();
 
         // With no replacement publication pending, heartbeat renewal keeps
@@ -4960,22 +4985,13 @@ Connection: close\r\n\r\n",
         clock.set(2_000);
 
         frontend
-            .heartbeat_streaming_put_object(&ctx, &session_id)
+            .heartbeat_streaming_put_object(ctx, &session_id)
             .unwrap();
-        let late = b"late";
         frontend
-            .streaming_append_segment(&ctx, &session_id, 1, late)
+            .streaming_append_segment(ctx, &session_id, 1, late)
             .unwrap();
-        let complete_body = [body.as_slice(), late.as_slice()].concat();
-        frontend
-            .finalize_streaming_put(
-                &ctx,
-                &session_id,
-                checksum::crc64::checksum(&complete_body),
-                complete_body.len() as u64,
-                &[],
-            )
-            .unwrap();
+        let ready = put_body::promoted_for_test(prepared, &complete_body, session_id).unwrap();
+        frontend.finalize_streaming_put(ready).unwrap();
     }
 
     #[test]
@@ -5093,7 +5109,7 @@ Connection: close\r\n\r\n",
                 ("content-length", &content_length),
             ],
         );
-        let ctx = Arc::new(frontend.prepare_streaming_put(req, false).unwrap());
+        let ctx = Arc::clone(frontend.prepare_streaming_put(req, false).unwrap().context());
         let state = Arc::new(ServerState {
             pool: vec![Arc::clone(&frontend)],
             host_id: frontend.host_id.clone(),
@@ -5516,7 +5532,7 @@ Connection: keep-alive\r\n\r\n",
 
         let tmp = test_util::tempdir();
         let frontend = setup_frontend(tmp.path());
-        create_test_bucket(&frontend, "mybucket");
+        create_bucket_with_lock_setting(&frontend, "mybucket", true);
         let (addr, _guard) = start_test_server(Arc::clone(&frontend)).await;
 
         let body = vec![b'x'; TOTAL_BODY_BYTES];

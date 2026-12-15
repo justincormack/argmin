@@ -67,7 +67,7 @@ impl<'a> Selected<'a> {
         admission: &storage::StorageClusterRouteAdmission,
     ) -> DispatchedResponse {
         match self {
-            Self::Put(selected) => match put(frontend, &selected, auth, admission) {
+            Self::Put(selected) => match selected.execute(frontend, auth, admission) {
                 Ok(response) => {
                     DispatchedResponse::success(response, Arc::clone(selected.contract()))
                 }
@@ -148,10 +148,11 @@ pub(in crate::http) fn handle(
     {
         Ok(auth) => auth,
         Err(error) => {
-            let mut response = contract
-                .authority(Stage::Authentication)
-                .failure(error)
-                .render();
+            let failure = match &selected {
+                Selected::Put(put) => put.authentication_failure(error),
+                Selected::Get { .. } => contract.authority(Stage::Authentication).failure(error),
+            };
+            let mut response = failure.render();
             if let Some(origin) = req.header("origin") {
                 if let Ok(admission) = frontend.coordinator.admit_storage_route_for_request() {
                     response.add_cors(frontend.actual_cors_headers(
@@ -206,86 +207,6 @@ fn finish(
             contract.authority(Stage::Execution).failure(error).render()
         }
     }
-}
-
-fn put(
-    frontend: &HttpFrontend,
-    selected: &BufferedPutRequest<'_>,
-    auth: &AuthContext,
-    admission: &storage::StorageClusterRouteAdmission,
-) -> Result<S3Response, Failure> {
-    let (request, bucket, key) = selected.route().parts();
-    let req = request.request();
-    let put::PutHeaders {
-        object_lock,
-        sse_customer,
-        managed,
-        inline_tags,
-        metadata,
-        system_metadata,
-        condition,
-        ..
-    } = selected.validate()?;
-    let validation = |error| {
-        selected
-            .contract()
-            .authority(Stage::Validation)
-            .failure(error)
-    };
-    let requester = frontend
-        .requester_from_auth(auth, req)
-        .map_err(validation)?;
-    let acl = parse_put_object_write_acl(req).map_err(validation)?;
-    let policy_context = put_object_policy_context_from_request(
-        req,
-        inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-        None,
-        None,
-        acl.policy_condition_value(),
-        managed,
-        PutObjectConditionalHeaders::for_put(&condition),
-    );
-    let object = object_request(bucket, key, requester, expected_bucket_owner(req))
-        .map_err(validation)?
-        .with_conditional_execution(selected.contract().conditional_execution());
-    let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
-        sse_customer.as_ref(),
-        managed,
-    )
-    .map_err(validation)?;
-    let result = frontend
-        .coordinator
-        .put_object_on_admitted_route(
-            admission,
-            &crate::coordinator::PutObjectRequest {
-                object,
-                data: &req.body,
-                metadata: &metadata,
-                system_metadata: &system_metadata,
-                tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                cond: &condition,
-                acl,
-                policy_context,
-                object_lock,
-                encryption,
-            },
-        )
-        .map_err(|error| {
-            selected
-                .contract()
-                .authority(Stage::Execution)
-                .failure(error)
-        })?;
-    let mut response = S3Response::put_object(&result);
-    apply_sse_customer_write_response_headers(&mut response, sse_customer.as_ref());
-    for (_, header) in checksum_headers() {
-        if let Some(value) = req.header(header) {
-            response
-                .headers
-                .push((header.to_string(), value.to_string()));
-        }
-    }
-    Ok(response)
 }
 
 struct ValidatedGet {

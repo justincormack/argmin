@@ -144,6 +144,9 @@ pub enum ServerError {
     #[error("invalid request: {reason}")]
     InvalidRequestHostId { reason: String },
 
+    #[error("write requested Object Lock on a bucket without a lock configuration")]
+    WriteObjectLockNotConfigured,
+
     #[error("bad request: {reason}")]
     BadRequest { reason: String },
 
@@ -745,7 +748,9 @@ impl ServerError {
             },
             Self::ConditionalRequestConflict { .. } => "ConditionalRequestConflict",
             Self::NotModified { .. } => "NotModified",
-            Self::InvalidRequest { .. } | Self::InvalidRequestHostId { .. } => "InvalidRequest",
+            Self::InvalidRequest { .. }
+            | Self::InvalidRequestHostId { .. }
+            | Self::WriteObjectLockNotConfigured => "InvalidRequest",
             Self::BadRequest { .. } => "BadRequest",
             Self::InvalidArgument { .. }
             | Self::InvalidArgumentValue { .. }
@@ -909,6 +914,7 @@ impl ServerError {
             Self::Auth(_) => 403,
             Self::InvalidRequest { .. }
             | Self::InvalidRequestHostId { .. }
+            | Self::WriteObjectLockNotConfigured
             | Self::BadRequest { .. }
             | Self::InvalidArgument { .. }
             | Self::InvalidArgumentValue { .. }

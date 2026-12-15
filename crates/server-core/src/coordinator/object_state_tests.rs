@@ -3805,7 +3805,7 @@ fn validate_requested_object_lock_state_rejects_plain_bucket_headers() {
         },
     )
     .unwrap_err();
-    assert!(matches!(err, ServerError::InvalidRequest { .. }));
+    assert!(matches!(err, ServerError::WriteObjectLockNotConfigured));
 }
 
 #[test]
@@ -3909,7 +3909,7 @@ fn copy_object_with_object_lock_to_plain_bucket_rejects_before_reading_source() 
             },
         })
         .unwrap_err();
-    assert!(matches!(err, ServerError::InvalidRequest { .. }));
+    assert!(matches!(err, ServerError::WriteObjectLockNotConfigured));
     assert!(
         !first_segment_read.load(Ordering::SeqCst),
         "copy_object should reject invalid Object Lock headers before reading source data"

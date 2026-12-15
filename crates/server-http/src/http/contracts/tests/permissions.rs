@@ -47,13 +47,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
     use ServerError as E;
     use Stage::*;
     let write_headers = [
-        E::InvalidRequestHostId {
-            reason: String::new(),
-        },
-        E::DuplicateChecksumHeader {
-            header: String::new(),
-            value: String::new(),
-        },
         E::InvalidRedirectLocation {
             reason: String::new(),
         },
@@ -156,6 +149,14 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                 value: "key-id".into(),
             },
         },
+        E::InvalidRequestHostId {
+            reason: String::new(),
+        },
+        E::DuplicateChecksumHeader {
+            header: String::new(),
+            value: String::new(),
+        },
+        E::WriteObjectLockNotConfigured,
         E::BadDigest,
         E::MetadataTooLarge,
         E::InvalidArgumentValue {
@@ -215,10 +216,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                 for (errors, expected) in [
                     (write_headers.as_slice(), put && stage == Validation),
                     (common_headers.as_slice(), stage == Validation),
-                    (
-                        checksums.as_slice(),
-                        put && stage == if streaming { RequestBody } else { Validation },
-                    ),
+                    (checksums.as_slice(), false),
                     (body_errors.as_slice(), streaming && stage == RequestBody),
                     (
                         size.as_slice(),
@@ -234,11 +232,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                         matches!(stage, Authentication | Validation | Execution)
                             || (streaming && stage == RequestBody),
                     ),
-                    (
-                        payload_hash.as_slice(),
-                        (!streaming && stage == Authentication)
-                            || (streaming && stage == RequestBody),
-                    ),
+                    (payload_hash.as_slice(), !put && stage == Authentication),
                     (write_authorization.as_slice(), put && stage == Execution),
                     (object_lock_protection.as_slice(), false),
                     (

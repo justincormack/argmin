@@ -8436,7 +8436,7 @@ fn begin_stream_put_rejects_object_lock_headers_on_plain_bucket() {
         },
     )
     .unwrap_err();
-    assert!(matches!(err, ServerError::InvalidRequest { .. }));
+    assert!(matches!(err, ServerError::WriteObjectLockNotConfigured));
 }
 
 #[test]

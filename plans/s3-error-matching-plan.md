@@ -82,11 +82,35 @@ result and test the bytes a client receives.
 
 ### 2. Finish typed PUT, GET and protocol intake
 
-- [ ] Start where each failure originates. Replace `Contract::permits` and
-  the parallel `source_identities!` selections incrementally
-  with exhaustive conversions from narrow results. Carry the underlying diagnostic
-  separately. Remove each old permission check as its callers migrate. Avoid a
-  second runtime table or a generic arm that turns unhandled S3 errors into 500s.
+#### Slice 2 completion checklist
+
+Finish these paths before adding operations. For each producer, narrow the
+result at its origin, exhaustively map the permitted outcomes and retain the
+diagnostic separately. Delete the corresponding runtime permissions and
+generic identities in the same change. Add independent wire and precedence
+regressions, including competing failures and cleanup where applicable.
+
+1. [x] Ordinary PUT checksums. Bind declaration, body verification and
+   metadata to one request in both modes. Cover Content-MD5, SDK algorithm,
+   inline and trailing values, missing trailers, retention and conditional
+   headers. Require verified bytes or a verified session before publication.
+2. [ ] PUT and GET encryption. Narrow SSE-C, operation-specific rejections
+   and unsupported capabilities, including missing providers.
+3. [ ] Finish PUT object lock, tags, metadata and ACL validation and precedence.
+4. [ ] Finish GET range, part number, response overrides, missing objects,
+   delete markers and authorization outcomes.
+5. [ ] Narrow authentication, protocol intake, body transport and worker
+   failures across the migrated paths.
+6. [ ] Remove `Contract::permits` and generic `source_identities!` selection
+   from the migrated paths. Require compile-fail coverage for forbidden
+   constructions and wire evidence for each permitted response. Avoid a
+   replacement runtime table or a catch-all conversion to 500.
+
+Keep the measured GET transport design and cluster-owned retry budgets.
+Defer transport tuning and RPC changes solely to relocate those budgets.
+
+#### Progress and evidence
+
 - [x] GET encryption header validation produces a narrow result tied to the
   selected GET. The raw mapper no longer accepts
   `InvalidManagedEncryptionReadHeader`. The diagnostic carries the offending
@@ -139,10 +163,36 @@ result and test the bytes a client receives.
   The 501s have Cache-Control no-store, a Header or QueryParameter and both
   IDs without Resource. Condition errors also have additionalMessage.
   Standalone rename-source conditions allow an ordinary write.
-- [ ] Continue narrowing shared validation results for checksums, encryption,
-  object lock, tags, metadata and ACLs. Keep body verification distinct from
-  header parsing. Buffered PUT verifies the digest immediately. Streaming
-  PUT retains the parsed Content-MD5 claim for body verification.
+- [x] [PUT checksum declarations and verification](../crates/server-http/src/http/contracts/put/checksums.rs)
+  share one parsed claim in both modes. A write can have Content-MD5 and
+  one inline or trailing checksum. The claim selects the hasher. Only a
+  successful verification installs checksum metadata. Buffered commit
+  consumes verified bytes. [Streaming commit](../crates/server-http/src/http/serve/put_body.rs)
+  consumes the verified buffer or promoted session with its original context.
+  The generic mapper no longer accepts duplicate checksum headers, digest
+  mismatches, validation `InvalidRequestHostId` or PUT payload hash mismatches.
+  Buffered payload checks run during authentication and streaming checks run
+  at body completion. Both use the same [SHA-256 error XML](../crates/s3-tests/tests/headers.rs)
+  without Resource. SSE-C still uses `InvalidDigest`. Presigned transport still
+  uses `MalformedTrailerError`.
+- [x] [AWS checksum cases](../crates/s3-tests/tests/checksums.rs) and
+  [trailer cases](../crates/s3-tests/tests/chunked.rs) distinguish declaration
+  errors from digest mismatches. Unsupported conditions precede checksum
+  declarations in the tested combinations. Malformed Content-MD5 wins over
+  invalid inline checksums without a trailer. With a trailer, a conflicting
+  inline declaration is checked first. Bucket lock configuration precedes the
+  retention checksum requirement. Missing or malformed trailers precede MD5
+  mismatches. MD5 mismatches precede other mismatches. Repeated Content-MD5
+  uses the first value and repeated body trailers use the last. Duplicate
+  inline headers take precedence over multiple algorithms. A repeated
+  x-amz-trailer wins over malformed Content-MD5, which wins over a repeated
+  x-amz-sdk-checksum-algorithm.
+  Empty trailer declarations and trailing empty entries are ignored.
+  Unsupported names precede multiple-checksum errors. Only signed trailer
+  verification consumes x-amz-trailer-signature. In unsigned mode it causes
+  MalformedTrailerError before either direct or promoted publication.
+  [HTTP regressions](../crates/server-http/src/http/serve/tests/error_contracts_checksums.rs)
+  check stages, IDs, preservation of the original object and session cleanup.
 - [x] [Read and write evaluators](../crates/server-core/src/conditional/evaluation.rs)
   have distinct rejection types. The scoped mapper consumes the evaluated
   304, 404 or 412 with its payload in one match. It verifies the original
@@ -246,15 +296,18 @@ Include the HTTP 200 embedded-error channel in **each** migration of
 and [CompleteMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html).
 Each operation needs its own wire tests before its migration is complete.
 
-1. Start with object and bucket tagging, DeleteObject and CopyObject. Trace
-   retry and conflict producers, including legacy `is_slow_down` decisions.
-   Require operation-specific evidence for `OperationAborted`. Exercise source
-   versus destination conditions and same-stage precedence where applicable.
-2. For CompleteMultipartUpload, distinguish a pre-commit 4xx returned as
-   Rust `Ok` from an error embedded in HTTP 200. Verify which completion
-   failures use each on AWS. For DeleteObjects, distinguish whole-request
-   failures from individual results, including partial success and quiet mode.
-3. Extend to multipart creation, UploadPart, UploadPartCopy, abort, other
+1. Object and bucket tagging. Trace retry and conflict producers including
+   legacy `is_slow_down` decisions. Require operation-specific evidence
+   distinguishing `OperationAborted` from `SlowDown`.
+2. DeleteObject. Cover conditional mutations, versioning and publication
+   uncertainty.
+3. CopyObject. Exercise source and destination conditions, precedence and
+   HTTP 200 embedded failures.
+4. CompleteMultipartUpload. Verify publication recovery, competing failures
+   and which errors use pre-commit 4xx versus HTTP 200 embedded documents.
+5. DeleteObjects. Distinguish whole-request failures from individual results,
+   including partial success and quiet mode.
+6. Extend to multipart creation, UploadPart, UploadPartCopy, abort, other
    metadata and ACL mutations, remaining reads and bucket operations, OPTIONS
    and POST Object. Include authentication, request-body and worker failures
    as each path moves. Keep STS, S3 Control and local endpoints separate.
@@ -528,7 +581,7 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | `key_too_long_error_xml`; `delete_objects_key_too_long_error_xml` | Covered: pre-operation PUT key length; pending: DeleteObjects shape | Route scope and per-entry versus whole-request assignments |
 | `metadata_too_large_error_xml` | Covered: detailed PUT redirect metadata overflow, exact local max-first plus two accepted AWS orders | Generic metadata overflow and remaining request profiles |
 | `request_header_section_too_large_error_xml`; MaxMessageLengthExceeded inline shape | Pending | Size fields, status/headers, operation/protocol profiles |
-| ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Covered: inline CRC32 PutObject BadDigest; pending: other listed selectors | Algorithm/body modes, request-body ownership, diagnostics and exact checksum fields |
+| ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Ordinary PUT declarations and verification covered in both modes, including Content-MD5 and CRC32 wire fields | Finish signature and presigned transport selectors. Check other operations with their own migrations. |
 | `complete_multipart_missing_part_checksum_error_xml`; `complete_multipart_checksum_header_invalid_error_xml` | Covered: scoped missing SHA256 part checksum/malformed header bodies | Exact external envelope/channel still unresolved (oracle accepts 400/200); runtime mapping |
 | `complete_multipart_expected_size_header_invalid_error_xml`; `complete_multipart_if_none_match_not_implemented_error_xml`; CompleteMultipartTooManyParts, CompleteMultipartEmptyIfMatch, DeleteObjectEmptyIfMatch | Pending | Distinct messages/fields/profiles and precedence |
 | `malformed_policy_error_xml`; `invalid_tag_error_xml`; InvalidTaggingHeader | Pending | Detail/argument fields and individual operation profiles |

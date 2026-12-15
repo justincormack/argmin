@@ -517,12 +517,12 @@ impl IncrementalChunkedDecoder {
                                         self.prev_sig.as_deref().unwrap(),
                                         &self.trailers,
                                     )?;
+                                    // Only signed mode consumes the signature. In
+                                    // unsigned mode it is undeclared trailer data.
+                                    self.trailers
+                                        .retain(|(k, _)| k != "x-amz-trailer-signature");
                                 }
                             }
-
-                            // Strip trailer signature from returned trailers.
-                            self.trailers
-                                .retain(|(k, _)| k != "x-amz-trailer-signature");
 
                             self.state = ChunkedDecoderState::Done;
                             self.done = true;

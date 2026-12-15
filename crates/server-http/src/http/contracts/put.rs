@@ -5,9 +5,11 @@
 //! requests enter validation, and a rejection retains that selection.
 
 use super::*;
+pub(in crate::http) mod checksums;
 use crate::http::conditional::{parse_put_condition, WriteConditionError};
 use crate::http::router::BufferedPut;
 use crate::http::*;
+use checksums::Checksums;
 
 /// Keep the selected PUT contract with the request across worker handoff.
 ///
@@ -44,21 +46,55 @@ impl StreamingPutRequest {
         &self.put.contract
     }
 
-    pub(super) fn route(&self) -> &StreamingPut {
-        &self.selected
-    }
-
-    pub(super) fn validate(&self, chunked: bool) -> Result<PutHeaders, Failure> {
-        self.put
-            .validate(self.request(), Transport::Streaming { chunked })
-    }
-
     pub(in crate::http) fn prepare(
         self,
         frontend: &HttpFrontend,
         chunked: bool,
-    ) -> Result<StreamingPutContext, Failure> {
-        streaming::prepare(frontend, self, chunked)
+    ) -> Result<PreparedStream, Failure> {
+        let selected = &self.selected;
+        let contract = Arc::clone(self.contract());
+        let req = selected.request().request();
+        let bucket = selected.bucket();
+        let auth = (|| {
+            HttpFrontend::require_content_sha256_for_sigv4_header_auth(req)?;
+            frontend.authenticate_with_payload_check(req, false, Some(bucket.as_str()))
+        })()
+        .map_err(|error| contract.authority(Stage::Authentication).failure(error))?;
+        let storage_route_admission = frontend
+            .coordinator
+            .admit_storage_route_for_request()
+            .map_err(|error| contract.authority(Stage::Admission).failure(error))?;
+        frontend
+            .enforce_bucket_region(&storage_route_admission, bucket, &auth)
+            .map_err(|error| contract.authority(Stage::Admission).failure(error))?;
+
+        let (write, stream_cleanup) = PutRoute::Streaming {
+            request: &self,
+            chunked,
+        }
+        .authorize(frontend, &auth, &storage_route_admission, |key| {
+            frontend.coordinator.retained_stream_upload_cleanup(
+                &storage_route_admission,
+                bucket,
+                key,
+            )
+        })?;
+        let ctx = StreamingPutContext {
+            trace: contract.trace().clone(),
+            contract,
+            storage_route_admission,
+            stream_cleanup,
+            bucket: bucket.clone(),
+            key: write.key,
+            metadata_blob: write.metadata,
+            system_metadata: write.system_metadata,
+            cond: write.condition,
+            sse_customer: write.sse_customer,
+            authorized_write: RwLock::new(write.authorized),
+            auth_mode: auth.mode,
+            streaming_signing: auth.streaming,
+        };
+        Ok(PreparedStream::new(ctx, write.checksums, req))
     }
 }
 
@@ -90,13 +126,50 @@ impl<'a> BufferedPutRequest<'a> {
         &self.put.contract
     }
 
-    pub(super) fn route(&self) -> &BufferedPut<'a> {
+    fn route(&self) -> &BufferedPut<'a> {
         self.selected
     }
 
-    pub(super) fn validate(&self) -> Result<PutHeaders, Failure> {
-        self.put
-            .validate(self.selected.parts().0.request(), Transport::Buffered)
+    pub(super) fn execute(
+        &self,
+        frontend: &HttpFrontend,
+        auth: &AuthContext,
+        admission: &storage::StorageClusterRouteAdmission,
+    ) -> Result<S3Response, Failure> {
+        let verified = checksums::verify_buffered(self, frontend, auth, admission)?;
+        verified.commit(frontend)
+    }
+}
+
+struct BufferedWrite<'a> {
+    contract: &'a Arc<Contract>,
+    admission: &'a storage::StorageClusterRouteAdmission,
+    bytes: &'a [u8],
+    metadata: MetadataBlob,
+    condition: WriteCondition,
+    authorized: AuthorizedPutObjectWrite,
+    sse_customer: Option<SseCustomerRequest>,
+}
+
+impl VerifiedBody<BufferedWrite<'_>> {
+    fn commit(self, frontend: &HttpFrontend) -> Result<S3Response, Failure> {
+        let write = self.body();
+        let result = frontend
+            .coordinator
+            .commit_put_object_write_with_storage_admission(
+                write.admission,
+                &crate::coordinator::AuthorizedPutObjectCommitRequest {
+                    data: write.bytes,
+                    metadata: &write.metadata,
+                    system_metadata: self.metadata(),
+                    cond: &write.condition,
+                },
+                &write.authorized,
+            )
+            .map_err(|error| write.contract.authority(Stage::Execution).failure(error))?;
+        let mut response = S3Response::put_object(&result);
+        apply_sse_customer_write_response_headers(&mut response, write.sse_customer.as_ref());
+        Ok(response)
     }
 }
 
@@ -114,6 +187,7 @@ pub(in crate::http) enum PutValidationError {
     RenameObject,
     Condition(WriteConditionError),
     Kms,
+    LockNotConfigured,
 }
 
 /// No caller can attach an error, header name or diagnostic from a
@@ -151,20 +225,22 @@ impl PutRejection {
     }
 }
 
-enum Transport {
-    Buffered,
-    Streaming { chunked: bool },
+enum PutRoute<'a> {
+    Buffered(&'a BufferedPutRequest<'a>),
+    Streaming {
+        request: &'a StreamingPutRequest,
+        chunked: bool,
+    },
 }
 
-pub(super) struct PutHeaders {
-    pub(super) condition: WriteCondition,
-    pub(super) object_lock: ObjectLockState,
-    pub(super) content_md5: Option<ContentMd5Claim>,
-    pub(super) sse_customer: Option<SseCustomerRequest>,
-    pub(super) managed: Option<ManagedEncryptionAlgorithm>,
-    pub(super) inline_tags: Option<xml::TagSet>,
-    pub(super) metadata: MetadataBlob,
-    pub(super) system_metadata: SystemMetadata,
+struct PreparedWrite {
+    key: ObjectKey,
+    condition: WriteCondition,
+    checksums: Checksums,
+    sse_customer: Option<SseCustomerRequest>,
+    metadata: MetadataBlob,
+    system_metadata: SystemMetadata,
+    authorized: AuthorizedPutObjectWrite,
 }
 
 // Resolve competing early failures once. Authentication and admission still
@@ -236,6 +312,7 @@ impl SelectedPut {
                 header: error.header().into(),
             },
             E::Kms => ManagedEncryptionError::Kms.into(),
+            E::LockNotConfigured => ServerError::WriteObjectLockNotConfigured,
         };
         Failure(FailureKind::Put(PutRejection {
             contract: Arc::clone(&self.contract),
@@ -243,25 +320,35 @@ impl SelectedPut {
             source: Arc::new(source),
         }))
     }
+}
 
-    fn validate(&self, req: &S3Request, transport: Transport) -> Result<PutHeaders, Failure> {
+impl PutRoute<'_> {
+    fn authorize<C>(
+        self,
+        frontend: &HttpFrontend,
+        auth: &AuthContext,
+        admission: &storage::StorageClusterRouteAdmission,
+        retain_cleanup: impl FnOnce(&ObjectKey) -> Result<C, ServerError>,
+    ) -> Result<(PreparedWrite, C), Failure> {
         use PutValidationError as E;
-        let condition = self.condition.as_ref().map_err(|e| self.reject(*e))?;
-        let shared = |error| self.contract.authority(Stage::Validation).failure(error);
+        let (put, (request, bucket, key)) = match self {
+            Self::Buffered(buffered) => (&buffered.put, buffered.selected.parts()),
+            Self::Streaming {
+                request: streaming, ..
+            } => {
+                let route = &streaming.selected;
+                (
+                    &streaming.put,
+                    (route.request(), route.bucket(), route.key()),
+                )
+            }
+        };
+        let req = request.request();
+        let condition = put.condition.as_ref().map_err(|e| put.reject(*e))?;
+        let shared = |error| put.contract.authority(Stage::Validation).failure(error);
+        let checksums = Checksums::declare(put, req)?;
         let object_lock = parse_object_lock_headers(req).map_err(shared)?;
-        let buffered = matches!(transport, Transport::Buffered);
-        let checksums =
-            validate_request_checksum_headers(req, buffered, !buffered, true).map_err(shared)?;
-        if object_lock.retention.is_some()
-            && checksums.content_md5.is_none()
-            && !checksums.has_checksum_header
-            && !checksums.has_trailing_checksum
-        {
-            return Err(shared(ServerError::InvalidRequest {
-                reason: "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters".to_string(),
-            }));
-        }
-        if matches!(transport, Transport::Streaming { chunked: false })
+        if matches!(self, Self::Streaming { chunked: false, .. })
             && req.header("content-length").is_none()
         {
             return Err(shared(ServerError::MissingContentLength));
@@ -269,7 +356,7 @@ impl SelectedPut {
         let sse_customer = parse_sse_customer_request(req).map_err(shared)?;
         let managed =
             parse_managed_encryption_request(req, sse_customer.is_some()).map_err(|e| match e {
-                ManagedEncryptionError::Kms => self.reject(E::Kms),
+                ManagedEncryptionError::Kms => put.reject(E::Kms),
                 ManagedEncryptionError::Duplicate(_)
                 | ManagedEncryptionError::InvalidArgument { .. } => shared(e.into()),
             })?;
@@ -284,34 +371,80 @@ impl SelectedPut {
             .transpose()
             .map_err(shared)?
             .filter(|tags| !tags.is_empty());
-        if checksums.has_trailing_checksum
-            && ChecksumAlgorithm::ALL
-                .into_iter()
-                .any(|algorithm| req.header(algorithm.header_name()).is_some())
-        {
-            return Err(shared(ServerError::InvalidRequestHostId {
-                reason: "Expecting a single x-amz-checksum- header".to_string(),
-            }));
-        }
         let headers: Vec<_> = req.header_iter().collect();
         validate_write_request_header_section_size(&headers).map_err(shared)?;
         let (metadata, mut system_metadata) =
-            parse_put_object_request_metadata(headers).map_err(shared)?;
-        if matches!(transport, Transport::Streaming { chunked: true }) {
+            parse_request_metadata_without_checksum_headers(headers).map_err(shared)?;
+        if matches!(self, Self::Streaming { chunked: true, .. }) {
             system_metadata
                 .strip_aws_chunked_content_encoding()
                 .map_err(shared)?;
         }
-        Ok(PutHeaders {
-            condition: condition.clone(),
-            object_lock,
-            content_md5: checksums.content_md5,
-            sse_customer,
+        let acl = parse_put_object_write_acl(req).map_err(shared)?;
+        let key = parse_object_key(key).map_err(shared)?;
+        let requester = frontend.requester_from_auth(auth, req).map_err(shared)?;
+        let policy_context = put_object_policy_context_from_request(
+            req,
+            inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
+            None,
+            None,
+            acl.policy_condition_value(),
             managed,
-            inline_tags,
-            metadata,
-            system_metadata,
-        })
+            PutObjectConditionalHeaders::for_put(condition),
+        );
+        let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
+            sse_customer.as_ref(),
+            managed,
+        )
+        .map_err(shared)?;
+        // Streaming retains cleanup first. Coordinator preparation then checks
+        // that the same route admission is still live before accepting the body.
+        let cleanup = retain_cleanup(&key)
+            .map_err(|error| put.contract.authority(Stage::Execution).failure(error))?;
+        #[cfg(test)]
+        if matches!(self, Self::Streaming { .. }) {
+            super::testing::before_preparation(&frontend.host_id);
+            super::testing::before_request_worker(
+                &frontend.host_id,
+                super::testing::RequestWorkerPoint::Preparation,
+            );
+        }
+        let authorized = frontend
+            .coordinator
+            .prepare_put_object_write_with_storage_admission(
+                admission,
+                &AuthorizePutObjectRequest {
+                    object: ObjectRequest::new(
+                        bucket.clone(),
+                        key.clone(),
+                        requester,
+                        expected_bucket_owner(req),
+                    )
+                    .with_conditional_execution(put.contract.conditional_execution()),
+                    acl,
+                    policy_context,
+                    object_lock,
+                    tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
+                    encryption,
+                },
+            )
+            .map_err(|error| match error {
+                ServerError::WriteObjectLockNotConfigured => put.reject(E::LockNotConfigured),
+                error => put.contract.authority(Stage::Execution).failure(error),
+            })?;
+        checksums.require_for_retention(put, &object_lock)?;
+        Ok((
+            PreparedWrite {
+                key,
+                condition: condition.clone(),
+                checksums,
+                sse_customer,
+                metadata,
+                system_metadata,
+                authorized,
+            },
+            cleanup,
+        ))
     }
 }
 

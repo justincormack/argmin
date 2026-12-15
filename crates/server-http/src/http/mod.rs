@@ -24,7 +24,9 @@ pub mod chunked;
 pub mod conditional;
 mod contracts;
 use contracts::{s3_response_to_hyper, ResponseOwner, ResponseTraceMeta};
-pub use contracts::{BufferedPutRequest, DispatchedResponse, StreamingPutRequest};
+pub use contracts::{
+    BufferedPutRequest, DispatchedResponse, StreamingPutRequest, VerifiedBody as VerifiedPutBody,
+};
 pub mod multipart;
 pub mod operation;
 pub mod request;
@@ -490,18 +492,6 @@ where
         MetadataBlob::from_header_iter(headers.iter().copied())?,
         SystemMetadata::from_header_iter(headers)?,
     ))
-}
-
-fn parse_put_object_request_metadata<'a, I>(
-    headers: I,
-) -> Result<(MetadataBlob, SystemMetadata), ServerError>
-where
-    I: IntoIterator<Item = (&'a str, &'a str)>,
-{
-    parse_request_metadata(headers.into_iter().filter(|(name, _)| {
-        !is_checksum_algorithm_header_name(name)
-            && !name.eq_ignore_ascii_case("x-amz-checksum-type")
-    }))
 }
 
 fn parse_request_metadata_without_checksum_headers<'a, I>(
@@ -2657,7 +2647,7 @@ impl HttpFrontend {
                 reason: "DeleteObjects reached the borrowed route dispatcher".to_string(),
             }),
             LegacyOperation::PutBucketVersioning { bucket } => {
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 let versioning_state = xml::parse_versioning_config_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.put_bucket_versioning_on_admitted_route(
@@ -2705,7 +2695,7 @@ impl HttpFrontend {
                 Ok(S3Response::get_bucket_object_lock_configuration(config))
             }
             LegacyOperation::PutBucketEncryption { bucket } => {
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 let config = xml::parse_bucket_encryption_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.put_bucket_encryption_on_admitted_route(
@@ -2945,7 +2935,7 @@ impl HttpFrontend {
                 Ok(S3Response::get_object_legal_hold(legal_hold))
             }
             LegacyOperation::PutObjectTagging { bucket, key } => {
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 let vid = parse_version_id(req)?;
                 let tags = xml::TagSet::parse_tagging_xml(&req.body, s3_types::MAX_OBJECT_TAGS)?;
                 let requester = self.requester_from_auth(auth, req)?;
@@ -3013,7 +3003,7 @@ impl HttpFrontend {
                 ))
             }
             LegacyOperation::PutObjectAcl { bucket, key } => {
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 let version_id = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 let result_version_id = if req.header("x-amz-acl").is_some() {
@@ -3068,7 +3058,7 @@ impl HttpFrontend {
                 Ok(S3Response::put_object_acl(result_version_id))
             }
             LegacyOperation::PutBucketPublicAccessBlock { bucket } => {
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 let config = xml::parse_public_access_block_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator
@@ -3107,7 +3097,7 @@ impl HttpFrontend {
                 Ok(S3Response::delete_bucket_public_access_block())
             }
             LegacyOperation::PutBucketOwnershipControls { bucket } => {
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 let value = xml::parse_ownership_controls_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator
@@ -3146,7 +3136,7 @@ impl HttpFrontend {
                 Ok(S3Response::delete_bucket_ownership_controls())
             }
             LegacyOperation::PutBucketPolicy { bucket } => {
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 let policy =
                     std::str::from_utf8(&req.body).map_err(|_| ServerError::InvalidArgument {
                         reason: "invalid UTF-8 in bucket policy JSON body".to_string(),
@@ -3264,7 +3254,7 @@ impl HttpFrontend {
                         storage_route_admission,
                         &acl_req,
                     )?;
-                validate_request_checksum_headers(req, true, false, true)?;
+                validate_request_checksum_headers(req, true, true)?;
                 self.coordinator
                     .put_bucket_acl_on_admitted_route(storage_route_admission, &acl_req)?;
                 Ok(S3Response::put_bucket_acl())
@@ -4430,56 +4420,6 @@ impl HttpFrontend {
             .abort_stream_upload_with_retained_cleanup(&ctx.stream_cleanup, ctx.session_id());
     }
 
-    fn merged_streaming_put_metadata_blob(
-        ctx: &StreamingPutContext,
-        trailer_checksums: &[(String, String)],
-    ) -> crate::metadata_blob::MetadataBlob {
-        let _ = trailer_checksums;
-        ctx.metadata_blob.clone()
-    }
-
-    fn merged_streaming_put_system_metadata(
-        ctx: &StreamingPutContext,
-        trailer_checksums: &[(String, String)],
-    ) -> SystemMetadata {
-        if trailer_checksums.is_empty() {
-            return ctx.system_metadata.clone();
-        }
-
-        let mut metadata = ctx.system_metadata.clone();
-        for (name, value) in trailer_checksums {
-            if let Some(algo) = checksum_algo_from_header(name) {
-                metadata.set_checksum(algo, None, value.clone());
-            }
-        }
-        metadata
-    }
-
-    fn apply_streaming_put_checksum_headers(
-        ctx: &StreamingPutContext,
-        resp: &mut S3Response,
-        trailer_checksums: &[(String, String)],
-    ) {
-        for (name, value) in &ctx.checksum.response_headers.0 {
-            if let Some((_, tv)) = trailer_checksums.iter().find(|(k, _)| k == name) {
-                resp.headers.push((name.clone(), tv.clone()));
-            } else {
-                resp.headers.push((name.clone(), value.clone()));
-            }
-        }
-        for (name, value) in trailer_checksums {
-            if !ctx
-                .checksum
-                .response_headers
-                .0
-                .iter()
-                .any(|(k, _)| k == name)
-            {
-                resp.headers.push((name.clone(), value.clone()));
-            }
-        }
-    }
-
     /// Rebuild the wire head so test fixtures pass through listener selection
     /// and parsing before preparation. Streaming bodies arrive separately.
     #[cfg(test)]
@@ -4512,7 +4452,7 @@ impl HttpFrontend {
         &self,
         req: S3Request,
         uses_aws_chunked_transport: bool,
-    ) -> Result<StreamingPutContext, ServerError> {
+    ) -> Result<contracts::PreparedStream, ServerError> {
         let router::StreamingRoute::PutObject(selected) = self.streaming_route_for_test(req)?
         else {
             panic!("streaming PUT fixture must target an ordinary PutObject");
@@ -4608,32 +4548,29 @@ impl HttpFrontend {
     }
 
     /// Commit a single-segment `PutObject` without creating a stream session.
-    fn put_single_segment_object(
+    fn put_single_segment_object<T: AsRef<[u8]>>(
         &self,
-        ctx: &StreamingPutContext,
-        data: &[u8],
-        trailer_checksums: &[(String, String)],
+        ready: serve::put_body::Ready<T>,
     ) -> Result<S3Response, ServerError> {
+        let ctx = &ready.stream().ctx;
+        let data = ready.payload().as_ref();
         let _trace = observability::AttachedTrace::new(ctx.trace.clone());
         observability::trace_scope!(
             TRACE_TARGET,
             "HttpFrontend::put_single_segment_object",
-            "bucket={:?} key={:?} bytes={} trailer_checksums={}",
+            "bucket={:?} key={:?} bytes={}",
             ctx.bucket(),
             ctx.key(),
-            data.len(),
-            trailer_checksums.len()
+            data.len()
         );
-        let metadata_blob = Self::merged_streaming_put_metadata_blob(ctx, trailer_checksums);
-        let system_metadata = Self::merged_streaming_put_system_metadata(ctx, trailer_checksums);
         let result = ctx.with_authorized_write(|authorized_write| {
             self.coordinator
                 .commit_put_object_write_with_storage_admission(
                     &ctx.storage_route_admission,
                     &crate::coordinator::AuthorizedPutObjectCommitRequest {
                         data,
-                        metadata: &metadata_blob,
-                        system_metadata: &system_metadata,
+                        metadata: &ctx.metadata_blob,
+                        system_metadata: ready.metadata(),
                         cond: &ctx.cond,
                     },
                     authorized_write,
@@ -4668,35 +4605,27 @@ impl HttpFrontend {
 
         let mut resp = S3Response::put_object(&result);
         apply_sse_customer_write_response_headers(&mut resp, ctx.sse_customer.as_ref());
-        Self::apply_streaming_put_checksum_headers(ctx, &mut resp, trailer_checksums);
         Ok(resp)
     }
 
-    /// Finalize a streaming `PutObject` session and return an `S3Response`.
-    ///
-    /// `trailer_checksums` contains checksum headers extracted from aws-chunked
-    /// trailers (e.g. `x-amz-checksum-crc32`). These are merged into the
-    /// metadata blob for storage and echoed back in the response.
+    /// Only a verified promoted upload owns a session ready to publish.
     fn finalize_streaming_put(
         &self,
-        ctx: &StreamingPutContext,
-        session_id: &SessionId,
-        crc64: u64,
-        total_size: u64,
-        trailer_checksums: &[(String, String)],
+        ready: serve::put_body::Ready<SessionId>,
     ) -> Result<S3Response, ServerError> {
+        let ctx = &ready.stream().ctx;
+        let session_id = ready.payload();
+        let total_size = ready.stream().size;
+        let crc64 = ready.stream().crc64;
         let _trace = observability::AttachedTrace::new(ctx.trace.clone());
         observability::trace_scope!(
             TRACE_TARGET,
             "HttpFrontend::finalize_streaming_put",
-            "bucket={:?} key={:?} bytes={} trailer_checksums={}",
+            "bucket={:?} key={:?} bytes={}",
             ctx.bucket(),
             ctx.key(),
-            total_size,
-            trailer_checksums.len()
+            total_size
         );
-        let metadata_blob = Self::merged_streaming_put_metadata_blob(ctx, trailer_checksums);
-        let system_metadata = Self::merged_streaming_put_system_metadata(ctx, trailer_checksums);
         let result = ctx.with_authorized_write(|authorized_write| {
             self.coordinator
                 .finalize_authorized_stream_put_with_storage_admission(
@@ -4705,8 +4634,8 @@ impl HttpFrontend {
                         session_id,
                         crc64,
                         total_size,
-                        metadata_blob: &metadata_blob,
-                        system_metadata: &system_metadata,
+                        metadata_blob: &ctx.metadata_blob,
+                        system_metadata: ready.metadata(),
                         cond: &ctx.cond,
                     },
                     authorized_write,
@@ -4715,7 +4644,6 @@ impl HttpFrontend {
 
         let mut resp = S3Response::put_object(&result);
         apply_sse_customer_write_response_headers(&mut resp, ctx.sse_customer.as_ref());
-        Self::apply_streaming_put_checksum_headers(ctx, &mut resp, trailer_checksums);
         Ok(resp)
     }
 
@@ -4773,7 +4701,7 @@ impl HttpFrontend {
                 &upload,
             )?;
 
-        let content_md5 = validate_request_checksum_headers(req, false, false, false)?.content_md5;
+        let content_md5 = validate_request_checksum_headers(req, false, false)?.content_md5;
         let claimed_checksum = extract_checksum_header(req)?;
         let sse_customer_request = parse_sse_customer_request(req)?;
         let mut checksum_response: Vec<(String, String)> = Vec::new();
@@ -5022,12 +4950,6 @@ struct StreamPartBinding {
 /// Checksum response headers to echo back on a streaming response.
 struct ChecksumResponseHeaders(Vec<(String, String)>);
 
-/// Checksum contract for streaming `PutObject`.
-struct StreamingPutChecksumContract {
-    content_md5: Option<ContentMd5Claim>,
-    response_headers: ChecksumResponseHeaders,
-}
-
 /// Checksum contract for streaming `UploadPart`.
 struct StreamingPartChecksumContract {
     content_md5: Option<ContentMd5Claim>,
@@ -5048,7 +4970,6 @@ struct StreamingPutContext {
     metadata_blob: crate::metadata_blob::MetadataBlob,
     system_metadata: SystemMetadata,
     cond: crate::conditional::WriteCondition,
-    checksum: StreamingPutChecksumContract,
     sse_customer: Option<SseCustomerRequest>,
     authorized_write: RwLock<AuthorizedPutObjectWrite>,
     /// Authentication mode controls whether streaming payload markers activate
@@ -5687,8 +5608,6 @@ pub struct ContentMd5Claim([u8; 16]);
 
 impl ContentMd5Claim {
     fn from_request(req: &S3Request) -> Result<Option<Self>, ServerError> {
-        use base64::Engine;
-
         if header_count(req, "content-md5") > 1 {
             return Err(ServerError::InvalidDigest);
         }
@@ -5696,11 +5615,17 @@ impl ContentMd5Claim {
             return Ok(None);
         };
 
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(header)
-            .map_err(|_| ServerError::InvalidDigest)?;
-        let bytes: [u8; 16] = decoded.try_into().map_err(|_| ServerError::InvalidDigest)?;
-        Ok(Some(Self(bytes)))
+        Self::parse(header)
+            .map(Some)
+            .ok_or(ServerError::InvalidDigest)
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .ok()?;
+        Some(Self(bytes.try_into().ok()?))
     }
 
     fn verify(self, actual: &[u8; 16]) -> Result<(), ServerError> {
@@ -5722,15 +5647,6 @@ enum RequestChecksumRequirement {
 struct RequestChecksumState {
     content_md5: Option<ContentMd5Claim>,
     has_checksum_header: bool,
-    has_trailing_checksum: bool,
-}
-
-fn trailing_checksum_algorithm(req: &S3Request) -> Option<ChecksumAlgorithm> {
-    req.header("x-amz-trailer").and_then(|value| {
-        value
-            .split(',')
-            .find_map(|name| checksum_algo_from_header(name.trim()))
-    })
 }
 
 fn parse_checksum_algorithm_value(value: &str) -> Option<ChecksumAlgorithm> {
@@ -5743,10 +5659,12 @@ fn parse_checksum_algorithm_header_value(value: &str) -> Result<ChecksumAlgorith
     parse_checksum_algorithm_value(value).ok_or_else(ServerError::unsupported_checksum_algorithm)
 }
 
+const SDK_CHECKSUM_MISSING:&str="x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found.";
+const SDK_CHECKSUM_INVALID: &str = "Value for x-amz-sdk-checksum-algorithm header is invalid.";
+
 fn validate_sdk_checksum_algorithm(
     req: &S3Request,
     checksum_header_algorithm: Option<ChecksumAlgorithm>,
-    trailing_checksum_algorithm: Option<ChecksumAlgorithm>,
 ) -> Result<(), ServerError> {
     let sdk_header = "x-amz-sdk-checksum-algorithm";
     if header_count(req, sdk_header) > 1 {
@@ -5757,21 +5675,12 @@ fn validate_sdk_checksum_algorithm(
     let Some(declared) = req.header(sdk_header) else {
         return Ok(());
     };
-    let Some(actual) = checksum_header_algorithm.or(trailing_checksum_algorithm) else {
+    let actual = checksum_header_algorithm.ok_or_else(|| ServerError::InvalidRequestHostId {
+        reason: SDK_CHECKSUM_MISSING.into(),
+    })?;
+    if !declared.eq_ignore_ascii_case(actual.as_str()) {
         return Err(ServerError::InvalidRequestHostId {
-            reason:
-                "x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found."
-                    .to_string(),
-        });
-    };
-    let Some(declared_algorithm) = parse_checksum_algorithm_value(declared) else {
-        return Err(ServerError::InvalidRequestHostId {
-            reason: "Value for x-amz-sdk-checksum-algorithm header is invalid.".to_string(),
-        });
-    };
-    if declared_algorithm != actual {
-        return Err(ServerError::InvalidRequestHostId {
-            reason: "Value for x-amz-sdk-checksum-algorithm header is invalid.".to_string(),
+            reason: SDK_CHECKSUM_INVALID.into(),
         });
     }
     Ok(())
@@ -5780,22 +5689,16 @@ fn validate_sdk_checksum_algorithm(
 fn validate_request_checksum_headers(
     req: &S3Request,
     verify_body: bool,
-    allow_trailing_checksum: bool,
     validate_sdk_algorithm: bool,
 ) -> Result<RequestChecksumState, ServerError> {
     let checksum_header = extract_encoded_checksum_header(req)?;
     let has_checksum_header = checksum_header.is_some();
-    let trailing_checksum_algorithm = allow_trailing_checksum
-        .then(|| trailing_checksum_algorithm(req))
-        .flatten();
-    let has_trailing_checksum = trailing_checksum_algorithm.is_some();
     if validate_sdk_algorithm {
         validate_sdk_checksum_algorithm(
             req,
             checksum_header
                 .as_ref()
                 .map(EncodedChecksumClaim::algorithm),
-            trailing_checksum_algorithm,
         )?;
     }
 
@@ -5806,12 +5709,11 @@ fn validate_request_checksum_headers(
         actual_bytes.copy_from_slice(actual.as_ref());
         claim.verify(&actual_bytes)?;
     }
-    validate_checksum_headers(req, verify_body)?;
+    validate_encoded_checksum(req, checksum_header, verify_body)?;
 
     Ok(RequestChecksumState {
         content_md5,
         has_checksum_header,
-        has_trailing_checksum,
     })
 }
 
@@ -5819,7 +5721,7 @@ fn require_request_checksum(
     req: &S3Request,
     requirement: RequestChecksumRequirement,
 ) -> Result<RequestChecksumState, ServerError> {
-    let state = validate_request_checksum_headers(req, true, false, true)?;
+    let state = validate_request_checksum_headers(req, true, true)?;
     if state.content_md5.is_none() && !state.has_checksum_header {
         let reason = match requirement {
             RequestChecksumRequirement::ContentMd5OrChecksumHeader => {
@@ -5842,22 +5744,16 @@ fn checksum_algo_from_header(header: &str) -> Option<ChecksumAlgorithm> {
     ChecksumAlgorithm::from_header_name(header)
 }
 
-/// Validate checksum headers on `PutObject`.
-///
-/// Enforces that at most one checksum header is present, validates base64
-/// format/length, and verifies the provided checksum against the body when
-/// requested.
-///
-/// When `verify_body` is true, also computes the actual checksum from
-/// `req.body` and returns `BadDigest` on mismatch. Pass `false` for
-/// streaming paths where the body is not yet available.
-fn validate_checksum_headers(req: &S3Request, verify_body: bool) -> Result<(), ServerError> {
+// Legacy operations keep their own errors and verification order.
+fn validate_encoded_checksum(
+    req: &S3Request,
+    claim: Option<EncodedChecksumClaim>,
+    verify_body: bool,
+) -> Result<(), ServerError> {
     use base64::Engine;
-
-    let Some(claim) = extract_encoded_checksum_header(req)? else {
+    let Some(claim) = claim else {
         return Ok(());
     };
-
     let algorithm = claim.algorithm();
     let header = algorithm.header_name();
     ChecksumClaim::from_base64(algorithm, claim.encoded_value()).map_err(|_| {
@@ -5889,36 +5785,45 @@ fn first_duplicate_header_value<'a>(req: &'a S3Request, name: &str) -> Option<&'
     })
 }
 
-/// Extract a checksum header as an encoded typed claim.
-///
-/// Shared validation for all checksum-header consumers. Rejects if:
-/// - multiple distinct checksum value headers are present (e.g. crc32 + sha256)
-/// - the same checksum header appears more than once
+enum InlineHeaderError {
+    Multiple,
+    Duplicate(&'static str, String),
+}
+
+fn inline_checksum_header(
+    req: &S3Request,
+) -> Result<Option<(ChecksumAlgorithm, &str)>, InlineHeaderError> {
+    let mut found = None;
+    let mut multiple = false;
+    for (algorithm, header) in checksum_headers() {
+        if let Some(value) = req.header(header) {
+            if let Some(duplicate) = first_duplicate_header_value(req, header) {
+                return Err(InlineHeaderError::Duplicate(header, duplicate.to_owned()));
+            }
+            // A duplicate of any header takes precedence over distinct algorithms.
+            multiple |= found.replace((algorithm, value)).is_some();
+        }
+    }
+    if multiple {
+        return Err(InlineHeaderError::Multiple);
+    }
+    Ok(found)
+}
+
 fn extract_encoded_checksum_header(
     req: &S3Request,
 ) -> Result<Option<EncodedChecksumClaim>, ServerError> {
-    let mut found: Option<EncodedChecksumClaim> = None;
-    for (algo, header) in checksum_headers() {
-        if let Some(claimed) = req.header(header) {
-            if found.is_some() {
-                return Err(ServerError::InvalidRequest {
-                    reason: "only one checksum header may be specified".into(),
-                });
-            }
-            // Reject duplicate same-name headers (req.header returns only
-            // the first, so a second with a different value would be silent).
-            if header_count(req, header) > 1 {
-                return Err(ServerError::DuplicateChecksumHeader {
-                    header: header.to_string(),
-                    value: first_duplicate_header_value(req, header)
-                        .unwrap_or(claimed)
-                        .to_string(),
-                });
-            }
-            found = Some(EncodedChecksumClaim::new(algo, claimed.to_string()));
-        }
-    }
-    Ok(found)
+    inline_checksum_header(req)
+        .map(|header| header.map(|(a, value)| EncodedChecksumClaim::new(a, value.to_owned())))
+        .map_err(|error| match error {
+            InlineHeaderError::Multiple => ServerError::InvalidRequest {
+                reason: "only one checksum header may be specified".into(),
+            },
+            InlineHeaderError::Duplicate(header, value) => ServerError::DuplicateChecksumHeader {
+                header: header.into(),
+                value,
+            },
+        })
 }
 
 /// Extract a claimed checksum from request headers, decoded and validated.

@@ -342,6 +342,7 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
         } => format!(
             "The authorization header is malformed; the region '{provided_region}' is wrong; expecting '{expected_region}'"
         ),
+        ServerError::WriteObjectLockNotConfigured => "Bucket is missing Object Lock Configuration".into(),
         ServerError::InvalidRequest { reason }
         | ServerError::InvalidRequestHostId { reason }
         | ServerError::BadRequest { reason }
@@ -799,6 +800,66 @@ impl S3Response {
         response
     }
 
+    fn payload_hash_mismatch(
+        err: &ServerError,
+        client_hash: &str,
+        server_hash: &str,
+        ids: &WireResponseIds,
+    ) -> Self {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Error>\
+             <Code>XAmzContentSHA256Mismatch</Code>\
+             <Message>{}</Message>\
+             <ClientComputedContentSHA256>{}</ClientComputedContentSHA256>\
+             <S3ComputedContentSHA256>{}</S3ComputedContentSHA256>\
+             <RequestId>{}</RequestId>\
+             <HostId>{}</HostId>\
+             </Error>",
+            xml::xml_escape(&client_error_message(err)),
+            xml::xml_escape(client_hash),
+            xml::xml_escape(server_hash),
+            xml::xml_escape(ids.request_id()),
+            xml::xml_escape(ids.host_id()),
+        );
+        Self::new(400).chunked_xml_body(body)
+    }
+
+    pub(super) fn put_checksum_error(rejection: &super::contracts::ChecksumRejection) -> Self {
+        use super::contracts::DigestFields;
+        let ids = rejection.ids();
+        let source = rejection.source();
+        if let ServerError::XAmzContentSHA256Mismatch {
+            client_hash,
+            server_hash,
+        } = source.as_ref()
+        {
+            return Self::payload_hash_mismatch(source, client_hash, server_hash, ids)
+                .with_error_diagnostic(source);
+        }
+        let (code, message, fields) = match rejection.fields() {
+            DigestFields::Invalid(value) => (
+                "InvalidDigest",
+                "The Content-MD5 you specified was invalid.",
+                format!("<Content-MD5>{}</Content-MD5>", xml::xml_escape_text(value)),
+            ),
+            DigestFields::Mismatch { expected, actual } => (
+                "BadDigest",
+                "The Content-MD5 you specified did not match what we received.",
+                format!(
+                    "<CalculatedDigest>{actual}</CalculatedDigest>\
+                     <ExpectedDigest>{expected}</ExpectedDigest>"
+                ),
+            ),
+            DigestFields::None => return Self::error_with_ids(source, "", ids),
+        };
+        let request_id = xml::xml_escape(ids.request_id());
+        let host_id = xml::xml_escape(ids.host_id());
+        Self::new(400).chunked_xml_body(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message>{fields}<RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+        )).with_error_diagnostic(source)
+    }
+
     pub(super) fn put_validation_error(rejection: &super::contracts::PutRejection) -> Self {
         use super::conditional::WriteConditionError;
         use super::contracts::PutValidationError as E;
@@ -807,6 +868,15 @@ impl S3Response {
         let source = rejection.source();
         let message = client_error_message(source);
         let fields = match rejection.kind() {
+            E::LockNotConfigured => {
+                let xml = xml::error_xml_with_host_id(
+                    "InvalidRequest",
+                    "Bucket is missing ObjectLockConfiguration",
+                    ids.request_id(),
+                    ids.host_id(),
+                );
+                return Self::new(400).chunked_xml_body(xml).with_error_diagnostic(source);
+            }
             E::DuplicateIfMatch | E::DuplicateIfNoneMatch => {
                 let xml = xml::error_xml_with_host_id("InvalidRequest", &message, ids.request_id(), ids.host_id());
                 return Self::new(400).chunked_xml_body(xml).with_error_diagnostic(source);
@@ -1107,25 +1177,7 @@ impl S3Response {
             ServerError::PresignedStreamingContentSHA256Mismatch {
                 client_hash,
                 server_hash,
-            } => {
-                let body = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-                     <Error>\
-                     <Code>XAmzContentSHA256Mismatch</Code>\
-                     <Message>{}</Message>\
-                     <ClientComputedContentSHA256>{}</ClientComputedContentSHA256>\
-                     <S3ComputedContentSHA256>{}</S3ComputedContentSHA256>\
-                     <RequestId>{}</RequestId>\
-                     <HostId>{}</HostId>\
-                     </Error>",
-                    xml::xml_escape(&client_error_message(err)),
-                    xml::xml_escape(client_hash),
-                    xml::xml_escape(server_hash),
-                    xml::xml_escape(request_id),
-                    xml::xml_escape(host_id),
-                );
-                Self::new(400).chunked_xml_body(body)
-            }
+            } => Self::payload_hash_mismatch(err, client_hash, server_hash, wire_ids),
             ServerError::Auth(auth::AuthError::UnsignedHeaders { headers }) => {
                 let body =
                     xml::headers_not_signed_error_xml(&headers.join(";"), request_id, host_id);

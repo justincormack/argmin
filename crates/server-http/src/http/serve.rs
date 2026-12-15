@@ -121,13 +121,6 @@ impl TrailingChecksumHasher {
         self.0.finalize()
     }
 
-    /// Finalize and return the base64-encoded checksum string.
-    fn finalize_b64(self) -> String {
-        use base64::Engine;
-        let cksum = self.finalize_raw();
-        base64::engine::general_purpose::STANDARD.encode(cksum.bytes())
-    }
-
     fn aws_algorithm_name(&self) -> &'static str {
         self.0.algorithm().as_str()
     }
@@ -308,6 +301,12 @@ impl PooledSegmentBuffer {
             state: Arc::clone(state),
             buf: Some(state.segment_buffer_pool.checkout()),
         }
+    }
+}
+
+impl AsRef<[u8]> for PooledSegmentBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
@@ -3137,19 +3136,9 @@ async fn handle_streaming_put(
     let state2 = Arc::clone(&state);
     let s3req = put.request();
     let uses_aws_chunked_transport = !matches!(chunked, ChunkedMode::None);
-    let declared_trailer = s3req.header("x-amz-trailer").map(str::to_string);
-    let claimed_payload_sha256 = claimed_payload_sha256_from_request(s3req);
-    let mut trailing_hasher = trailing_hasher_from_request(s3req);
-    let mut inline_checksum_claim: Option<String> = None;
-    if trailing_hasher.is_none() {
-        if let Some((h, claimed)) = inline_checksum_hasher_from_request(s3req) {
-            trailing_hasher = Some(h);
-            inline_checksum_claim = Some(claimed);
-        }
-    }
     let has_auth_attempt = request_has_auth_attempt(s3req);
     let contract = Arc::clone(put.contract());
-    let ctx = match spawn_blocking_with_trace(contract.trace().clone(), move || {
+    let prepared = match spawn_blocking_with_trace(contract.trace().clone(), move || {
         let frontend = acquire_frontend(&state2);
         put.prepare(&frontend, uses_aws_chunked_transport)
     })
@@ -3178,7 +3167,7 @@ async fn handle_streaming_put(
             .await;
         }
     };
-    let ctx = Arc::new(ctx);
+    let ctx = Arc::clone(prepared.context());
     let error_response = |err| super::contracts::body_error(&ctx, err);
     if ctx.auth_mode == auth::AuthMode::PresignedSigV4 && chunked != ChunkedMode::None {
         let err = presigned_streaming_body_error(
@@ -3195,22 +3184,8 @@ async fn handle_streaming_put(
         Ok(decoder) => decoder,
         Err(err) => return error_response(err),
     };
-    let mut payload_sha256_hasher = claimed_payload_sha256
-        .as_ref()
-        .map(|_| checksum::sha256::Sha256::new());
-    let mut content_md5_hasher = ctx
-        .checksum
-        .content_md5
-        .map(|_| argmin_crypto::digest::Md5::new());
-
-    // 2. Stream body frames, accumulating into internal segment-sized buffers.
     let abort_guard = StreamingAbortGuard::new(&state);
-    let mut hasher = checksum::crc64::Hasher::new();
-    let mut session_id: Option<SessionId> = None;
-    let mut segment_index: u32 = 0;
-    let mut buf = PooledSegmentBuffer::new(&state);
-    let mut total_size: u64 = 0;
-    let mut body_started_emitted = false;
+    let mut upload = put_body::Receiving::new(prepared, &state);
     let mut body_timing = StreamingBodyTiming::default();
     loop {
         let frame_wait_start = Instant::now();
@@ -3239,51 +3214,21 @@ async fn handle_streaming_put(
                             let payload = match payload {
                                 Ok(p) => p,
                                 Err(err) => {
-                                    abort_streaming(&state, &ctx, session_id.clone()).await;
+                                    abort_streaming(&state, &ctx, upload.session().cloned()).await;
                                     return error_response(err);
                                 }
                             };
-                            let mut ingest = StreamingPutIngestState {
-                                hasher: &mut hasher,
-                                payload_sha256_hasher: &mut payload_sha256_hasher,
-                                content_md5_hasher: &mut content_md5_hasher,
-                                trailing_hasher: &mut trailing_hasher,
-                                total_size: &mut total_size,
-                                buf: &mut buf,
-                                session_id: &mut session_id,
-                                segment_index: &mut segment_index,
-                                body_started_emitted: &mut body_started_emitted,
-                                timing: &mut body_timing,
-                                abort_guard: &abort_guard,
-                            };
-                            if let Err(resp) =
-                                ingest_streaming_put_payload(&state, &ctx, &payload, &mut ingest)
-                                    .await
+                            if let Err(resp) = upload
+                                .ingest(&state, &payload, &mut body_timing, &abort_guard)
+                                .await
                             {
                                 return *resp;
                             }
                         }
                     } else {
-                        let mut ingest = StreamingPutIngestState {
-                            hasher: &mut hasher,
-                            payload_sha256_hasher: &mut payload_sha256_hasher,
-                            content_md5_hasher: &mut content_md5_hasher,
-                            trailing_hasher: &mut trailing_hasher,
-                            total_size: &mut total_size,
-                            buf: &mut buf,
-                            session_id: &mut session_id,
-                            segment_index: &mut segment_index,
-                            body_started_emitted: &mut body_started_emitted,
-                            timing: &mut body_timing,
-                            abort_guard: &abort_guard,
-                        };
-                        if let Err(resp) = ingest_streaming_put_payload(
-                            &state,
-                            &ctx,
-                            wire_data.as_ref(),
-                            &mut ingest,
-                        )
-                        .await
+                        if let Err(resp) = upload
+                            .ingest(&state, wire_data.as_ref(), &mut body_timing, &abort_guard)
+                            .await
                         {
                             return *resp;
                         }
@@ -3291,14 +3236,14 @@ async fn handle_streaming_put(
                 }
             }
             RouteBoundedBodyWait::Ready(Some(Err(_))) => {
-                abort_streaming(&state, &ctx, session_id.clone()).await;
+                abort_streaming(&state, &ctx, upload.session().cloned()).await;
                 return error_response(ServerError::InvalidRequest {
                     reason: "failed to read request body".to_string(),
                 });
             }
             RouteBoundedBodyWait::Ready(None) => break, // Body complete
             RouteBoundedBodyWait::TimedOut => {
-                abort_streaming(&state, &ctx, session_id.clone()).await;
+                abort_streaming(&state, &ctx, upload.session().cloned()).await;
                 return error_response(match ctx.storage_route_admission().require_valid_now() {
                     Err(error) => ServerError::from_storage_failure(error),
                     Ok(()) => ServerError::InvalidRequest {
@@ -3307,11 +3252,14 @@ async fn handle_streaming_put(
                 });
             }
             RouteBoundedBodyWait::RouteInvalid(error) => {
-                abort_streaming(&state, &ctx, session_id.clone()).await;
+                abort_streaming(&state, &ctx, upload.session().cloned()).await;
                 return error_response(error);
             }
         }
     }
+    let total_size = upload.size();
+    let segment_index = upload.segment_index();
+    let buffered = upload.buffered();
     emit_streaming_put_event(
         &ctx,
         "streaming_put_body_read_complete",
@@ -3319,10 +3267,10 @@ async fn handle_streaming_put(
             "bucket={:?} key={:?} session_id={:?} body_bytes_received={} full_segments_flushed={} buffered_tail_bytes={} data_frames={} frame_wait_us={} decode_us={} ingest_local_us={} append_wait_us={}",
             ctx.bucket(),
             ctx.key(),
-            streaming_put_session_label(session_id.as_ref()),
+            streaming_put_session_label(upload.session()),
             total_size,
             segment_index,
-            buf.len(),
+            buffered,
             body_timing.data_frames,
             body_timing.frame_wait_us,
             body_timing.decode_us,
@@ -3331,163 +3279,72 @@ async fn handle_streaming_put(
         ),
     );
 
-    // Verify chunked decoding completed and validate post-decode conditions.
-    // Extract checksum trailers from aws-chunked body for metadata storage.
-    let mut trailer_checksums: Vec<(String, String)> = Vec::new();
-    if let Some(dec) = decoder {
+    let trailers = if let Some(dec) = decoder {
         if !dec.is_done() {
-            abort_streaming(&state, &ctx, session_id.clone()).await;
+            abort_streaming(&state, &ctx, upload.session().cloned()).await;
             return error_response(ServerError::IncompleteBody);
         }
         let trailers = dec.into_trailers();
-        if let Err(err) = validate_chunked_post_decode(
-            &chunked,
-            total_size,
-            &trailers,
-            declared_trailer.as_deref(),
-        ) {
-            abort_streaming(&state, &ctx, session_id.clone()).await;
+        if let Err(err) = validate_chunked_framing(&chunked, total_size, &trailers) {
+            abort_streaming(&state, &ctx, upload.session().cloned()).await;
             return error_response(err);
         }
-        match extract_checksum_trailers(&trailers) {
-            Ok(tc) => trailer_checksums = tc,
-            Err(err) => {
-                abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(err);
-            }
-        }
-    }
-
-    if let (Some(claimed), Some(h)) = (claimed_payload_sha256.as_ref(), payload_sha256_hasher) {
-        let actual = sha256_hex_from_digest(&h.finalize());
-        if &actual != claimed {
-            abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(ServerError::XAmzContentSHA256Mismatch {
-                client_hash: claimed.clone(),
-                server_hash: actual,
-            });
-        }
-    }
-
-    if let (Some(claim), Some(hasher)) = (ctx.checksum.content_md5, content_md5_hasher.take()) {
-        let actual = hasher.finalize();
-        let mut actual_bytes = [0u8; 16];
-        actual_bytes.copy_from_slice(actual.as_ref());
-        if let Err(err) = claim.verify(&actual_bytes) {
-            abort_streaming(&state, &ctx, session_id.clone()).await;
-            return error_response(err);
-        }
-    }
-
-    // Validate checksum against incrementally computed value.
-    if let Some(th) = trailing_hasher {
-        let algorithm = th.aws_algorithm_name().to_string();
-        let actual_b64 = th.finalize_b64();
-        if let Some(ref claimed) = inline_checksum_claim {
-            // Inline checksum header: verify against streamed body.
-            if *claimed != actual_b64 {
-                abort_streaming(&state, &ctx, session_id.clone()).await;
-                return error_response(ServerError::ChecksumDigestMismatch { algorithm });
-            }
-        } else {
-            // Trailing checksum: exactly one trailer expected.
-            match trailer_checksums.len() {
-                1 => {
-                    if trailer_checksums[0].1 != actual_b64 {
-                        abort_streaming(&state, &ctx, session_id.clone()).await;
-                        return error_response(ServerError::ChecksumDigestMismatch { algorithm });
-                    }
-                }
-                0 => {} // No checksum trailer in body — nothing to validate.
-                _ => {
-                    // Multiple distinct checksum trailers — reject.
-                    abort_streaming(&state, &ctx, session_id.clone()).await;
-                    return error_response(ServerError::InvalidRequest {
-                        reason: "multiple checksum trailers not supported".to_string(),
-                    });
-                }
-            }
-        }
-    }
-
-    let crc64 = hasher.finalize();
-    let had_tail = !buf.is_empty();
-    if session_id.is_none() {
-        emit_streaming_put_event(
-            &ctx,
-            "streaming_put_direct_ready",
-            format_args!(
-                "bucket={:?} key={:?} body_bytes_received={} segment_bytes={} trailer_checksums={}",
-                ctx.bucket(),
-                ctx.key(),
-                total_size,
-                buf.len(),
-                trailer_checksums.len()
-            ),
-        );
-        let ctx_ref = Arc::clone(&ctx);
-        let st = Arc::clone(&state);
-        let trace = ctx.trace.clone();
-        return match spawn_blocking_with_trace(trace, move || {
-            let frontend = acquire_frontend(&st);
-            #[cfg(test)]
-            super::contracts::testing::before_request_worker(
-                &st.host_id,
-                super::contracts::testing::RequestWorkerPoint::SinglePut,
-            );
-            super::contracts::execute_put(&ctx_ref, |ctx| {
-                frontend.put_single_segment_object(ctx, &buf, &trailer_checksums)
-            })
-        })
+        trailers
+    } else {
+        Vec::new()
+    };
+    let completed = match upload
+        .finish(&state, &trailers, &mut body_timing, &abort_guard)
         .await
-        {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => err.render(),
-            Err(failure) => super::contracts::worker_failed(&ctx.contract, failure),
-        };
-    }
-
-    if had_tail {
-        let idx = segment_index;
-        emit_streaming_put_event(
-            &ctx,
-            "streaming_put_tail_segment_ready",
-            format_args!(
-                "bucket={:?} key={:?} session_id={:?} segment_index={} segment_bytes={} body_bytes_received={}",
-                ctx.bucket(),
-                ctx.key(),
-                streaming_put_session_label(session_id.as_ref()),
-                idx,
-                buf.len(),
-                total_size
-            ),
-        );
-        let mut append_state = StreamingPutAppendState {
-            session_id: &mut session_id,
-            segment_index: &mut segment_index,
-            timing: &mut body_timing,
-            abort_guard: &abort_guard,
-        };
-        if let Err(resp) =
-            append_streaming_put_buffer(&state, &ctx, &mut append_state, buf, total_size).await
-        {
-            return *resp;
+    {
+        Ok(completed) => completed,
+        Err(response) => return *response,
+    };
+    let promoted = match completed {
+        put_body::Completed::Promoted(ready) => ready,
+        put_body::Completed::Single(ready) => {
+            emit_streaming_put_event(
+                &ctx,
+                "streaming_put_direct_ready",
+                format_args!(
+                    "bucket={:?} key={:?} body_bytes_received={} segment_bytes={}",
+                    ctx.bucket(),
+                    ctx.key(),
+                    total_size,
+                    buffered
+                ),
+            );
+            let st = Arc::clone(&state);
+            let trace = ctx.trace.clone();
+            return match spawn_blocking_with_trace(trace, move || {
+                let frontend = acquire_frontend(&st);
+                #[cfg(test)]
+                super::contracts::testing::before_request_worker(
+                    &st.host_id,
+                    super::contracts::testing::RequestWorkerPoint::SinglePut,
+                );
+                ready.commit(&frontend)
+            })
+            .await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => err.render(),
+                Err(failure) => super::contracts::worker_failed(&ctx.contract, failure),
+            };
         }
-    }
-
-    // 4. Finalize the promoted streaming upload.
-    let active_session_id = session_id.expect("streaming put session must exist before finalize");
+    };
+    let active_session_id = promoted.payload().clone();
+    let segment_index = segment_index + u32::from(buffered != 0);
     emit_streaming_put_event(
         &ctx,
         "streaming_put_finalize_ready",
         format_args!(
-            "bucket={:?} key={:?} session_id={:?} body_bytes_received={} segment_count={} trailer_checksums={}",
+            "bucket={:?} key={:?} session_id={:?} body_bytes_received={} segment_count={}",
             ctx.bucket(),
             ctx.key(),
             active_session_id,
             total_size,
-            segment_index,
-            trailer_checksums.len()
+            segment_index
         ),
     );
     let ctx_ref = Arc::clone(&ctx);
@@ -3496,13 +3353,12 @@ async fn handle_streaming_put(
         &ctx,
         "streaming_put_finalize_dispatch",
         format_args!(
-            "bucket={:?} key={:?} session_id={:?} body_bytes_received={} segment_count={} trailer_checksums={}",
+            "bucket={:?} key={:?} session_id={:?} body_bytes_received={} segment_count={}",
             ctx.bucket(),
             ctx.key(),
             active_session_id,
             total_size,
-            segment_index,
-            trailer_checksums.len()
+            segment_index
         ),
     );
     let trace = ctx.trace.clone();
@@ -3537,15 +3393,7 @@ async fn handle_streaming_put(
             &st.host_id,
             super::contracts::testing::RequestWorkerPoint::Finalize,
         );
-        let result = super::contracts::execute_put(&ctx_ref, |ctx| {
-            frontend.finalize_streaming_put(
-                ctx,
-                &session_id_for_finalize,
-                crc64,
-                total_size,
-                &trailer_checksums,
-            )
-        });
+        let result = promoted.commit(&frontend);
         if result.is_ok() {
             abort_guard_for_finalize.disarm();
         }
@@ -3586,19 +3434,7 @@ async fn abort_streaming(
     .await;
 }
 
-struct StreamingPutIngestState<'a> {
-    hasher: &'a mut checksum::crc64::Hasher,
-    payload_sha256_hasher: &'a mut Option<checksum::sha256::Sha256>,
-    content_md5_hasher: &'a mut Option<argmin_crypto::digest::Md5>,
-    trailing_hasher: &'a mut Option<TrailingChecksumHasher>,
-    total_size: &'a mut u64,
-    buf: &'a mut PooledSegmentBuffer,
-    session_id: &'a mut Option<SessionId>,
-    segment_index: &'a mut u32,
-    body_started_emitted: &'a mut bool,
-    timing: &'a mut StreamingBodyTiming,
-    abort_guard: &'a Arc<StreamingAbortGuard>,
-}
+pub(super) mod put_body;
 
 struct StreamingPutAppendState<'a> {
     session_id: &'a mut Option<SessionId>,
@@ -3810,85 +3646,6 @@ async fn append_streaming_put_buffer(
             )))
         }
     }
-}
-
-async fn ingest_streaming_put_payload(
-    state: &Arc<ServerState>,
-    ctx: &Arc<super::StreamingPutContext>,
-    payload: &[u8],
-    ingest: &mut StreamingPutIngestState<'_>,
-) -> Result<(), Box<DispatchedResponse>> {
-    let error_response = |err| super::contracts::body_error(ctx, err);
-    if payload.is_empty() {
-        return Ok(());
-    }
-
-    let accounting_start = Instant::now();
-    ingest.hasher.update(payload);
-    if let Some(h) = ingest.payload_sha256_hasher.as_mut() {
-        h.update(payload);
-    }
-    if let Some(h) = ingest.content_md5_hasher.as_mut() {
-        h.update(payload);
-    }
-    if let Some(th) = ingest.trailing_hasher.as_mut() {
-        th.update(payload);
-    }
-    *ingest.total_size += payload.len() as u64;
-    if *ingest.total_size > MAX_OBJECT_SIZE {
-        abort_streaming(state, ctx, ingest.session_id.clone()).await;
-        return Err(Box::new(error_response(ServerError::ObjectTooLarge {
-            size: *ingest.total_size,
-            max: MAX_OBJECT_SIZE,
-        })));
-    }
-    if !*ingest.body_started_emitted {
-        *ingest.body_started_emitted = true;
-        emit_streaming_put_event(
-            ctx,
-            "streaming_put_body_started",
-            format_args!(
-                "bucket={:?} key={:?} session_id={:?} frame_bytes={} body_bytes_received={}",
-                ctx.bucket(),
-                ctx.key(),
-                streaming_put_session_label(ingest.session_id.as_ref()),
-                payload.len(),
-                *ingest.total_size
-            ),
-        );
-    }
-    ingest.timing.ingest_local_us += elapsed_micros(accounting_start);
-
-    let mut remaining = payload;
-    while !remaining.is_empty() {
-        if ingest.buf.len() == crate::coordinator::INTERNAL_SEGMENT_SIZE {
-            let mut flush_data = PooledSegmentBuffer::new(state);
-            std::mem::swap(ingest.buf, &mut flush_data);
-            let mut append_state = StreamingPutAppendState {
-                session_id: ingest.session_id,
-                segment_index: ingest.segment_index,
-                timing: ingest.timing,
-                abort_guard: ingest.abort_guard,
-            };
-            append_streaming_put_buffer(
-                state,
-                ctx,
-                &mut append_state,
-                flush_data,
-                *ingest.total_size,
-            )
-            .await?;
-        }
-
-        let fill_start = Instant::now();
-        let needed = crate::coordinator::INTERNAL_SEGMENT_SIZE - ingest.buf.len();
-        let take = needed.min(remaining.len());
-        ingest.buf.extend_from_slice(&remaining[..take]);
-        remaining = &remaining[take..];
-        ingest.timing.ingest_local_us += elapsed_micros(fill_start);
-    }
-
-    Ok(())
 }
 
 async fn abort_streaming_post_object(
@@ -4902,15 +4659,10 @@ async fn ingest_streaming_part_payload(
     Ok(())
 }
 
-/// Validate post-decode conditions for aws-chunked requests.
-///
-/// Checks decoded content length matches declared, and trailer declarations
-/// are consistent with actual trailers in the body.
-pub(super) fn validate_chunked_post_decode(
+fn validate_chunked_framing(
     chunked: &ChunkedMode,
     total_decoded: u64,
     trailers: &[(String, String)],
-    declared_trailer: Option<&str>,
 ) -> Result<(), ServerError> {
     // Validate decoded length matches x-amz-decoded-content-length.
     if let Some(expected) = chunked.expected_len() {
@@ -4923,21 +4675,25 @@ pub(super) fn validate_chunked_post_decode(
         }
     }
 
-    let is_trailer = chunked.is_trailer_mode();
-
-    // Content trailers = trailers excluding x-amz-trailer-signature.
-    let content_trailers: Vec<&(String, String)> = trailers
-        .iter()
-        .filter(|(k, _)| k != "x-amz-trailer-signature")
-        .collect();
-
-    // Non-trailer mode must not have trailers in body.
-    if !is_trailer && !content_trailers.is_empty() {
+    if !chunked.is_trailer_mode() && !trailers.is_empty() {
         return Err(ServerError::IncompleteBody);
     }
+    Ok(())
+}
 
+/// Validate post-decode conditions for aws-chunked requests.
+///
+/// Checks decoded content length matches declared, and trailer declarations
+/// are consistent with actual trailers in the body.
+pub(super) fn validate_chunked_post_decode(
+    chunked: &ChunkedMode,
+    total_decoded: u64,
+    trailers: &[(String, String)],
+    declared_trailer: Option<&str>,
+) -> Result<(), ServerError> {
+    validate_chunked_framing(chunked, total_decoded, trailers)?;
     // Trailers in body but no declaration header.
-    if !content_trailers.is_empty() && declared_trailer.is_none() {
+    if !trailers.is_empty() && declared_trailer.is_none() {
         return Err(ServerError::MalformedTrailerError {
             reason: "trailers present in body but x-amz-trailer header missing".to_string(),
         });
@@ -4950,14 +4706,14 @@ pub(super) fn validate_chunked_post_decode(
             .filter(|s| !s.is_empty())
             .collect();
 
-        if content_trailers.is_empty() {
+        if trailers.is_empty() {
             return Err(ServerError::MalformedTrailerError {
                 reason: format!("x-amz-trailer header declares {declared} but no trailers in body"),
             });
         }
 
         // All body trailers must be declared.
-        for (name, _) in &content_trailers {
+        for (name, _) in trailers {
             if !declared_names.iter().any(|d| d == name.as_str()) {
                 return Err(ServerError::MalformedTrailerError {
                     reason: format!("undeclared trailer in body: {name} (declared: {declared})"),
@@ -4966,7 +4722,7 @@ pub(super) fn validate_chunked_post_decode(
         }
 
         // All declared names must appear in body.
-        let body_names: Vec<&str> = content_trailers.iter().map(|(k, _)| k.as_str()).collect();
+        let body_names: Vec<&str> = trailers.iter().map(|(k, _)| k.as_str()).collect();
         for name in &declared_names {
             if !body_names.contains(&name.as_str()) {
                 return Err(ServerError::MalformedTrailerError {
@@ -5046,7 +4802,7 @@ fn inline_checksum_hasher_from_request(
 /// Return the claimed fixed payload SHA256 (hex) from `x-amz-content-sha256`.
 ///
 /// Excludes UNSIGNED-PAYLOAD and STREAMING-* sentinel values.
-fn claimed_payload_sha256_from_request(req: &S3Request) -> Option<String> {
+pub(super) fn claimed_payload_sha256_from_request(req: &S3Request) -> Option<String> {
     let value = req.header("x-amz-content-sha256")?;
     if value == "UNSIGNED-PAYLOAD" || value.starts_with("STREAMING-") {
         return None;
@@ -5054,7 +4810,7 @@ fn claimed_payload_sha256_from_request(req: &S3Request) -> Option<String> {
     Some(value.to_string())
 }
 
-fn sha256_hex_from_digest(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex_from_digest(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

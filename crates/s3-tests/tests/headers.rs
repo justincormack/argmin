@@ -1622,7 +1622,21 @@ fn test_put_body_sha256_mismatch() {
         let rbody = resp.body_mut().read_to_string().unwrap();
         // Body doesn't match x-amz-content-sha256 → 400
         assert_eq!(status, 400, "expected 400, got {}", status);
-        assert_error_code(&rbody, "XAmzContentSHA256Mismatch");
+        let actual_hash = sha256_hex(actual_body);
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Error><Code>XAmzContentSHA256Mismatch</Code>\
+             <Message>The provided 'x-amz-content-sha256' header does not match what was computed.</Message>\
+             <ClientComputedContentSHA256>{body_hash}</ClientComputedContentSHA256>\
+             <S3ComputedContentSHA256>{actual_hash}</S3ComputedContentSHA256>\
+             <RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+        );
+        s3_tests::shape::assert_status_and_body(
+            "PUT payload hash",
+            status,
+            &rbody,
+            &shape().status(400).body(xml),
+        );
         cleanup(&bucket, &[]).await;
     });
 }

@@ -274,9 +274,7 @@ impl Coordinator {
         requested: ObjectLockState,
     ) -> Result<(), ServerError> {
         if !bucket.object_lock.enabled && Self::requested_object_lock_present(requested) {
-            return Err(ServerError::InvalidRequest {
-                reason: "Bucket is missing Object Lock Configuration".to_string(),
-            });
+            return Err(ServerError::WriteObjectLockNotConfigured);
         }
         if let Some(retention) = requested.retention {
             if retention.retain_until_unix_seconds <= Self::current_unix_seconds()? {

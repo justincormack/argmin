@@ -406,6 +406,19 @@ async fn raw_put_object_with_duplicate_signed_checksum_headers(
     checksum_values: &[&str],
 ) -> s3_tests::RawResponse {
     assert!(checksum_values.len() > 1);
+    let headers: Vec<_> = checksum_values
+        .iter()
+        .map(|value| (checksum_header, *value))
+        .collect();
+    raw_put_with_signed_headers(bucket, key, body, &headers)
+}
+
+fn raw_put_with_signed_headers(
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> s3_tests::RawResponse {
     let url = s3_tests::object_url(CTX.endpoint(), bucket, key, None);
     let parsed = url::Url::parse(&url).expect("parse object URL");
     let path = parsed.path();
@@ -429,18 +442,23 @@ async fn raw_put_object_with_duplicate_signed_checksum_headers(
             }
         })
         .expect("object URL has host");
-    let checksum_header = checksum_header.to_ascii_lowercase();
-
-    let mut canonical_headers = [
-        ("host".to_string(), host.clone()),
-        ("x-amz-content-sha256".to_string(), payload_hash.clone()),
-        ("x-amz-date".to_string(), amz_date.clone()),
-        (checksum_header.clone(), checksum_values.join(",")),
-    ];
-    canonical_headers.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut canonical_headers = std::collections::BTreeMap::from([
+        ("host", host),
+        ("x-amz-content-sha256", payload_hash.clone()),
+        ("x-amz-date", amz_date.clone()),
+    ]);
+    for &(name, value) in headers {
+        canonical_headers
+            .entry(name)
+            .and_modify(|values| {
+                values.push(',');
+                values.push_str(value);
+            })
+            .or_insert_with(|| value.to_owned());
+    }
     let signed_headers = canonical_headers
-        .iter()
-        .map(|(name, _)| name.as_str())
+        .keys()
+        .copied()
         .collect::<Vec<_>>()
         .join(";");
     let canonical_headers_text = canonical_headers
@@ -475,8 +493,8 @@ async fn raw_put_object_with_duplicate_signed_checksum_headers(
         .header("Authorization", &authorization)
         .header("x-amz-date", &amz_date)
         .header("x-amz-content-sha256", &payload_hash);
-    for checksum_value in checksum_values {
-        request = request.header(&checksum_header, *checksum_value);
+    for &(name, value) in headers {
+        request = request.header(name, value);
     }
     let mut response = request.send(body).expect("transport error");
     let status = response.status().as_u16();
@@ -4154,5 +4172,182 @@ fn test_checksum_mode_object_response_shape() {
             .await
             .expect("delete shape fixture");
         s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;
+    });
+}
+
+#[test]
+fn test_put_checksum_declaration_and_digest_precedence() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let md5 = ("content-md5", "bad");
+        let mismatch = ("content-md5", "EjRWeJCrze8SNFZ4kKvN7w==");
+        let crc = ("x-amz-checksum-crc32", "bad");
+        let sha = ("x-amz-checksum-sha256", "bad");
+        let sdk = ("x-amz-sdk-checksum-algorithm", "SHA256");
+        let trailer = ("x-amz-trailer", "x-amz-checksum-crc32");
+        let wrong = ("x-amz-checksum-crc32", "AAAAAA==");
+        let lock = ("x-amz-object-lock-mode", "GOVERNANCE");
+        let until = (
+            "x-amz-object-lock-retain-until-date",
+            "2099-01-01T00:00:00Z",
+        );
+        let malformed_md5 = "<Code>InvalidDigest</Code><Message>The Content-MD5 you specified was invalid.</Message><Content-MD5>bad</Content-MD5>";
+        let malformed_crc = "<Code>InvalidRequest</Code><Message>Value for x-amz-checksum-crc32 header is invalid.</Message>";
+        let missing_lock = "<Code>InvalidRequest</Code><Message>Bucket is missing ObjectLockConfiguration</Message>";
+        for (headers, fields) in [
+            (vec![md5, crc, sha], malformed_md5),
+            (vec![md5, sdk], malformed_md5),
+            (vec![mismatch, crc], malformed_crc),
+            (vec![crc, sdk], malformed_crc),
+            (
+                vec![crc, sha],
+                "<Code>InvalidRequest</Code><Message>Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.</Message>",
+            ),
+            (
+                vec![mismatch, wrong],
+                "<Code>BadDigest</Code><Message>The Content-MD5 you specified did not match what we received.</Message><CalculatedDigest>XUFAKrxLKna5cZ2REBfFkg==</CalculatedDigest><ExpectedDigest>1234567890abcdef1234567890abcdef</ExpectedDigest>",
+            ),
+            (
+                vec![trailer, mismatch],
+                "<Code>MalformedTrailerError</Code><Message>The request contained trailing data that was not well-formed or did not conform to our published schema.</Message>",
+            ),
+            (
+                vec![trailer, wrong],
+                "<Code>InvalidRequest</Code><Message>Expecting a single x-amz-checksum- header</Message>",
+            ),
+            (vec![lock, until, crc], malformed_crc),
+            (vec![lock, until, md5], malformed_md5),
+            (vec![lock, until], missing_lock),
+            (vec![lock, until, wrong], missing_lock),
+        ] {
+            let response = raw_object_with("PUT", &bucket, "precedence", b"hello", &headers);
+            let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>{fields}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>");
+            assert_shape(
+                &format!("PutObject {headers:?}"),
+                &response,
+                &shape().status(400).headers(error_response_headers()).body(xml),
+            );
+        }
+        let response = raw_object_with(
+            "PUT",
+            &bucket,
+            "precedence",
+            b"hello",
+            &[("if-match", "*"), crc, sha],
+        );
+        assert_eq!(response.status, 501);
+        assert_error_code(&response.body, "NotImplemented");
+        assert!(response.body.contains("<Header>If-Match</Header>"));
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_put_checksum_retention_requirement_precedence() {
+    s3_tests::run(async {
+        let bucket = unique_bucket();
+        s3_tests::create_bucket_request(CTX.client(), &bucket)
+            .object_lock_enabled_for_bucket(true)
+            .send_retrying_operation_aborted("create lock bucket")
+            .await
+            .unwrap();
+        for (extra, code, message) in [
+            (
+                None,
+                "InvalidRequest",
+                "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters",
+            ),
+            (
+                Some(("content-md5", "bad")),
+                "InvalidDigest",
+                "The Content-MD5 you specified was invalid.",
+            ),
+            (
+                Some(("x-amz-checksum-crc32", "bad")),
+                "InvalidRequest",
+                "Value for x-amz-checksum-crc32 header is invalid.",
+            ),
+            (
+                Some(("x-amz-sdk-checksum-algorithm", "SHA256")),
+                "InvalidRequest",
+                SDK_CHECKSUM_MISSING_VALUE_MESSAGE,
+            ),
+            (
+                Some(("if-match", "*")),
+                "NotImplemented",
+                "A header you provided implies functionality that is not implemented",
+            ),
+        ] {
+            let mut headers = vec![
+                ("x-amz-object-lock-mode", "GOVERNANCE"),
+                ("x-amz-object-lock-retain-until-date", "2099-01-01T00:00:00Z"),
+            ];
+            headers.extend(extra);
+            let r = raw_object_with("PUT", &bucket, "retention", b"hello", &headers);
+            assert_eq!(r.status, if code == "NotImplemented" { 501 } else { 400 });
+            assert_error_code(&r.body, code);
+            assert_error_message(&r.body, message);
+            assert_auth_error_response_shape(&r.body);
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_put_checksum_duplicate_header_selection() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        for (header, values) in [
+            ("x-amz-sdk-checksum-algorithm", ["CRC32", "SHA256"]),
+            (
+                "x-amz-trailer",
+                ["x-amz-checksum-crc32", "x-amz-checksum-sha256"],
+            ),
+        ] {
+            let response = raw_put_object_with_duplicate_signed_checksum_headers(
+                &bucket, "repeated", b"hello", header, &values,
+            )
+            .await;
+            assert_eq!(response.status, 400);
+            assert_error_code(&response.body, "InvalidArgument");
+            assert_error_message(&response.body, "Only one value may be specified.");
+            assert_error_argument_name(&response.body, header);
+            assert_error_argument_value(&response.body, values[1]);
+            assert_auth_error_response_shape(&response.body);
+        }
+        let md5 = ("content-md5", "bad");
+        let sdk = ("x-amz-sdk-checksum-algorithm", "SHA256");
+        let crc = ("x-amz-checksum-crc32", "NhCmhg==");
+        let sha = ("x-amz-checksum-sha256", "bad");
+        let second = ("x-amz-checksum-sha256", "bad2");
+        let trailer = ("x-amz-trailer", "x-amz-checksum-crc32");
+        let invalid_md5 = "<Code>InvalidDigest</Code><Message>The Content-MD5 you specified was invalid.</Message><Content-MD5>bad</Content-MD5>";
+        let duplicate_sha = "<Code>InvalidArgument</Code><Message>Only one value may be specified.</Message><ArgumentName>x-amz-checksum-sha256</ArgumentName><ArgumentValue>bad2</ArgumentValue>";
+        let duplicate_trailer = "<Code>InvalidArgument</Code><Message>Only one value may be specified.</Message><ArgumentName>x-amz-trailer</ArgumentName><ArgumentValue>x-amz-checksum-crc32</ArgumentValue>";
+        for (headers, fields) in [
+            (vec![crc, sha, second], duplicate_sha),
+            (vec![sha, second, crc], duplicate_sha),
+            (vec![sdk, sdk, sha, second], duplicate_sha),
+            (vec![md5, sdk, sdk], invalid_md5),
+            (vec![md5, sha, second], invalid_md5),
+            (vec![md5, trailer, sha, second], duplicate_sha),
+            (vec![md5, trailer, trailer], duplicate_trailer),
+            (vec![sdk, sdk, trailer, trailer], duplicate_trailer),
+            (vec![sdk, sdk, sha], "<Code>InvalidRequest</Code><Message>Value for x-amz-checksum-sha256 header is invalid.</Message>"),
+        ] {
+            let response = raw_put_with_signed_headers(&bucket, "repeated", b"hello", &headers);
+            let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>{fields}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>");
+            assert_shape(&format!("PutObject {headers:?}"), &response, &shape().status(400).headers(error_response_headers()).body(xml));
+        }
+        let response = raw_put_object_with_duplicate_signed_checksum_headers(
+            &bucket,
+            "repeated",
+            b"hello",
+            "content-md5",
+            &["XUFAKrxLKna5cZ2REBfFkg==", "bad"],
+        )
+        .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        cleanup(&bucket, &["repeated"]).await;
     });
 }

@@ -14,6 +14,12 @@ pub struct ChecksumClaim {
     expected: RawChecksum,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidChecksum {
+    Encoding,
+    Length { actual: usize, expected: usize },
+}
+
 impl ChecksumClaim {
     pub(crate) fn from_raw(expected: RawChecksum) -> Self {
         Self { expected }
@@ -21,23 +27,28 @@ impl ChecksumClaim {
 
     /// Parse a base64-encoded checksum value, validating format and length.
     pub fn from_base64(algorithm: ChecksumAlgorithm, b64: &str) -> Result<Self, ServerError> {
-        use base64::Engine;
+        Self::decode(algorithm, b64).map_err(|error| ServerError::InvalidRequest {
+            reason: match error {
+                InvalidChecksum::Encoding => "invalid base64 in checksum value".to_string(),
+                InvalidChecksum::Length { actual, expected } => format!(
+                    "checksum length {actual} does not match {} (expected {expected})",
+                    algorithm.as_str(),
+                ),
+            },
+        })
+    }
 
+    pub fn decode(algorithm: ChecksumAlgorithm, b64: &str) -> Result<Self, InvalidChecksum> {
+        use base64::Engine;
         let mut bytes = [0u8; checksum::ChecksumBytes::MAX_LEN];
         let decoded_len = base64::engine::general_purpose::STANDARD
             .decode_slice(b64, &mut bytes)
-            .map_err(|_| ServerError::InvalidRequest {
-                reason: "invalid base64 in checksum value".to_string(),
-            })?;
-        let expected_len = algorithm.expected_byte_length();
-        if decoded_len != expected_len {
-            return Err(ServerError::InvalidRequest {
-                reason: format!(
-                    "checksum length {} does not match {} (expected {})",
-                    decoded_len,
-                    algorithm.as_str(),
-                    expected_len,
-                ),
+            .map_err(|_| InvalidChecksum::Encoding)?;
+        let expected = algorithm.expected_byte_length();
+        if decoded_len != expected {
+            return Err(InvalidChecksum::Length {
+                actual: decoded_len,
+                expected,
             });
         }
         Ok(Self::from_raw(

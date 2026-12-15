@@ -31,6 +31,7 @@ enum Identity {
     GetEncryptionHeader,
     GetVersionId,
     PutValidation(PutValidationError),
+    PutChecksum(put::checksums::ChecksumIdentity),
     CredentialRegion,
     BucketRegion,
     Auth(AuthIdentity),
@@ -74,10 +75,8 @@ source_identities! {
     AclNotSupported => ServerError::AccessControlListNotSupported,
     BucketNotFound => ServerError::BucketNotFound { .. },
     InvalidRequest => ServerError::InvalidRequest { .. },
-    InvalidRequestHostId => ServerError::InvalidRequestHostId { .. },
     InvalidArgument => ServerError::InvalidArgument { .. },
     InvalidArgumentValue => ServerError::InvalidArgumentValue { .. },
-    DuplicateChecksumHeader => ServerError::DuplicateChecksumHeader { .. },
     InvalidRedirectLocation => ServerError::InvalidRedirectLocation { .. },
     InvalidTag => ServerError::InvalidTag { .. },
     InvalidTaggingHeader => ServerError::InvalidTaggingHeader { .. },
@@ -90,9 +89,6 @@ source_identities! {
     MetadataTooLargeDetailed => ServerError::MetadataTooLargeDetailed { .. },
     RequestHeaderSectionTooLarge => ServerError::RequestHeaderSectionTooLarge,
     MissingContentLength => ServerError::MissingContentLength,
-    BadDigest => ServerError::BadDigest,
-    ContentMd5Mismatch => ServerError::ContentMd5Mismatch,
-    ChecksumDigestMismatch => ServerError::ChecksumDigestMismatch { .. },
     InvalidDigest => ServerError::InvalidDigest,
     ContentSha256Mismatch => ServerError::XAmzContentSHA256Mismatch { .. },
     NotImplemented => ServerError::NotImplemented { .. },
@@ -503,6 +499,20 @@ fn invariant(
         source.s3_error_code()
     );
     Identity::InvariantInternal
+}
+
+pub(super) fn put_checksum_failed(rejection: &ChecksumRejection) -> DispatchedResponse {
+    finish_selected(
+        rejection.authority(),
+        Arc::clone(rejection.source()),
+        (
+            Identity::PutChecksum(rejection.identity()),
+            S3Response::put_checksum_error(rejection),
+        ),
+        policy_for(rejection.ids()),
+        None,
+        None,
+    )
 }
 
 pub(super) fn put_validation_failed(rejection: &PutRejection) -> DispatchedResponse {

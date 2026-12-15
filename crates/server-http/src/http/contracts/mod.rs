@@ -24,7 +24,10 @@ pub(super) use put::{PutRejection, PutValidationError};
 #[cfg(test)]
 #[path = "tests/permissions.rs"]
 mod permission_tests;
-mod streaming;
+pub use put::checksums::VerifiedBody;
+pub(super) use put::checksums::{
+    ChecksumRejection, DigestFields, PreparedStream, Stream, StreamingBody,
+};
 #[cfg(test)]
 pub(super) mod testing;
 pub use mapped::DispatchedResponse;
@@ -139,6 +142,7 @@ pub(super) struct Failure(FailureKind);
 enum FailureKind {
     Shared(Authority, Arc<ServerError>),
     Put(PutRejection),
+    Checksum(ChecksumRejection),
 }
 
 // This conversion is local to the validation/execution dispatcher below, not
@@ -335,25 +339,9 @@ impl Contract {
             // Retention updates and protected deletes are separate operations;
             // neither ordinary PUT nor GET produces this specialized denial.
             E::ObjectLockProtectedAccessDenied => false,
-            // Only buffered authentication verifies the complete payload;
-            // streaming PUT verifies it incrementally at RequestBody.
+            // PUT owns payload hash mismatches in both body modes.
             E::XAmzContentSHA256Mismatch { .. } => {
-                (stage == Stage::Authentication
-                    && !matches!(
-                        self.profile,
-                        Profile::Put {
-                            body: BodyMode::Streaming,
-                            ..
-                        }
-                    ))
-                    || (stage == Stage::RequestBody
-                        && matches!(
-                            self.profile,
-                            Profile::Put {
-                                body: BodyMode::Streaming,
-                                ..
-                            }
-                        ))
+                stage == Stage::Authentication && matches!(self.profile, Profile::Get { .. })
             }
             E::InvalidRequest { .. } => matches!(
                 stage,
@@ -377,9 +365,7 @@ impl Contract {
             E::MissingContentLength | E::UnsupportedStreamingToken { .. } => {
                 stage == Stage::Validation
             }
-            E::InvalidRequestHostId { .. }
-            | E::DuplicateChecksumHeader { .. }
-            | E::InvalidRedirectLocation { .. }
+            E::InvalidRedirectLocation { .. }
             | E::InvalidTag { .. }
             | E::InvalidTaggingHeader { .. }
             | E::MetadataTooLargeDetailed { .. }
@@ -390,22 +376,6 @@ impl Contract {
             // validation has its own typed unsupported-feature outcomes.
             E::NotImplemented { .. } => {
                 matches!(self.profile, Profile::Put { .. }) && stage == Stage::Execution
-            }
-            E::ContentMd5Mismatch | E::ChecksumDigestMismatch { .. } => {
-                matches!(
-                    self.profile,
-                    Profile::Put {
-                        body: BodyMode::Buffered,
-                        ..
-                    }
-                ) && stage == Stage::Validation
-                    || matches!(
-                        self.profile,
-                        Profile::Put {
-                            body: BodyMode::Streaming,
-                            ..
-                        }
-                    ) && stage == Stage::RequestBody
             }
             E::ObjectTooLarge { .. } => {
                 matches!(
@@ -458,6 +428,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(_, error) => error,
             FailureKind::Put(rejection) => rejection.source(),
+            FailureKind::Checksum(rejection) => rejection.source(),
         }
     }
 
@@ -466,6 +437,7 @@ impl Failure {
         let source = match self.0 {
             FailureKind::Shared(_, source) => source,
             FailureKind::Put(rejection) => rejection.into_source(),
+            FailureKind::Checksum(rejection) => rejection.into_source(),
         };
         Arc::try_unwrap(source).expect("unrendered failure has a unique source")
     }
@@ -474,6 +446,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(authority, error) => mapped::render(authority, Arc::clone(error)),
             FailureKind::Put(rejection) => mapped::put_validation_failed(rejection),
+            FailureKind::Checksum(rejection) => mapped::put_checksum_failed(rejection),
         }
     }
 }
@@ -699,8 +672,8 @@ pub(super) use buffered::handle as handle_buffered;
 
 pub(super) fn execute_put(
     ctx: &super::StreamingPutContext,
-    action: impl FnOnce(&super::StreamingPutContext) -> Result<S3Response, ServerError>,
+    action: impl FnOnce() -> Result<S3Response, ServerError>,
 ) -> Result<DispatchedResponse, Failure> {
-    execute(ctx, || action(ctx))
+    execute(ctx, action)
         .map(|response| DispatchedResponse::success(response, Arc::clone(&ctx.contract)))
 }

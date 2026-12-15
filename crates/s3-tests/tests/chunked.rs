@@ -3821,3 +3821,180 @@ fn test_signed_chunked_bad_trailer_signature() {
         cleanup(&bucket, &[]).await;
     });
 }
+
+fn send_unsigned_trailer_put(path: &str, headers: &[(&str, &str)], line: &str) -> (u16, String) {
+    let data = b"hello";
+    let token = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+    let sign = sign_streaming_request("PUT", path, token, data.len(), headers);
+    let wire = if line.is_empty() {
+        build_unsigned_chunked_body(data)
+    } else {
+        build_unsigned_chunked_body_with_trailer(data, line)
+    };
+    let url = format!("{}{}", CTX.endpoint(), path);
+    let mut builder = agent()
+        .put(&url)
+        .header("Authorization", &sign.authorization)
+        .header("x-amz-date", &sign.amz_date)
+        .header("x-amz-content-sha256", token)
+        .header("content-encoding", "aws-chunked")
+        .header("x-amz-decoded-content-length", data.len().to_string())
+        .header("content-length", wire.len().to_string());
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let mut r = builder.send(&wire[..]).unwrap();
+    (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+}
+
+#[test]
+fn test_put_checksum_trailer_precedence() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let path = format!("/{bucket}/checksum-case");
+        let md = ("content-md5", "bad");
+        let wrong = ("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==");
+        let crc = ("x-amz-checksum-crc32", "bad");
+        let sdk = ("x-amz-sdk-checksum-algorithm", "SHA256");
+        let tr = ("x-amz-trailer", "x-amz-checksum-crc32");
+        let two = (
+            "x-amz-trailer",
+            "x-amz-checksum-crc32,x-amz-checksum-sha256",
+        );
+        let invalid = "<Code>InvalidRequest</Code><Message>Value for x-amz-checksum-crc32 header is invalid.</Message>";
+        let malformed = "<Code>MalformedTrailerError</Code><Message>The request contained trailing data that was not well-formed or did not conform to our published schema.</Message>";
+        for (headers, line, fields) in [
+            (vec![tr, wrong], "", malformed),
+            (
+                vec![tr, md],
+                "",
+                "<Code>InvalidDigest</Code><Message>The Content-MD5 you specified was invalid.</Message><Content-MD5>bad</Content-MD5>",
+            ),
+            (
+                vec![tr, wrong],
+                "x-amz-checksum-crc32:bad",
+                "<Code>InvalidRequest</Code><Message>Value for x-amz-checksum-crc32 trailing header is invalid.</Message>",
+            ),
+            (vec![tr, crc, md], "", invalid),
+            (vec![tr, crc, sdk], "", invalid),
+            (
+                vec![tr, sdk],
+                "",
+                "<Code>InvalidRequest</Code><Message>Value for x-amz-sdk-checksum-algorithm header is invalid.</Message>",
+            ),
+            (
+                vec![tr, ("x-amz-checksum-crc32", "AAAAAA=="), md],
+                "",
+                "<Code>InvalidRequest</Code><Message>Expecting a single x-amz-checksum- header</Message>",
+            ),
+            (
+                vec![two, md],
+                "",
+                "<Code>InvalidRequest</Code><Message>Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.</Message>",
+            ),
+            (
+                vec![("x-amz-trailer", "x-amz-checksum-unknown")],
+                "x-amz-checksum-unknown:bad",
+                "<Code>InvalidRequest</Code><Message>The value specified in the x-amz-trailer header is not supported</Message>",
+            ),
+            (
+                vec![tr],
+                "x-amz-checksum-crc32:NhCmhg==\r\nx-amz-checksum-crc32:AAAAAA==",
+                "<Code>BadDigest</Code><Message>The CRC32 you specified did not match the calculated checksum.</Message>",
+            ),
+        ] {
+            let (status, body) = send_unsigned_trailer_put(&path, &headers, line);
+            assert_eq!(status, 400);
+            assert_error_body(&body, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>{fields}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"));
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_put_checksum_trailer_list_and_publication() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let crc = "x-amz-checksum-crc32:NhCmhg==";
+        let unsupported = "The value specified in the x-amz-trailer header is not supported";
+        let multiple =
+            "Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.";
+        let path = format!("/{bucket}/rejected");
+        for (declaration, message) in [
+            (",x-amz-checksum-crc32", unsupported),
+            ("x-amz-checksum-crc32,bogus", unsupported),
+            (
+                "x-amz-checksum-crc32,x-amz-checksum-sha256,bogus",
+                unsupported,
+            ),
+            ("x-amz-checksum-crc32,,x-amz-checksum-sha256", unsupported),
+            ("x-amz-checksum-crc32,x-amz-checksum-crc32", multiple),
+            ("x-amz-checksum-crc32, x-amz-checksum-sha256", multiple),
+        ] {
+            let (status, body) =
+                send_unsigned_trailer_put(&path, &[("x-amz-trailer", declaration)], crc);
+            assert_eq!(status, 400, "{declaration}: {body}");
+            assert_error_body(
+                &body,
+                expected_error::with_host_id("InvalidRequest", message),
+            );
+        }
+        let (status, body) = send_unsigned_trailer_put(
+            &path,
+            &[("x-amz-trailer", "x-amz-checksum-crc32,")],
+            "x-amz-checksum-crc32:AAAAAA==",
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_error_body(
+            &body,
+            expected_error::with_host_id(
+                "BadDigest",
+                "The CRC32 you specified did not match the calculated checksum.",
+            ),
+        );
+        for signature in ["bad", &"0".repeat(64)] {
+            let line = format!("{crc}\r\nx-amz-trailer-signature:{signature}");
+            let (status, body) = send_unsigned_trailer_put(
+                &path,
+                &[("x-amz-trailer", "x-amz-checksum-crc32")],
+                &line,
+            );
+            assert_eq!(status, 400, "{body}");
+            assert_error_body(&body, expected_error::with_host_id("MalformedTrailerError", "The request contained trailing data that was not well-formed or did not conform to our published schema."));
+            let get = CTX
+                .client()
+                .get_object()
+                .bucket(&bucket)
+                .key("rejected")
+                .send()
+                .await;
+            assert_eq!(s3_tests::err_status(&get), 404);
+        }
+        let mut keys = Vec::new();
+        for (key, declaration, line) in [
+            ("empty", "", ""),
+            ("comma", ",", ""),
+            ("trailing", "x-amz-checksum-crc32,", crc),
+            ("trailing-two", "x-amz-checksum-crc32,,", crc),
+        ] {
+            let path = format!("/{bucket}/{key}");
+            let (status, body) =
+                send_unsigned_trailer_put(&path, &[("x-amz-trailer", declaration)], line);
+            assert_eq!(status, 200, "{declaration}: {body}");
+            let get = CTX
+                .client()
+                .get_object()
+                .bucket(&bucket)
+                .key(key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                get.body.collect().await.unwrap().into_bytes().as_ref(),
+                b"hello"
+            );
+            keys.push(key);
+        }
+        cleanup(&bucket, &keys).await;
+    });
+}
