@@ -717,7 +717,7 @@ impl ReadRuntime {
         expected_bucket_incarnation_generation: u64,
         now_millis: u64,
     ) -> Result<u64, ServerError> {
-        let current_unix_seconds = Coordinator::current_unix_seconds()?;
+        let current_unix_millis = Coordinator::current_unix_millis()?;
         let reclaimed_generation_ids = self
             .storage_node()
             .delete_noncurrent_live_versions_if_due(
@@ -747,7 +747,7 @@ impl ReadRuntime {
                                 record.object_lock,
                                 false,
                                 false,
-                                current_unix_seconds,
+                                current_unix_millis,
                             )
                             .is_ok()
                         })

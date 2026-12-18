@@ -40,15 +40,13 @@ impl<T> Ready<T> {
 
 impl Ready<PooledSegmentBuffer> {
     pub(super) fn commit(self, frontend: &HttpFrontend) -> Result<DispatchedResponse, Failure> {
-        let ctx = Arc::clone(&self.stream().ctx);
-        contracts::execute_put(&ctx, || frontend.put_single_segment_object(self))
+        contracts::execute_put(frontend, self, HttpFrontend::put_single_segment_object)
     }
 }
 
 impl Ready<SessionId> {
     pub(super) fn commit(self, frontend: &HttpFrontend) -> Result<DispatchedResponse, Failure> {
-        let ctx = Arc::clone(&self.stream().ctx);
-        contracts::execute_put(&ctx, || frontend.finalize_streaming_put(self))
+        contracts::execute_put(frontend, self, HttpFrontend::finalize_streaming_put)
     }
 }
 

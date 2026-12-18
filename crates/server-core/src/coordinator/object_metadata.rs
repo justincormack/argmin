@@ -216,31 +216,32 @@ impl Coordinator {
         era * 146_097 + doe - 719_468
     }
 
-    pub(super) fn current_unix_seconds() -> Result<u64, ServerError> {
-        if let Some(now_millis) = storage::clock::override_time_millis() {
-            return Ok(now_millis / 1000);
+    pub(super) fn current_unix_millis() -> Result<u64, ServerError> {
+        if let Some(now) = storage::clock::override_time_millis() {
+            return Ok(now);
         }
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .map_err(|_| ServerError::InternalError {
-                reason: "system clock is before the Unix epoch".to_string(),
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+            .ok_or_else(|| ServerError::InternalError {
+                reason: "system clock is outside the supported Unix time range".to_string(),
             })
     }
 
     fn default_retention_deadline(
         default_retention: ObjectLockDefaultRetention,
-        created_at_unix_seconds: u64,
+        created_at_unix_millis: u64,
     ) -> Result<u64, ServerError> {
         match default_retention.period {
-            RetentionPeriod::Days(days) => created_at_unix_seconds
-                .checked_add(u64::from(days.get()) * 86_400)
+            RetentionPeriod::Days(days) => created_at_unix_millis
+                .checked_add(u64::from(days.get()) * 86_400_000)
                 .ok_or_else(|| ServerError::InternalError {
                     reason: "default Object Lock retention overflowed".to_string(),
                 }),
             RetentionPeriod::Years(years) => {
-                let days = created_at_unix_seconds / 86_400;
-                let seconds_of_day = created_at_unix_seconds % 86_400;
+                let days = created_at_unix_millis / 86_400_000;
+                let millis_of_day = created_at_unix_millis % 86_400_000;
                 let (year, month, day) = Self::days_to_date(days as i64);
                 let target_year = year.checked_add(i64::from(years.get())).ok_or_else(|| {
                     ServerError::InternalError {
@@ -260,8 +261,8 @@ impl Coordinator {
                         reason: "default Object Lock retention underflowed".to_string(),
                     })?;
                 target_days
-                    .checked_mul(86_400)
-                    .and_then(|seconds| seconds.checked_add(seconds_of_day))
+                    .checked_mul(86_400_000)
+                    .and_then(|millis| millis.checked_add(millis_of_day))
                     .ok_or_else(|| ServerError::InternalError {
                         reason: "default Object Lock retention overflowed".to_string(),
                     })
@@ -277,10 +278,10 @@ impl Coordinator {
             return Err(ServerError::WriteObjectLockNotConfigured);
         }
         if let Some(retention) = requested.retention {
-            if retention.retain_until_unix_seconds <= Self::current_unix_seconds()? {
-                return Err(ServerError::InvalidArgument {
-                    reason: "The retain until date must be in the future!".to_string(),
-                });
+            if retention.retain_until_unix_millis() <= Self::current_unix_millis()? {
+                return Err(ServerError::WriteObjectLockHeader(
+                    crate::error::WriteObjectLockError::PastDate,
+                ));
             }
         }
         Ok(())
@@ -298,13 +299,17 @@ impl Coordinator {
         let mut resolved = requested;
         if resolved.retention.is_none() {
             if let Some(default_retention) = bucket.object_lock.default_retention {
-                resolved.retention = Some(ObjectRetention {
-                    mode: default_retention.mode,
-                    retain_until_unix_seconds: Self::default_retention_deadline(
-                        default_retention,
-                        Self::current_unix_seconds()?,
-                    )?,
-                });
+                let deadline = Self::default_retention_deadline(
+                    default_retention,
+                    Self::current_unix_millis()?,
+                )?;
+                resolved.retention = Some(
+                    ObjectRetention::new(default_retention.mode, deadline).ok_or_else(|| {
+                        ServerError::InternalError {
+                            reason: "default Object Lock deadline is out of range".to_owned(),
+                        }
+                    })?,
+                );
             }
         }
         Ok(resolved)
@@ -323,7 +328,7 @@ impl Coordinator {
         match current.mode {
             ObjectLockMode::Governance => {
                 let shortens =
-                    requested.retain_until_unix_seconds < current.retain_until_unix_seconds;
+                    requested.retain_until_unix_millis() < current.retain_until_unix_millis();
                 let changes_mode = requested.mode != current.mode;
                 if shortens || changes_mode {
                     if bypass_governance_requested {
@@ -343,7 +348,7 @@ impl Coordinator {
                 if requested.mode != ObjectLockMode::Compliance {
                     return Err(ServerError::ObjectLockProtectedAccessDenied);
                 }
-                if requested.retain_until_unix_seconds < current.retain_until_unix_seconds {
+                if requested.retain_until_unix_millis() < current.retain_until_unix_millis() {
                     return Err(ServerError::ObjectLockProtectedAccessDenied);
                 }
                 Ok(())
@@ -355,7 +360,7 @@ impl Coordinator {
         object_lock: ObjectLockState,
         bypass_governance_requested: bool,
         can_bypass_governance: bool,
-        now_unix_seconds: u64,
+        now_unix_millis: u64,
     ) -> Result<(), ServerError> {
         if object_lock.legal_hold == StoredLegalHoldStatus::On {
             return Err(ServerError::ObjectLockProtectedAccessDenied);
@@ -364,7 +369,7 @@ impl Coordinator {
         let Some(retention) = object_lock.retention else {
             return Ok(());
         };
-        if retention.retain_until_unix_seconds <= now_unix_seconds {
+        if retention.retain_until_unix_millis() <= now_unix_millis {
             return Ok(());
         }
 

@@ -528,7 +528,10 @@ impl Coordinator {
             });
         }
         Self::ensure_put_object_write_acl_supported(bucket_info, &req.acl)?;
-        Self::validate_requested_object_lock_state(bucket_info, req.object_lock)?;
+        let object_lock = req
+            .object_lock
+            .map_err(ServerError::WriteObjectLockHeader)?;
+        object_lock.for_bucket(bucket_info)?;
         Ok(AuthorizedPutObjectWrite {
             conditional_execution: req.object.conditional_execution.clone(),
             bucket: req.object.bucket.name_typed().clone(),
@@ -536,7 +539,7 @@ impl Coordinator {
             requester: req.object.requester().clone(),
             expected_bucket_owner: req.object.expected_bucket_owner().map(str::to_string),
             acl: AuthorizedPutObjectWriteAcl::from_parsed(&req.acl),
-            requested_object_lock: req.object_lock,
+            requested_object_lock: object_lock,
             tags: req.tags.cloned(),
             write_encryption,
         })

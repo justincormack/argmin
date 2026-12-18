@@ -5331,3 +5331,486 @@ fn test_object_lock_write_ack_shapes() {
         s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;
     });
 }
+
+fn lock_error_document(code: &str, message: &str, fields: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message>\
+         {fields}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+    )
+}
+
+#[test]
+fn test_object_lock_put_header_shapes_and_precedence() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let mode = ("x-amz-object-lock-mode", "GOVERNANCE");
+        let future = lock_date_header(&governance_retain_until());
+        let date = ("x-amz-object-lock-retain-until-date", future.as_str());
+        let hold = ("x-amz-object-lock-legal-hold", "OFF");
+        let bad_mode = (mode.0, "bad\"&<>");
+        let bad_date = (date.0, "invalid");
+        let bad_hold = (hold.0, "off");
+        let past = (date.0, "2001-01-01T00:00:00.000Z");
+        let paired =
+            "x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied";
+        let format_error = "The retain until date must be provided in ISO 8601 format";
+        let expired = "The retain until date must be in the future!";
+        let argument = |message: &str, name: &str, escaped: Option<&str>| {
+            let mut fields = format!("<ArgumentName>{name}</ArgumentName>");
+            if let Some(value) = escaped {
+                fields.push_str(&format!("<ArgumentValue>{value}</ArgumentValue>"));
+            }
+            lock_error_document("InvalidArgument", message, &fields)
+        };
+        let no_config = lock_error_document(
+            "InvalidRequest",
+            "Bucket is missing ObjectLockConfiguration",
+            "",
+        );
+        let tag_format = "The header 'x-amz-tagging' shall be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates.";
+        let mut cases = vec![
+            (vec![mode], argument(paired, date.0, None)),
+            (vec![date], argument(paired, mode.0, None)),
+            (vec![bad_mode, bad_hold], argument(paired, date.0, None)),
+            (vec![bad_date, bad_hold], argument(paired, mode.0, None)),
+            (
+                vec![bad_mode, date],
+                argument("Unknown wormMode directive.", mode.0, Some("bad\"&amp;&lt;&gt;")),
+            ),
+            (vec![bad_mode, bad_date], argument(format_error, date.0, Some("invalid"))),
+            (vec![bad_mode, past], argument(expired, date.0, Some(past.1))),
+            (
+                vec![bad_mode, bad_date, bad_hold],
+                argument("Legal Hold must be either of 'ON' or 'OFF'", hold.0, Some("off")),
+            ),
+            (
+                vec![hold, bad_hold, mode],
+                argument("Multiple WORM legal hold values are not allowed", hold.0, Some("off")),
+            ),
+            (
+                vec![hold, bad_hold, mode, mode],
+                argument("Multiple WORM retention modes are not allowed", mode.0, Some("GOVERNANCE")),
+            ),
+            (
+                vec![mode, bad_mode, date, bad_date],
+                argument("Multiple WORM retention dates are not allowed", date.0, Some("invalid")),
+            ),
+            (vec![mode, date], no_config.clone()),
+            (vec![hold], no_config.clone()),
+            (
+                vec![mode, mode, ("content-md5", "bad")],
+                lock_error_document("InvalidDigest", "The Content-MD5 you specified was invalid.", "<Content-MD5>bad</Content-MD5>"),
+            ),
+            (
+                vec![mode, mode, ("x-amz-checksum-crc32", "bad")],
+                lock_error_document("InvalidRequest", "Value for x-amz-checksum-crc32 header is invalid.", ""),
+            ),
+            (
+                vec![mode, mode, ("x-amz-server-side-encryption", "bad")],
+                argument("The encryption method specified is not supported", "x-amz-server-side-encryption", Some("bad")),
+            ),
+            (vec![mode, ("x-amz-acl", "bad")], argument("", "x-amz-acl", Some("bad"))),
+            (
+                vec![mode, ("x-amz-acl", "public-read")],
+                lock_error_document("AccessControlListNotSupported", "The bucket does not allow ACLs", ""),
+            ),
+            (
+                vec![mode, ("x-amz-website-redirect-location", "bogus")],
+                lock_error_document("InvalidRedirectLocation", "The website redirect location must have a prefix of 'http://' or 'https://' or '/'.", ""),
+            ),
+            (
+                vec![mode, ("x-amz-tagging", "=bad")],
+                argument(tag_format, "x-amz-tagging", Some("=bad")),
+            ),
+            (
+                vec![mode, ("x-amz-tagging", "a=1&a=2")],
+                argument(tag_format, "x-amz-tagging", Some("a=1&amp;a=2")),
+            ),
+        ];
+        for (raw, escaped) in [
+            ("a=1&a=\"", "a=1&amp;a=\""),
+            ("a=%FF&a=1", "a=%FF&amp;a=1"),
+            ("a=1&a=%FF", "a=1&amp;a=%FF"),
+            ("a=%FF&=1", "a=%FF&amp;=1"),
+            ("a=%FF&%61=1", "a=%FF&amp;%61=1"),
+            ("a=%FF&b=1&b=2", "a=%FF&amp;b=1&amp;b=2"),
+            ("a=%FF&b=%", "a=%FF&amp;b=%"),
+            ("%FF=1&%FE=2", "%FF=1&amp;%FE=2"),
+            ("a=1&a=%23", "a=1&amp;a=%23"),
+            ("a=%23&a=1", "a=%23&amp;a=1"),
+            ("a=1&a=2&b=%23", "a=1&amp;a=2&amp;b=%23"),
+            ("a=%23&=1", "a=%23&amp;=1"),
+            ("a=1&%61=%23", "a=1&amp;%61=%23"),
+        ] {
+            cases.push((
+                vec![mode, ("x-amz-tagging", raw)],
+                argument(tag_format, "x-amz-tagging", Some(escaped)),
+            ));
+        }
+        for raw in ["a=%FF", "a=%FF&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&k=1"] {
+            cases.push((
+                vec![("x-amz-tagging", raw)],
+                lock_error_document(
+                    "InvalidTag",
+                    "The TagValue you have provided is invalid",
+                    "<TagKey>a</TagKey><TagValue>�</TagValue>",
+                ),
+            ));
+        }
+        cases.push((
+            vec![("x-amz-tagging", "%FF=1")],
+            lock_error_document(
+                "InvalidTag",
+                "The TagKey you have provided is invalid",
+                "<TagKey>�</TagKey>",
+            ),
+        ));
+        let acl = ("x-amz-acl", "bad");
+        let encryption = ("x-amz-server-side-encryption", "bad");
+        for headers in [vec![acl, encryption], vec![mode, acl, encryption]] {
+            cases.push((headers, argument("", acl.0, Some(acl.1))));
+        }
+        for value in [
+            "",
+            "+2099-01-01T00:00:00Z",
+            "-0000-01-01T00:00:00Z",
+            "2030-02-30T00:00:00Z",
+            "2030-1-1T0:0:0Z",
+            "2030-01-01T00:00:00",
+            "2030-01-01T00:00:00.1234567890Z",
+            "2030-01-01T00:00:00+19:00",
+        ] {
+            cases.push((
+                vec![mode, (date.0, value)],
+                argument(format_error, date.0, Some(value)),
+            ));
+        }
+        for value in [
+            "-0001-01-01T00:00:00Z",
+            "1969-01-01T00:00:00Z",
+            "1970-01-01T00:00:00Z",
+        ] {
+            cases.push((
+                vec![mode, (date.0, value)],
+                argument(expired, date.0, Some(value)),
+            ));
+        }
+        for value in [
+            "+02099-01-01T00:00:00Z",
+            "2099-01-01T00:00:00+01:00",
+            "2099-01-01t00:00:00.123456z",
+        ] {
+            cases.push((vec![mode, (date.0, value)], no_config.clone()));
+        }
+        let put = |headers: &[(&str, &str)]| {
+            s3_tests::raw_object_with("PUT", &bucket, "key", b"hello", headers)
+        };
+        let responses: Vec<_> = cases
+            .into_iter()
+            .map(|(headers, xml)| (put(&headers), xml))
+            .collect();
+        let owner = ("x-amz-expected-bucket-owner", CTX.alt_account_id());
+        let denied = [
+            put(&[mode, mode, owner]),
+            put(&[owner, acl]),
+            put(&[owner, mode, acl]),
+            put(&[owner, acl, encryption]),
+            put(&[owner, ("content-md5", "bad")]),
+            put(&[owner, ("if-match", "*")]),
+        ];
+        let head = raw_object("HEAD", &bucket, "key");
+        cleanup_plain_bucket(&bucket, &["key"]).await;
+        for (response, xml) in responses {
+            assert_shape(
+                "PUT Object Lock headers",
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(xml),
+            );
+        }
+        for response in denied {
+            assert_shape(
+                "PUT owner mismatch before header validation",
+                &response,
+                &shape()
+                    .status(403)
+                    .headers(error_response_headers())
+                    .body(lock_error_document("AccessDenied", "Access Denied", "")),
+            );
+        }
+        assert_eq!(head.status, 404);
+    });
+}
+
+#[test]
+fn test_object_lock_put_legal_hold_checksum_requirement() {
+    s3_tests::run(async {
+        let bucket = setup_object_lock_bucket().await;
+        let name = "x-amz-object-lock-legal-hold";
+        let put = |headers: &[(&str, &str)]| {
+            s3_tests::raw_object_with("PUT", &bucket, "key", b"hello", headers)
+        };
+        let on = put(&[(name, "ON")]);
+        let off = put(&[(name, "OFF")]);
+        let head = raw_object("HEAD", &bucket, "key");
+        let valid = put(&[(name, "OFF"), ("content-md5", "XUFAKrxLKna5cZ2REBfFkg==")]);
+        let object = raw_object("GET", &bucket, "key");
+        cleanup_object_lock_bucket(&bucket).await;
+        for response in [on, off] {
+            let xml = lock_error_document(
+                "InvalidRequest",
+                "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters",
+                "",
+            );
+            assert_shape(
+                "PUT legal hold without checksum",
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(xml),
+            );
+        }
+        assert_eq!(head.status, 404);
+        assert_eq!(valid.status, 200);
+        assert_eq!(object.status, 200);
+        assert_eq!(object.body, "hello");
+    });
+}
+
+#[test]
+fn test_object_lock_put_default_retention_requires_client_checksum() {
+    s3_tests::run(async {
+        let bucket = setup_object_lock_bucket().await;
+        let put = |key, body: &[u8], headers: &[(&str, &str)]| {
+            s3_tests::raw_object_with("PUT", &bucket, key, body, headers)
+        };
+        let plain = put("plain", b"hello", &[]);
+        put_object_lock_configuration(
+            &bucket,
+            bucket_lock_config_days(ObjectLockRetentionMode::Governance, 1),
+        )
+        .await;
+        let missing = put("key", b"hello", &[]);
+        let empty = put("key", b"", &[]);
+        let head = raw_object("HEAD", &bucket, "key");
+        let valid = put(
+            "key",
+            b"hello",
+            &[("content-md5", "XUFAKrxLKna5cZ2REBfFkg==")],
+        );
+        let retention = raw_object_query("GET", &bucket, "key", "retention=");
+        cleanup_object_lock_bucket(&bucket).await;
+        assert_eq!(plain.status, 200);
+        for response in [missing, empty] {
+            let xml = lock_error_document(
+                "InvalidRequest",
+                "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters",
+                "",
+            );
+            assert_shape(
+                "default retention requires checksum",
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(xml),
+            );
+        }
+        assert_eq!(head.status, 404);
+        assert_eq!(valid.status, 200);
+        assert_eq!(retention.status, 200);
+        assert!(retention.body.contains("<Mode>GOVERNANCE</Mode>"));
+    });
+}
+
+#[test]
+fn test_object_lock_put_fractional_retention_readback() {
+    s3_tests::run(async {
+        let bucket = setup_object_lock_bucket().await;
+        let future = lock_date_header(&governance_retain_until());
+        let mut cases = Vec::new();
+        for (fraction, expected) in [
+            ("001", "001"),
+            ("999", "999"),
+            ("123456789", "123"),
+            ("1", "100"),
+        ] {
+            let date = future.replace('Z', &format!(".{fraction}Z"));
+            let put = s3_tests::raw_object_with(
+                "PUT",
+                &bucket,
+                fraction,
+                b"hello",
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    ("x-amz-object-lock-retain-until-date", &date),
+                    ("content-md5", "XUFAKrxLKna5cZ2REBfFkg=="),
+                ],
+            );
+            let get = raw_object("GET", &bucket, fraction);
+            let head = raw_object("HEAD", &bucket, fraction);
+            let retention = raw_object_query("GET", &bucket, fraction, "retention=");
+            cases.push((
+                put,
+                get,
+                head,
+                retention,
+                future.replace('Z', &format!(".{expected}Z")),
+            ));
+        }
+        cleanup_object_lock_bucket(&bucket).await;
+        for (put, get, head, retention, expected) in cases {
+            assert_eq!(put.status, 200);
+            for response in [get, head] {
+                assert_eq!(response.status, 200);
+                let date = response
+                    .headers
+                    .iter()
+                    .find(|(name, _)| {
+                        name.eq_ignore_ascii_case("x-amz-object-lock-retain-until-date")
+                    })
+                    .unwrap();
+                assert_eq!(date.1, expected);
+            }
+            assert_eq!(retention.status, 200);
+            assert_eq!(retention.body, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>GOVERNANCE</Mode><RetainUntilDate>{expected}</RetainUntilDate></Retention>"));
+        }
+    });
+}
+
+fn put_governance_retention_xml(bucket: &str, key: &str, date: &str) -> s3_tests::RawResponse {
+    let url = format!("{}/{bucket}/{key}?retention=", CTX.endpoint());
+    let body = format!(
+        "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Mode>GOVERNANCE</Mode><RetainUntilDate>{date}</RetainUntilDate></Retention>"
+    );
+    send_signed_request(
+        "PUT",
+        &url,
+        body.as_bytes(),
+        [content_md5_header(body.as_bytes())],
+    )
+}
+
+#[test]
+fn test_object_lock_retention_xml_normalization_readback() {
+    s3_tests::run(async {
+        let bucket = setup_object_lock_bucket().await;
+        let base = now_epoch_secs();
+        let tomorrow = lock_date_header(&DateTime::from_secs(base + 86_400));
+        let following = lock_date_header(&DateTime::from_secs(base + 2 * 86_400));
+        let tomorrow = &tomorrow[..10];
+        let following = &following[..10];
+        let leap = format!("{tomorrow}T23:59:60Z");
+        let header = s3_tests::raw_object_with(
+            "PUT",
+            &bucket,
+            "header",
+            b"hello",
+            &[
+                ("x-amz-object-lock-mode", "GOVERNANCE"),
+                ("x-amz-object-lock-retain-until-date", &leap),
+                ("content-md5", "XUFAKrxLKna5cZ2REBfFkg=="),
+            ],
+        );
+        let header_read = raw_object_query("GET", &bucket, "header", "retention=");
+        put_object_bytes(&bucket, "xml", b"hello").await;
+        let mut cases = vec![(header, header_read, format!("{tomorrow}T23:59:59.000Z"))];
+        // Each update extends the same version, without governance bypass.
+        for (date, expected) in [
+            (
+                format!("{following}T00:00:00+15:00"),
+                format!("{tomorrow}T09:00:00.000Z"),
+            ),
+            (
+                format!("{tomorrow}T12:00:60Z"),
+                format!("{tomorrow}T12:01:00.000Z"),
+            ),
+            (leap, format!("{following}T00:00:00.000Z")),
+            (
+                format!("{tomorrow}T24:00:00.1Z"),
+                format!("{following}T00:00:00.100Z"),
+            ),
+            (
+                format!("{tomorrow}T25:00:00Z"),
+                format!("{following}T01:00:00.000Z"),
+            ),
+        ] {
+            let put = put_governance_retention_xml(&bucket, "xml", &date);
+            let read = raw_object_query("GET", &bucket, "xml", "retention=");
+            cases.push((put, read, expected));
+        }
+        cleanup_object_lock_bucket(&bucket).await;
+        for (put, read, expected) in cases {
+            assert_eq!(put.status, 200, "{expected}: {}", put.body);
+            assert_eq!(read.status, 200, "{expected}: {}", read.body);
+            assert_eq!(read.body, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                <Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>GOVERNANCE</Mode>\
+                <RetainUntilDate>{expected}</RetainUntilDate></Retention>"));
+        }
+    });
+}
+
+#[test]
+fn test_object_lock_put_retention_rejects_extended_years_before_update() {
+    s3_tests::run(async {
+        let bucket = setup_object_lock_bucket().await;
+        let id = put_object_bytes(&bucket, "key", b"data").await;
+        let update = |date: &str| put_governance_retention_xml(&bucket, "key", date);
+        let past = [
+            ("2001-01-01T00:00:00Z", "Sun Dec 31 16:00:00 PST 2000"),
+            ("2001-06-01T00:00:00Z", "Thu May 31 17:00:00 PDT 2001"),
+            ("2001-02-30T00:00:00Z", "Thu Mar 01 16:00:00 PST 2001"),
+            ("2001-13-01T00:00:00Z", "Mon Dec 31 16:00:00 PST 2001"),
+            ("2001-1-1T0:0:0+0130", "Sun Dec 31 14:30:00 PST 2000"),
+            ("2001-01-01T00:00:00+99:99", "Wed Dec 27 11:21:00 PST 2000"),
+            ("2001-01-01T00:00:00Z+08:00", "Sun Dec 31 16:00:00 PST 2000"),
+        ]
+        .map(|(date, expected)| (update(date), expected));
+        let date = lock_date_header(&governance_retain_until()).replace('Z', ".999Z");
+        let initial = update(&date);
+        let before = raw_object_query("GET", &bucket, "key", "retention=");
+        let rejected = [
+            "+300000000-01-01T00:00:00Z",
+            "+292278994-08-17T07:12:55.807Z",
+            "+02099-01-01T00:00:00Z",
+            "0000-01-01T00:00:00Z",
+            "2099-01-01t00:00:00z",
+            "2099-01-01T00:00:00+1:00",
+            "2099-01-01T00:00:00+01:02:03",
+            "2099-01-01T00:00:-1Z",
+        ]
+        .map(update);
+        let after = raw_object_query("GET", &bucket, "key", "retention=");
+        delete_version_with_bypass(&bucket, "key", &id).await;
+        cleanup_object_lock_bucket(&bucket).await;
+
+        for (response, expected) in past {
+            assert_shape("PutObjectRetention expired date", &response, &shape().status(400).headers(error_response_headers()).body(lock_error_document(
+                "InvalidArgument", "The retain until date must be in the future!",
+                &format!("<ArgumentName>RetainUntilDate</ArgumentName><ArgumentValue>{expected}</ArgumentValue>"),
+            )));
+        }
+        assert_eq!(initial.status, 200);
+        assert_eq!(before.status, 200);
+        assert!(before
+            .body
+            .contains(&format!("<RetainUntilDate>{date}</RetainUntilDate>")));
+        for response in rejected {
+            assert_shape(
+                "PutObjectRetention XML date syntax",
+                &response,
+                &shape().status(400).headers(error_response_headers()).body(lock_error_document(
+                    "MalformedXML",
+                    "The XML you provided was not well-formed or did not validate against our published schema",
+                    "",
+                )),
+            );
+        }
+        assert_eq!(after.status, 200);
+        assert_eq!(after.body, before.body);
+    });
+}

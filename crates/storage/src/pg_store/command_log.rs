@@ -833,7 +833,7 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "initiated_object_version_id",
             "initiated_object_generation_or_write_sequence",
             "object_lock_retention_mode",
-            "object_lock_retain_until",
+            "object_lock_retain_until_ms",
             "object_lock_legal_hold",
         ],
         order_columns: &["upload_id"],
@@ -962,7 +962,7 @@ pub(super) const METADATA_DIGEST_TABLES: &[MetadataDigestTable] = &[
             "acl_grants",
             "public_read",
             "object_lock_retention_mode",
-            "object_lock_retain_until",
+            "object_lock_retain_until_ms",
             "object_lock_legal_hold",
             "multipart_completion_upload_id",
             "multipart_completion_fingerprint",
@@ -1046,7 +1046,7 @@ const MULTIPART_UPLOAD_CHECKPOINT_COLUMNS: &[&str] = &[
     "listing_cluster_epoch",
     "listing_log_index",
     "object_lock_retention_mode",
-    "object_lock_retain_until",
+    "object_lock_retain_until_ms",
     "object_lock_legal_hold",
     "checksum_algorithm",
     "checksum_type",
@@ -8049,15 +8049,41 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn checkpoint_v12_reclaim_rows_match_frozen_bytes() {
-        let frozen_text = include_str!("testdata/checkpoint_v12_reclaim_rows.hex");
+    fn seconds_checkpoint_v12_is_rejected() {
+        let reclaim = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v12_reclaim_rows.hex"
+        ));
+        for bytes in [frozen_checkpoint_v12(), reclaim] {
+            assert!(matches!(decode_metadata_command_checkpoint_payload(&bytes),
+            Err(crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataCheckpointEncodingVersion { actual: 12 })));
+        }
+    }
+
+    fn frozen_checkpoint_v13() -> Vec<u8> {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v13_canonical_v15_pg_v20_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 8270);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                60, 217, 105, 251, 217, 49, 234, 101, 80, 169, 123, 79, 233, 91, 64, 120, 51, 123,
+                233, 255, 233, 14, 116, 237, 44, 10, 110, 146, 68, 178, 240, 141
+            ]
+        );
+        bytes
+    }
+
+    #[test]
+    fn checkpoint_v13_reclaim_rows_match_frozen_bytes() {
+        let frozen_text = include_str!("testdata/checkpoint_v13_reclaim_rows.hex");
         let fixture_sha256 = checksum::sha256::digest(frozen_text.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
             fixture_sha256,
-            "f89e058bddc532121993a4b295fe856896b7bfe836cb995484338b1ca8800fe7"
+            "2a3e56460cf6f0173c9b212b2c2166aff71206d4fcc89d0a5380c5151f83da05"
         );
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8202,8 +8228,8 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v12_decodes_and_verifies_independently_of_current_builders() {
-        let bytes = frozen_checkpoint_v12();
+    fn frozen_checkpoint_v13_decodes_and_verifies_independently_of_current_builders() {
+        let bytes = frozen_checkpoint_v13();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         checkpoint.verify().unwrap();
         assert_eq!(checkpoint.cluster_epoch, ClusterEpoch::INITIAL);
@@ -8227,8 +8253,8 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
-    fn frozen_checkpoint_v12_installs_and_reopens_with_exact_materialized_state() {
-        let bytes = frozen_checkpoint_v12();
+    fn frozen_checkpoint_v13_installs_and_reopens_with_exact_materialized_state() {
+        let bytes = frozen_checkpoint_v13();
         let checkpoint = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8412,11 +8438,12 @@ mod canonical_format_baseline_tests {
                 5_623_325_047_351_608_253,
             )
         );
-        assert_eq!(state_digest, 17117687978001285248);
+        assert_ne!(state_digest, 17117687978001285248);
+        assert_eq!(state_digest, 12327551446750222489);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v14_checkpoint_v12_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v15_checkpoint_v13_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8492,8 +8519,8 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 14);
-        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 12);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 15);
+        assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 13);
 
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8510,7 +8537,7 @@ mod canonical_format_baseline_tests {
                   system_metadata_blob, owner_principal, owner_canonical_id, \
                   initiator_principal, initiator_canonical_id, checksum_algorithm, checksum_type, \
                   encryption_type, encryption_state, acl_grants, public_read, \
-                  object_generation_id, object_lock_retention_mode, object_lock_retain_until, \
+                  object_generation_id, object_lock_retention_mode, object_lock_retain_until_ms, \
                   object_lock_legal_hold) \
                  VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, \
                          ?14, ?15, ?16, ?17, ?18, NULL, NULL, ?19)",
@@ -8591,7 +8618,7 @@ mod canonical_format_baseline_tests {
         );
 
         let encoded = encode_metadata_command_checkpoint_payload(&checkpoint).unwrap();
-        assert_eq!(encoded, frozen_checkpoint_v12());
+        assert_eq!(encoded, frozen_checkpoint_v13());
         let encoded_sha256 = checksum::compute_checksum(ChecksumAlgorithm::Sha256, &encoded);
         let current_evidence = (
             checkpoint.state_digest.value(),
@@ -8614,12 +8641,12 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                7354854880960219259,
-                3788337384503720340,
-                8264,
+                7744738042439575318,
+                7121611103377077384,
+                8270,
                 [
-                    102, 105, 237, 206, 86, 78, 21, 164, 224, 107, 57, 135, 60, 225, 14, 241, 193,
-                    87, 119, 249, 186, 216, 128, 89, 165, 150, 230, 41, 135, 206, 66, 233
+                    60, 217, 105, 251, 217, 49, 234, 101, 80, 169, 123, 79, 233, 91, 64, 120, 51,
+                    123, 233, 255, 233, 14, 116, 237, 44, 10, 110, 146, 68, 178, 240, 141
                 ],
             )
         );

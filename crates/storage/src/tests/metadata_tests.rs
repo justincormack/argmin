@@ -33,10 +33,9 @@ fn sample_bucket_object_lock() -> BucketObjectLockConfig {
 
 fn sample_object_lock_state() -> ObjectLockState {
     ObjectLockState {
-        retention: Some(ObjectRetention {
-            retain_until_unix_seconds: 1_900_000_000,
-            mode: ObjectLockMode::Governance,
-        }),
+        retention: Some(
+            ObjectRetention::new(ObjectLockMode::Governance, 1_900_000_000_000).unwrap(),
+        ),
         legal_hold: StoredLegalHoldStatus::On,
     }
 }
@@ -8372,10 +8371,7 @@ fn put_object_retention_and_legal_hold_round_trip() {
         }))
         .unwrap();
 
-    let retention = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: 5_364_662_400,
-    };
+    let retention = ObjectRetention::new(ObjectLockMode::Governance, 5_364_662_400_999).unwrap();
     store
         .put_object_retention(
             &bucket_name("bucket"),
@@ -8419,10 +8415,7 @@ fn put_object_retention_and_legal_hold_reject_delete_marker() {
             &bucket_name("bucket"),
             &object_key("key"),
             version_id,
-            ObjectRetention {
-                mode: ObjectLockMode::Governance,
-                retain_until_unix_seconds: 5_364_662_400,
-            },
+            ObjectRetention::new(ObjectLockMode::Governance, 5_364_662_400_999).unwrap(),
         )
         .unwrap_err();
     assert!(matches!(

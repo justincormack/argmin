@@ -225,7 +225,155 @@ pub fn parse_iso8601_utc_seconds_with_options(
     let (date, time) = datetime.split_once('T')?;
     let (year, month, day) = parse_iso8601_date(date, options.require_fixed_width_fields)?;
     let (hour, minute, second) = parse_iso8601_time(time, options.require_fixed_width_fields)?;
-    date_time_to_epoch_seconds(year, month, day, hour, minute, second)
+    u64::try_from(date_time_to_epoch_seconds(
+        year, month, day, hour, minute, second,
+    )?)
+    .ok()
+}
+
+/// Parse an ISO instant with an explicit UTC offset at millisecond precision.
+/// Negative instants are valid dates, distinct from malformed input.
+pub fn parse_iso8601_instant_millis(value: &str) -> Option<i128> {
+    let (date, clock) = value.split_once(['T', 't'])?;
+    let (clock, offset) = match clock.strip_suffix(['Z', 'z']) {
+        Some(utc) => (utc, 0),
+        None => {
+            let (local, zone) = clock.split_at(clock.rfind(['+', '-'])?);
+            (local, parse_iso8601_offset(zone)?)
+        }
+    };
+    let (time, fraction) = clock.split_once('.').unwrap_or((clock, ""));
+    if fraction.len() > 9 {
+        return None;
+    }
+    let (year_month, day) = date.rsplit_once('-')?;
+    let (year, month) = year_month.rsplit_once('-')?;
+    let digits = year.strip_prefix(['+', '-']).unwrap_or(year);
+    let width = match year.as_bytes().first()? {
+        b'+' => 5..=10,
+        b'-' => 4..=10,
+        _ => 4..=4,
+    };
+    if !width.contains(&digits.len())
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || month.len() != 2
+        || day.len() != 2
+        || !time.bytes().all(|b| b.is_ascii_digit() || b == b':')
+    {
+        return None;
+    }
+    let parsed_year = year.parse::<i64>().ok()?;
+    if (parsed_year == 0 && year.starts_with('-')) || parsed_year.unsigned_abs() > 1_000_000_000 {
+        return None;
+    }
+    let month = parse_fixed_width_u32_ascii(month.as_bytes())?;
+    let day = parse_fixed_width_u32_ascii(day.as_bytes())?;
+    let (hour, minute, second) = parse_iso8601_time(time, true)?;
+    // ISO end of day and leap seconds normalize to the next midnight
+    // and the last representable second of the day respectively.
+    let (hour, second, carry) = match (hour, minute, second) {
+        (24, 0, 0) if fraction.bytes().all(|b| b == b'0') => (0, 0, 86_400),
+        (23, 59, 60) => (23, 59, 0),
+        _ => (hour, second, 0),
+    };
+    let local = date_time_to_epoch_seconds(parsed_year, month, day, hour, minute, second)?;
+    Some(i128::from(local + carry - offset) * 1000 + fractional_millis(fraction)?)
+}
+
+fn fractional_millis(fraction: &str) -> Option<i128> {
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(
+        fraction
+            .bytes()
+            .zip([100, 10, 1])
+            .map(|(digit, weight)| i128::from(digit - b'0') * weight)
+            .sum(),
+    )
+}
+
+/// S3 normalizes RetainUntilDate in PutObjectRetention XML as a lenient
+/// calendar. In particular, second 60 carries into the following minute.
+/// Ordinary PUT headers have different leap-second and range rules.
+pub fn parse_retention_xml_millis(value: &str) -> Option<i128> {
+    let (date, clock) = value.split_once('T')?;
+    let (year_month, day) = date.rsplit_once('-')?;
+    let (year, month) = year_month.rsplit_once('-')?;
+    let digits = year.strip_prefix('-').unwrap_or(year);
+    if !(4..=10).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
+    if year == 0 || year.unsigned_abs() > 1_000_000_000 {
+        return None;
+    }
+
+    let (clock, zone) = clock.split_at(clock.find(['Z', '+', '-']).unwrap_or(clock.len()));
+    let offset = retention_xml_offset(zone)?;
+    let (clock, millis) = match clock.split_once('.') {
+        Some((_, "")) => return None,
+        Some((clock, fraction)) => (clock, fractional_millis(fraction)?),
+        None => (clock, 0),
+    };
+    let (hour, rest) = clock.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+
+    // Normalize the month first, then count from the first day of that
+    // month. Both zero and overflowing fields can cross year boundaries.
+    let component = |raw: &str| {
+        if raw.is_empty() {
+            return None;
+        }
+        parse_fixed_width_u32_ascii(raw.as_bytes()).map(i64::from)
+    };
+    let month = component(month)? - 1;
+    let year = year + month.div_euclid(12);
+    let month = u32::try_from(month.rem_euclid(12) + 1).ok()?;
+    let days = date_to_days_i64(year, month, 1)? + component(day)? - 1;
+    let seconds = component(hour)? * 3600 + component(minute)? * 60 + component(second)?;
+    Some((i128::from(days) * 86_400 + i128::from(seconds - offset)) * 1000 + millis)
+}
+
+fn retention_xml_offset(zone: &str) -> Option<i64> {
+    // AWS uses UTC when the zone is missing and stops parsing at a literal Z.
+    let sign = match zone.as_bytes().first() {
+        None | Some(b'Z') => return Some(0),
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return None,
+    };
+    // XML accepts both HH:mm and HHmm, with arithmetic overflow of minutes.
+    let (hours, minutes) = match &zone.as_bytes()[1..] {
+        [a, b, b':', c, d] | [a, b, c, d] => ([*a, *b], [*c, *d]),
+        _ => return None,
+    };
+    let hours = parse_fixed_width_u32_ascii(&hours)?;
+    let minutes = parse_fixed_width_u32_ascii(&minutes)?;
+    Some(sign * i64::from(hours * 3600 + minutes * 60))
+}
+
+fn parse_iso8601_offset(zone: &str) -> Option<i64> {
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let mut fields = zone[1..].split(':');
+    let pair = |part: &str| {
+        if part.len() != 2 {
+            return None;
+        }
+        parse_fixed_width_u32_ascii(part.as_bytes())
+    };
+    let hours = pair(fields.next()?)?;
+    let minutes = pair(fields.next()?)?;
+    let seconds = pair(fields.next().unwrap_or("00"))?;
+    if fields.next().is_some() || minutes > 59 || seconds > 59 {
+        return None;
+    }
+    let offset = hours * 3600 + minutes * 60 + seconds;
+    (offset <= 18 * 3600).then_some(sign * i64::from(offset))
 }
 
 fn parse_iso8601_date(date: &str, require_fixed_width_fields: bool) -> Option<(i64, u32, u32)> {
@@ -277,23 +425,17 @@ fn date_time_to_epoch_seconds(
     hour: u32,
     minute: u32,
     second: u32,
-) -> Option<u64> {
+) -> Option<i64> {
     let max_day = days_in_month_i64(year, month)?;
     if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
 
     let days = date_to_days_i64(year, month, day)?;
-    if days < 0 {
-        return None;
-    }
-
-    let seconds = days
-        .checked_mul(86_400)?
+    days.checked_mul(86_400)?
         .checked_add(i64::from(hour) * 3_600)?
         .checked_add(i64::from(minute) * 60)?
-        .checked_add(i64::from(second))?;
-    u64::try_from(seconds).ok()
+        .checked_add(i64::from(second))
 }
 
 fn days_in_month_i64(year: i64, month: u32) -> Option<u32> {
@@ -574,6 +716,75 @@ mod tests {
     fn parse_amz_date_with_time() {
         let epoch = parse_amz_date("20130524T120000Z").unwrap();
         assert_eq!(epoch, 1369353600 + 12 * 3600);
+    }
+
+    #[test]
+    fn iso_instant_accepts_explicit_offsets_and_truncates_to_millis() {
+        for (input, millis) in [
+            ("1970-01-01T01:30:00+01:30", 0),
+            ("+01970-01-01T00:00:00.001Z", 1),
+            ("-0001-01-01T00:00:00Z", -62_198_755_200_000),
+            ("1969-12-31t23:59:59.5z", -500),
+            ("1970-01-01T00:00:00.123456789-00:00:01", 1123),
+            ("1970-01-01T18:00:00+18:00", 0),
+            ("1970-01-01T24:00:00.000Z", 86_400_000),
+            ("1970-01-01T23:59:60Z", 86_399_000),
+        ] {
+            assert_eq!(parse_iso8601_instant_millis(input), Some(millis), "{input}");
+        }
+        for input in [
+            "1970-01-01T00:00:00",
+            "1970-01-01T00:00:00+01",
+            "+1970-01-01T00:00:00Z",
+            "-0000-01-01T00:00:00Z",
+            "1970-01-01T00:00:00+18:00:01",
+            "1970-01-01T00:00:00-00:60",
+            "1970-01-01T00:00:00.1234567890Z",
+            "1970-01-01T24:00:00.1Z",
+            "1970-01-01T01:59:60Z",
+            "1970-02-29T00:00:00Z",
+            "1970-01-01T+1:00:00Z",
+        ] {
+            assert_eq!(parse_iso8601_instant_millis(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn retention_xml_carries_overflow_without_relaxing_put_headers() {
+        let leap = "1970-01-01T23:59:60.999999Z";
+        assert_eq!(parse_iso8601_instant_millis(leap), Some(86_399_999));
+        assert_eq!(parse_retention_xml_millis(leap), Some(86_400_999));
+        for (input, expected) in [
+            ("1970-01-01T12:00:60Z", "1970-01-01T12:01:00Z"),
+            ("1970-01-01T24:00:00.1Z", "1970-01-02T00:00:00.100Z"),
+            ("1970-01-01T25:00:00Z", "1970-01-02T01:00:00Z"),
+            ("1970-01-01T99:99:99.1Z", "1970-01-05T04:40:39.100Z"),
+            ("1970-01-01T00:00:00-00:60", "1970-01-01T01:00:00Z"),
+            ("1970-01-01T00:00:00+99:99", "1969-12-27T19:21:00Z"),
+            ("1970-1-1T0:0:0+0130", "1969-12-31T22:30:00Z"),
+            ("2000-02-30T00:00:00Z", "2000-03-01T00:00:00Z"),
+            ("2100-02-30T00:00:00Z", "2100-03-02T00:00:00Z"),
+            ("2001-13-01T00:00:00Z", "2002-01-01T00:00:00Z"),
+            ("2001-00-00T00:00:00Z", "2000-11-30T00:00:00Z"),
+            ("2001-01-01T00:00:00Z+08:00", "2001-01-01T00:00:00Z"),
+        ] {
+            let expected = parse_iso8601_instant_millis(expected).unwrap();
+            assert_eq!(parse_retention_xml_millis(input), Some(expected), "{input}");
+            assert_eq!(parse_iso8601_instant_millis(input), None, "{input}");
+        }
+        for input in [
+            "1970-01-01T00:00:00+01:00:00",
+            "1970-01-01T00:00:00+1:00",
+            "1970-01-01T00:00:00-00",
+            "1970-01-01T00:00:00.Z",
+            "1970-01-01T00:00:-1Z",
+            "1970-01-01T00::00Z",
+            "1970-01-01T00:00:00z",
+            "1970--01T00:00:00Z",
+            "1970-01-01T00:00:9999999999999999999999Z",
+        ] {
+            assert_eq!(parse_retention_xml_millis(input), None, "{input}");
+        }
     }
 
     #[test]

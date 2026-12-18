@@ -521,7 +521,7 @@ pub(crate) fn begin_stream_put_with_authorized_request_test<'a>(
             policy_context: encryption.with_policy_context(
                 policy_context.with_default_canned_acl(acl.policy_condition_value()),
             ),
-            object_lock,
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(object_lock)),
             tags: None,
             encryption,
         })?

@@ -1645,7 +1645,7 @@ fn control_plane_rpc_v18_operation_catalogue_is_exact() {
         evidence,
         (
             14_125,
-            "0a4b3336dc95c4db731a55917acd9804ff28ded9f04df26c1e6b65a4ec01f3f2".to_owned()
+            "f07331d141d6c8dcf220a084a60e3cae2e32544b308d6f97040493b07e1cc442".to_owned()
         )
     );
 }

@@ -3123,10 +3123,11 @@ fn lifecycle_sweep_skips_object_locked_noncurrent_version() {
         "bucket",
         "key",
         Some(older.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 7 * 86_400,
-        },
+        ObjectRetention::new(
+            ObjectLockMode::Governance,
+            Coordinator::current_unix_millis().unwrap() + 7 * 86_400_000,
+        )
+        .unwrap(),
         false,
         requester.clone(),
     )

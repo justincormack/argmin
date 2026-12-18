@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) type PublicAccessBlockSqlValues = (i64, i64, i64, i64, i64);
 pub(super) type BucketObjectLockSqlValues = (i64, Option<u8>, Option<i64>, Option<i64>);
-pub(super) type ObjectLockSqlValues = (Option<u8>, Option<i64>, u8);
+pub(super) type ObjectLockSqlValues = (Option<u8>, Option<u64>, u8);
 
 impl PgStore {
     pub(super) fn serialize_acl_grants(grants: &AclGrants) -> String {
@@ -476,7 +476,7 @@ impl PgStore {
         let retain_until = Self::parse_optional_u64(
             retain_until_raw,
             retain_until_col,
-            "object_lock_retain_until",
+            "object_lock_retain_until_ms",
         )?;
         let legal_hold = Self::parse_enum(
             legal_hold_raw,
@@ -486,18 +486,14 @@ impl PgStore {
         )?;
         let retention = match (retention_mode, retain_until) {
             (None, None) => None,
-            (Some(mode), Some(retain_until_unix_seconds)) if retain_until_unix_seconds > 0 => {
-                Some(ObjectRetention {
-                    retain_until_unix_seconds,
-                    mode,
-                })
-            }
-            (Some(_), Some(_)) => {
-                return Err(rusqlite::Error::FromSqlConversionFailure(
-                    retain_until_col,
-                    rusqlite::types::Type::Integer,
-                    Box::from("object_lock_retain_until must be > 0"),
-                ));
+            (Some(mode), Some(millis)) => {
+                Some(ObjectRetention::new(mode, millis).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        retain_until_col,
+                        rusqlite::types::Type::Integer,
+                        Box::from("object_lock_retain_until_ms must be > 0"),
+                    )
+                })?)
             }
             _ => {
                 return Err(rusqlite::Error::FromSqlConversionFailure(
@@ -530,25 +526,14 @@ impl PgStore {
         Ok((enabled, default_mode, default_days, default_years))
     }
 
-    pub(super) fn object_lock_sql_values(
-        object_lock: ObjectLockState,
-    ) -> Result<ObjectLockSqlValues, rusqlite::Error> {
-        let (retention_mode, retain_until) = match object_lock.retention {
-            None => (None, None),
-            Some(retention) => {
-                let retain_until =
-                    i64::try_from(retention.retain_until_unix_seconds).map_err(|_| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                            format!(
-                                "object lock retain-until exceeds SQLite INTEGER: {}",
-                                retention.retain_until_unix_seconds
-                            ),
-                        )))
-                    })?;
-                (Some(retention.mode as u8), Some(retain_until))
-            }
-        };
-        Ok((retention_mode, retain_until, object_lock.legal_hold as u8))
+    pub(super) fn object_lock_sql_values(object_lock: ObjectLockState) -> ObjectLockSqlValues {
+        (
+            object_lock.retention.map(|retention| retention.mode as u8),
+            object_lock
+                .retention
+                .map(ObjectRetention::retain_until_unix_millis),
+            object_lock.legal_hold as u8,
+        )
     }
 
     pub(super) fn public_access_block_sql_values(
@@ -1168,7 +1153,7 @@ impl PgStore {
     /// tags, data_layout, parts_count, metadata_blob, system_metadata_blob,
     /// encryption_type, encryption_state, owner_principal, owner_canonical_id,
     /// acl_grants, public_read, object_lock_retention_mode,
-    /// object_lock_retain_until, object_lock_legal_hold, became_noncurrent_at)
+    /// object_lock_retain_until_ms, object_lock_legal_hold, became_noncurrent_at)
     /// to a StoredObject.
     pub(super) fn parse_canonical_user_id(
         raw: String,

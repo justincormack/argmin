@@ -98,7 +98,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v19_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v20_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -106,7 +106,7 @@ fn current_pg_schema_v19_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        19
+        20
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -4054,7 +4054,7 @@ fn insert_digest_multipart_upload(store: &PgStore, upload_id: &UploadId) {
               system_metadata_blob, owner_principal, owner_canonical_id, \
               initiator_principal, initiator_canonical_id, checksum_algorithm, checksum_type, \
               encryption_type, encryption_state, acl_grants, public_read, object_generation_id, \
-              object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+              object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 upload_id.as_str(),
@@ -6375,7 +6375,9 @@ fn metadata_command_replica_state_rejects_unsupported_carrier_encodings() {
         (
             "state_digest_encoding_version",
             "state-digest",
-            &[6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 15_u8][..],
+            &[
+                6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 16_u8,
+            ][..],
         ),
     ] {
         for &version in versions {
@@ -7629,7 +7631,7 @@ fn recovery_rejects_resealed_unsupported_abandoned_command_versions_before_mutat
 
 #[test]
 fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -7722,7 +7724,7 @@ fn recovery_rejects_resealed_unsupported_pending_command_versions_before_mutatio
 
 #[test]
 fn recovery_rejects_resealed_unsupported_applied_command_versions_before_mutation() {
-    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21] {
+    for version in [7_u16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22] {
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
         let command = create_bucket_probe_command(
@@ -10994,7 +10996,7 @@ fn row_to_object_record_rejects_negative_parts_count() {
                 ?2 AS acl_grants, \
                 0 AS public_read, \
                 NULL AS object_lock_retention_mode, \
-                NULL AS object_lock_retain_until, \
+                NULL AS object_lock_retain_until_ms, \
                 0 AS object_lock_legal_hold, \
                 NULL AS became_noncurrent_at",
             params![
@@ -11042,7 +11044,7 @@ fn row_to_object_record_rejects_pending_delete_status() {
                 ?2 AS acl_grants, \
                 0 AS public_read, \
                 NULL AS object_lock_retention_mode, \
-                NULL AS object_lock_retain_until, \
+                NULL AS object_lock_retain_until_ms, \
                 0 AS object_lock_legal_hold, \
                 NULL AS became_noncurrent_at",
             params![
@@ -11408,7 +11410,7 @@ fn object_schema_rejects_delete_marker_with_object_lock_state() {
         .conn
         .execute(
             "INSERT INTO objects \
-             (bucket, key, version_id, generation_id, size, etag, etag_kind, last_modified, storage_class, ec_k, ec_m, status, data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+             (bucket, key, version_id, generation_id, size, etag, etag_kind, last_modified, storage_class, ec_k, ec_m, status, data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
              VALUES (?1, ?2, ?3, NULL, 0, zeroblob(0), 0, ?4, 0, 0, 0, 1, 0, NULL, NULL, NULL, NULL, NULL, ?5, ?6, '', 0, 0, 1900000000, 2)",
             params![
                 "bucket",

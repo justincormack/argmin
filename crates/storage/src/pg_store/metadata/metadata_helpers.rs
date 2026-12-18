@@ -914,11 +914,8 @@ impl PgStore {
             .system_metadata_blob
             .as_ref()
             .map(SerializedSystemMetadataBlob::as_slice);
-        let (object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) =
-            Self::object_lock_sql_values(obj.object_lock).map_err(|e| MetadataError::Db {
-                context: "put explicit segment object (encode object lock)",
-                source: e.into(),
-            })?;
+        let (object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) =
+            Self::object_lock_sql_values(obj.object_lock);
         let encryption_type = obj.encryption.encryption_type() as u8;
         let encryption_state = obj.encryption.encode_state();
         self.mark_current_live_noncurrent(
@@ -942,12 +939,12 @@ impl PgStore {
         let obj_sql = if obj.version_id.is_null() {
             "INSERT OR REPLACE INTO objects \
              (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         } else {
             "INSERT INTO objects \
              (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         };
         self.execute_cached_metadata(
@@ -977,7 +974,7 @@ impl PgStore {
                 Self::serialize_acl_grants(&obj.acl_grants),
                 i32::from(obj.public_read),
                 object_lock_retention_mode,
-                object_lock_retain_until,
+                object_lock_retain_until_ms,
                 object_lock_legal_hold,
             ],
             "put explicit segment object (write object)",
@@ -1089,11 +1086,8 @@ impl PgStore {
             .system_metadata_blob
             .as_ref()
             .map(SerializedSystemMetadataBlob::as_slice);
-        let (object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) =
-            Self::object_lock_sql_values(obj.object_lock).map_err(|e| MetadataError::Db {
-                context: "put explicit multipart object (encode object lock)",
-                source: e.into(),
-            })?;
+        let (object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) =
+            Self::object_lock_sql_values(obj.object_lock);
         let encryption_type = obj.encryption.encryption_type() as u8;
         let encryption_state = obj.encryption.encode_state();
         self.mark_current_live_noncurrent(
@@ -1117,12 +1111,12 @@ impl PgStore {
         let obj_sql = if obj.version_id.is_null() {
             "INSERT OR REPLACE INTO objects \
              (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         } else {
             "INSERT INTO objects \
              (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+              storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         };
         self.conn
@@ -1153,7 +1147,7 @@ impl PgStore {
                     Self::serialize_acl_grants(&obj.acl_grants),
                     i32::from(obj.public_read),
                     object_lock_retention_mode,
-                    object_lock_retain_until,
+                    object_lock_retain_until_ms,
                     object_lock_legal_hold,
                 ],
             )

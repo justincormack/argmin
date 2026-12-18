@@ -3,6 +3,7 @@
 
 use super::request_types::{
     BucketScopedRequest, ExpectedBucketOwnerRequest, PutObjectAcl, PutObjectWriteAcl, Requester,
+    WriteObjectLock,
 };
 use super::response_types::BucketSummary;
 use crate::error::ServerError;
@@ -105,9 +106,29 @@ pub struct AuthorizedPutObjectWrite {
     pub(super) requester: Requester,
     pub(super) expected_bucket_owner: Option<String>,
     pub(super) acl: AuthorizedPutObjectWriteAcl,
-    pub(super) requested_object_lock: ObjectLockState,
+    pub(super) requested_object_lock: WriteObjectLock,
     pub(super) tags: Option<s3_types::TagSet>,
     pub(super) write_encryption: ActiveWriteEncryption,
+}
+
+impl WriteObjectLock {
+    /// Check the declaration at authorization and again against the
+    /// reserved bucket snapshot that supplies the actual retention policy.
+    pub(super) fn for_bucket(self, bucket: &BucketSummary) -> Result<ObjectLockState, ServerError> {
+        let requested = match self {
+            Self::PutWithChecksum(state) | Self::PutWithoutChecksum(state) | Self::Other(state) => {
+                state
+            }
+        };
+        super::Coordinator::validate_requested_object_lock_state(bucket, requested)?;
+        if matches!(self, Self::PutWithoutChecksum(_))
+            && (requested != ObjectLockState::default()
+                || bucket.object_lock.default_retention.is_some())
+        {
+            return Err(ServerError::WriteObjectLockRequiresChecksum);
+        }
+        Ok(requested)
+    }
 }
 
 impl AuthorizedPutObjectWrite {
@@ -137,10 +158,6 @@ impl AuthorizedPutObjectWrite {
 
     pub(super) fn acl(&self) -> PutObjectWriteAcl<'_> {
         self.acl.as_borrowed()
-    }
-
-    pub(super) fn requested_object_lock(&self) -> ObjectLockState {
-        self.requested_object_lock
     }
 
     pub(super) fn tags(&self) -> Option<&s3_types::TagSet> {

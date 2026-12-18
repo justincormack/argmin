@@ -68,6 +68,36 @@ pub enum GetEncryptionError {
     WrongKey,
 }
 
+/// Object Lock header validation is reported after write authorization.
+/// The HTTP request retains any value that must be echoed to the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WriteObjectLockError {
+    #[error("Multiple WORM retention dates are not allowed")]
+    DuplicateDate,
+    #[error("Multiple WORM retention modes are not allowed")]
+    DuplicateMode,
+    #[error("Multiple WORM legal hold values are not allowed")]
+    DuplicateLegalHold,
+    #[error(
+        "x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied"
+    )]
+    MissingDate,
+    #[error(
+        "x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied"
+    )]
+    MissingMode,
+    #[error("Legal Hold must be either of 'ON' or 'OFF'")]
+    InvalidLegalHold,
+    #[error("The retain until date must be provided in ISO 8601 format")]
+    InvalidDate,
+    #[error("The retain until date must be in the future!")]
+    PastDate,
+    #[error("Object Lock retention duration overflows signed minutes")]
+    DurationOverflow,
+    #[error("Unknown wormMode directive.")]
+    InvalidMode,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
     #[error("missing write encryption provider: {0}")]
@@ -173,6 +203,15 @@ pub enum ServerError {
 
     #[error("write requested Object Lock on a bucket without a lock configuration")]
     WriteObjectLockNotConfigured,
+
+    #[error("Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters")]
+    WriteObjectLockRequiresChecksum,
+
+    #[error("object retention deadline is out of range")]
+    ObjectRetentionDateOutOfRange,
+
+    #[error("invalid Object Lock header: {0}")]
+    WriteObjectLockHeader(WriteObjectLockError),
 
     #[error("bad request: {reason}")]
     BadRequest { reason: String },
@@ -780,9 +819,15 @@ impl ServerError {
             )
             | Self::InvalidRequest { .. }
             | Self::InvalidRequestHostId { .. }
+            | Self::WriteObjectLockRequiresChecksum
             | Self::WriteObjectLockNotConfigured => "InvalidRequest",
             Self::BadRequest { .. } => "BadRequest",
-            Self::InvalidArgument { .. }
+            Self::ObjectRetentionDateOutOfRange
+            | Self::WriteObjectLockHeader(WriteObjectLockError::DurationOverflow) => {
+                "InternalError"
+            }
+            Self::WriteObjectLockHeader(_)
+            | Self::InvalidArgument { .. }
             | Self::InvalidArgumentValue { .. }
             | Self::UploadPartMissingUploadId
             | Self::UploadPartCopyMissingUploadId
@@ -920,7 +965,10 @@ impl ServerError {
             Self::ObjectNotFound { .. } => 404,
             Self::VersionNotFound { .. } => 404,
             Self::DeleteMarkerHit { .. } => 404,
-            Self::WrongRegion { .. }
+            Self::ObjectRetentionDateOutOfRange
+            | Self::WriteObjectLockHeader(WriteObjectLockError::DurationOverflow) => 500,
+            Self::WriteObjectLockHeader(_)
+            | Self::WrongRegion { .. }
             | Self::Auth(
                 auth::AuthError::MalformedAuth
                 | auth::AuthError::MalformedAuthComponents
@@ -951,6 +999,7 @@ impl ServerError {
             )
             | Self::InvalidRequest { .. }
             | Self::InvalidRequestHostId { .. }
+            | Self::WriteObjectLockRequiresChecksum
             | Self::WriteObjectLockNotConfigured
             | Self::BadRequest { .. }
             | Self::InvalidArgument { .. }

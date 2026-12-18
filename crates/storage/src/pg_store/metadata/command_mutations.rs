@@ -142,15 +142,12 @@ impl PgStore {
         }
 
         let tags = object.tags.as_ref().map(SerializedTagSet::as_str);
-        let (object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) =
-            Self::object_lock_sql_values(object.object_lock).map_err(|e| MetadataError::Db {
-                context: "put object metadata command (encode object lock)",
-                source: e.into(),
-            })?;
+        let (object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) =
+            Self::object_lock_sql_values(object.object_lock);
         let updated = self.execute_cached_metadata(
             "UPDATE objects \
              SET tags = ?1, acl_grants = ?2, public_read = ?3, \
-                 object_lock_retention_mode = ?4, object_lock_retain_until = ?5, \
+                 object_lock_retention_mode = ?4, object_lock_retain_until_ms = ?5, \
                  object_lock_legal_hold = ?6 \
              WHERE bucket = ?7 AND key = ?8 AND version_id = ?9 AND status = ?10",
             params![
@@ -158,7 +155,7 @@ impl PgStore {
                 Self::serialize_acl_grants(&object.acl_grants),
                 i32::from(object.public_read),
                 object_lock_retention_mode,
-                object_lock_retain_until,
+                object_lock_retain_until_ms,
                 object_lock_legal_hold,
                 &object.bucket,
                 &object.key,
@@ -1169,11 +1166,8 @@ impl PgStore {
         let algo = upload.checksum.map(|c| c.algorithm().wire_tag());
         let ctype = upload.checksum.map(|c| c.checksum_type().wire_tag());
         let tags = upload.tags.as_ref().map(SerializedTagSet::as_str);
-        let (object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) =
-            Self::object_lock_sql_values(upload.object_lock).map_err(|e| MetadataError::Db {
-                context: "create multipart upload (encode object lock)",
-                source: e.into(),
-            })?;
+        let (object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) =
+            Self::object_lock_sql_values(upload.object_lock);
         let encryption_type = upload.encryption.encryption_type() as u8;
         let encryption_state = upload.encryption.encode_state();
         let system_metadata_blob = upload.system_metadata_blob.as_slice();
@@ -1239,7 +1233,7 @@ impl PgStore {
                 match store.conn.execute(
                     "INSERT INTO multipart_uploads \
                      (upload_id, bucket, key, initiated_at, state, tags, metadata_blob, system_metadata_blob, owner_principal, owner_canonical_id, \
-                      initiator_principal, initiator_canonical_id, checksum_algorithm, checksum_type, encryption_type, encryption_state, acl_grants, public_read, object_generation_id, listing_cluster_epoch, listing_log_index, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold, initiated_object_kind, initiated_object_version_id, initiated_object_generation_or_write_sequence) \
+                      initiator_principal, initiator_canonical_id, checksum_algorithm, checksum_type, encryption_type, encryption_state, acl_grants, public_read, object_generation_id, listing_cluster_epoch, listing_log_index, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold, initiated_object_kind, initiated_object_version_id, initiated_object_generation_or_write_sequence) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
                     params![
                         upload.upload_id,
@@ -1264,7 +1258,7 @@ impl PgStore {
                         listing_cluster_epoch,
                         listing_log_index,
                         object_lock_retention_mode,
-                        object_lock_retain_until,
+                        object_lock_retain_until_ms,
                         object_lock_legal_hold,
                         initiated_object_kind,
                         initiated_object_version_id,

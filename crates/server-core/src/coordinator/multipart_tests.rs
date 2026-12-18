@@ -6982,7 +6982,9 @@ fn committed_sse_s3_checksum_opens_through_exact_reads_copy_and_listings() {
                 ),
                 acl: NO_PUT_OBJECT_ACL.into(),
                 policy_context: PutObjectPolicyContext::default(),
-                object_lock: ObjectLockState::default(),
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                    ObjectLockState::default(),
+                )),
                 tags: None,
                 encryption: WriteEncryptionRequest::managed(ManagedEncryptionAlgorithm::Aes256),
             },
@@ -7483,7 +7485,9 @@ fn put_object_from_authorized_write_commits_authorized_acl_and_tags() {
             object: object_request_with_expected_owner("bucket", "obj", test_requester(), None),
             acl: PutObjectAcl::PublicRead.into(),
             policy_context: PutObjectPolicyContext::default().with_request_object_tags(Some(&tags)),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: Some(&tags),
             encryption: WriteEncryptionRequest::none(),
         })
@@ -7538,7 +7542,9 @@ fn finalize_stream_put_from_authorized_write_commits_authorized_acl_and_tags() {
             object: object_request_with_expected_owner("bucket", "obj", test_requester(), None),
             acl: PutObjectAcl::PublicRead.into(),
             policy_context: PutObjectPolicyContext::default().with_request_object_tags(Some(&tags)),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: Some(&tags),
             encryption: WriteEncryptionRequest::none(),
         })
@@ -7653,7 +7659,9 @@ fn finalize_stream_put_rejects_authority_from_another_managed_session() {
             object: object_request("bucket", "obj", test_requester()),
             acl: NO_PUT_OBJECT_ACL.into(),
             policy_context: PutObjectPolicyContext::default(),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: None,
             encryption: WriteEncryptionRequest::none(),
         })
@@ -7674,7 +7682,9 @@ fn finalize_stream_put_rejects_authority_from_another_managed_session() {
             object: object_request("bucket", "obj", test_requester()),
             acl: NO_PUT_OBJECT_ACL.into(),
             policy_context: PutObjectPolicyContext::default(),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: None,
             encryption: WriteEncryptionRequest::none(),
         })

@@ -778,7 +778,7 @@ impl Coordinator {
                             record.object_lock,
                             bypass_governance,
                             can_bypass_governance,
-                            Self::current_unix_seconds()?,
+                            Self::current_unix_millis()?,
                         )?;
                     }
                     Ok(())

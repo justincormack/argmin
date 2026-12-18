@@ -3058,10 +3058,11 @@ fn get_object_retention_bucket_policy_allows_cross_account() {
         },
     )
     .unwrap();
-    let retention = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 3600,
-    };
+    let retention = ObjectRetention::new(
+        ObjectLockMode::Governance,
+        Coordinator::current_unix_millis().unwrap() + 3_600_000,
+    )
+    .unwrap();
     put_object_retention_test(
         &coord,
         "bucket",
@@ -3180,7 +3181,7 @@ fn put_object_retention_bucket_policy_requires_explicit_bypass_allow_cross_accou
     let owner = AccountIdentity::from_principal("owner-a");
     let owner_requester = test_helpers::requester("owner-a");
     let other_requester = test_helpers::requester("other-user");
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -3219,10 +3220,7 @@ fn put_object_retention_bucket_policy_requires_explicit_bypass_allow_cross_accou
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         owner_requester.clone(),
     )
@@ -3238,10 +3236,7 @@ fn put_object_retention_bucket_policy_requires_explicit_bypass_allow_cross_accou
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 150,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 150_000).unwrap(),
         true,
         other_requester.clone(),
     )
@@ -3259,10 +3254,7 @@ fn put_object_retention_bucket_policy_requires_explicit_bypass_allow_cross_accou
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 150,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 150_000).unwrap(),
         true,
         other_requester,
     )
@@ -3276,7 +3268,7 @@ fn put_object_retention_requires_explicit_bypass_allow_cross_account_real_api() 
     let owner = AccountIdentity::from_principal("owner-a");
     let owner_requester = test_helpers::requester("owner-a");
     let other_requester = test_helpers::requester("other-user");
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -3314,10 +3306,7 @@ fn put_object_retention_requires_explicit_bypass_allow_cross_account_real_api() 
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         owner_requester.clone(),
     )
@@ -3331,10 +3320,7 @@ fn put_object_retention_requires_explicit_bypass_allow_cross_account_real_api() 
     let err = coord
         .put_object_retention(&PutObjectRetentionRequest {
             object: object_version_request("bucket", "key", Some(put.version_id), other_requester),
-            retention: ObjectRetention {
-                mode: ObjectLockMode::Governance,
-                retain_until_unix_seconds: now + 150,
-            },
+            retention: ObjectRetention::new(ObjectLockMode::Governance, now + 150_000).unwrap(),
             bypass_governance: true,
         })
         .unwrap_err();
@@ -3347,7 +3333,7 @@ fn put_object_retention_bucket_policy_explicit_deny_blocks_owner_bypass() {
     let coord = setup_coordinator(tmp.path());
     let owner = AccountIdentity::from_principal("owner-a");
     let owner_requester = test_helpers::requester("owner-a");
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -3386,10 +3372,7 @@ fn put_object_retention_bucket_policy_explicit_deny_blocks_owner_bypass() {
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         owner_requester.clone(),
     )
@@ -3405,10 +3388,7 @@ fn put_object_retention_bucket_policy_explicit_deny_blocks_owner_bypass() {
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 150,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 150_000).unwrap(),
         true,
         owner_requester,
     )
@@ -3434,7 +3414,7 @@ fn put_object_retention_allows_same_account_owner_account() {
     let bucket_owner_requester = Requester::authenticated(bucket_owner);
     let same_account_user_requester =
         Requester::authenticated_owner_account_admin(same_account_account_principal);
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -3473,10 +3453,7 @@ fn put_object_retention_allows_same_account_owner_account() {
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         same_account_user_requester.clone(),
     )
@@ -3491,10 +3468,7 @@ fn put_object_retention_allows_same_account_owner_account() {
     .unwrap();
     assert_eq!(
         fetched,
-        Some(ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        })
+        Some(ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap())
     );
 }
 
@@ -3730,7 +3704,7 @@ fn resolve_new_object_lock_state_applies_default_retention_and_preserves_legal_h
     )
     .unwrap();
     let bucket = coord.unchecked_active_bucket_summary("bucket").unwrap();
-    let before = Coordinator::current_unix_seconds().unwrap();
+    let before = Coordinator::current_unix_millis().unwrap();
     let resolved = Coordinator::resolve_new_object_lock_state(
         &bucket,
         ObjectLockState {
@@ -3739,13 +3713,13 @@ fn resolve_new_object_lock_state_applies_default_retention_and_preserves_legal_h
         },
     )
     .unwrap();
-    let after = Coordinator::current_unix_seconds().unwrap();
+    let after = Coordinator::current_unix_millis().unwrap();
 
     assert_eq!(resolved.legal_hold, StoredLegalHoldStatus::Off);
     let retention = resolved.retention.unwrap();
     assert_eq!(retention.mode, ObjectLockMode::Governance);
-    assert!(retention.retain_until_unix_seconds >= before + 86_400);
-    assert!(retention.retain_until_unix_seconds <= after + 86_405);
+    assert!(retention.retain_until_unix_millis() >= before + 86_400_000);
+    assert!(retention.retain_until_unix_millis() <= after + 86_400_000);
 }
 
 #[test]
@@ -3779,10 +3753,9 @@ fn resolve_new_object_lock_state_explicit_retention_overrides_bucket_default() {
     .unwrap();
     let bucket = coord.unchecked_active_bucket_summary("bucket").unwrap();
     let explicit = ObjectLockState {
-        retention: Some(ObjectRetention {
-            mode: ObjectLockMode::Compliance,
-            retain_until_unix_seconds: 1_900_000_000,
-        }),
+        retention: Some(
+            ObjectRetention::new(ObjectLockMode::Compliance, 1_900_000_000_000).unwrap(),
+        ),
         legal_hold: StoredLegalHoldStatus::NotSet,
     };
 
@@ -3801,10 +3774,9 @@ fn validate_requested_object_lock_state_rejects_plain_bucket_headers() {
     let err = Coordinator::validate_requested_object_lock_state(
         &bucket,
         ObjectLockState {
-            retention: Some(ObjectRetention {
-                mode: ObjectLockMode::Governance,
-                retain_until_unix_seconds: 1_900_000_000,
-            }),
+            retention: Some(
+                ObjectRetention::new(ObjectLockMode::Governance, 1_900_000_000_000).unwrap(),
+            ),
             legal_hold: StoredLegalHoldStatus::NotSet,
         },
     )
@@ -3830,19 +3802,21 @@ fn validate_requested_object_lock_state_rejects_past_retention() {
         .unwrap();
 
     let bucket = coord.unchecked_active_bucket_summary("bucket").unwrap();
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
     let err = Coordinator::validate_requested_object_lock_state(
         &bucket,
         ObjectLockState {
-            retention: Some(ObjectRetention {
-                mode: ObjectLockMode::Governance,
-                retain_until_unix_seconds: now.saturating_sub(1),
-            }),
+            retention: Some(
+                ObjectRetention::new(ObjectLockMode::Governance, now.saturating_sub(1)).unwrap(),
+            ),
             legal_hold: StoredLegalHoldStatus::NotSet,
         },
     )
     .unwrap_err();
-    assert!(matches!(err, ServerError::InvalidArgument { .. }));
+    assert!(matches!(
+        err,
+        ServerError::WriteObjectLockHeader(crate::error::WriteObjectLockError::PastDate)
+    ));
 }
 
 #[test]
@@ -3922,27 +3896,15 @@ fn copy_object_with_object_lock_to_plain_bucket_rejects_before_reading_source() 
 
 #[test]
 fn validate_retention_update_allows_governance_increase_without_bypass() {
-    let current = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: 100,
-    };
-    let requested = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: 200,
-    };
+    let current = ObjectRetention::new(ObjectLockMode::Governance, 100).unwrap();
+    let requested = ObjectRetention::new(ObjectLockMode::Governance, 200).unwrap();
     assert!(Coordinator::validate_retention_update(Some(current), requested, false, false).is_ok());
 }
 
 #[test]
 fn validate_retention_update_requires_bypass_for_governance_mode_change() {
-    let current = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: 100,
-    };
-    let requested = ObjectRetention {
-        mode: ObjectLockMode::Compliance,
-        retain_until_unix_seconds: 100,
-    };
+    let current = ObjectRetention::new(ObjectLockMode::Governance, 100).unwrap();
+    let requested = ObjectRetention::new(ObjectLockMode::Compliance, 100).unwrap();
     let err =
         Coordinator::validate_retention_update(Some(current), requested, false, false).unwrap_err();
     assert!(matches!(err, ServerError::ObjectLockProtectedAccessDenied));
@@ -3954,18 +3916,9 @@ fn validate_retention_update_requires_bypass_for_governance_mode_change() {
 
 #[test]
 fn validate_retention_update_rejects_compliance_downgrade_or_shorten() {
-    let current = ObjectRetention {
-        mode: ObjectLockMode::Compliance,
-        retain_until_unix_seconds: 200,
-    };
-    let downgrade = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: 200,
-    };
-    let shorten = ObjectRetention {
-        mode: ObjectLockMode::Compliance,
-        retain_until_unix_seconds: 100,
-    };
+    let current = ObjectRetention::new(ObjectLockMode::Compliance, 200).unwrap();
+    let downgrade = ObjectRetention::new(ObjectLockMode::Governance, 200).unwrap();
+    let shorten = ObjectRetention::new(ObjectLockMode::Compliance, 100).unwrap();
     assert!(matches!(
         Coordinator::validate_retention_update(Some(current), downgrade, true, true),
         Err(ServerError::ObjectLockProtectedAccessDenied)
@@ -3979,10 +3932,7 @@ fn validate_retention_update_rejects_compliance_downgrade_or_shorten() {
 #[test]
 fn validate_delete_against_object_lock_requires_bypass_for_governance_retention() {
     let state = ObjectLockState {
-        retention: Some(ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: 200,
-        }),
+        retention: Some(ObjectRetention::new(ObjectLockMode::Governance, 200).unwrap()),
         legal_hold: StoredLegalHoldStatus::NotSet,
     };
     let err =
@@ -3995,12 +3945,72 @@ fn validate_delete_against_object_lock_requires_bypass_for_governance_retention(
 }
 
 #[test]
+fn locked_version_cannot_be_deleted_one_millisecond_before_expiry() {
+    let tmp = test_util::tempdir();
+    let coord = setup_coordinator(tmp.path());
+    let owner_requester = test_helpers::requester("owner-a");
+    coord
+        .create_bucket(&CreateBucketRequest {
+            name: trusted_bucket_name("bucket"),
+            requester: owner_requester.clone(),
+            namespace: BucketNamespace::Global,
+            acl: CreateBucketAcl::DefaultPrivate,
+            ownership: BucketObjectOwnership::ObjectWriter,
+            object_lock_enabled: true,
+        })
+        .unwrap();
+    let deadline = (Coordinator::current_unix_millis().unwrap() / 1000 + 60) * 1000 + 999;
+    for mode in [ObjectLockMode::Governance, ObjectLockMode::Compliance] {
+        let put = test_helpers::put_object(
+            &coord,
+            &PutObjectRequest {
+                encryption: WriteEncryptionRequest::none(),
+                policy_context: PutObjectPolicyContext::default(),
+                object_lock: ObjectLockState {
+                    retention: Some(ObjectRetention::new(mode, deadline).unwrap()),
+                    ..Default::default()
+                },
+                object: object_request_with_expected_owner(
+                    "bucket",
+                    "key",
+                    owner_requester.clone(),
+                    None,
+                ),
+                data: b"data",
+                metadata: &MetadataBlob::new(),
+                system_metadata: &SystemMetadata::EMPTY,
+                tags: None,
+                cond: NO_WRITE,
+
+                acl: NO_PUT_OBJECT_ACL.into(),
+            },
+        )
+        .unwrap();
+        let delete = delete_object_request(
+            "bucket",
+            "key",
+            Some(put.version_id),
+            owner_requester.clone(),
+            false,
+            NO_DELETE,
+        );
+        let result =
+            storage::clock::with_time_override(deadline - 1, || coord.delete_object(&delete));
+        assert!(
+            matches!(result, Err(ServerError::ObjectLockProtectedAccessDenied)),
+            "{mode:?}: {result:?}"
+        );
+        storage::clock::with_time_override(deadline, || coord.delete_object(&delete)).unwrap();
+    }
+}
+
+#[test]
 fn delete_object_bucket_policy_explicit_deny_blocks_owner_bypass() {
     let tmp = test_util::tempdir();
     let coord = setup_coordinator(tmp.path());
     let owner = AccountIdentity::from_principal("owner-a");
     let owner_requester = test_helpers::requester("owner-a");
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -4039,10 +4049,7 @@ fn delete_object_bucket_policy_explicit_deny_blocks_owner_bypass() {
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         owner_requester.clone(),
     )
@@ -4072,7 +4079,7 @@ fn delete_object_bucket_policy_allows_cross_account_bypass() {
     let coord = setup_coordinator(tmp.path());
     let owner_requester = test_helpers::requester("owner-a");
     let other_requester = test_helpers::requester("other-user");
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -4111,10 +4118,7 @@ fn delete_object_bucket_policy_allows_cross_account_bypass() {
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         owner_requester.clone(),
     )
@@ -4143,7 +4147,7 @@ fn authorize_delete_object_bucket_policy_allows_cross_account_bypass() {
     let coord = setup_coordinator(tmp.path());
     let owner_requester = test_helpers::requester("owner-a");
     let other_requester = test_helpers::requester("other-user");
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -4182,10 +4186,7 @@ fn authorize_delete_object_bucket_policy_allows_cross_account_bypass() {
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         owner_requester.clone(),
     )
@@ -5284,7 +5285,7 @@ fn delete_object_allows_same_account_owner_account_bypass() {
     let bucket_owner_requester = Requester::authenticated(bucket_owner);
     let same_account_user_requester =
         Requester::authenticated_owner_account_admin(same_account_account_principal);
-    let now = Coordinator::current_unix_seconds().unwrap();
+    let now = Coordinator::current_unix_millis().unwrap();
 
     coord
         .create_bucket(&CreateBucketRequest {
@@ -5322,10 +5323,7 @@ fn delete_object_allows_same_account_owner_account_bypass() {
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: now + 200,
-        },
+        ObjectRetention::new(ObjectLockMode::Governance, now + 200_000).unwrap(),
         false,
         bucket_owner_requester,
     )
@@ -5346,10 +5344,7 @@ fn delete_object_allows_same_account_owner_account_bypass() {
 #[test]
 fn validate_delete_against_object_lock_rejects_compliance_even_with_bypass() {
     let state = ObjectLockState {
-        retention: Some(ObjectRetention {
-            mode: ObjectLockMode::Compliance,
-            retain_until_unix_seconds: 200,
-        }),
+        retention: Some(ObjectRetention::new(ObjectLockMode::Compliance, 200).unwrap()),
         legal_hold: StoredLegalHoldStatus::NotSet,
     };
     let err = Coordinator::validate_delete_against_object_lock(state, true, true, 100).unwrap_err();
@@ -5359,10 +5354,7 @@ fn validate_delete_against_object_lock_rejects_compliance_even_with_bypass() {
 #[test]
 fn validate_delete_against_object_lock_rejects_legal_hold_even_with_bypass() {
     let state = ObjectLockState {
-        retention: Some(ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: 50,
-        }),
+        retention: Some(ObjectRetention::new(ObjectLockMode::Governance, 50).unwrap()),
         legal_hold: StoredLegalHoldStatus::On,
     };
     let err = Coordinator::validate_delete_against_object_lock(state, true, true, 100).unwrap_err();
@@ -5409,10 +5401,11 @@ fn delete_object_with_retention_still_inserts_delete_marker_without_version_id()
         "bucket",
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 3600,
-        },
+        ObjectRetention::new(
+            ObjectLockMode::Governance,
+            Coordinator::current_unix_millis().unwrap() + 3_600_000,
+        )
+        .unwrap(),
         false,
         requester.clone(),
     )
@@ -5636,10 +5629,11 @@ fn delete_object_with_governance_bypass_rejects_public_writer() {
         "bucket",
         "locked",
         Some(locked.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 3600,
-        },
+        ObjectRetention::new(
+            ObjectLockMode::Governance,
+            Coordinator::current_unix_millis().unwrap() + 3_600_000,
+        )
+        .unwrap(),
         false,
         owner_requester.clone(),
     )
@@ -5793,7 +5787,9 @@ fn put_and_read_direct_cobblestone_object(
                 object: object_request_with_expected_owner("bucket", key, test_requester(), None),
                 acl: NO_PUT_OBJECT_ACL.into(),
                 policy_context: PutObjectPolicyContext::default(),
-                object_lock: ObjectLockState::default(),
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                    ObjectLockState::default(),
+                )),
                 tags: None,
                 encryption: match sse_customer {
                     Some(request) => WriteEncryptionRequest::sse_customer(request),
@@ -6057,7 +6053,9 @@ fn stream_put_and_read_cobblestone_object(
                 object: object_request_with_expected_owner("bucket", key, test_requester(), None),
                 acl: NO_PUT_OBJECT_ACL.into(),
                 policy_context: PutObjectPolicyContext::default(),
-                object_lock: ObjectLockState::default(),
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                    ObjectLockState::default(),
+                )),
                 tags: None,
                 encryption: match sse_customer {
                     Some(request) => WriteEncryptionRequest::sse_customer(request),

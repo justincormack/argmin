@@ -1368,10 +1368,8 @@ fn object_metadata_update_commands_apply_to_all_acting_object_pg_nodes() {
     write_committed_direct_segment_for(&cluster, &bucket, &key, b"object metadata");
     let tags = "<Tagging><TagSet><Tag><Key>tier</Key><Value>hot</Value></Tag></TagSet></Tagging>";
     let expected_tags = crate::tests::object_tags(tags);
-    let retention = crate::ObjectRetention {
-        mode: crate::ObjectLockMode::Governance,
-        retain_until_unix_seconds: 123_456,
-    };
+    let retention =
+        crate::ObjectRetention::new(crate::ObjectLockMode::Governance, 123_456).unwrap();
     let acl_grants = crate::AclGrants::default();
 
     let tagged_version = cluster

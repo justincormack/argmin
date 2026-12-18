@@ -202,6 +202,7 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
         | ServerError::MultipartCompletion(_)
         | ServerError::Ec(_)
         | ServerError::MetadataBlobError { .. }
+        | ServerError::ObjectRetentionDateOutOfRange
         | ServerError::InternalError { .. }
         | ServerError::IntegrityError { .. }
         | ServerError::IdentityProvider(_)
@@ -342,6 +343,9 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
         } => format!(
             "The authorization header is malformed; the region '{provided_region}' is wrong; expecting '{expected_region}'"
         ),
+        ServerError::WriteObjectLockHeader(server_core::error::WriteObjectLockError::DurationOverflow) => INTERNAL_ERROR_MESSAGE.into(),
+        ServerError::WriteObjectLockHeader(error) => error.to_string(),
+        ServerError::WriteObjectLockRequiresChecksum => err.to_string(),
         ServerError::WriteObjectLockNotConfigured => "Bucket is missing Object Lock Configuration".into(),
         ServerError::InvalidRequest { reason }
         | ServerError::InvalidRequestHostId { reason }
@@ -726,7 +730,7 @@ impl<'a> LegacyErrorXml<'a> {
             format, wire_ids, ..
         } = self;
         let details = managed_encryption_read_header_details(format, &header);
-        let body = xml::encryption_argument_error_xml(
+        let body = xml::text_argument_error_xml(
             details.message,
             details.argument_name,
             details.argument_value,
@@ -817,7 +821,7 @@ impl S3Response {
                     ids.host_id(),
                 )
             }
-            HeaderDocument::Argument { name, value } => xml::encryption_argument_error_xml(
+            HeaderDocument::Argument { name, value } => xml::text_argument_error_xml(
                 &message,
                 name,
                 value.as_deref(),
@@ -899,6 +903,29 @@ impl S3Response {
         let source = rejection.source();
         let message = client_error_message(source);
         let fields = match rejection.kind() {
+            E::ObjectLock(error) => {
+                let body = match super::object_lock::argument_name(error) {
+                    Some(name) => xml::text_argument_error_xml(
+                        &message, name, rejection.argument_value(), ids.request_id(), ids.host_id(), true,
+                    ),
+                    None => xml::error_xml_with_host_id(
+                        "InternalError", &message, ids.request_id(), ids.host_id(),
+                    ),
+                };
+                return Self::new(source.http_status()).chunked_xml_body(body).with_error_diagnostic(source);
+            }
+            E::InvalidCannedAcl => {
+                let body = xml::text_argument_error_xml(
+                    "", "x-amz-acl", rejection.argument_value(), ids.request_id(), ids.host_id(), true,
+                );
+                return Self::new(400).chunked_xml_body(body).with_error_diagnostic(source);
+            }
+            E::AclNotSupported => {
+                let body = xml::error_xml_with_host_id(
+                    "AccessControlListNotSupported", "The bucket does not allow ACLs", ids.request_id(), ids.host_id(),
+                );
+                return Self::new(400).chunked_xml_body(body).with_error_diagnostic(source);
+            }
             E::LockNotConfigured => {
                 let xml = xml::error_xml_with_host_id(
                     "InvalidRequest",
@@ -1305,7 +1332,7 @@ impl S3Response {
             ServerError::InvalidManagedEncryptionReadHeader { header } => {
                 let details =
                     managed_encryption_read_header_details(ReadHeaderFormat::Standard, header);
-                Self::new(400).chunked_xml_body(xml::encryption_argument_error_xml(
+                Self::new(400).chunked_xml_body(xml::text_argument_error_xml(
                     details.message,
                     details.argument_name,
                     details.argument_value,
@@ -1402,6 +1429,7 @@ impl S3Response {
                 server_core::error::GetEncryptionError::MissingKey
                 | server_core::error::GetEncryptionError::UnexpectedKey,
             )
+            | ServerError::WriteObjectLockRequiresChecksum
             | ServerError::InvalidRequestHostId { .. } => {
                 let body = xml::error_xml_with_host_id(
                     "InvalidRequest",
@@ -1462,6 +1490,14 @@ impl S3Response {
             ServerError::NoSuchUpload { upload_id } => {
                 let body = xml::no_such_upload_error_xml(upload_id, request_id, host_id);
                 Self::new(404).chunked_xml_body(body)
+            }
+            ServerError::ObjectRetentionDateOutOfRange => {
+                Self::new(500).chunked_xml_body(xml::error_xml_with_host_id(
+                    err.s3_error_code(),
+                    &client_error_message(err),
+                    request_id,
+                    host_id,
+                ))
             }
             ServerError::MalformedXMLNoDecl { .. } => {
                 let body = xml::complete_multipart_malformed_xml_error_xml(request_id, host_id);
@@ -1573,12 +1609,13 @@ impl S3Response {
                 Self::new(400).chunked_xml_body(body)
             }
             ServerError::InvalidTaggingHeader { value } => {
-                let body = xml::invalid_argument_error_xml(
+                let body = xml::text_argument_error_xml(
                     &client_error_message(err),
                     "x-amz-tagging",
                     Some(value),
                     request_id,
                     host_id,
+                    true,
                 );
                 Self::new(400).chunked_xml_body(body)
             }
@@ -1979,7 +2016,7 @@ impl S3Response {
             self = self.header("x-amz-object-lock-mode", retention.mode.as_str());
             self = self.header(
                 "x-amz-object-lock-retain-until-date",
-                &format_object_lock_header_timestamp(retention.retain_until_unix_seconds),
+                &format_object_lock_header_timestamp(retention.retain_until_unix_millis()),
             );
         }
         if let Some(legal_hold) = object_lock.legal_hold.as_legal_hold_status() {
@@ -3240,25 +3277,60 @@ impl S3Response {
     }
 }
 
-fn format_object_lock_header_timestamp(unix_seconds: u64) -> String {
-    let days_since_epoch = unix_seconds / 86400;
-    let time_of_day = unix_seconds % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
+fn format_object_lock_header_timestamp(millis: u64) -> String {
+    if millis.is_multiple_of(1000) {
+        xml::format_timestamp_secs(millis / 1000)
+    } else {
+        xml::format_object_lock_timestamp(millis)
+    }
+}
 
-    let z = days_since_epoch as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = i64::from(yoe) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
-    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
+/// PutObjectRetention echoes expired XML dates in US Pacific time, to
+/// whole seconds. Only positive Unix instants reach this error.
+pub(super) fn expired_retention_argument(millis: u64) -> String {
+    let utc = i64::try_from(millis / 1000).expect("Unix milliseconds fit in signed seconds");
+    let (year, _, _) = days_to_date(utc / 86_400);
+    let sunday_on_or_after = |month, day| {
+        let days = date_to_days(year, month, day);
+        days + (3 - days).rem_euclid(7)
+    };
+    // US daylight saving starts at 02:00 PST and ends at 02:00 PDT.
+    // The emergency rules in 1974 and 1975 advanced the spring transition.
+    let start = match year {
+        1974 => sunday_on_or_after(1, 6),
+        1975 => sunday_on_or_after(2, 23),
+        ..=1973 | 1976..=1986 => sunday_on_or_after(4, 24),
+        1987..=2006 => sunday_on_or_after(4, 1),
+        _ => sunday_on_or_after(3, 8),
+    } * 86_400
+        + 10 * 3600;
+    let end = if year <= 2006 {
+        sunday_on_or_after(10, 25)
+    } else {
+        sunday_on_or_after(11, 1)
+    } * 86_400
+        + 9 * 3600;
+    let (local, zone) = if (start..end).contains(&utc) {
+        (utc - 7 * 3600, "PDT")
+    } else {
+        (utc - 8 * 3600, "PST")
+    };
+    let days = local.div_euclid(86_400);
+    let (year, month, day) = days_to_date(days);
+    let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+    let month = MONTHS[(month - 1) as usize];
+    let clock = local.rem_euclid(86_400);
+    format!(
+        "{weekday} {month} {day:02} {:02}:{:02}:{:02} {zone} {year}",
+        clock / 3600,
+        clock / 60 % 60,
+        clock % 60
+    )
 }
 
 /// Format a unix millisecond timestamp as HTTP date (RFC 7231).
@@ -3271,18 +3343,14 @@ fn format_http_date(millis: u64) -> String {
     let seconds = time_of_day % 60;
 
     let weekday = ((days_since_epoch + 4) % 7) as usize; // Jan 1 1970 = Thursday (4)
-    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
     let (year, month, day) = days_to_date(days_since_epoch as i64);
-    let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
 
     format!(
         "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-        weekdays[weekday],
+        WEEKDAYS[weekday],
         day,
-        months[(month - 1) as usize],
+        MONTHS[(month - 1) as usize],
         year,
         hours,
         minutes,
@@ -3378,6 +3446,23 @@ mod tests {
     }
 
     // ── format_http_date ──────────────────────────────────────────────
+
+    #[test]
+    fn expired_retention_uses_pacific_time_at_dst_boundaries() {
+        assert_eq!(
+            expired_retention_argument(1),
+            "Wed Dec 31 16:00:00 PST 1969"
+        );
+        for (utc, expected) in [
+            ("2025-03-09T09:59:59Z", "Sun Mar 09 01:59:59 PST 2025"),
+            ("2025-03-09T10:00:00Z", "Sun Mar 09 03:00:00 PDT 2025"),
+            ("2025-11-02T08:59:59Z", "Sun Nov 02 01:59:59 PDT 2025"),
+            ("2025-11-02T09:00:00Z", "Sun Nov 02 01:00:00 PST 2025"),
+        ] {
+            let millis = xml::parse_object_lock_header_timestamp_millis(utc).unwrap();
+            assert_eq!(expired_retention_argument(millis), expected);
+        }
+    }
 
     #[test]
     fn format_http_date_epoch() {
@@ -4059,10 +4144,10 @@ mod tests {
             metadata: MetadataBlob::new(),
             system_metadata: SystemMetadata::new(),
             object_lock: s3_types::ObjectLockState {
-                retention: Some(ObjectRetention {
-                    mode: s3_types::ObjectLockMode::Governance,
-                    retain_until_unix_seconds: 1_775_001_600,
-                }),
+                retention: Some(
+                    ObjectRetention::new(s3_types::ObjectLockMode::Governance, 1_775_001_600_000)
+                        .unwrap(),
+                ),
                 legal_hold: s3_types::StoredLegalHoldStatus::On,
             },
             etag: "\"e\"".into(),
@@ -4291,10 +4376,10 @@ mod tests {
             metadata: MetadataBlob::new(),
             system_metadata: SystemMetadata::new(),
             object_lock: s3_types::ObjectLockState {
-                retention: Some(ObjectRetention {
-                    mode: s3_types::ObjectLockMode::Compliance,
-                    retain_until_unix_seconds: 1_775_001_600,
-                }),
+                retention: Some(
+                    ObjectRetention::new(s3_types::ObjectLockMode::Compliance, 1_775_001_600_000)
+                        .unwrap(),
+                ),
                 legal_hold: s3_types::StoredLegalHoldStatus::NotSet,
             },
             etag: "\"e\"".into(),
@@ -4438,10 +4523,9 @@ mod tests {
 
     #[test]
     fn get_object_retention_response() {
-        let resp = S3Response::get_object_retention(Some(ObjectRetention {
-            mode: s3_types::ObjectLockMode::Governance,
-            retain_until_unix_seconds: 1_775_001_600,
-        }));
+        let resp = S3Response::get_object_retention(Some(
+            ObjectRetention::new(s3_types::ObjectLockMode::Governance, 1_775_001_600_000).unwrap(),
+        ));
         assert_eq!(resp.status_code, 200);
         assert_eq!(find_header(&resp, "Content-Type"), None);
         let body = String::from_utf8(resp.into_test_body_bytes().unwrap()).unwrap();

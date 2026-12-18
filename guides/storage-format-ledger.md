@@ -20,12 +20,44 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Object Lock deadlines in milliseconds
+
+The current vector is PG schema **20**, canonical state **15**, checkpoint
+**13**, applied metadata command **21**, and storage RPC **43**. An absolute
+retention deadline is a Unix timestamp in milliseconds. The SQL column
+`object_lock_retain_until_ms` holds the positive integer deadline. The command
+and RPC encoders carry the same value as a little-endian u64. Construction
+and decoding both require a positive value no larger than `i64::MAX` so any
+accepted deadline can be persisted in SQLite. This includes
+retention updates and lock state on objects and multipart uploads.
+
+The old value had the same width in seconds. Reading it as milliseconds
+would let protected versions expire early. Each containing format advances
+and rejects the previous representation before it can be used.
+
+- [PG schema v20](../crates/storage/src/pg_store/schema_manifests/pg_schema_v20.catalogue)
+  pins the column names, constraints and state digest version.
+- [Checkpoint v13 with canonical state v15](../crates/storage/src/pg_store/testdata/checkpoint_v13_canonical_v15_pg_v20_sse_s3_v5.hex)
+  and [populated reclaim rows](../crates/storage/src/pg_store/testdata/checkpoint_v13_reclaim_rows.hex)
+  cover materialized rows and restoration.
+- [Command v21](../crates/storage/src/metadata_command_v21_sse_s3_v5_object_corpus.hex)
+  and [RPC v43 with command v21](../crates/storage/src/storage_rpc/testdata/stream_creation_rpc_v43_command_v21_sse_s3_v5.hex)
+  pin the composite bytes. The [RPC tests](../crates/storage/src/storage_rpc/tests.rs)
+  check exact millisecond bytes for object state and retention mutations.
+  The outer authentication binding stays at v2.
+- The control plane carries a versioned state digest. Its command v20,
+  state v32, runtime map digest v3 and RPC v18 retain their grammars.
+  With canonical state v15 the state aggregate SHA-256 is
+  `6b9798c185358f2e58687fa207f7de5f62a369f2fb62fdc35f1140a7de221fa4`
+  and the RPC operation catalogue SHA-256 is
+  `f07331d141d6c8dcf220a084a60e3cae2e32544b308d6f97040493b07e1cc442`.
+
 ## Retained shard read handles
 
 Storage RPC **42** adds message kind 178, `RetainedReadHandlesAcquire`.
 It pins historical shard files on the requesting session without granting
 active read authority. The frozen acquire frame in `storage_rpc/tests.rs`
-checks the tag and payload and rejects versions 41 and 43. The v41 frame
+records the v42 tag and payload for rejection by the v43 reader. The v41 frame
 corpora remain unchanged as rejection fixtures. The inner metadata command
 and durable formats are unchanged.
 
@@ -37,8 +69,8 @@ and `ee460a341685bbf7522014e706e038a372c37ddf13d389c47be346edeabbf808`.
 
 ## Reclaim historical placement ownership
 
-The current vector is PG schema **19**, canonical state **14**, checkpoint
-**12**, applied metadata command **20**, and storage RPC **42**. Standard and
+The preceding vector was PG schema **19**, canonical state **14**, checkpoint
+**12**, applied metadata command **20**, and storage RPC **41**. Standard and
 multipart reclaim child rows require a positive `placement_cluster_epoch`.
 The command and RPC reclaim segment encodings carry that epoch after
 `data_pg_id`; the canonical digest and checkpoint inventory include the new

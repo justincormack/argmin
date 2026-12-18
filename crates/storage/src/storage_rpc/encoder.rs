@@ -610,7 +610,7 @@ fn put_put_object_metadata_mutation(out: &mut Vec<u8>, mutation: &PutObjectMetad
         PutObjectMetadataMutation::DeleteTags => put_u8(out, 1),
         PutObjectMetadataMutation::PutRetention(retention) => {
             put_u8(out, 2);
-            put_u64(out, retention.retain_until_unix_seconds);
+            put_u64(out, retention.retain_until_unix_millis());
             put_u8(out, retention.mode as u8);
         }
         PutObjectMetadataMutation::PutLegalHold(legal_hold) => {
@@ -1719,7 +1719,7 @@ fn put_object_lock_state(out: &mut Vec<u8>, object_lock: ObjectLockState) {
         None => put_u8(out, 0),
         Some(retention) => {
             put_u8(out, 1);
-            put_u64(out, retention.retain_until_unix_seconds);
+            put_u64(out, retention.retain_until_unix_millis());
             put_u8(out, retention.mode as u8);
         }
     }

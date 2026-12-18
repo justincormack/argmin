@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 19;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 20;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -150,8 +150,8 @@ CREATE TABLE objects (
     object_lock_retention_mode INTEGER CHECK (
         object_lock_retention_mode IS NULL OR object_lock_retention_mode IN (0, 1)
     ),
-    object_lock_retain_until INTEGER CHECK (
-        object_lock_retain_until IS NULL OR object_lock_retain_until > 0
+    object_lock_retain_until_ms INTEGER CHECK (
+        object_lock_retain_until_ms IS NULL OR object_lock_retain_until_ms > 0
     ),
     object_lock_legal_hold INTEGER NOT NULL DEFAULT 0 CHECK (object_lock_legal_hold IN (0, 1, 2)),
     multipart_completion_upload_id TEXT,
@@ -181,7 +181,7 @@ CREATE TABLE objects (
         (status = 1 AND generation_id IS NULL AND data_layout = 0 AND parts_count IS NULL AND tags IS NULL AND metadata_blob IS NULL AND system_metadata_blob IS NULL
          AND size = 0 AND etag = X'' AND etag_kind = 0 AND storage_class = 0 AND ec_k = 0 AND ec_m = 0
          AND encryption_type IS NULL AND encryption_state IS NULL AND public_read = 0
-         AND object_lock_retention_mode IS NULL AND object_lock_retain_until IS NULL
+         AND object_lock_retention_mode IS NULL AND object_lock_retain_until_ms IS NULL
          AND object_lock_legal_hold = 0 AND became_noncurrent_at IS NULL)
     ),
     PRIMARY KEY (bucket, key, version_id)
@@ -239,8 +239,8 @@ CREATE TABLE multipart_uploads (
     object_lock_retention_mode INTEGER CHECK (
         object_lock_retention_mode IS NULL OR object_lock_retention_mode IN (0, 1)
     ),
-    object_lock_retain_until INTEGER CHECK (
-        object_lock_retain_until IS NULL OR object_lock_retain_until > 0
+    object_lock_retain_until_ms INTEGER CHECK (
+        object_lock_retain_until_ms IS NULL OR object_lock_retain_until_ms > 0
     ),
     object_lock_legal_hold INTEGER NOT NULL DEFAULT 0 CHECK (object_lock_legal_hold IN (0, 1, 2)),
     checksum_algorithm INTEGER,
@@ -857,8 +857,8 @@ CREATE TABLE metadata_command_replica_state (
     applied_log_hash_encoding_version INTEGER NOT NULL DEFAULT 1 \
         CHECK (applied_log_hash_encoding_version = 1),
     applied_log_hash  INTEGER NOT NULL DEFAULT 0,
-    state_digest_encoding_version INTEGER NOT NULL DEFAULT 14 \
-        CHECK (state_digest_encoding_version = 14),
+    state_digest_encoding_version INTEGER NOT NULL DEFAULT 15 \
+        CHECK (state_digest_encoding_version = 15),
     state_digest      INTEGER NOT NULL DEFAULT 0
 ) STRICT";
 
@@ -1239,17 +1239,17 @@ fn create_object_lock_triggers(conn: &Connection) -> Result<(), rusqlite::Error>
              WHERE NEW.object_lock_retention_mode IS NOT NULL
                AND NEW.object_lock_retention_mode NOT IN (0, 1);
            SELECT RAISE(ABORT, 'invalid object lock retain-until timestamp')
-             WHERE NEW.object_lock_retain_until IS NOT NULL
-               AND NEW.object_lock_retain_until <= 0;
+             WHERE NEW.object_lock_retain_until_ms IS NOT NULL
+               AND NEW.object_lock_retain_until_ms <= 0;
            SELECT RAISE(ABORT, 'invalid object lock legal hold')
              WHERE NEW.object_lock_legal_hold NOT IN (0, 1, 2);
            SELECT RAISE(ABORT, 'object lock retention mode/date must be set together')
-             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until IS NULL);
+             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until_ms IS NULL);
            SELECT RAISE(ABORT, 'delete markers cannot carry object lock state')
              WHERE NEW.status = 1
                AND (
                  NEW.object_lock_retention_mode IS NOT NULL
-                 OR NEW.object_lock_retain_until IS NOT NULL
+                 OR NEW.object_lock_retain_until_ms IS NOT NULL
                  OR NEW.object_lock_legal_hold != 0
                );
          END;
@@ -1260,17 +1260,17 @@ fn create_object_lock_triggers(conn: &Connection) -> Result<(), rusqlite::Error>
              WHERE NEW.object_lock_retention_mode IS NOT NULL
                AND NEW.object_lock_retention_mode NOT IN (0, 1);
            SELECT RAISE(ABORT, 'invalid object lock retain-until timestamp')
-             WHERE NEW.object_lock_retain_until IS NOT NULL
-               AND NEW.object_lock_retain_until <= 0;
+             WHERE NEW.object_lock_retain_until_ms IS NOT NULL
+               AND NEW.object_lock_retain_until_ms <= 0;
            SELECT RAISE(ABORT, 'invalid object lock legal hold')
              WHERE NEW.object_lock_legal_hold NOT IN (0, 1, 2);
            SELECT RAISE(ABORT, 'object lock retention mode/date must be set together')
-             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until IS NULL);
+             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until_ms IS NULL);
            SELECT RAISE(ABORT, 'delete markers cannot carry object lock state')
              WHERE NEW.status = 1
                AND (
                  NEW.object_lock_retention_mode IS NOT NULL
-                 OR NEW.object_lock_retain_until IS NOT NULL
+                 OR NEW.object_lock_retain_until_ms IS NOT NULL
                  OR NEW.object_lock_legal_hold != 0
                );
          END;
@@ -1281,12 +1281,12 @@ fn create_object_lock_triggers(conn: &Connection) -> Result<(), rusqlite::Error>
              WHERE NEW.object_lock_retention_mode IS NOT NULL
                AND NEW.object_lock_retention_mode NOT IN (0, 1);
            SELECT RAISE(ABORT, 'invalid multipart object lock retain-until timestamp')
-             WHERE NEW.object_lock_retain_until IS NOT NULL
-               AND NEW.object_lock_retain_until <= 0;
+             WHERE NEW.object_lock_retain_until_ms IS NOT NULL
+               AND NEW.object_lock_retain_until_ms <= 0;
            SELECT RAISE(ABORT, 'invalid multipart object lock legal hold')
              WHERE NEW.object_lock_legal_hold NOT IN (0, 1, 2);
            SELECT RAISE(ABORT, 'multipart object lock retention mode/date must be set together')
-             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until IS NULL);
+             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until_ms IS NULL);
          END;
          CREATE TRIGGER check_multipart_object_lock_update
          BEFORE UPDATE ON multipart_uploads
@@ -1295,12 +1295,12 @@ fn create_object_lock_triggers(conn: &Connection) -> Result<(), rusqlite::Error>
              WHERE NEW.object_lock_retention_mode IS NOT NULL
                AND NEW.object_lock_retention_mode NOT IN (0, 1);
            SELECT RAISE(ABORT, 'invalid multipart object lock retain-until timestamp')
-             WHERE NEW.object_lock_retain_until IS NOT NULL
-               AND NEW.object_lock_retain_until <= 0;
+             WHERE NEW.object_lock_retain_until_ms IS NOT NULL
+               AND NEW.object_lock_retain_until_ms <= 0;
            SELECT RAISE(ABORT, 'invalid multipart object lock legal hold')
              WHERE NEW.object_lock_legal_hold NOT IN (0, 1, 2);
            SELECT RAISE(ABORT, 'multipart object lock retention mode/date must be set together')
-             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until IS NULL);
+             WHERE (NEW.object_lock_retention_mode IS NULL) != (NEW.object_lock_retain_until_ms IS NULL);
          END;",
     )?;
 
@@ -1392,6 +1392,10 @@ mod tests {
         FrozenPgSchemaManifest {
             version: 19,
             catalogue: include_str!("schema_manifests/pg_schema_v19.catalogue"),
+        },
+        FrozenPgSchemaManifest {
+            version: 20,
+            catalogue: include_str!("schema_manifests/pg_schema_v20.catalogue"),
         },
     ];
 
@@ -1539,7 +1543,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             frozen_versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
         );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
@@ -1670,7 +1674,7 @@ mod tests {
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
         for version in [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21,
         ] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();

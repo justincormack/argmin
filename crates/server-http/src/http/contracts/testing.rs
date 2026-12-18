@@ -52,7 +52,9 @@ type WorkGate = (
     tokio::sync::oneshot::Sender<()>,
     std::sync::mpsc::Receiver<()>,
 );
+type PutCommitAction = Box<dyn FnOnce(&crate::http::HttpFrontend) + Send>;
 struct Controls {
+    before_put_commit: Option<PutCommitAction>,
     observer: Observer,
     preparation_gate: Option<WorkGate>,
     request_panic: Option<(RequestWorkerPoint, Box<dyn std::any::Any + Send>)>,
@@ -86,6 +88,7 @@ pub(in crate::http) fn observe_host(
         panic!("test controls already registered for this server host");
     };
     entry.insert(Controls {
+        before_put_commit: None,
         observer: Arc::new(observer),
         preparation_gate: None,
         request_panic: None,
@@ -102,7 +105,32 @@ pub(in crate::http) fn observe_host(
     ObserverGuard(host_id.to_string())
 }
 
+pub(super) fn before_put_commit(frontend: &crate::http::HttpFrontend) {
+    let action = controls()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(frontend.host_id.as_ref())
+        .and_then(|controls| controls.before_put_commit.take());
+    if let Some(action) = action {
+        action(frontend);
+    }
+}
+
 impl ObserverGuard {
+    pub(in crate::http) fn on_next_put_commit(
+        &self,
+        action: impl FnOnce(&crate::http::HttpFrontend) + Send + 'static,
+    ) {
+        let previous = controls()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&self.0)
+            .unwrap()
+            .before_put_commit
+            .replace(Box::new(action));
+        assert!(previous.is_none());
+    }
+
     /// Watches the next mapped owner's actual destruction, not client EOF or
     /// a transport notification issued while its source is still owned.
     pub(in crate::http) fn next_mapped_release(&self) -> tokio::sync::oneshot::Receiver<()> {

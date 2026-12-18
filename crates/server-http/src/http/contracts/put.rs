@@ -8,8 +8,10 @@ use super::*;
 pub(in crate::http) mod checksums;
 use crate::http::conditional::{parse_put_condition, WriteConditionError};
 use crate::http::router::BufferedPut;
+use crate::http::serve::put_body::Ready;
 use crate::http::*;
 use checksums::Checksums;
+use server_core::error::WriteObjectLockError;
 
 /// Keep the selected PUT contract with the request across worker handoff.
 ///
@@ -90,6 +92,7 @@ impl StreamingPutRequest {
             system_metadata: write.system_metadata,
             cond: write.condition,
             sse_customer: write.sse_customer,
+            retain_until_header: req.header(object_lock::DATE).map(Into::into),
             authorized_write: RwLock::new(write.authorized),
             auth_mode: auth.mode,
             streaming_signing: auth.streaming,
@@ -145,6 +148,7 @@ struct BufferedWrite<'a> {
     contract: &'a Arc<Contract>,
     admission: &'a storage::StorageClusterRouteAdmission,
     bytes: &'a [u8],
+    retain_until_header: Option<&'a str>,
     metadata: MetadataBlob,
     condition: WriteCondition,
     authorized: AuthorizedPutObjectWrite,
@@ -153,6 +157,8 @@ struct BufferedWrite<'a> {
 
 impl VerifiedBody<BufferedWrite<'_>> {
     fn commit(self, frontend: &HttpFrontend) -> Result<S3Response, Failure> {
+        #[cfg(test)]
+        super::testing::before_put_commit(frontend);
         let write = self.body();
         let result = frontend
             .coordinator
@@ -166,10 +172,50 @@ impl VerifiedBody<BufferedWrite<'_>> {
                 },
                 &write.authorized,
             )
-            .map_err(|error| write.contract.authority(Stage::Execution).failure(error))?;
+            .map_err(|error| commit_failure(write.contract, write.retain_until_header, error))?;
         let mut response = S3Response::put_object(&result);
         apply_sse_customer_write_response_headers(&mut response, write.sse_customer.as_ref());
         Ok(response)
+    }
+}
+
+// Derive the response identity and original retention header from the
+// verified body. A non-capturing commit function consumes that same body.
+pub(in crate::http) fn execute_put<T>(
+    frontend: &HttpFrontend,
+    ready: Ready<T>,
+    commit: fn(&HttpFrontend, Ready<T>) -> Result<S3Response, ServerError>,
+) -> Result<DispatchedResponse, Failure> {
+    #[cfg(test)]
+    super::testing::before_put_commit(frontend);
+    let ctx = Arc::clone(&ready.stream().ctx);
+    commit(frontend, ready)
+        .map_err(|error| commit_failure(&ctx.contract, ctx.retain_until_header.as_deref(), error))
+        .map(|response| DispatchedResponse::success(response, Arc::clone(&ctx.contract)))
+}
+
+// The coordinator rechecks retention during commit. A deadline may have
+// passed while receiving the body. Preserve the original spelling in XML.
+fn commit_failure(
+    contract: &Arc<Contract>,
+    retain_until: Option<&str>,
+    error: ServerError,
+) -> Failure {
+    let authority = contract.authority(Stage::Execution);
+    match error {
+        ServerError::WriteObjectLockRequiresChecksum => ChecksumRejection::object_lock(authority),
+        ServerError::WriteObjectLockHeader(WriteObjectLockError::PastDate) => PutRejection::reject(
+            authority,
+            PutValidationError::ObjectLock(WriteObjectLockError::PastDate),
+            retain_until,
+        ),
+        ServerError::WriteObjectLockNotConfigured => {
+            PutRejection::reject(authority, PutValidationError::LockNotConfigured, None)
+        }
+        ServerError::AccessControlListNotSupported => {
+            PutRejection::reject(authority, PutValidationError::AclNotSupported, None)
+        }
+        other => authority.failure(other),
     }
 }
 
@@ -188,19 +234,65 @@ pub(in crate::http) enum PutValidationError {
     Condition(WriteConditionError),
     Kms,
     LockNotConfigured,
+    ObjectLock(WriteObjectLockError),
+    InvalidCannedAcl,
+    AclNotSupported,
 }
 
 /// No caller can attach an error, header name or diagnostic from a
 /// different request. The renderer only borrows the complete rejection.
 pub(in crate::http) struct PutRejection {
-    contract: Arc<Contract>,
+    authority: Authority,
     kind: PutValidationError,
+    argument_value: Option<String>,
     source: Arc<ServerError>,
 }
 
 impl PutRejection {
-    pub(super) fn contract(&self) -> &Arc<Contract> {
-        &self.contract
+    pub(in crate::http) fn argument_value(&self) -> Option<&str> {
+        self.argument_value.as_deref()
+    }
+
+    fn reject(authority: Authority, kind: PutValidationError, value: Option<&str>) -> Failure {
+        use PutValidationError as E;
+        let source = match kind {
+            E::DuplicateIfMatch => ServerError::InvalidRequest {
+                reason: "Duplicate header name found: If-Match".into(),
+            },
+            E::DuplicateIfNoneMatch => ServerError::InvalidRequest {
+                reason: "Duplicate header name found: If-None-Match".into(),
+            },
+            E::RenameSource => ServerError::HeaderNotImplemented {
+                header: "x-amz-rename-source".into(),
+            },
+            E::WriteOffset => ServerError::HeaderNotImplemented {
+                header: "x-amz-write-offset-bytes".into(),
+            },
+            E::RenameObject => ServerError::QueryParameterNotImplemented {
+                query_parameter: "renameObject".into(),
+            },
+            E::Condition(WriteConditionError::EmptyIfMatch) => ServerError::InvalidArgument {
+                reason: "The value provided for the If-Match query parameter cannot be empty for this API.".into(),
+            },
+            E::Condition(error) => ServerError::HeaderNotImplemented {
+                header: error.header().into(),
+            },
+            E::Kms => ManagedEncryptionError::Kms.into(),
+            E::ObjectLock(error) => ServerError::WriteObjectLockHeader(error),
+            E::AclNotSupported => ServerError::AccessControlListNotSupported,
+            E::InvalidCannedAcl => ServerError::InvalidArgument { reason: "invalid x-amz-acl value".into() },
+            E::LockNotConfigured => ServerError::WriteObjectLockNotConfigured,
+        };
+        Failure(FailureKind::Put(PutRejection {
+            authority,
+            argument_value: value.map(str::to_owned),
+            kind,
+            source: Arc::new(source),
+        }))
+    }
+
+    pub(super) fn authority(&self) -> &Authority {
+        &self.authority
     }
 
     pub(in crate::http) fn kind(&self) -> PutValidationError {
@@ -217,11 +309,11 @@ impl PutRejection {
     }
 
     pub(in crate::http) fn resource(&self) -> &str {
-        &self.contract.resource
+        &self.authority.contract.resource
     }
 
     pub(in crate::http) fn wire_ids(&self) -> &WireResponseIds {
-        &self.contract.context.wire_ids
+        &self.authority.contract.context.wire_ids
     }
 }
 
@@ -347,37 +439,7 @@ impl SelectedPut {
     }
 
     fn reject(&self, kind: PutValidationError) -> Failure {
-        use PutValidationError as E;
-        let source = match kind {
-            E::DuplicateIfMatch => ServerError::InvalidRequest {
-                reason: "Duplicate header name found: If-Match".into(),
-            },
-            E::DuplicateIfNoneMatch => ServerError::InvalidRequest {
-                reason: "Duplicate header name found: If-None-Match".into(),
-            },
-            E::RenameSource => ServerError::HeaderNotImplemented {
-                header: "x-amz-rename-source".into(),
-            },
-            E::WriteOffset => ServerError::HeaderNotImplemented {
-                header: "x-amz-write-offset-bytes".into(),
-            },
-            E::RenameObject => ServerError::QueryParameterNotImplemented {
-                query_parameter: "renameObject".into(),
-            },
-            E::Condition(WriteConditionError::EmptyIfMatch) => ServerError::InvalidArgument {
-                reason: "The value provided for the If-Match query parameter cannot be empty for this API.".into(),
-            },
-            E::Condition(error) => ServerError::HeaderNotImplemented {
-                header: error.header().into(),
-            },
-            E::Kms => ManagedEncryptionError::Kms.into(),
-            E::LockNotConfigured => ServerError::WriteObjectLockNotConfigured,
-        };
-        Failure(FailureKind::Put(PutRejection {
-            contract: Arc::clone(&self.contract),
-            kind,
-            source: Arc::new(source),
-        }))
+        PutRejection::reject(self.contract.authority(Stage::Validation), kind, None)
     }
 }
 
@@ -403,32 +465,25 @@ impl PutRoute<'_> {
             }
         };
         let req = request.request();
+        if let Some(owner) = expected_bucket_owner(req) {
+            frontend
+                .coordinator
+                .check_put_bucket_owner(admission, bucket, owner)
+                .map_err(|error| put.contract.authority(Stage::Execution).failure(error))?;
+        }
         let encryption_headers = encryption::PutHeaders::select(req)
             .map_err(|rejection| put.encryption_failure(EncryptionOutcome::Header(rejection)))?;
         let condition = put.condition.as_ref().map_err(|e| put.reject(*e))?;
         let shared = |error| put.contract.authority(Stage::Validation).failure(error);
         let checksums = Checksums::declare(put, req)?;
-        let object_lock = parse_object_lock_headers(req).map_err(shared)?;
         if matches!(self, Self::Streaming { chunked: false, .. })
             && req.header("content-length").is_none()
         {
             return Err(shared(ServerError::MissingContentLength));
         }
-        let selected_encryption = encryption_headers.validate().map_err(|error| match error {
-            encryption::PutError::Invalid(rejection) => {
-                put.encryption_failure(EncryptionOutcome::Header(rejection))
-            }
-            encryption::PutError::Kms => put.reject(E::Kms),
-        })?;
-        let encryption = selected_encryption.request();
         let inline_tags = req
             .header("x-amz-tagging")
-            .map(|value| {
-                xml::TagSet::new(
-                    xml::parse_url_encoded_tags(value)?,
-                    s3_types::MAX_OBJECT_TAGS,
-                )
-            })
+            .map(xml::parse_url_encoded_tags)
             .transpose()
             .map_err(shared)?
             .filter(|tags| !tags.is_empty());
@@ -441,7 +496,25 @@ impl PutRoute<'_> {
                 .strip_aws_chunked_content_encoding()
                 .map_err(shared)?;
         }
-        let acl = parse_put_object_write_acl(req).map_err(shared)?;
+        use crate::coordinator::{PutObjectAcl, PutObjectWriteAcl};
+        let acl = match parse_put_object_write_acl(req).map_err(shared)? {
+            PutObjectWriteAcl::Canned(PutObjectAcl::Invalid("")) => PutObjectWriteAcl::None,
+            PutObjectWriteAcl::Canned(PutObjectAcl::Invalid(value)) => {
+                return Err(PutRejection::reject(
+                    put.contract.authority(Stage::Validation),
+                    E::InvalidCannedAcl,
+                    Some(value),
+                ));
+            }
+            acl => acl,
+        };
+        let selected_encryption = encryption_headers.validate().map_err(|error| match error {
+            encryption::PutError::Invalid(rejection) => {
+                put.encryption_failure(EncryptionOutcome::Header(rejection))
+            }
+            encryption::PutError::Kms => put.reject(E::Kms),
+        })?;
+        let encryption = selected_encryption.request();
         let key = parse_object_key(key).map_err(shared)?;
         let requester = frontend.requester_from_auth(auth, req).map_err(shared)?;
         let policy_context = put_object_policy_context_from_request(
@@ -479,12 +552,26 @@ impl PutRoute<'_> {
                     .with_conditional_execution(put.contract.conditional_execution()),
                     acl,
                     policy_context,
-                    object_lock,
+                    object_lock: object_lock::put_headers(req)
+                        .map(|state| checksums.lock_declaration(state)),
                     tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     encryption,
                 },
             )
             .map_err(|error| match error {
+                ServerError::WriteObjectLockRequiresChecksum => {
+                    ChecksumRejection::object_lock(put.contract.authority(Stage::Validation))
+                }
+                ServerError::WriteObjectLockHeader(error) => PutRejection::reject(
+                    put.contract.authority(Stage::Validation),
+                    E::ObjectLock(error),
+                    object_lock::argument_value(req, error),
+                ),
+                ServerError::AccessControlListNotSupported => PutRejection::reject(
+                    put.contract.authority(Stage::Execution),
+                    E::AclNotSupported,
+                    None,
+                ),
                 ServerError::WriteObjectLockNotConfigured => put.reject(E::LockNotConfigured),
                 ServerError::WriteEncryptionUnavailable(provider) => {
                     put.encryption_failure(EncryptionOutcome::Provider(provider, Arc::new(error)))
@@ -494,7 +581,6 @@ impl PutRoute<'_> {
                 }
                 error => put.contract.authority(Stage::Execution).failure(error),
             })?;
-        checksums.require_for_retention(put, &object_lock)?;
         Ok((
             PreparedWrite {
                 key,

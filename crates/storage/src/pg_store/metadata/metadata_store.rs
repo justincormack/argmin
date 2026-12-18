@@ -1300,13 +1300,8 @@ impl PgMetadataStore for PgStore {
                     .system_metadata_blob
                     .as_ref()
                     .map(SerializedSystemMetadataBlob::as_slice);
-                let (object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) =
-                    Self::object_lock_sql_values(req.object_lock).map_err(|e| {
-                        MetadataError::Db {
-                            context: "put object meta (encode object lock)",
-                            source: e.into(),
-                        }
-                    })?;
+                let (object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) =
+                    Self::object_lock_sql_values(req.object_lock);
                 let encryption_type = req.encryption.encryption_type() as u8;
                 let encryption_state = req.encryption.encode_state();
                 self.advance_object_version_counter_in_open_txn(
@@ -1323,12 +1318,12 @@ impl PgMetadataStore for PgStore {
                 let sql = if req.version_id.is_null() {
                     "INSERT OR REPLACE INTO objects \
                      (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-                      storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+                      storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
                 } else {
                     "INSERT INTO objects \
                      (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-                      storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+                      storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
                 };
                 self.execute_cached_metadata(
@@ -1358,7 +1353,7 @@ impl PgMetadataStore for PgStore {
                         Self::serialize_acl_grants(&req.acl_grants),
                         i32::from(req.public_read),
                         object_lock_retention_mode,
-                        object_lock_retain_until,
+                        object_lock_retain_until_ms,
                         object_lock_legal_hold,
                     ],
                     "put object meta",
@@ -1407,7 +1402,7 @@ impl PgMetadataStore for PgStore {
         self.query_row_cached_optional_metadata(
             "SELECT bucket, key, version_id, generation_id, size, etag, etag_kind, \
              last_modified, storage_class, ec_k, ec_m, status, tags, \
-             data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold \
+             data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold \
              , became_noncurrent_at \
              FROM objects WHERE bucket = ?1 AND key = ?2 \
              ORDER BY write_sequence DESC LIMIT 1",
@@ -1436,7 +1431,7 @@ impl PgMetadataStore for PgStore {
         self.query_row_cached_optional_metadata(
             "SELECT bucket, key, version_id, generation_id, size, etag, etag_kind, \
              last_modified, storage_class, ec_k, ec_m, status, tags, \
-             data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold \
+             data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold \
              , became_noncurrent_at \
              FROM objects WHERE bucket = ?1 AND key = ?2 AND version_id = ?3",
             params![bucket, key, version_id.to_u64() as i64],
@@ -1493,21 +1488,13 @@ impl PgMetadataStore for PgStore {
         version_id: VersionId,
         retention: ObjectRetention,
     ) -> Result<(), MetadataError> {
-        let retain_until =
-            i64::try_from(retention.retain_until_unix_seconds).map_err(|_| MetadataError::Db {
-                context: "put object retention (encode retain-until)",
-                source: crate::error::DatabaseError::to_sql_conversion_failure(Box::from(format!(
-                    "object lock retain-until exceeds SQLite INTEGER: {}",
-                    retention.retain_until_unix_seconds
-                ))),
-            })?;
         let updated = self.execute_cached_metadata(
             "UPDATE objects \
-             SET object_lock_retention_mode = ?1, object_lock_retain_until = ?2 \
+             SET object_lock_retention_mode = ?1, object_lock_retain_until_ms = ?2 \
              WHERE bucket = ?3 AND key = ?4 AND version_id = ?5 AND status = ?6",
             params![
                 retention.mode as u8,
-                retain_until,
+                retention.retain_until_unix_millis(),
                 bucket,
                 key,
                 version_id.to_u64() as i64,
@@ -1684,7 +1671,7 @@ impl PgMetadataStore for PgStore {
                    o.data_layout, o.parts_count, o.metadata_blob, o.system_metadata_blob, \
                    o.encryption_type, o.encryption_state, o.owner_principal, o.owner_canonical_id, \
                    o.acl_grants, o.public_read, o.object_lock_retention_mode, \
-                   o.object_lock_retain_until, o.object_lock_legal_hold, \
+                   o.object_lock_retain_until_ms, o.object_lock_legal_hold, \
                    o.became_noncurrent_at \
             FROM objects o \
             WHERE {where_str} AND o.status = 0 \
@@ -1808,7 +1795,7 @@ impl PgMetadataStore for PgStore {
         let sql = format!(
             "SELECT bucket, key, version_id, generation_id, size, etag, etag_kind, \
              last_modified, storage_class, ec_k, ec_m, status, tags, \
-             data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold \
+             data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold \
              , became_noncurrent_at \
              FROM objects \
              WHERE {where_str} \
@@ -1872,7 +1859,7 @@ impl PgMetadataStore for PgStore {
             .prepare_cached(
                 "SELECT bucket, key, version_id, generation_id, size, etag, etag_kind, \
                  last_modified, storage_class, ec_k, ec_m, status, tags, \
-                 data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold, became_noncurrent_at \
+                 data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold, became_noncurrent_at \
                  FROM objects \
                  WHERE bucket = ?1 AND key = ?2 \
                  ORDER BY write_sequence DESC",
@@ -4003,7 +3990,7 @@ impl PgMetadataStore for PgStore {
             .query_row(
                 "SELECT upload_id, bucket, key, initiated_at, state, tags, metadata_blob, \
                  system_metadata_blob, owner_principal, owner_canonical_id, initiator_principal, initiator_canonical_id, \
-                 checksum_algorithm, checksum_type, encryption_type, encryption_state, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold, object_generation_id, initiated_object_kind, initiated_object_version_id, initiated_object_generation_or_write_sequence \
+                 checksum_algorithm, checksum_type, encryption_type, encryption_state, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold, object_generation_id, initiated_object_kind, initiated_object_version_id, initiated_object_generation_or_write_sequence \
                  FROM multipart_uploads WHERE upload_id = ?1",
                 params![upload_id.as_str()],
                 |row| {
@@ -4312,7 +4299,7 @@ impl PgMetadataStore for PgStore {
         let sql = format!(
             "SELECT upload_id, bucket, key, initiated_at, state, tags, metadata_blob, \
              system_metadata_blob, owner_principal, owner_canonical_id, initiator_principal, initiator_canonical_id, \
-             checksum_algorithm, checksum_type, encryption_type, encryption_state, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold, object_generation_id, initiated_object_kind, initiated_object_version_id, initiated_object_generation_or_write_sequence \
+             checksum_algorithm, checksum_type, encryption_type, encryption_state, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold, object_generation_id, initiated_object_kind, initiated_object_version_id, initiated_object_generation_or_write_sequence \
              FROM multipart_uploads \
              WHERE {where_str} \
              ORDER BY key ASC, listing_cluster_epoch ASC, listing_log_index ASC, upload_id ASC \
@@ -5197,8 +5184,8 @@ impl PgMetadataStore for PgStore {
                 }
                 (omitted, omitted_part_numbers)
             };
-            let (object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) =
-                Self::object_lock_sql_values(obj.object_lock)?;
+            let (object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) =
+                Self::object_lock_sql_values(obj.object_lock);
             let write_sequence = self
                 .next_object_write_sequence(obj.bucket.as_str(), obj.key.as_str())
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -5222,12 +5209,12 @@ impl PgMetadataStore for PgStore {
             let obj_sql = if obj.version_id.is_null() {
                 "INSERT OR REPLACE INTO objects \
                  (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-                  storage_class, ec_k, ec_m, status, tags, data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+                  storage_class, ec_k, ec_m, status, tags, data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
             } else {
                 "INSERT INTO objects \
                  (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-                  storage_class, ec_k, ec_m, status, tags, data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+                  storage_class, ec_k, ec_m, status, tags, data_layout, parts_count, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
             };
             self.conn.execute(
@@ -5257,7 +5244,7 @@ impl PgMetadataStore for PgStore {
                     Self::serialize_acl_grants(&obj.acl_grants),
                     i32::from(obj.public_read),
                     object_lock_retention_mode,
-                    object_lock_retain_until,
+                    object_lock_retain_until_ms,
                     object_lock_legal_hold,
                 ],
             )?;
@@ -5721,11 +5708,8 @@ impl PgMetadataStore for PgStore {
                 .system_metadata_blob
                 .as_ref()
                 .map(SerializedSystemMetadataBlob::as_slice);
-            let (object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) =
-                Self::object_lock_sql_values(obj.object_lock).map_err(|e| MetadataError::Db {
-                    context: "put segment object (encode object lock)",
-                    source: e.into(),
-                })?;
+            let (object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) =
+                Self::object_lock_sql_values(obj.object_lock);
             let encryption_type = obj.encryption.encryption_type() as u8;
             let encryption_state = obj.encryption.encode_state();
             let write_sequence =
@@ -5745,12 +5729,12 @@ impl PgMetadataStore for PgStore {
             let obj_sql = if obj.version_id.is_null() {
                 "INSERT OR REPLACE INTO objects \
                  (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-                  storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+                  storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
             } else {
                 "INSERT INTO objects \
                  (bucket, key, version_id, write_sequence, generation_id, size, etag, etag_kind, last_modified, \
-                  storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until, object_lock_legal_hold) \
+                  storage_class, ec_k, ec_m, status, data_layout, parts_count, tags, metadata_blob, system_metadata_blob, encryption_type, encryption_state, owner_principal, owner_canonical_id, acl_grants, public_read, object_lock_retention_mode, object_lock_retain_until_ms, object_lock_legal_hold) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
             };
             self.conn
@@ -5781,7 +5765,7 @@ impl PgMetadataStore for PgStore {
                         Self::serialize_acl_grants(&obj.acl_grants),
                         i32::from(obj.public_read),
                         object_lock_retention_mode,
-                        object_lock_retain_until,
+                        object_lock_retain_until_ms,
                         object_lock_legal_hold,
                     ],
                 )

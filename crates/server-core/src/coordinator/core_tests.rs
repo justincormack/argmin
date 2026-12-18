@@ -832,10 +832,7 @@ fn buffered_metadata_operations_recheck_request_admission_deadline_before_storag
                 test_requester(),
                 None,
             ),
-            retention: ObjectRetention {
-                mode: ObjectLockMode::Governance,
-                retain_until_unix_seconds: 3_600,
-            },
+            retention: ObjectRetention::new(ObjectLockMode::Governance, 3_600).unwrap(),
             bypass_governance: false,
         };
         let put_legal_hold_request = PutObjectLegalHoldRequest {
@@ -1855,7 +1852,9 @@ fn stream_put_creation_expires_at_pending_install_effect_boundary() {
             ),
             acl: NO_PUT_OBJECT_ACL.into(),
             policy_context: PutObjectPolicyContext::default(),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: None,
             encryption: WriteEncryptionRequest::none(),
         },
@@ -1899,7 +1898,9 @@ fn stream_put_creation_expires_at_pending_install_effect_boundary() {
                 ),
                 acl: NO_PUT_OBJECT_ACL.into(),
                 policy_context: PutObjectPolicyContext::default(),
-                object_lock: ObjectLockState::default(),
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                    ObjectLockState::default(),
+                )),
                 tags: None,
                 encryption: WriteEncryptionRequest::none(),
             },
@@ -2552,7 +2553,9 @@ fn stream_put_finalization_expires_inside_command_build() {
                 ),
                 acl: NO_PUT_OBJECT_ACL.into(),
                 policy_context: PutObjectPolicyContext::default(),
-                object_lock: ObjectLockState::default(),
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                    ObjectLockState::default(),
+                )),
                 tags: None,
                 encryption: WriteEncryptionRequest::none(),
             },
@@ -5547,10 +5550,11 @@ fn object_metadata_operations_reject_admission_from_an_unrelated_coordinator() {
         ),
         tags: &canary_tags,
     };
-    let baseline_retention = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 3_600,
-    };
+    let baseline_retention = ObjectRetention::new(
+        ObjectLockMode::Governance,
+        Coordinator::current_unix_millis().unwrap() + 3_600_000,
+    )
+    .unwrap();
     let put_retention_request = PutObjectRetentionRequest {
         object: object_version_request_with_expected_owner(
             "bucket",
@@ -5662,10 +5666,11 @@ fn object_metadata_operations_reject_admission_from_an_unrelated_coordinator() {
             test_requester(),
             None,
         ),
-        retention: ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: baseline_retention.retain_until_unix_seconds + 3_600,
-        },
+        retention: ObjectRetention::new(
+            ObjectLockMode::Governance,
+            baseline_retention.retain_until_unix_millis() + 3_600_000,
+        )
+        .unwrap(),
         bypass_governance: false,
     };
     let rejected_legal_hold = PutObjectLegalHoldRequest {
@@ -9889,10 +9894,11 @@ fn put_object_retention_epoch_change_before_metadata_apply_commits_once_on_pinne
         }),
     );
 
-    let retention = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 3600,
-    };
+    let retention = ObjectRetention::new(
+        ObjectLockMode::Governance,
+        Coordinator::current_unix_millis().unwrap() + 3_600_000,
+    )
+    .unwrap();
     let retention_coord = Arc::clone(&coord);
     let retention_thread = thread::spawn(move || {
         put_object_retention_test(

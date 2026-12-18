@@ -332,11 +332,6 @@ impl Contract {
             E::AccessDenied | E::BucketNotFound { .. } => {
                 matches!(stage, Stage::Execution | Stage::Admission)
             }
-            // Write authorization runs inside coordinator execution for both
-            // buffered PUT and streaming preparation, never route admission.
-            E::AccessControlListNotSupported => {
-                stage == Stage::Execution && matches!(self.profile, Profile::Put { .. })
-            }
             // Retention updates and protected deletes are separate operations;
             // neither ordinary PUT nor GET produces this specialized denial.
             E::ObjectLockProtectedAccessDenied => false,
@@ -348,10 +343,7 @@ impl Contract {
                 stage,
                 Stage::Authentication | Stage::Validation | Stage::Execution | Stage::RequestBody
             ),
-            E::InvalidArgument { .. } => {
-                stage == Stage::Validation
-                    || (stage == Stage::Execution && matches!(self.profile, Profile::Put { .. }))
-            }
+            E::InvalidArgument { .. } => stage == Stage::Validation,
             // reject_streaming_fallthrough also runs on buffered GET: these
             // describe unsupported streaming input, not write metadata.
             E::MissingContentLength | E::UnsupportedStreamingToken { .. } => {
@@ -660,10 +652,4 @@ pub(super) fn validation_error(contract: &Arc<Contract>, error: ServerError) -> 
 
 pub(super) use buffered::handle as handle_buffered;
 
-pub(super) fn execute_put(
-    ctx: &super::StreamingPutContext,
-    action: impl FnOnce() -> Result<S3Response, ServerError>,
-) -> Result<DispatchedResponse, Failure> {
-    execute(ctx, action)
-        .map(|response| DispatchedResponse::success(response, Arc::clone(&ctx.contract)))
-}
+pub(super) use put::execute_put;

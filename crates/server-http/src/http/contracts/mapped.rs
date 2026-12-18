@@ -74,7 +74,6 @@ source_identities! {
     InvalidChunkSize => ServerError::InvalidChunkSize { .. },
     AccessDenied => ServerError::AccessDenied,
     ObjectLockProtected => ServerError::ObjectLockProtectedAccessDenied,
-    AclNotSupported => ServerError::AccessControlListNotSupported,
     BucketNotFound => ServerError::BucketNotFound { .. },
     InvalidRequest => ServerError::InvalidRequest { .. },
     InvalidArgument => ServerError::InvalidArgument { .. },
@@ -541,7 +540,7 @@ pub(super) fn put_checksum_failed(rejection: &ChecksumRejection) -> DispatchedRe
 
 pub(super) fn put_validation_failed(rejection: &PutRejection) -> DispatchedResponse {
     finish_selected(
-        &rejection.contract().authority(Stage::Validation),
+        rejection.authority(),
         Arc::clone(rejection.source()),
         (
             Identity::PutValidation(rejection.kind()),

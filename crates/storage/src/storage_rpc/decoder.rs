@@ -1287,10 +1287,7 @@ impl<'a> StorageRpcDecoder<'a> {
                 Ok(PutObjectMetadataMutation::PutTags(tags))
             }
             1 => Ok(PutObjectMetadataMutation::DeleteTags),
-            2 => Ok(PutObjectMetadataMutation::PutRetention(ObjectRetention {
-                retain_until_unix_seconds: self.read_u64()?,
-                mode: self.read_object_lock_mode()?,
-            })),
+            2 => Ok(PutObjectMetadataMutation::PutRetention(self.read_object_retention()?)),
             3 => Ok(PutObjectMetadataMutation::PutLegalHold(
                 StoredLegalHoldStatus::from_u8(self.read_u8()?).ok_or(
                     StorageRpcPayloadError::InvalidObjectMetadataRequest(
@@ -2954,13 +2951,19 @@ impl<'a> StorageRpcDecoder<'a> {
         }
     }
 
+    fn read_object_retention(&mut self) -> Result<ObjectRetention, StorageRpcPayloadError> {
+        let millis = self.read_u64()?;
+        ObjectRetention::new(self.read_object_lock_mode()?, millis).ok_or(
+            StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                "invalid object-lock retention deadline",
+            ),
+        )
+    }
+
     fn read_object_lock_state(&mut self) -> Result<ObjectLockState, StorageRpcPayloadError> {
         let retention = match self.read_u8()? {
             0 => None,
-            1 => Some(ObjectRetention {
-                retain_until_unix_seconds: self.read_u64()?,
-                mode: self.read_object_lock_mode()?,
-            }),
+            1 => Some(self.read_object_retention()?),
             _ => {
                 return Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
                     "invalid object-lock retention tag",

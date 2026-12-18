@@ -468,7 +468,9 @@ mod tests {
         const V40_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 40, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 181, 101, 54, 146, 135, 48, 225, 83, 97, 98, 99];
         const V41_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 41, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 164, 150, 9, 6, 188, 128, 152, 164, 97, 98, 99];
         const V42_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 42, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 252, 16, 222, 226, 163, 118, 203, 137, 97, 98, 99];
-        assert_eq!(bytes, V42_FRAME);
+        const V43_FRAME: &[u8] = &[24, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 115, 116, 111, 114, 97, 103, 101, 45, 114, 112, 99, 45, 102, 114, 97, 109, 101, 43, 0, 8, 7, 6, 5, 4, 3, 2, 1, 3, 0, 3, 0, 0, 0, 237, 227, 225, 118, 152, 198, 178, 126, 97, 98, 99];
+        assert_eq!(bytes, V43_FRAME);
+        assert_eq!(decode_storage_rpc_frame(V42_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(42)));
         assert_eq!(decode_storage_rpc_frame(V41_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(41)));
         assert_eq!(decode_storage_rpc_frame(V40_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(40)));
         assert_eq!(decode_storage_rpc_frame(V39_FRAME), Err(StorageRpcFrameError::UnsupportedVersion(39)));
@@ -522,7 +524,7 @@ mod tests {
 
     #[test]
     fn current_storage_rpc_v39_checksum_and_encryption_versions_match_frozen_composite() {
-        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 42);
+        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 43);
         const HISTORICAL_V22_PLAINTEXT_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65160008070605040302013a0068010000ffac5bdc61c4e5260700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a000000010401000000";
         const HISTORICAL_V23_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65170008070605040302013a00c1010000ce03353b9e5164410700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201550000000100000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
         const EXPECTED_V24_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65180008070605040302013a00c1010000cd0075499ca4e0b50700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201550000000100000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
@@ -636,9 +638,10 @@ mod tests {
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V38_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(38)));
         const CURRENT_V39_SSE_S3_V5_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65270008070605040302013a00d3010000172659dac8203a8b0700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201670000000502010202020202020202020202020000000000000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
         const CURRENT_V40_SSE_S3_V5_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65280008070605040302013a00d301000088d8074cea7792520700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201670000000502010202020202020202020202020000000000000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
-        let current_v41_sse_s3_v5_frame_hex = include_str!("testdata/storage_rpc_v41_sse_s3_v5_frame.hex").trim();
-        assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(current_v41_sse_s3_v5_frame_hex)), Err(StorageRpcFrameError::UnsupportedVersion(41)));
-        assert_eq!(encoded_frame_hex, include_str!("testdata/storage_rpc_v42_sse_s3_v5_frame.hex").trim());
+        assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(include_str!("testdata/storage_rpc_v41_sse_s3_v5_frame.hex").trim())), Err(StorageRpcFrameError::UnsupportedVersion(41)));
+        assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(include_str!("testdata/storage_rpc_v42_sse_s3_v5_frame.hex").trim())), Err(StorageRpcFrameError::UnsupportedVersion(42)));
+        let current_v43_sse_s3_v5_frame_hex = include_str!("testdata/storage_rpc_v43_sse_s3_v5_frame.hex").trim();
+        assert_eq!(encoded_frame_hex, current_v43_sse_s3_v5_frame_hex);
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V40_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(40)));
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V39_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(39)));
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V34_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(34)));
@@ -661,7 +664,7 @@ mod tests {
 
     #[test]
     fn current_storage_rpc_v39_sse_s3_v5_encryption_state_encoding_is_frozen() {
-        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 42);
+        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 43);
         const HISTORICAL_V26_SSE_S3_V1_PAYLOAD_HEX: &str = "0700000009000000000000000b0000000d000000656e637279707465642d727063030000006b65792000000030313233343536373839616263646566303132333435363738396162636465660d000000656e637279707465642d727063030000006b6579000201580000000101020304111111111111111111111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222333333333333444444444444444444444444000355667700";
         const HISTORICAL_V27_SSE_S3_V2_PAYLOAD_HEX: &str = "0700000009000000000000000b0000000d000000656e637279707465642d727063030000006b65792000000030313233343536373839616263646566303132333435363738396162636465660d000000656e637279707465642d727063030000006b657900020159000000020101020304111111111111111111111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222333333333333444444444444444444444444000355667700";
         const HISTORICAL_V27_SSE_S3_V3_PAYLOAD_HEX: &str = "0700000009000000000000000b0000000d000000656e637279707465642d727063030000006b65792000000030313233343536373839616263646566303132333435363738396162636465660d000000656e637279707465642d727063030000006b65790002016900000003011111111111111111111111110000000001020304111111111111111111111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222333333333333444444444444444444444444000355667700";
@@ -1046,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_rpc_v20_metadata_command_log_gap_payload_is_stable() {
+    fn storage_rpc_v21_metadata_command_log_gap_payload_is_stable() {
         const V20_METADATA_COMMAND_LOG_GAP_PAYLOAD: &[u8] = b"\
             \x08\x07\x00\x00\x00\x0b\x00\x00\x00\
             \x03\x00\x00\x00\x00\x00\x00\x00\
@@ -1235,7 +1238,7 @@ mod tests {
             decode_storage_rpc_frame(&raw_storage_rpc_frame_with_version(33)),
             Err(StorageRpcFrameError::UnsupportedVersion(33))
         );
-        for version in [34, 35, 36, 37, 38, 39, 40, 41, 43] {
+        for version in [34, 35, 36, 37, 38, 39, 40, 41, 42, 44] {
             assert_eq!(
                 decode_storage_rpc_frame(&raw_storage_rpc_frame_with_version(version)),
                 Err(StorageRpcFrameError::UnsupportedVersion(version)),
@@ -2061,7 +2064,9 @@ mod tests {
         const V39_COMMAND_V18_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 248, 27, 81, 74, 206, 38, 14, 79, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 18, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
         const V40_COMMAND_V19_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 168, 137, 253, 8, 93, 146, 70, 22, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 19, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
         const V41_COMMAND_V20_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 115, 229, 45, 157, 246, 187, 100, 172, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
-        assert_eq!(encoded, V41_COMMAND_V20_PENDING_SLOT_REMOVE_PAYLOAD);
+        const V43_COMMAND_V21_PENDING_SLOT_REMOVE_PAYLOAD: &[u8] = &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 35, 119, 129, 223, 101, 15, 44, 245, 69, 0, 0, 0, 23, 0, 0, 0, 97, 114, 103, 109, 105, 110, 45, 109, 101, 116, 97, 100, 97, 116, 97, 45, 99, 111, 109, 109, 97, 110, 100, 21, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 21, 0, 6, 0, 0, 0, 98, 117, 99, 107, 101, 116, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1];
+        assert_eq!(encoded, V43_COMMAND_V21_PENDING_SLOT_REMOVE_PAYLOAD);
+        assert!(matches!(decode_metadata_command_pending_slot_request(V41_COMMAND_V20_PENDING_SLOT_REMOVE_PAYLOAD, &metadata_command_decode_authority_for_test()),Err(StorageRpcPayloadError::InvalidMetadataCommandEnvelope)));
         assert!(matches!(
             decode_metadata_command_pending_slot_request(
                 V40_COMMAND_V19_PENDING_SLOT_REMOVE_PAYLOAD,
@@ -2080,7 +2085,7 @@ mod tests {
         ));
         assert_eq!(
             decode_metadata_command_pending_slot_request(
-                V41_COMMAND_V20_PENDING_SLOT_REMOVE_PAYLOAD,
+                V43_COMMAND_V21_PENDING_SLOT_REMOVE_PAYLOAD,
                 &metadata_command_decode_authority_for_test(),
             )
             .unwrap(),
@@ -2405,7 +2410,7 @@ mod tests {
         assert_eq!(decoded.commands[0].post_state_digest, 1234);
 
         for offset in [16, 29, 38] {
-            for version in [6, 7, 8, 9, 10, 11, 12, 13, 15] {
+            for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 16] {
                 let mut unsupported = bytes.clone();
                 unsupported[offset] = version;
                 assert_eq!(
@@ -2435,7 +2440,7 @@ mod tests {
 
         assert_eq!(decoded, request);
 
-        for version in [6, 7, 8, 9, 10, 11, 12, 13, 15] {
+        for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 16] {
             let mut unsupported = bytes.clone();
             unsupported[16] = version;
             assert_eq!(
@@ -2467,14 +2472,16 @@ mod tests {
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v10).is_err());
         let historical_v11 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e160000000000000bd204000000000000");
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v11).is_err());
-        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e160000000000000ed204000000000000");
+        let historical_v14 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e160000000000000ed204000000000000");
+        assert!(decode_metadata_command_transfer_matching_state_request(&historical_v14).is_err());
+        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e160000000000000fd204000000000000");
         let decoded = decode_metadata_command_transfer_matching_state_request(&bytes).unwrap();
 
         assert_eq!(decoded, request);
 
         for (offset, versions, carrier) in [
             (24, &[2][..], "log-hash"),
-            (33, &[6, 7, 8, 9, 10, 11, 12, 13, 15][..], "state-digest"),
+            (33, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 16][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();
@@ -2556,12 +2563,13 @@ mod tests {
             [139, 99, 196, 181, 47, 94, 119, 242, 58, 232, 123, 186, 69, 241, 17, 228,
              24, 54, 166, 54, 63, 63, 155, 159, 183, 44, 6, 216, 174, 72, 22, 153],
         ));
-        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (12369983211374840501, 7415, [74, 106, 159, 134, 47, 206, 1, 48, 102, 22, 1, 164, 178, 133, 254, 189, 246, 115, 16, 33, 156, 104, 86, 204, 4, 135, 92, 148, 168, 152, 108, 144]));
+        assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (12369983211374840501, 7415, [74, 106, 159, 134, 47, 206, 1, 48, 102, 22, 1, 164, 178, 133, 254, 189, 246, 115, 16, 33, 156, 104, 86, 204, 4, 135, 92, 148, 168, 152, 108, 144]));
+        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (17824323883232756513, 7421, [164, 43, 84, 51, 136, 12, 162, 109, 42, 205, 156, 181, 239, 204, 12, 167, 70, 75, 100, 110, 234, 98, 23, 23, 181, 92, 54, 251, 154, 238, 115, 120]));
         let decoded = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
 
         assert_eq!(decoded, request.checkpoint);
 
-        for unsupported in [1_u16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13] {
+        for unsupported in [1_u16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14] {
             let mut unsupported_checkpoint = request.checkpoint.clone();
             crate::PgStore::test_reseal_metadata_command_checkpoint_for_encoding_version(
                 &mut unsupported_checkpoint,
@@ -2581,7 +2589,7 @@ mod tests {
         }
         for (offset, versions, carrier) in [
             (30, &[2][..], "log-hash"),
-            (39, &[6, 7, 8, 9, 10, 11, 12, 13, 15][..], "state-digest"),
+            (39, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 16][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported_bytes = bytes.clone();
@@ -3133,7 +3141,7 @@ mod tests {
 
         for (offset, versions, carrier) in [
             (16, &[2][..], "log-hash"),
-            (25, &[6, 7, 8, 9, 10, 11, 12, 13, 15][..], "state-digest"),
+            (25, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 16][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();
@@ -4317,7 +4325,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_read_handles_acquire_v42_matches_frozen_frame() {
+    fn retained_read_handles_acquire_v43_matches_frozen_frame() {
         let request = StorageRpcReadHandleAcquireRequest {
             read_operation_id: "read-op-1".to_string(),
             locations: vec![test_shard_location(0)],
@@ -4328,10 +4336,12 @@ mod tests {
             kind: StorageRpcMessageKind::RetainedReadHandlesAcquire,
             payload: encode_read_handle_acquire_request(&request).unwrap(),
         };
-        let frozen = bytes_from_hex("180000006172676d696e2d73746f726167652d7270632d6672616d652a000807060504030201b2003f0000004eb92be0542f242f09000000726561642d6f702d310100000001000000000000000b00000000640000001900000042424242424242424242424242424242000000000000004d00");
+        let previous = bytes_from_hex("180000006172676d696e2d73746f726167652d7270632d6672616d652a000807060504030201b2003f0000004eb92be0542f242f09000000726561642d6f702d310100000001000000000000000b00000000640000001900000042424242424242424242424242424242000000000000004d00");
+        assert_eq!(decode_storage_rpc_frame(&previous), Err(StorageRpcFrameError::UnsupportedVersion(42)));
+        let frozen = bytes_from_hex("180000006172676d696e2d73746f726167652d7270632d6672616d652b000807060504030201b2003f000000e373f54ff973019809000000726561642d6f702d310100000001000000000000000b00000000640000001900000042424242424242424242424242424242000000000000004d00");
         assert_eq!(encode_storage_rpc_frame(frame.request_id, frame.kind, &frame.payload).unwrap(), frozen);
         assert_eq!(read_storage_rpc_request_frame_from(&mut std::io::Cursor::new(frozen)).unwrap(), frame);
-        for version in [41, 43] {
+        for version in [41, 42, 44] {
             let bytes = encode_storage_rpc_frame_with_version_for_test(frame.request_id, frame.kind, &frame.payload, version);
             assert_eq!(decode_storage_rpc_frame(&bytes), Err(StorageRpcFrameError::UnsupportedVersion(version)));
         }
@@ -5021,7 +5031,7 @@ mod tests {
 
     #[test]
     fn generation_reserve_build_v32_request_and_deadline_encoding_is_frozen() {
-        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 42);
+        assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 43);
         assert_eq!(StorageRpcMessageKind::ObjectGenerationReserveCommandBuild as u16, 176);
         let mut request = StorageRpcObjectGenerationReserveCommandBuildRequest {
             object: StorageRpcObjectRequest {
@@ -6432,6 +6442,43 @@ mod tests {
         let bytes = encode_object_generation_reservation_response(&response);
         let decoded = decode_object_generation_reservation_response(&bytes).unwrap();
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn rpc_v43_retention_deadlines_preserve_milliseconds_in_state_and_mutations() {
+        let retention = ObjectRetention::new(ObjectLockMode::Compliance, 1_900_000_000_999).unwrap();
+        let state = ObjectLockState {
+            retention: Some(retention),
+            legal_hold: StoredLegalHoldStatus::Off,
+        };
+        let mut bytes = Vec::new();
+        put_object_lock_state(&mut bytes, state);
+        assert_eq!(bytes, [1, 231, 59, 211, 96, 186, 1, 0, 0, 1, 1]);
+        assert_eq!(StorageRpcDecoder::new(&bytes).read_object_lock_state().unwrap(), state);
+        let mutation = PutObjectMetadataMutation::PutRetention(retention);
+        bytes.clear();
+        put_put_object_metadata_mutation(&mut bytes, &mutation);
+        assert_eq!(bytes, [2, 231, 59, 211, 96, 186, 1, 0, 0, 1]);
+        assert_eq!(StorageRpcDecoder::new(&bytes).read_put_object_metadata_mutation().unwrap(), mutation);
+    }
+
+    #[test]
+    fn rpc_rejects_unrepresentable_retention_in_state_and_mutations() {
+        for invalid in [0, i64::MAX as u64 + 1, u64::MAX] {
+            let mut bytes = vec![1];
+            bytes.extend_from_slice(&invalid.to_le_bytes());
+            bytes.extend_from_slice(&[1, 1]);
+            assert!(matches!(
+                StorageRpcDecoder::new(&bytes).read_object_lock_state(),
+                Err(StorageRpcPayloadError::InvalidObjectMetadataRequest("invalid object-lock retention deadline"))
+            ));
+            bytes[0] = 2;
+            bytes.pop();
+            assert!(matches!(
+                StorageRpcDecoder::new(&bytes).read_put_object_metadata_mutation(),
+                Err(StorageRpcPayloadError::InvalidObjectMetadataRequest("invalid object-lock retention deadline"))
+            ));
+        }
     }
 
     #[test]

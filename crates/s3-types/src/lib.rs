@@ -530,9 +530,26 @@ pub struct BucketObjectLockConfig {
 /// Per-version retention metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectRetention {
-    /// Absolute retain-until date as a Unix timestamp in seconds.
-    pub retain_until_unix_seconds: u64,
+    retain_until_unix_millis: NonZeroU64,
     pub mode: ObjectLockMode,
+}
+
+impl ObjectRetention {
+    /// Retention deadlines are positive Unix milliseconds in a signed
+    /// 64-bit field. Reject out-of-range values before building a mutation.
+    #[must_use]
+    pub fn new(mode: ObjectLockMode, millis: u64) -> Option<Self> {
+        i64::try_from(millis).ok()?;
+        Some(Self {
+            mode,
+            retain_until_unix_millis: NonZeroU64::new(millis)?,
+        })
+    }
+
+    #[must_use]
+    pub const fn retain_until_unix_millis(self) -> u64 {
+        self.retain_until_unix_millis.get()
+    }
 }
 
 /// First-class per-version Object Lock state.
@@ -1214,11 +1231,30 @@ mod tests {
     }
 
     #[test]
+    fn retention_deadline_must_fit_positive_signed_milliseconds() {
+        let mode = ObjectLockMode::Governance;
+        assert_eq!(ObjectRetention::new(mode, 0), None);
+        assert_eq!(
+            ObjectRetention::new(mode, 1)
+                .unwrap()
+                .retain_until_unix_millis(),
+            1
+        );
+        let max = i64::MAX as u64;
+        assert_eq!(
+            ObjectRetention::new(mode, max)
+                .unwrap()
+                .retain_until_unix_millis(),
+            max
+        );
+        assert_eq!(ObjectRetention::new(mode, max + 1), None);
+        assert_eq!(ObjectRetention::new(mode, u64::MAX), None);
+    }
+
+    #[test]
     fn object_lock_types_compare_by_value() {
-        let retention = ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: 1_893_456_000,
-        };
+        let retention =
+            ObjectRetention::new(ObjectLockMode::Governance, 1_893_456_000_000).unwrap();
         let default_retention = ObjectLockDefaultRetention {
             mode: ObjectLockMode::Compliance,
             period: RetentionPeriod::years(1).unwrap(),
@@ -1226,10 +1262,7 @@ mod tests {
 
         assert_eq!(
             retention,
-            ObjectRetention {
-                mode: ObjectLockMode::Governance,
-                retain_until_unix_seconds: 1_893_456_000,
-            }
+            ObjectRetention::new(ObjectLockMode::Governance, 1_893_456_000_000).unwrap()
         );
         assert_eq!(
             BucketObjectLockConfig {

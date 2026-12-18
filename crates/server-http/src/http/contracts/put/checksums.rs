@@ -20,7 +20,7 @@ pub(in crate::http::contracts) enum ChecksumIdentity {
     InvalidContentMd5,
     MissingSdkValue,
     InvalidSdkAlgorithm,
-    RetentionRequiresChecksum,
+    ObjectLockRequiresChecksum,
     ContentMd5Mismatch,
     DigestMismatch(ChecksumAlgorithm),
     PayloadHashMismatch,
@@ -35,7 +35,6 @@ enum DeclarationError {
     InvalidContentMd5(String),
     MissingSdkValue,
     InvalidSdkAlgorithm,
-    RetentionRequiresChecksum,
 }
 
 enum VerificationError {
@@ -67,6 +66,15 @@ pub(in crate::http) struct ChecksumRejection {
 }
 
 impl ChecksumRejection {
+    pub(super) fn object_lock(authority: Authority) -> Failure {
+        Failure(FailureKind::Checksum(Self {
+            authority,
+            identity: ChecksumIdentity::ObjectLockRequiresChecksum,
+            source: Arc::new(ServerError::WriteObjectLockRequiresChecksum),
+            fields: DigestFields::None,
+        }))
+    }
+
     pub(in crate::http) fn fields(&self) -> &DigestFields {
         &self.fields
     }
@@ -123,10 +131,6 @@ impl DeclarationError {
             }
             Self::MissingSdkValue => (I::MissingSdkValue, invalid(SDK_CHECKSUM_MISSING)),
             Self::InvalidSdkAlgorithm => (I::InvalidSdkAlgorithm, invalid(SDK_CHECKSUM_INVALID)),
-            Self::RetentionRequiresChecksum => (
-                I::RetentionRequiresChecksum,
-                invalid("Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters"),
-            ),
         };
         Failure(FailureKind::Checksum(ChecksumRejection {
             authority: put.contract.authority(Stage::Validation),
@@ -294,15 +298,16 @@ impl Checksums {
         Self::parse(req).map_err(|error| error.reject(put))
     }
 
-    pub(super) fn require_for_retention(
+    pub(super) fn lock_declaration(
         &self,
-        put: &SelectedPut,
-        lock: &ObjectLockState,
-    ) -> Result<(), Failure> {
-        if lock.retention.is_some() && self.md5.is_none() && self.claim.is_none() {
-            return Err(DeclarationError::RetentionRequiresChecksum.reject(put));
+        requested: ObjectLockState,
+    ) -> crate::coordinator::WriteObjectLock {
+        use crate::coordinator::WriteObjectLock;
+        if self.md5.is_some() || self.claim.is_some() {
+            WriteObjectLock::PutWithChecksum(requested)
+        } else {
+            WriteObjectLock::PutWithoutChecksum(requested)
         }
-        Ok(())
     }
 
     fn begin(self) -> Verifier {
@@ -325,10 +330,12 @@ pub(super) fn verify_buffered<'a>(
     admission: &'a storage::StorageClusterRouteAdmission,
 ) -> Result<VerifiedBody<BufferedWrite<'a>>, Failure> {
     let (write, ()) = PutRoute::Buffered(put).authorize(frontend, auth, admission, |_| Ok(()))?;
+    let request = put.route().parts().0.request();
     let body = BufferedWrite {
         contract: put.contract(),
         admission,
-        bytes: &put.route().parts().0.request().body,
+        bytes: &request.body,
+        retain_until_header: request.header(object_lock::DATE),
         metadata: write.metadata,
         condition: write.condition,
         authorized: write.authorized,

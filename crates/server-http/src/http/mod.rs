@@ -24,6 +24,7 @@ pub mod chunked;
 pub mod conditional;
 mod contracts;
 mod encryption;
+mod object_lock;
 use contracts::{s3_response_to_hyper, ResponseOwner, ResponseTraceMeta};
 pub use contracts::{
     BufferedPutRequest, DispatchedResponse, StreamingPutRequest, VerifiedBody as VerifiedPutBody,
@@ -2408,10 +2409,7 @@ impl HttpFrontend {
                     .is_some_and(|d| d.eq_ignore_ascii_case("REPLACE"))
                 {
                     if let Some(tagging_header) = req.header("x-amz-tagging") {
-                        let tags = xml::TagSet::new(
-                            xml::parse_url_encoded_tags(tagging_header)?,
-                            s3_types::MAX_OBJECT_TAGS,
-                        )?;
+                        let tags = xml::parse_url_encoded_tags(tagging_header)?;
                         if tags.is_empty() {
                             None
                         } else {
@@ -2873,7 +2871,10 @@ impl HttpFrontend {
                     RequestChecksumRequirement::ContentMd5OrChecksumHeader,
                 )?;
                 let vid = parse_version_id(req)?;
-                let retention = xml::parse_object_retention_xml(&req.body)?;
+                let retention = object_lock::retention_update(
+                    &req.body,
+                    storage::clock::current_time_millis(),
+                )?;
                 let bypass_governance = req
                     .header("x-amz-bypass-governance-retention")
                     .is_some_and(|value| value.eq_ignore_ascii_case("true"));
@@ -3315,10 +3316,7 @@ impl HttpFrontend {
                     None => None,
                 };
                 let inline_tags = if let Some(tagging_header) = req.header("x-amz-tagging") {
-                    let tags = xml::TagSet::new(
-                        xml::parse_url_encoded_tags(tagging_header)?,
-                        s3_types::MAX_OBJECT_TAGS,
-                    )?;
+                    let tags = xml::parse_url_encoded_tags(tagging_header)?;
                     if tags.is_empty() {
                         None
                     } else {
@@ -4233,7 +4231,9 @@ impl HttpFrontend {
                     )
                     .with_website_redirect_location(field(WEBSITE_REDIRECT_LOCATION_HEADER_NAME))
                     .with_request_object_tags(tags.as_ref().map(xml::TagSet::as_aws_tag_set)),
-                    object_lock: ObjectLockState::default(),
+                    object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                        ObjectLockState::default(),
+                    )),
                     tags: tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     encryption: request_encryption,
                 },
@@ -4973,6 +4973,7 @@ struct StreamingPutContext {
     system_metadata: SystemMetadata,
     cond: crate::conditional::WriteCondition,
     sse_customer: Option<SseCustomerRequest>,
+    retain_until_header: Option<Box<str>>,
     authorized_write: RwLock<AuthorizedPutObjectWrite>,
     /// Authentication mode controls whether streaming payload markers activate
     /// aws-chunked decoding. AWS only does so for header SigV4.
@@ -6122,37 +6123,37 @@ fn parse_object_lock_headers(req: &S3Request) -> Result<ObjectLockState, ServerE
         }
     }
 
-    let mode = match req.header(MODE_HEADER) {
-        None => None,
-        Some("GOVERNANCE") => Some(ObjectLockMode::Governance),
-        Some("COMPLIANCE") => Some(ObjectLockMode::Compliance),
-        Some(other) => {
-            return Err(ServerError::InvalidArgument {
-                reason: format!("invalid {MODE_HEADER} value: {other}"),
-            });
-        }
-    };
+    let mode = req
+        .header(MODE_HEADER)
+        .map(|value| {
+            object_lock::mode(value).map_err(|_| ServerError::InvalidArgument {
+                reason: format!("invalid {MODE_HEADER} value: {value}"),
+            })
+        })
+        .transpose()?;
     let retain_until = req
         .header(RETAIN_UNTIL_HEADER)
-        .map(xml::parse_object_lock_header_timestamp_secs)
+        .map(xml::parse_object_lock_header_timestamp_millis)
         .transpose()?;
-    let legal_hold = match req.header(LEGAL_HOLD_HEADER) {
-        None => StoredLegalHoldStatus::NotSet,
-        Some("ON") => StoredLegalHoldStatus::from_legal_hold_status(Some(LegalHoldStatus::On)),
-        Some("OFF") => StoredLegalHoldStatus::from_legal_hold_status(Some(LegalHoldStatus::Off)),
-        Some(other) => {
-            return Err(ServerError::InvalidArgument {
-                reason: format!("invalid {LEGAL_HOLD_HEADER} value: {other}"),
-            });
-        }
-    };
+    let legal_hold = req
+        .header(LEGAL_HOLD_HEADER)
+        .map(|value| {
+            object_lock::legal_hold(value).map_err(|_| ServerError::InvalidArgument {
+                reason: format!("invalid {LEGAL_HOLD_HEADER} value: {value}"),
+            })
+        })
+        .transpose()?
+        .unwrap_or(StoredLegalHoldStatus::NotSet);
 
     let retention = match (mode, retain_until) {
         (None, None) => None,
-        (Some(mode), Some(retain_until_unix_seconds)) => Some(ObjectRetention {
-            mode,
-            retain_until_unix_seconds,
-        }),
+        (Some(mode), Some(millis)) => {
+            Some(ObjectRetention::new(mode, millis).ok_or_else(|| {
+                ServerError::InvalidArgument {
+                    reason: "invalid x-amz-object-lock-retain-until-date value".to_owned(),
+                }
+            })?)
+        }
         _ => {
             return Err(ServerError::InvalidRequest {
                 reason: "Object Lock parameters must be paired. If you specify x-amz-object-lock-mode, you must also specify x-amz-object-lock-retain-until-date, and vice versa.".to_string(),

@@ -4250,13 +4250,13 @@ mod tests {
             ],
         );
         match fe.prepare_streaming_put(req, false) {
-            Err(ServerError::InvalidRequestHostId { reason }) => {
+            Err(error @ ServerError::WriteObjectLockRequiresChecksum) => {
                 assert_eq!(
-                    reason,
+                    error.to_string(),
                     "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters"
                 );
             }
-            Err(e) => panic!("expected InvalidRequest, got {e:?}"),
+            Err(e) => panic!("expected Object Lock checksum rejection, got {e:?}"),
             Ok(_) => panic!("expected error, got Ok"),
         }
     }

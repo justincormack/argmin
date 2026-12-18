@@ -746,7 +746,9 @@ fn failed_buffered_put_before_storage_mutation_allows_followup_put() {
             object: object_request_with_expected_owner("bucket", "key", test_requester(), None),
             acl: NO_PUT_OBJECT_ACL.into(),
             policy_context: PutObjectPolicyContext::default(),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: None,
             encryption: WriteEncryptionRequest::none(),
         })

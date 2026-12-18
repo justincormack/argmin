@@ -126,9 +126,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         client_hash: String::new(),
         server_hash: String::new(),
     }];
-    // These denials originate in PUT coordinator authorization, not generic
-    // route admission or GET authorization.
-    let write_authorization = [E::AccessControlListNotSupported];
     let blocked = [E::SseCBlockedAccessDenied {
         requester_principal: String::new(),
         action: "s3:PutObject".into(),
@@ -164,7 +161,10 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             header: String::new(),
             value: String::new(),
         },
+        E::AccessControlListNotSupported,
         E::WriteObjectLockNotConfigured,
+        E::WriteObjectLockRequiresChecksum,
+        E::WriteObjectLockHeader(server_core::error::WriteObjectLockError::PastDate),
         E::BadDigest,
         E::MetadataTooLarge,
         E::InvalidArgumentValue {
@@ -233,17 +233,13 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                     (unsupported_encryption.as_slice(), false),
                     (encryption.as_slice(), false),
                     (blocked.as_slice(), false),
-                    (
-                        argument.as_slice(),
-                        stage == Validation || (put && stage == Execution),
-                    ),
+                    (argument.as_slice(), stage == Validation),
                     (
                         request.as_slice(),
                         matches!(stage, Authentication | Validation | Execution)
                             || (streaming && stage == RequestBody),
                     ),
                     (payload_hash.as_slice(), !put && stage == Authentication),
-                    (write_authorization.as_slice(), put && stage == Execution),
                     (object_lock_protection.as_slice(), false),
                     (
                         common_authorization.as_slice(),

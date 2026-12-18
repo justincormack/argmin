@@ -28,7 +28,21 @@ const RETIRED_V33: &str =
     include_str!("testdata/stream_creation_rpc_v33_command_v13_sse_s3_v5.hex");
 const RETIRED_V34: &str =
     include_str!("testdata/stream_creation_rpc_v34_command_v13_sse_s3_v5.hex");
-const FROZEN: &str = include_str!("testdata/stream_creation_rpc_v42_command_v20_sse_s3_v5.hex");
+const FROZEN: &str = include_str!("testdata/stream_creation_rpc_v43_command_v21_sse_s3_v5.hex");
+
+#[test]
+fn stream_creation_rpc_v40_predecessor_frames_are_rejected() {
+    for bytes in frozen_specimens(include_str!(
+        "testdata/stream_creation_rpc_v40_command_v19_sse_s3_v5.hex"
+    ))
+    .into_values()
+    {
+        assert_eq!(
+            decode_storage_rpc_frame(&bytes),
+            Err(StorageRpcFrameError::UnsupportedVersion(40))
+        );
+    }
+}
 
 #[test]
 fn stream_creation_rpc_v41_predecessor_frames_are_rejected() {
@@ -45,15 +59,15 @@ fn stream_creation_rpc_v41_predecessor_frames_are_rejected() {
 }
 
 #[test]
-fn stream_creation_rpc_v40_predecessor_frames_are_rejected() {
+fn stream_creation_rpc_v42_predecessor_frames_are_rejected() {
     for bytes in frozen_specimens(include_str!(
-        "testdata/stream_creation_rpc_v40_command_v19_sse_s3_v5.hex"
+        "testdata/stream_creation_rpc_v42_command_v20_sse_s3_v5.hex"
     ))
     .into_values()
     {
         assert_eq!(
             decode_storage_rpc_frame(&bytes),
-            Err(StorageRpcFrameError::UnsupportedVersion(40))
+            Err(StorageRpcFrameError::UnsupportedVersion(42))
         );
     }
 }
@@ -430,8 +444,8 @@ fn frozen_specimens(input: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-fn stream_creation_rpc_v42_writers_match_frozen_command_v20_sse_s3_v5_evidence() {
-    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 42);
+fn stream_creation_rpc_v43_writers_match_frozen_command_v21_sse_s3_v5_evidence() {
+    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 43);
     let current = specimens();
     let frozen = frozen_specimens(FROZEN);
     assert_eq!(current.len(), 37);
@@ -449,7 +463,7 @@ fn stream_creation_rpc_v42_writers_match_frozen_command_v20_sse_s3_v5_evidence()
 }
 
 #[test]
-fn stream_creation_rpc_v42_readers_decode_frozen_command_v20_sse_s3_v5_evidence() {
+fn stream_creation_rpc_v43_readers_decode_frozen_command_v21_sse_s3_v5_evidence() {
     let current = specimens();
     let frozen = frozen_specimens(FROZEN);
     assert_eq!(

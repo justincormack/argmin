@@ -50,7 +50,7 @@ impl Coordinator {
             .with_conditional_execution(req.object.conditional_execution.clone()),
             acl: req.acl.clone(),
             policy_context: req.effective_policy_context()?,
-            object_lock: req.object_lock,
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(req.object_lock)),
             tags: req.tags,
             encryption: req.encryption,
         };
@@ -203,7 +203,7 @@ impl Coordinator {
                 Self::ensure_put_object_write_acl_supported(&bucket_info, &acl)?;
                 let resolved_object_lock = Self::resolve_new_object_lock_state(
                     &bucket_info,
-                    authorized.requested_object_lock(),
+                    authorized.requested_object_lock.for_bucket(&bucket_info)?,
                 )?;
                 let system_metadata = Self::object_system_metadata_with_default_checksum(
                     req.system_metadata,
@@ -608,26 +608,6 @@ impl Coordinator {
             AuthorizedWriteTags::Bound => authorized.tags(),
             AuthorizedWriteTags::TrustedDerived(tags) => tags,
         };
-        let finalize = FinalizeStreamPutRequest {
-            object: ObjectRequest::new(
-                authorized.bucket_typed().clone(),
-                authorized.key_typed().clone(),
-                authorized.requester().clone(),
-                authorized.expected_bucket_owner(),
-            )
-            .with_conditional_execution(authorized.conditional_execution.clone()),
-            session_id: req.session_id,
-            crc64: req.crc64,
-            total_size: req.total_size,
-            metadata_blob: req.metadata_blob,
-            system_metadata: req.system_metadata,
-            sse_customer: None,
-            tags,
-            cond: req.cond,
-            acl: authorized.acl(),
-            policy_context: PutObjectPolicyContext::default(),
-            requested_object_lock: authorized.requested_object_lock(),
-        };
         let request = BucketHandleRequest::new().requiring_lifecycle_view();
         route
             .with_bucket_write_snapshot(request.resolve_to_storage_request(), |snapshot| {
@@ -635,9 +615,31 @@ impl Coordinator {
                     .bucket_handle_loader()
                     .load_bucket_handle_from_snapshot(
                         snapshot,
-                        finalize.object.expected_bucket_owner(),
+                        authorized.expected_bucket_owner(),
                         request,
                     )?;
+                let finalize = FinalizeStreamPutRequest {
+                    object: ObjectRequest::new(
+                        authorized.bucket_typed().clone(),
+                        authorized.key_typed().clone(),
+                        authorized.requester().clone(),
+                        authorized.expected_bucket_owner(),
+                    )
+                    .with_conditional_execution(authorized.conditional_execution.clone()),
+                    session_id: req.session_id,
+                    crc64: req.crc64,
+                    total_size: req.total_size,
+                    metadata_blob: req.metadata_blob,
+                    system_metadata: req.system_metadata,
+                    sse_customer: None,
+                    tags,
+                    cond: req.cond,
+                    acl: authorized.acl(),
+                    policy_context: PutObjectPolicyContext::default(),
+                    requested_object_lock: authorized
+                        .requested_object_lock
+                        .for_bucket(bucket_handle.bucket())?,
+                };
                 #[cfg(test)]
                 self.maybe_run_bucket_write_handle_loaded_hook(
                     finalize.object.bucket_name_typed().as_str(),

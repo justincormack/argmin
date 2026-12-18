@@ -303,6 +303,18 @@ impl Coordinator {
         Ok(Self::bucket_summary(info))
     }
 
+    /// Expected-owner mismatches precede PUT header validation. The write
+    /// also checks ownership in its own authorization and commit snapshots.
+    pub fn check_put_bucket_owner(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected: &str,
+    ) -> Result<(), ServerError> {
+        self.checked_active_bucket_summary_for_admitted_route(admission, bucket, Some(expected))?;
+        Ok(())
+    }
+
     pub(super) fn checked_active_bucket_summary_for_admitted_route(
         &self,
         admission: &StorageClusterRouteAdmission,

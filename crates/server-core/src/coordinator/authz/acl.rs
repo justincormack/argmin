@@ -291,7 +291,7 @@ impl Coordinator {
                             record.object_lock,
                             bypass_governance,
                             can_bypass_governance,
-                            Self::current_unix_seconds()?,
+                            Self::current_unix_millis()?,
                         )?;
                     }
                     Ok(())
@@ -508,7 +508,7 @@ impl Coordinator {
                 ),
                 acl,
                 policy_context: dst_policy_context,
-                object_lock: req.object_lock,
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(req.object_lock)),
                 tags: request_object_tags,
                 encryption: req.destination_encryption,
             },

@@ -147,7 +147,9 @@ fn begin_stream_put_test(
         object: object_request(bucket, key, test_requester()),
         acl: NO_PUT_OBJECT_ACL.into(),
         policy_context: PutObjectPolicyContext::default(),
-        object_lock: ObjectLockState::default(),
+        object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+            ObjectLockState::default(),
+        )),
         tags: None,
         encryption: WriteEncryptionRequest::none(),
     })?;

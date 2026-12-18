@@ -391,12 +391,31 @@ pub struct PutObjectRequest<'a> {
     pub encryption: WriteEncryptionRequest<'a>,
 }
 
+/// Ordinary PUT can acquire a bucket default at publication even when the
+/// client supplied no retention headers. Copy, POST and internal writes
+/// have their own integrity contracts.
+#[derive(Debug, Clone, Copy)]
+pub enum WriteObjectLock {
+    PutWithChecksum(ObjectLockState),
+    PutWithoutChecksum(ObjectLockState),
+    Other(ObjectLockState),
+}
+
 #[derive(Debug)]
 pub struct AuthorizePutObjectRequest<'a> {
     pub object: ObjectRequest<'a>,
     pub acl: PutObjectWriteAcl<'a>,
     pub policy_context: PutObjectPolicyContext<'a>,
-    pub object_lock: ObjectLockState,
+    /// An invalid declaration cannot become an authorized unlocked write.
+    /// Access and ACL checks take precedence over this result.
+    ///
+    /// ```compile_fail,E0308
+    /// use server_core::{coordinator::AuthorizePutObjectRequest, error::ServerError};
+    /// fn substitute(request: &mut AuthorizePutObjectRequest<'_>) {
+    ///     request.object_lock = Err(ServerError::AccessDenied);
+    /// }
+    /// ```
+    pub object_lock: Result<WriteObjectLock, crate::error::WriteObjectLockError>,
     pub tags: Option<&'a s3_types::TagSet>,
     pub encryption: WriteEncryptionRequest<'a>,
 }

@@ -1631,7 +1631,9 @@ fn copy_object_bucket_policy_copy_source_controls_access() {
             ),
             acl: PutObjectAcl::None.into(),
             policy_context: PutObjectPolicyContext::new(Some("src/public/foo"), None, None),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: None,
             encryption: WriteEncryptionRequest::none(),
         })
@@ -1991,7 +1993,9 @@ fn copy_object_bucket_policy_requires_explicit_copy_metadata_directive() {
             ),
             acl: PutObjectAcl::None.into(),
             policy_context: PutObjectPolicyContext::new(Some("src/public/foo"), Some("COPY"), None),
-            object_lock: ObjectLockState::default(),
+            object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                ObjectLockState::default(),
+            )),
             tags: None,
             encryption: WriteEncryptionRequest::none(),
         })
@@ -4357,7 +4361,9 @@ fn begin_stream_put_bucket_policy_and_abac_same_pg_completes_without_deadlock() 
                 ),
                 acl: NO_PUT_OBJECT_ACL.into(),
                 policy_context: PutObjectPolicyContext::default(),
-                object_lock: ObjectLockState::default(),
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                    ObjectLockState::default(),
+                )),
                 tags: None,
                 encryption: WriteEncryptionRequest::none(),
             })
@@ -4754,10 +4760,11 @@ fn get_object_retention_bucket_policy_same_pg_completes_without_deadlock() {
         },
     )
     .unwrap();
-    let retention = ObjectRetention {
-        mode: ObjectLockMode::Governance,
-        retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 3600,
-    };
+    let retention = ObjectRetention::new(
+        ObjectLockMode::Governance,
+        Coordinator::current_unix_millis().unwrap() + 3_600_000,
+    )
+    .unwrap();
     put_object_retention_test(
         &admin,
         bucket,
@@ -4844,10 +4851,11 @@ fn delete_object_object_lock_bucket_policy_same_pg_completes_without_deadlock() 
         bucket,
         "key",
         Some(put.version_id),
-        ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: Coordinator::current_unix_seconds().unwrap() + 3600,
-        },
+        ObjectRetention::new(
+            ObjectLockMode::Governance,
+            Coordinator::current_unix_millis().unwrap() + 3_600_000,
+        )
+        .unwrap(),
         false,
         owner_requester.clone(),
     )

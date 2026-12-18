@@ -3846,7 +3846,9 @@ mod phase4_harness {
                         PutObjectPolicyContext::default()
                             .with_default_canned_acl(scenario.acl.policy_condition_value()),
                     ),
-                    object_lock: ObjectLockState::default(),
+                    object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                        ObjectLockState::default(),
+                    )),
                     tags: None,
                     encryption: WriteEncryptionRequest::none(),
                 })?;
@@ -7292,12 +7294,11 @@ mod phase7_harness {
             ObjectLockActionShape::PutRetention => coord
                 .put_object_retention(&PutObjectRetentionRequest {
                     object,
-                    retention: ObjectRetention {
-                        mode: ObjectLockMode::Governance,
-                        retain_until_unix_seconds: Coordinator::current_unix_seconds()
-                            .expect("phase 7 current time")
-                            + 180,
-                    },
+                    retention: ObjectRetention::new(
+                        ObjectLockMode::Governance,
+                        Coordinator::current_unix_millis().expect("phase 7 current time") + 180_000,
+                    )
+                    .unwrap(),
                     bypass_governance: scenario.bypass_governance,
                 })
                 .map(|_| ()),
@@ -7472,10 +7473,11 @@ mod phase7_harness {
                     Requester::authenticated(fixtures.owner_user.clone()),
                     None,
                 ),
-                retention: ObjectRetention {
-                    mode: ObjectLockMode::Governance,
-                    retain_until_unix_seconds: Coordinator::current_unix_seconds()? + 3600,
-                },
+                retention: ObjectRetention::new(
+                    ObjectLockMode::Governance,
+                    Coordinator::current_unix_millis()? + 3_600_000,
+                )
+                .unwrap(),
                 bypass_governance: false,
             })
             .map(|_| ())
@@ -7499,16 +7501,17 @@ mod phase7_harness {
                         Requester::authenticated(fixtures.owner_user.clone()),
                         None,
                     ),
-                    retention: ObjectRetention {
-                        mode: match state {
+                    retention: ObjectRetention::new(
+                        match state {
                             DeleteObjectLockShape::Governance => ObjectLockMode::Governance,
                             DeleteObjectLockShape::Compliance => ObjectLockMode::Compliance,
                             DeleteObjectLockShape::None | DeleteObjectLockShape::LegalHold => {
                                 unreachable!()
                             }
                         },
-                        retain_until_unix_seconds: Coordinator::current_unix_seconds()? + 3600,
-                    },
+                        Coordinator::current_unix_millis()? + 3_600_000,
+                    )
+                    .unwrap(),
                     bypass_governance: false,
                 })
                 .map(|_| ()),
@@ -11478,18 +11481,18 @@ mod phase13_harness {
                             Requester::authenticated(self.fixtures.owner_user.clone()),
                             None,
                         ),
-                        retention: ObjectRetention {
-                            mode: match lock {
+                        retention: ObjectRetention::new(
+                            match lock {
                                 DeleteObjectLockShape::Governance => ObjectLockMode::Governance,
                                 DeleteObjectLockShape::Compliance => ObjectLockMode::Compliance,
                                 DeleteObjectLockShape::None | DeleteObjectLockShape::LegalHold => {
                                     unreachable!()
                                 }
                             },
-                            retain_until_unix_seconds: Coordinator::current_unix_seconds()
-                                .expect("phase 13 current time")
-                                + 3600,
-                        },
+                            Coordinator::current_unix_millis().expect("phase 13 current time")
+                                + 3_600_000,
+                        )
+                        .unwrap(),
                         bypass_governance: false,
                     })
                     .map(|_| ())

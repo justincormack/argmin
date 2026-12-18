@@ -96,7 +96,10 @@ regressions, including competing failures and cleanup where applicable.
    headers. Require verified bytes or a verified session before publication.
 2. [x] PUT and GET encryption. Narrow SSE-C, operation-specific rejections
    and unsupported capabilities, including missing providers.
-3. [ ] Finish PUT object lock, tags, metadata and ACL validation and precedence.
+3. [ ] Finish PUT header validation and precedence.
+   - [x] Object Lock declarations, explicit and default retention, legal hold
+     checksum requirements, configuration changes and millisecond expiry.
+   - [ ] Inline tags, metadata and remaining ACL errors.
 4. [ ] Finish GET range, part number, response overrides, missing objects,
    delete markers and authorization outcomes.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
@@ -209,6 +212,34 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   at body completion. Both use the same [SHA-256 error XML](../crates/s3-tests/tests/headers.rs)
   without Resource. Presigned transport still
   uses `MalformedTrailerError`.
+- [x] [PUT Object Lock](../crates/server-http/src/http/object_lock.rs) carries a
+  parsed declaration or a typed rejection through authorization. Expected
+  owner mismatches precede header errors. Invalid canned ACLs precede
+  unsupported encryption methods. Duplicate and empty inline tag keys
+  precede per-tag validation, including malformed UTF-8. S3 compares decoded
+  keys using replacement characters and echoes the original header with
+  literal quotes. Access and ACL checks precede reporting a lock rejection. [AWS comparisons](../crates/s3-tests/tests/object_lock.rs)
+  cover competing checksum, encryption, redirect, tagging and ACL errors.
+  Duplicate date, mode and legal hold headers precede pairing, legal hold
+  value, date and mode validation in that order. Expired dates precede
+  missing bucket configuration. Explicit legal hold (including OFF), explicit
+  retention and bucket default retention require a client checksum even on an
+  empty body. Recheck the declaration against the publication snapshot so
+  enabling a default during upload cannot publish an unchecked object.
+  [Storage and RPC formats](../guides/storage-format-ledger.md#object-lock-deadlines-in-milliseconds)
+  preserve milliseconds for retention reads, updates and deletion protection.
+  PUT headers accept signed extended years. PutObjectRetention XML rejects
+  leading plus signs and accepts unsigned extended years. XML normalizes
+  calendar, time and offset overflow before range and expiry checks. The
+  same 23:59:60 input reads back as the next midnight for XML and 23:59:59
+  for an ordinary PUT header. Retention values must fit positive signed
+  64-bit milliseconds before mutation construction.
+  Rejected updates preserve the previous deadline.
+  [Both body modes](../crates/server-http/src/http/serve/tests/error_contracts_object_lock.rs)
+  preserve the existing object on rejection. AWS returns InternalError at
+  2^31 minutes of retention. The local HTTP tests cover this response because
+  the shared integration harness treats all 500s as fatal. A commit-time
+  expiry echoes the submitted date and keeps its execution stage.
 - [x] [AWS checksum cases](../crates/s3-tests/tests/checksums.rs) and
   [trailer cases](../crates/s3-tests/tests/chunked.rs) distinguish declaration
   errors from digest mismatches. Unsupported conditions precede checksum

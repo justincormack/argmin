@@ -175,8 +175,8 @@ pub fn invalid_argument_error_xml_no_decl(
     )
 }
 
-// Encryption argument values use XML text escaping, including literal quotes.
-pub(super) fn encryption_argument_error_xml(
+// Encryption, tagging and Object Lock arguments use XML text escaping, including literal quotes.
+pub(super) fn text_argument_error_xml(
     message: &str,
     argument_name: &str,
     argument_value: Option<&str>,
@@ -2628,14 +2628,14 @@ pub fn parse_object_retention_xml(data: &[u8]) -> Result<ObjectRetention, Server
                     Some("COMPLIANCE") => ObjectLockMode::Compliance,
                     _ => return Err(malformed_retention_xml("malformed object retention XML")),
                 };
-                let retain_until = retain_until_text
+                let millis = retain_until_text
                     .as_deref()
-                    .ok_or_else(|| malformed_retention_xml("malformed object retention XML"))
-                    .and_then(parse_object_lock_timestamp_secs)?;
-                return Ok(ObjectRetention {
-                    mode,
-                    retain_until_unix_seconds: retain_until,
-                });
+                    .and_then(|raw| auth::canonical::parse_retention_xml_millis(raw.trim()))
+                    .ok_or_else(|| malformed_retention_xml("malformed object retention XML"))?;
+                return u64::try_from(millis)
+                    .ok()
+                    .and_then(|millis| ObjectRetention::new(mode, millis))
+                    .ok_or(ServerError::ObjectRetentionDateOutOfRange);
             }
             Err(_) => return Err(malformed_retention_xml("malformed object retention XML")),
         }
@@ -2655,7 +2655,7 @@ pub fn get_object_retention_xml(retention: Option<ObjectRetention>) -> String {
         xml.push_str(retention.mode.as_str());
         xml.push_str("</Mode><RetainUntilDate>");
         xml.push_str(&format_object_lock_timestamp(
-            retention.retain_until_unix_seconds,
+            retention.retain_until_unix_millis(),
         ));
         xml.push_str("</RetainUntilDate>");
     }
@@ -4092,40 +4092,20 @@ fn days_to_date(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-pub(crate) fn format_object_lock_timestamp(unix_seconds: u64) -> String {
-    let days_since_epoch = unix_seconds / 86400;
-    let time_of_day = unix_seconds % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-    let (year, month, day) = days_to_date(days_since_epoch as i64);
-    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.000Z")
+pub(crate) fn format_object_lock_timestamp(millis: u64) -> String {
+    use std::fmt::Write as _;
+    let mut date = format_timestamp_secs(millis / 1000);
+    date.pop();
+    write!(&mut date, ".{:03}Z", millis % 1000).expect("writing to a string");
+    date
 }
 
-fn parse_object_lock_timestamp_secs_with<F>(raw: &str, invalid: F) -> Result<u64, ServerError>
-where
-    F: Fn() -> ServerError,
-{
-    auth::canonical::parse_iso8601_utc_seconds_with_options(
-        raw,
-        auth::canonical::Iso8601UtcOptions {
-            trim_whitespace: true,
-            require_fixed_width_fields: false,
-        },
-    )
-    .ok_or_else(invalid)
-}
-
-fn parse_object_lock_timestamp_secs(raw: &str) -> Result<u64, ServerError> {
-    parse_object_lock_timestamp_secs_with(raw, || ServerError::MalformedXML {
-        reason: "malformed object retention XML".to_string(),
-    })
-}
-
-pub(crate) fn parse_object_lock_header_timestamp_secs(raw: &str) -> Result<u64, ServerError> {
-    parse_object_lock_timestamp_secs_with(raw, || ServerError::InvalidArgument {
-        reason: format!("invalid x-amz-object-lock-retain-until-date value: {raw}"),
-    })
+pub(crate) fn parse_object_lock_header_timestamp_millis(raw: &str) -> Result<u64, ServerError> {
+    auth::canonical::parse_iso8601_instant_millis(raw.trim())
+        .and_then(|millis| u64::try_from(millis).ok())
+        .ok_or_else(|| ServerError::InvalidArgument {
+            reason: format!("invalid x-amz-object-lock-retain-until-date value: {raw}"),
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4326,53 +4306,40 @@ pub fn remove_tag_keys(
 /// Parse URL-encoded tags from the `x-amz-tagging` header.
 ///
 /// Format: `key1=value1&key2=value2`
-/// Applies the same S3 validation constraints as `parse_tagging_xml`.
-pub fn parse_url_encoded_tags(input: &str) -> Result<Vec<(String, String)>, ServerError> {
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-
+/// Empty or duplicate keys invalidate the whole header before individual tag validation.
+pub fn parse_url_encoded_tags(input: &str) -> Result<TagSet, ServerError> {
+    let invalid_header = || ServerError::InvalidTaggingHeader {
+        value: input.to_owned(),
+    };
     let mut tags = Vec::new();
-
-    for pair in input.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (raw_key, raw_value) = match pair.find('=') {
-            Some(pos) => (&pair[..pos], &pair[pos + 1..]),
-            None => (pair, ""),
-        };
-
-        let decode = |raw: &str, key_for_error: Option<&str>| match percent_decode_tag(raw) {
-            Ok(decoded) => Ok(decoded),
-            Err(TagDecodeError::BadPercentEncoding) => Err(ServerError::InvalidTaggingHeader {
-                value: input.to_string(),
-            }),
-            Err(TagDecodeError::NotUtf8 { lossy }) => Err(ServerError::InvalidTag {
-                reason: if key_for_error.is_some() {
-                    "The TagValue you have provided is invalid".to_string()
-                } else {
-                    "The TagKey you have provided is invalid".to_string()
-                },
-                tag_key: Some(key_for_error.unwrap_or(lossy.as_str()).to_string()),
-                tag_value: key_for_error.map(|_| lossy.clone()),
-            }),
-        };
-        let key = decode(raw_key, None)?;
-        let value = decode(raw_value, Some(key.as_str()))?;
-
-        tags.push((key, value));
+    for pair in input.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        tags.push((
+            percent_decode_tag(key).ok_or_else(invalid_header)?,
+            percent_decode_tag(value).ok_or_else(invalid_header)?,
+        ));
     }
 
-    if tags.len() > s3_types::MAX_OBJECT_TAGS {
-        return Err(ServerError::InvalidTag {
-            reason: format!("Object tags cannot be greater than 10, got {}", tags.len()),
-            tag_key: None,
-            tag_value: None,
-        });
+    // S3 compares decoded keys (including UTF-8 replacement characters)
+    // before validating individual keys and values or the tag count.
+    let mut keys = std::collections::HashSet::with_capacity(tags.len());
+    if tags
+        .iter()
+        .any(|(key, _)| key.is_empty() || !keys.insert(key.as_str()))
+    {
+        return Err(invalid_header());
     }
 
-    TagSet::new(tags, s3_types::MAX_OBJECT_TAGS).map(TagSet::into_vec)
+    AwsTagSet::from_pairs(tags, s3_types::MAX_OBJECT_TAGS)
+        .map(TagSet::from_aws_tag_set)
+        .map_err(|error| match error {
+            TagSetValidationError::TooMany { maximum, actual } => ServerError::InvalidTag {
+                reason: format!("Object tags cannot be greater than {maximum}, got {actual}"),
+                tag_key: None,
+                tag_value: None,
+            },
+            other => tag_set_error_into_s3(other),
+        })
 }
 
 /// Count tags in canonical stored tagging XML.
@@ -4384,31 +4351,22 @@ pub fn count_tags_in_xml(xml: &str) -> Result<usize, ServerError> {
 ///
 /// Collects decoded bytes first, then converts to UTF-8, so multibyte
 /// percent-encoded sequences (e.g. `%C3%A9` for `é`) decode correctly.
-enum TagDecodeError {
-    /// Malformed percent-encoding; AWS reports the whole header value.
-    BadPercentEncoding,
-    /// Decoded bytes are not UTF-8; AWS echoes the lossy text.
-    NotUtf8 { lossy: String },
-}
-
-fn percent_decode_tag(input: &str) -> Result<String, TagDecodeError> {
+/// Malformed escapes invalidate the header. Invalid UTF-8 becomes U+FFFD,
+/// which the tag character rules reject after checking header structure.
+fn percent_decode_tag(input: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(input.len());
     let mut iter = input.bytes();
     while let Some(b) = iter.next() {
-        if b == b'+' {
-            bytes.push(b' ');
-        } else if b == b'%' {
-            let hi = iter.next().ok_or(TagDecodeError::BadPercentEncoding)?;
-            let lo = iter.next().ok_or(TagDecodeError::BadPercentEncoding)?;
-            let byte = decode_hex_pair(hi, lo).ok_or(TagDecodeError::BadPercentEncoding)?;
-            bytes.push(byte);
-        } else {
-            bytes.push(b);
-        }
+        bytes.push(match b {
+            b'+' => b' ',
+            b'%' => decode_hex_pair(iter.next()?, iter.next()?)?,
+            _ => b,
+        });
     }
-    String::from_utf8(bytes).map_err(|error| TagDecodeError::NotUtf8 {
-        lossy: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    })
+    Some(
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    )
 }
 
 /// Decode a pair of hex characters into a byte.
@@ -6694,10 +6652,7 @@ mod tests {
         "#;
         assert_eq!(
             parse_object_retention_xml(xml).unwrap(),
-            ObjectRetention {
-                mode: ObjectLockMode::Governance,
-                retain_until_unix_seconds: 1_775_001_600,
-            }
+            ObjectRetention::new(ObjectLockMode::Governance, 1_775_001_600_000).unwrap()
         );
     }
 
@@ -6711,11 +6666,49 @@ mod tests {
         "#;
         assert_eq!(
             parse_object_retention_xml(xml).unwrap(),
-            ObjectRetention {
-                mode: ObjectLockMode::Compliance,
-                retain_until_unix_seconds: 1_775_001_600,
-            }
+            ObjectRetention::new(ObjectLockMode::Compliance, 1_775_001_600_000).unwrap()
         );
+    }
+
+    #[test]
+    fn parse_object_retention_xml_checks_signed_millisecond_range() {
+        let parse = |date| {
+            let xml = format!("<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>{date}</RetainUntilDate></Retention>");
+            parse_object_retention_xml(xml.as_bytes())
+        };
+        assert!(matches!(
+            parse("+300000000-01-01T00:00:00Z"),
+            Err(ServerError::MalformedXML { .. })
+        ));
+        for value in [
+            "1970-01-01T00:00:00Z",
+            "292278994-08-17T07:12:55.808Z",
+            "292278994-08-16T31:12:55.808Z",
+            "300000000-01-01T00:00:00Z",
+        ] {
+            assert!(
+                matches!(
+                    parse(value),
+                    Err(ServerError::ObjectRetentionDateOutOfRange)
+                ),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            parse("292278994-08-17T07:12:55.807Z")
+                .unwrap()
+                .retain_until_unix_millis(),
+            i64::MAX as u64
+        );
+        for value in [
+            "02099-01-01T00:00:00.1234567890",
+            "2099-01-01T01:00:00.123+01:00",
+        ] {
+            assert_eq!(
+                parse(value).unwrap(),
+                parse("2099-01-01T00:00:00.123Z").unwrap()
+            );
+        }
     }
 
     #[test]
@@ -6734,10 +6727,9 @@ mod tests {
 
     #[test]
     fn object_retention_xml_round_trip() {
-        let xml = get_object_retention_xml(Some(ObjectRetention {
-            mode: ObjectLockMode::Governance,
-            retain_until_unix_seconds: 1_775_001_600,
-        }));
+        let xml = get_object_retention_xml(Some(
+            ObjectRetention::new(ObjectLockMode::Governance, 1_775_001_600_000).unwrap(),
+        ));
         assert!(xml.contains("<Retention"));
         assert!(xml.contains("<Mode>GOVERNANCE</Mode>"));
         assert!(xml.contains("<RetainUntilDate>2026-04-01T00:00:00.000Z</RetainUntilDate>"));
@@ -7410,7 +7402,9 @@ mod tests {
 
     #[test]
     fn parse_url_encoded_tags_basic() {
-        let tags = parse_url_encoded_tags("key1=value1&key2=value2").unwrap();
+        let tags = parse_url_encoded_tags("key1=value1&key2=value2")
+            .unwrap()
+            .into_vec();
         assert_eq!(tags.len(), 2);
         assert_eq!(tags[0], ("key1".to_string(), "value1".to_string()));
         assert_eq!(tags[1], ("key2".to_string(), "value2".to_string()));
@@ -7418,19 +7412,19 @@ mod tests {
 
     #[test]
     fn parse_url_encoded_tags_empty() {
-        let tags = parse_url_encoded_tags("").unwrap();
+        let tags = parse_url_encoded_tags("").unwrap().into_vec();
         assert!(tags.is_empty());
     }
 
     #[test]
     fn parse_url_encoded_tags_percent_encoded() {
-        let tags = parse_url_encoded_tags("k%201=v%201").unwrap();
+        let tags = parse_url_encoded_tags("k%201=v%201").unwrap().into_vec();
         assert_eq!(tags[0], ("k 1".to_string(), "v 1".to_string()));
     }
 
     #[test]
     fn parse_url_encoded_tags_plus_as_space() {
-        let tags = parse_url_encoded_tags("k+1=v+1").unwrap();
+        let tags = parse_url_encoded_tags("k+1=v+1").unwrap().into_vec();
         assert_eq!(tags[0], ("k 1".to_string(), "v 1".to_string()));
     }
 
@@ -7446,16 +7440,27 @@ mod tests {
 
     #[test]
     fn parse_url_encoded_tags_empty_value() {
-        let tags = parse_url_encoded_tags("k=").unwrap();
+        let tags = parse_url_encoded_tags("k=").unwrap().into_vec();
         assert_eq!(tags[0], ("k".to_string(), String::new()));
     }
 
     #[test]
     fn parse_url_encoded_tags_multibyte_utf8() {
         // é = U+00E9 = 0xC3 0xA9 in UTF-8
-        let tags = parse_url_encoded_tags("caf%C3%A9=cr%C3%A8me").unwrap();
+        let tags = parse_url_encoded_tags("caf%C3%A9=cr%C3%A8me")
+            .unwrap()
+            .into_vec();
         assert_eq!(tags[0].0, "café");
         assert_eq!(tags[0].1, "crème");
+    }
+
+    #[test]
+    fn parse_url_encoded_tags_structure_precedes_invalid_utf8() {
+        for header in ["a=%FF&a=1", "a=1&a=%FF", "a=%FF&=1", "%FF=1&%EF%BF%BD=2"] {
+            assert!(
+                matches!(parse_url_encoded_tags(header), Err(ServerError::InvalidTaggingHeader { value }) if value == header)
+            );
+        }
     }
 
     #[test]

@@ -168,7 +168,17 @@ async fn contract_validation_put(
     path: &str,
     headers: &[(&str, &str)],
 ) -> ContractWireResponse {
-    let payload = b"validation payload";
+    contract_put_with_body(frontend, addr, streaming, path, headers, b"validation payload").await
+}
+
+async fn contract_put_with_body(
+    frontend: &HttpFrontend,
+    addr: &str,
+    streaming: bool,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &[u8],
+) -> ContractWireResponse {
     if !streaming {
         let request = contract_buffered_put_headers(path, payload, headers);
         return contract_collect_buffered_put(frontend.handle_s3_request(request)).await;
