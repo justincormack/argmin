@@ -42,7 +42,7 @@ async fn sse_c_wrong_algorithm_pins_scoped_shape_and_local_escaping() {
         // escaping and opaque-marker preservation, not accepted request profiles.
         for (value, escaped) in [
             ("aws:kms", "aws:kms"),
-            ("<&>\"'", "&lt;&amp;&gt;&quot;'"),
+            ("<&>\"'", "&lt;&amp;&gt;\"'"),
             (
                 "{{request_id}}/{{host_id}}/{{algorithm}}",
                 "{{request_id}}/{{host_id}}/{{algorithm}}",

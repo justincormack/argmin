@@ -163,8 +163,7 @@ fn managed_multipart_mutations_without_provider_leave_upload_unchanged() {
     .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
     assert_eq!(
         upload_part_stream_session_count(&configured, "bucket", "key", &upload.upload_id, 1),
@@ -301,8 +300,7 @@ fn upload_part_copy_without_managed_provider_leaves_destination_upload_unchanged
         .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
     assert_eq!(
         upload_part_stream_session_count(&configured, "bucket", "dst", &upload.upload_id, 1),

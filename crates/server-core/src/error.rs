@@ -50,8 +50,35 @@ impl std::fmt::Debug for ManagedEncryptionReadHeader {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WriteEncryptionProvider {
+    #[error("SSE-C requires ARGMIN_SSE_C_VALIDATOR_KEY")]
+    CustomerValidator,
+    #[error("SSE-S3 requires managed key provider configuration")]
+    Managed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GetEncryptionError {
+    #[error("The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object.")]
+    MissingKey,
+    #[error("The encryption parameters are not applicable to this object.")]
+    UnexpectedKey,
+    #[error("Requests specifying Server Side Encryption with Customer provided keys must provide the correct secret key.")]
+    WrongKey,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("missing write encryption provider: {0}")]
+    WriteEncryptionUnavailable(WriteEncryptionProvider),
+
+    #[error("{0}")]
+    GetEncryption(GetEncryptionError),
+
+    #[error("The Encryption request you specified is not valid. Only one encryption algorithm should be specified.")]
+    DuplicateEncryptionAlgorithm,
+
     #[error("{0}")]
     Execution(ExecutionFailure),
 
@@ -748,7 +775,10 @@ impl ServerError {
             },
             Self::ConditionalRequestConflict { .. } => "ConditionalRequestConflict",
             Self::NotModified { .. } => "NotModified",
-            Self::InvalidRequest { .. }
+            Self::GetEncryption(
+                GetEncryptionError::MissingKey | GetEncryptionError::UnexpectedKey,
+            )
+            | Self::InvalidRequest { .. }
             | Self::InvalidRequestHostId { .. }
             | Self::WriteObjectLockNotConfigured => "InvalidRequest",
             Self::BadRequest { .. } => "BadRequest",
@@ -791,7 +821,9 @@ impl ServerError {
             | Self::MissingSseCustomerAlgorithm
             | Self::MissingSseCustomerKey
             | Self::MissingSseCustomerKeyMd5 => "InvalidArgument",
-            Self::InvalidEncryptionAlgorithmError { .. } => "InvalidEncryptionAlgorithmError",
+            Self::DuplicateEncryptionAlgorithm | Self::InvalidEncryptionAlgorithmError { .. } => {
+                "InvalidEncryptionAlgorithmError"
+            }
             Self::InvalidChunkSize { .. } => "InvalidChunkSizeError",
             Self::NoSuchCorsConfiguration { .. } => "NoSuchCORSConfiguration",
             Self::NoSuchTagSet { .. } => "NoSuchTagSet",
@@ -816,7 +848,8 @@ impl ServerError {
             Self::OperationAborted => "OperationAborted",
             Self::AccessControlListNotSupported => "AccessControlListNotSupported",
             Self::InvalidBucketAclWithObjectOwnership => "InvalidBucketAclWithObjectOwnership",
-            Self::AccessDenied
+            Self::GetEncryption(GetEncryptionError::WrongKey)
+            | Self::AccessDenied
             | Self::ObjectLockProtectedAccessDenied
             | Self::PostPolicyAccessDenied { .. }
             | Self::PostPolicyConditionAccessDenied { .. }
@@ -851,7 +884,8 @@ impl ServerError {
             Self::MalformedTrailerError { .. } => "MalformedTrailerError",
             Self::XAmzContentSHA256Mismatch { .. }
             | Self::PresignedStreamingContentSHA256Mismatch { .. } => "XAmzContentSHA256Mismatch",
-            Self::NotImplemented { .. }
+            Self::WriteEncryptionUnavailable(_)
+            | Self::NotImplemented { .. }
             | Self::HeaderNotImplemented { .. }
             | Self::QueryParameterNotImplemented { .. }
             | Self::CompleteMultipartIfNoneMatchNotImplemented => "NotImplemented",
@@ -912,7 +946,10 @@ impl ServerError {
             Self::Auth(auth::AuthError::IdentityProviderFailure(_)) => 500,
             Self::Auth(auth::AuthError::SessionTokenKeyRingUnavailable) => 500,
             Self::Auth(_) => 403,
-            Self::InvalidRequest { .. }
+            Self::GetEncryption(
+                GetEncryptionError::MissingKey | GetEncryptionError::UnexpectedKey,
+            )
+            | Self::InvalidRequest { .. }
             | Self::InvalidRequestHostId { .. }
             | Self::WriteObjectLockNotConfigured
             | Self::BadRequest { .. }
@@ -950,6 +987,7 @@ impl ServerError {
             | Self::CompleteMultipartTooManyParts
             | Self::CompleteMultipartExpectedSizeHeaderInvalid { .. }
             | Self::UploadPartCopyInvalidRange { .. }
+            | Self::DuplicateEncryptionAlgorithm
             | Self::InvalidEncryptionAlgorithmError { .. } => 400,
             Self::InvalidChunkSize { .. } => 403,
             Self::NoSuchCorsConfiguration { .. } => 404,
@@ -981,7 +1019,8 @@ impl ServerError {
             Self::MissingContentLength => 411,
             Self::UnsupportedStreamingToken { .. } => 400,
             Self::PostObjectHeaderAuthUnsupported => 400,
-            Self::AccessDenied
+            Self::GetEncryption(GetEncryptionError::WrongKey)
+            | Self::AccessDenied
             | Self::ObjectLockProtectedAccessDenied
             | Self::PostPolicyAccessDenied { .. }
             | Self::PostPolicyConditionAccessDenied { .. }
@@ -991,7 +1030,8 @@ impl ServerError {
             | Self::AnonymousApiAccessDenied => 403,
             Self::NoSuchUpload { .. } => 404,
             Self::InvalidPart { .. } | Self::InvalidPartOrder | Self::EntityTooSmall { .. } => 400,
-            Self::NotImplemented { .. }
+            Self::WriteEncryptionUnavailable(_)
+            | Self::NotImplemented { .. }
             | Self::HeaderNotImplemented { .. }
             | Self::QueryParameterNotImplemented { .. }
             | Self::CompleteMultipartIfNoneMatchNotImplemented => 501,

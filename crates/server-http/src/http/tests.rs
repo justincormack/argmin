@@ -2056,7 +2056,7 @@ mod tests {
         );
         let body = assert_object_error(fe.handle_s3_request(req), 400, "InvalidArgument");
         assert!(
-            body.contains("x-amz-server-side-encryption may not be used with SSE-C headers"),
+            body.contains("Server Side Encryption with Customer provided key is incompatible with the encryption method specified"),
             "{body}"
         );
     }
@@ -2080,7 +2080,7 @@ mod tests {
             b"hello world",
         );
         let body = assert_object_error(fe.handle_s3_request(req), 400, "InvalidArgument");
-        assert!(body.contains("x-amz-server-side-encryption-aws-kms-key-id may not be used with x-amz-server-side-encryption: AES256"), "{body}");
+        assert!(body.contains("Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms"), "{body}");
     }
 
     #[test]
@@ -4405,8 +4405,7 @@ mod tests {
         };
         assert!(matches!(
             err,
-            ServerError::NotImplemented { ref feature }
-            if feature == "SSE-S3 requires managed key provider configuration"
+            ServerError::WriteEncryptionUnavailable(server_core::error::WriteEncryptionProvider::Managed)
         ));
         assert_eq!(
             storage::test_support::stream_upload_session_count(&fe.test_storage_cluster).unwrap(),

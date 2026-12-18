@@ -204,32 +204,26 @@ async fn scoped_get_encryption_headers_keep_standard_read_xml_and_precedence() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scoped_get_duplicate_managed_encryption_read_header_precedes_unsupported_headers() {
+async fn scoped_get_rejects_first_managed_encryption_header_even_with_duplicates() {
     const HOST: &str = "contract-get-duplicate-read-encryption";
     let tmp = test_util::tempdir();
     let mut frontend = setup_frontend(tmp.path());
     Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
     let (addr, _server) = start_test_server(frontend).await;
-    for duplicate in [
-        "x-amz-server-side-encryption",
-        "x-amz-server-side-encryption-aws-kms-key-id",
-    ] {
-        let request = format!(
-            "GET /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\n\
-             x-amz-server-side-encryption: AES256\r\n\
-             x-amz-server-side-encryption-aws-kms-key-id: first\r\n\
-             {duplicate}: second\r\nConnection: close\r\n\r\n"
-        );
-        let response =
-            ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+    let method = ("x-amz-server-side-encryption", "AES256");
+    let id = ("x-amz-server-side-encryption-aws-kms-key-id", "first");
+    for duplicate in [method.0, id.0] {
+        let request = contract_signed_get(&addr, &[method, id, (duplicate, "second")]);
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
         assert_eq!(response.status, 400, "{}", response.body);
         let id = response.assert_xml_headers(HOST, None);
         assert_eq!(
             response.body,
             format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code>\
-                 <Message>duplicate header: {duplicate}</Message><Resource>/contract-bucket/key</Resource>\
-                 <RequestId>{id}</RequestId></Error>"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+                 <Message>x-amz-server-side-encryption header is not supported for this operation.</Message>\
+                 <ArgumentName>x-amz-server-side-encryption</ArgumentName><ArgumentValue>AES256</ArgumentValue>\
+                 <RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
             )
         );
     }

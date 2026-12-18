@@ -23,6 +23,7 @@
 pub mod chunked;
 pub mod conditional;
 mod contracts;
+mod encryption;
 use contracts::{s3_response_to_hyper, ResponseOwner, ResponseTraceMeta};
 pub use contracts::{
     BufferedPutRequest, DispatchedResponse, StreamingPutRequest, VerifiedBody as VerifiedPutBody,
@@ -2432,13 +2433,17 @@ impl HttpFrontend {
                 } else {
                     TaggingDirective::Copy
                 };
+                let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
+                    dst_sse_customer.as_ref(),
+                    destination_managed_encryption,
+                )?;
                 let policy_context = put_object_policy_context_from_request(
                     req,
                     replace_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     Some(copy_source),
                     directive.policy_condition_value(),
                     acl.policy_condition_value(),
-                    destination_managed_encryption,
+                    encryption,
                     PutObjectConditionalHeaders::legacy(req),
                 );
                 let result = self.coordinator.copy_object_on_admitted_route(
@@ -2464,11 +2469,7 @@ impl HttpFrontend {
                         acl,
                         policy_context,
                         source_sse_customer: source_sse_customer.as_ref(),
-                        destination_encryption:
-                            crate::coordinator::WriteEncryptionRequest::from_request_parts(
-                                dst_sse_customer.as_ref(),
-                                destination_managed_encryption,
-                            )?,
+                        destination_encryption: encryption,
                         object_lock,
                     },
                 )?;
@@ -3329,13 +3330,17 @@ impl HttpFrontend {
                 let requester = self.requester_from_auth(auth, req)?;
                 let acl = parse_put_object_write_acl(req)?;
                 let object_lock = parse_object_lock_headers(req)?;
+                let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
+                    sse_customer.as_ref(),
+                    sse_s3.then_some(storage::ManagedEncryptionAlgorithm::Aes256),
+                )?;
                 let policy_context = put_object_policy_context_from_request(
                     req,
                     inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     None,
                     None,
                     acl.policy_condition_value(),
-                    sse_s3.then_some(ManagedEncryptionAlgorithm::Aes256),
+                    encryption,
                     PutObjectConditionalHeaders::legacy(req),
                 )
                 .with_object_creation_operation(false);
@@ -3351,10 +3356,7 @@ impl HttpFrontend {
                         acl,
                         policy_context,
                         object_lock,
-                        encryption: crate::coordinator::WriteEncryptionRequest::from_request_parts(
-                            sse_customer.as_ref(),
-                            sse_s3.then_some(storage::ManagedEncryptionAlgorithm::Aes256),
-                        )?,
+                        encryption,
                     },
                 )?;
                 Ok(S3Response::create_multipart_upload(
@@ -5220,89 +5222,8 @@ const SSE_C_COPY_SOURCE_KEY_HEADER: &str = "x-amz-copy-source-server-side-encryp
 const SSE_C_COPY_SOURCE_KEY_MD5_HEADER: &str =
     "x-amz-copy-source-server-side-encryption-customer-key-md5";
 
-fn sse_customer_key_md5_mismatch_error() -> ServerError {
-    ServerError::InvalidSseCustomerKeyMd5
-}
-
-fn invalid_sse_customer_algorithm_error(value: &str) -> ServerError {
-    ServerError::InvalidEncryptionAlgorithmError {
-        value: value.to_string(),
-    }
-}
-
-fn parse_sse_customer_request_with_names(
-    req: &S3Request,
-    algorithm_header: &str,
-    customer_key_header: &str,
-    customer_key_md5_header: &str,
-) -> Result<Option<SseCustomerRequest>, ServerError> {
-    use base64::Engine;
-
-    for header in [
-        algorithm_header,
-        customer_key_header,
-        customer_key_md5_header,
-    ] {
-        if header_count(req, header) > 1 {
-            return Err(ServerError::InvalidRequest {
-                reason: format!("duplicate header: {header}"),
-            });
-        }
-    }
-
-    let algorithm = req.header(algorithm_header);
-    let customer_key = req.header(customer_key_header);
-    let customer_key_md5 = req.header(customer_key_md5_header);
-
-    let Some((algorithm, customer_key, customer_key_md5)) =
-        require_complete_sse_customer_fields(algorithm, customer_key, customer_key_md5)?
-    else {
-        return Ok(None);
-    };
-    require_secure_transport_for_sse_c(req.transport_security)?;
-    if algorithm != SSE_CUSTOMER_ALGORITHM {
-        return Err(invalid_sse_customer_algorithm_error(algorithm));
-    }
-
-    let decoded_key = base64::engine::general_purpose::STANDARD
-        .decode(customer_key)
-        .map_err(|_| ServerError::InvalidArgument {
-            reason: "invalid base64 in SSE-C key".to_string(),
-        })?;
-    let customer_key_bytes: [u8; SSE_C_CUSTOMER_KEY_LEN] =
-        decoded_key
-            .try_into()
-            .map_err(|_| ServerError::InvalidArgument {
-                reason: format!("SSE-C key must decode to exactly {SSE_C_CUSTOMER_KEY_LEN} bytes"),
-            })?;
-
-    let decoded_md5 = base64::engine::general_purpose::STANDARD
-        .decode(customer_key_md5)
-        .map_err(|_| ServerError::InvalidDigest)?;
-    let claimed_md5: [u8; 16] = decoded_md5
-        .try_into()
-        .map_err(|_| ServerError::InvalidDigest)?;
-
-    let actual_md5 = argmin_crypto::digest::md5(&customer_key_bytes);
-    let mut actual_md5_bytes = [0u8; 16];
-    actual_md5_bytes.copy_from_slice(actual_md5.as_ref());
-    if claimed_md5 != actual_md5_bytes {
-        return Err(sse_customer_key_md5_mismatch_error());
-    }
-
-    Ok(Some(SseCustomerRequest::new(
-        customer_key_bytes,
-        base64::engine::general_purpose::STANDARD.encode(actual_md5_bytes),
-    )))
-}
-
 fn parse_sse_customer_request(req: &S3Request) -> Result<Option<SseCustomerRequest>, ServerError> {
-    parse_sse_customer_request_with_names(
-        req,
-        SSE_C_ALGORITHM_HEADER,
-        SSE_C_KEY_HEADER,
-        SSE_C_KEY_MD5_HEADER,
-    )
+    encryption::customer(req).map_err(Into::into)
 }
 
 fn parse_form_field_once<'a>(
@@ -5357,99 +5278,27 @@ fn parse_sse_customer_form_fields(
     transport_security: TransportSecurity,
     form_fields: &[(String, String)],
 ) -> Result<Option<SseCustomerRequest>, ServerError> {
-    use base64::Engine;
-
-    let algorithm = parse_form_field_once(form_fields, SSE_C_ALGORITHM_HEADER)?;
-    let customer_key = parse_form_field_once(form_fields, SSE_C_KEY_HEADER)?;
-    let customer_key_md5 = parse_form_field_once(form_fields, SSE_C_KEY_MD5_HEADER)?;
-
-    let Some((algorithm, customer_key, customer_key_md5)) =
-        require_complete_sse_customer_fields(algorithm, customer_key, customer_key_md5)?
-    else {
-        return Ok(None);
-    };
-    require_secure_transport_for_sse_c(transport_security)?;
-    if algorithm != SSE_CUSTOMER_ALGORITHM {
-        return Err(invalid_sse_customer_algorithm_error(algorithm));
-    }
-
-    let decoded_key = base64::engine::general_purpose::STANDARD
-        .decode(customer_key)
-        .map_err(|_| ServerError::InvalidArgument {
-            reason: "invalid base64 in SSE-C key".to_string(),
-        })?;
-    let customer_key_bytes: [u8; SSE_C_CUSTOMER_KEY_LEN] =
-        decoded_key
-            .try_into()
-            .map_err(|_| ServerError::InvalidArgument {
-                reason: format!("SSE-C key must decode to exactly {SSE_C_CUSTOMER_KEY_LEN} bytes"),
-            })?;
-
-    let decoded_md5 = base64::engine::general_purpose::STANDARD
-        .decode(customer_key_md5)
-        .map_err(|_| ServerError::InvalidDigest)?;
-    let claimed_md5: [u8; 16] = decoded_md5
-        .try_into()
-        .map_err(|_| ServerError::InvalidDigest)?;
-
-    let actual_md5 = argmin_crypto::digest::md5(&customer_key_bytes);
-    let mut actual_md5_bytes = [0u8; 16];
-    actual_md5_bytes.copy_from_slice(actual_md5.as_ref());
-    if claimed_md5 != actual_md5_bytes {
-        return Err(sse_customer_key_md5_mismatch_error());
-    }
-
-    Ok(Some(SseCustomerRequest::new(
-        customer_key_bytes,
-        base64::engine::general_purpose::STANDARD.encode(actual_md5_bytes),
-    )))
+    encryption::form(
+        transport_security,
+        parse_form_field_once(form_fields, SSE_C_ALGORITHM_HEADER)?,
+        parse_form_field_once(form_fields, SSE_C_KEY_HEADER)?,
+        parse_form_field_once(form_fields, SSE_C_KEY_MD5_HEADER)?,
+    )
+    .map_err(Into::into)
 }
 
 fn parse_sse_customer_copy_source_request(
     req: &S3Request,
 ) -> Result<Option<SseCustomerRequest>, ServerError> {
-    parse_sse_customer_request_with_names(
+    encryption::customer_with_names(
         req,
-        SSE_C_COPY_SOURCE_ALGORITHM_HEADER,
-        SSE_C_COPY_SOURCE_KEY_HEADER,
-        SSE_C_COPY_SOURCE_KEY_MD5_HEADER,
+        [
+            SSE_C_COPY_SOURCE_ALGORITHM_HEADER,
+            SSE_C_COPY_SOURCE_KEY_HEADER,
+            SSE_C_COPY_SOURCE_KEY_MD5_HEADER,
+        ],
     )
-}
-
-fn require_complete_sse_customer_fields<'a>(
-    algorithm: Option<&'a str>,
-    customer_key: Option<&'a str>,
-    customer_key_md5: Option<&'a str>,
-) -> Result<Option<(&'a str, &'a str, &'a str)>, ServerError> {
-    if algorithm.is_none() && customer_key.is_none() && customer_key_md5.is_none() {
-        return Ok(None);
-    }
-    if algorithm.is_none() {
-        return Err(ServerError::MissingSseCustomerAlgorithm);
-    }
-    if customer_key.is_none() {
-        return Err(ServerError::MissingSseCustomerKey);
-    }
-    if customer_key_md5.is_none() {
-        return Err(ServerError::MissingSseCustomerKeyMd5);
-    }
-    Ok(Some((
-        algorithm.expect("checked above"),
-        customer_key.expect("checked above"),
-        customer_key_md5.expect("checked above"),
-    )))
-}
-
-fn require_secure_transport_for_sse_c(
-    transport_security: TransportSecurity,
-) -> Result<(), ServerError> {
-    if transport_security.is_secure() {
-        Ok(())
-    } else {
-        Err(ServerError::InvalidArgument {
-            reason: "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.".to_string(),
-        })
-    }
+    .map_err(Into::into)
 }
 
 fn apply_sse_customer_write_response_headers(
@@ -5586,19 +5435,19 @@ fn validate_read_encryption_headers(req: &S3Request) -> Result<(), ReadEncryptio
             return Err(ReadEncryptionError::Duplicate(header));
         }
     }
+    reject_managed_read_headers(req).map_err(ReadEncryptionError::Unsupported)
+}
+
+fn reject_managed_read_headers(req: &S3Request) -> Result<(), ManagedEncryptionReadHeader> {
     if let Some(value) = req.header(SSE_HEADER) {
-        return Err(ReadEncryptionError::Unsupported(
-            ManagedEncryptionReadHeader::ServerSideEncryption {
-                value: value.to_string(),
-            },
-        ));
+        return Err(ManagedEncryptionReadHeader::ServerSideEncryption {
+            value: value.to_string(),
+        });
     }
     if let Some(value) = req.header(SSE_KMS_KEY_ID_HEADER) {
-        return Err(ReadEncryptionError::Unsupported(
-            ManagedEncryptionReadHeader::KmsKeyId {
-                value: value.to_string(),
-            },
-        ));
+        return Err(ManagedEncryptionReadHeader::KmsKeyId {
+            value: value.to_string(),
+        });
     }
     Ok(())
 }
@@ -6121,7 +5970,7 @@ fn put_object_policy_context_from_request<'a>(
     copy_source: Option<&'a str>,
     metadata_directive: Option<&'a str>,
     canned_acl: Option<&'a str>,
-    managed_encryption: Option<ManagedEncryptionAlgorithm>,
+    encryption: crate::coordinator::WriteEncryptionRequest<'a>,
     conditions: PutObjectConditionalHeaders<'a>,
 ) -> crate::coordinator::PutObjectPolicyContext<'a> {
     put_object_policy_context_from_request_fields(PutObjectPolicyContextFields {
@@ -6130,8 +5979,10 @@ fn put_object_policy_context_from_request<'a>(
         metadata_directive,
         canned_acl,
         website_redirect_location: req.header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
-        managed_encryption,
-        sse_customer_algorithm: req.header(SSE_C_ALGORITHM_HEADER),
+        managed_encryption: encryption.explicit_managed_encryption(),
+        sse_customer_algorithm: encryption
+            .sse_customer_request()
+            .map(SseCustomerRequest::algorithm),
         grants: PutObjectGrantHeaders {
             grant_read: req.header("x-amz-grant-read"),
             grant_write: req.header("x-amz-grant-write"),

@@ -38,6 +38,7 @@ mod tests {
     include!("tests/error_contracts_shard_failures.rs");
     include!("tests/error_contracts_write_conditions.rs");
     include!("tests/error_contracts_checksums.rs");
+    include!("tests/error_contracts_encryption.rs");
     include!("tests/error_contracts_cors_worker.rs");
     include!("tests/error_contracts_head.rs");
     include!("tests/error_contracts_pressure.rs");

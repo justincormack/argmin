@@ -537,6 +537,9 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
         ServerError::UploadPartCopyPreconditionFailed { .. } => {
             "At least one of the pre-conditions you specified did not hold".to_string()
         }
+        ServerError::WriteEncryptionUnavailable(provider) => provider.to_string(),
+        ServerError::GetEncryption(error) => error.to_string(),
+        ServerError::DuplicateEncryptionAlgorithm => err.to_string(),
         ServerError::NotImplemented { feature } => feature.clone(),
         ServerError::HeaderNotImplemented { .. } => {
             "A header you provided implies functionality that is not implemented".to_string()
@@ -723,17 +726,13 @@ impl<'a> LegacyErrorXml<'a> {
             format, wire_ids, ..
         } = self;
         let details = managed_encryption_read_header_details(format, &header);
-        let xml = if details.xml_declaration {
-            xml::invalid_argument_error_xml
-        } else {
-            xml::invalid_argument_error_xml_no_decl
-        };
-        let body = xml(
+        let body = xml::encryption_argument_error_xml(
             details.message,
             details.argument_name,
             details.argument_value,
             wire_ids.request_id(),
             wire_ids.host_id(),
+            details.xml_declaration,
         );
         S3Response::new(400)
             .chunked_xml_body(body)
@@ -798,6 +797,38 @@ impl S3Response {
             .fixed_body(body.into_bytes());
         response.include_wire_ids = false;
         response
+    }
+
+    pub(super) fn encryption_header_error(
+        error: &super::encryption::HeaderRejection,
+        ids: &WireResponseIds,
+    ) -> Self {
+        use super::encryption::HeaderDocument;
+        let source = error.source();
+        let message = client_error_message(source);
+        let xml = match error.document() {
+            HeaderDocument::Customer => return Self::error_with_ids(source, "", ids),
+            HeaderDocument::DuplicateAlgorithm { name, value } => {
+                xml::encryption_algorithm_error_xml(
+                    &message,
+                    name,
+                    value,
+                    ids.request_id(),
+                    ids.host_id(),
+                )
+            }
+            HeaderDocument::Argument { name, value } => xml::encryption_argument_error_xml(
+                &message,
+                name,
+                value.as_deref(),
+                ids.request_id(),
+                ids.host_id(),
+                true,
+            ),
+        };
+        Self::new(400)
+            .chunked_xml_body(xml)
+            .with_error_diagnostic(source)
     }
 
     fn payload_hash_mismatch(
@@ -1138,7 +1169,8 @@ impl S3Response {
                 );
                 Self::new(400).chunked_xml_body(body)
             }
-            ServerError::AccessDenied
+            ServerError::GetEncryption(server_core::error::GetEncryptionError::WrongKey)
+            | ServerError::AccessDenied
             | ServerError::ObjectLockProtectedAccessDenied
             | ServerError::Auth(auth::AuthError::MissingAuth)
             | ServerError::Auth(auth::AuthError::AccessDenied) => {
@@ -1273,12 +1305,13 @@ impl S3Response {
             ServerError::InvalidManagedEncryptionReadHeader { header } => {
                 let details =
                     managed_encryption_read_header_details(ReadHeaderFormat::Standard, header);
-                Self::new(400).chunked_xml_body(xml::invalid_argument_error_xml(
+                Self::new(400).chunked_xml_body(xml::encryption_argument_error_xml(
                     details.message,
                     details.argument_name,
                     details.argument_value,
                     request_id,
                     host_id,
+                    details.xml_declaration,
                 ))
             }
             ServerError::InvalidVersionId { argument_value } => {
@@ -1365,7 +1398,11 @@ impl S3Response {
                 );
                 Self::new(400).chunked_xml_body(body)
             }
-            ServerError::InvalidRequestHostId { .. } => {
+            ServerError::GetEncryption(
+                server_core::error::GetEncryptionError::MissingKey
+                | server_core::error::GetEncryptionError::UnexpectedKey,
+            )
+            | ServerError::InvalidRequestHostId { .. } => {
                 let body = xml::error_xml_with_host_id(
                     "InvalidRequest",
                     &client_error_message(err),

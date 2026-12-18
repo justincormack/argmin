@@ -94,7 +94,7 @@ regressions, including competing failures and cleanup where applicable.
    metadata to one request in both modes. Cover Content-MD5, SDK algorithm,
    inline and trailing values, missing trailers, retention and conditional
    headers. Require verified bytes or a verified session before publication.
-2. [ ] PUT and GET encryption. Narrow SSE-C, operation-specific rejections
+2. [x] PUT and GET encryption. Narrow SSE-C, operation-specific rejections
    and unsupported capabilities, including missing providers.
 3. [ ] Finish PUT object lock, tags, metadata and ACL validation and precedence.
 4. [ ] Finish GET range, part number, response overrides, missing objects,
@@ -121,6 +121,40 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   [Socket tests](../crates/server-http/src/http/serve/tests/error_contracts.rs)
   pin the GET and multipart completion documents independently, including
   validation precedence, framing and IDs.
+- [x] [Customer encryption validation](../crates/server-http/src/http/encryption.rs)
+  distinguishes incomplete fields, duplicate declarations, key length, key digest,
+  algorithm and transport errors. PUT uses a single encryption choice for policy
+  and execution. Both PUT modes reject a repeated managed algorithm before
+  write conditions and checksums. Other encryption validation follows those
+  checks. Duplicate customer fields precede conflicts with managed methods
+  or KMS key IDs, which in turn precede missing customer fields.
+  PUT and GET distinguish a key with no decodable quartet from invalid padding
+  and a digest mismatch. Both ignore unused Base64 padding bits in the key
+  and check the digest against the decoded bytes. A changed key byte with the
+  original digest fails before publication. Rejected key values that AWS
+  echoes stay confined to the wire response. Encryption argument text preserves
+  literal double quotes.
+- [x] [PUT preparation](../crates/server-http/src/http/contracts/put.rs) binds
+  blocked SSE-C and missing providers to the selected write. The generic mapper
+  no longer accepts raw SSE-C errors, InvalidDigest or NotImplemented for PUT
+  or GET. Missing write providers and unsupported KMS remain local 501s.
+  A missing read validator remains an internal failure.
+  [GET execution](../crates/server-core/src/coordinator/read.rs) checks for
+  missing customer credentials before conditions and validates a supplied key
+  afterwards, including range and part requests. An incorrect key returns
+  the SSE-C specific AccessDenied message. The wire tests check the full XML.
+- [x] The December 2026 [AWS GET comparisons](../crates/s3-tests/tests/object_crud.rs)
+  returned two documents for the same KMS ID. Local GET names the unsupported
+  x-amz-server-side-encryption-aws-kms-key-id header and echoes its value.
+  Object attributes and multipart responses omit the ID.
+  [SSE-C comparisons](../crates/s3-tests/tests/sse_c.rs) also saw both orders
+  for managed headers versus incomplete SSE-C fields and for a bad customer
+  algorithm versus a bad digest. AWS GET both accepted and rejected an otherwise
+  matching key digest prefixed with punctuation. Local GET requires a canonical
+  digest, as PUT does. [Local tests](../crates/server-http/src/http/serve/tests/error_contracts_encryption.rs)
+  pin managed headers first and the key digest before the customer algorithm.
+  They check both PUT modes, diagnostic redaction and provider failure before
+  any body session starts.
 - [x] Buffered GET parses `versionId` and the read conditions once. Invalid
   versions cannot supply a subject for conditional evaluation. Validation
   reports them after encryption and response override checks, before part
@@ -173,7 +207,7 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   mismatches, validation `InvalidRequestHostId` or PUT payload hash mismatches.
   Buffered payload checks run during authentication and streaming checks run
   at body completion. Both use the same [SHA-256 error XML](../crates/s3-tests/tests/headers.rs)
-  without Resource. SSE-C still uses `InvalidDigest`. Presigned transport still
+  without Resource. Presigned transport still
   uses `MalformedTrailerError`.
 - [x] [AWS checksum cases](../crates/s3-tests/tests/checksums.rs) and
   [trailer cases](../crates/s3-tests/tests/chunked.rs) distinguish declaration
@@ -469,7 +503,7 @@ covering the production entry points.
 | --- | --- | --- |
 | `route_buffered`, `buffered::Selected`, `SelectedPut`, dispatcher receipt, buffered `handle`/`put`/`get` | Actual effective PutObject/GetObject selection; checked Authentication/Admission/Validation/Execution; ordinary XML or checked empty 304 | `error_contracts{,_conditions,_write_conditions,_cors,_admission,_pressure,_mutation,_mutation_retry,_publication,_recovery,_shard_failures}.rs` |
 | `route_streaming`, `StreamingPutRequest` and `serve` ordinary PUT preparation/session/append/finalize helpers | Selected ordinary PUT streaming body mode; preparation's checked Authentication/Admission/Validation consumers, RequestBody, Execution or actual Worker failure; ordinary XML | `error_contracts_{preparation,request_workers,stream_pressure,write_conditions,recovery,shard_failures}.rs` |
-| `validate_read_encryption_headers` and `get_validation_failed` | GET validation retains duplicate or unsupported header evidence. Standard InvalidArgument XML includes the declaration. | `error_contracts.rs` and the managed encryption request header cases in `object_crud.rs`, `object_attributes.rs` and `multipart.rs` |
+| `reject_managed_read_headers` and `get_validation_failed` | GET reports the first unsupported managed method even for repeated declarations. Standard InvalidArgument XML includes the declaration. | `error_contracts.rs` and the managed encryption request header cases in `object_crud.rs`, `object_attributes.rs` and `multipart.rs` |
 | `mapped`/`execution` and source selectors | Private checked authority, retained cause/publication/evaluation; ordinary XML/empty 304, legacy compatibility separately bounded | contract tests plus the producer cases above; existing conditional/region/chunk AWS oracles remain compatibility evidence only |
 | Priming, outgoing body/transport, conversion helpers | GetObject OutgoingPreflight versus irreversible CommittedBody; ordinary XML before commit, AbortStream after commit; ResponseConversion and intentional HEAD suppression distinct | `error_contracts_{workers,head}.rs`, `contracts/transport/tests/lifetime/{conversion,detached,request_worker}.rs` and transport tests |
 | Preselection intake and buffered dispatcher route rejection | Neutral Protocol Admission/Routing/RequestParsing/RequestBody; explicit sources, ordinary XML; actual router classification is not an operation receipt | `error_contracts_{admission,protocol}.rs`; protocol tests run the actual production connection/handler and both final flush/cancel paths |

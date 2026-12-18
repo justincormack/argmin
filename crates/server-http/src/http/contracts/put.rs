@@ -225,6 +225,58 @@ impl PutRejection {
     }
 }
 
+pub(super) struct PutEncryptionFailure {
+    contract: Arc<Contract>,
+    outcome: EncryptionOutcome,
+}
+
+enum EncryptionOutcome {
+    Header(encryption::HeaderRejection),
+    Provider(
+        server_core::error::WriteEncryptionProvider,
+        Arc<ServerError>,
+    ),
+    Blocked(Arc<ServerError>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EncryptionIdentity {
+    Header(encryption::HeaderIdentity),
+    Provider(server_core::error::WriteEncryptionProvider),
+    Blocked,
+}
+
+impl PutEncryptionFailure {
+    pub(super) fn source(&self) -> &Arc<ServerError> {
+        match &self.outcome {
+            EncryptionOutcome::Header(error) => error.source(),
+            EncryptionOutcome::Provider(_, source) | EncryptionOutcome::Blocked(source) => source,
+        }
+    }
+
+    pub(super) fn response(&self) -> (Authority, EncryptionIdentity, S3Response) {
+        let ids = &self.contract.context.wire_ids;
+        let execution = |identity| {
+            (
+                self.contract.authority(Stage::Execution),
+                identity,
+                S3Response::error_with_ids(self.source(), &self.contract.resource, ids),
+            )
+        };
+        match &self.outcome {
+            EncryptionOutcome::Header(error) => (
+                self.contract.authority(Stage::Validation),
+                EncryptionIdentity::Header(error.identity()),
+                S3Response::encryption_header_error(error, ids),
+            ),
+            EncryptionOutcome::Provider(provider, _) => {
+                execution(EncryptionIdentity::Provider(*provider))
+            }
+            EncryptionOutcome::Blocked(_) => execution(EncryptionIdentity::Blocked),
+        }
+    }
+}
+
 enum PutRoute<'a> {
     Buffered(&'a BufferedPutRequest<'a>),
     Streaming {
@@ -287,6 +339,13 @@ impl SelectedPut {
         }
     }
 
+    fn encryption_failure(&self, outcome: EncryptionOutcome) -> Failure {
+        Failure(FailureKind::PutEncryption(PutEncryptionFailure {
+            contract: Arc::clone(&self.contract),
+            outcome,
+        }))
+    }
+
     fn reject(&self, kind: PutValidationError) -> Failure {
         use PutValidationError as E;
         let source = match kind {
@@ -344,6 +403,8 @@ impl PutRoute<'_> {
             }
         };
         let req = request.request();
+        let encryption_headers = encryption::PutHeaders::select(req)
+            .map_err(|rejection| put.encryption_failure(EncryptionOutcome::Header(rejection)))?;
         let condition = put.condition.as_ref().map_err(|e| put.reject(*e))?;
         let shared = |error| put.contract.authority(Stage::Validation).failure(error);
         let checksums = Checksums::declare(put, req)?;
@@ -353,13 +414,13 @@ impl PutRoute<'_> {
         {
             return Err(shared(ServerError::MissingContentLength));
         }
-        let sse_customer = parse_sse_customer_request(req).map_err(shared)?;
-        let managed =
-            parse_managed_encryption_request(req, sse_customer.is_some()).map_err(|e| match e {
-                ManagedEncryptionError::Kms => put.reject(E::Kms),
-                ManagedEncryptionError::Duplicate(_)
-                | ManagedEncryptionError::InvalidArgument { .. } => shared(e.into()),
-            })?;
+        let selected_encryption = encryption_headers.validate().map_err(|error| match error {
+            encryption::PutError::Invalid(rejection) => {
+                put.encryption_failure(EncryptionOutcome::Header(rejection))
+            }
+            encryption::PutError::Kms => put.reject(E::Kms),
+        })?;
+        let encryption = selected_encryption.request();
         let inline_tags = req
             .header("x-amz-tagging")
             .map(|value| {
@@ -389,14 +450,9 @@ impl PutRoute<'_> {
             None,
             None,
             acl.policy_condition_value(),
-            managed,
+            encryption,
             PutObjectConditionalHeaders::for_put(condition),
         );
-        let encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
-            sse_customer.as_ref(),
-            managed,
-        )
-        .map_err(shared)?;
         // Streaming retains cleanup first. Coordinator preparation then checks
         // that the same route admission is still live before accepting the body.
         let cleanup = retain_cleanup(&key)
@@ -430,6 +486,12 @@ impl PutRoute<'_> {
             )
             .map_err(|error| match error {
                 ServerError::WriteObjectLockNotConfigured => put.reject(E::LockNotConfigured),
+                ServerError::WriteEncryptionUnavailable(provider) => {
+                    put.encryption_failure(EncryptionOutcome::Provider(provider, Arc::new(error)))
+                }
+                ServerError::SseCBlockedAccessDenied { .. } => {
+                    put.encryption_failure(EncryptionOutcome::Blocked(Arc::new(error)))
+                }
                 error => put.contract.authority(Stage::Execution).failure(error),
             })?;
         checksums.require_for_retention(put, &object_lock)?;
@@ -438,7 +500,7 @@ impl PutRoute<'_> {
                 key,
                 condition: condition.clone(),
                 checksums,
-                sse_customer,
+                sse_customer: selected_encryption.into_customer(),
                 metadata,
                 system_metadata,
                 authorized,

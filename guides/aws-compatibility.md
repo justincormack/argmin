@@ -116,7 +116,10 @@ that order. The tests accept both observed orders and pin both values.
 
 For a lone `x-amz-server-side-encryption-aws-kms-key-id` header, standard
 GET, range GET and part-number GET returned `InvalidArgument` naming the
-unsupported header and echoing its value. GetObjectAttributes, UploadPartCopy
+unsupported header and echoing its value. Argmin emits this response.
+Repeated [GET comparisons](../crates/s3-tests/tests/object_crud.rs) also saw
+AWS require `aws:kms` without echoing the ID. The tests accept both exact
+documents for these reads. GetObjectAttributes, UploadPartCopy
 and CompleteMultipartUpload instead named `x-amz-server-side-encryption`
 and required `aws:kms`.
 

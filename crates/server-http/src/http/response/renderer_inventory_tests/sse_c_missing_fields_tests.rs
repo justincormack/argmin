@@ -68,21 +68,25 @@ async fn sse_c_missing_fields_pin_distinct_scoped_shapes() {
 fn sse_c_missing_fields_preserve_cause_distinctions_locally() {
     // Field-completeness checks alone, not a secure-transport, bucket-setting,
     // authorization or multi-invalid-input precedence test.
-    let missing_key_error = crate::http::require_complete_sse_customer_fields(
+    let missing_key_error = crate::http::encryption::form(
+        crate::http::TransportSecurity::Tls,
         Some("AES256"),
         None,
         Some("md5-sentinel"),
     )
+    .map_err(ServerError::from)
     .unwrap_err();
     assert!(matches!(
         missing_key_error,
         ServerError::MissingSseCustomerKey
     ));
-    let missing_md5_error = crate::http::require_complete_sse_customer_fields(
+    let missing_md5_error = crate::http::encryption::form(
+        crate::http::TransportSecurity::Tls,
         Some("AES256"),
         Some("key-sentinel"),
         None,
     )
+    .map_err(ServerError::from)
     .unwrap_err();
     assert!(matches!(
         missing_md5_error,

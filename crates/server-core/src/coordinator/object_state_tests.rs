@@ -257,8 +257,7 @@ fn copy_object_implicit_sse_s3_without_provider_fails_before_destination_creatio
         .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
 
     let err = configured
@@ -638,7 +637,12 @@ fn copy_object_explicit_sse_c_destination_requires_customer_headers() {
             cond: NO_READ,
         })
         .unwrap_err();
-    assert!(matches!(err, ServerError::InvalidRequest { .. }));
+    assert!(matches!(
+        err,
+        ServerError::GetEncryption(crate::error::GetEncryptionError::MissingKey)
+    ));
+    assert_eq!(err.http_status(), 400);
+    assert_eq!(err.s3_error_code(), "InvalidRequest");
 
     let destination = coord
         .get_object(&GetObjectRequest {

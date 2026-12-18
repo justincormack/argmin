@@ -342,7 +342,7 @@ impl<'a> WriteEncryptionRequest<'a> {
     }
 
     #[must_use]
-    pub(super) fn sse_customer_request(self) -> Option<&'a SseCustomerRequest> {
+    pub fn sse_customer_request(self) -> Option<&'a SseCustomerRequest> {
         match self {
             Self::SseCustomer(request) => Some(request),
             Self::None | Self::Managed(_) => None,
@@ -350,7 +350,7 @@ impl<'a> WriteEncryptionRequest<'a> {
     }
 
     #[must_use]
-    pub(super) fn explicit_managed_encryption(self) -> Option<ManagedEncryptionAlgorithm> {
+    pub fn explicit_managed_encryption(self) -> Option<ManagedEncryptionAlgorithm> {
         match self {
             Self::Managed(algorithm) => Some(algorithm),
             Self::None | Self::SseCustomer(_) => None,

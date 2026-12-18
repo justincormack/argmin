@@ -64,7 +64,15 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         },
         E::RequestHeaderSectionTooLarge,
     ];
-    let common_headers = [
+    let encryption = [
+        E::DuplicateEncryptionAlgorithm,
+        E::WriteEncryptionUnavailable(server_core::error::WriteEncryptionProvider::Managed),
+        E::WriteEncryptionUnavailable(
+            server_core::error::WriteEncryptionProvider::CustomerValidator,
+        ),
+        E::GetEncryption(server_core::error::GetEncryptionError::WrongKey),
+        E::GetEncryption(server_core::error::GetEncryptionError::MissingKey),
+        E::GetEncryption(server_core::error::GetEncryptionError::UnexpectedKey),
         E::InvalidSseCustomerKeyMd5,
         E::MissingSseCustomerAlgorithm,
         E::MissingSseCustomerKey,
@@ -73,6 +81,8 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             value: String::new(),
         },
         E::InvalidDigest,
+    ];
+    let common_headers = [
         // Buffered GET also calls reject_streaming_fallthrough.
         E::MissingContentLength,
         E::UnsupportedStreamingToken {
@@ -118,14 +128,12 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
     }];
     // These denials originate in PUT coordinator authorization, not generic
     // route admission or GET authorization.
-    let write_authorization = [
-        E::AccessControlListNotSupported,
-        E::SseCBlockedAccessDenied {
-            requester_principal: String::new(),
-            action: "s3:PutObject".into(),
-            resource: String::new(),
-        },
-    ];
+    let write_authorization = [E::AccessControlListNotSupported];
+    let blocked = [E::SseCBlockedAccessDenied {
+        requester_principal: String::new(),
+        action: "s3:PutObject".into(),
+        resource: String::new(),
+    }];
     let object_lock_protection = [E::ObjectLockProtectedAccessDenied];
     let common_authorization = [
         E::AccessDenied,
@@ -222,7 +230,9 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                         size.as_slice(),
                         streaming && matches!(stage, Validation | RequestBody),
                     ),
-                    (unsupported_encryption.as_slice(), put && stage == Execution),
+                    (unsupported_encryption.as_slice(), false),
+                    (encryption.as_slice(), false),
+                    (blocked.as_slice(), false),
                     (
                         argument.as_slice(),
                         stage == Validation || (put && stage == Execution),

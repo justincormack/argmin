@@ -547,11 +547,19 @@ fn test_object_read_rejects_managed_encryption_request_headers() {
             "x-amz-server-side-encryption",
             "AES256",
         );
-        let invalid_kms_key_body = expected_error::invalid_argument_with_value(
-            "x-amz-server-side-encryption-aws-kms-key-id header is not supported for this operation.",
-            "x-amz-server-side-encryption-aws-kms-key-id",
-            "arn:aws:kms:us-east-1:111122223333:key/example",
-        );
+        // Repeated signed GETs against the same object returned both
+        // documents during the December 2026 comparison.
+        let invalid_kms_key = [
+            expected_error::invalid_argument(
+                "Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms",
+                "x-amz-server-side-encryption",
+            ),
+            expected_error::invalid_argument_with_value(
+                "x-amz-server-side-encryption-aws-kms-key-id header is not supported for this operation.",
+                "x-amz-server-side-encryption-aws-kms-key-id",
+                "arn:aws:kms:us-east-1:111122223333:key/example",
+            ),
+        ].map(|body| shape().status(400).headers(error_response_headers()).body(body));
         let get_with_sse = raw_object_with(
             "GET",
             &bucket,
@@ -643,13 +651,10 @@ fn test_object_read_rejects_managed_encryption_request_headers() {
                 "arn:aws:kms:us-east-1:111122223333:key/example",
             )],
         );
-        assert_shape(
+        assert_shape_one_of(
             "GetObject rejects x-amz-server-side-encryption-aws-kms-key-id request header",
             &get_with_kms_key,
-            &shape()
-                .status(400)
-                .headers(error_response_headers())
-                .body(invalid_kms_key_body.as_str()),
+            &invalid_kms_key,
         );
 
         let range_get_with_kms_key = raw_object_with(
@@ -665,13 +670,10 @@ fn test_object_read_rejects_managed_encryption_request_headers() {
                 ),
             ],
         );
-        assert_shape(
+        assert_shape_one_of(
             "GetObject range rejects x-amz-server-side-encryption-aws-kms-key-id request header",
             &range_get_with_kms_key,
-            &shape()
-                .status(400)
-                .headers(error_response_headers())
-                .body(invalid_kms_key_body.as_str()),
+            &invalid_kms_key,
         );
 
         let part_get_with_kms_key = send_signed_request(
@@ -683,13 +685,10 @@ fn test_object_read_rejects_managed_encryption_request_headers() {
                 "arn:aws:kms:us-east-1:111122223333:key/example",
             )],
         );
-        assert_shape(
+        assert_shape_one_of(
             "GetObject partNumber rejects x-amz-server-side-encryption-aws-kms-key-id request header",
             &part_get_with_kms_key,
-            &shape()
-                .status(400)
-                .headers(error_response_headers())
-                .body(invalid_kms_key_body.as_str()),
+            &invalid_kms_key,
         );
 
         let head_with_kms_key = raw_object_with(

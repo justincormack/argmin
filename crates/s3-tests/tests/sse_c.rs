@@ -3074,3 +3074,450 @@ fn test_sse_c_wrong_algorithm_error_shape() {
         delete_all_and_bucket(client, &bucket, &[]).await;
     });
 }
+
+#[test]
+fn test_sse_c_put_get_encryption_precedence() {
+    require_https_endpoint();
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = unique_bucket();
+        create_bucket_with_sse_c_enabled(client, &bucket)
+            .await
+            .unwrap();
+        let (key, md5) = sse_c_header_values(&test_sse_c_key());
+        let [alg, key_header, digest] = sse_c_request_headers(&key, &md5);
+        let managed = ("x-amz-server-side-encryption", "AES256");
+        let kms_id = ("x-amz-server-side-encryption-aws-kms-key-id", "example-id");
+        let bad_digest = (digest.0, "!");
+        let bad_alg = (alg.0, "bogus");
+        let missing = "Requests specifying Server Side Encryption with Customer provided keys must provide an appropriate secret key.";
+        let mismatch =
+            "The calculated MD5 hash of the key did not match the hash that was provided.";
+        let incompatible = "Server Side Encryption with Customer provided key is incompatible with the encryption method specified";
+        let requires_kms = "Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms";
+        let argument = |message| expected_error::invalid_argument(message, managed.0);
+        let value = |message, v| expected_error::invalid_argument_with_value(message, managed.0, v);
+        let duplicate_algorithm = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidEncryptionAlgorithmError</Code>\
+             <Message>The Encryption request you specified is not valid. Only one encryption algorithm should be specified.</Message>\
+             <ArgumentName>{}</ArgumentName><ArgumentValue>bogus</ArgumentValue>\
+             <RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>",alg.0
+        );
+        assert_eq!(
+            raw_object_with("PUT", &bucket, "plain", b"data", &[]).status,
+            200
+        );
+        let mut results = Vec::new();
+        for method in ["PUT", "GET"] {
+            let put = method == "PUT";
+            for (headers, xml) in [
+                (vec![alg], argument(missing)),
+                (vec![alg, key_header, bad_digest], argument(mismatch)),
+                (
+                    vec![alg, (key_header.0, "AAAA"), digest],
+                    argument(mismatch),
+                ),
+                (
+                    vec![alg, (key_header.0, "!"), digest],
+                    value("The secret key was invalid - too short.", "!"),
+                ),
+                (
+                    vec![alg, bad_alg, key_header, digest],
+                    duplicate_algorithm.clone(),
+                ),
+                (
+                    vec![alg, key_header, (key_header.0, "second"), digest],
+                    expected_error::invalid_argument_with_value(
+                        "Only one secret key should be specified",
+                        key_header.0,
+                        "second",
+                    ),
+                ),
+            ] {
+                let result = raw_object_with(
+                    method,
+                    &bucket,
+                    "plain",
+                    if put { b"data" } else { b"" },
+                    &headers,
+                );
+                results.push((method, result, xml));
+            }
+        }
+        let short_md5 = s3_tests::content_md5_header(&[0, 0, 0]).1;
+        let invalid_md5 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            <Error><Code>InvalidDigest</Code><Message>The Content-MD5 you specified was invalid.</Message>\
+            <Content-MD5>bad</Content-MD5><RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>";
+        for (headers, xml) in [
+            (vec![bad_alg, key_header, bad_digest], argument(mismatch)),
+            (vec![managed, alg], value(incompatible, "AES256")),
+            (
+                vec![(managed.0, "bogus")],
+                value("The encryption method specified is not supported", "bogus"),
+            ),
+            (vec![managed, kms_id], value(requires_kms, "AES256")),
+            (vec![kms_id], argument(requires_kms)),
+            (
+                vec![managed, alg, key_header, digest],
+                value(incompatible, "AES256"),
+            ),
+            (
+                vec![alg, (key_header.0, "AAAA"), (digest.0, &short_md5)],
+                argument("The secret key was invalid for the specified algorithm."),
+            ),
+            (vec![alg, ("content-md5", "bad")], invalid_md5.to_owned()),
+            (
+                vec![alg, bad_alg, ("content-md5", "bad")],
+                invalid_md5.to_owned(),
+            ),
+        ] {
+            let response = raw_object_with("PUT", &bucket, "plain", b"data", &headers);
+            results.push(("PUT", response, xml));
+        }
+        // The same signed GET can reach either validation order on AWS.
+        let unsupported = value(
+            "x-amz-server-side-encryption header is not supported for this operation.",
+            "AES256",
+        );
+        let invalid_algorithm = expected_error::invalid_encryption_algorithm(
+            "The Encryption request you specified is not valid. Supported value: AES256.",
+            "bogus",
+        );
+        let competing = [
+            (
+                raw_object_with("GET", &bucket, "plain", b"", &[managed, alg]),
+                [argument(missing), unsupported],
+            ),
+            (
+                raw_object_with(
+                    "GET",
+                    &bucket,
+                    "plain",
+                    b"",
+                    &[bad_alg, key_header, bad_digest],
+                ),
+                [argument(mismatch), invalid_algorithm],
+            ),
+        ];
+        delete_all_and_bucket(client, &bucket, &["plain".into()]).await;
+        for (response, documents) in competing {
+            s3_tests::shape::assert_shape_one_of(
+                "GET competing encryption headers",
+                &response,
+                &documents.map(|body| {
+                    shape()
+                        .status(400)
+                        .headers(error_response_headers())
+                        .body(body)
+                }),
+            );
+        }
+        for (method, result, xml) in results {
+            assert_shape(
+                method,
+                &result,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(xml),
+            );
+        }
+    });
+}
+
+#[test]
+fn test_sse_c_get_encryption_and_false_condition() {
+    require_https_endpoint();
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = unique_bucket();
+        create_bucket_with_sse_c_enabled(client, &bucket)
+            .await
+            .unwrap();
+        let (key, md5) = sse_c_header_values(&test_sse_c_key());
+        let headers = sse_c_request_headers(&key, &md5);
+        let (other, digest) = sse_c_header_values(&[42; 32]);
+        let wrong = sse_c_request_headers(&other, &digest);
+        let condition = ("if-match", "\"wrong\"");
+        assert_eq!(
+            raw_object_with("PUT", &bucket, "plain", b"data", &[]).status,
+            200
+        );
+        assert_eq!(
+            raw_object_with("PUT", &bucket, "customer", b"data", &headers).status,
+            200
+        );
+        let get =
+            |key, headers: &[(&str, &str)]| raw_object_with("GET", &bucket, key, b"", headers);
+        let missing = get("customer", &[condition]);
+        let unexpected = get("plain", &headers);
+        let wrong_key = get("customer", &wrong);
+        let conditional_wrong = get("customer", &[wrong[0], wrong[1], wrong[2], condition]);
+        let conditional_extra = get("plain", &[headers[0], headers[1], headers[2], condition]);
+        delete_all_and_bucket(client, &bucket, &["plain".into(), "customer".into()]).await;
+        for (response, message) in [
+            (missing, "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object."),
+            (unexpected, "The encryption parameters are not applicable to this object."),
+        ] {
+            assert_shape(
+                "GET encryption",
+                &response,
+                &shape().status(400).headers(error_response_headers()).body(
+                    expected_error::with_host_id("InvalidRequest", message),
+                ),
+            );
+        }
+        assert_shape(
+            "GET with an incorrect customer key",
+            &wrong_key,
+            &shape().status(403).headers(error_response_headers()).body(
+                expected_error::with_host_id(
+                    "AccessDenied",
+                    "Requests specifying Server Side Encryption with Customer provided keys must provide the correct secret key.",
+                ),
+            ),
+        );
+        for response in [conditional_wrong, conditional_extra] {
+            assert_eq!(response.status, 412);
+            assert_eq!(
+                s3_tests::shape::xml_tag_text(&response.body, "Code"),
+                Some("PreconditionFailed")
+            );
+        }
+    });
+}
+
+#[test]
+fn test_sse_c_put_encryption_duplicate_precedence_and_xml_text() {
+    require_https_endpoint();
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = unique_bucket();
+        create_bucket_with_sse_c_enabled(client, &bucket)
+            .await
+            .unwrap();
+        let [alg, key, digest] = sse_c_request_headers("first-key", "first-hash");
+        let managed = ("x-amz-server-side-encryption", "AES256");
+        let kms = ("x-amz-server-side-encryption-aws-kms-key-id", "example-id");
+        let duplicate = "The Encryption request you specified is not valid. Only one encryption algorithm should be specified.";
+        let rejected = "bad\"&<>";
+        let mut results = Vec::new();
+        let mut check = |headers: &[(&str, &str)], code, message, name| {
+            let response = raw_object_with("PUT", &bucket, "plain", b"data", headers);
+            // Keep the literal quotation mark independent of the server renderer.
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message>\
+                 <ArgumentName>{name}</ArgumentName><ArgumentValue>bad\"&amp;&lt;&gt;</ArgumentValue>\
+                 <RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+            );
+            results.push((response, xml));
+        };
+        for competing in [
+            ("if-match", "*"),
+            ("content-md5", "bad"),
+            ("x-amz-checksum-crc32", "bad"),
+        ] {
+            check(
+                &[managed, (managed.0, rejected), competing],
+                "InvalidEncryptionAlgorithmError",
+                duplicate,
+                managed.0,
+            );
+        }
+        for other in [managed, kms] {
+            check(
+                &[other, alg, (alg.0, rejected)],
+                "InvalidEncryptionAlgorithmError",
+                duplicate,
+                alg.0,
+            );
+            check(
+                &[other, key, (key.0, rejected)],
+                "InvalidArgument",
+                "Only one secret key should be specified",
+                key.0,
+            );
+            check(
+                &[other, digest, (digest.0, rejected)],
+                "InvalidArgument",
+                "Only one key hash should be specified",
+                "x-amz-server-side-encryption-customer-key-MD5",
+            );
+        }
+        check(
+            &[(managed.0, rejected)],
+            "InvalidArgument",
+            "The encryption method specified is not supported",
+            managed.0,
+        );
+        let (key, md5) = sse_c_header_values(&test_sse_c_key());
+        let [_, key, digest] = sse_c_request_headers(&key, &md5);
+        check(
+            &[(alg.0, rejected), key, digest],
+            "InvalidEncryptionAlgorithmError",
+            "The Encryption request you specified is not valid. Supported value: AES256.",
+            managed.0,
+        );
+        delete_all_and_bucket(client, &bucket, &["plain".into()]).await;
+        for (response, xml) in results {
+            assert_shape(
+                "PUT encryption declarations",
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(xml),
+            );
+        }
+    });
+}
+
+#[test]
+fn test_sse_c_put_get_key_decoding() {
+    require_https_endpoint();
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = unique_bucket();
+        create_bucket_with_sse_c_enabled(client, &bucket)
+            .await
+            .unwrap();
+        let (key, md5) = sse_c_header_values(&test_sse_c_key());
+        let [alg, k, d] = sse_c_request_headers(&key, &md5);
+        let name = "x-amz-server-side-encryption";
+        let too_short = |value| {
+            expected_error::invalid_argument_with_value(
+                "The secret key was invalid - too short.",
+                name,
+                value,
+            )
+        };
+        let mismatch = expected_error::invalid_argument(
+            "The calculated MD5 hash of the key did not match the hash that was provided.",
+            name,
+        );
+        let invalid_encoding = |value| {
+            expected_error::invalid_argument_with_value(
+                "The secret key was improperly encoded. The secret key must be Base64 encoded.",
+                name,
+                value,
+            )
+        };
+        let long = "!".repeat(44);
+        let mut results = Vec::new();
+        let decorated = format!("!!!{key}");
+        let decorated_headers = sse_c_request_headers(&decorated, &md5);
+        let put = raw_object_with("PUT", &bucket, "key", b"data", &decorated_headers);
+        let get = raw_object_with("GET", &bucket, "key", b"", &decorated_headers);
+        let malformed_digest = format!("!!!{md5}");
+        let bad_digest_headers = [alg, k, (d.0, &malformed_digest)];
+        let put_digest = raw_object_with("PUT", &bucket, "key", b"data", &bad_digest_headers);
+        results.push(("PUT", put_digest, mismatch.clone()));
+        let get_digest = raw_object_with("GET", &bucket, "key", b"", &bad_digest_headers);
+        for method in ["PUT", "GET"] {
+            let body: &[u8] = if method == "PUT" { b"data" } else { b"" };
+            for (value, xml) in [
+                ("!!!!", too_short("!!!!")),
+                ("!!!AAA", too_short("!!!AAA")),
+                (&long, too_short(&long)),
+                ("!!!AAAA", mismatch.clone()),
+                ("AA==", mismatch.clone()),
+                ("AA=", invalid_encoding("AA=")),
+                ("!AAAA=", invalid_encoding("!AAAA=")),
+                ("AA=AA=", mismatch.clone()),
+            ] {
+                let response =
+                    raw_object_with(method, &bucket, "key", body, &[alg, (k.0, value), d]);
+                results.push((method, response, xml));
+            }
+        }
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+        assert_eq!(put.status, 200);
+        assert_eq!(get.status, 200);
+        assert_eq!(get.body, "data");
+        // AWS GET sometimes ignores punctuation before an otherwise matching digest.
+        s3_tests::shape::assert_shape_one_of(
+            "GET with punctuation before the key digest",
+            &get_digest,
+            &[
+                shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(mismatch),
+                shape().status(200).body("data"),
+            ],
+        );
+        for (method, response, xml) in results {
+            assert_shape(
+                method,
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(xml),
+            );
+        }
+    });
+}
+
+#[test]
+fn test_sse_c_put_get_key_padding_bits() {
+    require_https_endpoint();
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = unique_bucket();
+        create_bucket_with_sse_c_enabled(client, &bucket)
+            .await
+            .unwrap();
+
+        // A 32-byte key leaves two unused bits in the final Base64 symbol.
+        // For a zero key, A through D differ only in those bits. E changes
+        // the last byte from 0 to 1, so the original digest must fail.
+        let (key, md5) = sse_c_header_values(&[0; 32]);
+        let prefix = key.strip_suffix("A=").unwrap();
+        let canonical = sse_c_request_headers(&key, &md5);
+        let mut results = Vec::new();
+        for (noise, symbol, payload) in [
+            ("", 'A', "canonical"),
+            ("", 'B', "low bit"),
+            ("", 'C', "high bit"),
+            ("", 'D', "both bits"),
+            ("!!!", 'D', "filtered"),
+        ] {
+            let encoded = format!("{noise}{prefix}{symbol}=");
+            let headers = sse_c_request_headers(&encoded, &md5);
+            let put = raw_object_with("PUT", &bucket, "key", payload.as_bytes(), &headers);
+            let read = raw_object_with("GET", &bucket, "key", b"", &canonical);
+            let alternate = raw_object_with("GET", &bucket, "key", b"", &headers);
+            results.push((payload, put, read, alternate));
+        }
+        let changed = format!("{prefix}E=");
+        let wrong = sse_c_request_headers(&changed, &md5);
+        let put = raw_object_with("PUT", &bucket, "key", b"replacement", &wrong);
+        let get = raw_object_with("GET", &bucket, "key", b"", &wrong);
+        let retained = raw_object_with("GET", &bucket, "key", b"", &canonical);
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+
+        for (payload, put, read, alternate) in results {
+            assert_eq!(put.status, 200, "PUT {payload}");
+            for response in [read, alternate] {
+                assert_eq!(response.status, 200, "GET {payload}");
+                assert_eq!(response.body, payload);
+            }
+        }
+        for (method, response) in [("PUT", put), ("GET", get)] {
+            assert_shape(
+                method,
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(expected_error::invalid_argument(
+                    "The calculated MD5 hash of the key did not match the hash that was provided.",
+                    "x-amz-server-side-encryption",
+                )),
+            );
+        }
+        assert_eq!(retained.status, 200);
+        assert_eq!(retained.body, "filtered");
+    });
+}

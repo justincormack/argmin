@@ -16,7 +16,7 @@ use super::{
     GetObjectResult, HeadObjectPartResult, HeadObjectResult, ObjectPartEntry, ObjectPartsInfo,
     ObjectVersionRequest, ReadHandle, ReadObjectContext, TRACE_TARGET,
 };
-use crate::error::ServerError;
+use crate::error::{GetEncryptionError, ServerError};
 
 impl Coordinator {
     fn take_authorized_object_read_snapshot(
@@ -85,6 +85,48 @@ impl Coordinator {
         Ok((count > 0).then_some(count))
     }
 
+    // Missing customer credentials precede a failed GET condition. A wrong
+    // key or an unexpected key on a managed object is checked only after it.
+    fn check_get_encryption_and_conditions(
+        &self,
+        encryption: &storage::ObjectEncryption,
+        customer: Option<&crate::sse::SseCustomerRequest>,
+        check_conditions: impl FnOnce() -> Result<(), ServerError>,
+    ) -> Result<Option<crate::sse::SseCustomerResponseHeaders>, ServerError> {
+        use crate::sse::{
+            check_customer_read_key, sse_customer_validator_key_unavailable, CustomerReadError,
+        };
+        use storage::ObjectEncryption;
+        let (state, request) = match (encryption, customer) {
+            (ObjectEncryption::SseCustomer(_), None) => {
+                return Err(ServerError::GetEncryption(GetEncryptionError::MissingKey))
+            }
+            (ObjectEncryption::SseS3(_), supplied) => {
+                check_conditions()?;
+                return match supplied {
+                    Some(_) => Err(ServerError::GetEncryption(
+                        GetEncryptionError::UnexpectedKey,
+                    )),
+                    None => Ok(None),
+                };
+            }
+            (ObjectEncryption::SseCustomer(state), Some(request)) => (state, request),
+        };
+        check_conditions()?;
+        let validator = self
+            .sse_c_validator
+            .as_ref()
+            .ok_or_else(sse_customer_validator_key_unavailable)?;
+        check_customer_read_key(validator, state, request)
+            .map(Some)
+            .map_err(|error| match error {
+                CustomerReadError::WrongKey => {
+                    ServerError::GetEncryption(GetEncryptionError::WrongKey)
+                }
+                CustomerReadError::ValidatorUnavailable => sse_customer_validator_key_unavailable(),
+            })
+    }
+
     /// Get an object from storage.
     pub fn get_object_on_admitted_route(
         &self,
@@ -136,10 +178,11 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        req.object
-            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
-            self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
+            self.check_get_encryption_and_conditions(&record.encryption, req.sse_customer, || {
+                req.object
+                    .check_read_conditions(cond, &etag_str, record.last_modified)
+            })?;
         let emit_lifecycle_expiration = version_id.is_none();
 
         if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
@@ -345,10 +388,11 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        req.object
-            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
-            self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
+            self.check_get_encryption_and_conditions(&record.encryption, req.sse_customer, || {
+                req.object
+                    .check_read_conditions(cond, &etag_str, record.last_modified)
+            })?;
         let emit_lifecycle_expiration = version_id.is_none();
 
         if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
@@ -1051,10 +1095,11 @@ impl Coordinator {
         };
 
         let etag_str = record.etag.format();
-        req.object
-            .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
-            self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
+            self.check_get_encryption_and_conditions(&record.encryption, req.sse_customer, || {
+                req.object
+                    .check_read_conditions(cond, &etag_str, record.last_modified)
+            })?;
         let emit_lifecycle_expiration = version_id.is_none();
 
         let (user_start, user_end) = match range.resolve(record.size) {

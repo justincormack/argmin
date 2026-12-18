@@ -119,12 +119,11 @@ impl Coordinator {
         match sse_customer {
             None => Ok(None),
             Some(request) => {
-                let validator =
-                    self.sse_c_validator
-                        .as_ref()
-                        .ok_or(ServerError::NotImplemented {
-                            feature: "SSE-C requires ARGMIN_SSE_C_VALIDATOR_KEY".to_string(),
-                        })?;
+                let validator = self.sse_c_validator.as_ref().ok_or(
+                    ServerError::WriteEncryptionUnavailable(
+                        crate::error::WriteEncryptionProvider::CustomerValidator,
+                    ),
+                )?;
                 let write = prepare_sse_customer_write(validator, request)?;
                 Ok(Some(write))
             }
@@ -134,12 +133,12 @@ impl Coordinator {
     pub fn prepare_managed_write_context(
         &self,
     ) -> Result<ManagedEncryptionWriteContext, ServerError> {
-        let provider = self
-            .managed_key_provider
-            .as_ref()
-            .ok_or(ServerError::NotImplemented {
-                feature: "SSE-S3 requires managed key provider configuration".to_string(),
-            })?;
+        let provider =
+            self.managed_key_provider
+                .as_ref()
+                .ok_or(ServerError::WriteEncryptionUnavailable(
+                    crate::error::WriteEncryptionProvider::Managed,
+                ))?;
         prepare_managed_encryption_write(provider)
     }
 
@@ -310,9 +309,9 @@ impl Coordinator {
                 if self.managed_key_provider.is_some() {
                     Ok(())
                 } else {
-                    Err(ServerError::NotImplemented {
-                        feature: "SSE-S3 requires managed key provider configuration".to_string(),
-                    })
+                    Err(ServerError::WriteEncryptionUnavailable(
+                        crate::error::WriteEncryptionProvider::Managed,
+                    ))
                 }
             }
         }

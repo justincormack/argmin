@@ -142,6 +142,7 @@ pub(super) struct Failure(FailureKind);
 enum FailureKind {
     Shared(Authority, Arc<ServerError>),
     Put(PutRejection),
+    PutEncryption(put::PutEncryptionFailure),
     Checksum(ChecksumRejection),
 }
 
@@ -333,7 +334,7 @@ impl Contract {
             }
             // Write authorization runs inside coordinator execution for both
             // buffered PUT and streaming preparation, never route admission.
-            E::SseCBlockedAccessDenied { .. } | E::AccessControlListNotSupported => {
+            E::AccessControlListNotSupported => {
                 stage == Stage::Execution && matches!(self.profile, Profile::Put { .. })
             }
             // Retention updates and protected deletes are separate operations;
@@ -347,15 +348,6 @@ impl Contract {
                 stage,
                 Stage::Authentication | Stage::Validation | Stage::Execution | Stage::RequestBody
             ),
-            // SSE-C parsing is common to reads and writes. Execution uses
-            // InvalidRequest for stored/request encryption incompatibilities,
-            // not these request-header parser errors.
-            E::InvalidSseCustomerKeyMd5
-            | E::MissingSseCustomerAlgorithm
-            | E::MissingSseCustomerKey
-            | E::MissingSseCustomerKeyMd5
-            | E::InvalidEncryptionAlgorithmError { .. }
-            | E::InvalidDigest => stage == Stage::Validation,
             E::InvalidArgument { .. } => {
                 stage == Stage::Validation
                     || (stage == Stage::Execution && matches!(self.profile, Profile::Put { .. }))
@@ -371,11 +363,6 @@ impl Contract {
             | E::MetadataTooLargeDetailed { .. }
             | E::RequestHeaderSectionTooLarge => {
                 stage == Stage::Validation && matches!(self.profile, Profile::Put { .. })
-            }
-            // Missing encryption providers are execution failures. PUT
-            // validation has its own typed unsupported-feature outcomes.
-            E::NotImplemented { .. } => {
-                matches!(self.profile, Profile::Put { .. }) && stage == Stage::Execution
             }
             E::ObjectTooLarge { .. } => {
                 matches!(
@@ -428,6 +415,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(_, error) => error,
             FailureKind::Put(rejection) => rejection.source(),
+            FailureKind::PutEncryption(rejection) => rejection.source(),
             FailureKind::Checksum(rejection) => rejection.source(),
         }
     }
@@ -437,6 +425,7 @@ impl Failure {
         let source = match self.0 {
             FailureKind::Shared(_, source) => source,
             FailureKind::Put(rejection) => rejection.into_source(),
+            FailureKind::PutEncryption(rejection) => Arc::clone(rejection.source()),
             FailureKind::Checksum(rejection) => rejection.into_source(),
         };
         Arc::try_unwrap(source).expect("unrendered failure has a unique source")
@@ -446,6 +435,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(authority, error) => mapped::render(authority, Arc::clone(error)),
             FailureKind::Put(rejection) => mapped::put_validation_failed(rejection),
+            FailureKind::PutEncryption(rejection) => mapped::put_encryption_failed(rejection),
             FailureKind::Checksum(rejection) => mapped::put_checksum_failed(rejection),
         }
     }

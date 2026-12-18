@@ -8117,8 +8117,7 @@ fn begin_stream_put_rejects_sse_s3_without_provider() {
     .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
 }
 
@@ -8141,8 +8140,7 @@ fn begin_stream_put_implicit_sse_s3_without_provider_fails_before_session_creati
     .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
     assert_eq!(
         storage::test_support::stream_upload_session_count_for_object(
@@ -8182,8 +8180,7 @@ fn buffered_put_implicit_sse_s3_without_provider_fails_before_object_creation() 
     .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
 
     let err = coord
@@ -8229,8 +8226,7 @@ fn promoted_put_implicit_sse_s3_without_provider_fails_before_session_creation()
     .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
     assert_eq!(
         storage::test_support::stream_upload_session_count_for_object(
@@ -8281,8 +8277,7 @@ fn create_multipart_upload_implicit_sse_s3_without_provider_fails_before_upload_
         .unwrap_err();
     assert!(matches!(
         err,
-        ServerError::NotImplemented { ref feature }
-        if feature == "SSE-S3 requires managed key provider configuration"
+        ServerError::WriteEncryptionUnavailable(crate::error::WriteEncryptionProvider::Managed)
     ));
     assert_eq!(
         storage::test_support::multipart_upload_count_for_object(

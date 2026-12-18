@@ -95,7 +95,8 @@ impl<'a> Selected<'a> {
 }
 
 pub(super) enum GetValidationError {
-    Encryption(ReadEncryptionError),
+    Encryption(ManagedEncryptionReadHeader),
+    Customer(encryption::CustomerError),
     VersionId(request::InvalidVersionId),
 }
 
@@ -203,9 +204,23 @@ fn finish(
             .authority(Stage::Validation)
             .failure(error)
             .render(),
+        Err(DispatchFailure::Execution(ServerError::GetEncryption(error))) => {
+            mapped::get_encryption_failed(GetEncryptionFailure { contract, error })
+        }
         Err(DispatchFailure::Execution(error)) => {
             contract.authority(Stage::Execution).failure(error).render()
         }
+    }
+}
+
+pub(super) struct GetEncryptionFailure {
+    contract: Arc<Contract>,
+    error: server_core::error::GetEncryptionError,
+}
+
+impl GetEncryptionFailure {
+    pub(super) fn into_parts(self) -> (Arc<Contract>, server_core::error::GetEncryptionError) {
+        (self.contract, self.error)
     }
 }
 
@@ -226,10 +241,11 @@ fn validate_get(
 ) -> Result<ValidatedGet, GetRejection> {
     let (request, ..) = routed.parts();
     let req = request.request();
-    validate_read_encryption_headers(req)
+    reject_managed_read_headers(req)
         .map_err(|error| GetRejection::Typed(GetValidationError::Encryption(error)))?;
     reject_anonymous_response_overrides(req, auth).map_err(GetRejection::Shared)?;
-    let sse_customer = parse_sse_customer_request(req).map_err(GetRejection::Shared)?;
+    let sse_customer = encryption::customer(req)
+        .map_err(|error| GetRejection::Typed(GetValidationError::Customer(error)))?;
     let read = read.map_err(|error| GetRejection::Typed(GetValidationError::VersionId(error)))?;
     Ok(ValidatedGet { read, sse_customer })
 }

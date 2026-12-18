@@ -29,6 +29,9 @@ enum Identity {
     ConditionalConflict,
     ExecutionInternal,
     GetEncryptionHeader,
+    GetCustomerHeader(crate::http::encryption::HeaderIdentity),
+    GetEncryption(server_core::error::GetEncryptionError),
+    PutEncryption(put::EncryptionIdentity),
     GetVersionId,
     PutValidation(PutValidationError),
     PutChecksum(put::checksums::ChecksumIdentity),
@@ -70,7 +73,6 @@ source_identities! {
     InvalidPartNumber => ServerError::InvalidPartNumber { .. },
     InvalidChunkSize => ServerError::InvalidChunkSize { .. },
     AccessDenied => ServerError::AccessDenied,
-    SseCBlocked => ServerError::SseCBlockedAccessDenied { .. },
     ObjectLockProtected => ServerError::ObjectLockProtectedAccessDenied,
     AclNotSupported => ServerError::AccessControlListNotSupported,
     BucketNotFound => ServerError::BucketNotFound { .. },
@@ -80,18 +82,11 @@ source_identities! {
     InvalidRedirectLocation => ServerError::InvalidRedirectLocation { .. },
     InvalidTag => ServerError::InvalidTag { .. },
     InvalidTaggingHeader => ServerError::InvalidTaggingHeader { .. },
-    InvalidSseCustomerKeyMd5 => ServerError::InvalidSseCustomerKeyMd5,
-    MissingSseCustomerAlgorithm => ServerError::MissingSseCustomerAlgorithm,
-    MissingSseCustomerKey => ServerError::MissingSseCustomerKey,
-    MissingSseCustomerKeyMd5 => ServerError::MissingSseCustomerKeyMd5,
-    InvalidEncryptionAlgorithm => ServerError::InvalidEncryptionAlgorithmError { .. },
     MetadataTooLarge => ServerError::MetadataTooLarge,
     MetadataTooLargeDetailed => ServerError::MetadataTooLargeDetailed { .. },
     RequestHeaderSectionTooLarge => ServerError::RequestHeaderSectionTooLarge,
     MissingContentLength => ServerError::MissingContentLength,
-    InvalidDigest => ServerError::InvalidDigest,
     ContentSha256Mismatch => ServerError::XAmzContentSHA256Mismatch { .. },
-    NotImplemented => ServerError::NotImplemented { .. },
     ObjectTooLarge => ServerError::ObjectTooLarge { .. },
     MalformedChunkedBody => ServerError::MalformedChunkedBody { .. },
     IncompleteBody => ServerError::IncompleteBody,
@@ -501,6 +496,35 @@ fn invariant(
     Identity::InvariantInternal
 }
 
+pub(super) fn put_encryption_failed(failure: &put::PutEncryptionFailure) -> DispatchedResponse {
+    let (authority, identity, response) = failure.response();
+    finish_selected(
+        &authority,
+        Arc::clone(failure.source()),
+        (Identity::PutEncryption(identity), response),
+        policy_for(&authority.contract.context.wire_ids),
+        None,
+        None,
+    )
+}
+
+pub(super) fn get_encryption_failed(
+    failure: super::buffered::GetEncryptionFailure,
+) -> DispatchedResponse {
+    let (contract, error) = failure.into_parts();
+    let source = Arc::new(ServerError::GetEncryption(error));
+    let response =
+        S3Response::error_with_ids(&source, &contract.resource, &contract.context.wire_ids);
+    finish_selected(
+        &contract.authority(Stage::Execution),
+        source,
+        (Identity::GetEncryption(error), response),
+        policy_for(&contract.context.wire_ids),
+        None,
+        None,
+    )
+}
+
 pub(super) fn put_checksum_failed(rejection: &ChecksumRejection) -> DispatchedResponse {
     finish_selected(
         rejection.authority(),
@@ -533,16 +557,25 @@ pub(super) fn get_validation_failed(
     failure: super::buffered::GetValidationFailure,
 ) -> DispatchedResponse {
     use super::buffered::GetValidationError;
-    use crate::http::ReadEncryptionError;
     let (contract, error) = failure.into_parts();
     let (identity, source) = match error {
-        GetValidationError::Encryption(error) => {
-            let identity = match &error {
-                ReadEncryptionError::Duplicate(_) => Identity::Xml(XmlIdentity::InvalidRequest),
-                ReadEncryptionError::Unsupported(_) => Identity::GetEncryptionHeader,
-            };
-            (identity, error.into_source())
+        GetValidationError::Customer(error) => {
+            let rejection = error.reject_get();
+            let response =
+                S3Response::encryption_header_error(&rejection, &contract.context.wire_ids);
+            return finish_selected(
+                &contract.authority(Stage::Validation),
+                Arc::clone(rejection.source()),
+                (Identity::GetCustomerHeader(rejection.identity()), response),
+                policy_for(&contract.context.wire_ids),
+                None,
+                None,
+            );
         }
+        GetValidationError::Encryption(header) => (
+            Identity::GetEncryptionHeader,
+            ServerError::InvalidManagedEncryptionReadHeader { header },
+        ),
         GetValidationError::VersionId(error) => (Identity::GetVersionId, error.into()),
     };
     let response =

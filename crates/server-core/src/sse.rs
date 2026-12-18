@@ -898,17 +898,33 @@ pub(crate) fn resume_sse_customer_write(
     })
 }
 
+pub(crate) enum CustomerReadError {
+    ValidatorUnavailable,
+    WrongKey,
+}
+
 pub fn validate_sse_customer_read(
     validator: &SseCustomerValidatorConfig,
     state: &SseCustomerObjectState,
     request: &SseCustomerRequest,
 ) -> Result<SseCustomerResponseHeaders, ServerError> {
+    check_customer_read_key(validator, state, request).map_err(|error| match error {
+        CustomerReadError::ValidatorUnavailable => sse_customer_validator_key_unavailable(),
+        CustomerReadError::WrongKey => ServerError::AccessDenied,
+    })
+}
+
+pub(crate) fn check_customer_read_key(
+    validator: &SseCustomerValidatorConfig,
+    state: &SseCustomerObjectState,
+    request: &SseCustomerRequest,
+) -> Result<SseCustomerResponseHeaders, CustomerReadError> {
     if state.validator_key_id() != validator.key_id {
-        return Err(sse_customer_validator_key_unavailable());
+        return Err(CustomerReadError::ValidatorUnavailable);
     }
     let actual = compute_validator_hmac(validator, state.validator_salt(), request.customer_key());
     if !auth::constant_time_eq(state.validator_hmac(), &actual) {
-        return Err(ServerError::AccessDenied);
+        return Err(CustomerReadError::WrongKey);
     }
     Ok(request.response_headers())
 }
@@ -1256,7 +1272,7 @@ pub(crate) fn validate_sse_customer_completion_replay(
     Ok(())
 }
 
-fn sse_customer_validator_key_unavailable() -> ServerError {
+pub(crate) fn sse_customer_validator_key_unavailable() -> ServerError {
     ServerError::InternalError {
         reason: "SSE-C validator key for object is not available".to_string(),
     }

@@ -128,7 +128,7 @@ pub fn invalid_argument_error_xml(
     invalid_argument_error_xml_with_decl(
         message,
         argument_name,
-        argument_value,
+        argument_value.map(xml_escape),
         request_id,
         host_id,
         true,
@@ -168,14 +168,15 @@ pub fn invalid_argument_error_xml_no_decl(
     invalid_argument_error_xml_with_decl(
         message,
         argument_name,
-        argument_value,
+        argument_value.map(xml_escape),
         request_id,
         host_id,
         false,
     )
 }
 
-fn invalid_argument_error_xml_with_decl(
+// Encryption argument values use XML text escaping, including literal quotes.
+pub(super) fn encryption_argument_error_xml(
     message: &str,
     argument_name: &str,
     argument_value: Option<&str>,
@@ -183,8 +184,26 @@ fn invalid_argument_error_xml_with_decl(
     host_id: &str,
     xml_declaration: bool,
 ) -> String {
-    let argument_value_xml = match argument_value {
-        Some(value) => format!("<ArgumentValue>{}</ArgumentValue>", xml_escape(value)),
+    invalid_argument_error_xml_with_decl(
+        message,
+        argument_name,
+        argument_value.map(xml_escape_text),
+        request_id,
+        host_id,
+        xml_declaration,
+    )
+}
+
+fn invalid_argument_error_xml_with_decl(
+    message: &str,
+    argument_name: &str,
+    escaped_value: Option<String>,
+    request_id: &str,
+    host_id: &str,
+    xml_declaration: bool,
+) -> String {
+    let argument_value_xml = match escaped_value {
+        Some(value) => format!("<ArgumentValue>{value}</ArgumentValue>"),
         None => String::new(),
     };
     let xml_declaration = if xml_declaration {
@@ -219,18 +238,29 @@ pub fn invalid_encryption_algorithm_error_xml(
     request_id: &str,
     host_id: &str,
 ) -> String {
+    encryption_algorithm_error_xml(message, super::SSE_HEADER, value, request_id, host_id)
+}
+
+pub(super) fn encryption_algorithm_error_xml(
+    message: &str,
+    name: &str,
+    value: &str,
+    request_id: &str,
+    host_id: &str,
+) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Error>\
          <Code>InvalidEncryptionAlgorithmError</Code>\
          <Message>{}</Message>\
-         <ArgumentName>x-amz-server-side-encryption</ArgumentName>\
+         <ArgumentName>{}</ArgumentName>\
          <ArgumentValue>{}</ArgumentValue>\
          <RequestId>{}</RequestId>\
          <HostId>{}</HostId>\
          </Error>",
         xml_escape_text(message),
-        xml_escape(value),
+        xml_escape(name),
+        xml_escape_text(value),
         xml_escape(request_id),
         xml_escape(host_id),
     )
