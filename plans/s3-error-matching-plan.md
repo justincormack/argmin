@@ -99,7 +99,10 @@ regressions, including competing failures and cleanup where applicable.
 3. [ ] Finish PUT header validation and precedence.
    - [x] Object Lock declarations, explicit and default retention, legal hold
      checksum requirements, configuration changes and millisecond expiry.
-   - [ ] Inline tags, metadata and remaining ACL errors.
+   - [x] Inline object tags in both PUT body modes.
+   - [ ] Metadata and remaining ACL errors. Include the AWS precedence of
+     `InvalidStorageClass` over invalid inline tags, with the submitted
+     class in `StorageClassRequested`.
 4. [ ] Finish GET range, part number, response overrides, missing objects,
    delete markers and authorization outcomes.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
@@ -212,13 +215,41 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   at body completion. Both use the same [SHA-256 error XML](../crates/s3-tests/tests/headers.rs)
   without Resource. Presigned transport still
   uses `MalformedTrailerError`.
+- [x] [Inline object tags](../crates/server-http/src/http/xml.rs) use the
+  first `x-amz-tagging` field. PUT binds the parsed tags to the write or
+  carries a request-bound rejection. Only the XML renderer receives rejected
+  values. Diagnostics identify the failure without retaining the tag text.
+  Neither generic tag error remains in the scoped mapper.
+  [AWS comparisons](../crates/s3-tests/tests/tagging.rs) cover field splitting,
+  decoded key collisions, invalid UTF-8, exact error documents and readback.
+  A truncated surrogate prefix decodes as one replacement character before
+  checking duplicates. GetObjectTagging emits `<TagSet/>` for absent or
+  empty tags and hexadecimal references for supplementary characters.
+  Canonical storage retains paired tags and literal characters.
+  Metadata limits and redirect errors precede tag validation. Malformed
+  declarations precede individual tag errors, which precede the ten-tag
+  limit (`BadRequest`). Tags precede invalid canned ACLs and unsupported
+  managed encryption methods.
+  [Both body modes](../crates/server-http/src/http/serve/tests/error_contracts_tags.rs)
+  preserve the existing object on rejection. [Stored tags](../guides/storage-format-ledger.md#object-and-bucket-tag-validation)
+  distinguish the literal object prefix `aws:` from the case-insensitive
+  bucket restriction.
+
+  **[Known difference for competing invalid tags](../guides/aws-compatibility.md#16-competing-inline-tag-errors).** After header structure
+  and decoded duplicates have been checked, report the first invalid tag
+  in request order. For `z=%23&a=%23` this names `z`, while AWS named `a`.
+  For `a=%23&aws:k=v` this reports the invalid value while AWS named the
+  reserved key. Live probes found behavior consistent with Java hash table
+  iteration, including insertion order for ordinary collisions, changes at
+  13 and 25 entries, and earlier changes with concentrated collisions.
+  We deliberately avoid reproducing those implementation details. This
+  choice affects the diagnostic fields and message when several tags fail.
+  All such writes are rejected.
+
 - [x] [PUT Object Lock](../crates/server-http/src/http/object_lock.rs) carries a
   parsed declaration or a typed rejection through authorization. Expected
   owner mismatches precede header errors. Invalid canned ACLs precede
-  unsupported encryption methods. Duplicate and empty inline tag keys
-  precede per-tag validation, including malformed UTF-8. S3 compares decoded
-  keys using replacement characters and echoes the original header with
-  literal quotes. Access and ACL checks precede reporting a lock rejection. [AWS comparisons](../crates/s3-tests/tests/object_lock.rs)
+  unsupported encryption methods. Access and ACL checks precede reporting a lock rejection. [AWS comparisons](../crates/s3-tests/tests/object_lock.rs)
   cover competing checksum, encryption, redirect, tagging and ACL errors.
   Duplicate date, mode and legal hold headers precede pairing, legal hold
   value, date and mode validation in that order. Expired dates precede
@@ -649,7 +680,7 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Ordinary PUT declarations and verification covered in both modes, including Content-MD5 and CRC32 wire fields | Finish signature and presigned transport selectors. Check other operations with their own migrations. |
 | `complete_multipart_missing_part_checksum_error_xml`; `complete_multipart_checksum_header_invalid_error_xml` | Covered: scoped missing SHA256 part checksum/malformed header bodies | Exact external envelope/channel still unresolved (oracle accepts 400/200); runtime mapping |
 | `complete_multipart_expected_size_header_invalid_error_xml`; `complete_multipart_if_none_match_not_implemented_error_xml`; CompleteMultipartTooManyParts, CompleteMultipartEmptyIfMatch, DeleteObjectEmptyIfMatch | Pending | Distinct messages/fields/profiles and precedence |
-| `malformed_policy_error_xml`; `invalid_tag_error_xml`; InvalidTaggingHeader | Pending | Detail/argument fields and individual operation profiles |
+| `malformed_policy_error_xml`; `invalid_tag_error_xml`; InvalidTaggingHeader | Inline PUT covered | Policy and other tagging operations pending |
 | `headers_not_signed_error_xml`; `presigned_request_expired_error_xml`; `request_not_yet_valid_error_xml`; `signature_does_not_match_error_xml`; `invalid_access_key_error_xml`; `invalid_token_error_xml`; `expired_token_error_xml` | Pending | UnsignedHeaders, PresignedRequestExpired, RequestNotYetValid, SignatureMismatch, UnknownAccessKey, UnexpectedSecurityToken and ExpiredSessionToken; auth stage and diagnostics |
 | Auth MissingQueryParam/InvalidQueryParam, MalformedAuthComponents/MalformedSignedHeaders, InvalidHeaderCredentialService, DuplicateAuthorizationHeader, MultipleAuthMechanisms; query/scope region/service inline shapes | Pending | Every individual auth selector, request credential mode and semantic header/body field; no common-auth wildcard |
 | InvalidManagedEncryptionReadHeader | GET validation and duplicate headers covered. Multipart completion KMS response pinned independently. | Migrate HEAD, object attributes, part copy and completion with their respective operations. |

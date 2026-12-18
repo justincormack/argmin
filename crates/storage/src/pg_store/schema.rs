@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 
-const CURRENT_PG_SCHEMA_VERSION: u32 = 20;
+const CURRENT_PG_SCHEMA_VERSION: u32 = 21;
 
 /// Per-PG shard tracking table.
 const CREATE_SHARDS_TABLE: &str = "\
@@ -857,8 +857,8 @@ CREATE TABLE metadata_command_replica_state (
     applied_log_hash_encoding_version INTEGER NOT NULL DEFAULT 1 \
         CHECK (applied_log_hash_encoding_version = 1),
     applied_log_hash  INTEGER NOT NULL DEFAULT 0,
-    state_digest_encoding_version INTEGER NOT NULL DEFAULT 15 \
-        CHECK (state_digest_encoding_version = 15),
+    state_digest_encoding_version INTEGER NOT NULL DEFAULT 16 \
+        CHECK (state_digest_encoding_version = 16),
     state_digest      INTEGER NOT NULL DEFAULT 0
 ) STRICT";
 
@@ -1397,6 +1397,10 @@ mod tests {
             version: 20,
             catalogue: include_str!("schema_manifests/pg_schema_v20.catalogue"),
         },
+        FrozenPgSchemaManifest {
+            version: 21,
+            catalogue: include_str!("schema_manifests/pg_schema_v21.catalogue"),
+        },
     ];
 
     fn canonical_pg_schema_catalogue(conn: &Connection) -> String {
@@ -1543,7 +1547,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             frozen_versions,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
         );
         for manifest in FROZEN_PG_SCHEMA_MANIFESTS {
             validate_frozen_pg_schema_catalogue(manifest.catalogue);
@@ -1674,7 +1678,7 @@ mod tests {
     #[test]
     fn init_pg_schema_rejects_an_unsupported_version() {
         for version in [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22,
         ] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "user_version", version).unwrap();

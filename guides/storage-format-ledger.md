@@ -20,9 +20,42 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Object and bucket tag validation
+
+The [tag carrier](../crates/s3-types/src/tag.rs) now starts with
+`ARGMIN-TAGSET/2\n`. The canonical XML payload and ordering are unchanged.
+Object keys reserve the literal lowercase prefix `aws:` and allow mixed-case
+variants such as `AWS:`. Bucket keys continue to reserve every ASCII case
+variant. The enclosing field determines which rule and count limit apply.
+A version 1 reader would reject newly valid object tags on readback.
+
+The canonical metadata digest hashes the complete stored frame. The same
+logical tags now produce different bytes, so canonical state advances to
+**16**. [PG schema v21](../crates/storage/src/pg_store/schema_manifests/pg_schema_v21.catalogue)
+pins that version in the replica state default and constraint. There is
+no migration or fallback reader.
+
+Checkpoint **13**, applied metadata command **21** and storage RPC **43**
+retain their field grammars. Readers reject previous and future tag frames.
+This includes command header inspection and checkpoint validation of objects,
+multipart uploads and bucket tagging subresources.
+The [command fixtures](../crates/storage/src/metadata_command.rs) retain
+version 21 commands with version 1 tags as rejection cases. The
+`_tagset_v2.hex` fixtures record the corresponding version 2 composites.
+The [checkpoint composite](../crates/storage/src/pg_store/testdata/checkpoint_v13_canonical_v16_pg_v21_sse_s3_v5.hex)
+includes an upload with the key `AWS:key`. The
+[reclaim fixture](../crates/storage/src/pg_store/testdata/checkpoint_v13_canonical_v16_reclaim_rows.hex)
+also carries the new digest.
+
+Control plane command v20, state v32, runtime map digest v3 and RPC v18
+retain their grammars. With canonical state v16 the state aggregate SHA-256 is
+`8d5b9870cfa257f589ab5799b3710b9cdeed7afbb71760928232dde08e0cf4bb`
+and the RPC operation catalogue SHA-256 is
+`3bd36f45cb4cfc7ec5bb2b5edafac58eb683a88e00db8698b00cf4e78649c660`.
+
 ## Object Lock deadlines in milliseconds
 
-The current vector is PG schema **20**, canonical state **15**, checkpoint
+The preceding vector was PG schema **20**, canonical state **15**, checkpoint
 **13**, applied metadata command **21**, and storage RPC **43**. An absolute
 retention deadline is a Unix timestamp in milliseconds. The SQL column
 `object_lock_retain_until_ms` holds the positive integer deadline. The command
@@ -621,7 +654,7 @@ to add an inner frame. Neither status permits adding a fallback reader.
 | SSE-C checksum-sealing profile | `server-core` | AES-256-GCM with 12-byte nonce and 16-byte tag, selected by outer SSE-C state 7. Provisional binding uses AAD `argmin:sse-c:checksum:v1`; committed-object binding uses the V2 checksum-purpose subject | Recorded: the exact legacy end-to-end vector remains pinned. Standard-object terminal paths rewrap the same DEK and reseal checksum metadata under one exact storage-minted object subject when customer-key authority is available; production reads open committed payload/checksum state only through that subject and reject crossed subjects and subjectless committed reads. Multipart upload and part state remains provisional until terminal completion. AWS-compatible CompleteMultipartUpload without repeated SSE-C headers and without checksum metadata retains only the exact durable provisional upload state because the server cannot unwrap the customer DEK. |
 | SSE-S3 checksum-sealing profile | `server-core` | AES-256-GCM with 12-byte nonce and 16-byte tag, selected by outer SSE-S3 state 5. Provisional binding uses AAD `argmin:sse-s3:checksum:v1`; committed-object binding uses the V2 checksum-purpose subject | Recorded: the exact legacy end-to-end vector remains pinned. Every standard-object terminal path, including CompleteMultipartUpload, rewraps the same DEK and reseals checksum metadata under one exact storage-minted object subject; production reads open committed payload/checksum state only through that subject and reject crossed subjects and subjectless committed reads. Multipart upload and part state remains provisional until terminal completion. |
 | Object encryption state | `storage` | SSE-C 7; SSE-S3 5, each containing the sole current `SegmentPayloadCodec` tag (`Cobblestone256SegmentV1 = 2`), `ObjectEncryptionKeyBinding` (`ProvisionalV1 = 1`, `ObjectSubjectV2 = 2`), and a stable random 128-bit encryption-instance identity distinct from the DEK-wrap nonce | Recorded: exact current and v6/v4 and earlier predecessor bytes and rejection are pinned. The retired whole-segment codec tag 1 and unknown codec/key-binding tags are rejected rather than dispatched. Exact retired SSE-C and SSE-S3 whole-segment ciphertext vectors, including their key/nonce-prefix/AAD construction parameters, remain literal immutable rejection/reference evidence even though no compatibility reader exists. Construction requires the writer's canonical zero-nonce/empty-ciphertext absence representation. The storage-owned transition accepts only exact provisional subject provenance and is one-way. Profile-aware geometry is used by stream append, retained payload reads, scavenger/backfill references, and buffer bounds. Production writers generate the encryption identity separately from the wrap nonce so terminal subject binding does not change already-encrypted segment subjects. The independently self-describing nested bump leaves PG schema 9, metadata-command 11, storage-RPC 27, canonical-state 8, and checkpoint 6 unchanged while retaining prior nested-state composites as immutable rejection evidence. The separately versioned canonical object-encryption subject is V2; exact V1 object/purpose bytes and the V1 Cobblestone context/ciphertext remain immutable rejection/reference evidence, while production emits and accepts only V2. |
-| Object-tag and bucket-tag durable carrier | `s3-types` | private text frame `ARGMIN-TAGSET/1\n` plus owner-private canonical XML payload | Recorded: exact empty/Unicode/escaping frames, both cardinality profiles, typed framing/payload failures, round trips, and owner-bound API enforcement |
+| Object-tag and bucket-tag durable carrier | `s3-types` | private text frame `ARGMIN-TAGSET/2\n` plus owner-private canonical XML payload | Recorded: exact empty/Unicode/escaping frames, both cardinality profiles, typed framing/payload failures, round trips, and owner-bound API enforcement |
 | ACL-grants durable carrier | `s3-types` | private text frame `ARGMIN-ACL-GRANTS/1\n` plus owner-private canonical grant payload | Recorded: exact empty and all-grantee/all-permission frames, typed framing/payload failures, round trips, and owner-bound API enforcement |
 | Static cluster manifest schema | `argmin-s3` | required TOML `schema_version = 1` field | Recorded: a bounded structural preflight returns owner-private typed missing/malformed/unsupported-schema results before v1-body deserialization; the complete marker and precedence matrix, versions 0/2 at the runtime loader boundary, and every committed example/generator are pinned |
 | Static topology identity digest | `argmin-s3` | private domain `argmin-static-cluster-topology-v1` plus canonical tagged fields, SHA-256 rendered as lowercase hex | Recorded: exact pre-hash bytes and digest for a compact production-codec fixture join the aggregate vectors and field-sensitivity matrix; the digest is observed inside storage's certified topology and exact storage/control-plane outer identities |
@@ -1073,8 +1106,12 @@ versions. No rule introduces a fallback decrypter or accepts an older plaintext 
 
 ### Tag and ACL inner-carrier design decision (2026-08-09)
 
-The current durable tag representation is also the AWS response XML, and the current ACL
-representation is an unframed line grammar. Although both parsers are exact and owner-local, their
+This section records the original version 1 decision. The
+[current tag format](#object-and-bucket-tag-validation) has since advanced to
+version 2. ACL grants remain at version 1.
+
+At the time of this decision the durable tag representation was also the AWS response XML, and the ACL
+representation was an unframed line grammar. Although both parsers are exact and owner-local, their
 versions are implicit in five storage-owned containers. Permanent outer-only binding would make
 those storage versions stand in for `s3-types` representation ownership and would keep tag
 persistence coupled to HTTP response serialization. The selected design is therefore an explicit

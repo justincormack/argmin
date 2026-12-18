@@ -20,6 +20,7 @@ use s3_types::{
     RetentionPeriod, Tag as AwsTag, TagKey, TagSet as AwsTagSet, TagSetValidationError,
     TagValidationError,
 };
+use server_core::error::PutTagError;
 use server_core::system_metadata::SystemMetadata;
 use storage::{
     BucketEncryptionConfig, BucketObjectOwnership, BucketOwnershipControls,
@@ -1068,12 +1069,12 @@ pub fn invalid_tag_error_xml(
 ) -> String {
     let mut tag = String::new();
     if let Some(tag_key) = tag_key {
-        tag.push_str(&format!("<TagKey>{}</TagKey>", xml_escape_text(tag_key)));
+        tag.push_str(&format!("<TagKey>{}</TagKey>", escape_error_text(tag_key)));
     }
     if let Some(tag_value) = tag_value {
         tag.push_str(&format!(
             "<TagValue>{}</TagValue>",
-            xml_escape_text(tag_value)
+            escape_error_text(tag_value)
         ));
     }
     format!(
@@ -3345,10 +3346,10 @@ fn render_list_entry_xml(
     xml.push_str("</Contents>");
 }
 
-/// S3 echoes invalid version arguments with decimal references for C0
+/// S3 echoes invalid version arguments and tag fields with decimal references for C0
 /// controls other than XML whitespace. Even `&#0;` is emitted on the wire,
 /// although a strict XML 1.0 parser will reject that reference.
-pub(super) fn escape_version_argument(value: &str) -> String {
+pub(super) fn escape_error_text(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -3797,6 +3798,7 @@ pub(crate) fn empty_s3_control_tag_set() -> ServerError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TagCollectionSchema {
+    ObjectTagging,
     S3Tagging,
     S3Control,
 }
@@ -3824,14 +3826,26 @@ impl TagCollectionSchema {
                 tag_value: None,
             },
             (Self::S3Control, _) => invalid_s3_control_tag(),
-            (Self::S3Tagging, error) => tag_set_error_into_s3(error),
+            (
+                Self::ObjectTagging,
+                TagSetValidationError::Tag {
+                    key,
+                    source: TagValidationError::ReservedKeyPrefix,
+                    ..
+                },
+            ) => ServerError::InvalidTag {
+                reason: PutTagError::ReservedKey.to_string(),
+                tag_key: Some(key),
+                tag_value: None,
+            },
+            (Self::ObjectTagging | Self::S3Tagging, error) => tag_set_error_into_s3(error),
         }
     }
 
     fn invalid_tag(self, reason: impl Into<String>) -> ServerError {
         match self {
             Self::S3Control => invalid_s3_control_tag(),
-            Self::S3Tagging => ServerError::InvalidTag {
+            Self::ObjectTagging | Self::S3Tagging => ServerError::InvalidTag {
                 reason: reason.into(),
                 tag_key: None,
                 tag_value: None,
@@ -3839,10 +3853,16 @@ impl TagCollectionSchema {
         }
     }
 
-    fn validate_tags(self, tags: &[(String, String)], max_tags: usize) -> Result<(), ServerError> {
-        AwsTagSet::from_pairs(tags.to_vec(), max_tags)
-            .map(|_| ())
-            .map_err(|error| self.validation_error(error))
+    fn validate_tags(
+        self,
+        tags: Vec<(String, String)>,
+        max_tags: usize,
+    ) -> Result<AwsTagSet, ServerError> {
+        match self {
+            Self::ObjectTagging => s3_types::TagScope::Object.validate(tags),
+            Self::S3Tagging | Self::S3Control => AwsTagSet::from_pairs(tags, max_tags),
+        }
+        .map_err(|error| self.validation_error(error))
     }
 }
 
@@ -3854,7 +3874,7 @@ fn parse_tag_collection_xml(
     missing_root_reason: &str,
     missing_collection_reason: &str,
     schema: TagCollectionSchema,
-) -> Result<Vec<(String, String)>, ServerError> {
+) -> Result<AwsTagSet, ServerError> {
     const MAX_TAGGING_XML_BYTES: usize = 160 * 1024;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3873,7 +3893,7 @@ fn parse_tag_collection_xml(
     let mut reader = Reader::from_reader(data);
     let mut buf = Vec::new();
     let mut state = State::Start;
-    let mut tags = Vec::new();
+    let mut tags = AwsTagSet::empty(max_tags);
     let mut current_key: Option<String> = None;
     let mut current_value: Option<String> = None;
     let mut current_text = String::new();
@@ -3926,8 +3946,10 @@ fn parse_tag_collection_xml(
                         .take()
                         .ok_or_else(|| schema.invalid_tag("missing <Key> element in <Tag>"))?;
                     let value = current_value.take().unwrap_or_default();
-                    tags.push((key, value));
-                    schema.validate_tags(&tags, max_tags)?;
+                    // Report invalid tags before later XML errors.
+                    let mut pairs = tags.into_pairs();
+                    pairs.push((key, value));
+                    tags = schema.validate_tags(pairs, max_tags)?;
                     state = State::InCollection;
                 }
                 (State::InKey, b"Key") => {
@@ -4133,18 +4155,32 @@ impl TagSet {
 
     /// Parse a `<Tagging>` XML request body into a validated tag set.
     pub fn parse_tagging_xml(data: &[u8], max_tags: usize) -> Result<Self, ServerError> {
-        Self::new(
-            parse_tag_collection_xml(
-                data,
-                max_tags,
-                b"Tagging",
-                b"TagSet",
-                "missing <Tagging> element in tagging XML",
-                "missing <TagSet> element in tagging XML",
-                TagCollectionSchema::S3Tagging,
-            )?,
-            max_tags,
+        Self::parse_tagging(data, max_tags, TagCollectionSchema::S3Tagging)
+    }
+
+    pub(super) fn parse_object_tagging_xml(data: &[u8]) -> Result<Self, ServerError> {
+        Self::parse_tagging(
+            data,
+            s3_types::MAX_OBJECT_TAGS,
+            TagCollectionSchema::ObjectTagging,
         )
+    }
+
+    fn parse_tagging(
+        data: &[u8],
+        max_tags: usize,
+        schema: TagCollectionSchema,
+    ) -> Result<Self, ServerError> {
+        parse_tag_collection_xml(
+            data,
+            max_tags,
+            b"Tagging",
+            b"TagSet",
+            "missing <Tagging> element in tagging XML",
+            "missing <TagSet> element in tagging XML",
+            schema,
+        )
+        .map(Self::from_aws_tag_set)
     }
 
     /// Parse a `TagResource` request body into a validated bucket tag set fragment.
@@ -4164,10 +4200,7 @@ impl TagSet {
         if tags.is_empty() {
             return Err(empty_s3_control_tag_set());
         }
-        Ok(Self {
-            inner: AwsTagSet::from_pairs(tags, s3_types::MAX_BUCKET_TAGS)
-                .expect("S3 Control parser already validated every tag"),
-        })
+        Ok(Self::from_aws_tag_set(tags))
     }
 
     #[must_use]
@@ -4260,6 +4293,44 @@ pub fn parse_tag_resource_xml(data: &[u8]) -> Result<Vec<(String, String)>, Serv
     TagSet::parse_tag_resource_xml(data).map(TagSet::into_vec)
 }
 
+/// GetObjectTagging uses lowercase hexadecimal references for supplementary
+/// characters. Keep this wire convention separate from storage and error XML.
+pub(super) fn object_tagging_xml(tags: Option<&AwsTagSet>) -> String {
+    fn push_text(out: &mut String, text: &str) {
+        use std::fmt::Write;
+        for c in text.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '\u{10000}'.. => {
+                    write!(out, "&#x{:x};", u32::from(c)).expect("writing to a string")
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+    );
+    let tags = tags.map_or(&[][..], AwsTagSet::as_slice);
+    if tags.is_empty() {
+        out.push_str("<TagSet/></Tagging>");
+        return out;
+    }
+    out.push_str("<TagSet>");
+    for tag in tags.iter().rev() {
+        out.push_str("<Tag><Key>");
+        push_text(&mut out, tag.key().as_str());
+        out.push_str("</Key><Value>");
+        push_text(&mut out, tag.value().as_str());
+        out.push_str("</Value></Tag>");
+    }
+    out.push_str("</TagSet></Tagging>");
+    out
+}
+
 fn serialize_tagging_xml(tags: &[(String, String)]) -> Result<String, ServerError> {
     AwsTagSet::from_pairs(tags.to_vec(), usize::MAX)
         .map(|tags| tags.to_xml())
@@ -4303,48 +4374,106 @@ pub fn remove_tag_keys(
         .into_vec()
 }
 
-/// Parse URL-encoded tags from the `x-amz-tagging` header.
-///
-/// Format: `key1=value1&key2=value2`
-/// Empty or duplicate keys invalidate the whole header before individual tag validation.
-pub fn parse_url_encoded_tags(input: &str) -> Result<TagSet, ServerError> {
-    let invalid_header = || ServerError::InvalidTaggingHeader {
-        value: input.to_owned(),
-    };
-    let mut tags = Vec::new();
-    for pair in input.split('&').filter(|pair| !pair.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        tags.push((
-            percent_decode_tag(key).ok_or_else(invalid_header)?,
-            percent_decode_tag(value).ok_or_else(invalid_header)?,
-        ));
+/// An inline declaration can fail only with a header, tag or count error.
+/// Rejected field values are retained for XML, never for diagnostic identity.
+#[derive(Debug)]
+pub enum InlineTagError {
+    Header(String),
+    InvalidKey(String),
+    ReservedKey(String),
+    InvalidValue { key: String, value: String },
+    TooMany { actual: usize },
+}
+
+impl InlineTagError {
+    pub(super) fn cause(&self) -> PutTagError {
+        match self {
+            Self::Header(_) => PutTagError::InvalidHeader,
+            Self::InvalidKey(_) => PutTagError::InvalidKey,
+            Self::ReservedKey(_) => PutTagError::ReservedKey,
+            Self::InvalidValue { .. } => PutTagError::InvalidValue,
+            Self::TooMany { .. } => PutTagError::TooMany,
+        }
     }
 
+    // CopyObject and CreateMultipartUpload still use the legacy error path.
+    pub(super) fn into_legacy(self) -> ServerError {
+        let reason = self.cause().to_string();
+        let (tag_key, tag_value) = match self {
+            Self::Header(value) => return ServerError::InvalidTaggingHeader { value },
+            Self::InvalidKey(key) | Self::ReservedKey(key) => (Some(key), None),
+            Self::InvalidValue { key, value } => (Some(key), Some(value)),
+            Self::TooMany { actual } => {
+                return ServerError::InvalidTag {
+                    reason: format!("{reason}, got {actual}"),
+                    tag_key: None,
+                    tag_value: None,
+                }
+            }
+        };
+        ServerError::InvalidTag {
+            reason,
+            tag_key,
+            tag_value,
+        }
+    }
+}
+
+/// Parse the first x-amz-tagging field. A malformed declaration cannot
+/// implicitly become a generic server error in a different operation.
+///
+/// ```compile_fail,E0277
+/// use server_http::http::xml::{parse_url_encoded_tags, TagSet};
+/// fn unrelated_operation(input: &str) -> Result<TagSet, server_core::error::ServerError> {
+///     Ok(parse_url_encoded_tags(input)?)
+/// }
+/// ```
+pub fn parse_url_encoded_tags(input: &str) -> Result<TagSet, InlineTagError> {
+    use InlineTagError as E;
+    let invalid_header = || E::Header(input.to_owned());
+    let mut tags = Vec::new();
+    for pair in input.split('&').filter(|pair| !pair.is_empty()) {
+        // S3 discards trailing empty fields before counting separators.
+        // An equals sign inside a key or value must be percent-encoded.
+        let pair = pair.trim_end_matches('=');
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key.is_empty() || value.contains('=') {
+            return Err(invalid_header());
+        }
+        let key = percent_decode_tag(key).ok_or_else(invalid_header)?;
+        let value = percent_decode_tag(value).ok_or_else(invalid_header)?;
+        tags.push((key, value));
+    }
     // S3 compares decoded keys (including UTF-8 replacement characters)
     // before validating individual keys and values or the tag count.
     let mut keys = std::collections::HashSet::with_capacity(tags.len());
-    if tags
-        .iter()
-        .any(|(key, _)| key.is_empty() || !keys.insert(key.as_str()))
-    {
+    if tags.iter().any(|(key, _)| !keys.insert(key.as_str())) {
         return Err(invalid_header());
     }
-
-    AwsTagSet::from_pairs(tags, s3_types::MAX_OBJECT_TAGS)
+    // Report competing per-tag errors in request order. See the documented
+    // exception to AWS error ordering in plans/s3-error-matching-plan.md.
+    s3_types::TagScope::Object
+        .validate(tags)
         .map(TagSet::from_aws_tag_set)
         .map_err(|error| match error {
-            TagSetValidationError::TooMany { maximum, actual } => ServerError::InvalidTag {
-                reason: format!("Object tags cannot be greater than {maximum}, got {actual}"),
-                tag_key: None,
-                tag_value: None,
+            TagSetValidationError::TooMany { actual, .. } => E::TooMany { actual },
+            TagSetValidationError::DuplicateKey { .. } => invalid_header(),
+            TagSetValidationError::Tag { key, value, source } => match source {
+                TagValidationError::EmptyKey => invalid_header(),
+                TagValidationError::ReservedKeyPrefix => E::ReservedKey(key),
+                TagValidationError::KeyTooLong { .. }
+                | TagValidationError::InvalidKeyCharacter { .. } => E::InvalidKey(key),
+                TagValidationError::ValueTooLong { .. }
+                | TagValidationError::InvalidValueCharacter { .. } => {
+                    E::InvalidValue { key, value }
+                }
             },
-            other => tag_set_error_into_s3(other),
         })
 }
 
 /// Count tags in canonical stored tagging XML.
 pub fn count_tags_in_xml(xml: &str) -> Result<usize, ServerError> {
-    parse_tagging_xml(xml.as_bytes(), s3_types::MAX_OBJECT_TAGS).map(|tags| tags.len())
+    TagSet::parse_object_tagging_xml(xml.as_bytes()).map(|tags| tags.len())
 }
 
 /// Percent-decode a tag key or value from URL-encoded form.
@@ -4363,10 +4492,26 @@ fn percent_decode_tag(input: &str) -> Option<String> {
             _ => b,
         });
     }
-    Some(
-        String::from_utf8(bytes)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
-    )
+    Some(String::from_utf8(bytes).unwrap_or_else(|error| {
+        // S3 replaces a surrogate prefix (ED A0..BF) and its optional
+        // final continuation byte together, even at the end of a field.
+        // Keep the normal UTF-8 replacement rules for everything else.
+        let mut bytes = error.as_bytes();
+        let mut decoded = String::with_capacity(bytes.len());
+        while let Some(start) = bytes
+            .windows(2)
+            .position(|pair| matches!(pair, [0xed, 0xa0..=0xbf]))
+        {
+            decoded.push_str(&String::from_utf8_lossy(&bytes[..start]));
+            decoded.push(char::REPLACEMENT_CHARACTER);
+            bytes = &bytes[start + 2..];
+            if let [0x80..=0xbf, rest @ ..] = bytes {
+                bytes = rest;
+            }
+        }
+        decoded.push_str(&String::from_utf8_lossy(bytes));
+        decoded
+    }))
 }
 
 /// Decode a pair of hex characters into a byte.
@@ -7435,7 +7580,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("&");
         let err = parse_url_encoded_tags(&input).unwrap_err();
-        assert!(matches!(err, ServerError::InvalidTag { .. }));
+        assert!(matches!(err, InlineTagError::TooMany { actual: 11 }));
     }
 
     #[test]
@@ -7456,18 +7601,71 @@ mod tests {
 
     #[test]
     fn parse_url_encoded_tags_structure_precedes_invalid_utf8() {
-        for header in ["a=%FF&a=1", "a=1&a=%FF", "a=%FF&=1", "%FF=1&%EF%BF%BD=2"] {
+        for header in [
+            "a=%FF&a=1",
+            "a=1&a=%FF",
+            "a=%FF&=1",
+            "%FF=1&%EF%BF%BD=2",
+            "%ED%A0=1&%FF=2",
+            "%FF=1&%ED%BF=2",
+            "%ED%BF%BF=1&%ED%A0=2",
+        ] {
             assert!(
-                matches!(parse_url_encoded_tags(header), Err(ServerError::InvalidTaggingHeader { value }) if value == header)
+                matches!(parse_url_encoded_tags(header), Err(InlineTagError::Header(value)) if value == header)
             );
         }
     }
 
     #[test]
+    fn parse_url_encoded_tags_reports_competing_errors_in_request_order() {
+        for (header, first) in [("z=%23&a=%23", "z"), ("a=%23&aws:k=v", "a")] {
+            assert!(matches!(
+                parse_url_encoded_tags(header),
+                Err(InlineTagError::InvalidValue { key, value }) if key == first && value == "#"
+            ));
+        }
+        assert!(matches!(
+            parse_url_encoded_tags("aws:k=v&a=%23"),
+            Err(InlineTagError::ReservedKey(key)) if key == "aws:k"
+        ));
+    }
+
+    #[test]
+    fn object_tagging_xml_self_closes_absent_and_empty_sets_only_on_readback() {
+        let empty = AwsTagSet::empty(s3_types::MAX_OBJECT_TAGS);
+        for tags in [None, Some(&empty)] {
+            assert_eq!(
+                object_tagging_xml(tags),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet/></Tagging>"
+            );
+        }
+        assert!(empty.to_xml().ends_with("<TagSet></TagSet></Tagging>"));
+    }
+
+    #[test]
+    fn object_tagging_xml_uses_supplementary_references_only_on_readback() {
+        let tags = parse_url_encoded_tags("%F0%90%90%AF=caf%C3%A9%F0%90%90%BA").unwrap();
+        let body = object_tagging_xml(Some(tags.as_aws_tag_set()));
+        assert!(body.contains("<Key>&#x1042f;</Key><Value>café&#x1043a;</Value>"));
+        assert!(tags.to_xml().contains("<Key>𐐯</Key><Value>café𐐺</Value>"));
+    }
+
+    #[test]
     fn parse_url_encoded_tags_invalid_utf8() {
-        // 0xFF is not valid in any UTF-8 sequence
-        let err = parse_url_encoded_tags("k=%FF").unwrap_err();
-        assert!(matches!(err, ServerError::InvalidTag { .. }));
+        for (input, expected) in [
+            ("%FF", "�"),
+            ("%ED%A0", "�"),
+            ("%ED%BFy", "�y"),
+            ("%ED%A0%41", "�A"),
+            ("%ED%A0%ED%BF%BF", "��"),
+            ("%ED%A0%FF", "��"),
+            ("%E0%9F", "��"),
+            ("x%ED%A0%80y", "x�y"),
+            ("%ED%9F%BF", "\u{d7ff}"),
+        ] {
+            assert_eq!(percent_decode_tag(input).unwrap(), expected, "{input}");
+        }
     }
 
     #[test]

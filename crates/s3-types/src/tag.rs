@@ -77,7 +77,7 @@ pub enum StoredTagSetParseError {
 }
 
 const STORED_TAG_SET_MAGIC: &str = "ARGMIN-TAGSET/";
-const STORED_TAG_SET_VERSION: u64 = 1;
+const STORED_TAG_SET_VERSION: u64 = 2;
 
 /// Opaque current durable representation of an AWS tag set.
 ///
@@ -105,11 +105,11 @@ impl StoredTagSet {
 
     pub fn parse_current(
         serialized: String,
-        maximum: usize,
+        scope: TagScope,
     ) -> Result<Self, StoredTagSetParseError> {
         let payload =
             parse_stored_text_frame(&serialized, STORED_TAG_SET_MAGIC, STORED_TAG_SET_VERSION)?;
-        let tags = TagSet::parse_current_xml(payload, maximum)?;
+        let tags = TagSet::parse_current_xml(payload, scope)?;
         Ok(Self { serialized, tags })
     }
 
@@ -295,6 +295,33 @@ impl TryFrom<String> for TagValue {
     }
 }
 
+/// Object keys reserve only the literal lowercase prefix. Bucket and
+/// resource tags also reject ASCII case variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagScope {
+    Object,
+    Bucket,
+}
+
+impl TagScope {
+    fn reserved(self, key: &str) -> bool {
+        match self {
+            Self::Object => key.starts_with("aws:"),
+            Self::Bucket => key
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:")),
+        }
+    }
+
+    pub fn validate(self, pairs: Vec<(String, String)>) -> Result<TagSet, TagSetValidationError> {
+        let maximum = match self {
+            Self::Object => MAX_OBJECT_TAGS,
+            Self::Bucket => MAX_BUCKET_TAGS,
+        };
+        TagSet::validate_pairs(pairs, maximum, self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tag {
     key: TagKey,
@@ -303,11 +330,12 @@ pub struct Tag {
 
 impl Tag {
     pub fn new(key: String, value: String) -> Result<Self, TagValidationError> {
-        let reserved_prefix = key
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:"));
+        Self::for_scope(key, value, TagScope::Bucket)
+    }
+
+    fn for_scope(key: String, value: String, scope: TagScope) -> Result<Self, TagValidationError> {
         let key = TagKey::new(key)?;
-        if reserved_prefix {
+        if scope.reserved(key.as_str()) {
             return Err(TagValidationError::ReservedKeyPrefix);
         }
         Ok(Self {
@@ -361,14 +389,21 @@ impl TagSet {
         pairs: Vec<(String, String)>,
         maximum: usize,
     ) -> Result<Self, TagSetValidationError> {
-        let tags =
-            pairs
-                .into_iter()
-                .map(|(key, value)| {
-                    Tag::new(key.clone(), value.clone())
-                        .map_err(|source| TagSetValidationError::Tag { key, value, source })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+        Self::validate_pairs(pairs, maximum, TagScope::Bucket)
+    }
+
+    fn validate_pairs(
+        pairs: Vec<(String, String)>,
+        maximum: usize,
+        scope: TagScope,
+    ) -> Result<Self, TagSetValidationError> {
+        let tags = pairs
+            .into_iter()
+            .map(|(key, value)| {
+                Tag::for_scope(key.clone(), value.clone(), scope)
+                    .map_err(|source| TagSetValidationError::Tag { key, value, source })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Self::new(tags, maximum)
     }
 
@@ -459,6 +494,10 @@ impl TagSet {
         xml: &str,
         maximum: usize,
     ) -> Result<Self, CanonicalTagSetParseError> {
+        Ok(Self::from_pairs(Self::canonical_pairs(xml)?, maximum)?)
+    }
+
+    fn canonical_pairs(xml: &str) -> Result<Vec<(String, String)>, CanonicalTagSetParseError> {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum State {
             Start,
@@ -571,7 +610,7 @@ impl TagSet {
             }
         }
 
-        Self::from_pairs(pairs, maximum).map_err(CanonicalTagSetParseError::from)
+        Ok(pairs)
     }
 
     /// Decode the exact current stored representation.
@@ -580,8 +619,11 @@ impl TagSet {
     /// service before being normalized through [`Self::to_xml`]. Durable and
     /// internal wire decoders must use this method so accepted request syntax
     /// cannot accidentally become an additional persisted representation.
-    pub fn parse_current_xml(xml: &str, maximum: usize) -> Result<Self, CanonicalTagSetParseError> {
-        let tags = Self::parse_canonical_xml(xml, maximum)?;
+    pub fn parse_current_xml(
+        xml: &str,
+        scope: TagScope,
+    ) -> Result<Self, CanonicalTagSetParseError> {
+        let tags = scope.validate(Self::canonical_pairs(xml)?)?;
         if tags.to_xml() != xml {
             return Err(CanonicalTagSetParseError::NonCanonical);
         }
@@ -693,13 +735,46 @@ mod tests {
     }
 
     #[test]
+    fn object_tags_preserve_prefix_case_on_disk_but_bucket_tags_remain_strict() {
+        for key in ["AWS:key", "Aws:key"] {
+            let tags = TagScope::Object
+                .validate(vec![(key.into(), "v".into())])
+                .unwrap();
+            let stored = StoredTagSet::from_tag_set(tags.clone());
+            let bytes = stored.as_storage_str().to_string();
+            assert_eq!(
+                StoredTagSet::parse_current(bytes.clone(), TagScope::Object)
+                    .unwrap()
+                    .tag_set(),
+                &tags
+            );
+            assert!(matches!(
+                StoredTagSet::parse_current(bytes, TagScope::Bucket),
+                Err(StoredTagSetParseError::Payload(
+                    CanonicalTagSetParseError::Invalid(TagSetValidationError::Tag {
+                        source: TagValidationError::ReservedKeyPrefix,
+                        ..
+                    })
+                ))
+            ));
+        }
+        assert!(matches!(
+            TagScope::Object.validate(vec![("aws:key".into(), "v".into())]),
+            Err(TagSetValidationError::Tag {
+                source: TagValidationError::ReservedKeyPrefix,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn canonical_xml_round_trips_through_validated_types() {
         let empty = TagSet::empty(MAX_OBJECT_TAGS);
         let expected_empty = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                               <Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet></TagSet></Tagging>";
         assert_eq!(empty.to_xml(), expected_empty);
         assert_eq!(
-            TagSet::parse_current_xml(expected_empty, MAX_OBJECT_TAGS).unwrap(),
+            TagSet::parse_current_xml(expected_empty, TagScope::Object).unwrap(),
             empty
         );
 
@@ -709,7 +784,42 @@ mod tests {
                         <Tag><Key>key</Key><Value>value</Value></Tag>\
                         </TagSet></Tagging>";
         assert_eq!(tags.to_xml(), expected);
-        assert_eq!(TagSet::parse_current_xml(expected, 10).unwrap(), tags);
+        assert_eq!(
+            TagSet::parse_current_xml(expected, TagScope::Object).unwrap(),
+            tags
+        );
+    }
+
+    #[test]
+    fn stored_tag_set_rejects_previous_and_future_frames_with_valid_payloads() {
+        for bytes in [
+            concat!(
+                "ARGMIN-TAGSET/1\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+                "<TagSet></TagSet></Tagging>"
+            ),
+            concat!(
+                "ARGMIN-TAGSET/1\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>",
+                "<Tag><Key>first/環境</Key><Value>plus+value</Value></Tag>",
+                "<Tag><Key>second</Key><Value>space\u{00a0}value</Value></Tag>",
+                "</TagSet></Tagging>"
+            ),
+        ] {
+            for scope in [TagScope::Object, TagScope::Bucket] {
+                for version in [1, 3] {
+                    let input = bytes.replacen("/1\n", &format!("/{version}\n"), 1);
+                    assert_eq!(
+                        StoredTagSet::parse_current(input, scope),
+                        Err(StoredTagSetParseError::Frame(
+                            StoredTextFrameParseError::UnsupportedVersion { actual: version }
+                        ))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -718,14 +828,14 @@ mod tests {
         assert_eq!(
             empty.as_storage_str(),
             concat!(
-                "ARGMIN-TAGSET/1\n",
+                "ARGMIN-TAGSET/2\n",
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
                 "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
                 "<TagSet></TagSet></Tagging>"
             )
         );
         assert_eq!(
-            StoredTagSet::parse_current(empty.as_storage_str().to_string(), MAX_OBJECT_TAGS)
+            StoredTagSet::parse_current(empty.as_storage_str().to_string(), TagScope::Object)
                 .unwrap()
                 .tag_set(),
             empty.tag_set()
@@ -743,7 +853,7 @@ mod tests {
         assert_eq!(
             stored.as_storage_str(),
             concat!(
-                "ARGMIN-TAGSET/1\n",
+                "ARGMIN-TAGSET/2\n",
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
                 "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>",
                 "<Tag><Key>first/環境</Key><Value>plus+value</Value></Tag>",
@@ -752,13 +862,13 @@ mod tests {
             )
         );
         assert_eq!(
-            StoredTagSet::parse_current(stored.as_storage_str().to_string(), MAX_BUCKET_TAGS)
+            StoredTagSet::parse_current(stored.as_storage_str().to_string(), TagScope::Bucket)
                 .unwrap()
                 .tag_set(),
             &tags
         );
         assert_eq!(
-            StoredTagSet::parse_current(stored.as_storage_str().to_string(), MAX_OBJECT_TAGS)
+            StoredTagSet::parse_current(stored.as_storage_str().to_string(), TagScope::Object)
                 .unwrap()
                 .tag_set()
                 .as_slice(),
@@ -782,7 +892,7 @@ mod tests {
                 )
                 .as_storage_str()
                 .to_string(),
-                MAX_OBJECT_TAGS,
+                TagScope::Object,
             )
             .unwrap()
             .tag_set()
@@ -790,7 +900,7 @@ mod tests {
             MAX_OBJECT_TAGS
         );
         assert!(matches!(
-            StoredTagSet::parse_current(stored.as_storage_str().to_string(), MAX_OBJECT_TAGS),
+            StoredTagSet::parse_current(stored.as_storage_str().to_string(), TagScope::Object),
             Err(StoredTagSetParseError::Payload(
                 CanonicalTagSetParseError::Invalid(TagSetValidationError::TooMany {
                     actual: MAX_BUCKET_TAGS,
@@ -799,7 +909,7 @@ mod tests {
             ))
         ));
         assert_eq!(
-            StoredTagSet::parse_current(stored.as_storage_str().to_string(), MAX_BUCKET_TAGS)
+            StoredTagSet::parse_current(stored.as_storage_str().to_string(), TagScope::Bucket)
                 .unwrap()
                 .tag_set(),
             &bucket_tags
@@ -815,8 +925,8 @@ mod tests {
             );
         assert!(matches!(
             StoredTagSet::parse_current(
-                format!("ARGMIN-TAGSET/1\n{oversized_xml}"),
-                MAX_BUCKET_TAGS,
+                format!("ARGMIN-TAGSET/2\n{oversized_xml}"),
+                TagScope::Bucket,
             ),
             Err(StoredTagSetParseError::Payload(
                 CanonicalTagSetParseError::Invalid(TagSetValidationError::TooMany {
@@ -846,15 +956,15 @@ mod tests {
                 StoredTextFrameParseError::UnknownMagic
             };
             assert_eq!(
-                StoredTagSet::parse_current(malformed.to_string(), MAX_OBJECT_TAGS),
+                StoredTagSet::parse_current(malformed.to_string(), TagScope::Object),
                 Err(StoredTagSetParseError::Frame(expected))
             );
         }
-        for version in [0, 2] {
+        for version in [0, 1, 3] {
             assert_eq!(
                 StoredTagSet::parse_current(
                     format!("ARGMIN-TAGSET/{version}\n<not-valid-xml>"),
-                    MAX_OBJECT_TAGS,
+                    TagScope::Object,
                 ),
                 Err(StoredTagSetParseError::Frame(
                     StoredTextFrameParseError::UnsupportedVersion { actual: version }
@@ -867,8 +977,8 @@ mod tests {
     fn stored_tag_set_reports_payload_errors_after_accepting_the_frame() {
         assert!(matches!(
             StoredTagSet::parse_current(
-                "ARGMIN-TAGSET/1\n<not-valid-xml>".to_string(),
-                MAX_OBJECT_TAGS,
+                "ARGMIN-TAGSET/2\n<not-valid-xml>".to_string(),
+                TagScope::Object,
             ),
             Err(StoredTagSetParseError::Payload(
                 CanonicalTagSetParseError::Malformed { .. }
@@ -876,8 +986,8 @@ mod tests {
         ));
         assert_eq!(
             StoredTagSet::parse_current(
-                "ARGMIN-TAGSET/1\n<Tagging><TagSet></TagSet></Tagging>".to_string(),
-                MAX_OBJECT_TAGS,
+                "ARGMIN-TAGSET/2\n<Tagging><TagSet></TagSet></Tagging>".to_string(),
+                TagScope::Object,
             ),
             Err(StoredTagSetParseError::Payload(
                 CanonicalTagSetParseError::NonCanonical
@@ -893,7 +1003,7 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet><Tag><Key>k&#101;y</Key><Value>value</Value></Tag></TagSet></Tagging>",
         ] {
             assert_eq!(
-                TagSet::parse_current_xml(xml, 10),
+                TagSet::parse_current_xml(xml, TagScope::Object),
                 Err(CanonicalTagSetParseError::NonCanonical)
             );
         }

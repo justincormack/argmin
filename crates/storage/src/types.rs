@@ -1185,7 +1185,7 @@ impl SerializedTagSet {
     pub(crate) fn from_current_storage(
         serialized: String,
     ) -> Result<Self, s3_types::StoredTagSetParseError> {
-        let stored = s3_types::StoredTagSet::parse_current(serialized, s3_types::MAX_OBJECT_TAGS)?;
+        let stored = s3_types::StoredTagSet::parse_current(serialized, s3_types::TagScope::Object)?;
         Ok(Self { stored })
     }
 
@@ -1200,6 +1200,13 @@ impl SerializedTagSet {
             .expect("storage tests must construct valid object tags");
         Self::from_tag_set(tags).expect("storage tests must respect the object tag count limit")
     }
+}
+
+#[cfg(test)]
+pub(crate) fn noncurrent_tag_frames() -> [String; 2] {
+    let current = SerializedTagSet::default();
+    let (_, payload) = current.as_str().split_once('\n').unwrap();
+    [1, 3].map(|version| format!("ARGMIN-TAGSET/{version}\n{payload}"))
 }
 
 impl Default for SerializedTagSet {
@@ -1252,7 +1259,7 @@ pub struct SerializedBucketTagSet {
 
 impl SerializedBucketTagSet {
     pub fn from_tag_set(tags: s3_types::TagSet) -> Result<Self, s3_types::TagSetValidationError> {
-        let tags = s3_types::TagSet::new(tags.as_slice().to_vec(), s3_types::MAX_BUCKET_TAGS)?;
+        let tags = s3_types::TagScope::Bucket.validate(tags.into_pairs())?;
         Ok(Self {
             stored: s3_types::StoredTagSet::from_tag_set(tags),
         })
@@ -1266,7 +1273,7 @@ impl SerializedBucketTagSet {
     pub(crate) fn from_current_storage(
         serialized: String,
     ) -> Result<Self, s3_types::StoredTagSetParseError> {
-        let stored = s3_types::StoredTagSet::parse_current(serialized, s3_types::MAX_BUCKET_TAGS)?;
+        let stored = s3_types::StoredTagSet::parse_current(serialized, s3_types::TagScope::Bucket)?;
         Ok(Self { stored })
     }
 
@@ -11697,6 +11704,20 @@ mod tests {
     }
 
     #[test]
+    fn object_tag_case_variants_cannot_enter_bucket_storage() {
+        let tags = s3_types::TagScope::Object
+            .validate(vec![("AWS:key".into(), "x".into())])
+            .unwrap();
+        let object = SerializedTagSet::from_tag_set(tags.clone()).unwrap();
+        assert_eq!(
+            SerializedTagSet::from_current_storage(object.as_str().to_string()).unwrap(),
+            object
+        );
+        assert!(SerializedBucketTagSet::from_tag_set(tags).is_err());
+        assert!(SerializedBucketTagSet::from_current_storage(object.as_str().to_string()).is_err());
+    }
+
+    #[test]
     fn stored_bucket_tags_accept_only_the_exact_current_validated_representation() {
         let tags = s3_types::TagSet::from_pairs(
             vec![("key".to_string(), "value".to_string())],
@@ -11705,9 +11726,11 @@ mod tests {
         .unwrap();
         let stored = SerializedBucketTagSet::from_tag_set(tags.clone()).unwrap();
         assert_eq!(stored.tag_set(), &tags);
+        let previous = "ARGMIN-TAGSET/1\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>";
+        assert!(SerializedBucketTagSet::from_current_storage(previous.to_owned()).is_err());
         assert_eq!(
             stored.as_str(),
-            "ARGMIN-TAGSET/1\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>"
+            "ARGMIN-TAGSET/2\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>"
         );
         assert_eq!(
             SerializedBucketTagSet::from_current_storage(stored.as_str().to_string()).unwrap(),

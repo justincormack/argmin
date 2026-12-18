@@ -68,6 +68,22 @@ pub enum GetEncryptionError {
     WrongKey,
 }
 
+/// Rejected tag values belong only to the HTTP response. The coordinator
+/// and the diagnostic chain retain the bounded reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PutTagError {
+    #[error("The header 'x-amz-tagging' shall be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates.")]
+    InvalidHeader,
+    #[error("The TagKey you have provided is invalid")]
+    InvalidKey,
+    #[error("Your TagKey cannot be prefixed with aws:")]
+    ReservedKey,
+    #[error("The TagValue you have provided is invalid")]
+    InvalidValue,
+    #[error("Object tags cannot be greater than 10")]
+    TooMany,
+}
+
 /// Object Lock header validation is reported after write authorization.
 /// The HTTP request retains any value that must be echoed to the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -209,6 +225,9 @@ pub enum ServerError {
 
     #[error("object retention deadline is out of range")]
     ObjectRetentionDateOutOfRange,
+
+    #[error("invalid PUT tags: {0}")]
+    PutTags(PutTagError),
 
     #[error("invalid Object Lock header: {0}")]
     WriteObjectLockHeader(WriteObjectLockError),
@@ -659,6 +678,13 @@ impl ServerError {
             Self::Execution(error) => error.diagnostic_cause_label(),
             Self::EvaluatedCondition(_) => "evaluated_condition",
             Self::InvalidVersionId { .. } => "invalid_version_id",
+            Self::PutTags(kind) => match kind {
+                PutTagError::InvalidHeader => "invalid_tagging_header",
+                PutTagError::InvalidKey => "invalid_tag_key",
+                PutTagError::ReservedKey => "reserved_tag_key",
+                PutTagError::InvalidValue => "invalid_tag_value",
+                PutTagError::TooMany => "too_many_object_tags",
+            },
             Self::Store(error) => error.diagnostic_cause_label(),
             Self::BucketWriteDrain(error) => error.diagnostic_cause_label(),
             Self::BucketSnapshotLoad(error) => error.diagnostic_cause_label(),
@@ -821,7 +847,11 @@ impl ServerError {
             | Self::InvalidRequestHostId { .. }
             | Self::WriteObjectLockRequiresChecksum
             | Self::WriteObjectLockNotConfigured => "InvalidRequest",
-            Self::BadRequest { .. } => "BadRequest",
+            Self::PutTags(PutTagError::TooMany) | Self::BadRequest { .. } => "BadRequest",
+            Self::PutTags(PutTagError::InvalidHeader) => "InvalidArgument",
+            Self::PutTags(
+                PutTagError::InvalidKey | PutTagError::InvalidValue | PutTagError::ReservedKey,
+            ) => "InvalidTag",
             Self::ObjectRetentionDateOutOfRange
             | Self::WriteObjectLockHeader(WriteObjectLockError::DurationOverflow) => {
                 "InternalError"
@@ -1011,6 +1041,7 @@ impl ServerError {
             | Self::InvalidManagedEncryptionReadHeader { .. }
             | Self::InvalidVersionId { .. }
             | Self::DuplicateChecksumHeader { .. }
+            | Self::PutTags(_)
             | Self::InvalidRedirectLocation { .. }
             | Self::UnexpectedContent
             | Self::InvalidURI { .. }

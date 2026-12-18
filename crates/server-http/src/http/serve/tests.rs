@@ -40,6 +40,7 @@ mod tests {
     include!("tests/error_contracts_checksums.rs");
     include!("tests/error_contracts_encryption.rs");
     include!("tests/error_contracts_object_lock.rs");
+    include!("tests/error_contracts_tags.rs");
     include!("tests/error_contracts_cors_worker.rs");
     include!("tests/error_contracts_head.rs");
     include!("tests/error_contracts_pressure.rs");

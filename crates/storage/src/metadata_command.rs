@@ -2473,6 +2473,16 @@ impl MetadataCommandEnvelope {
     #[cfg(test)]
     pub(crate) fn command_bytes_with_encoding_version_for_test(&self, version: u16) -> Vec<u8> {
         let mut bytes = canonical_command_bytes_with_version(self.id, &self.payload, version);
+        // The immutable command specimens before v21 carried tag-set v1.
+        // Both frame versions occupy the same number of bytes.
+        if version < 21 {
+            let tag_frame = b"ARGMIN-TAGSET/2\n";
+            for offset in 0..=bytes.len().saturating_sub(tag_frame.len()) {
+                if bytes[offset..].starts_with(tag_frame) {
+                    bytes[offset + tag_frame.len() - 2] = b'1';
+                }
+            }
+        }
         if version < 13 && matches!(self.payload, MetadataCommandPayload::CreateStreamUpload(_)) {
             bytes.truncate(bytes.len() - 20);
         }
@@ -3491,10 +3501,6 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         })
     }
 
-    fn skip_optional_str(&mut self) -> Result<(), String> {
-        self.skip_optional(Self::skip_str)
-    }
-
     fn skip_optional_bytes(&mut self) -> Result<(), String> {
         self.skip_optional(|decoder| decoder.read_bytes().map(|_| ()))
     }
@@ -3632,7 +3638,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         self.read_u8()?;
         self.read_u8()?;
         self.skip_object_layout()?;
-        self.skip_optional_str()?;
+        self.read_optional_object_tags("object tags")?;
         self.skip_optional_bytes()?;
         self.skip_optional_bytes()?;
         self.skip_object_lock_state()?;
@@ -3684,7 +3690,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         self.read_u8()?;
         self.read_u8()?;
         self.skip_object_layout()?;
-        self.skip_optional_str()?;
+        self.read_optional_object_tags("object tags")?;
         self.skip_optional_bytes()?;
         self.skip_optional_bytes()?;
         self.skip_object_lock_state()?;
@@ -4017,7 +4023,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         self.skip_str()?;
         self.read_u64()?;
         self.read_valid_u8("multipart upload state", 0..=2)?;
-        self.skip_optional_str()?;
+        self.read_optional_object_tags("multipart upload tags")?;
         self.read_bytes()?;
         self.read_bytes()?;
         self.skip_owner_identity()?;
@@ -4449,7 +4455,12 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         match self.read_u8()? {
             1 => {
                 let kind = self.read_bucket_subresource_kind()?;
-                self.skip_str()?;
+                if kind == BucketSubresourceKind::Tagging {
+                    SerializedBucketTagSet::from_current_storage(self.read_string("bucket tags")?)
+                        .map_err(|error| format!("invalid bucket tags: {error}"))?;
+                } else {
+                    self.skip_str()?;
+                }
                 self.skip_bucket_subresource_aux(kind)
             }
             2 => {
@@ -6211,7 +6222,7 @@ mod tests {
 
     fn immutable_v21_sse_s3_v5_object_command_bytes() -> Vec<Vec<u8>> {
         immutable_object_command_bytes(include_str!(
-            "metadata_command_v21_sse_s3_v5_object_corpus.hex"
+            "metadata_command_v21_sse_s3_v5_object_corpus_tagset_v2.hex"
         ))
     }
 
@@ -6502,6 +6513,52 @@ mod tests {
         for bytes in immutable_v12_sse_s3_v5_object_command_bytes() {
             assert_unsupported_applied_command(&bytes, 12);
         }
+    }
+
+    #[test]
+    fn v21_commands_reject_v1_and_future_tag_frames() {
+        let mut old = immutable_object_command_bytes(include_str!(
+            "metadata_command_v21_sse_s3_v5_object_corpus.hex"
+        ));
+        for (corpus, count) in [
+            (
+                include_str!("metadata_command_v21_terminal_transfers.hex"),
+                20,
+            ),
+            (
+                include_str!("metadata_command_v21_owner_record_branches.hex"),
+                28,
+            ),
+        ] {
+            old.extend(immutable_named_command_bytes(corpus, count).into_values());
+        }
+        let mut rejected = 0;
+        for bytes in old {
+            let marker = b"ARGMIN-TAGSET/";
+            let mut future = bytes.clone();
+            for (at, _) in bytes
+                .windows(marker.len())
+                .enumerate()
+                .filter(|(_, window)| *window == marker)
+            {
+                future[at + marker.len()] = b'3';
+            }
+            if future != bytes {
+                for command in [&bytes, &future] {
+                    let header = decode_metadata_command_log_entry_header(command).unwrap_err();
+                    let full = decode_metadata_command_envelope_for_test(command).unwrap_err();
+                    for error in [header, full] {
+                        assert!(
+                            matches!(&error, MetadataCommandFormatError::InvalidPayload(detail)
+                            if detail.contains("unsupported version")),
+                            "{error}"
+                        );
+                    }
+                }
+                rejected += 1;
+            }
+        }
+        assert_eq!(rejected, 22);
     }
 
     #[test]
@@ -7003,7 +7060,7 @@ mod tests {
 
     fn immutable_v21_terminal_transfer_bytes() -> std::collections::BTreeMap<String, Vec<u8>> {
         immutable_named_command_bytes(
-            include_str!("metadata_command_v21_terminal_transfers.hex"),
+            include_str!("metadata_command_v21_terminal_transfers_tagset_v2.hex"),
             20,
         )
     }
@@ -7314,7 +7371,7 @@ mod tests {
 
     fn immutable_v21_owner_record_branch_bytes() -> BTreeMap<String, Vec<u8>> {
         immutable_named_command_bytes(
-            include_str!("metadata_command_v21_owner_record_branches.hex"),
+            include_str!("metadata_command_v21_owner_record_branches_tagset_v2.hex"),
             28,
         )
     }
@@ -8054,6 +8111,22 @@ mod tests {
             decoded.tag_set().clone().into_pairs(),
             vec![("key".into(), "value".into())]
         );
+    }
+
+    #[test]
+    fn metadata_command_rejects_noncurrent_bucket_tags_in_both_readers() {
+        for body in crate::types::noncurrent_tag_frames() {
+            let mut encoded = Vec::new();
+            put_u8(&mut encoded, 1);
+            encode_bucket_subresource_kind(&mut encoded, BucketSubresourceKind::Tagging);
+            put_str(&mut encoded, &body);
+            encode_bucket_subresource_aux(&mut encoded, BucketSubresourceAux::None);
+            let mut header = MetadataCommandLogEntryDecoder::new(&encoded);
+            let mut full = MetadataCommandLogEntryDecoder::new(&encoded);
+            let error = header.skip_bucket_subresource_mutation().unwrap_err();
+            assert!(error.contains("unsupported version"), "{error}");
+            assert_eq!(error, full.read_bucket_subresource_mutation().unwrap_err());
+        }
     }
 
     #[test]

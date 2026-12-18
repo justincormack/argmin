@@ -4024,6 +4024,40 @@ fn test_get_bucket_tagging_response_shape() {
 }
 
 #[test]
+fn test_get_object_tagging_empty_response_shape() {
+    s3_tests::run(async {
+        let bucket = unique_bucket();
+        s3_tests::create_bucket(CTX.client(), &bucket)
+            .await
+            .unwrap();
+        let mut cases = Vec::new();
+        for (key, tagging) in [("omitted", None), ("separators", Some("&&"))] {
+            put_object_retrying_operation_aborted(
+                CTX.client(),
+                &bucket,
+                key,
+                b"data".to_vec(),
+                tagging,
+            )
+            .await;
+            let response = s3_tests::raw_object_query("GET", &bucket, key, "tagging=");
+            cases.push((key, response));
+        }
+        cleanup(&bucket, &["omitted", "separators"]).await;
+        for (key, response) in cases {
+            assert_shape(
+                key,
+                &response,
+                &shape().status(200).headers(id_headers()).body(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                     <Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet/></Tagging>",
+                ),
+            );
+        }
+    });
+}
+
+#[test]
 fn test_get_object_tagging_response_shape() {
     s3_tests::run(async {
         let client = CTX.client();
@@ -4150,5 +4184,186 @@ fn test_tagging_write_ack_shapes() {
             .await
             .unwrap();
         delete_bucket_retrying_operation_aborted(client, &bucket).await;
+    });
+}
+
+#[test]
+fn test_inline_object_tag_put_error_documents_and_precedence() {
+    s3_tests::run(async {
+        let bucket = unique_bucket();
+        s3_tests::create_bucket(CTX.client(), &bucket)
+            .await
+            .unwrap();
+        let url = format!("{}/{bucket}/key", CTX.endpoint());
+        let put = |tags: &str, extra: &[(&str, &str)]| {
+            let headers = std::iter::once(("x-amz-tagging", tags)).chain(extra.iter().copied());
+            send_signed_request("PUT", &url, b"body", headers)
+        };
+        let error = |code: &str, message: &str, detail: &str| {
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code>\
+                <Message>{message}</Message>{detail}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>")
+        };
+        let invalid = |escaped: &str| {
+            error("InvalidArgument",
+            "The header 'x-amz-tagging' shall be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates.",
+            &format!("<ArgumentName>x-amz-tagging</ArgumentName><ArgumentValue>{escaped}</ArgumentValue>"))
+        };
+        let value = |escaped: &str| {
+            error(
+                "InvalidTag",
+                "The TagValue you have provided is invalid",
+                &format!("<TagKey>a</TagKey><TagValue>{escaped}</TagValue>"),
+            )
+        };
+        let count = "a&b&c&d&e&f&g&h&i&j&k";
+        let mut cases = Vec::new();
+        for (raw, escaped) in [
+            ("%ED%A0=1&%FF=2", "%ED%A0=1&amp;%FF=2"),
+            ("a=b=c", "a=b=c"),
+            ("a==b", "a==b"),
+            ("a=%", "a=%"),
+            ("a+b=c&a%20b=d", "a+b=c&amp;a%20b=d"),
+            ("aws:key=x&=y", "aws:key=x&amp;=y"),
+            ("a=%23&a=\"", "a=%23&amp;a=\""),
+        ] {
+            cases.push((raw, put(raw, &[]), invalid(escaped)));
+        }
+        for (raw, escaped) in [
+            ("a=%00x", "&#0;x"),
+            ("a=%01", "&#1;"),
+            ("a=%26%3C%22", "&amp;&lt;\""),
+            ("a=x%ED%A0%80y", "x�y"),
+            ("a=%ED%A0", "�"),
+            ("a=%ED%BFy", "�y"),
+            ("a=%ED%A0%FF", "��"),
+            ("a=%F0%90%90%A8%23", "𐐨#"),
+        ] {
+            cases.push((raw, put(raw, &[]), value(escaped)));
+        }
+        cases.push((
+            "invalid key",
+            put("aws:k%23=v", &[]),
+            error(
+                "InvalidTag",
+                "The TagKey you have provided is invalid",
+                "<TagKey>aws:k#</TagKey>",
+            ),
+        ));
+        cases.push((
+            "reserved key",
+            put("aws%3Akey=%23", &[]),
+            error(
+                "InvalidTag",
+                "Your TagKey cannot be prefixed with aws:",
+                "<TagKey>aws:key</TagKey>",
+            ),
+        ));
+        cases.push((
+            "invalid value before count",
+            put("a=%23&b&c&d&e&f&g&h&i&j&k", &[]),
+            value("#"),
+        ));
+        cases.push((
+            "count",
+            put(count, &[]),
+            error("BadRequest", "Object tags cannot be greater than 10", ""),
+        ));
+        for extra in [
+            ("x-amz-acl", "bad"),
+            ("x-amz-server-side-encryption", "bad"),
+            ("x-amz-grant-read", "invalid"),
+            ("x-amz-object-lock-mode", "GOVERNANCE"),
+            ("x-amz-tagging", "b=1"),
+        ] {
+            cases.push((extra.0, put("a=%23", &[extra]), value("#")));
+        }
+        let metadata = "x".repeat(2050);
+        for tags in ["a=%23", "a=1&a=2", count] {
+            cases.push(("redirect", put(tags, &[("x-amz-website-redirect-location","bad")]),
+                error("InvalidRedirectLocation", "The website redirect location must have a prefix of 'http://' or 'https://' or '/'.", "")));
+            cases.push((
+                "metadata",
+                put(tags, &[("x-amz-meta-x", &metadata)]),
+                error(
+                    "MetadataTooLarge",
+                    "Your metadata headers exceed the maximum allowed metadata size",
+                    "<MaxSizeAllowed>2048</MaxSizeAllowed><Size>2051</Size>",
+                ),
+            ));
+        }
+        cases.push((
+            "checksum",
+            put("a=%23", &[("content-md5", "bad")]),
+            error(
+                "InvalidDigest",
+                "The Content-MD5 you specified was invalid.",
+                "<Content-MD5>bad</Content-MD5>",
+            ),
+        ));
+        let head = s3_tests::raw_object("HEAD", &bucket, "key");
+        cleanup(&bucket, &["key"]).await;
+        for (label, response, expected) in cases {
+            assert_shape(
+                label,
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(expected),
+            );
+        }
+        assert_eq!(head.status, 404);
+    });
+}
+
+#[test]
+fn test_inline_object_tag_decoding_and_prefix_readback() {
+    s3_tests::run(async {
+        let bucket = unique_bucket();
+        s3_tests::create_bucket(CTX.client(), &bucket)
+            .await
+            .unwrap();
+        let url = format!("{}/{bucket}/key", CTX.endpoint());
+        let mut cases = Vec::new();
+        for (input, key, value) in [
+            ("AWS:key=x", "AWS:key", "x"),
+            ("%F0%90%90%AF=%F0%90%90%BA", "&#x1042f;", "&#x1043a;"),
+            ("Aws%3Akey=x", "Aws:key", "x"),
+            ("a=b==", "a", "b"),
+            ("a==", "a", ""),
+            ("a%3Db=%3D", "a=b", "="),
+            ("&a+b=a+b&&", "a b", "a b"),
+        ] {
+            let put = send_signed_request(
+                "PUT",
+                &url,
+                b"data",
+                [("x-amz-tagging", input), ("x-amz-tagging", "bad=%23")],
+            );
+            let get = s3_tests::raw_object_query("GET", &bucket, "key", "tagging=");
+            cases.push((put, get, key, value));
+        }
+        let body = single_tagging_body("AWS:reserved", "v");
+        let update = send_signed_request(
+            "PUT",
+            &format!("{url}?tagging="),
+            body.as_bytes(),
+            [content_md5_header(body.as_bytes())],
+        );
+        let read = s3_tests::raw_object_query("GET", &bucket, "key", "tagging=");
+        cases.push((update, read, "AWS:reserved", "v"));
+        cleanup(&bucket, &["key"]).await;
+        for (put, get, key, value) in cases {
+            assert_eq!(put.status, 200, "{key}: {}", put.body);
+            assert_eq!(get.status, 200, "{key}: {}", get.body);
+            assert_eq!(
+                get.body,
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                <Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet><Tag>\
+                <Key>{key}</Key><Value>{value}</Value></Tag></TagSet></Tagging>"
+                )
+            );
+        }
     });
 }

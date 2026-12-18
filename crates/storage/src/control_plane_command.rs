@@ -2797,7 +2797,9 @@ mod tests {
         current_v14[17] = 14;
         let mut current_v15 = current_v14;
         current_v15[17] = 15;
-        assert_eq!(bytes, current_v15);
+        let mut current_v16 = current_v15;
+        current_v16[17] = 16;
+        assert_eq!(bytes, current_v16);
         for retired in [
             &historical_v8,
             &historical_v9,
@@ -2806,6 +2808,7 @@ mod tests {
             &historical_v12,
             &current_v13,
             &current_v14,
+            &current_v15,
         ] {
             assert!(read_pg_metadata_proof(&mut PayloadReader::new(retired)).is_err());
         }
@@ -3543,13 +3546,23 @@ mod tests {
                 ]
             )
         );
-        assert_eq!(
+        assert_ne!(
             (aggregate.len(), digest),
             (
                 2_799,
                 [
                     35, 246, 161, 139, 241, 150, 73, 206, 13, 65, 12, 111, 145, 212, 252, 245, 181,
                     38, 146, 52, 68, 190, 151, 61, 52, 228, 3, 231, 229, 249, 70, 27
+                ]
+            )
+        );
+        assert_eq!(
+            (aggregate.len(), digest),
+            (
+                2_799,
+                [
+                    232, 187, 212, 146, 146, 20, 197, 68, 5, 163, 212, 153, 149, 25, 130, 76, 114,
+                    148, 137, 120, 253, 40, 144, 152, 110, 70, 75, 251, 142, 140, 3, 95
                 ]
             )
         );

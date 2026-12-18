@@ -50,14 +50,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         E::InvalidRedirectLocation {
             reason: String::new(),
         },
-        E::InvalidTag {
-            reason: String::new(),
-            tag_key: None,
-            tag_value: None,
-        },
-        E::InvalidTaggingHeader {
-            value: String::new(),
-        },
         E::MetadataTooLargeDetailed {
             size: 1,
             max_size_allowed: 0,
@@ -140,6 +132,19 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
     ];
     let excluded_raw_errors = [
         // The raw mapper cannot mint typed PUT or GET validation outcomes.
+        E::InvalidTag {
+            reason: String::new(),
+            tag_key: None,
+            tag_value: None,
+        },
+        E::InvalidTaggingHeader {
+            value: String::new(),
+        },
+        E::PutTags(server_core::error::PutTagError::InvalidHeader),
+        E::PutTags(server_core::error::PutTagError::InvalidKey),
+        E::PutTags(server_core::error::PutTagError::ReservedKey),
+        E::PutTags(server_core::error::PutTagError::InvalidValue),
+        E::PutTags(server_core::error::PutTagError::TooMany),
         E::HeaderNotImplemented {
             header: String::new(),
         },

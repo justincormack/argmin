@@ -377,11 +377,8 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
              our published schema"
                 .to_string()
         }
-        ServerError::InvalidTaggingHeader { .. } => {
-            "The header 'x-amz-tagging' shall be encoded as UTF-8 then URLEncoded \
-             URL query parameters without tag name duplicates."
-                .to_string()
-        }
+        ServerError::PutTags(error) => error.to_string(),
+        ServerError::InvalidTaggingHeader { .. } => server_core::error::PutTagError::InvalidHeader.to_string(),
         ServerError::DeleteObjectsKeyTooLong { .. } => "Your key is too long".to_string(),
         ServerError::MalformedXMLNoDecl { .. } => {
             "The XML you provided was not well-formed or did not validate against \
@@ -895,6 +892,43 @@ impl S3Response {
         )).with_error_diagnostic(source)
     }
 
+    pub(super) fn put_tags_error(rejection: &super::contracts::TagRejection) -> Self {
+        use xml::InlineTagError as E;
+
+        let ids = rejection.ids();
+        let message = rejection.error().cause().to_string();
+        let body = match rejection.error() {
+            E::Header(value) => xml::text_argument_error_xml(
+                &message,
+                "x-amz-tagging",
+                Some(value),
+                ids.request_id(),
+                ids.host_id(),
+                true,
+            ),
+            E::InvalidKey(key) | E::ReservedKey(key) => xml::invalid_tag_error_xml(
+                &message,
+                Some(key),
+                None,
+                ids.request_id(),
+                ids.host_id(),
+            ),
+            E::InvalidValue { key, value } => xml::invalid_tag_error_xml(
+                &message,
+                Some(key),
+                Some(value),
+                ids.request_id(),
+                ids.host_id(),
+            ),
+            E::TooMany { .. } => {
+                xml::error_xml_with_host_id("BadRequest", &message, ids.request_id(), ids.host_id())
+            }
+        };
+        Self::new(400)
+            .chunked_xml_body(body)
+            .with_error_diagnostic(rejection.source())
+    }
+
     pub(super) fn put_validation_error(rejection: &super::contracts::PutRejection) -> Self {
         use super::conditional::WriteConditionError;
         use super::contracts::PutValidationError as E;
@@ -976,7 +1010,7 @@ impl S3Response {
     ) -> Self {
         let request_id = xml::xml_escape(ids.request_id());
         let host_id = xml::xml_escape(ids.host_id());
-        let value = xml::escape_version_argument(value);
+        let value = xml::escape_error_text(value);
         Self::new(400).chunked_xml_body(format!(
             "{prefix}<Error><Code>InvalidArgument</Code><Message>{INVALID_VERSION_MESSAGE}</Message>\
              <ArgumentName>{name}</ArgumentName><ArgumentValue>{value}</ArgumentValue>\
@@ -2863,8 +2897,8 @@ impl S3Response {
 
     /// Build a response for `GetObjectTagging` (200 OK, XML body).
     #[must_use]
-    pub fn get_object_tagging(xml: &str) -> Self {
-        Self::new(200).chunked_xml_body_no_content_type(xml.to_string())
+    pub fn get_object_tagging(tags: Option<&s3_types::TagSet>) -> Self {
+        Self::new(200).chunked_xml_body_no_content_type(xml::object_tagging_xml(tags))
     }
 
     /// Build a response for `DeleteObjectTagging` (204 No Content).

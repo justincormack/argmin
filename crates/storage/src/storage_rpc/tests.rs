@@ -227,6 +227,32 @@ mod tests {
     };
 
     #[test]
+    fn storage_rpc_rejects_noncurrent_object_and_bucket_tags() {
+        for body in crate::types::noncurrent_tag_frames() {
+            let mut encoded = Vec::new();
+            put_optional_string(&mut encoded, Some(&body));
+            assert!(matches!(
+                StorageRpcDecoder::new(&encoded).read_optional_serialized_tag_set(),
+                Err(StorageRpcPayloadError::InvalidObjectMetadataRequest(
+                    "invalid canonical object tags"
+                ))
+            ));
+
+            encoded.clear();
+            put_u8(&mut encoded, 1);
+            put_bucket_subresource_kind(&mut encoded, BucketSubresourceKind::Tagging);
+            put_string(&mut encoded, &body);
+            put_bucket_subresource_aux(&mut encoded, BucketSubresourceAux::None);
+            assert!(matches!(
+                StorageRpcDecoder::new(&encoded).read_bucket_subresource_mutation(),
+                Err(StorageRpcPayloadError::InvalidBucketMetadataRequest(
+                    "invalid bucket tags"
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn storage_rpc_object_tags_require_current_canonical_xml() {
         let noncanonical =
             "<Tagging><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>";
@@ -2410,7 +2436,7 @@ mod tests {
         assert_eq!(decoded.commands[0].post_state_digest, 1234);
 
         for offset in [16, 29, 38] {
-            for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 16] {
+            for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
                 let mut unsupported = bytes.clone();
                 unsupported[offset] = version;
                 assert_eq!(
@@ -2440,7 +2466,7 @@ mod tests {
 
         assert_eq!(decoded, request);
 
-        for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 16] {
+        for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
             let mut unsupported = bytes.clone();
             unsupported[16] = version;
             assert_eq!(
@@ -2474,14 +2500,16 @@ mod tests {
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v11).is_err());
         let historical_v14 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e160000000000000ed204000000000000");
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v14).is_err());
-        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e160000000000000fd204000000000000");
+        let historical_v15 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e160000000000000fd204000000000000");
+        assert!(decode_metadata_command_transfer_matching_state_request(&historical_v15).is_err());
+        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e1600000000000010d204000000000000");
         let decoded = decode_metadata_command_transfer_matching_state_request(&bytes).unwrap();
 
         assert_eq!(decoded, request);
 
         for (offset, versions, carrier) in [
             (24, &[2][..], "log-hash"),
-            (33, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 16][..], "state-digest"),
+            (33, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();
@@ -2564,7 +2592,8 @@ mod tests {
              24, 54, 166, 54, 63, 63, 155, 159, 183, 44, 6, 216, 174, 72, 22, 153],
         ));
         assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (12369983211374840501, 7415, [74, 106, 159, 134, 47, 206, 1, 48, 102, 22, 1, 164, 178, 133, 254, 189, 246, 115, 16, 33, 156, 104, 86, 204, 4, 135, 92, 148, 168, 152, 108, 144]));
-        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (17824323883232756513, 7421, [164, 43, 84, 51, 136, 12, 162, 109, 42, 205, 156, 181, 239, 204, 12, 167, 70, 75, 100, 110, 234, 98, 23, 23, 181, 92, 54, 251, 154, 238, 115, 120]));
+        assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (17824323883232756513, 7421, [164, 43, 84, 51, 136, 12, 162, 109, 42, 205, 156, 181, 239, 204, 12, 167, 70, 75, 100, 110, 234, 98, 23, 23, 181, 92, 54, 251, 154, 238, 115, 120]));
+        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (16612398324551349932, 7421, [45, 252, 136, 184, 229, 24, 212, 118, 18, 206, 75, 98, 194, 174, 38, 2, 229, 71, 83, 139, 255, 176, 192, 38, 178, 65, 255, 139, 250, 173, 85, 101]));
         let decoded = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
 
         assert_eq!(decoded, request.checkpoint);
@@ -2589,7 +2618,7 @@ mod tests {
         }
         for (offset, versions, carrier) in [
             (30, &[2][..], "log-hash"),
-            (39, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 16][..], "state-digest"),
+            (39, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported_bytes = bytes.clone();
@@ -3141,7 +3170,7 @@ mod tests {
 
         for (offset, versions, carrier) in [
             (16, &[2][..], "log-hash"),
-            (25, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 16][..], "state-digest"),
+            (25, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();

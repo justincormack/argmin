@@ -2409,7 +2409,8 @@ impl HttpFrontend {
                     .is_some_and(|d| d.eq_ignore_ascii_case("REPLACE"))
                 {
                     if let Some(tagging_header) = req.header("x-amz-tagging") {
-                        let tags = xml::parse_url_encoded_tags(tagging_header)?;
+                        let tags = xml::parse_url_encoded_tags(tagging_header)
+                            .map_err(xml::InlineTagError::into_legacy)?;
                         if tags.is_empty() {
                             None
                         } else {
@@ -2939,7 +2940,7 @@ impl HttpFrontend {
             LegacyOperation::PutObjectTagging { bucket, key } => {
                 validate_request_checksum_headers(req, true, true)?;
                 let vid = parse_version_id(req)?;
-                let tags = xml::TagSet::parse_tagging_xml(&req.body, s3_types::MAX_OBJECT_TAGS)?;
+                let tags = xml::TagSet::parse_object_tagging_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.put_object_tags_on_admitted_route(
                     storage_route_admission,
@@ -2959,17 +2960,11 @@ impl HttpFrontend {
             LegacyOperation::GetObjectTagging { bucket, key } => {
                 let vid = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
-                if let Some(mut tags) = self.coordinator.get_object_tags_on_admitted_route(
+                let tags = self.coordinator.get_object_tags_on_admitted_route(
                     storage_route_admission,
                     &object_version_request(&bucket, &key, vid, requester, expected_bucket_owner)?,
-                )? {
-                    tags.reverse();
-                    Ok(S3Response::get_object_tagging(&tags.to_xml()))
-                } else {
-                    // S3 returns empty TagSet (not 404) for objects with no tags
-                    let empty = xml::TagSet::empty(s3_types::MAX_OBJECT_TAGS).to_xml();
-                    Ok(S3Response::get_object_tagging(&empty))
-                }
+                )?;
+                Ok(S3Response::get_object_tagging(tags.as_ref()))
             }
             LegacyOperation::DeleteObjectTagging { bucket, key } => {
                 let vid = parse_version_id(req)?;
@@ -3316,7 +3311,8 @@ impl HttpFrontend {
                     None => None,
                 };
                 let inline_tags = if let Some(tagging_header) = req.header("x-amz-tagging") {
-                    let tags = xml::parse_url_encoded_tags(tagging_header)?;
+                    let tags = xml::parse_url_encoded_tags(tagging_header)
+                        .map_err(xml::InlineTagError::into_legacy)?;
                     if tags.is_empty() {
                         None
                     } else {
@@ -4176,10 +4172,7 @@ impl HttpFrontend {
             .collect();
         let (metadata_blob, system_metadata) = parse_request_metadata(hp_refs.iter().copied())?;
         let tags = if let Some(tagging_field) = field("tagging") {
-            let tags = xml::TagSet::parse_tagging_xml(
-                tagging_field.as_bytes(),
-                s3_types::MAX_OBJECT_TAGS,
-            )?;
+            let tags = xml::TagSet::parse_object_tagging_xml(tagging_field.as_bytes())?;
             if tags.is_empty() {
                 None
             } else {

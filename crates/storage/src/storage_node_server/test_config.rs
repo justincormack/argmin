@@ -672,8 +672,11 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
         let current_state_v15 = current_state_v14
             .replace("101 1 202 14 303", "101 1 202 15 303")
             .replace("404 1 505 14 606", "404 1 505 15 606");
-        assert_eq!(encode_control_plane_runtime_config(&config), current_state_v15);
-        for retired in [historical_state_v8, &historical_state_v9, &historical_state_v10, &historical_state_v11, &current_state_v12, &current_state_v13, &current_state_v14] {
+        let current_state_v16 = current_state_v15
+            .replace("101 1 202 15 303", "101 1 202 16 303")
+            .replace("404 1 505 15 606", "404 1 505 16 606");
+        assert_eq!(encode_control_plane_runtime_config(&config), current_state_v16);
+        for retired in [historical_state_v8, &historical_state_v9, &historical_state_v10, &historical_state_v11, &current_state_v12, &current_state_v13, &current_state_v14, &current_state_v15] {
             assert!(decode_control_plane_runtime_config(
                 &config.data_dir.join("historical-runtime-config"),
                 config.data_dir.clone(),
@@ -734,16 +737,16 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
                 crate::control_plane::PgMetadataProof::current(9, 10, 11),
             ));
         let current = encode_control_plane_runtime_config(&config);
-        assert!(current.contains("0 1 1 7 - 7 9 1 10 15 11 1 7\n"));
+        assert!(current.contains("0 1 1 7 - 7 9 1 10 16 11 1 7\n"));
         let path = tmp.path().join("runtime-config");
 
         for (unsupported, expected) in [
             (
-                current.replacen(" 9 1 10 15 11 ", " 9 2 10 15 11 ", 1),
+                current.replacen(" 9 1 10 16 11 ", " 9 2 10 16 11 ", 1),
                 "unsupported metadata-command log-hash encoding version 2",
             ),
             (
-                current.replacen(" 9 1 10 15 11 ", " 9 1 10 7 11 ", 1),
+                current.replacen(" 9 1 10 16 11 ", " 9 1 10 7 11 ", 1),
                 "unsupported canonical-state digest encoding version 7",
             ),
         ] {
@@ -759,7 +762,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             ));
         }
 
-        let incomplete = current.replacen(" 9 1 10 15 11 ", " 9 - 10 15 11 ", 1);
+        let incomplete = current.replacen(" 9 1 10 16 11 ", " 9 - 10 16 11 ", 1);
         assert_ne!(incomplete, current);
         let error = decode_control_plane_runtime_config(
             &path,

@@ -20,7 +20,7 @@ mod execution;
 mod mapped;
 mod put;
 pub use put::{BufferedPutRequest, StreamingPutRequest};
-pub(super) use put::{PutRejection, PutValidationError};
+pub(super) use put::{PutRejection, PutValidationError, TagRejection};
 #[cfg(test)]
 #[path = "tests/permissions.rs"]
 mod permission_tests;
@@ -142,6 +142,7 @@ pub(super) struct Failure(FailureKind);
 enum FailureKind {
     Shared(Authority, Arc<ServerError>),
     Put(PutRejection),
+    PutTags(TagRejection),
     PutEncryption(put::PutEncryptionFailure),
     Checksum(ChecksumRejection),
 }
@@ -350,8 +351,6 @@ impl Contract {
                 stage == Stage::Validation
             }
             E::InvalidRedirectLocation { .. }
-            | E::InvalidTag { .. }
-            | E::InvalidTaggingHeader { .. }
             | E::MetadataTooLargeDetailed { .. }
             | E::RequestHeaderSectionTooLarge => {
                 stage == Stage::Validation && matches!(self.profile, Profile::Put { .. })
@@ -407,6 +406,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(_, error) => error,
             FailureKind::Put(rejection) => rejection.source(),
+            FailureKind::PutTags(rejection) => rejection.source(),
             FailureKind::PutEncryption(rejection) => rejection.source(),
             FailureKind::Checksum(rejection) => rejection.source(),
         }
@@ -417,6 +417,7 @@ impl Failure {
         let source = match self.0 {
             FailureKind::Shared(_, source) => source,
             FailureKind::Put(rejection) => rejection.into_source(),
+            FailureKind::PutTags(rejection) => Arc::clone(rejection.source()),
             FailureKind::PutEncryption(rejection) => Arc::clone(rejection.source()),
             FailureKind::Checksum(rejection) => rejection.into_source(),
         };
@@ -427,6 +428,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(authority, error) => mapped::render(authority, Arc::clone(error)),
             FailureKind::Put(rejection) => mapped::put_validation_failed(rejection),
+            FailureKind::PutTags(rejection) => mapped::put_tags_failed(rejection),
             FailureKind::PutEncryption(rejection) => mapped::put_encryption_failed(rejection),
             FailureKind::Checksum(rejection) => mapped::put_checksum_failed(rejection),
         }

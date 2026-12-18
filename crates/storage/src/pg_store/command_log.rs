@@ -226,6 +226,10 @@ pub enum MetadataCommandCheckpointValidationError {
     InvalidBucketTagRow {
         row_index: usize,
     },
+    InvalidObjectTagRow {
+        table_name: String,
+        row_index: usize,
+    },
     InvalidAclGrantsRow {
         table_name: String,
         row_index: usize,
@@ -438,6 +442,27 @@ impl MetadataCommandCheckpoint {
         values: &[MetadataCheckpointValue],
     ) -> Result<(), MetadataCommandCheckpointValidationError> {
         Self::verify_bucket_tag_row(table, row_index, values)?;
+        // Both object and multipart rows have nullable object tags. Reject a
+        // bad nested frame before a checkpoint can install unreadable rows.
+        if let Some(index) = columns.iter().position(|column| *column == "tags") {
+            let valid = match values.get(index) {
+                Some(MetadataCheckpointValue::Null) => true,
+                Some(MetadataCheckpointValue::Text(bytes)) => {
+                    std::str::from_utf8(bytes).is_ok_and(|raw| {
+                        SerializedTagSet::from_current_storage(raw.to_owned()).is_ok()
+                    })
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(
+                    MetadataCommandCheckpointValidationError::InvalidObjectTagRow {
+                        table_name: table.name.to_owned(),
+                        row_index,
+                    },
+                );
+            }
+        }
         Self::verify_acl_grants_row(table, columns, row_index, values)?;
         Self::verify_object_encryption_row(table, columns, row_index, values)?;
         if table.name == "stream_uploads" {
@@ -8059,7 +8084,7 @@ mod canonical_format_baseline_tests {
         }
     }
 
-    fn frozen_checkpoint_v13() -> Vec<u8> {
+    fn frozen_checkpoint_v13_canonical_v15() -> Vec<u8> {
         let bytes = crate::tests::frozen_hex_fixture(include_str!(
             "testdata/checkpoint_v13_canonical_v15_pg_v20_sse_s3_v5.hex"
         ));
@@ -8075,15 +8100,47 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
+    fn checkpoint_v13_rejects_previous_canonical_state() {
+        let reclaim = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v13_reclaim_rows.hex"
+        ));
+        for bytes in [frozen_checkpoint_v13_canonical_v15(), reclaim] {
+            assert!(matches!(
+                decode_metadata_command_checkpoint_payload(&bytes),
+                Err(
+                    crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataProofCarrier(
+                        "state-digest"
+                    )
+                )
+            ));
+        }
+    }
+
+    fn frozen_checkpoint_v13() -> Vec<u8> {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v13_canonical_v16_pg_v21_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 8458);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                239, 133, 218, 230, 244, 17, 116, 225, 218, 224, 86, 245, 116, 107, 243, 236, 126,
+                134, 248, 69, 194, 213, 110, 245, 139, 132, 8, 53, 242, 243, 237, 206
+            ]
+        );
+        bytes
+    }
+
+    #[test]
     fn checkpoint_v13_reclaim_rows_match_frozen_bytes() {
-        let frozen_text = include_str!("testdata/checkpoint_v13_reclaim_rows.hex");
+        let frozen_text = include_str!("testdata/checkpoint_v13_canonical_v16_reclaim_rows.hex");
         let fixture_sha256 = checksum::sha256::digest(frozen_text.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
             fixture_sha256,
-            "2a3e56460cf6f0173c9b212b2c2166aff71206d4fcc89d0a5380c5151f83da05"
+            "20c8ee57c625640a2f4817682a510daf33110aa5f0436f5a8efc2bf7f4cdc390"
         );
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8439,11 +8496,12 @@ mod canonical_format_baseline_tests {
             )
         );
         assert_ne!(state_digest, 17117687978001285248);
-        assert_eq!(state_digest, 12327551446750222489);
+        assert_ne!(state_digest, 12327551446750222489);
+        assert_eq!(state_digest, 12225275997429639583);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v15_checkpoint_v13_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v16_checkpoint_v13_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8519,7 +8577,7 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 15);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 16);
         assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 13);
 
         let tmp = test_util::tempdir();
@@ -8527,6 +8585,12 @@ mod canonical_format_baseline_tests {
         let upload_id = UploadId::new("c".repeat(UPLOAD_ID_LEN)).unwrap();
         let owner = OwnerIdentity::from_principal("owner");
         let encryption = crate::tests::metadata_only_test_encryption();
+        let tags = SerializedTagSet::from_tag_set(
+            s3_types::TagScope::Object
+                .validate(vec![("AWS:key".into(), "x".into())])
+                .unwrap(),
+        )
+        .unwrap();
         let encryption_type = encryption.encryption_type() as u8;
         let encryption_state = encryption.encode_state().unwrap();
         store
@@ -8539,14 +8603,15 @@ mod canonical_format_baseline_tests {
                   encryption_type, encryption_state, acl_grants, public_read, \
                   object_generation_id, object_lock_retention_mode, object_lock_retain_until_ms, \
                   object_lock_legal_hold) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, \
-                         ?14, ?15, ?16, ?17, ?18, NULL, NULL, ?19)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+                         ?15, ?16, ?17, ?18, ?19, NULL, NULL, ?20)",
                 params![
                     upload_id.as_str(),
                     "checksum-bucket",
                     "object",
                     101_i64,
                     UploadState::InProgress as u8,
+                    tags.as_str(),
                     b"meta".as_slice(),
                     b"system".as_slice(),
                     owner.principal.as_str(),
@@ -8641,12 +8706,12 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                7744738042439575318,
-                7121611103377077384,
-                8270,
+                3059234470909156258,
+                3656281812399272409,
+                8458,
                 [
-                    60, 217, 105, 251, 217, 49, 234, 101, 80, 169, 123, 79, 233, 91, 64, 120, 51,
-                    123, 233, 255, 233, 14, 116, 237, 44, 10, 110, 146, 68, 178, 240, 141
+                    239, 133, 218, 230, 244, 17, 116, 225, 218, 224, 86, 245, 116, 107, 243, 236,
+                    126, 134, 248, 69, 194, 213, 110, 245, 139, 132, 8, 53, 242, 243, 237, 206
                 ],
             )
         );

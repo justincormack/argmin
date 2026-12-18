@@ -98,7 +98,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v20_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v21_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -106,7 +106,7 @@ fn current_pg_schema_v20_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        20
+        21
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -6055,6 +6055,52 @@ fn checkpoint_with_every_object_encryption_carrier() -> MetadataCommandCheckpoin
 }
 
 #[test]
+fn metadata_checkpoint_rejects_noncurrent_object_tags_before_install() {
+    let base = checkpoint_with_every_object_encryption_carrier();
+    for table in ["objects", "multipart_uploads"] {
+        for frame in crate::types::noncurrent_tag_frames() {
+            let mut checkpoint = base.clone();
+            let block = checkpoint
+                .table_blocks
+                .iter_mut()
+                .find(|block| block.table_name == table)
+                .unwrap();
+            let tags = block
+                .columns
+                .iter()
+                .position(|column| column == "tags")
+                .unwrap();
+            block.rows[0].values[tags] = MetadataCheckpointValue::Text(frame.into_bytes());
+            PgStore::test_reseal_metadata_command_checkpoint(&mut checkpoint);
+            assert_eq!(
+                checkpoint.verify(),
+                Err(
+                    MetadataCommandCheckpointValidationError::InvalidObjectTagRow {
+                        table_name: table.into(),
+                        row_index: 0,
+                    }
+                )
+            );
+            let tmp = test_util::tempdir();
+            let store = PgStore::open(tmp.path(), 1).unwrap();
+            let before = store.metadata_command_replica_state().unwrap();
+            assert!(matches!(
+                store.install_metadata_transfer_checkpoint_base(
+                    2,
+                    ClusterEpoch::new(19).unwrap(),
+                    &checkpoint
+                ),
+                Err(StoreError::MetadataCheckpointInvalid { .. })
+            ));
+            assert_eq!(store.metadata_command_replica_state().unwrap(), before);
+            assert!(store
+                .metadata_command_replica_state_can_initialize()
+                .unwrap());
+        }
+    }
+}
+
+#[test]
 fn metadata_checkpoint_rejects_malformed_payload_profiles_in_every_carrier_without_mutation() {
     let base = checkpoint_with_every_object_encryption_carrier();
 
@@ -6376,7 +6422,7 @@ fn metadata_command_replica_state_rejects_unsupported_carrier_encodings() {
             "state_digest_encoding_version",
             "state-digest",
             &[
-                6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 16_u8,
+                6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 15_u8, 17_u8,
             ][..],
         ),
     ] {
@@ -6421,61 +6467,63 @@ fn install_metadata_transfer_checkpoint_base_rejects_resealed_noncanonical_bucke
     create_probe_bucket_direct(&source, &bucket);
     put_probe_bucket_tags_direct(&source, &bucket);
     source.refresh_metadata_command_state_digest().unwrap();
-    let mut checkpoint = source
+    let base = source
         .metadata_command_checkpoint(0, ClusterEpoch::INITIAL)
         .unwrap();
 
-    let tag_row = checkpoint
-        .table_blocks
-        .iter_mut()
-        .find(|block| block.table_name == "bucket_subresources")
-        .and_then(|block| {
-            block.rows.iter_mut().find(|row| {
-                matches!(
-                    row.values.get(1),
-                    Some(MetadataCheckpointValue::Integer(kind))
-                        if *kind == BucketSubresourceKind::Tagging as u8 as i64
-                )
+    let unframed =
+        "<Tagging><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>";
+    for body in std::iter::once(unframed.to_owned()).chain(crate::types::noncurrent_tag_frames()) {
+        let mut checkpoint = base.clone();
+        let tag_row = checkpoint
+            .table_blocks
+            .iter_mut()
+            .find(|block| block.table_name == "bucket_subresources")
+            .and_then(|block| {
+                block.rows.iter_mut().find(|row| {
+                    matches!(
+                        row.values.get(1),
+                        Some(MetadataCheckpointValue::Integer(kind))
+                            if *kind == BucketSubresourceKind::Tagging as u8 as i64
+                    )
+                })
             })
-        })
-        .expect("checkpoint must contain the bucket-tag row");
-    tag_row.values[2] = MetadataCheckpointValue::Text(
-        b"<Tagging><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>"
-            .to_vec(),
-    );
-    PgStore::test_reseal_metadata_command_checkpoint(&mut checkpoint);
-    assert_eq!(
-        checkpoint.verify(),
-        Err(MetadataCommandCheckpointValidationError::InvalidBucketTagRow { row_index: 0 })
-    );
+            .expect("checkpoint must contain the bucket-tag row");
+        tag_row.values[2] = MetadataCheckpointValue::Text(body.into_bytes());
+        PgStore::test_reseal_metadata_command_checkpoint(&mut checkpoint);
+        assert_eq!(
+            checkpoint.verify(),
+            Err(MetadataCommandCheckpointValidationError::InvalidBucketTagRow { row_index: 0 })
+        );
 
-    let destination_tmp = test_util::tempdir();
-    let destination = PgStore::open(destination_tmp.path(), 1).unwrap();
-    let before = destination.metadata_command_replica_state().unwrap();
-    let destination_epoch = ClusterEpoch::new(31).unwrap();
-    let err = destination
-        .install_metadata_transfer_checkpoint_base(2, destination_epoch, &checkpoint)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        StoreError::MetadataCheckpointInvalid {
-            pg_id: 1,
-            cluster_epoch,
-            reason,
-            ..
-        } if cluster_epoch == destination_epoch
-            && reason == "InvalidBucketTagRow { row_index: 0 }"
-    ));
-    assert_eq!(
-        destination.metadata_command_replica_state().unwrap(),
-        before
-    );
-    assert!(
-        destination
-            .metadata_command_replica_state_can_initialize()
-            .unwrap(),
-        "rejected checkpoint must leave the destination empty"
-    );
+        let destination_tmp = test_util::tempdir();
+        let destination = PgStore::open(destination_tmp.path(), 1).unwrap();
+        let before = destination.metadata_command_replica_state().unwrap();
+        let destination_epoch = ClusterEpoch::new(31).unwrap();
+        let err = destination
+            .install_metadata_transfer_checkpoint_base(2, destination_epoch, &checkpoint)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::MetadataCheckpointInvalid {
+                pg_id: 1,
+                cluster_epoch,
+                reason,
+                ..
+            } if cluster_epoch == destination_epoch
+                && reason == "InvalidBucketTagRow { row_index: 0 }"
+        ));
+        assert_eq!(
+            destination.metadata_command_replica_state().unwrap(),
+            before
+        );
+        assert!(
+            destination
+                .metadata_command_replica_state_can_initialize()
+                .unwrap(),
+            "rejected checkpoint must leave the destination empty"
+        );
+    }
 }
 
 #[test]
@@ -11233,19 +11281,23 @@ fn stored_object_tags_reject_noncanonical_xml_when_decoded() {
         }))
         .unwrap();
 
-    store
-        .conn
-        .execute(
-            "UPDATE objects SET tags = ?1 WHERE bucket = ?2 AND key = ?3",
-            params!["<Tagging><TagSet></TagSet></Tagging>", bucket, key],
-        )
-        .unwrap();
+    for invalid in std::iter::once("<Tagging><TagSet></TagSet></Tagging>".to_owned())
+        .chain(crate::types::noncurrent_tag_frames())
+    {
+        store
+            .conn
+            .execute(
+                "UPDATE objects SET tags = ?1 WHERE bucket = ?2 AND key = ?3",
+                params![invalid, bucket, key],
+            )
+            .unwrap();
 
-    let err = store.get_object_meta(&bucket, &key).unwrap_err();
-    assert!(
-        matches!(err, MetadataError::Db { .. }),
-        "expected database error for noncanonical object tags, got: {err:?}"
-    );
+        let err = store.get_object_meta(&bucket, &key).unwrap_err();
+        assert!(
+            matches!(err, MetadataError::Db { .. }),
+            "expected database error for noncanonical object tags, got: {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -11265,25 +11317,31 @@ fn stored_bucket_tags_reject_noncanonical_xml_when_decoded() {
     PgMetadataStore::put_bucket_subresource(&store, &bucket, PutBucketSubresource::tagging(&tags))
         .unwrap();
 
-    store
-        .conn
-        .execute(
-            "UPDATE bucket_subresources SET body = ?1 WHERE bucket_name = ?2 AND kind = ?3",
-            params![
-                "<Tagging><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>",
-                bucket,
-                BucketSubresourceKind::Tagging as u8 as i64,
-            ],
-        )
-        .unwrap();
+    for invalid in std::iter::once(
+        "<Tagging><TagSet><Tag><Key>key</Key><Value>value</Value></Tag></TagSet></Tagging>"
+            .to_owned(),
+    )
+    .chain(crate::types::noncurrent_tag_frames())
+    {
+        store
+            .conn
+            .execute(
+                "UPDATE bucket_subresources SET body = ?1 WHERE bucket_name = ?2 AND kind = ?3",
+                params![invalid, bucket, BucketSubresourceKind::Tagging as u8 as i64,],
+            )
+            .unwrap();
 
-    let err =
-        PgMetadataStore::get_bucket_subresource(&store, &bucket, BucketSubresourceKind::Tagging)
-            .unwrap_err();
-    assert!(
-        matches!(err, MetadataError::Db { .. }),
-        "expected database error for noncanonical bucket tags, got: {err:?}"
-    );
+        let err = PgMetadataStore::get_bucket_subresource(
+            &store,
+            &bucket,
+            BucketSubresourceKind::Tagging,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, MetadataError::Db { .. }),
+            "expected database error for noncanonical bucket tags, got: {err:?}"
+        );
+    }
 }
 
 #[test]

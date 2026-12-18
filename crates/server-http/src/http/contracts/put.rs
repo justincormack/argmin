@@ -317,6 +317,32 @@ impl PutRejection {
     }
 }
 
+/// Only PUT preparation may bind an inline tagging error to a request.
+/// The renderer receives the complete rejection, including its own wire IDs.
+pub(in crate::http) struct TagRejection {
+    authority: Authority,
+    error: xml::InlineTagError,
+    source: Arc<ServerError>,
+}
+
+impl TagRejection {
+    pub(super) fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
+    pub(in crate::http) fn error(&self) -> &xml::InlineTagError {
+        &self.error
+    }
+
+    pub(in crate::http) fn source(&self) -> &Arc<ServerError> {
+        &self.source
+    }
+
+    pub(in crate::http) fn ids(&self) -> &WireResponseIds {
+        &self.authority.contract.context.wire_ids
+    }
+}
+
 pub(super) struct PutEncryptionFailure {
     contract: Arc<Contract>,
     outcome: EncryptionOutcome,
@@ -481,12 +507,6 @@ impl PutRoute<'_> {
         {
             return Err(shared(ServerError::MissingContentLength));
         }
-        let inline_tags = req
-            .header("x-amz-tagging")
-            .map(xml::parse_url_encoded_tags)
-            .transpose()
-            .map_err(shared)?
-            .filter(|tags| !tags.is_empty());
         let headers: Vec<_> = req.header_iter().collect();
         validate_write_request_header_section_size(&headers).map_err(shared)?;
         let (metadata, mut system_metadata) =
@@ -496,6 +516,20 @@ impl PutRoute<'_> {
                 .strip_aws_chunked_content_encoding()
                 .map_err(shared)?;
         }
+        // S3 checks the metadata limits and redirect before the first
+        // tagging field. Later x-amz-tagging fields are ignored.
+        let inline_tags = req
+            .header("x-amz-tagging")
+            .map(xml::parse_url_encoded_tags)
+            .transpose()
+            .map_err(|error| {
+                Failure(FailureKind::PutTags(TagRejection {
+                    authority: put.contract.authority(Stage::Validation),
+                    source: Arc::new(ServerError::PutTags(error.cause())),
+                    error,
+                }))
+            })?
+            .filter(|tags| !tags.is_empty());
         use crate::coordinator::{PutObjectAcl, PutObjectWriteAcl};
         let acl = match parse_put_object_write_acl(req).map_err(shared)? {
             PutObjectWriteAcl::Canned(PutObjectAcl::Invalid("")) => PutObjectWriteAcl::None,

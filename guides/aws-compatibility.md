@@ -54,7 +54,7 @@ the corresponding operations on the stated resource.
 | Encryption | Supported surface: SSE-S3, SSE-C, bucket encryption Get/Put/Delete | SSE-KMS is unsupported; accepting an encryption-related input does not provide a KMS integration. [Bucket encryption](../crates/s3-tests/tests/bucket_encryption.rs), [SSE-C tests](../crates/s3-tests/tests/sse_c.rs). |
 | Checksums | Supported surface: request checksum validation and stored checksum retrieval on the implemented object/multipart operations | Algorithm and operation combinations are covered in [checksum tests](../crates/s3-tests/tests/checksums.rs) and [request checksum tests](../crates/s3-tests/tests/request_checksums.rs); this does not change the ETag exception. |
 | Versioning and Object Lock | Supported surface: bucket versioning Get/Put, ListObjectVersions, version-specific object operations; bucket Object Lock configuration and object retention/legal hold Get/Put | MFA Delete is unsupported. [Versioning](../crates/s3-tests/tests/versioning.rs), [Object Lock tests](../crates/s3-tests/tests/object_lock.rs). |
-| Tags and bucket ABAC | Supported surface: bucket/object tagging Get/Put/Delete; bucket ABAC Get/Put | Policy-condition limitations remain relevant. [Tagging](../crates/s3-tests/tests/tagging.rs), [ABAC tests](../crates/s3-tests/tests/bucket_policy_abac.rs). |
+| Tags and bucket ABAC | Supported surface: bucket/object tagging Get/Put/Delete; bucket ABAC Get/Put | [Competing inline tag errors](#16-competing-inline-tag-errors) can identify different tags. Policy-condition limitations remain relevant. [Tagging](../crates/s3-tests/tests/tagging.rs), [ABAC tests](../crates/s3-tests/tests/bucket_policy_abac.rs). |
 | CORS | Supported surface: bucket CORS Get/Put/Delete and OPTIONS handling | CORS is not authorization and can reveal bucket existence. [CORS tests](../crates/s3-tests/tests/cors.rs). |
 | Lifecycle | Partial surface: bucket lifecycle configuration Get/Put/Delete; execution of current and noncurrent version expiration, expired delete-marker cleanup, and incomplete multipart-upload abortion | Storage-class transitions are unsupported; see also the transition-default-header limitation below. [Lifecycle tests](../crates/s3-tests/tests/lifecycle.rs). |
 | Website behavior | Partial surface: object website-redirect metadata through the REST API | Website configuration and website endpoint hosting are unsupported. [Redirect tests](../crates/s3-tests/tests/website_redirect.rs). |
@@ -816,6 +816,25 @@ gets the same error. Existence depends on the account universe, so Argmin
 does not check it; a policy naming a well-formed but unknown account is
 accepted locally and rejected by AWS. The golden tests pin only
 format-invalid principals so they hold on both endpoints.
+
+### 16. Competing inline tag errors
+
+When several tags in a `PutObject` request's `x-amz-tagging` header are
+invalid, Argmin reports the first invalid tag in request order. AWS can
+select a different tag. Both reject the write with HTTP 400 `InvalidTag`,
+but the message and the `TagKey` and `TagValue` fields can differ.
+
+| Header value | Argmin reports | AWS reported |
+| --- | --- | --- |
+| `z=%23&a=%23` | Invalid value for `z` | Invalid value for `a` |
+| `z=%23&a%23=1` | Invalid value for `z` | Invalid key `a#` |
+| `a=%23&aws:k=v` | Invalid value for `a` | Reserved key `aws:k` |
+
+Live comparisons showed that the selected tag can change with hash
+collisions and the number of other tags in the request. Argmin deliberately
+uses [request order](../crates/server-http/src/http/xml.rs) to keep this
+diagnostic predictable. Malformed header structure and duplicate decoded
+keys still take precedence over individual tag errors.
 
 ## How to treat new differences
 

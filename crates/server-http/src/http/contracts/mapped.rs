@@ -34,6 +34,7 @@ enum Identity {
     PutEncryption(put::EncryptionIdentity),
     GetVersionId,
     PutValidation(PutValidationError),
+    PutTags(server_core::error::PutTagError),
     PutChecksum(put::checksums::ChecksumIdentity),
     CredentialRegion,
     BucketRegion,
@@ -79,8 +80,6 @@ source_identities! {
     InvalidArgument => ServerError::InvalidArgument { .. },
     InvalidArgumentValue => ServerError::InvalidArgumentValue { .. },
     InvalidRedirectLocation => ServerError::InvalidRedirectLocation { .. },
-    InvalidTag => ServerError::InvalidTag { .. },
-    InvalidTaggingHeader => ServerError::InvalidTaggingHeader { .. },
     MetadataTooLarge => ServerError::MetadataTooLarge,
     MetadataTooLargeDetailed => ServerError::MetadataTooLargeDetailed { .. },
     RequestHeaderSectionTooLarge => ServerError::RequestHeaderSectionTooLarge,
@@ -531,6 +530,20 @@ pub(super) fn put_checksum_failed(rejection: &ChecksumRejection) -> DispatchedRe
         (
             Identity::PutChecksum(rejection.identity()),
             S3Response::put_checksum_error(rejection),
+        ),
+        policy_for(rejection.ids()),
+        None,
+        None,
+    )
+}
+
+pub(super) fn put_tags_failed(rejection: &TagRejection) -> DispatchedResponse {
+    finish_selected(
+        rejection.authority(),
+        Arc::clone(rejection.source()),
+        (
+            Identity::PutTags(rejection.error().cause()),
+            S3Response::put_tags_error(rejection),
         ),
         policy_for(rejection.ids()),
         None,
