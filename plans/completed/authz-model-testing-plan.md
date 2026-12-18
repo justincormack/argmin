@@ -1091,7 +1091,7 @@ large matrix.
 
 Important rules to encode:
 
-- `ListBucket` bucket-policy allow is not sufficient for `HeadBucket`
+- `ListBucket` bucket-policy allow is sufficient for `HeadBucket`
 - `ListBucket` bucket-policy allow is not sufficient for `GetBucketLocation`
 - dedicated `GetBucketLocation` bucket-policy allow is sufficient for
   cross-account `GetBucketLocation` under the current AWS-backed baseline
@@ -1113,7 +1113,9 @@ Current state:
   explicitly:
   owner-exact private access still works, `public-read` and explicit
   `READ` grant still allow cross-account `HeadBucket`, and
-  `s3:ListBucket` bucket-policy allow is still not sufficient.
+  `s3:ListBucket` alone grants access. A location-only allow does not.
+  AWS probes on 2026-12-18 corrected the original expectation, which
+  could pass during policy propagation by accepting the initial 403.
 - [x] The `GetBucketLocation` slice encodes the current admin-or-dedicated
   policy behavior explicitly:
   owner-exact and same-account owner-account-admin still succeed without

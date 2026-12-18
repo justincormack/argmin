@@ -5266,7 +5266,7 @@ fn authorize_list_bucket_bucket_tag_policy_applies_when_abac_enabled() {
 }
 
 #[test]
-fn authorize_head_bucket_bucket_tag_policy_requires_list_and_location_when_abac_enabled() {
+fn authorize_head_bucket_bucket_tag_policy_uses_list_when_abac_enabled() {
     let tmp = test_util::tempdir();
     let coord = setup_coordinator(tmp.path());
     let public_tags =
@@ -5286,7 +5286,7 @@ fn authorize_head_bucket_bucket_tag_policy_requires_list_and_location_when_abac_
     put_bucket_policy_test(
         &coord,
         "bucket",
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::444455556666:root"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket","Condition":{"StringEquals":{"s3:BucketTag/security":"public"}}},{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::444455556666:root"},"Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::bucket","Condition":{"StringEquals":{"s3:BucketTag/security":"public"}}}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::444455556666:root"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket","Condition":{"StringEquals":{"s3:BucketTag/security":"public"}}}]}"#,
         test_helpers::requester("111122223333"),
         None,
     )

@@ -83,25 +83,13 @@ impl Coordinator {
             auth::PolicyAction::ListBucket,
             bucket_policy.as_deref(),
         )?;
-        let location_decision = self.bucket_policy_decision_for_loaded_handle(
-            req.requester(),
-            &bucket,
-            auth::PolicyAction::GetBucketLocation,
-            bucket_policy.as_deref(),
-        )?;
         let list_allowed = Self::bucket_policy_allows_with_fallback(
             req.requester(),
             bucket.bucket(),
             list_decision,
             bucket_read_fallback,
         );
-        let location_allowed = Self::bucket_policy_allows_with_fallback(
-            req.requester(),
-            bucket.bucket(),
-            location_decision,
-            bucket_read_fallback,
-        );
-        if !(list_allowed && location_allowed) {
+        if !list_allowed {
             return Err(ServerError::AccessDenied);
         }
         Ok(AuthorizedHeadBucket {

@@ -84,6 +84,23 @@ corresponding error.
 
 ## Behavior notes
 
+### HeadBucket uses ListBucket for general-purpose buckets
+
+The [HeadBucket permission](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html)
+is `s3:ListBucket`. On 2026-12-18 a cross-account AWS probe observed
+HeadBucket and ListObjectsV2 change from 403 to 200 after a ListBucket
+grant, while GetBucketLocation continued to return 403. On fresh buckets,
+an explicit GetBucketLocation deny still allowed HeadBucket with a
+ListBucket grant. An explicit ListBucket deny blocked HeadBucket even
+with a GetBucketLocation grant.
+
+The [bucket policy tests](../crates/s3-tests/tests/bucket_policy.rs)
+wait for a successful request under each new grant. A 403 immediately
+after PutBucketPolicy can reflect the previous private bucket state.
+The explicit-deny test retains both grants and adds one overlapping deny.
+On AWS, HeadBucket took 54 seconds and GetBucketLocation took 59 seconds
+to return 403 after their respective denies. The other request still succeeded.
+
 ### S3 error details observed on 2026-12-18
 
 For presigned GET requests with a bad signature, AWS returned the same six

@@ -19134,7 +19134,7 @@ fn test_bucket_policy_put_bucket_acl_grant_write_acp_condition() {
 }
 
 #[test]
-fn test_bucket_policy_head_bucket_list_bucket_policy_is_not_sufficient() {
+fn test_bucket_policy_head_bucket_list_bucket_policy_is_sufficient() {
     s3_tests::run(async {
         let client = CTX.client();
         let alt_client = CTX.alt_client();
@@ -19161,12 +19161,100 @@ fn test_bucket_policy_head_bucket_list_bucket_policy_is_not_sufficient() {
             .await
             .unwrap();
 
-        eventually_access_denied("HeadBucket still denied with ListBucket policy", || {
-            alt_client.head_bucket().bucket(&bucket).send()
-        })
+        // A 403 immediately after PutBucketPolicy may reflect the old private policy.
+        eventually_ok_with_retry(
+            "HeadBucket allowed with ListBucket alone",
+            60,
+            std::time::Duration::from_millis(500),
+            || alt_client.head_bucket().bucket(&bucket).send(),
+        )
         .await;
 
         cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_bucket_policy_head_bucket_follows_list_bucket_with_explicit_denies() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let alt = CTX.alt_client();
+        for deny in ["s3:ListBucket", "s3:GetBucketLocation"] {
+            let bucket = unique_bucket();
+            s3_tests::create_bucket(client, &bucket).await.unwrap();
+            let mut statements = vec![json!({
+                "Effect": "Allow",
+                "Principal": alt_policy_principal(),
+                "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+                "Resource": bucket_resource(&bucket),
+            })];
+            let put_policy = |statements: &[serde_json::Value]| {
+                client
+                    .put_bucket_policy()
+                    .bucket(&bucket)
+                    .policy(json!({"Version": "2012-10-17", "Statement": statements}).to_string())
+            };
+            put_policy(&statements)
+                .send_retrying_operation_aborted("grant list and location access")
+                .await
+                .unwrap();
+
+            let delay = std::time::Duration::from_millis(500);
+            eventually_ok_with_retry("HeadBucket before deny", 60, delay, || {
+                alt.head_bucket().bucket(&bucket).send()
+            })
+            .await;
+            eventually_ok_with_retry("GetBucketLocation before deny", 60, delay, || {
+                alt.get_bucket_location().bucket(&bucket).send()
+            })
+            .await;
+
+            // Keep both grants. Only the added Deny can revoke the observed access.
+            statements.push(json!({
+                "Effect": "Deny",
+                "Principal": alt_policy_principal(),
+                "Action": deny,
+                "Resource": bucket_resource(&bucket),
+            }));
+            put_policy(&statements)
+                .send_retrying_operation_aborted("add explicit deny to existing bucket grants")
+                .await
+                .unwrap();
+
+            // Wait for the changed permission before checking the unaffected action.
+            // AWS took up to 59 seconds to revoke access in cross-account probes.
+            let deny_attempts = 180;
+            if deny == "s3:ListBucket" {
+                eventually_result_matches(
+                    "HeadBucket after ListBucket deny",
+                    deny_attempts,
+                    delay,
+                    || alt.head_bucket().bucket(&bucket).send(),
+                    |result| result.is_err() && err_status(result) == 403,
+                )
+                .await;
+                alt.get_bucket_location()
+                    .bucket(&bucket)
+                    .send_retrying_operation_aborted("GetBucketLocation despite ListBucket deny")
+                    .await
+                    .unwrap();
+            } else {
+                eventually_result_matches(
+                    "GetBucketLocation after location deny",
+                    deny_attempts,
+                    delay,
+                    || alt.get_bucket_location().bucket(&bucket).send(),
+                    |result| result.is_err() && err_status(result) == 403,
+                )
+                .await;
+                alt.head_bucket()
+                    .bucket(&bucket)
+                    .send_retrying_operation_aborted("HeadBucket despite GetBucketLocation deny")
+                    .await
+                    .unwrap();
+            }
+            cleanup(&bucket, &[]).await;
+        }
     });
 }
 
