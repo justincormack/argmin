@@ -81,6 +81,10 @@ storage_trial() {
 run_storage_trials() {
     export S3_HISTORY_SERVER_BUILD
     S3_HISTORY_SERVER_BUILD="$(sha256sum "$built_binary" | cut -d ' ' -f1)"
+    if [[ "$smoke" == history-storage-cycles ]]; then
+        run_storage_cycles
+        return
+    fi
     if [[ "$replicated_history" == 1 ]]; then
         local scenario="${smoke%-*}"
         storage_trial "$data_dir/trial" "${smoke##*-}" "--storage-${scenario#history-}"
@@ -92,4 +96,54 @@ run_storage_trials() {
             storage_trial "$data_dir/history-$iteration-$mode" "$mode" --storage-return
         done
     done
+}
+
+run_storage_cycles() {
+    local flag=--storage-return victim=2 stop_status=0 recorder_status=0
+    local trial_dir cycle old index
+    coproc RECORDER { exec "$ROOT/target/debug/history_record" "$data_dir/history-cycles" \
+        --endpoint "$endpoint" --storage-cycles "$repeat_count"; }
+    local client_pid="$RECORDER_PID" reader writer
+    exec {reader}<&"${RECORDER[0]}" {writer}>&"${RECORDER[1]}"
+
+    for ((cycle = 1; cycle <= repeat_count; cycle++)); do
+        trial_dir="$data_dir/cycle-$cycle"
+        stop_status=0
+        storage_barrier "cycle-$cycle-prepared"
+        storage_snapshot before
+        old="${storage_node_pids[victim]}"
+        wait_for_process "$old" "${storage_node_logs[victim]}" "storage-node-$victim"
+        kill -TERM "$old"
+        wait "$old" || stop_status=$?
+        for index in "${!server_pids[@]}"; do
+            if [[ "${server_pids[index]}" == "$old" ]]; then
+                server_pids[index]=""
+            fi
+        done
+        mv "${storage_node_logs[victim]}" "$trial_dir/stopped.log"
+        storage_snapshot down
+        printf 'cycle-%s-prepared\n' "$cycle" >&"$writer"
+
+        storage_barrier "cycle-$cycle-outage"
+        sleep 1
+        storage_snapshot outage
+        start_storage_node "$victim"
+        wait_for_storage_node_socket "$victim"
+        storage_snapshot returned
+        storage_snapshot quiet_end
+        printf 'cycle-%s-outage\n' "$cycle" >&"$writer"
+
+        storage_barrier "cycle-$cycle-validated"
+        storage_snapshot after_reads
+        printf 'cycle-%s-validated\n' "$cycle" >&"$writer"
+        storage_barrier "cycle-$cycle-written"
+        storage_snapshot after_writes
+        printf 'cycle-%s-written\n' "$cycle" >&"$writer"
+    done
+    exec {writer}>&-
+    cat <&"$reader"
+    exec {reader}<&-
+    wait "$client_pid" || recorder_status=$?
+    python3 -B "$ROOT/scripts/_history_cycles.py" "$data_dir" "$repeat_count" "$recorder_status" \
+        "$frontend_pid" "$history_control_pid" "${storage_node_pids[@]}"
 }

@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use wire::Frontend;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic | --storage-spare quiet|traffic | --storage-leadership quiet|traffic]";
+const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic | --storage-cycles N | --storage-spare quiet|traffic | --storage-leadership quiet|traffic]";
 
 struct Config {
     dir: PathBuf,
@@ -37,6 +37,8 @@ struct Config {
     frontend_exit: Option<PathBuf>,
     #[cfg(feature = "uat-pg-topology")]
     storage_trial: Option<(storage_return::Fault, storage_return::Mode)>,
+    #[cfg(feature = "uat-pg-topology")]
+    storage_cycles: Option<usize>,
 }
 
 fn origin(input: &str) -> Result<String, Error> {
@@ -66,12 +68,14 @@ impl Config {
         let mut frontend_exit = None;
         #[cfg(feature = "uat-pg-topology")]
         let mut storage_trial = None;
+        #[cfg(feature = "uat-pg-topology")]
+        let mut storage_cycles = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or(USAGE)?;
             match flag.as_str() {
                 #[cfg(feature = "uat-pg-topology")]
                 "--storage-return" | "--storage-spare" | "--storage-leadership"
-                    if storage_trial.is_none() =>
+                    if storage_trial.is_none() && storage_cycles.is_none() =>
                 {
                     let fault = if flag == "--storage-leadership" {
                         storage_return::Fault::Leadership
@@ -81,6 +85,14 @@ impl Config {
                         storage_return::Fault::Return
                     };
                     storage_trial = Some((fault, storage_return::Mode::parse(&value)?));
+                }
+                #[cfg(feature = "uat-pg-topology")]
+                "--storage-cycles" if storage_trial.is_none() && storage_cycles.is_none() => {
+                    let count: usize = value.parse()?;
+                    if !(2..=16).contains(&count) {
+                        return Err("storage cycles must be between 2 and 16".into());
+                    }
+                    storage_cycles = Some(count);
                 }
                 "--frontend-exit" => frontend_exit = Some(PathBuf::from(value)),
                 "--seed" => seed = value.parse()?,
@@ -110,7 +122,7 @@ impl Config {
             return Err(USAGE.into());
         }
         #[cfg(feature = "uat-pg-topology")]
-        if storage_trial.is_some() && endpoints.len() != 1 {
+        if (storage_trial.is_some() || storage_cycles.is_some()) && endpoints.len() != 1 {
             return Err(USAGE.into());
         }
         Ok(Self {
@@ -122,6 +134,8 @@ impl Config {
             frontend_exit,
             #[cfg(feature = "uat-pg-topology")]
             storage_trial,
+            #[cfg(feature = "uat-pg-topology")]
+            storage_cycles,
         })
     }
 }
@@ -150,6 +164,8 @@ enum ReportKind {
     FrontendExit,
     #[cfg(feature = "uat-pg-topology")]
     StorageReturn,
+    #[cfg(feature = "uat-pg-topology")]
+    StorageCycles,
     #[cfg(feature = "uat-pg-topology")]
     StorageSpare,
     #[cfg(feature = "uat-pg-topology")]
@@ -187,6 +203,8 @@ fn persist(
         ReportKind::StorageSpare => ("s3-storage-spare-run-v1", "recorder_passed"),
         #[cfg(feature = "uat-pg-topology")]
         ReportKind::StorageReturn => ("s3-storage-return-run-v1", "recorder_passed"),
+        #[cfg(feature = "uat-pg-topology")]
+        ReportKind::StorageCycles => ("s3-storage-cycles-run-v1", "recorder_passed"),
         ReportKind::FrontendExit => ("s3-frontend-exit-run-v2", "recorder_passed"),
     };
     run["format"] = json!(format);
@@ -289,8 +307,16 @@ async fn run(mut config: Config) -> Result<(), Error> {
         .map(storage_return::Trial::new)
         .transpose()?;
     #[cfg(feature = "uat-pg-topology")]
+    let cycle_trial = config
+        .storage_cycles
+        .map(|_| {
+            storage_return::Trial::new((storage_return::Fault::Return, storage_return::Mode::Quiet))
+        })
+        .transpose()?;
+    #[cfg(feature = "uat-pg-topology")]
     let bucket = storage_trial
         .as_ref()
+        .or(cycle_trial.as_ref())
         .map(|t| t.bucket.clone())
         .unwrap_or_else(s3_tests::unique_bucket);
     #[cfg(not(feature = "uat-pg-topology"))]
@@ -314,6 +340,17 @@ async fn run(mut config: Config) -> Result<(), Error> {
     #[cfg(feature = "uat-pg-topology")]
     if let Some(storage_trial) = storage_trial {
         return storage_trial.run(&config.dir, recorder, run).await;
+    }
+    #[cfg(feature = "uat-pg-topology")]
+    if let Some(cycle_trial) = cycle_trial {
+        return cycle_trial
+            .run_cycles(
+                &config.dir,
+                recorder,
+                run,
+                config.storage_cycles.expect("cycle count"),
+            )
+            .await;
     }
     recorder.workload().await;
     let (history, observations) = recorder.finish();

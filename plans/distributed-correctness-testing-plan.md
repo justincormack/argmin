@@ -8,8 +8,10 @@ have verified frontend exit after PUT publication and a short storage
 outage with the original disk. A longer storage-only outage demonstrated
 automatic spare activation and exposed incomplete historical backfill.
 The leadership transfer trial separates the new-term fence and explicit
-clock recovery from later automatic placement recovery. Next in milestone 3,
-repeat outages and returns on the same cluster and track accumulated work.
+clock recovery from later automatic placement recovery. A repeated intact-disk
+outage trial now checks retained data and accumulated work on one cluster.
+Next in milestone 3, extend repeated faults through spare replacement and
+record node re-admission separately.
 This work proceeds independently of production recovery and automatic rejoin.
 
 ## Decision
@@ -483,6 +485,38 @@ disk. Only shards 1 and 2 were reachable, and the worker wrote no backfill
 shards through the end of validation. The independent outage PUT survived.
 Keep both leadership modes in the production backfill regression alongside
 the stable-authority trials.
+
+### Repeated intact-disk outages on one cluster
+
+The [cycle trial](../crates/s3-history/README.md#repeat-storage-outages-on-one-cluster)
+uses the return topology above but keeps one bucket, recorder and history
+across two to sixteen node-2 stop and restart cycles. Every cycle uses a
+fresh set of keys. Later validation reads include all previous keys. Quiet
+and traffic outage schedules alternate. The same-disk and per-cycle recovery
+gates still apply, including a no-foreground-S3 quiet interval before reads.
+The aggregate gate derives retained keys and their data PGs from prior
+successful PUTs and committed metadata rather than trusting the next
+scenario's validation list. It rejects missing, extra and duplicate entries.
+It also requires exact setup requests between cycles, unchanged retained
+shards, monotonic replica positions and fingerprints, continuous storage
+incarnations across the full observation sequence, and live final participants.
+The history and attempt observations must correspond one-to-one in invocation
+order, with non-overlapping intervals for this sequential workload. Every
+cycle must contain its exact post-validation PUT/GET sequence within the
+barriers. Failed writes remain explicit blockers while the per-cycle fault
+and recovery reports remain available. Per-cycle results alone cannot pass
+the aggregate gate.
+
+The first three-cycle run had 61 completed S3 attempts and one legal history
+with an identical offline replay. All three faults were exercised and all
+three cycles converged before validation reads with no read-assisted work.
+The aggregate result passed; a later four-cycle run passed too. In-memory
+regression cases reject retained membership and PG changes, a retained shard
+change, an unrecorded request, a replica or incarnation rollback, and a
+missing final participant even when the individual cycle reports pass.
+This trial measures repeated intact-disk return. Repeating a long outage
+that consumes the sole spare requires explicit node re-admission or another
+spare; record either intervention before attributing recovery.
 
 ## 4. Deterministic publication and recovery pilot
 

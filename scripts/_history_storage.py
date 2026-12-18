@@ -265,7 +265,8 @@ def continuity_checks(snapshots, trial):
     # Peering can temporarily interrupt serving or leave one replica behind.
     # It cannot erase evidence already observed on an intact disk.
     issues = {phase: [] for phase in PHASES}
-    first_seen = {"before": {trial["affected"]: 0, trial["control"]: 2},
+    first_seen = {"before": {trial["affected"]: 0, trial["control"]: 2,
+                              **{key: pg for key, pg in trial.get("retained", [])}},
                   "after_writes": {trial["affected_after"]: 0, trial["control_after"]: 2}}
     if trial["mode"] == "traffic":
         first_seen["outage"] = {trial["independent_write"]: 2}
@@ -320,7 +321,7 @@ def phase_attempts(run, events, opening, closing, expected):
     window = [a for a in attempts if a["end_ns"] > start and a["start_ns"] < end]
     calls = {e["id"]: (e["key"], e["request"]["method"]) for e in events if e["event"] == "invoke"}
     valid = (start <= end and all(start <= a["start_ns"] <= a["end_ns"] <= end for a in window)
-             and [calls[a["id"]] for a in window] == expected)
+             and [calls.get(a["id"]) for a in window] == expected)
     return valid, [a["id"] for a in window]
 
 
@@ -370,6 +371,8 @@ def request_checks(snapshots, trial, run, events):
         outage_calls = [(trial["affected"], "GET"), (trial["control"], "GET"),
                         (trial["independent_write"], "PUT"), (trial["independent_write"], "GET")]
         validation_calls.append((trial["independent_write"], "GET"))
+    for key, _ in trial.get("retained", []):
+        validation_calls.extend(((key, "GET"), (key, "HEAD")))
     valid, attempts = phase_attempts(run, events, "prepared", "outage", outage_calls)
     validated, read_attempts = phase_attempts(run, events, "outage", "validated", validation_calls)
     base = before["metrics"]["request_start_total"]

@@ -223,6 +223,40 @@ in `run.json`. A missing result is incomplete evidence. The Python test
 command changes copies of the first pair in memory to check that missed
 boundaries and recovery gaps fail. Offline Rust replay checks S3 safety alone.
 
+## Repeat storage outages on one cluster
+
+```sh
+out=$(mktemp -d)
+./scripts/uat-s3-tests --smoke history-storage-cycles --repeat 3 --data-dir "$out"
+python3 -B scripts/_history_cycles_test.py "$out"
+cargo run -q -p s3-history -- "$out/history-cycles/history.json"
+```
+
+Use `--repeat` from 2 through 16. The same authority, frontend, storage
+process group, bucket and history span every cycle. Each cycle stops node 2,
+keeps its disk intact, waits quietly during the outage, restarts it and
+observes autonomous convergence before validation reads. Odd cycles have
+quiet outage traffic; even cycles issue the degraded reads and independent
+write. Later cycles GET and HEAD every object retained from earlier cycles.
+They also create fresh objects, so the final history covers old and new data
+across several process incarnations.
+
+`history-cycles/history.json` and `run.json` contain the complete client
+timeline. Each `cycle-N/` has its scenario, stopped-process log and seven
+snapshots. The per-cycle `result.json` is diagnostic. Only the aggregate
+`history-cycles/result.json` can pass. It derives the complete retained-key
+and data-PG set from preceding successful PUTs and committed metadata, then
+rejects omitted, extra or duplicate entries in the next scenario. It also
+requires one observation for every history attempt in invocation order, with
+non-overlapping request intervals, the exact post-validation PUT/GET sequence,
+and explicit blockers for unsuccessful writes. Every cycle
+gate must pass, with stable retained shard evidence, monotonic replica
+progress and storage incarnation across cycle boundaries, exactly the two
+recorded setup PUTs between cycles, and live final participants. The
+regression script reads the recorded cycle count and mutates saved evidence
+in memory to check those boundaries. This scenario uses a short intact-disk
+outage. It does not consume a spare or perform node re-admission.
+
 ## Replace a storage replica while it stays down
 
 ```sh

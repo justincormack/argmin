@@ -52,18 +52,25 @@ pub(super) struct Trial {
     independent_write: String,
     affected_after: String,
     control_after: String,
+    retained: Vec<(String, u32)>,
 }
 
-fn barrier(phase: &str, recorder: &Recorder<'_>, cuts: &mut Value) -> Result<(), Error> {
-    cuts[phase] = json!({"drained_ns": recorder.elapsed_ns()});
-    println!("{phase}");
+fn barrier(
+    phase: &str,
+    prefix: &str,
+    recorder: &Recorder<'_>,
+    cuts: &mut Value,
+) -> Result<(), Error> {
+    let name = format!("{prefix}{phase}");
+    cuts[&name] = json!({"drained_ns": recorder.elapsed_ns()});
+    println!("{name}");
     io::stdout().flush()?;
     let mut reply = String::new();
     io::stdin().read_line(&mut reply)?;
-    if reply.trim() != phase {
-        return Err(format!("missing storage supervisor acknowledgement for {phase}").into());
+    if reply.trim() != name {
+        return Err(format!("missing storage supervisor acknowledgement for {name}").into());
     }
-    cuts[phase]["released_ns"] = json!(recorder.elapsed_ns());
+    cuts[&name]["released_ns"] = json!(recorder.elapsed_ns());
     Ok(())
 }
 
@@ -136,9 +143,56 @@ impl Trial {
                 independent_write: key("independent", 3, independent)?,
                 affected_after: key("returned", metadata, 0)?,
                 control_after: key("other", 3, independent)?,
+                retained: Vec::new(),
             });
         }
         Err("could not place storage trial bucket".into())
+    }
+
+    fn next_cycle(&self, cycle: usize, retained: Vec<(String, u32)>) -> Result<Self, Error> {
+        let topology = PgTopology::new(&(0..8).collect::<Vec<_>>())?;
+        let name = BucketName::try_from(self.bucket.clone())?;
+        let key = |prefix: &str, metadata, data| -> Result<String, Error> {
+            let prefix = format!("cycle-{cycle}-{prefix}");
+            let selection = topology
+                .test_find_object_key_on_metadata_pg_with_distinct_data_pg(
+                    &name,
+                    &prefix,
+                    metadata,
+                    Some(data),
+                )
+                .ok_or("could not place storage cycle key")?;
+            Ok(selection.into_key_and_data_pg().0.as_str().to_owned())
+        };
+        Ok(Self {
+            fault: Fault::Return,
+            mode: if cycle.is_multiple_of(2) {
+                Mode::Traffic
+            } else {
+                Mode::Quiet
+            },
+            bucket: self.bucket.clone(),
+            bucket_pg: self.bucket_pg,
+            affected: key("affected", 1, 0)?,
+            control: key("control", 3, 2)?,
+            independent_write: key("independent", 3, 2)?,
+            affected_after: key("returned", 1, 0)?,
+            control_after: key("other", 3, 2)?,
+            retained,
+        })
+    }
+
+    fn written_keys(&self) -> Vec<(String, u32)> {
+        let mut keys = vec![
+            (self.affected.clone(), 0),
+            (self.control.clone(), 2),
+            (self.affected_after.clone(), 0),
+            (self.control_after.clone(), 2),
+        ];
+        if self.mode == Mode::Traffic {
+            keys.push((self.independent_write.clone(), 2));
+        }
+        keys
     }
 
     async fn workload(
@@ -147,10 +201,11 @@ impl Trial {
         cuts: &mut Value,
         dir: &Path,
         run: &mut Value,
+        prefix: &str,
     ) -> Result<(), Error> {
         recorder.attempt(0, &self.affected, Step::Put(1)).await;
         recorder.attempt(0, &self.control, Step::Put(2)).await;
-        barrier("prepared", recorder, cuts)?;
+        barrier("prepared", prefix, recorder, cuts)?;
         if self.mode == Mode::Traffic {
             recorder.attempt(0, &self.affected, Step::Get).await;
             recorder.attempt(0, &self.control, Step::Get).await;
@@ -161,7 +216,7 @@ impl Trial {
                 .attempt(0, &self.independent_write, Step::Get)
                 .await;
         }
-        barrier("outage", recorder, cuts)?;
+        barrier("outage", prefix, recorder, cuts)?;
         if self.fault == Fault::Leadership {
             run["route_probe"] =
                 route_probe(dir).unwrap_or_else(|error| json!({"error":error.to_string()}));
@@ -175,20 +230,19 @@ impl Trial {
                 .attempt(0, &self.independent_write, Step::Get)
                 .await;
         }
-        barrier("validated", recorder, cuts)?;
+        for (key, _) in &self.retained {
+            recorder.attempt(0, key, Step::Get).await;
+            recorder.attempt(0, key, Step::Head).await;
+        }
+        barrier("validated", prefix, recorder, cuts)?;
         for (key, seq) in [(&self.affected_after, 4), (&self.control_after, 5)] {
             recorder.attempt(0, key, Step::Put(seq)).await;
             recorder.attempt(0, key, Step::Get).await;
         }
-        barrier("written", recorder, cuts)
+        barrier("written", prefix, recorder, cuts)
     }
 
-    pub(super) async fn run(
-        &self,
-        dir: &Path,
-        recorder: Recorder<'_>,
-        mut run: Value,
-    ) -> Result<(), Error> {
+    fn scenario(&self) -> Value {
         let mut scenario = match self.fault {
             Fault::Spare | Fault::Leadership => json!({
                 "trial": self,
@@ -215,9 +269,19 @@ impl Trial {
             scenario["budget"]["confirmation_ms"] = json!(10000);
             scenario["budget"]["deadline_origin"] = json!("clock confirmation");
         }
+        scenario
+    }
+
+    pub(super) async fn run(
+        &self,
+        dir: &Path,
+        recorder: Recorder<'_>,
+        mut run: Value,
+    ) -> Result<(), Error> {
+        let scenario = self.scenario();
         serde_json::to_writer_pretty(File::create_new(dir.join("scenario.json"))?, &scenario)?;
         let mut cuts = json!({});
-        let result = self.workload(&recorder, &mut cuts, dir, &mut run).await;
+        let result = self.workload(&recorder, &mut cuts, dir, &mut run, "").await;
         let (history, mut observations) = recorder.summarize();
         let expected = if self.mode == Mode::Traffic { 15 } else { 10 };
         observations.coverage.met = result.is_ok()
@@ -242,6 +306,60 @@ impl Trial {
         result?;
         if !passed {
             return Err("storage history gate failed, see run.json".into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run_cycles(
+        &self,
+        dir: &Path,
+        recorder: Recorder<'_>,
+        mut run: Value,
+        count: usize,
+    ) -> Result<(), Error> {
+        let mut cuts = json!({});
+        let mut retained = Vec::new();
+        let mut expected = 0;
+        let mut failure = None;
+        for cycle in 1..=count {
+            let trial = self.next_cycle(cycle, retained.clone())?;
+            let cycle_dir = dir
+                .parent()
+                .ok_or("missing storage cycle cluster directory")?
+                .join(format!("cycle-{cycle}"));
+            std::fs::create_dir(&cycle_dir)?;
+            serde_json::to_writer_pretty(
+                File::create_new(cycle_dir.join("scenario.json"))?,
+                &trial.scenario(),
+            )?;
+            let prefix = format!("cycle-{cycle}-");
+            expected += (if trial.mode == Mode::Traffic { 15 } else { 10 }) + 2 * retained.len();
+            if let Err(error) = trial
+                .workload(&recorder, &mut cuts, &cycle_dir, &mut run, &prefix)
+                .await
+            {
+                failure = Some(error);
+                break;
+            }
+            retained.extend(trial.written_keys());
+        }
+        let (history, mut observations) = recorder.summarize();
+        observations.coverage.met = failure.is_none()
+            && observations.attempts.len() == expected
+            && observations.coverage.failed_attempts.is_empty();
+        run["topology"] = self.scenario()["topology"].clone();
+        run["phase_barriers"] = cuts;
+        run["cycles"] = json!(count);
+        run["faults"] = json!((1..=count)
+            .map(|cycle| format!("storage-return-{cycle}"))
+            .collect::<Vec<_>>());
+        run["recovery"] = json!("see supervisor result.json and cycle-N/result.json");
+        let passed = persist(ReportKind::StorageCycles, dir, history, &observations, run)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if !passed {
+            return Err("storage cycle history gate failed, see run.json".into());
         }
         Ok(())
     }
