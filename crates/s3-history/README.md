@@ -266,6 +266,7 @@ python3 -B scripts/_history_spare_test.py "$out"
 for mode in quiet traffic; do
     trial="$out/history-1-$mode/trial"
     cat "$trial/result.json"
+    cat "$trial/readmission.json"
     cargo run -q -p s3-history -- "$trial/history.json"
 done
 ```
@@ -284,7 +285,8 @@ storage process. This enables the ordinary automatic replacement worker.
 The trial covers process loss on loopback. It cannot measure physical host
 or network failure isolation.
 
-The supervisor terminates storage 0 between requests and leaves it down.
+The supervisor terminates storage 0 between requests and leaves it down
+through the saved replacement verdict.
 The bucket, object metadata and control payload use PGs 6, 3 and 7, all
 on nodes 1, 2 and 3. PG 0 starts on 0, 1 and 2, with node 3 eligible.
 The trial checks all eight PGs, including the other four that lose node 0.
@@ -336,6 +338,28 @@ The gate ignores retained copies at old locations
 when counting restored redundancy. After the closing snapshot, the recorder
 validates old data and then writes and reads fresh keys on both PGs. The
 same checks for delayed work and read assistance apply as in the return trial.
+
+After `result.json` is final, the supervisor restarts storage 0 with its
+original disk and makes no further S3 requests. `readmission.json` reports
+whether the new process gained a higher incarnation and a lease under the
+same authority while acting-set membership remained unchanged. The lease
+deadline must exceed the serving authority's committed timestamp. Every
+stopped-node snapshot and replacement transition poll must retain the
+original incarnation when its node record is available. A complete serving
+map without that record is contradictory. Incarnation and committed time
+must not regress during readmission.
+Available maps must be complete, have a primary in each acting set and a
+single nonregressing placement epoch; maps may be unavailable during peering.
+A placement epoch may advance during registration. `readmitted_unplaced`
+describes this observed state; it does not claim that the node will be selected
+during a later fault. The readmission observation is outside the recorder
+history and does not change the replacement verdict. The saved poll
+observations contain the authority clock status, any unavailable-map
+diagnostic, placement and request counter needed to recompute this
+classification. Replay also reads the named stopped-node snapshots and
+`transitions.jsonl`. An unavailable pre-restart map leaves
+`pre_restart_map_coherent` false and the readmission classification
+`unconfirmed`; the earlier replacement verdict remains saved separately.
 
 ## Transfer authority during storage recovery
 

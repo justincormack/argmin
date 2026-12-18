@@ -76,6 +76,101 @@ class SpareGate(unittest.TestCase):
     def verdict(self):
         return evaluate(self.snapshots, self.scenario, self.run, self.events, self.processes, 0, self.samples)
 
+    def test_returned_node_requires_new_incarnation_and_lease(self):
+        before = self.snapshots["before"]
+        previous = deepcopy(self.snapshots["after_writes"])
+
+        def assess(observations, last=None, pre_restart=previous):
+            stopped = [self.snapshots[phase] for phase in PHASES[1:3]]
+            stopped.extend(self.samples)
+            stopped.extend(self.snapshots[phase] for phase in PHASES[3:-1])
+            stopped.append(pre_restart)
+            return spare.assess_readmission(before, stopped, pre_restart,
+                                            observations, last or observations[-1])
+
+        final = deepcopy(previous)
+        final["participants"]["storage0"] = dict(pid=before["participants"]["storage0"]["pid"] + 1,
+                                                   alive=True)
+        final["nodes"]["0"]["incarnation"] = str(int(before["nodes"]["0"]["incarnation"]) + 1)
+        final["nodes"]["0"]["lease_deadline_ms"] = "9999999999999"
+        for route in final["routes"].values():
+            route["epoch"] = str(int(route["epoch"]) + 2)
+        self.assertEqual(assess([final])["classification"], "readmitted_unplaced")
+        for mutation in (lambda s: s["nodes"]["0"].update(incarnation=before["nodes"]["0"]["incarnation"]),
+                         lambda s: s["nodes"]["0"].update(lease_deadline_ms="-"),
+                         lambda s: s["metrics"].update(request_start_total=previous["metrics"]["request_start_total"] + 1),
+                         lambda s: s["routes"]["0"].update(acting_set=[0, 1, 2]),
+                         lambda s: s["participants"]["storage0"].update(alive=False),
+                         lambda s: s["participants"]["frontend"].update(alive=False)):
+            sample = deepcopy(final)
+            mutation(sample)
+            self.assertEqual(assess([sample])["classification"], "unconfirmed")
+        intermediate = deepcopy(final)
+        intermediate["routes"]["0"]["acting_set"] = [0, 1, 2]
+        self.assertEqual(assess([intermediate, final])["classification"], "unconfirmed")
+        peering = deepcopy(final)
+        peering["routes"] = {}
+        peering["diagnostic"] = "runtime map unavailable while PGs peer"
+        report = assess([peering, final])
+        self.assertEqual(report["classification"], "readmitted_unplaced")
+        self.assertEqual(report["unavailable_map_polls"], 1)
+        peering["runtime_map_error"] = "clock_refusal"
+        self.assertEqual(assess([peering, final])["classification"], "unconfirmed")
+
+        expired = deepcopy(final)
+        expired["nodes"]["0"]["lease_deadline_ms"] = before["nodes"]["0"]["lease_deadline_ms"]
+        self.assertFalse(assess([expired])["lease_restored"])
+        self.assertEqual(assess([expired])["classification"], "unconfirmed")
+
+        high = deepcopy(final)
+        high["nodes"]["0"]["incarnation"] = "3"
+        self.assertFalse(assess([high, final])["readmission_incarnation_monotonic"])
+        self.assertEqual(assess([high, final])["classification"], "unconfirmed")
+        pre_restart = deepcopy(previous)
+        pre_restart["nodes"]["0"]["incarnation"] = final["nodes"]["0"]["incarnation"]
+        self.assertFalse(assess([final], pre_restart=pre_restart)["stopped_incarnation_consistent"])
+
+        for change in (lambda s: s["routes"]["0"].update(primary="0"),
+                       lambda s: s["routes"]["0"].update(epoch="1"),
+                       lambda s: s["routes"].pop("0"),
+                       lambda s: s["nodes"].pop("0")):
+            sample = deepcopy(final)
+            change(sample)
+            self.assertFalse(assess([sample])["placement_membership_unchanged"])
+
+        earlier = deepcopy(final)
+        earlier["routes"] = {pg: dict(route, epoch=str(int(route["epoch"]) + 1))
+                             for pg, route in earlier["routes"].items()}
+        self.assertFalse(assess([earlier, final])["placement_membership_unchanged"])
+
+        regressed = deepcopy(final)
+        leader = spare.authority(regressed)["leader"]
+        regressed["voters"][leader]["committed_timestamp_high_water_ms"] = "1"
+        self.assertIsNotNone(assess([regressed, final])["leadership_error"])
+        self.assertEqual(assess([regressed, final])["classification"], "unconfirmed")
+
+        transition = next(sample for sample in self.samples
+                          if len(sample["routes"]) == 8 and "0" in sample["nodes"])
+        original = deepcopy(transition)
+        transition["nodes"]["0"]["incarnation"] = final["nodes"]["0"]["incarnation"]
+        self.assertFalse(assess([final])["stopped_incarnation_consistent"])
+        transition["nodes"] = deepcopy(original["nodes"])
+        transition["nodes"].pop("0")
+        self.assertFalse(assess([final])["stopped_incarnation_consistent"])
+        transition["nodes"] = original["nodes"]
+        leader = spare.authority(transition)["leader"]
+        transition["voters"][leader]["committed_timestamp_high_water_ms"] = "1"
+        self.assertIsNotNone(assess([final])["leadership_error"])
+        transition["voters"] = original["voters"]
+
+        no_baseline = deepcopy(previous)
+        no_baseline["routes"] = {}
+        no_baseline["nodes"] = {}
+        report = assess([final], pre_restart=no_baseline)
+        self.assertEqual(report["classification"], "unconfirmed")
+        self.assertFalse(report["pre_restart_map_coherent"])
+        self.assertFalse(report["placement_membership_unchanged"])
+
     def unexercised(self):
         result = self.verdict()
         self.assertFalse(result["passed"])

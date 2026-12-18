@@ -71,8 +71,16 @@ storage_trial() {
     exec {reader}<&-
     wait "$client_pid" || recorder_status=$?
     if [[ "$flag" != --storage-return ]]; then
-        storage_snapshot result
-        return
+        local result_status=0
+        storage_snapshot result || result_status=$?
+        if [[ "$flag" == --storage-spare ]]; then
+            # The replacement verdict is final before the original disk returns.
+            # Observe automatic re-admission as a separate, read-only trial.
+            start_storage_node "$victim"
+            wait_for_storage_node_socket "$victim"
+            storage_snapshot readmission
+        fi
+        return "$result_status"
     fi
     python3 "$ROOT/scripts/_history_storage.py" "$trial_dir" result "$recorder_status" \
         "$frontend_pid" "$history_control_pid" "${storage_node_pids[@]}"

@@ -10,8 +10,9 @@ automatic spare activation and exposed incomplete historical backfill.
 The leadership transfer trial separates the new-term fence and explicit
 clock recovery from later automatic placement recovery. A repeated intact-disk
 outage trial now checks retained data and accumulated work on one cluster.
-Next in milestone 3, extend repeated faults through spare replacement and
-record node re-admission separately.
+The spare trial now records original-disk re-admission separately after its
+replacement verdict. Next in milestone 3, prove that the returned node can
+serve as the spare during another fault on the same cluster.
 This work proceeds independently of production recovery and automatic rejoin.
 
 ## Decision
@@ -433,6 +434,30 @@ The first stable traffic attempt restored the shards but a poll showed
 the authority leader was not serving. The supervisor classified the
 scenario as unexercised. The table uses the `history-spare-traffic`
 rerun. Both evidence test suites passed (31 spare and 49 leadership checks).
+
+After the replacement verdict, the stable-authority spare trial now restarts
+the original disk and observes node re-admission separately, without S3
+traffic. The quiet and traffic runs both found a higher storage incarnation
+and restored lease with unchanged observed acting-set membership. In the
+quiet run the authority advanced the placement epoch from 33 to 35. Three
+polls had no serving map during peering; the subsequent full map showed the
+same members and the saved `readmission.json` classified the node
+`readmitted_unplaced` after 1.8 seconds. The traffic run produced the same
+classification; both saved observation streams produced the same
+classification on offline replay.
+The readmission gate now requires the lease deadline to exceed the serving
+authority's committed timestamp, no committed-time regression, unchanged
+incarnation in every stopped-node snapshot and replacement transition poll,
+and monotonic incarnation after restart. A complete serving map without the
+stopped node's record is contradictory. Every available serving map must be
+complete, have a primary in each acting set and a uniform, nonregressing
+epoch. Peering may temporarily withhold the map.
+If the pre-restart map is unavailable, the readmission report records that
+missing baseline as `unconfirmed` without changing the replacement verdict.
+This establishes readmission as an unplaced node, not selection as a spare.
+The next repeated-fault trial must
+confirm selection and historical backfill after another serving node fails,
+while retaining the earlier replacement evidence and a single S3 history.
 
 ### Authority leadership changes during storage recovery
 

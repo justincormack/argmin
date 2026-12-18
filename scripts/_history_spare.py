@@ -9,7 +9,7 @@ import sys
 import time
 
 import _history_leadership as leadership
-from _history_authority import INITIAL, LIVE, VOTERS, authority, observe, serving
+from _history_authority import INITIAL, LIVE, VOTERS, authority, clock_refusal, observe, serving
 from _history_storage import (METRICS, SAMPLES, check_log_progress, load, maintenance_checks,
                               maintenance_writes, participants, phase_attempts, read_db,
                               request_checks, sample_metrics, shard_evidence)
@@ -28,6 +28,161 @@ def snapshot(root, binary, endpoint, trial, stop_status, pids):
     return dict(start_ns=start, end_ns=time.monotonic_ns(), participants=processes,
                 stop_status=int(stop_status), metrics_start=opening, metrics=closing,
                 stores=stores, shards=shards, **sample)
+
+
+def assess_readmission(before, stopped, previous, observations, final):
+    """Classify the returned node separately from the replacement verdict."""
+    def decimal(value):
+        return isinstance(value, str) and value.isdecimal()
+
+    old = before["nodes"].get("0", {})
+    current = final["nodes"].get("0", {})
+    old_incarnation = old.get("incarnation")
+    new_incarnation = current.get("incarnation")
+    new_process = final["participants"]["storage0"]
+    participants_stable = all(
+        final["participants"][name] == previous["participants"][name]
+        and final["participants"][name]["alive"]
+        for name in ROLES if name != "storage0")
+    authority_before = authority(previous)
+    stable = bool(authority_before) and all(
+        authority(sample) == authority_before and not clock_refusal(sample)
+        for sample in [before, *stopped, *observations])
+    clock_error = leadership.leadership_error([before, *stopped, *observations])
+    expected_pgs = {str(pg) for pg in range(8)}
+    expected_nodes = {str(node) for node in range(4)}
+    old_process = before["participants"]["storage0"]
+
+    def stopped_record_consistent(sample):
+        node = sample.get("nodes", {}).get("0")
+        if node is None:
+            return set(sample.get("routes", {})) != expected_pgs
+        return node.get("incarnation") == old_incarnation
+
+    def stopped_process_consistent(sample):
+        if "participants" not in sample:
+            return "start_ns" not in sample
+        return (sample.get("stop_status") == 143
+                and sample["participants"].get("storage0") == dict(old_process, alive=False))
+
+    stopped_consistent = (decimal(old_incarnation) and old_process["alive"]
+                          and previous.get("nodes", {}).get("0", {}).get("incarnation") == old_incarnation
+                          and previous.get("nodes", {}).get("0", {}).get("lease_deadline_ms") == "-"
+                          and all(stopped_record_consistent(sample)
+                                  and stopped_process_consistent(sample)
+                                  for sample in stopped))
+    incarnation_sequence = [old_incarnation] + [
+        sample["nodes"]["0"].get("incarnation") for sample in observations
+        if sample["nodes"].get("0")]
+    incarnation_monotonic = (all(decimal(value) for value in incarnation_sequence)
+                             and all(int(left) <= int(right)
+                                     for left, right in zip(incarnation_sequence,
+                                                            incarnation_sequence[1:])))
+    incarnation_advanced = (incarnation_monotonic and decimal(new_incarnation)
+                            and int(new_incarnation) > int(old_incarnation))
+    deadline = current.get("lease_deadline_ms", "")
+    leader_clock = final["voters"].get(authority_before["leader"], {}) if authority_before else {}
+    committed = leader_clock.get("committed_timestamp_high_water_ms", "")
+    leased = (decimal(deadline) and decimal(committed)
+              and int(deadline) > int(committed))
+    unavailable_maps = sum(not sample["routes"] for sample in observations)
+
+    def coherent_epoch(sample):
+        routes = sample.get("routes", {})
+        if set(routes) != expected_pgs or set(sample.get("nodes", {})) != expected_nodes:
+            return None
+        values = [route.get("epoch") for route in routes.values()]
+        if not all(decimal(value) for value in values) or len(set(values)) != 1:
+            return None
+        for route in routes.values():
+            acting = route.get("acting_set")
+            primary = route.get("primary")
+            if (not isinstance(acting, list) or len(acting) != 3
+                    or any(type(node) is not int for node in acting)
+                    or len(set(acting)) != 3 or not decimal(primary)
+                    or int(primary) not in acting
+                    or route.get("state") != "Active" or route.get("serving") != "true"):
+                return None
+        return int(values[0])
+
+    epoch = coherent_epoch(previous)
+    baseline_map_coherent = epoch is not None
+    membership_unchanged = baseline_map_coherent and bool(final["routes"])
+    for sample in observations:
+        routes = sample["routes"]
+        if not routes:
+            continue
+        observed_epoch = coherent_epoch(sample)
+        if observed_epoch is None:
+            membership_unchanged = False
+            continue
+        if epoch is None or observed_epoch < epoch:
+            membership_unchanged = False
+        epoch = observed_epoch
+        if (baseline_map_coherent and any(
+                sorted(route["acting_set"]) != sorted(previous["routes"][pg]["acting_set"])
+                for pg, route in routes.items())):
+            membership_unchanged = False
+    unplaced = all(0 not in route.get("acting_set", ()) for sample in observations
+                   for route in sample["routes"].values())
+    no_s3_requests = all(
+        sample["metrics"]["request_start_total"] == previous["metrics"]["request_start_total"]
+        for sample in observations if "metrics" in sample)
+    readmitted = (new_process["alive"] and
+                  new_process["pid"] != before["participants"]["storage0"]["pid"] and
+                  incarnation_advanced and stopped_consistent and leased and stable
+                  and not clock_error and membership_unchanged and
+                  unplaced and no_s3_requests and participants_stable)
+    return dict(format="s3-storage-readmission-observation-v2",
+                classification="readmitted_unplaced" if readmitted else "unconfirmed",
+                elapsed_ms=(final["end_ns"] - observations[0]["start_ns"]) / 1e6,
+                old_incarnation=old_incarnation, new_incarnation=new_incarnation,
+                restarted_process=new_process, incarnation_advanced=incarnation_advanced,
+                stopped_incarnation_consistent=stopped_consistent,
+                readmission_incarnation_monotonic=incarnation_monotonic,
+                lease_restored=leased, lease_deadline_ms=deadline,
+                authority_committed_timestamp_ms=committed,
+                authority_stable=stable, leadership_error=clock_error,
+                participants_stable=participants_stable,
+                pre_restart_map_coherent=baseline_map_coherent,
+                placement_membership_unchanged=membership_unchanged,
+                unavailable_map_polls=unavailable_maps, unplaced=unplaced,
+                no_foreground_s3=no_s3_requests,
+                observations=[dict(start_ns=sample["start_ns"], end_ns=sample.get("end_ns"),
+                                   at_ns=sample["at_ns"], voters=sample["voters"],
+                                   nodes=sample["nodes"], routes=sample["routes"],
+                                   runtime_map_error=sample.get("runtime_map_error"),
+                                   diagnostic=sample.get("diagnostic"),
+                                   metrics={"request_start_total":
+                                            sample["metrics"]["request_start_total"]},
+                                   participants=sample.get("participants"))
+                              for sample in observations])
+
+
+def observe_readmission(directory, binary, endpoint, scenario, stop_status, pids):
+    """Return the original disk after the S3 verdict, without issuing S3 requests."""
+    before = load(directory, "before")
+    transitions = [json.loads(line) for line in (directory / "transitions.jsonl").read_text().splitlines()]
+    stopped = [load(directory, phase) for phase in PHASES[1:3]]
+    stopped.extend(transitions)
+    stopped.extend(load(directory, phase) for phase in PHASES[3:])
+    previous = stopped[-1]
+    trial = scenario["trial"]
+    deadline = time.monotonic_ns() + 20_000_000_000
+    observations = []
+    while True:
+        start = time.monotonic_ns()
+        sample = dict(start_ns=start, metrics=sample_metrics(endpoint),
+                      **observe(directory.parent, binary))
+        observations.append(sample)
+        node = sample["nodes"].get("0", {})
+        if node.get("lease_deadline_ms", "-") != "-" or time.monotonic_ns() >= deadline:
+            final = snapshot(directory.parent, binary, endpoint, trial, stop_status, pids)
+            observations.append(final)
+            report = assess_readmission(before, stopped, previous, observations, final)
+            if report["classification"] == "readmitted_unplaced" or time.monotonic_ns() >= deadline:
+                return report
+        time.sleep(0.5)
 
 
 def observe_replacement(directory, binary, endpoint, scenario, stop_status, pids):
@@ -406,6 +561,8 @@ def main(directory, phase, endpoint, binary, stop_status, status, *pids):
     scenario = load(directory, "scenario")
     if phase == "result":
         report = result(directory, int(status), participants(pids, ROLES))
+    elif phase == "readmission":
+        report = observe_readmission(directory, binary, endpoint, scenario, stop_status, pids)
     elif phase == "quiet_end":
         report = observe_replacement(directory, binary, endpoint, scenario, stop_status, pids)
     else:
