@@ -84,6 +84,19 @@ corresponding error.
 
 ## Behavior notes
 
+### Presigned PUT with an unsigned copy source has two error XML formats
+
+In the shared PickBucket regression test, both AWS S3 and Argmin reject a
+presigned `PutObject` request carrying an unsigned `x-amz-copy-source` header
+with `403 AccessDenied` and `HeadersNotSigned` naming that header. For this
+specific request, AWS S3 omitted the XML declaration before the `<Error>`
+element, while Argmin included it. The test accepts those two complete error
+bodies using `assert_shape_one_of`; every error field and message remains
+pinned. This exception does not apply to other unsigned-header responses.
+
+See `test_presigned_put_cannot_become_copy_object_with_unsigned_source` in
+[presigned.rs](../crates/s3-tests/tests/presigned.rs).
+
 ### STS and temporary session credentials are unsupported
 
 The supported deployment uses configured S3 access key credentials. STS is not

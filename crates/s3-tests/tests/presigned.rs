@@ -8,10 +8,13 @@ use auth::credential::SecretKey;
 use aws_lc_rs::hmac;
 use aws_sdk_s3::primitives::ByteStream;
 use s3_tests::{
-    create_public_bucket, object_url, presign_url_with_credentials,
+    assert_s3_err_code, create_public_bucket, object_url, presign_url_with_credentials,
     presign_url_without_host_signed_header, raw_fetch_url,
     send_signed_request_with_unsigned_headers, send_signed_request_without_host_signed_header,
-    shape::{assert_shape, assert_status_and_body, error_response_headers, expected_error, shape},
+    shape::{
+        assert_shape, assert_shape_one_of, assert_status_and_body, error_response_headers,
+        expected_error, shape,
+    },
     sse_c_header_values, test_sse_c_key, unique_account_regional_bucket, unique_bucket,
     PresignedRequest, SignedRequestCredentials, CTX,
 };
@@ -1117,6 +1120,102 @@ fn test_presigned_sigv4_unsigned_acl_header_reports_headers_not_signed() {
         assert_headers_not_signed_error(status, &body, "x-amz-acl");
 
         cleanup(&bucket, &["unsigned-acl-presigned-auth"]).await;
+    });
+}
+
+#[test]
+fn test_presigned_put_cannot_become_copy_object_with_unsigned_source() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = setup_bucket().await;
+        let source_key = "private-source";
+        let destination_key = "upload-slot";
+        let source_body = b"private source content";
+
+        client
+            .put_object()
+            .bucket(&bucket)
+            .key(source_key)
+            .body(ByteStream::from_static(source_body))
+            .send()
+            .await
+            .unwrap();
+
+        let presigned = presign_object(
+            "PUT",
+            &bucket,
+            destination_key,
+            None,
+            Duration::from_secs(900),
+            NO_HEADERS,
+            None,
+        );
+        let copy_source = format!("{bucket}/{source_key}");
+        let mut response = with_presigned_headers!(agent().put(presigned.uri()), presigned)
+            .header("x-amz-copy-source", &copy_source)
+            .send(&[] as &[u8])
+            .expect("transport error");
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().expect("valid response header").to_string(),
+                )
+            })
+            .collect();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .expect("read error response body");
+        let response = s3_tests::RawResponse {
+            status,
+            headers,
+            body,
+            body_read_error: None,
+        };
+        let expected = expected_error::headers_not_signed("x-amz-copy-source");
+        let without_declaration = expected
+            .strip_prefix("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            .expect("expected error has XML declaration")
+            .to_string();
+        // See the presigned copy-source XML declaration note in guides/aws-compatibility.md.
+        assert_shape_one_of(
+            "presigned PUT with unsigned copy source",
+            &response,
+            &[
+                shape()
+                    .status(403)
+                    .headers(error_response_headers())
+                    .body(expected),
+                shape()
+                    .status(403)
+                    .headers(error_response_headers())
+                    .body(without_declaration),
+            ],
+        );
+
+        let destination = client
+            .get_object()
+            .bucket(&bucket)
+            .key(destination_key)
+            .send()
+            .await;
+        assert_s3_err_code(&destination, "NoSuchKey");
+
+        let source = client
+            .get_object()
+            .bucket(&bucket)
+            .key(source_key)
+            .send()
+            .await
+            .unwrap();
+        let unchanged = source.body.collect().await.unwrap().into_bytes();
+        assert_eq!(&unchanged[..], source_body);
+
+        cleanup(&bucket, &[source_key, destination_key]).await;
     });
 }
 
