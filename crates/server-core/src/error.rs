@@ -20,7 +20,7 @@ pub enum ManagedEncryptionReadHeaderContext {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManagedEncryptionReadHeader {
     ServerSideEncryption { value: String },
-    KmsKeyId,
+    KmsKeyId { value: String },
 }
 
 #[derive(Debug, thiserror::Error)]

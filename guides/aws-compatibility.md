@@ -84,6 +84,25 @@ corresponding error.
 
 ## Behavior notes
 
+### S3 error details observed on 2026-12-18
+
+For presigned GET requests with a bad signature, AWS returned the same six
+`SignatureDoesNotMatch` diagnostic elements in different orders. One response
+started with `CanonicalRequestBytes`, another with `AWSAccessKeyId` followed
+by `StringToSignBytes`. Argmin emits a fixed order. The
+[presigned tests](../crates/s3-tests/tests/presigned.rs) match these elements
+by name, require each exactly once and keep the surrounding XML in order.
+
+Repeated oversized user metadata, system metadata and website redirect PUTs
+returned `MaxSizeAllowed` before `Size` in `MetadataTooLarge`. The tests
+pin that order and both values.
+
+For a lone `x-amz-server-side-encryption-aws-kms-key-id` header, standard
+GET, range GET and part-number GET returned `InvalidArgument` naming the
+unsupported header and echoing its value. GetObjectAttributes, UploadPartCopy
+and CompleteMultipartUpload instead named `x-amz-server-side-encryption`
+and required `aws:kms`.
+
 ### Presigned PUT with an unsigned copy source has two error XML formats
 
 In the shared PickBucket regression test, both AWS S3 and Argmin reject a

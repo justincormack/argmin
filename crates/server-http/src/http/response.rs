@@ -359,8 +359,8 @@ fn client_error_message(err: &ServerError) -> String {
         ServerError::UploadPartMissingUploadId | ServerError::UploadPartCopyMissingUploadId => {
             "This operation does not accept partNumber without uploadId".to_string()
         }
-        ServerError::InvalidManagedEncryptionReadHeader { header, .. } => {
-            managed_encryption_read_header_message(header).to_string()
+        ServerError::InvalidManagedEncryptionReadHeader { context, header } => {
+            managed_encryption_read_header_details(*context, header).message.to_string()
         }
         ServerError::InvalidVersionId { .. } => "Invalid version id specified".to_string(),
         ServerError::MalformedXML { .. } => {
@@ -566,51 +566,37 @@ fn client_error_message(err: &ServerError) -> String {
     }
 }
 
-fn managed_encryption_read_header_argument(
-    header: &ManagedEncryptionReadHeader,
-) -> (&'static str, Option<&str>) {
-    match header {
-        ManagedEncryptionReadHeader::ServerSideEncryption { value } => {
-            ("x-amz-server-side-encryption", Some(value.as_str()))
-        }
-        ManagedEncryptionReadHeader::KmsKeyId => ("x-amz-server-side-encryption", None),
-    }
+struct ManagedEncryptionReadHeaderDetails<'a> {
+    message: &'static str,
+    argument_name: &'static str,
+    argument_value: Option<&'a str>,
+    xml_declaration: bool,
 }
 
-fn managed_encryption_read_header_message(header: &ManagedEncryptionReadHeader) -> &'static str {
-    match header {
-        ManagedEncryptionReadHeader::ServerSideEncryption { .. } => {
-            "x-amz-server-side-encryption header is not supported for this operation."
-        }
-        ManagedEncryptionReadHeader::KmsKeyId => {
-            "Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms"
-        }
-    }
-}
-
-fn managed_encryption_read_header_uses_xml_declaration(
+fn managed_encryption_read_header_details(
     context: ManagedEncryptionReadHeaderContext,
     header: &ManagedEncryptionReadHeader,
-) -> bool {
-    match (context, header) {
-        (
-            ManagedEncryptionReadHeaderContext::StandardObjectRead,
-            ManagedEncryptionReadHeader::ServerSideEncryption { .. }
-            | ManagedEncryptionReadHeader::KmsKeyId,
-        ) => true,
-        (
-            ManagedEncryptionReadHeaderContext::ObjectAttributes,
-            ManagedEncryptionReadHeader::ServerSideEncryption { .. },
-        ) => true,
-        (
-            ManagedEncryptionReadHeaderContext::ObjectAttributes,
-            ManagedEncryptionReadHeader::KmsKeyId,
-        )
-        | (
-            ManagedEncryptionReadHeaderContext::Multipart,
-            ManagedEncryptionReadHeader::ServerSideEncryption { .. }
-            | ManagedEncryptionReadHeader::KmsKeyId,
-        ) => false,
+) -> ManagedEncryptionReadHeaderDetails<'_> {
+    use ManagedEncryptionReadHeaderContext::{Multipart, StandardObjectRead};
+    match header {
+        ManagedEncryptionReadHeader::ServerSideEncryption { value } => ManagedEncryptionReadHeaderDetails {
+            message: "x-amz-server-side-encryption header is not supported for this operation.",
+            argument_name: "x-amz-server-side-encryption",
+            argument_value: Some(value),
+            xml_declaration: context != Multipart,
+        },
+        ManagedEncryptionReadHeader::KmsKeyId { value } if context == StandardObjectRead => ManagedEncryptionReadHeaderDetails {
+            message: "x-amz-server-side-encryption-aws-kms-key-id header is not supported for this operation.",
+            argument_name: "x-amz-server-side-encryption-aws-kms-key-id",
+            argument_value: Some(value),
+            xml_declaration: true,
+        },
+        ManagedEncryptionReadHeader::KmsKeyId { .. } => ManagedEncryptionReadHeaderDetails {
+            message: "Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms",
+            argument_name: "x-amz-server-side-encryption",
+            argument_value: None,
+            xml_declaration: false,
+        },
     }
 }
 
@@ -1035,26 +1021,19 @@ impl S3Response {
             ServerError::InvalidManagedEncryptionReadHeader {
                 context, header, ..
             } => {
-                let (argument_name, argument_value) =
-                    managed_encryption_read_header_argument(header);
-                let body = if managed_encryption_read_header_uses_xml_declaration(*context, header)
-                {
-                    xml::invalid_argument_error_xml(
-                        managed_encryption_read_header_message(header),
-                        argument_name,
-                        argument_value,
-                        request_id,
-                        host_id,
-                    )
+                let details = managed_encryption_read_header_details(*context, header);
+                let format_error = if details.xml_declaration {
+                    xml::invalid_argument_error_xml
                 } else {
-                    xml::invalid_argument_error_xml_no_decl(
-                        managed_encryption_read_header_message(header),
-                        argument_name,
-                        argument_value,
-                        request_id,
-                        host_id,
-                    )
+                    xml::invalid_argument_error_xml_no_decl
                 };
+                let body = format_error(
+                    details.message,
+                    details.argument_name,
+                    details.argument_value,
+                    request_id,
+                    host_id,
+                );
                 Self::new(400).chunked_xml_body(body)
             }
             ServerError::InvalidVersionId {

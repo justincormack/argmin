@@ -5992,10 +5992,12 @@ fn reject_managed_encryption_read_headers(
             },
         });
     }
-    if req.header(SSE_KMS_KEY_ID_HEADER).is_some() {
+    if let Some(value) = req.header(SSE_KMS_KEY_ID_HEADER) {
         return Err(ServerError::InvalidManagedEncryptionReadHeader {
             context,
-            header: ManagedEncryptionReadHeader::KmsKeyId,
+            header: ManagedEncryptionReadHeader::KmsKeyId {
+                value: value.to_string(),
+            },
         });
     }
     Ok(())

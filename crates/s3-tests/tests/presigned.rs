@@ -321,7 +321,7 @@ fn assert_signature_does_not_match(status: u16, body: &str, signature_provided: 
             .status(403)
             .sub("access_key", CTX.access_key())
             .sub("signature_provided", signature_provided)
-            .body(SIGNATURE_MISMATCH_BODY),
+            .body_with_unordered_error_details(SIGNATURE_MISMATCH_BODY),
     );
 }
 
@@ -2093,7 +2093,7 @@ fn test_presigned_get_bad_signature() {
                 .headers(error_response_headers())
                 .sub("access_key", CTX.access_key())
                 .sub("signature_provided", "0".repeat(64))
-                .body(SIGNATURE_MISMATCH_BODY),
+                .body_with_unordered_error_details(SIGNATURE_MISMATCH_BODY),
         );
 
         cleanup(&bucket, &["obj"]).await;

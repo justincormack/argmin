@@ -544,9 +544,10 @@ fn test_object_read_rejects_managed_encryption_request_headers() {
             "x-amz-server-side-encryption",
             "AES256",
         );
-        let invalid_kms_key_body = expected_error::invalid_argument(
-            "Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms",
-            "x-amz-server-side-encryption",
+        let invalid_kms_key_body = expected_error::invalid_argument_with_value(
+            "x-amz-server-side-encryption-aws-kms-key-id header is not supported for this operation.",
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:111122223333:key/example",
         );
         let get_with_sse = raw_object_with(
             "GET",

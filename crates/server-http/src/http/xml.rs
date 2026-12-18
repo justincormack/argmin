@@ -1075,13 +1075,13 @@ pub fn metadata_too_large_error_xml(
          <Error>\
          <Code>MetadataTooLarge</Code>\
          <Message>Your metadata headers exceed the maximum allowed metadata size</Message>\
-         <Size>{}</Size>\
          <MaxSizeAllowed>{}</MaxSizeAllowed>\
+         <Size>{}</Size>\
          <RequestId>{}</RequestId>\
          <HostId>{}</HostId>\
          </Error>",
-        size,
         max_size_allowed,
+        size,
         xml_escape(request_id),
         xml_escape(host_id),
     )

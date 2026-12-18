@@ -283,6 +283,12 @@ fn match_template(
         match segment {
             Segment::Literal(literal) => {
                 if !actual[pos..].starts_with(literal) {
+                    let pos = pos
+                        + actual[pos..]
+                            .bytes()
+                            .zip(literal.bytes())
+                            .take_while(|(a, b)| a == b)
+                            .count();
                     return Err(format!(
                         "{context}: mismatch at byte {pos}\nexpected literal: {literal:?}\nactual from there: {:?}\ntemplate: {template:?}",
                         context_window(actual, pos),
@@ -425,9 +431,30 @@ pub fn assert_error_ids_match_headers(operation: &str, response: &RawResponse) {
     }
 }
 
+// Keep the envelope exact. Each detail is a single text element, so a
+// wildcard cannot consume an unexpected sibling or a duplicate field.
+fn error_fields(body: &str) -> Option<BTreeMap<&str, &str>> {
+    let (prefix, rest) = body.split_once("</Message>")?;
+    let (mut details, suffix) = rest.split_once("<RequestId>")?;
+    let mut fields = BTreeMap::from([("error prefix", prefix), ("error suffix", suffix)]);
+    while !details.is_empty() {
+        let (name, rest) = details.strip_prefix('<')?.split_once('>')?;
+        let (value, closing) = rest.split_once('<')?;
+        details = closing
+            .strip_prefix('/')?
+            .strip_prefix(name)?
+            .strip_prefix('>')?;
+        if fields.insert(name, value).is_some() {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
 #[derive(Clone, Debug)]
 enum BodySpec {
     Template(String),
+    UnorderedErrorDetails(String),
     Empty,
 }
 
@@ -486,6 +513,13 @@ impl ShapeSpec {
         self
     }
 
+    /// Match the complete error envelope, allowing only the flat detail
+    /// elements between Message and RequestId to change order.
+    pub fn body_with_unordered_error_details(mut self, template: impl Into<String>) -> Self {
+        self.body = Some(BodySpec::UnorderedErrorDetails(template.into()));
+        self
+    }
+
     /// Expect an empty body.
     pub fn body_empty(mut self) -> Self {
         self.body = Some(BodySpec::Empty);
@@ -538,6 +572,27 @@ impl ShapeSpec {
                     &self.subs,
                     &mut captures,
                 )?;
+            }
+            Some(BodySpec::UnorderedErrorDetails(template)) => {
+                let expected = error_fields(template).expect("invalid error template");
+                let actual = error_fields(&response.body)
+                    .ok_or_else(|| format!("{operation}: malformed or duplicate error details"))?;
+                if expected.keys().ne(actual.keys()) {
+                    return Err(format!(
+                        "{operation}: expected error fields {:?}, got {:?}",
+                        expected.keys(),
+                        actual.keys()
+                    ));
+                }
+                for (field, pattern) in expected {
+                    match_template(
+                        &format!("{operation}: {field}"),
+                        pattern,
+                        actual[field],
+                        &self.subs,
+                        &mut captures,
+                    )?;
+                }
             }
             Some(BodySpec::Empty) if !response.body.is_empty() => {
                 return Err(format!(
@@ -1220,6 +1275,51 @@ mod tests {
     }
 
     #[test]
+    fn literal_mismatch_reports_first_different_byte_after_long_prefix() {
+        let prefix = "a".repeat(160);
+        let err = match_template(
+            "test",
+            &format!("{prefix}é"),
+            &format!("{prefix}è"),
+            &BTreeMap::new(),
+            &mut BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("mismatch at byte 161"));
+        assert!(err.contains('è'));
+    }
+
+    #[test]
+    fn unordered_error_details_keep_exact_fields_values_and_envelope() {
+        let template =
+            error_template().replace("</Message>", "</Message><A>{any}</A><B>{value}</B>");
+        let spec = shape()
+            .sub("code", "InvalidArgument")
+            .sub("value", "exact")
+            .body_with_unordered_error_details(template);
+        let check = |details: &str| {
+            let body = error_body("InvalidArgument")
+                .replace("</Message>", &format!("</Message>{details}"));
+            spec.check("test", &response(400, &[], &body))
+        };
+        let captures = check("<B>exact</B><A>text</A>").unwrap();
+        assert_eq!(captures["request_id"], REQUEST_ID);
+        assert_eq!(captures["host_id"], HOST_ID);
+        for invalid in [
+            "<A>text</A>",
+            "<A>text</A><B>wrong</B>",
+            "<A></A><B>exact</B>",
+            "<A>text</A><A>text</A><B>exact</B>",
+            "<A>text</A><Extra>extra</Extra><B>exact</B>",
+            "<A><Extra>extra</Extra></A><B>exact</B>",
+            "<A>text</B><B>exact</B>",
+            "<A>text</A><B>exact</B><RequestId>extra</RequestId>",
+        ] {
+            assert!(check(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
     fn template_rejects_bad_placeholder_shape() {
         let mut captures = BTreeMap::new();
         let err = match_template(
@@ -1794,7 +1894,7 @@ mod tests {
             expected_error::metadata_too_large(3000, 2048),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MetadataTooLarge</Code>\
              <Message>Your metadata headers exceed the maximum allowed metadata size</Message>\
-             <Size>3000</Size><MaxSizeAllowed>2048</MaxSizeAllowed>\
+             <MaxSizeAllowed>2048</MaxSizeAllowed><Size>3000</Size>\
              <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
         );
     }
