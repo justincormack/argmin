@@ -65,7 +65,7 @@ fn build_placed_segment_shard_backfill_plan(
     }
 
     Ok(PlacedSegmentShardBackfillPlan {
-        source_health,
+        source: BackfillSource::Inspected(source_health),
         desired_health,
         already_present,
         copy_targets,
@@ -574,27 +574,24 @@ enum RecoverableShardReadFailure {
     TemporarilyUnavailable(StoreError),
 }
 
+fn storage_node_transport_unavailable(error: &StoreError) -> bool {
+    error.storage_node_failure_class()
+        == Some(crate::error::StorageNodeFailureClass::TransportInterrupted)
+        || matches!(
+            error,
+            StoreError::Io {
+                context: "connect storage-node RPC endpoint"
+                    | "connect storage-node RPC socket"
+                    | "connect storage-node read-handle RPC endpoint",
+                ..
+            }
+        )
+}
+
 fn placed_segment_recoverable_shard_error(
     error: ShardIoError,
 ) -> Result<RecoverableShardReadFailure, StoreError> {
-    let temporarily_unavailable = match &error {
-        ShardIoError::Store { source, .. }
-            if source.storage_node_failure_class()
-                == Some(crate::error::StorageNodeFailureClass::TransportInterrupted) =>
-        {
-            true
-        }
-        ShardIoError::Store {
-            source: StoreError::Io { context, .. },
-            ..
-        } => matches!(
-            *context,
-            "connect storage-node RPC endpoint"
-                | "connect storage-node RPC socket"
-                | "connect storage-node read-handle RPC endpoint"
-        ),
-        _ => false,
-    };
+    let temporarily_unavailable = matches!(&error, ShardIoError::Store { source, .. } if storage_node_transport_unavailable(source));
     if temporarily_unavailable {
         return Ok(RecoverableShardReadFailure::TemporarilyUnavailable(
             shard_io_error_to_store(error),
@@ -860,9 +857,9 @@ mod backfill_plan_tests {
                 usize::from(plan.source_remaining_tolerance()),
                 expected_tolerance
             );
-            prop_assert_eq!(plan.source_health.valid_shards, source_valid_count);
+            prop_assert_eq!(plan.source_health().valid_shards, source_valid_count);
             prop_assert_eq!(
-                plan.source_health.risk,
+                plan.source_health().risk,
                 if source_valid_count == total_shards {
                     PlacedSegmentShardSetRisk::Healthy
                 } else if source_recoverable {

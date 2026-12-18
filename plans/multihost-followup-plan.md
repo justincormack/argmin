@@ -673,6 +673,27 @@ evidence each reject without mutation. A same-topology operator or unrelated
 recovery transition after the outage chain must cancel restoration permanently,
 rather than allowing the old maintenance record to override the newer intent.
 
+**Historical payload backfill during primary loss (2026-12-18).** The
+[storage outage trials](distributed-correctness-testing-plan.md#automatic-replacement-during-a-storage-only-outage)
+exposed a dependency on the original data PG primary. The scanner deferred
+the entire segment when it could not fetch the first retained acknowledgement.
+The worker repeated that lookup during replanning.
+
+Both paths now check the destination files and acknowledgements first.
+When work remains and transport to the historical primary fails, read
+the retained shards and verify the reconstructed stored segment against
+the metadata CRC-64/NVME. Only then regenerate the missing destination
+shards, including parity. The worker verifies the source again after
+claiming durable work and reuses those bytes for encoding. It registers
+the new acknowledgements and verifies the destination before completing
+the claim. Schedule this fallback with zero assumed spare tolerance.
+The ordinary path retains direct copies backed by historical acknowledgements.
+
+The regression `backfill_recovers_while_historical_primary_is_offline`
+uses an unavailable Unix socket throughout discovery and execution. It
+checks that mismatched segment checksums fail and compares regenerated
+acknowledgements with the originals.
+
 ### 3.4 Node Replacement Ceremony
 
 Loss of established durable state is replacement, not initialization or path

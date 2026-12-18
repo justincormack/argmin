@@ -1691,8 +1691,15 @@ pub(crate) struct PlacedSegmentShardBackfillCopyTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BackfillSource {
+    Inspected(PlacedSegmentShardSetHealth),
+    VerifiedSegment(Vec<u8>),
+    Unneeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlacedSegmentShardBackfillPlan {
-    pub source_health: PlacedSegmentShardSetHealth,
+    pub source: BackfillSource,
     pub desired_health: PlacedSegmentShardSetHealth,
     pub already_present: Vec<ShardIndex>,
     pub copy_targets: Vec<PlacedSegmentShardBackfillCopyTarget>,
@@ -1749,6 +1756,14 @@ pub(crate) struct PlacedSegmentShardBackfillCandidateScanCursor {
 }
 
 impl PlacedSegmentShardBackfillPlan {
+    #[cfg(test)]
+    fn source_health(&self) -> &PlacedSegmentShardSetHealth {
+        let BackfillSource::Inspected(health) = &self.source else {
+            panic!("expected inspected source shards");
+        };
+        health
+    }
+
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.copy_targets.is_empty()
@@ -1758,11 +1773,14 @@ impl PlacedSegmentShardBackfillPlan {
 
     #[must_use]
     pub fn source_remaining_tolerance(&self) -> u8 {
-        let tolerance = match self.source_health.risk {
-            PlacedSegmentShardSetRisk::Healthy => self
-                .source_health
+        // A verified segment proves recoverability, but no spare tolerance.
+        let BackfillSource::Inspected(health) = &self.source else {
+            return 0;
+        };
+        let tolerance = match health.risk {
+            PlacedSegmentShardSetRisk::Healthy => health
                 .total_shards
-                .saturating_sub(self.source_health.required_shards),
+                .saturating_sub(health.required_shards),
             PlacedSegmentShardSetRisk::Degraded {
                 tolerance_remaining,
             } => tolerance_remaining,

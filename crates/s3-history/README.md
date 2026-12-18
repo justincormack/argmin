@@ -239,7 +239,7 @@ done
 The command runs both trials even if the first fails. It exits nonzero on
 any failure, including incomplete historical backfill. Keep both directories.
 The Python regressions accept an exercised pair with legal histories and
-successful activation, including the [known backfill gap](../../plans/distributed-correctness-testing-plan.md#automatic-replacement-during-a-storage-only-outage).
+successful activation, including captures of the [original backfill failure](../../plans/distributed-correctness-testing-plan.md#automatic-replacement-during-a-storage-only-outage).
 They change copies of the evidence in memory. Only the saved supervisor
 `result.json` gives the original scenario verdict.
 

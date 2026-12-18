@@ -2844,6 +2844,13 @@ impl BackfillRouteFixture {
 }
 
 fn backfill_route_fixture(payload: &[u8]) -> BackfillRouteFixture {
+    backfill_route_fixture_with_primary(payload, true)
+}
+
+fn backfill_route_fixture_with_primary(
+    payload: &[u8],
+    primary_available: bool,
+) -> BackfillRouteFixture {
     let tmp = test_util::tempdir();
     let source_node_ids = [
         NodeId::new(1),
@@ -3001,6 +3008,15 @@ fn backfill_route_fixture(payload: &[u8]) -> BackfillRouteFixture {
     )
     .unwrap();
     desired_map.test_install_historical_pg_routes([source_route.clone()]);
+    if !primary_available {
+        assert_eq!(source_route.primary_node_id(), NodeId::new(1));
+        desired_map
+            .install_unix_storage_node_clients([LocalUnixStorageNodeClientConfig::new(
+                source_route.primary_node_id(),
+                tmp.path().join("offline.sock"),
+            )])
+            .unwrap();
+    }
     let desired_map = Arc::new(desired_map);
     let desired_cluster =
         crate::StorageCluster::from_static_local_map(Arc::clone(&desired_map)).unwrap();
@@ -3149,7 +3165,7 @@ fn placed_segment_payload_shard_backfill_plan_identifies_direct_copy_targets() {
         )
         .unwrap();
     assert_eq!(
-        plan.source_health.risk,
+        plan.source_health().risk,
         crate::cluster::PlacedSegmentShardSetRisk::Healthy
     );
     assert!(!plan.is_complete());
@@ -3784,7 +3800,7 @@ fn placed_segment_payload_direct_copy_backfill_rejects_unrecoverable_targets() {
         )
         .unwrap();
     assert_eq!(
-        plan.source_health.risk,
+        plan.source_health().risk,
         crate::cluster::PlacedSegmentShardSetRisk::Unrecoverable
     );
     assert!(plan.unrecoverable_targets.contains(&target));
@@ -3841,7 +3857,7 @@ fn placed_segment_payload_backfill_plan_record_derives_durable_priority() {
         .unwrap();
     assert!(!plan.is_complete());
     assert_eq!(
-        plan.source_health.risk,
+        plan.source_health().risk,
         crate::cluster::PlacedSegmentShardSetRisk::Degraded {
             tolerance_remaining: usize::from(fixture.req.ec.m - 1),
         }
@@ -3906,6 +3922,56 @@ fn placed_segment_payload_backfill_plan_record_derives_durable_priority() {
         1,
         "unrecoverable plan must not enqueue another durable backfill row"
     );
+}
+
+#[test]
+fn backfill_recovers_while_historical_primary_is_offline() {
+    let fixture = backfill_route_fixture_with_primary(b"offline-primary-backfill", false);
+    let cluster = &fixture.desired_cluster;
+    record_backfill_scavenger_object_segment_reference(
+        cluster,
+        fixture.source_route.cluster_epoch(),
+        BackfillScavengerSegmentReference::new(fixture.req, &fixture.segment.encrypted),
+        crate::BucketName::try_from("offline-primary-bucket".to_string()).unwrap(),
+        crate::ObjectKey::try_from("offline-primary-key".to_string()).unwrap(),
+    );
+    let summary = cluster
+        .enqueue_placed_segment_shard_backfills_from_scavenger_references(&mut Default::default())
+        .unwrap();
+    assert_eq!(summary.enqueued, 1, "{summary:?}");
+    let rows = cluster
+        .list_placed_segment_shard_backfills(fixture.req.data_pg_id)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].remaining_tolerance, 0);
+    let mut mismatched = rows[0].work_item;
+    mismatched.request.segment_crc64 ^= 1;
+    assert!(matches!(
+        cluster.backfill_placed_segment_payload_shards_for_work_item(&mismatched),
+        Err(crate::StoreError::IntegrityError { .. })
+    ));
+    let written = cluster
+        .backfill_placed_segment_payload_shards_for_work_item(&rows[0].work_item)
+        .unwrap();
+    assert!(!written.is_empty());
+    for shard in written {
+        let original = fixture
+            .segment
+            .written
+            .written_shards
+            .iter()
+            .find(|ack| ack.key == shard.key)
+            .unwrap();
+        assert_eq!(shard.ack, original.ack);
+    }
+    assert!(cluster
+        .placed_segment_payload_shard_backfill_plan(
+            &fixture.source_route,
+            &fixture.desired_route,
+            fixture.req
+        )
+        .unwrap()
+        .is_complete());
 }
 
 #[test]

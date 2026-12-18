@@ -380,7 +380,7 @@ hide a rollback or conflicting state. Bound the independent write's placement
 epoch using authority observations before and after its request interval,
 including when peering interrupts the serving map.
 
-**Open recovery gap.** A second pair exercised loss of the original
+**Original failure.** A second pair exercised loss of the original
 payload primary in both modes. Voter 101 stayed leader in term 1. The
 supervisor observed no transfer, clock intervention or additional S3
 traffic. Both histories replayed identically.
@@ -397,18 +397,40 @@ object, and the durable queues were empty. Neither validation nor new
 writes restored the missing redundancy. Losing another shard could make
 the original object unreadable.
 
-The [multihost recovery workstream](multihost-followup-plan.md#33-automatic-unavailable-node-placement-reconciliation)
-owns the production fix. The [backfill planner](../crates/storage/src/cluster/shard_maintenance.rs)
-inspects the original route and loads acknowledgements from its primary
-when evaluating source health. Investigate that dependency when the
-original primary is unavailable. Reproduce with `history-spare` and
-check `initial_payload_primary` because startup can elect different
-primaries. Require quiet and traffic coverage with that primary down.
-Before validation, all three original hashes must appear at the current
-locations with matching acknowledgements, stable replicas and no outstanding
-work. Every new and backfilled shard, including parity, must match its
-acknowledged size and CRC-64/NVME from its first observation. Continue to
-track re-admission separately.
+**Recovery verification (2026-12-18).** The
+[multihost fix](multihost-followup-plan.md#33-automatic-unavailable-node-placement-reconciliation)
+removes the dependency on the original primary's acknowledgement table
+when that primary is unreachable. The quiet baseline at `2b4499e1`
+reproduced the stall through 119.4 s. The local regression also reproduced
+the scanner deferring its only candidate with the old primary offline.
+
+Run `history-spare` and `history-leadership` in quiet and traffic modes.
+Check `initial_payload_primary` because startup can elect different primaries.
+Require the stopped node to be the original PG 0 primary. Before validation,
+all three original hashes must appear at the current locations with matching
+acknowledgements, stable replicas and no outstanding work. Every new and
+backfilled shard, including parity, must match its acknowledged size and
+CRC-64/NVME from its first observation. Track re-admission separately.
+
+The four qualifying trials stopped storage 0 with `initial_payload_primary`
+equal to 0. Times below run from the start of the outage observation,
+including any leadership transfer. Each trial enqueued one segment and
+wrote three shards. The closing snapshot confirmed the original hashes,
+sizes and CRC-64/NVME acknowledgements on the new placement, stable
+replicas and empty recovery queues. Validation reads caused no further
+repair or backfill. All four histories replayed as legal.
+
+| Authority | Trial | All PGs active | Closing snapshot before validation | Original shards at current locations |
+| --- | --- | --- | --- | --- |
+| Stable | Quiet | 60.8 s | 63.0 s | 3 of 3 |
+| Stable | Traffic | 55.6 s | 58.1 s | 3 of 3 |
+| Transfer | Quiet | 60.2 s | 62.4 s | 3 of 3 |
+| Transfer | Traffic | 58.0 s | 60.3 s | 3 of 3 |
+
+The first stable traffic attempt restored the shards but a poll showed
+the authority leader was not serving. The supervisor classified the
+scenario as unexercised. The table uses the `history-spare-traffic`
+rerun. Both evidence test suites passed (31 spare and 49 leadership checks).
 
 ### Authority leadership changes during storage recovery
 
@@ -455,7 +477,7 @@ reestablishment advanced the new leader's local clock generation from
 | Quiet | 10 of 10 | 220 ms | 45.5 s | 119.2 s | 18 and 33 |
 | Traffic | 15 of 15 | 224 ms | 45.5 s | 119.7 s | 15 and 30 |
 
-Both gates failed on the [same historical backfill gap](#automatic-replacement-during-a-storage-only-outage).
+Both original gates failed on the [same historical backfill gap](#automatic-replacement-during-a-storage-only-outage).
 Storage 0 was the original PG 0 primary. Shard 0 remained on its stopped
 disk. Only shards 1 and 2 were reachable, and the worker wrote no backfill
 shards through the end of validation. The independent outage PUT survived.

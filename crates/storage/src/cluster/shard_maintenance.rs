@@ -2489,11 +2489,49 @@ impl StorageCluster {
         desired_route: &PgRouteSnapshot,
         req: SegmentStoredBytesRequest,
     ) -> Result<PlacedSegmentShardBackfillPlan, StoreError> {
-        let source_health =
-            self.placed_segment_payload_shard_health_for_pg_route_snapshot(source_route, req)?;
         let desired_health =
             self.placed_segment_payload_shard_health_for_pg_route_snapshot(desired_route, req)?;
-        build_placed_segment_shard_backfill_plan(source_health, desired_health)
+        let source = if desired_health.risk == PlacedSegmentShardSetRisk::Healthy {
+            BackfillSource::Unneeded
+        } else {
+            match self.placed_segment_payload_shard_health_for_pg_route_snapshot(source_route, req)
+            {
+                Ok(health) => {
+                    return build_placed_segment_shard_backfill_plan(health, desired_health)
+                }
+                Err(error) if storage_node_transport_unavailable(&error) => {
+                    // The old primary may hold the only copy of the ack table. Verify
+                    // the segment against its metadata CRC before regenerating any shards.
+                    // A self-consistent historical shard alone cannot authorize a direct copy.
+                    let mut segment = Vec::new();
+                    if !self.try_read_placed_segment_stored_bytes_for_pg_route_snapshot_into(
+                        source_route,
+                        req,
+                        None,
+                        &mut segment,
+                        None,
+                        None,
+                    )? {
+                        return Err(StoreError::PlacedSegmentBackfillSourceUnavailable);
+                    }
+                    BackfillSource::VerifiedSegment(segment)
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(PlacedSegmentShardBackfillPlan {
+            source,
+            already_present: desired_health
+                .shards
+                .iter()
+                .filter(|shard| shard.validation.is_valid())
+                .map(|shard| shard.shard_index)
+                .collect(),
+            reconstruction_targets: desired_health.repair_targets(),
+            desired_health,
+            copy_targets: Vec::new(),
+            unrecoverable_targets: Vec::new(),
+        })
     }
 
     #[cfg(test)]
@@ -2631,8 +2669,11 @@ impl StorageCluster {
             return Ok(Vec::new());
         }
 
-        let mut reconstructed_segment = None;
-        if !plan.reconstruction_targets.is_empty() {
+        let mut reconstructed_segment = match plan.source {
+            BackfillSource::VerifiedSegment(segment) => Some(segment),
+            _ => None,
+        };
+        if reconstructed_segment.is_none() && !plan.reconstruction_targets.is_empty() {
             let mut segment = Vec::new();
             if !self.try_read_placed_segment_stored_bytes_for_pg_route_snapshot_into(
                 source_route,
