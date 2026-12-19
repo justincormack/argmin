@@ -20,6 +20,34 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## LogDelivery ACL grants
+
+The [ACL carrier](../crates/s3-types/src/lib.rs) uses
+`ARGMIN-ACL-GRANTS/2\n`. The new `group:log_delivery` grantee represents
+`http://acs.amazonaws.com/groups/s3/LogDelivery` independently of both
+public groups. Version 1 readers cannot represent this grant. Grants remain
+sorted. Version 2 preserves repeated explicit entries for owner enforcement
+and GetObjectAcl readback. Canned ACLs still coalesce identical grants.
+
+The frame participates in the canonical state digest, which advances to
+**17**. [PG schema v22](../crates/storage/src/pg_store/schema_manifests/pg_schema_v22.catalogue)
+pins that digest version and sets the ACL defaults for buckets, objects
+and multipart uploads. The [checkpoint](../crates/storage/src/pg_store/testdata/checkpoint_v13_canonical_v17_pg_v22_sse_s3_v5.hex)
+includes a LogDelivery grant. The [reclaim fixture](../crates/storage/src/pg_store/testdata/checkpoint_v13_canonical_v17_reclaim_rows.hex)
+also carries the new digest. Readers require the current versions.
+
+Checkpoint **13**, applied metadata command **21** and storage RPC **43**
+retain their field grammars. The `_acl_v2.hex` fixtures pin the new
+composites. [Command header inspection and full decoding](../crates/storage/src/metadata_command.rs)
+both reject old and future nested ACL versions. [RPC tests](../crates/storage/src/storage_rpc/tests.rs)
+also reject the old ACL inside a valid version 43 frame.
+
+Control plane command v20, state v32, runtime map digest v3 and RPC v18
+retain their grammars. With canonical state v17 the state aggregate SHA-256 is
+`b53314191926c854b4d6004a54d8d37246b3566344adf7134b37112286b52e86`
+and the RPC operation catalogue SHA-256 is
+`5d04c8310dc7f8793dd087f32419ae1baa6f74831b3aff5c7fbd6c9913e41db4`.
+
 ## Object and bucket tag validation
 
 The [tag carrier](../crates/s3-types/src/tag.rs) now starts with
@@ -655,7 +683,7 @@ to add an inner frame. Neither status permits adding a fallback reader.
 | SSE-S3 checksum-sealing profile | `server-core` | AES-256-GCM with 12-byte nonce and 16-byte tag, selected by outer SSE-S3 state 5. Provisional binding uses AAD `argmin:sse-s3:checksum:v1`; committed-object binding uses the V2 checksum-purpose subject | Recorded: the exact legacy end-to-end vector remains pinned. Every standard-object terminal path, including CompleteMultipartUpload, rewraps the same DEK and reseals checksum metadata under one exact storage-minted object subject; production reads open committed payload/checksum state only through that subject and reject crossed subjects and subjectless committed reads. Multipart upload and part state remains provisional until terminal completion. |
 | Object encryption state | `storage` | SSE-C 7; SSE-S3 5, each containing the sole current `SegmentPayloadCodec` tag (`Cobblestone256SegmentV1 = 2`), `ObjectEncryptionKeyBinding` (`ProvisionalV1 = 1`, `ObjectSubjectV2 = 2`), and a stable random 128-bit encryption-instance identity distinct from the DEK-wrap nonce | Recorded: exact current and v6/v4 and earlier predecessor bytes and rejection are pinned. The retired whole-segment codec tag 1 and unknown codec/key-binding tags are rejected rather than dispatched. Exact retired SSE-C and SSE-S3 whole-segment ciphertext vectors, including their key/nonce-prefix/AAD construction parameters, remain literal immutable rejection/reference evidence even though no compatibility reader exists. Construction requires the writer's canonical zero-nonce/empty-ciphertext absence representation. The storage-owned transition accepts only exact provisional subject provenance and is one-way. Profile-aware geometry is used by stream append, retained payload reads, scavenger/backfill references, and buffer bounds. Production writers generate the encryption identity separately from the wrap nonce so terminal subject binding does not change already-encrypted segment subjects. The independently self-describing nested bump leaves PG schema 9, metadata-command 11, storage-RPC 27, canonical-state 8, and checkpoint 6 unchanged while retaining prior nested-state composites as immutable rejection evidence. The separately versioned canonical object-encryption subject is V2; exact V1 object/purpose bytes and the V1 Cobblestone context/ciphertext remain immutable rejection/reference evidence, while production emits and accepts only V2. |
 | Object-tag and bucket-tag durable carrier | `s3-types` | private text frame `ARGMIN-TAGSET/2\n` plus owner-private canonical XML payload | Recorded: exact empty/Unicode/escaping frames, both cardinality profiles, typed framing/payload failures, round trips, and owner-bound API enforcement |
-| ACL-grants durable carrier | `s3-types` | private text frame `ARGMIN-ACL-GRANTS/1\n` plus owner-private canonical grant payload | Recorded: exact empty and all-grantee/all-permission frames, typed framing/payload failures, round trips, and owner-bound API enforcement |
+| ACL-grants durable carrier | `s3-types` | private text frame `ARGMIN-ACL-GRANTS/2\n` plus owner-private canonical grant payload | Recorded: exact empty and all-grantee/all-permission frames, typed framing/payload failures, round trips, and owner-bound API enforcement |
 | Static cluster manifest schema | `argmin-s3` | required TOML `schema_version = 1` field | Recorded: a bounded structural preflight returns owner-private typed missing/malformed/unsupported-schema results before v1-body deserialization; the complete marker and precedence matrix, versions 0/2 at the runtime loader boundary, and every committed example/generator are pinned |
 | Static topology identity digest | `argmin-s3` | private domain `argmin-static-cluster-topology-v1` plus canonical tagged fields, SHA-256 rendered as lowercase hex | Recorded: exact pre-hash bytes and digest for a compact production-codec fixture join the aggregate vectors and field-sensitivity matrix; the digest is observed inside storage's certified topology and exact storage/control-plane outer identities |
 | Static process identity digest | `argmin-s3` | private domain `argmin-static-cluster-process-identity-v1` plus canonical tagged fields, SHA-256 rendered as lowercase hex | Recorded: exact pre-hash bytes and digest for the same compact fixture join aggregate/process-selection coverage, and the result is pinned in exact storage and both established-state control-plane outer identities |
@@ -1131,7 +1159,7 @@ versions. No rule introduces a fallback decrypter or accepts an older plaintext 
 
 This section records the original version 1 decision. The
 [current tag format](#object-and-bucket-tag-validation) has since advanced to
-version 2. ACL grants remain at version 1.
+version 2. [ACL grants](#logdelivery-acl-grants) have also advanced to version 2.
 
 At the time of this decision the durable tag representation was also the AWS response XML, and the ACL
 representation was an unframed line grammar. Although both parsers are exact and owner-local, their

@@ -839,10 +839,14 @@ mod model {
         }
 
         fn base_get_object_acl_allowed(self) -> bool {
-            (self.bucket.ownership == OwnershipShape::BucketOwnerEnforced
-                && self.requester.can_bucket_owner_account_admin())
-                || self.requester_matches_object_owner()
-                || self.requester_has_read_acp_grant()
+            match self.bucket.ownership {
+                OwnershipShape::BucketOwnerEnforced => {
+                    self.requester.can_bucket_owner_account_admin()
+                }
+                OwnershipShape::ObjectWriter => {
+                    self.requester_matches_object_owner() || self.requester_has_read_acp_grant()
+                }
+            }
         }
 
         fn base_object_tagging_allowed(self) -> bool {

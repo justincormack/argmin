@@ -594,6 +594,12 @@ impl Coordinator {
         owner_canonical_id: &CanonicalUserId,
         permission: AclPermission,
     ) -> bool {
+        if requester.is_anonymous() {
+            return acl_grants.iter().any(|grant| {
+                matches!(grant.grantee(), AclGrantee::CanonicalUser(id) if id.is_anonymous_upload())
+                    && grant.permission().implies(permission)
+            });
+        }
         requester.canonical_user_id().is_some_and(|id| {
             (acl_grants.allows_canonical_user(id, permission)
                 && (id != owner_canonical_id
@@ -720,9 +726,11 @@ impl Coordinator {
         bucket: &BucketSummary,
         object: &StoredObject,
     ) -> bool {
-        (Self::is_bucket_owner_enforced(bucket.ownership_controls.as_ref())
-            && Self::requester_can_bucket_owner_account_admin(requester, bucket))
-            || Self::requester_matches_owner_identity(requester, object.owner())
+        if Self::is_bucket_owner_enforced(bucket.ownership_controls.as_ref()) {
+            return Self::requester_can_bucket_owner_account_admin(requester, bucket);
+        }
+
+        Self::requester_matches_owner_identity(requester, object.owner())
             || object.acl_grants().is_some_and(|grants| {
                 let effective_acl_grants = Self::effective_acl_grants(bucket, grants);
                 Self::requester_has_acl_permission(
@@ -1073,10 +1081,12 @@ impl Coordinator {
             return Cow::Borrowed(acl_grants);
         }
 
-        Cow::Owned(AclGrants::new(
+        // GetObjectAcl returns the effective ACL. IgnorePublicAcls removes
+        // public grants without collapsing repeated entries or service grants.
+        Cow::Owned(AclGrants::from_explicit_grants(
             acl_grants
                 .iter()
-                .filter(|grant| matches!(grant.grantee(), AclGrantee::CanonicalUser(_)))
+                .filter(|grant| !grant.grantee().is_public())
                 .cloned()
                 .collect(),
         ))
@@ -2474,6 +2484,7 @@ impl Coordinator {
             | PutObjectAcl::PublicRead
             | PutObjectAcl::PublicReadWrite
             | PutObjectAcl::AuthenticatedRead
+            | PutObjectAcl::LogDeliveryWrite
             | PutObjectAcl::AwsExecRead
             | PutObjectAcl::BucketOwnerRead
             | PutObjectAcl::BucketOwnerFullControl => {}
@@ -2502,8 +2513,7 @@ impl Coordinator {
                 }
                 Self::ensure_supported_object_acl_grants(acl_grants)?;
                 if Self::blocks_public_acls(bucket.public_access_block.as_ref())
-                    && (Self::acl_grants_grant_public_read(acl_grants)
-                        || Self::acl_grants_grant_public_write(acl_grants))
+                    && acl_grants.iter().any(|grant| grant.grantee().is_public())
                 {
                     return Err(ServerError::AccessDenied);
                 }
@@ -2533,6 +2543,13 @@ impl Coordinator {
                 grants.push(AclGrant::new(
                     AclGrantee::AuthenticatedUsers,
                     AclPermission::Read,
+                ));
+            }
+            PutObjectAcl::LogDeliveryWrite => {
+                grants.push(AclGrant::new(AclGrantee::LogDelivery, AclPermission::Write));
+                grants.push(AclGrant::new(
+                    AclGrantee::LogDelivery,
+                    AclPermission::ReadAcp,
                 ));
             }
             PutObjectAcl::AwsExecRead => {

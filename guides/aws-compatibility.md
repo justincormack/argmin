@@ -450,10 +450,31 @@ Related plan:
 
 ### 3. Bucket logging is not implemented
 
-Bucket logging and the related `LogDelivery` compatibility surface are not
-implemented yet.
+Ordinary PutObject accepts the `log-delivery-write` canned ACL on
+ACL-enabled buckets. It grants the owner full control and the LogDelivery
+group WRITE and READ_ACP. Explicit LogDelivery group grants also round-trip
+through GetObjectAcl. This group grants no access to anonymous or ordinary
+authenticated callers. Bucket logging and the bucket canned ACL remain
+unsupported.
 
-This also means the logging-specific ACL compatibility work remains deferred.
+[PutObject ACL tests](../crates/s3-tests/tests/object_crud_acl.rs) cover
+malformed fields, unsupported email grantees and repeated grants. S3 uses the
+first field of each permission in bucket policy conditions and validates all
+fields. BucketOwnerEnforced rejects repeated owner FULL_CONTROL grants.
+On ACL-enabled buckets GetObjectAcl returns repeated explicit grants, whether
+submitted together in one field or in separate fields. The 100-grant limit
+counts every entry across all permissions. S3 checks the limit after parsing
+each field and reports the field that crossed it. ACL validation interprets
+header octets as Latin-1. Nonbreaking spaces are part of the grant text.
+
+The special canonical ID `65a011a29cdf8ec533ec3d1ccaae921c` represents
+anonymous callers. An explicit READ grant to this ID allows anonymous GET
+and confers no access on signed callers from other accounts. BlockPublicAcls
+rejects these grants and IgnorePublicAcls excludes them from the effective ACL.
+Switching to BucketOwnerEnforced suspends stored READ and READ_ACP grants.
+The bucket owner sees only its own FULL_CONTROL grant through GetObjectAcl.
+[Restoring ObjectWriter](../crates/s3-tests/tests/ownership.rs) reactivates
+the original grants without rewriting the object.
 
 Related notes:
 
@@ -627,9 +648,11 @@ Related note:
 
 ### 11. Account-level Block Public Access is not implemented
 
-Argmin supports the bucket-level public access block surface needed by the
-current feature set, but it does not implement AWS account-level Block Public
-Access controls yet.
+[New buckets](../crates/s3-tests/tests/public_access_block.rs) start with
+BlockPublicAcls, IgnorePublicAcls, BlockPublicPolicy and RestrictPublicBuckets
+enabled in all three Object Ownership modes. Bucket administrators can replace
+or delete the bucket configuration. Argmin does not implement AWS
+account-level Block Public Access controls yet.
 
 That means account-scoped public-access restrictions and their interaction with
 bucket ACL and public-write behavior can still differ from AWS.

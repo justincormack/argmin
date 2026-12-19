@@ -19,6 +19,7 @@ mod buffered;
 mod execution;
 mod mapped;
 mod put;
+pub(super) use put::acl::{Error as PutAclError, Rejection as AclRejection};
 pub(super) use put::metadata::{Error as PutMetadataError, MetadataRejection};
 pub use put::{BufferedPutRequest, StreamingPutRequest};
 pub(super) use put::{PutRejection, PutValidationError, TagRejection};
@@ -143,6 +144,7 @@ pub(super) struct Failure(FailureKind);
 enum FailureKind {
     Shared(Authority, Arc<ServerError>),
     Put(PutRejection),
+    PutAcl(AclRejection),
     PutMetadata(MetadataRejection),
     PutTags(TagRejection),
     PutEncryption(put::PutEncryptionFailure),
@@ -346,7 +348,9 @@ impl Contract {
                 stage,
                 Stage::Authentication | Stage::Validation | Stage::Execution | Stage::RequestBody
             ),
-            E::InvalidArgument { .. } => stage == Stage::Validation,
+            E::InvalidArgument { .. } => {
+                stage == Stage::Validation && matches!(self.profile, Profile::Get { .. })
+            }
             // reject_streaming_fallthrough also runs on buffered GET: these
             // describe unsupported streaming input, not write metadata.
             E::MissingContentLength | E::UnsupportedStreamingToken { .. } => {
@@ -403,6 +407,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(_, error) => error,
             FailureKind::Put(rejection) => rejection.source(),
+            FailureKind::PutAcl(rejection) => rejection.source(),
             FailureKind::PutMetadata(rejection) => rejection.source(),
             FailureKind::PutTags(rejection) => rejection.source(),
             FailureKind::PutEncryption(rejection) => rejection.source(),
@@ -415,6 +420,7 @@ impl Failure {
         let source = match self.0 {
             FailureKind::Shared(_, source) => source,
             FailureKind::Put(rejection) => rejection.into_source(),
+            FailureKind::PutAcl(rejection) => Arc::clone(rejection.source()),
             FailureKind::PutMetadata(rejection) => Arc::clone(rejection.source()),
             FailureKind::PutTags(rejection) => Arc::clone(rejection.source()),
             FailureKind::PutEncryption(rejection) => Arc::clone(rejection.source()),
@@ -427,6 +433,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(authority, error) => mapped::render(authority, Arc::clone(error)),
             FailureKind::Put(rejection) => mapped::put_validation_failed(rejection),
+            FailureKind::PutAcl(rejection) => mapped::put_acl_failed(rejection),
             FailureKind::PutMetadata(rejection) => mapped::put_metadata_failed(rejection),
             FailureKind::PutTags(rejection) => mapped::put_tags_failed(rejection),
             FailureKind::PutEncryption(rejection) => mapped::put_encryption_failed(rejection),

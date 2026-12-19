@@ -2639,7 +2639,12 @@ fn bucket_property_command_retry_reuses_pending_partial_replica_command() {
             crate::PgMetadataStore::head_bucket_raw(&*pg, &bucket)
                 .unwrap()
                 .public_access_block,
-            None,
+            Some(crate::PublicAccessBlockConfig {
+                block_public_acls: true,
+                ignore_public_acls: true,
+                block_public_policy: true,
+                restrict_public_buckets: true,
+            }),
             "node {node_id:?} should not have the partially applied property update"
         );
     }

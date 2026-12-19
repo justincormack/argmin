@@ -1867,9 +1867,9 @@ impl HttpFrontend {
                     s3_types::AclGrantee::CanonicalUser(id) => self
                         .find_account_by_canonical_user_id(id)?
                         .map(|account| account.display_name().to_string()),
-                    s3_types::AclGrantee::AllUsers | s3_types::AclGrantee::AuthenticatedUsers => {
-                        None
-                    }
+                    s3_types::AclGrantee::AllUsers
+                    | s3_types::AclGrantee::AuthenticatedUsers
+                    | s3_types::AclGrantee::LogDelivery => None,
                 };
                 Ok(xml::RenderedAclGrant {
                     grantee: grant.grantee().clone(),
@@ -2468,7 +2468,7 @@ impl HttpFrontend {
                     destination_managed_encryption,
                 )?;
                 let policy_context = put_object_policy_context_from_request(
-                    req,
+                    PutObjectGrantHeaders::first(req),
                     replace_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     Some((copy_source, directive.policy_condition_value())),
                     req.header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
@@ -3361,7 +3361,7 @@ impl HttpFrontend {
                     sse_s3.then_some(storage::ManagedEncryptionAlgorithm::Aes256),
                 )?;
                 let policy_context = put_object_policy_context_from_request(
-                    req,
+                    PutObjectGrantHeaders::first(req),
                     inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     None,
                     req.header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
@@ -5991,7 +5991,7 @@ fn parse_put_object_write_acl(
 }
 
 fn put_object_policy_context_from_request<'a>(
-    req: &'a S3Request,
+    grants: PutObjectGrantHeaders<'a>,
     tags: Option<&'a s3_types::TagSet>,
     copy: Option<(&'a str, Option<&'a str>)>,
     website_redirect_location: Option<&'a str>,
@@ -6009,13 +6009,7 @@ fn put_object_policy_context_from_request<'a>(
         sse_customer_algorithm: encryption
             .sse_customer_request()
             .map(SseCustomerRequest::algorithm),
-        grants: PutObjectGrantHeaders {
-            grant_read: req.header("x-amz-grant-read"),
-            grant_write: req.header("x-amz-grant-write"),
-            grant_read_acp: req.header("x-amz-grant-read-acp"),
-            grant_write_acp: req.header("x-amz-grant-write-acp"),
-            grant_full_control: req.header("x-amz-grant-full-control"),
-        },
+        grants,
         conditions,
     })
 }
@@ -6034,6 +6028,18 @@ struct PutObjectGrantHeaders<'a> {
     grant_read_acp: Option<&'a str>,
     grant_write_acp: Option<&'a str>,
     grant_full_control: Option<&'a str>,
+}
+
+impl<'a> PutObjectGrantHeaders<'a> {
+    fn first(req: &'a S3Request) -> Self {
+        Self {
+            grant_read: req.header("x-amz-grant-read"),
+            grant_write: req.header("x-amz-grant-write"),
+            grant_read_acp: req.header("x-amz-grant-read-acp"),
+            grant_write_acp: req.header("x-amz-grant-write-acp"),
+            grant_full_control: req.header("x-amz-grant-full-control"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

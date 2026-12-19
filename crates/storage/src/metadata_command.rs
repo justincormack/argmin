@@ -719,7 +719,14 @@ impl BucketRecord {
             acl_grants: config.acl_grants.clone(),
             public_read: config.public_read,
             public_write: config.public_write,
-            public_access_block: None,
+            // S3 creates every new bucket with all four controls enabled.
+            // Publish them with the bucket, before any object can be written.
+            public_access_block: Some(PublicAccessBlockConfig {
+                block_public_acls: true,
+                ignore_public_acls: true,
+                block_public_policy: true,
+                restrict_public_buckets: true,
+            }),
             ownership_controls: Some(config.ownership_controls),
             bucket_policy_public: false,
             bucket_policy_generation: 0,
@@ -2473,13 +2480,13 @@ impl MetadataCommandEnvelope {
     #[cfg(test)]
     pub(crate) fn command_bytes_with_encoding_version_for_test(&self, version: u16) -> Vec<u8> {
         let mut bytes = canonical_command_bytes_with_version(self.id, &self.payload, version);
-        // The immutable command specimens before v21 carried tag-set v1.
-        // Both frame versions occupy the same number of bytes.
+        // Reconstruct the original nested carriers in pre-v21 specimens.
         if version < 21 {
-            let tag_frame = b"ARGMIN-TAGSET/2\n";
-            for offset in 0..=bytes.len().saturating_sub(tag_frame.len()) {
-                if bytes[offset..].starts_with(tag_frame) {
-                    bytes[offset + tag_frame.len() - 2] = b'1';
+            for frame in [b"ARGMIN-TAGSET/2\n".as_slice(), b"ARGMIN-ACL-GRANTS/2\n"] {
+                for offset in 0..=bytes.len().saturating_sub(frame.len()) {
+                    if bytes[offset..].starts_with(frame) {
+                        bytes[offset + frame.len() - 2] = b'1';
+                    }
                 }
             }
         }
@@ -3553,7 +3560,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         self.read_valid_u8("bucket state", 0..=1)?;
         self.read_valid_u8("bucket versioning state", 0..=2)?;
         self.skip_bucket_object_lock()?;
-        self.skip_str()?;
+        self.read_acl_grants()?;
         self.skip_bool()?;
         self.skip_bool()?;
         self.skip_public_access_block()?;
@@ -3630,7 +3637,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         self.skip_str()?;
         self.read_u64()?;
         self.skip_owner_identity()?;
-        self.skip_str()?;
+        self.read_acl_grants()?;
         self.skip_bool()?;
         self.read_nonzero_u64("object generation")?;
         self.read_u64()?;
@@ -3679,7 +3686,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         self.skip_str()?;
         self.read_u64()?;
         self.skip_owner_identity()?;
-        self.skip_str()?;
+        self.read_acl_grants()?;
         self.skip_bool()?;
         self.read_nonzero_u64("object generation")?;
         self.read_u64()?;
@@ -4028,7 +4035,7 @@ impl<'a> MetadataCommandLogEntryDecoder<'a> {
         self.read_bytes()?;
         self.skip_owner_identity()?;
         self.skip_owner_identity()?;
-        self.skip_str()?;
+        self.read_acl_grants()?;
         self.skip_bool()?;
         self.read_nonzero_u64("multipart upload object generation")?;
         self.skip_multipart_object_identity()?;
@@ -6222,7 +6229,7 @@ mod tests {
 
     fn immutable_v21_sse_s3_v5_object_command_bytes() -> Vec<Vec<u8>> {
         immutable_object_command_bytes(include_str!(
-            "metadata_command_v21_sse_s3_v5_object_corpus_tagset_v2.hex"
+            "metadata_command_v21_sse_s3_v5_object_corpus_tagset_v2_acl_v2.hex"
         ))
     }
 
@@ -6533,32 +6540,71 @@ mod tests {
             old.extend(immutable_named_command_bytes(corpus, count).into_values());
         }
         let mut rejected = 0;
-        for bytes in old {
-            let marker = b"ARGMIN-TAGSET/";
-            let mut future = bytes.clone();
-            for (at, _) in bytes
-                .windows(marker.len())
-                .enumerate()
-                .filter(|(_, window)| *window == marker)
-            {
-                future[at + marker.len()] = b'3';
-            }
-            if future != bytes {
-                for command in [&bytes, &future] {
-                    let header = decode_metadata_command_log_entry_header(command).unwrap_err();
-                    let full = decode_metadata_command_envelope_for_test(command).unwrap_err();
-                    for error in [header, full] {
-                        assert!(
-                            matches!(&error, MetadataCommandFormatError::InvalidPayload(detail)
-                            if detail.contains("unsupported version")),
-                            "{error}"
-                        );
-                    }
-                }
+        for mut bytes in old {
+            // Keep the nested ACL at the current version so only the tag
+            // reader can reject this historical command.
+            replace_frame_version(&mut bytes, b"ARGMIN-ACL-GRANTS/", b'2');
+            if assert_rejects_nested_versions(&bytes, b"ARGMIN-TAGSET/", "unsupported version") {
                 rejected += 1;
             }
         }
         assert_eq!(rejected, 22);
+    }
+
+    #[test]
+    fn v21_commands_reject_v1_and_future_acl_frames() {
+        let mut old = immutable_object_command_bytes(include_str!(
+            "metadata_command_v21_sse_s3_v5_object_corpus_tagset_v2.hex"
+        ));
+        old.extend(
+            immutable_named_command_bytes(
+                include_str!("metadata_command_v21_owner_record_branches_tagset_v2.hex"),
+                28,
+            )
+            .into_values(),
+        );
+        old.extend(
+            immutable_named_command_bytes(
+                include_str!("metadata_command_v21_terminal_transfers_tagset_v2.hex"),
+                20,
+            )
+            .into_values(),
+        );
+        let rejected = old
+            .iter()
+            .filter(|bytes| {
+                assert_rejects_nested_versions(bytes, b"ARGMIN-ACL-GRANTS/", "invalid ACL grants")
+            })
+            .count();
+        assert!(rejected > 0);
+    }
+
+    fn replace_frame_version(bytes: &mut [u8], marker: &[u8], version: u8) {
+        for i in marker.len()..bytes.len() {
+            if &bytes[i - marker.len()..i] == marker {
+                bytes[i] = version;
+            }
+        }
+    }
+
+    fn assert_rejects_nested_versions(bytes: &[u8], marker: &[u8], diagnostic: &str) -> bool {
+        let mut future = bytes.to_vec();
+        replace_frame_version(&mut future, marker, b'3');
+        if future == bytes {
+            return false;
+        }
+        for command in [bytes, &future] {
+            let header = decode_metadata_command_log_entry_header(command).unwrap_err();
+            let full = decode_metadata_command_envelope_for_test(command).unwrap_err();
+            for error in [header, full] {
+                assert!(
+                    matches!(&error, MetadataCommandFormatError::InvalidPayload(detail)
+                    if detail.contains(diagnostic)),
+                    "{error}"
+                );
+            }
+        }
+        true
     }
 
     #[test]
@@ -7060,7 +7106,7 @@ mod tests {
 
     fn immutable_v21_terminal_transfer_bytes() -> std::collections::BTreeMap<String, Vec<u8>> {
         immutable_named_command_bytes(
-            include_str!("metadata_command_v21_terminal_transfers_tagset_v2.hex"),
+            include_str!("metadata_command_v21_terminal_transfers_tagset_v2_acl_v2.hex"),
             20,
         )
     }
@@ -7091,7 +7137,7 @@ mod tests {
             MetadataCommandPayload::CommitMultipartObject(complete),
         );
         let bytes = crate::tests::frozen_hex_fixture(include_str!(
-            "metadata_command_v21_completion_active_cleanup.hex"
+            "metadata_command_v21_completion_active_cleanup_acl_v2.hex"
         ));
         assert_eq!(command.command_bytes(), bytes);
         let decoded = decode_metadata_command_envelope_for_test(&bytes).unwrap();
@@ -7371,7 +7417,7 @@ mod tests {
 
     fn immutable_v21_owner_record_branch_bytes() -> BTreeMap<String, Vec<u8>> {
         immutable_named_command_bytes(
-            include_str!("metadata_command_v21_owner_record_branches_tagset_v2.hex"),
+            include_str!("metadata_command_v21_owner_record_branches_tagset_v2_acl_v2.hex"),
             28,
         )
     }
@@ -8026,10 +8072,10 @@ mod tests {
         assert_eq!(documented, registered);
     }
 
-    fn test_bucket_record(name: &str, generation: u64) -> BucketRecord {
+    fn historical_bucket_creation(name: &str, generation: u64) -> CreateBucketCommand {
         let owner = CanonicalUserId::from_principal("owner");
         let acl_grants = AclGrants::default();
-        let mut bucket = BucketRecord::from_create_config(
+        let mut command = CreateBucketCommand::from_config_with_fixed_upload_id_key_for_test(
             &CreateBucketConfig {
                 name,
                 owner_principal: "owner",
@@ -8047,8 +8093,14 @@ mod tests {
             generation,
         )
         .unwrap();
-        bucket.multipart_upload_id_key = MultipartUploadIdKey::from_bytes([0x42; 32]);
-        bucket
+        // The immutable v8–v13 specimens have no bucket public access block.
+        // Keep their input independent of current CreateBucket defaults.
+        command.bucket.public_access_block = None;
+        command
+    }
+
+    fn test_bucket_record(name: &str, generation: u64) -> BucketRecord {
+        historical_bucket_creation(name, generation).bucket
     }
 
     fn assert_applied_log_decoder_accepts(envelope: &MetadataCommandEnvelope) {
@@ -8191,8 +8243,10 @@ mod tests {
     fn metadata_command_acl_grants_require_current_canonical_representation() {
         for noncanonical in [
             "group:all_users:READ\n",
-            "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ",
-            "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\ngroup:all_users:READ\n",
+            "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\n",
+            "ARGMIN-ACL-GRANTS/3\ngroup:all_users:READ\n",
+            "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ",
+            "ARGMIN-ACL-GRANTS/2\ngroup:all_users:WRITE\ngroup:all_users:READ\n",
         ] {
             let mut encoded = Vec::new();
             put_str(&mut encoded, noncanonical);
@@ -8202,7 +8256,7 @@ mod tests {
             assert!(error.contains("invalid ACL grants in metadata command"));
         }
 
-        let canonical = "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\n";
+        let canonical = "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ\n";
         let mut encoded = Vec::new();
         put_str(&mut encoded, canonical);
         let decoded = MetadataCommandLogEntryDecoder::new(&encoded)
@@ -8638,27 +8692,7 @@ mod tests {
 
     #[test]
     fn metadata_command_canonical_encoding_is_stable() {
-        let owner = CanonicalUserId::from_principal("owner");
-        let acl_grants = AclGrants::default();
-        let mut command = CreateBucketCommand::from_config_for_test(
-            &CreateBucketConfig {
-                name: "bucket",
-                owner_principal: "owner",
-                owner_canonical_id: &owner,
-                acl_grants: &acl_grants,
-                public_read: false,
-                public_write: true,
-                versioning: BucketVersioningState::Enabled,
-                object_lock: BucketObjectLockConfig::default(),
-                ownership_controls: crate::BucketOwnershipControls {
-                    object_ownership: crate::BucketObjectOwnership::ObjectWriter,
-                },
-            },
-            123,
-            7,
-        )
-        .unwrap();
-        command.bucket.multipart_upload_id_key = MultipartUploadIdKey::from_bytes([0x42; 32]);
+        let command = historical_bucket_creation("bucket", 7);
         let id = MetadataCommandId::new(
             ClusterEpoch::INITIAL,
             PgId::new(3),

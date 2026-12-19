@@ -727,6 +727,11 @@ impl CanonicalUserId {
             .expect("aws-exec-read canonical user id must stay valid")
     }
 
+    #[must_use]
+    pub fn is_anonymous_upload(&self) -> bool {
+        self.as_str() == ANONYMOUS_UPLOAD_CANONICAL_USER_ID
+    }
+
     /// Canonical user ID AWS uses as the shared owner for anonymous uploads.
     #[must_use]
     pub fn anonymous_upload() -> Self {
@@ -849,9 +854,22 @@ pub enum AclGrantee {
     CanonicalUser(CanonicalUserId),
     AllUsers,
     AuthenticatedUsers,
+    LogDelivery,
 }
 
 impl AclGrantee {
+    /// BlockPublicAcls and IgnorePublicAcls also cover the anonymous
+    /// canonical user, even though its grants don't cover signed callers.
+    #[must_use]
+    pub fn is_public(&self) -> bool {
+        match self {
+            Self::CanonicalUser(id) => id.is_anonymous_upload(),
+            Self::AllUsers | Self::AuthenticatedUsers => true,
+            Self::LogDelivery => false,
+        }
+    }
+
+    const LOG_DELIVERY_TOKEN: &'static str = "log_delivery";
     const ALL_USERS_TOKEN: &'static str = "all_users";
     const AUTHENTICATED_USERS_TOKEN: &'static str = "authenticated_users";
 
@@ -866,17 +884,24 @@ impl AclGrantee {
     }
 
     #[must_use]
+    pub const fn log_delivery_uri() -> &'static str {
+        "http://acs.amazonaws.com/groups/s3/LogDelivery"
+    }
+
+    #[must_use]
     pub const fn group_uri(&self) -> Option<&'static str> {
         match self {
             Self::CanonicalUser(_) => None,
             Self::AllUsers => Some(Self::all_users_uri()),
             Self::AuthenticatedUsers => Some(Self::authenticated_users_uri()),
+            Self::LogDelivery => Some(Self::log_delivery_uri()),
         }
     }
 
     #[must_use]
     pub fn parse_group_uri(uri: &str) -> Option<Self> {
         match uri {
+            uri if uri == Self::log_delivery_uri() => Some(Self::LogDelivery),
             uri if uri == Self::all_users_uri() => Some(Self::AllUsers),
             uri if uri == Self::authenticated_users_uri() => Some(Self::AuthenticatedUsers),
             _ => None,
@@ -886,6 +911,7 @@ impl AclGrantee {
     fn serialize_tag(&self) -> (&'static str, &str) {
         match self {
             Self::CanonicalUser(id) => ("cu", id.as_str()),
+            Self::LogDelivery => ("group", Self::LOG_DELIVERY_TOKEN),
             Self::AllUsers => ("group", Self::ALL_USERS_TOKEN),
             Self::AuthenticatedUsers => ("group", Self::AUTHENTICATED_USERS_TOKEN),
         }
@@ -950,7 +976,7 @@ pub enum StoredAclGrantsParseError {
 }
 
 const STORED_ACL_GRANTS_MAGIC: &str = "ARGMIN-ACL-GRANTS/";
-const STORED_ACL_GRANTS_VERSION: u64 = 1;
+const STORED_ACL_GRANTS_VERSION: u64 = 2;
 
 /// Opaque current durable representation of logical ACL grants.
 #[derive(Clone, PartialEq, Eq)]
@@ -1011,10 +1037,20 @@ impl std::fmt::Debug for StoredAclGrants {
 }
 
 impl AclGrants {
+    /// Construct a set of permissions, coalescing overlapping grants (for
+    /// example, the writer and bucket owner on a canned ACL).
     #[must_use]
-    pub fn new(mut grants: Vec<AclGrant>) -> Self {
+    pub fn new(grants: Vec<AclGrant>) -> Self {
+        let mut grants = Self::from_explicit_grants(grants);
+        grants.0.dedup();
+        grants
+    }
+
+    /// Explicit PUT grants are a sorted list. S3 retains repeated entries
+    /// on readback, and BucketOwnerEnforced accepts only one owner grant.
+    #[must_use]
+    pub fn from_explicit_grants(mut grants: Vec<AclGrant>) -> Self {
         grants.sort();
-        grants.dedup();
         Self(grants)
     }
 
@@ -1102,6 +1138,7 @@ impl AclGrants {
                     CanonicalUserId::parse_stored(value)
                         .ok_or(AclGrantsParseError::InvalidCanonicalUserId { line })?,
                 ),
+                "group" if value == AclGrantee::LOG_DELIVERY_TOKEN => AclGrantee::LogDelivery,
                 "group" if value == AclGrantee::ALL_USERS_TOKEN => AclGrantee::AllUsers,
                 "group" if value == AclGrantee::AUTHENTICATED_USERS_TOKEN => {
                     AclGrantee::AuthenticatedUsers
@@ -1113,7 +1150,7 @@ impl AclGrants {
             grants.push(AclGrant::new(grantee, permission));
         }
 
-        Ok(Self::new(grants))
+        Ok(Self::from_explicit_grants(grants))
     }
 }
 
@@ -1592,17 +1629,17 @@ mod tests {
     #[test]
     fn acl_grants_parse_reports_typed_errors() {
         assert_eq!(
-            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/1\ngroup".to_string()).unwrap_err(),
+            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/2\ngroup".to_string()).unwrap_err(),
             StoredAclGrantsParseError::Payload(AclGrantsParseError::MissingValue { line: 1 })
         );
         assert_eq!(
-            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/1\ngroup:all_users".to_string())
+            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/2\ngroup:all_users".to_string())
                 .unwrap_err(),
             StoredAclGrantsParseError::Payload(AclGrantsParseError::MissingPermission { line: 1 })
         );
         assert_eq!(
             StoredAclGrants::parse_current(
-                "ARGMIN-ACL-GRANTS/1\ncu:not-a-canonical-id:READ".to_string()
+                "ARGMIN-ACL-GRANTS/2\ncu:not-a-canonical-id:READ".to_string()
             )
             .unwrap_err(),
             StoredAclGrantsParseError::Payload(AclGrantsParseError::InvalidCanonicalUserId {
@@ -1610,18 +1647,18 @@ mod tests {
             })
         );
         assert_eq!(
-            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/1\ngroup:unknown:READ".to_string())
+            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/2\ngroup:unknown:READ".to_string())
                 .unwrap_err(),
             StoredAclGrantsParseError::Payload(AclGrantsParseError::InvalidGrantee { line: 1 })
         );
         assert_eq!(
-            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/1\ngroup:all_users:BAD".to_string())
+            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/2\ngroup:all_users:BAD".to_string())
                 .unwrap_err(),
             StoredAclGrantsParseError::Payload(AclGrantsParseError::InvalidPermission { line: 1 })
         );
         assert_eq!(
             StoredAclGrants::parse_current(
-                "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\ngroup:unknown:READ".to_string()
+                "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ\ngroup:unknown:READ".to_string()
             )
             .unwrap_err(),
             StoredAclGrantsParseError::Payload(AclGrantsParseError::InvalidGrantee { line: 2 })
@@ -1649,9 +1686,9 @@ mod tests {
         );
         assert_eq!(
             StoredAclGrants::from_grants(&AclGrants::default()).as_storage_str(),
-            "ARGMIN-ACL-GRANTS/1\n"
+            "ARGMIN-ACL-GRANTS/2\n"
         );
-        let framed_expected = format!("ARGMIN-ACL-GRANTS/1\n{expected}");
+        let framed_expected = format!("ARGMIN-ACL-GRANTS/2\n{expected}");
         assert_eq!(
             StoredAclGrants::from_grants(&grants).as_storage_str(),
             framed_expected
@@ -1679,11 +1716,11 @@ mod tests {
         );
         assert_eq!(
             StoredAclGrants::from_grants(&all_permissions).as_storage_str(),
-            format!("ARGMIN-ACL-GRANTS/1\n{all_permissions_expected}")
+            format!("ARGMIN-ACL-GRANTS/2\n{all_permissions_expected}")
         );
         assert_eq!(
             StoredAclGrants::parse_current(format!(
-                "ARGMIN-ACL-GRANTS/1\n{all_permissions_expected}"
+                "ARGMIN-ACL-GRANTS/2\n{all_permissions_expected}"
             ))
             .unwrap()
             .into_grants(),
@@ -1693,17 +1730,60 @@ mod tests {
         for noncanonical in [
             expected.trim_end(),
             "group:all_users:READ\ncu:1111111111111111111111111111111111111111111111111111111111111111:FULL_CONTROL\ngroup:authenticated_users:READ_ACP\n",
-            "cu:1111111111111111111111111111111111111111111111111111111111111111:FULL_CONTROL\ngroup:all_users:READ\ngroup:all_users:READ\ngroup:authenticated_users:READ_ACP\n",
             "cu:1111111111111111111111111111111111111111111111111111111111111111:FULL_CONTROL\r\ngroup:all_users:READ\r\ngroup:authenticated_users:READ_ACP\r\n",
             "cu:A111111111111111111111111111111111111111111111111111111111111111:FULL_CONTROL\n",
         ] {
             assert_eq!(
-                StoredAclGrants::parse_current(format!("ARGMIN-ACL-GRANTS/1\n{noncanonical}")),
+                StoredAclGrants::parse_current(format!("ARGMIN-ACL-GRANTS/2\n{noncanonical}")),
                 Err(StoredAclGrantsParseError::Payload(
                     AclGrantsParseError::NonCanonical
                 ))
             );
         }
+    }
+
+    #[test]
+    fn explicit_grant_multiplicity_survives_storage() {
+        let read = AclGrant::new(AclGrantee::AllUsers, AclPermission::Read);
+        let write = AclGrant::new(AclGrantee::AllUsers, AclPermission::Write);
+        let grants = vec![read.clone(), write, read];
+        let explicit = AclGrants::from_explicit_grants(grants.clone());
+        assert_ne!(explicit, AclGrants::new(grants));
+        let stored = StoredAclGrants::from_grants(&explicit);
+        assert_eq!(stored.as_storage_str(),
+            "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ\ngroup:all_users:READ\ngroup:all_users:WRITE\n");
+        assert_eq!(
+            StoredAclGrants::parse_current(stored.as_storage_str().into())
+                .unwrap()
+                .into_grants(),
+            explicit
+        );
+    }
+
+    #[test]
+    fn log_delivery_grants_are_distinct_from_public_groups() {
+        let grants = AclGrants::new(vec![AclGrant::new(
+            AclGrantee::LogDelivery,
+            AclPermission::Write,
+        )]);
+        let stored = StoredAclGrants::from_grants(&grants);
+        assert_eq!(
+            stored.as_storage_str(),
+            "ARGMIN-ACL-GRANTS/2\ngroup:log_delivery:WRITE\n"
+        );
+        assert_eq!(
+            StoredAclGrants::parse_current(stored.as_storage_str().into())
+                .unwrap()
+                .into_grants(),
+            grants
+        );
+        assert!(!grants.allows_public_groups(AclPermission::Write));
+        assert!(matches!(
+            StoredAclGrants::parse_current("ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\n".into()),
+            Err(StoredAclGrantsParseError::Frame(
+                StoredTextFrameParseError::UnsupportedVersion { actual: 1 }
+            ))
+        ));
     }
 
     #[test]
@@ -1716,8 +1796,8 @@ mod tests {
             "ARGMIN-ACL-GRANTS/\n",
             "ARGMIN-ACL-GRANTS/x\n",
             "ARGMIN-ACL-GRANTS/01\n",
-            "ARGMIN-ACL-GRANTS/18446744073709551616\n",
-            "ARGMIN-ACL-GRANTS/1\r\n",
+            "ARGMIN-ACL-GRANTS/28446744073709551616\n",
+            "ARGMIN-ACL-GRANTS/2\r\n",
         ] {
             let expected = if malformed.starts_with("ARGMIN-ACL-GRANTS/") {
                 StoredTextFrameParseError::MalformedVersion
@@ -1729,7 +1809,7 @@ mod tests {
                 Err(StoredAclGrantsParseError::Frame(expected))
             );
         }
-        for version in [0, 2] {
+        for version in [0, 1, 3] {
             assert_eq!(
                 StoredAclGrants::parse_current(format!(
                     "ARGMIN-ACL-GRANTS/{version}\ngroup:invalid:BAD"

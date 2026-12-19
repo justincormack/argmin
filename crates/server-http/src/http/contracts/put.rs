@@ -5,6 +5,7 @@
 //! requests enter validation, and a rejection retains that selection.
 
 use super::*;
+pub(in crate::http) mod acl;
 pub(in crate::http) mod checksums;
 pub(in crate::http) mod metadata;
 use crate::http::conditional::{parse_put_condition, WriteConditionError};
@@ -236,7 +237,6 @@ pub(in crate::http) enum PutValidationError {
     Kms,
     LockNotConfigured,
     ObjectLock(WriteObjectLockError),
-    InvalidCannedAcl,
     AclNotSupported,
 }
 
@@ -281,7 +281,6 @@ impl PutRejection {
             E::Kms => ManagedEncryptionError::Kms.into(),
             E::ObjectLock(error) => ServerError::WriteObjectLockHeader(error),
             E::AclNotSupported => ServerError::AccessControlListNotSupported,
-            E::InvalidCannedAcl => ServerError::InvalidArgument { reason: "invalid x-amz-acl value".into() },
             E::LockNotConfigured => ServerError::WriteObjectLockNotConfigured,
         };
         Failure(FailureKind::Put(PutRejection {
@@ -531,18 +530,7 @@ impl PutRoute<'_> {
                 }))
             })?
             .filter(|tags| !tags.is_empty());
-        use crate::coordinator::{PutObjectAcl, PutObjectWriteAcl};
-        let acl = match parse_put_object_write_acl(req).map_err(shared)? {
-            PutObjectWriteAcl::Canned(PutObjectAcl::Invalid("")) => PutObjectWriteAcl::None,
-            PutObjectWriteAcl::Canned(PutObjectAcl::Invalid(value)) => {
-                return Err(PutRejection::reject(
-                    put.contract.authority(Stage::Validation),
-                    E::InvalidCannedAcl,
-                    Some(value),
-                ));
-            }
-            acl => acl,
-        };
+        let (acl, grants) = acl::select(&self, frontend)?;
         let selected_encryption = encryption_headers.validate().map_err(|error| match error {
             encryption::PutError::Invalid(rejection) => {
                 put.encryption_failure(EncryptionOutcome::Header(rejection))
@@ -553,7 +541,7 @@ impl PutRoute<'_> {
         let key = parse_object_key(key).map_err(shared)?;
         let requester = frontend.requester_from_auth(auth, req).map_err(shared)?;
         let policy_context = put_object_policy_context_from_request(
-            req,
+            grants,
             inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
             None,
             system_metadata

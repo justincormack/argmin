@@ -1483,11 +1483,26 @@ fn runtime_map_current_state_digest_v3_is_stable() {
             114, 178, 113, 33, 16, 219, 103, 74, 27, 17, 0, 176, 177, 65
         ],
     );
+    historical_routes[0]
+        .active_metadata_proof
+        .as_mut()
+        .unwrap()
+        .state_digest = CanonicalStateDigest {
+        encoding_version: 16,
+        value: 4,
+    };
     assert_eq!(
-        runtime_map_current_state_digest(&control_snapshot, runtime_map.pg_routes()).as_bytes(),
+        runtime_map_current_state_digest(&control_snapshot, &historical_routes).as_bytes(),
         [
             51, 19, 167, 56, 15, 178, 200, 167, 33, 48, 90, 140, 14, 141, 144, 135, 252, 232, 219,
             237, 94, 52, 115, 5, 26, 95, 100, 170, 142, 61, 22, 241
+        ],
+    );
+    assert_eq!(
+        runtime_map_current_state_digest(&control_snapshot, runtime_map.pg_routes()).as_bytes(),
+        [
+            96, 35, 67, 228, 97, 239, 84, 61, 99, 27, 162, 155, 211, 77, 190, 204, 34, 152, 152, 9,
+            69, 59, 225, 158, 155, 254, 70, 196, 131, 238, 229, 32
         ],
     );
 }
@@ -2471,11 +2486,18 @@ fn canonical_control_plane_state_v32_representative_aggregate_is_stable() {
             "6b9798c185358f2e58687fa207f7de5f62a369f2fb62fdc35f1140a7de221fa4".to_owned()
         )
     );
-    assert_eq!(
+    assert_ne!(
         evidence,
         (
             11_085,
             "8d5b9870cfa257f589ab5799b3710b9cdeed7afbb71760928232dde08e0cf4bb".to_owned()
+        )
+    );
+    assert_eq!(
+        evidence,
+        (
+            11_085,
+            "b53314191926c854b4d6004a54d8d37246b3566344adf7134b37112286b52e86".to_owned()
         )
     );
 }

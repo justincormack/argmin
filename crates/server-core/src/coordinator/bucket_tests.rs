@@ -838,6 +838,13 @@ fn create_bucket_same_owner_acl_enabled_us_east_1_returns_bucket_already_owned_b
             object_lock_enabled: false,
         })
         .unwrap();
+    delete_bucket_public_access_block_test(
+        &coord,
+        "bucket",
+        test_helpers::requester("owner-a"),
+        None,
+    )
+    .unwrap();
     put_bucket_canned_acl_test(
         &coord,
         "bucket",
@@ -6008,6 +6015,7 @@ fn put_bucket_policy_owner_root_bypasses_explicit_deny() {
             object_lock_enabled: false,
         })
         .unwrap();
+    delete_bucket_public_access_block_test(&coord, "bucket", user_requester.clone(), None).unwrap();
 
     let deny_policy =
         deny_bucket_policy_action_for_principal("bucket", root.principal(), "s3:PutBucketPolicy");
@@ -6129,6 +6137,7 @@ fn put_bucket_policy_confirm_remove_self_bucket_access_does_not_disable_root_car
             object_lock_enabled: false,
         })
         .unwrap();
+    delete_bucket_public_access_block_test(&coord, "bucket", root_requester.clone(), None).unwrap();
 
     coord.put_bucket_policy(&put_bucket_policy_request_with_expected_owner(
             "bucket",

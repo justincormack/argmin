@@ -98,7 +98,7 @@ fn multipart_upload_schema_rejects_invalid_identity_values() {
 }
 
 #[test]
-fn current_pg_schema_v21_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
+fn current_pg_schema_v22_checksum_tags_match_frozen_owner_encoding_and_require_version_bump() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();
     assert_eq!(
@@ -106,7 +106,7 @@ fn current_pg_schema_v21_checksum_tags_match_frozen_owner_encoding_and_require_v
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap(),
-        21
+        22
     );
     let bucket = trusted_bucket_name("checksum-tag-schema-bucket");
     let upload_id = crate::tests::multipart_upload_id("checksum-tag-schema-upload");
@@ -6422,7 +6422,7 @@ fn metadata_command_replica_state_rejects_unsupported_carrier_encodings() {
             "state_digest_encoding_version",
             "state-digest",
             &[
-                6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 15_u8, 17_u8,
+                6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 15_u8, 16_u8, 18_u8,
             ][..],
         ),
     ] {
@@ -11388,7 +11388,7 @@ fn stored_bucket_tag_rows_reject_aux_for_live_and_tombstone_rows() {
 
 #[test]
 fn stored_acl_grants_require_current_canonical_representation() {
-    let canonical = "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\n";
+    let canonical = "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ\n";
     let parsed = PgStore::parse_acl_grants(canonical.to_string(), 0, "ACL grants").unwrap();
     assert_eq!(
         s3_types::StoredAclGrants::from_grants(&parsed).as_storage_str(),
@@ -11397,8 +11397,10 @@ fn stored_acl_grants_require_current_canonical_representation() {
 
     for noncanonical in [
         "group:all_users:READ\n",
-        "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ",
-        "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\ngroup:all_users:READ\n",
+        "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\n",
+        "ARGMIN-ACL-GRANTS/3\ngroup:all_users:READ\n",
+        "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ",
+        "ARGMIN-ACL-GRANTS/2\ngroup:all_users:WRITE\ngroup:all_users:READ\n",
     ] {
         assert!(matches!(
             PgStore::parse_acl_grants(noncanonical.to_string(), 0, "ACL grants"),

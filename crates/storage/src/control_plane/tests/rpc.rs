@@ -1648,11 +1648,18 @@ fn control_plane_rpc_v18_operation_catalogue_is_exact() {
             "f07331d141d6c8dcf220a084a60e3cae2e32544b308d6f97040493b07e1cc442".to_owned()
         )
     );
-    assert_eq!(
+    assert_ne!(
         evidence,
         (
             14_125,
             "3bd36f45cb4cfc7ec5bb2b5edafac58eb683a88e00db8698b00cf4e78649c660".to_owned()
+        )
+    );
+    assert_eq!(
+        evidence,
+        (
+            14_125,
+            "5d04c8310dc7f8793dd087f32419ae1baa6f74831b3aff5c7fbd6c9913e41db4".to_owned()
         )
     );
 }

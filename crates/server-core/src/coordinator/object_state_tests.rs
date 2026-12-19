@@ -2076,6 +2076,13 @@ fn put_object_acl_updates_only_requested_version() {
             object_lock_enabled: false,
         })
         .unwrap();
+    coord
+        .delete_bucket_public_access_block(&bucket_request_with_expected_owner(
+            "bucket",
+            requester.clone(),
+            None,
+        ))
+        .unwrap();
     put_bucket_versioning_test(
         &coord,
         "bucket",
@@ -2181,6 +2188,13 @@ fn put_object_acl_without_version_updates_current_version_only() {
             ownership: BucketObjectOwnership::ObjectWriter,
             object_lock_enabled: false,
         })
+        .unwrap();
+    coord
+        .delete_bucket_public_access_block(&bucket_request_with_expected_owner(
+            "bucket",
+            requester.clone(),
+            None,
+        ))
         .unwrap();
     put_bucket_versioning_test(
         &coord,

@@ -34,6 +34,7 @@ enum Identity {
     PutEncryption(put::EncryptionIdentity),
     GetVersionId,
     PutValidation(PutValidationError),
+    PutAcl(put::acl::Identity),
     PutMetadata(put::metadata::MetadataIdentity),
     PutTags(server_core::error::PutTagError),
     PutChecksum(put::checksums::ChecksumIdentity),
@@ -527,6 +528,20 @@ pub(super) fn put_checksum_failed(rejection: &ChecksumRejection) -> DispatchedRe
         (
             Identity::PutChecksum(rejection.identity()),
             S3Response::put_checksum_error(rejection),
+        ),
+        policy_for(rejection.ids()),
+        None,
+        None,
+    )
+}
+
+pub(super) fn put_acl_failed(rejection: &AclRejection) -> DispatchedResponse {
+    finish_selected(
+        rejection.authority(),
+        Arc::clone(rejection.source()),
+        (
+            Identity::PutAcl(rejection.identity()),
+            S3Response::put_acl_error(rejection),
         ),
         policy_for(rejection.ids()),
         None,

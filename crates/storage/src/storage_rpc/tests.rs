@@ -322,8 +322,10 @@ mod tests {
     fn storage_rpc_acl_grants_require_current_canonical_representation() {
         for noncanonical in [
             "group:all_users:READ\n",
-            "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ",
-            "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\ngroup:all_users:READ\n",
+            "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\n",
+            "ARGMIN-ACL-GRANTS/3\ngroup:all_users:READ\n",
+            "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ",
+            "ARGMIN-ACL-GRANTS/2\ngroup:all_users:WRITE\ngroup:all_users:READ\n",
         ] {
             let mut encoded = Vec::new();
             put_string(&mut encoded, noncanonical);
@@ -335,7 +337,7 @@ mod tests {
             ));
         }
 
-        let canonical = "ARGMIN-ACL-GRANTS/1\ngroup:all_users:READ\n";
+        let canonical = "ARGMIN-ACL-GRANTS/2\ngroup:all_users:READ\n";
         let mut encoded = Vec::new();
         put_string(&mut encoded, canonical);
         let decoded = StorageRpcDecoder::new(&encoded).read_acl_grants().unwrap();
@@ -666,7 +668,13 @@ mod tests {
         const CURRENT_V40_SSE_S3_V5_FRAME_HEX: &str = "180000006172676d696e2d73746f726167652d7270632d6672616d65280008070605040302013a00d301000088d8074cea7792520700000009000000000000000b00000003000000727063010000006b80000000757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757575757503000000727063010000006b000000000000000000010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432010000006f4000000036356337346331356136383631383762623662626639393538663439346663366238303036383033346136353961396164343439393162303863353866326432140000004152474d494e2d41434c2d4752414e54532f310a0000000104010201670000000502010202020202020202020202020000000000000001020202020202020202020202030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303040404040404000000000000000000000000000000";
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(include_str!("testdata/storage_rpc_v41_sse_s3_v5_frame.hex").trim())), Err(StorageRpcFrameError::UnsupportedVersion(41)));
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(include_str!("testdata/storage_rpc_v42_sse_s3_v5_frame.hex").trim())), Err(StorageRpcFrameError::UnsupportedVersion(42)));
-        let current_v43_sse_s3_v5_frame_hex = include_str!("testdata/storage_rpc_v43_sse_s3_v5_frame.hex").trim();
+        let previous = decode_storage_rpc_frame(&bytes_from_hex(
+            include_str!("testdata/storage_rpc_v43_sse_s3_v5_frame.hex").trim(),
+        )).unwrap();
+        assert!(decode_multipart_upload_match_request(
+            &previous.payload, &metadata_command_decode_authority_for_test()
+        ).unwrap_err().to_string().contains("ACL grants"));
+        let current_v43_sse_s3_v5_frame_hex = include_str!("testdata/storage_rpc_v43_sse_s3_v5_frame_acl_v2.hex").trim();
         assert_eq!(encoded_frame_hex, current_v43_sse_s3_v5_frame_hex);
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V40_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(40)));
         assert_eq!(decode_storage_rpc_frame(&bytes_from_hex(CURRENT_V39_SSE_S3_V5_FRAME_HEX)), Err(StorageRpcFrameError::UnsupportedVersion(39)));
@@ -2436,7 +2444,7 @@ mod tests {
         assert_eq!(decoded.commands[0].post_state_digest, 1234);
 
         for offset in [16, 29, 38] {
-            for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
+            for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18] {
                 let mut unsupported = bytes.clone();
                 unsupported[offset] = version;
                 assert_eq!(
@@ -2466,7 +2474,7 @@ mod tests {
 
         assert_eq!(decoded, request);
 
-        for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
+        for version in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18] {
             let mut unsupported = bytes.clone();
             unsupported[16] = version;
             assert_eq!(
@@ -2502,14 +2510,16 @@ mod tests {
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v14).is_err());
         let historical_v15 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e160000000000000fd204000000000000");
         assert!(decode_metadata_command_transfer_matching_state_request(&historical_v15).is_err());
-        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e1600000000000010d204000000000000");
+        let historical_v16 = bytes_from_hex("0700000003000000000000000b0000000400000000000000012e1600000000000010d204000000000000");
+        assert!(decode_metadata_command_transfer_matching_state_request(&historical_v16).is_err());
+        assert_eq!(hex_bytes(&bytes), "0700000003000000000000000b0000000400000000000000012e1600000000000011d204000000000000");
         let decoded = decode_metadata_command_transfer_matching_state_request(&bytes).unwrap();
 
         assert_eq!(decoded, request);
 
         for (offset, versions, carrier) in [
             (24, &[2][..], "log-hash"),
-            (33, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17][..], "state-digest"),
+            (33, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();
@@ -2593,7 +2603,8 @@ mod tests {
         ));
         assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (12369983211374840501, 7415, [74, 106, 159, 134, 47, 206, 1, 48, 102, 22, 1, 164, 178, 133, 254, 189, 246, 115, 16, 33, 156, 104, 86, 204, 4, 135, 92, 148, 168, 152, 108, 144]));
         assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (17824323883232756513, 7421, [164, 43, 84, 51, 136, 12, 162, 109, 42, 205, 156, 181, 239, 204, 12, 167, 70, 75, 100, 110, 234, 98, 23, 23, 181, 92, 54, 251, 154, 238, 115, 120]));
-        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (16612398324551349932, 7421, [45, 252, 136, 184, 229, 24, 212, 118, 18, 206, 75, 98, 194, 174, 38, 2, 229, 71, 83, 139, 255, 176, 192, 38, 178, 65, 255, 139, 250, 173, 85, 101]));
+        assert_ne!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (16612398324551349932, 7421, [45, 252, 136, 184, 229, 24, 212, 118, 18, 206, 75, 98, 194, 174, 38, 2, 229, 71, 83, 139, 255, 176, 192, 38, 178, 65, 255, 139, 250, 173, 85, 101]));
+        assert_eq!((request.checkpoint.checkpoint_crc64, bytes.len(), payload_sha256), (7316391786141624793, 7421, [125, 74, 116, 180, 185, 140, 243, 75, 98, 50, 202, 31, 163, 160, 16, 150, 97, 243, 129, 227, 44, 200, 107, 50, 199, 174, 149, 210, 212, 139, 130, 242]));
         let decoded = decode_metadata_command_checkpoint_payload(&bytes).unwrap();
 
         assert_eq!(decoded, request.checkpoint);
@@ -2618,7 +2629,7 @@ mod tests {
         }
         for (offset, versions, carrier) in [
             (30, &[2][..], "log-hash"),
-            (39, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17][..], "state-digest"),
+            (39, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported_bytes = bytes.clone();
@@ -3170,7 +3181,7 @@ mod tests {
 
         for (offset, versions, carrier) in [
             (16, &[2][..], "log-hash"),
-            (25, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17][..], "state-digest"),
+            (25, &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18][..], "state-digest"),
         ] {
             for version in versions {
                 let mut unsupported = bytes.clone();

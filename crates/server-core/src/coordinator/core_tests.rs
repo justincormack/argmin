@@ -9979,6 +9979,13 @@ fn put_object_acl_epoch_change_before_metadata_apply_commits_once_on_pinned_rout
             object_lock_enabled: false,
         })
         .unwrap();
+    coord
+        .delete_bucket_public_access_block(&bucket_request_with_expected_owner(
+            bucket,
+            test_requester(),
+            None,
+        ))
+        .unwrap();
     let put = test_helpers::put_object(
         &coord,
         &PutObjectRequest {
@@ -15405,6 +15412,13 @@ fn create_multipart_upload_bucket_owner_preferred_promotes_bucket_owner_with_ful
             ownership: BucketObjectOwnership::ObjectWriter,
             object_lock_enabled: false,
         })
+        .unwrap();
+    coord
+        .delete_bucket_public_access_block(&bucket_request_with_expected_owner(
+            "bucket",
+            Requester::authenticated(bucket_owner.clone()),
+            None,
+        ))
         .unwrap();
     put_bucket_canned_acl_test(
         &coord,

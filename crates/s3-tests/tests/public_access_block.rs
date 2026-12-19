@@ -277,3 +277,35 @@ fn test_public_access_block_crud_response_shapes() {
         cleanup(&bucket).await;
     });
 }
+
+#[test]
+fn test_new_buckets_block_public_access_in_each_ownership_mode() {
+    use aws_sdk_s3::types::ObjectOwnership;
+
+    s3_tests::run(async {
+        let client = CTX.client();
+        for ownership in [
+            ObjectOwnership::BucketOwnerEnforced,
+            ObjectOwnership::BucketOwnerPreferred,
+            ObjectOwnership::ObjectWriter,
+        ] {
+            let bucket = s3_tests::create_bucket_with_ownership(client, ownership.clone()).await;
+            let get = client
+                .get_public_access_block()
+                .bucket(&bucket)
+                .send()
+                .await;
+            cleanup(&bucket).await;
+            let result = get.unwrap();
+            let config = result.public_access_block_configuration().unwrap();
+            assert_eq!(config.block_public_acls(), Some(true), "{ownership:?}");
+            assert_eq!(config.ignore_public_acls(), Some(true), "{ownership:?}");
+            assert_eq!(config.block_public_policy(), Some(true), "{ownership:?}");
+            assert_eq!(
+                config.restrict_public_buckets(),
+                Some(true),
+                "{ownership:?}"
+            );
+        }
+    });
+}

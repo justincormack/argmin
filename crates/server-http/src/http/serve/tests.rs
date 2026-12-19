@@ -42,6 +42,7 @@ mod tests {
     include!("tests/error_contracts_object_lock.rs");
     include!("tests/error_contracts_tags.rs");
     include!("tests/error_contracts_metadata.rs");
+    include!("tests/error_contracts_acl.rs");
     include!("tests/error_contracts_cors_worker.rs");
     include!("tests/error_contracts_head.rs");
     include!("tests/error_contracts_pressure.rs");
@@ -681,6 +682,7 @@ Connection: close\r\n\r\n",
         let tmp = test_util::tempdir();
         let frontend = setup_frontend(tmp.path());
         create_test_bucket(&frontend, "time-admission-bucket");
+        frontend.coordinator.delete_bucket_public_access_block(&bucket_request("time-admission-bucket")).unwrap();
         put_test_object(&frontend, "time-admission-bucket", "time-key", b"time-body");
         frontend
             .coordinator

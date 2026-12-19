@@ -28,7 +28,8 @@ const RETIRED_V33: &str =
     include_str!("testdata/stream_creation_rpc_v33_command_v13_sse_s3_v5.hex");
 const RETIRED_V34: &str =
     include_str!("testdata/stream_creation_rpc_v34_command_v13_sse_s3_v5.hex");
-const FROZEN: &str = include_str!("testdata/stream_creation_rpc_v43_command_v21_sse_s3_v5.hex");
+const FROZEN: &str =
+    include_str!("testdata/stream_creation_rpc_v43_command_v21_sse_s3_v5_acl_v2.hex");
 
 #[test]
 fn stream_creation_rpc_v40_predecessor_frames_are_rejected() {

@@ -10153,8 +10153,10 @@ mod proof_format_baseline_tests {
         current_v15[17] = 15;
         let mut current_v16 = current_v15;
         current_v16[17] = 16;
-        assert_eq!(bytes, current_v16);
-        for retired in [&historical_v8, &historical_v9, &historical_v10, &historical_v11, &historical_v12, &current_v13, &current_v14, &current_v15] {
+        let mut current_v17 = current_v16;
+        current_v17[17] = 17;
+        assert_eq!(bytes, current_v17);
+        for retired in [&historical_v8, &historical_v9, &historical_v10, &historical_v11, &historical_v12, &current_v13, &current_v14, &current_v15, &current_v16] {
             assert!(read_pg_metadata_proof(&mut PayloadReader::new(retired)).is_err());
         }
         let mut reader = PayloadReader::new(&bytes);

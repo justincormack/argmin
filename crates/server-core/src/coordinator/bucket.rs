@@ -321,13 +321,22 @@ impl Coordinator {
         let route = admission
             .active_bucket_route(&trusted_bucket_name(name))
             .map_err(super::map_store_failure)?;
-        self.create_bucket_with_acl_grants_on_admitted_route(
+        let outcome = self.create_bucket_with_acl_grants_on_admitted_route(
             &route,
             owner,
             acl_grants,
             BucketObjectOwnership::ObjectWriter,
             object_lock_enabled,
-        )
+        )?;
+        // This fixture models legacy ACL-enabled buckets. Public access
+        // controls, when needed, are installed by the individual scenario.
+        if matches!(outcome, BucketCreateOutcome::Created) {
+            let info = route
+                .delete_bucket_public_access_block()
+                .map_err(Self::map_bucket_snapshot_load_error)?;
+            self.clear_bucket_fast_path(&info);
+        }
+        Ok(outcome)
     }
 
     fn create_bucket_with_acl_grants_on_admitted_route(

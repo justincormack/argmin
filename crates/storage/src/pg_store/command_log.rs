@@ -8116,7 +8116,7 @@ mod canonical_format_baseline_tests {
         }
     }
 
-    fn frozen_checkpoint_v13() -> Vec<u8> {
+    fn frozen_checkpoint_v13_canonical_v16() -> Vec<u8> {
         let bytes = crate::tests::frozen_hex_fixture(include_str!(
             "testdata/checkpoint_v13_canonical_v16_pg_v21_sse_s3_v5.hex"
         ));
@@ -8132,15 +8132,47 @@ mod canonical_format_baseline_tests {
     }
 
     #[test]
+    fn checkpoint_v13_rejects_pre_acl_v2_state() {
+        let reclaim = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v13_canonical_v16_reclaim_rows.hex"
+        ));
+        for bytes in [frozen_checkpoint_v13_canonical_v16(), reclaim] {
+            assert!(matches!(
+                decode_metadata_command_checkpoint_payload(&bytes),
+                Err(
+                    crate::storage_rpc::StorageRpcPayloadError::UnsupportedMetadataProofCarrier(
+                        "state-digest"
+                    )
+                )
+            ));
+        }
+    }
+
+    fn frozen_checkpoint_v13() -> Vec<u8> {
+        let bytes = crate::tests::frozen_hex_fixture(include_str!(
+            "testdata/checkpoint_v13_canonical_v17_pg_v22_sse_s3_v5.hex"
+        ));
+        assert_eq!(bytes.len(), 8483);
+        assert_eq!(
+            checksum::sha256::digest(&bytes),
+            [
+                154, 186, 207, 202, 59, 170, 65, 57, 133, 115, 248, 3, 136, 103, 242, 92, 87, 89,
+                96, 100, 170, 6, 106, 10, 167, 210, 34, 94, 190, 62, 11, 14
+            ]
+        );
+        bytes
+    }
+
+    #[test]
     fn checkpoint_v13_reclaim_rows_match_frozen_bytes() {
-        let frozen_text = include_str!("testdata/checkpoint_v13_canonical_v16_reclaim_rows.hex");
+        let frozen_text = include_str!("testdata/checkpoint_v13_canonical_v17_reclaim_rows.hex");
         let fixture_sha256 = checksum::sha256::digest(frozen_text.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
             fixture_sha256,
-            "20c8ee57c625640a2f4817682a510daf33110aa5f0436f5a8efc2bf7f4cdc390"
+            "bdc9c4e0040c77c9199a58c4ece303738b9a54c782941c9ee05a15cf96c09f7c"
         );
         let tmp = test_util::tempdir();
         let store = PgStore::open(tmp.path(), 1).unwrap();
@@ -8497,11 +8529,12 @@ mod canonical_format_baseline_tests {
         );
         assert_ne!(state_digest, 17117687978001285248);
         assert_ne!(state_digest, 12327551446750222489);
-        assert_eq!(state_digest, 12225275997429639583);
+        assert_ne!(state_digest, 12225275997429639583);
+        assert_eq!(state_digest, 17236009700621595014);
     }
 
     #[test]
-    fn current_encryption_and_checksum_tags_match_frozen_canonical_v16_checkpoint_v13_composite() {
+    fn current_encryption_and_checksum_tags_match_frozen_canonical_v17_checkpoint_v13_composite() {
         // Immutable checkpoint-v2 evidence produced with canonical-state v5 and the former
         // plaintext encryption tag. This tuple is rejection evidence only and must never be
         // regenerated from current structs.
@@ -8577,7 +8610,7 @@ mod canonical_format_baseline_tests {
                 213, 1, 21, 38, 129, 107, 15, 86, 244, 163, 226, 196, 22, 61,
             ],
         );
-        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 16);
+        assert_eq!(METADATA_CANONICAL_STATE_ENCODING_VERSION, 17);
         assert_eq!(METADATA_COMMAND_CHECKPOINT_ENCODING_VERSION, 13);
 
         let tmp = test_util::tempdir();
@@ -8622,7 +8655,10 @@ mod canonical_format_baseline_tests {
                     ChecksumType::FullObject.wire_tag(),
                     encryption_type,
                     encryption_state,
-                    PgStore::serialize_acl_grants(&AclGrants::default()),
+                    PgStore::serialize_acl_grants(&AclGrants::new(vec![s3_types::AclGrant::new(
+                        s3_types::AclGrantee::LogDelivery,
+                        s3_types::AclPermission::Write
+                    )])),
                     0_i64,
                     1_i64,
                     StoredLegalHoldStatus::NotSet as u8,
@@ -8706,12 +8742,12 @@ mod canonical_format_baseline_tests {
         assert_eq!(
             current_evidence,
             (
-                3059234470909156258,
-                3656281812399272409,
-                8458,
+                6101818040685381724,
+                11747600189904851162,
+                8483,
                 [
-                    239, 133, 218, 230, 244, 17, 116, 225, 218, 224, 86, 245, 116, 107, 243, 236,
-                    126, 134, 248, 69, 194, 213, 110, 245, 139, 132, 8, 53, 242, 243, 237, 206
+                    154, 186, 207, 202, 59, 170, 65, 57, 133, 115, 248, 3, 136, 103, 242, 92, 87,
+                    89, 96, 100, 170, 6, 106, 10, 167, 210, 34, 94, 190, 62, 11, 14
                 ],
             )
         );

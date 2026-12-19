@@ -1161,3 +1161,476 @@ fn test_object_acl_grant_canonical_user_full_control() {
             .await;
     });
 }
+
+#[test]
+fn test_put_acl_rejections_and_precedence_preserve_existing_object() {
+    use s3_tests::shape::{assert_shape, error_response_headers, shape};
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let owner = bucket_owner_id(CTX.client(), &bucket).await;
+        let full = format!(r#"id="{owner}""#);
+        let unknown = "f".repeat(64);
+        let unknown_grant = format!("id={unknown}");
+        let read = "x-amz-grant-read";
+        let grant = ("x-amz-grant-full-control", full.as_str());
+        let bad = (read, "invalid");
+        let acl = ("x-amz-acl", "invalid");
+        let encryption = ("x-amz-server-side-encryption", "invalid");
+        let put = |headers: &[(&str, &str)]| {
+            s3_tests::raw_object_with("PUT", &bucket, "key", b"replacement", headers)
+        };
+        let original = s3_tests::raw_object_with("PUT", &bucket, "key", b"original", &[grant]);
+        let error = |code: &str, message: &str, detail: &str| {
+            format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message>{detail}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+        )
+        };
+        let argument = |message: &str, name: &str, value: &str| {
+            error(
+                "InvalidArgument",
+                message,
+                &format!(
+                    "<ArgumentName>{name}</ArgumentName><ArgumentValue>{value}</ArgumentValue>"
+                ),
+            )
+        };
+        let unsupported = error(
+            "AccessControlListNotSupported",
+            "The bucket does not allow ACLs",
+            "",
+        );
+        let cases = [
+            (
+                "invalid canned",
+                put(&[acl, encryption]),
+                400,
+                argument("", "x-amz-acl", "invalid"),
+            ),
+            (
+                "mixed",
+                put(&[acl, bad, encryption]),
+                400,
+                error(
+                    "InvalidRequest",
+                    "Specifying both Canned ACLs and Header Grants is not allowed",
+                    "",
+                ),
+            ),
+            (
+                "tag before mixed",
+                put(&[acl, bad, ("x-amz-tagging", "a=%23")]),
+                400,
+                error(
+                    "InvalidTag",
+                    "The TagValue you have provided is invalid",
+                    "<TagKey>a</TagKey><TagValue>#</TagValue>",
+                ),
+            ),
+            (
+                "permission order",
+                put(&[
+                    ("x-amz-grant-read-acp", "bad"),
+                    ("x-amz-grant-full-control", "id=x"),
+                ]),
+                400,
+                argument(
+                    "Argument format not recognized",
+                    "x-amz-grant-full-control",
+                    "id=x",
+                ),
+            ),
+            (
+                "second field",
+                put(&[(read, &full), (read, "bad=\"a&b\"")]),
+                400,
+                argument("Argument format not recognized", read, "bad=\"a&amp;b\""),
+            ),
+            (
+                "empty field",
+                put(&[(read, ""), ("x-amz-grant-write", "bad")]),
+                400,
+                argument("Argument format not recognized", read, ""),
+            ),
+            (
+                "unknown id",
+                put(&[(read, &unknown_grant)]),
+                400,
+                argument("Invalid id", "id", &unknown),
+            ),
+            (
+                "quoted id",
+                put(&[(read, r#"ID=" a,b ", bad"#)]),
+                400,
+                argument("Invalid id", "id", " a,b "),
+            ),
+            (
+                "unknown group",
+                put(&[(read, "uri=bad")]),
+                400,
+                argument("Invalid group uri", "uri", "bad"),
+            ),
+            (
+                "email",
+                put(&[(read, "emailAddress=user@example.invalid"), encryption]),
+                405,
+                error(
+                    "MethodNotAllowed",
+                    "The specified method is not allowed against this resource.",
+                    "<Method>PUT</Method><ResourceType>ACL</ResourceType>",
+                ),
+            ),
+            (
+                "anonymous canonical ID",
+                put(&[(read, "id=65a011a29cdf8ec533ec3d1ccaae921c")]),
+                400,
+                unsupported.clone(),
+            ),
+            (
+                "other short ID",
+                put(&[(read, "id=0123456789abcdef0123456789abcdef")]),
+                400,
+                argument("Invalid id", "id", "0123456789abcdef0123456789abcdef"),
+            ),
+            (
+                "repeated full control",
+                put(&[grant, grant]),
+                400,
+                unsupported.clone(),
+            ),
+            (
+                "log delivery requires ACLs",
+                put(&[("x-amz-acl", "log-delivery-write")]),
+                400,
+                unsupported,
+            ),
+        ];
+        let readback = s3_tests::raw_object("GET", &bucket, "key");
+        delete_all_and_bucket(CTX.client(), &bucket, &["key".into()]).await;
+        assert_eq!(original.status, 200);
+        for (label, response, status, body) in cases {
+            assert_shape(
+                label,
+                &response,
+                &shape()
+                    .status(status)
+                    .headers(error_response_headers())
+                    .body(body),
+            );
+        }
+        assert_eq!(readback.status, 200);
+        assert_eq!(readback.body, "original");
+    });
+}
+
+#[test]
+fn test_put_acl_log_delivery_and_repeated_grant_fields() {
+    s3_tests::run(async {
+        const LOG: &str = "http://acs.amazonaws.com/groups/s3/LogDelivery";
+        let client = CTX.client();
+        let bucket =
+            s3_tests::create_bucket_with_ownership(client, ObjectOwnership::ObjectWriter).await;
+        let owner = bucket_owner_id(client, &bucket).await;
+        let id = format!("id={owner}");
+        let uri = format!(r#"uri="{LOG}""#);
+        let read = "x-amz-grant-read";
+        let full = "x-amz-grant-full-control";
+        let repeated = format!("{id}, {id}");
+        let mut results = Vec::new();
+        for headers in [
+            vec![("x-amz-acl", "log-delivery-write"), ("x-amz-acl", "bad")],
+            vec![("x-amz-acl", ""), (read, id.as_str()), (read, uri.as_str())],
+            vec![(full, repeated.as_str())],
+            vec![(full, id.as_str()), (full, id.as_str())],
+            vec![("x-amz-acl", "private"), (read, "")],
+        ] {
+            let put = s3_tests::raw_object_with("PUT", &bucket, "key", b"acl", &headers);
+            let acl = client
+                .get_object_acl()
+                .bucket(&bucket)
+                .key("key")
+                .send()
+                .await;
+            results.push((put.status, acl));
+        }
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+        let owner_full = (Permission::FullControl, Some(owner.as_str()), None);
+        let expected = [
+            vec![
+                owner_full.clone(),
+                (Permission::Write, None, Some(LOG)),
+                (Permission::ReadAcp, None, Some(LOG)),
+            ],
+            vec![
+                (Permission::Read, Some(owner.as_str()), None),
+                (Permission::Read, None, Some(LOG)),
+            ],
+            vec![owner_full.clone(), owner_full.clone()],
+            vec![owner_full.clone(), owner_full.clone()],
+            vec![owner_full],
+        ];
+        for ((status, acl), grants) in results.into_iter().zip(expected) {
+            assert_eq!(status, 200);
+            assert_exact_grants(acl.unwrap().grants(), &grants, "ordinary PUT");
+        }
+    });
+}
+
+#[test]
+fn test_put_acl_policy_uses_first_field_without_merging_repeated_grants() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket =
+            s3_tests::create_bucket_with_ownership(client, ObjectOwnership::ObjectWriter).await;
+        let owner = bucket_owner_id(client, &bucket).await;
+        let quoted = format!(r#"id="{owner}""#);
+        let bare = format!("id={owner}");
+        let policy = serde_json::json!({
+            "Version":"2012-10-17",
+            "Statement":[{
+                "Effect":"Deny",
+                "Principal":"*",
+                "Action":"s3:PutObject",
+                "Resource":format!("arn:aws:s3:::{bucket}/key"),
+                "Condition":{"StringEquals":{"s3:x-amz-grant-read":quoted}}
+            }]
+        });
+        client
+            .put_bucket_policy()
+            .bucket(&bucket)
+            .policy(policy.to_string())
+            .send()
+            .await
+            .unwrap();
+        let put = |fields: &[(&str, &str)]| {
+            s3_tests::raw_object_with("PUT", &bucket, "key", b"acl", fields).status
+        };
+        let first = ("x-amz-grant-read", quoted.as_str());
+        let second = ("x-amz-grant-read", bare.as_str());
+        // Wait for a positive observation of the deny before testing field order.
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let control = loop {
+            let status = put(&[first]);
+            if status != 200 || std::time::Instant::now() >= deadline {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        let repeated = put(&[first, second]);
+        let reversed = put(&[second, first]);
+        let joined = put(&[(first.0, &format!("{quoted},{bare}"))]);
+        client
+            .delete_bucket_policy()
+            .bucket(&bucket)
+            .send()
+            .await
+            .unwrap();
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+        assert_eq!((control, repeated, reversed, joined), (403, 403, 200, 200));
+    });
+}
+
+#[test]
+fn test_put_acl_grant_limit_is_cumulative_after_each_field() {
+    use s3_tests::shape::{assert_shape, error_response_headers, shape};
+    s3_tests::run(async {
+        const READ: &str = "x-amz-grant-read";
+        const WRITE: &str = "x-amz-grant-write";
+        const LIMIT: &str = "Exceeded number of grantees per ACL";
+        let client = CTX.client();
+        let bucket =
+            s3_tests::create_bucket_with_ownership(client, ObjectOwnership::ObjectWriter).await;
+        let owner = bucket_owner_id(client, &bucket).await;
+        let grant = format!(r#"id="{owner}""#);
+        let hundred = vec![grant.as_str(); 100].join(",");
+        let over = format!("{hundred},{grant}");
+        let malformed = format!("{grant},bad");
+        let original =
+            s3_tests::raw_object_with("PUT", &bucket, "key", b"original", &[(READ, &hundred)]);
+        let put = |fields: &[(&str, &str)]| {
+            s3_tests::raw_object_with("PUT", &bucket, "key", b"replacement", fields)
+        };
+        let cases = [
+            (put(&[(READ, &over)]), LIMIT, READ, &over),
+            (
+                put(&[(READ, &hundred), (READ, &grant)]),
+                LIMIT,
+                READ,
+                &grant,
+            ),
+            (
+                put(&[(WRITE, &grant), (READ, &hundred)]),
+                LIMIT,
+                WRITE,
+                &grant,
+            ),
+            (put(&[(READ, &over), (WRITE, "bad")]), LIMIT, READ, &over),
+            (
+                put(&[(READ, &hundred), (READ, &malformed)]),
+                "Argument format not recognized",
+                READ,
+                &malformed,
+            ),
+        ];
+        let readback = s3_tests::raw_object("GET", &bucket, "key");
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+        assert_eq!(original.status, 200);
+        for (response, message, name, value) in cases {
+            let xml=format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code><Message>{message}</Message><ArgumentName>{name}</ArgumentName><ArgumentValue>{value}</ArgumentValue><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>");
+            assert_shape(
+                name,
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(xml),
+            );
+        }
+        assert_eq!(readback.status, 200);
+        assert_eq!(readback.body, "original");
+    });
+}
+
+#[test]
+fn test_put_acl_non_ascii_octets_are_not_whitespace() {
+    s3_tests::run(async {
+        const READ: &str = "x-amz-grant-read";
+        const FORMAT: &str = "Argument format not recognized";
+        let client = CTX.client();
+        let bucket =
+            s3_tests::create_bucket_with_ownership(client, ObjectOwnership::ObjectWriter).await;
+        let owner = bucket_owner_id(client, &bucket).await;
+        let original = s3_tests::raw_object_with("PUT", &bucket, "key", b"original", &[]);
+        let mut cases = Vec::new();
+        for (header, field, message, name, value) in [
+            (
+                READ,
+                format!("id=\u{a0}{owner}"),
+                "Invalid id",
+                "id",
+                format!("Â\u{a0}{owner}"),
+            ),
+            (
+                READ,
+                format!("id\u{a0}={owner}"),
+                FORMAT,
+                READ,
+                format!("idÂ\u{a0}={owner}"),
+            ),
+            (
+                READ,
+                format!("id=\"{owner}\"\u{a0}"),
+                FORMAT,
+                READ,
+                format!("id=\"{owner}\"Â\u{a0}"),
+            ),
+            (
+                READ,
+                format!("id={owner},\u{a0}id={owner}"),
+                FORMAT,
+                READ,
+                format!("id={owner},Â\u{a0}id={owner}"),
+            ),
+            (READ, "id=é".into(), "Invalid id", "id", "Ã©".into()),
+            (
+                READ,
+                "uri=é".into(),
+                "Invalid group uri",
+                "uri",
+                "Ã©".into(),
+            ),
+            ("x-amz-acl", "é".into(), "", "x-amz-acl", "Ã©".into()),
+        ] {
+            // The raw HTTP test client rejects non-ASCII request headers.
+            let result = client
+                .put_object()
+                .bucket(&bucket)
+                .key("key")
+                .body(ByteStream::from_static(b"replacement"))
+                .customize()
+                .mutate_request(move |req| {
+                    req.headers_mut().insert(header, field.clone());
+                })
+                .send()
+                .await;
+            cases.push((result, message, name, value));
+        }
+        let readback = s3_tests::raw_object("GET", &bucket, "key");
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+        assert_eq!(original.status, 200);
+        for (result, message, name, value) in cases {
+            let error = result.unwrap_err();
+            let response = error.raw_response().unwrap();
+            assert_eq!(response.status().as_u16(), 400);
+            let request_id = response.headers().get("x-amz-request-id").unwrap();
+            let host_id = response.headers().get("x-amz-id-2").unwrap();
+            let body = std::str::from_utf8(response.body().bytes().unwrap()).unwrap();
+            assert_eq!(body,format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code><Message>{message}</Message><ArgumentName>{name}</ArgumentName><ArgumentValue>{value}</ArgumentValue><RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"));
+        }
+        assert_eq!(readback.status, 200);
+        assert_eq!(readback.body, "original");
+    });
+}
+
+#[test]
+fn test_put_acl_anonymous_canonical_user_is_public_but_not_all_users() {
+    use s3_tests::{raw_alt_object_request, raw_anonymous, raw_object_with, RawAltObjectRequest};
+    s3_tests::run(async {
+        const ANON: &str = "65a011a29cdf8ec533ec3d1ccaae921c";
+        let grant = format!("id={ANON}");
+        let client = CTX.client();
+        let bucket =
+            s3_tests::create_bucket_with_ownership(client, ObjectOwnership::ObjectWriter).await;
+        let mut denied = Vec::new();
+        for name in [
+            "x-amz-grant-read",
+            "x-amz-grant-write",
+            "x-amz-grant-read-acp",
+            "x-amz-grant-write-acp",
+            "x-amz-grant-full-control",
+        ] {
+            denied.push((
+                name,
+                raw_object_with("PUT", &bucket, "key", b"test", &[(name, &grant)]),
+            ));
+        }
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+        for (name, response) in denied {
+            assert_eq!(response.status, 403, "{name}");
+            assert!(
+                response.body.contains("<Code>AccessDenied</Code>"),
+                "{name}"
+            );
+        }
+        let bucket =
+            s3_tests::create_acl_enabled_bucket(client, ObjectOwnership::ObjectWriter).await;
+        let mut results = Vec::new();
+        for (header, permission, expected) in [
+            ("x-amz-grant-read", Permission::Read, (200, 403)),
+            ("x-amz-grant-read-acp", Permission::ReadAcp, (403, 200)),
+        ] {
+            let put = raw_object_with("PUT", &bucket, "key", b"test", &[(header, &grant)]);
+            let acl = client
+                .get_object_acl()
+                .bucket(&bucket)
+                .key("key")
+                .send()
+                .await;
+            let get = raw_anonymous("GET", &bucket, "key", None).status;
+            let get_acl = raw_anonymous("GET", &bucket, "key", Some("acl")).status;
+            let alt =
+                raw_alt_object_request(RawAltObjectRequest::new("GET", &bucket, "key")).status;
+            results.push((put.status, acl, permission, (get, get_acl), expected, alt));
+        }
+        delete_all_and_bucket(client, &bucket, &["key".into()]).await;
+        for (status, acl, permission, actual, expected, alt) in results {
+            assert_eq!(status, 200);
+            assert_exact_grants(
+                acl.unwrap().grants(),
+                &[(permission, Some(ANON), None)],
+                "anonymous canonical user",
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(alt, 403);
+        }
+    });
+}

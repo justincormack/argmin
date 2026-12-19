@@ -40,6 +40,7 @@ pub(super) enum AuthorizedPutObjectAcl {
     PublicReadWrite,
     AuthenticatedRead,
     AwsExecRead,
+    LogDeliveryWrite,
     BucketOwnerRead,
     BucketOwnerFullControl,
 }
@@ -53,6 +54,7 @@ impl AuthorizedPutObjectAcl {
             Self::PublicReadWrite => PutObjectAcl::PublicReadWrite,
             Self::AuthenticatedRead => PutObjectAcl::AuthenticatedRead,
             Self::AwsExecRead => PutObjectAcl::AwsExecRead,
+            Self::LogDeliveryWrite => PutObjectAcl::LogDeliveryWrite,
             Self::BucketOwnerRead => PutObjectAcl::BucketOwnerRead,
             Self::BucketOwnerFullControl => PutObjectAcl::BucketOwnerFullControl,
         }
@@ -77,6 +79,7 @@ impl AuthorizedPutObjectWriteAcl {
                 PutObjectAcl::PublicReadWrite => AuthorizedPutObjectAcl::PublicReadWrite,
                 PutObjectAcl::AuthenticatedRead => AuthorizedPutObjectAcl::AuthenticatedRead,
                 PutObjectAcl::AwsExecRead => AuthorizedPutObjectAcl::AwsExecRead,
+                PutObjectAcl::LogDeliveryWrite => AuthorizedPutObjectAcl::LogDeliveryWrite,
                 PutObjectAcl::BucketOwnerRead => AuthorizedPutObjectAcl::BucketOwnerRead,
                 PutObjectAcl::BucketOwnerFullControl => {
                     AuthorizedPutObjectAcl::BucketOwnerFullControl

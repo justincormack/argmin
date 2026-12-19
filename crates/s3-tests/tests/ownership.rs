@@ -1138,6 +1138,12 @@ fn test_probe_bucket_owner_enforced_get_object_sequence_without_read_policy_for_
         .into_bytes();
         assert_eq!(&during_boe[..], b"data");
 
+        let former_owner_acl = alt_client
+            .get_object_acl()
+            .bucket(&bucket)
+            .key(key)
+            .send()
+            .await;
         delete_bucket_ownership(&bucket).await;
 
         object_owner_id_eventually(
@@ -1156,6 +1162,8 @@ fn test_probe_bucket_owner_enforced_get_object_sequence_without_read_policy_for_
         .await;
 
         cleanup_keys(&bucket, &[key]).await;
+        assert_eq!(err_status(&former_owner_acl), 403);
+        assert_s3_err_code(&former_owner_acl, "AccessDenied");
     });
 }
 
@@ -2357,7 +2365,9 @@ async fn owner_get_object_eventually(
     key: &str,
     description: &str,
 ) -> aws_sdk_s3::operation::get_object::GetObjectOutput {
-    const MAX_ATTEMPTS: usize = 30;
+    // AWS can report the new owner through GetObjectAcl while GetObject
+    // still denies the bucket owner. Allow the same window as BOE removal.
+    const MAX_ATTEMPTS: usize = 360;
 
     for attempt in 0..MAX_ATTEMPTS {
         match CTX
@@ -2369,7 +2379,8 @@ async fn owner_get_object_eventually(
             .await
         {
             Ok(output) => return output,
-            Err(_) if attempt + 1 < MAX_ATTEMPTS => {
+            result @ Err(_) if attempt + 1 < MAX_ATTEMPTS && err_status(&result) == 403 => {
+                assert_s3_err_code(&result, "AccessDenied");
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
             Err(err) => panic!(
@@ -2787,6 +2798,80 @@ fn test_bucket_owner_enforced_acl_read_and_restore_semantics() {
         owner_get_object_access_denied_eventually(&bucket, "pre-boe").await;
 
         cleanup_keys(&bucket, &["pre-boe", "during-boe"]).await;
+    });
+}
+
+#[test]
+fn test_bucket_owner_enforced_suspends_and_restores_anonymous_object_grants() {
+    s3_tests::run(async {
+        const ANONYMOUS: &str = "65a011a29cdf8ec533ec3d1ccaae921c";
+        let client = CTX.client();
+        let bucket =
+            s3_tests::create_acl_enabled_bucket(client, ObjectOwnership::ObjectWriter).await;
+        let owner = bucket_owner_id(&bucket).await;
+        let grant = format!("id={ANONYMOUS}");
+        let put = s3_tests::raw_object_with(
+            "PUT",
+            &bucket,
+            "key",
+            b"original",
+            &[
+                ("x-amz-grant-read", &grant),
+                ("x-amz-grant-read-acp", &grant),
+            ],
+        );
+
+        let mut observations = Vec::new();
+        for (phase, mode, expected) in [
+            ("before", None, 200),
+            ("enforced", Some(ObjectOwnership::BucketOwnerEnforced), 403),
+            ("restored", Some(ObjectOwnership::ObjectWriter), 200),
+        ] {
+            if let Some(mode) = mode {
+                set_bucket_ownership(&bucket, mode).await;
+            }
+            // Wait for the ownership change to reach ordinary reads on AWS,
+            // then check GetObjectAcl independently on its first attempt.
+            let mut get = s3_tests::raw_anonymous("GET", &bucket, "key", None);
+            for _ in 0..20 {
+                if get.status == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                get = s3_tests::raw_anonymous("GET", &bucket, "key", None);
+            }
+            let get_acl = s3_tests::raw_anonymous("GET", &bucket, "key", Some("acl"));
+            let owner_acl = client
+                .get_object_acl()
+                .bucket(&bucket)
+                .key("key")
+                .send()
+                .await;
+            observations.push((phase, expected, get, get_acl, owner_acl));
+        }
+        cleanup_keys(&bucket, &["key"]).await;
+
+        assert_eq!(put.status, 200, "{}", put.body);
+        for (phase, expected, get, get_acl, owner_acl) in observations {
+            assert_eq!(get.status, expected, "{phase} GetObject: {}", get.body);
+            assert_eq!(
+                get_acl.status, expected,
+                "{phase} GetObjectAcl: {}",
+                get_acl.body
+            );
+            let acl = owner_acl.unwrap();
+            if expected == 403 {
+                assert!(get.body.contains("<Code>AccessDenied</Code>"));
+                assert!(get_acl.body.contains("<Code>AccessDenied</Code>"));
+                assert_eq!(acl.grants().len(), 1);
+                assert!(has_grant(acl.grants(), Permission::FullControl, &owner));
+            } else {
+                assert_eq!(get.body, "original");
+                assert_eq!(acl.grants().len(), 2);
+                assert!(has_grant(acl.grants(), Permission::Read, ANONYMOUS));
+                assert!(has_grant(acl.grants(), Permission::ReadAcp, ANONYMOUS));
+            }
+        }
     });
 }
 

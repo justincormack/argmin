@@ -863,6 +863,30 @@ impl S3Response {
         )).with_error_diagnostic(source)
     }
 
+    pub(super) fn put_acl_error(rejection: &super::contracts::AclRejection) -> Self {
+        use super::contracts::PutAclError as E;
+        let ids = rejection.ids();
+        let source = rejection.source();
+        let (request, host) = (ids.request_id(), ids.host_id());
+        let argument = |message: &str, name: &str, value: &str| {
+            xml::text_argument_error_xml(message, name, Some(value), request, host, true)
+        };
+        let message = client_error_message(source);
+        let body = match rejection.error() {
+            E::InvalidCanned(value) => argument("", "x-amz-acl", value),
+            E::Mixed => xml::error_xml_with_host_id("InvalidRequest", &message, request, host),
+            E::Format { header, value } | E::TooManyGrants { header, value } => {
+                argument(&message, header, value)
+            }
+            E::InvalidId(value) => argument(&message, "id", value),
+            E::InvalidUri(value) => argument(&message, "uri", value),
+            E::Email => xml::put_acl_method_not_allowed_error_xml(request, host),
+        };
+        Self::new(source.http_status())
+            .chunked_xml_body(body)
+            .with_error_diagnostic(source)
+    }
+
     pub(super) fn put_metadata_error(rejection: &super::contracts::MetadataRejection) -> Self {
         use super::contracts::PutMetadataError as E;
         use super::WriteSizeError as Size;
@@ -1010,12 +1034,6 @@ impl S3Response {
                     ),
                 };
                 return Self::new(source.http_status()).chunked_xml_body(body).with_error_diagnostic(source);
-            }
-            E::InvalidCannedAcl => {
-                let body = xml::text_argument_error_xml(
-                    "", "x-amz-acl", rejection.argument_value(), ids.request_id(), ids.host_id(), true,
-                );
-                return Self::new(400).chunked_xml_body(body).with_error_diagnostic(source);
             }
             E::AclNotSupported => {
                 let body = xml::error_xml_with_host_id(

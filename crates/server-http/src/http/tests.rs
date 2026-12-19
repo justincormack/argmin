@@ -2520,6 +2520,7 @@ mod tests {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
+        fe.coordinator.delete_bucket_public_access_block(&test_bucket_request("mybucket")).unwrap();
         fe.coordinator
             .put_bucket_policy(&crate::coordinator::PutBucketPolicyRequest {
                 bucket: test_bucket_request("mybucket"),
@@ -3121,7 +3122,8 @@ mod tests {
                 object_lock_enabled: false,
             })
             .unwrap();
-        let canonical_id = s3_types::CanonicalUserId::from_principal("grantee-a");
+        // The writer is testuser. Grant the other registered account READ_ACP.
+        let canonical_id = s3_types::CanonicalUserId::from_principal(TEST_SIGV4_ACCESS_KEY);
 
         let put_req = signed_object_request(
             http::Method::PUT,
@@ -3146,7 +3148,10 @@ mod tests {
             )
             .unwrap();
         let body = String::from_utf8(resp.into_test_body_bytes().unwrap()).unwrap();
-        assert!(body.contains(canonical_id.as_str()));
+        assert!(body.contains(&format!(
+            "<ID>{}</ID></Grantee><Permission>READ_ACP</Permission>",
+            canonical_id.as_str()
+        )));
     }
 
     #[test]
@@ -3154,6 +3159,7 @@ mod tests {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
         create_test_bucket(&fe.coordinator, "mybucket");
+        fe.coordinator.delete_bucket_public_access_block(&test_bucket_request("mybucket")).unwrap();
 
         let put_req = new_req(
             http::Method::PUT,

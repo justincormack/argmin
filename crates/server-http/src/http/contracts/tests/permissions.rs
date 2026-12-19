@@ -169,6 +169,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             value: String::new(),
         },
         E::AccessControlListNotSupported,
+        E::MethodNotAllowed,
         E::WriteObjectLockNotConfigured,
         E::WriteObjectLockRequiresChecksum,
         E::WriteObjectLockHeader(server_core::error::WriteObjectLockError::PastDate),
@@ -240,7 +241,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                     (unsupported_encryption.as_slice(), false),
                     (encryption.as_slice(), false),
                     (blocked.as_slice(), false),
-                    (argument.as_slice(), stage == Validation),
+                    (argument.as_slice(), !put && stage == Validation),
                     (
                         request.as_slice(),
                         matches!(stage, Authentication | Validation | Execution)

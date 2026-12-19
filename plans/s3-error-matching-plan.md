@@ -96,13 +96,13 @@ regressions, including competing failures and cleanup where applicable.
    headers. Require verified bytes or a verified session before publication.
 2. [x] PUT and GET encryption. Narrow SSE-C, operation-specific rejections
    and unsupported capabilities, including missing providers.
-3. [ ] Finish PUT header validation and precedence.
+3. [x] Finish PUT header validation and precedence.
    - [x] Object Lock declarations, explicit and default retention, legal hold
      checksum requirements, configuration changes and millisecond expiry.
    - [x] Inline object tags in both PUT body modes.
    - [x] Metadata limits, website redirects and storage class validation
      in both PUT body modes.
-   - [ ] Remaining ACL errors and their precedence.
+   - [x] Canned ACLs, explicit grants and their precedence.
 4. [ ] Finish GET range, part number, response overrides, missing objects,
    delete markers and authorization outcomes.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
@@ -250,6 +250,28 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   or the second value for duplicate fields. [Both body modes](../crates/server-http/src/http/serve/tests/error_contracts_metadata.rs)
   preserve existing data on rejection. [Storage tiers](../guides/aws-compatibility.md#17-putobject-storage-classes)
   remain a separate compatibility gap.
+- [x] [PUT ACL validation](../crates/server-http/src/http/contracts/put/acl.rs)
+  handles both body modes. Inline tag errors precede ACL syntax errors.
+  Mixed canned and explicit grants precede individual grant errors. Invalid
+  grants precede ordinary encryption value errors. The raw mapper no longer
+  permits PUT `InvalidArgument` at validation. [Both modes](../crates/server-http/src/http/serve/tests/error_contracts_acl.rs)
+  preserve existing data and keep rejected values out of diagnostics.
+  [AWS comparisons](../crates/s3-tests/tests/object_crud_acl.rs) cover exact
+  errors including email grantees, repeated fields in policy conditions,
+  owner enforcement and [LogDelivery grants](../guides/storage-format-ledger.md#logdelivery-acl-grants).
+  The [ACL carrier](../guides/aws-compatibility.md#3-bucket-logging-is-not-implemented)
+  preserves repeated explicit grants for both owner enforcement and readback.
+  Validate each complete field before applying the cumulative 100-grant
+  limit. Both modes reject non-ASCII whitespace in grant syntax, echo the
+  Latin-1 interpretation of header octets and enforce bucket controls on
+  the anonymous canonical ID. Regressions cover preservation of the original
+  object, anonymous access and denial for unrelated signed callers.
+  The [ownership transition test](../crates/s3-tests/tests/ownership.rs)
+  verifies that BucketOwnerEnforced suspends both anonymous GET and
+  GetObjectAcl grants and ObjectWriter restores them.
+  The create command publishes all four bucket public access controls
+  atomically with the bucket. [AWS comparisons](../crates/s3-tests/tests/public_access_block.rs)
+  check those defaults in each ownership mode.
 - [x] [Inline object tags](../crates/server-http/src/http/xml.rs) use the
   first `x-amz-tagging` field. PUT binds the parsed tags to the write or
   carries a request-bound rejection. Only the XML renderer receives rejected

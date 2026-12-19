@@ -142,13 +142,25 @@ pub fn put_multipart_upload_method_not_allowed_error_xml(
     request_id: &str,
     host_id: &str,
 ) -> String {
+    put_method_not_allowed_error_xml("UPLOAD", request_id, host_id)
+}
+
+pub(super) fn put_acl_method_not_allowed_error_xml(request_id: &str, host_id: &str) -> String {
+    put_method_not_allowed_error_xml("ACL", request_id, host_id)
+}
+
+fn put_method_not_allowed_error_xml(
+    resource_type: &str,
+    request_id: &str,
+    host_id: &str,
+) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Error>\
          <Code>MethodNotAllowed</Code>\
          <Message>The specified method is not allowed against this resource.</Message>\
          <Method>PUT</Method>\
-         <ResourceType>UPLOAD</ResourceType>\
+         <ResourceType>{resource_type}</ResourceType>\
          <RequestId>{}</RequestId>\
          <HostId>{}</HostId>\
          </Error>",
@@ -1427,7 +1439,7 @@ fn append_rendered_acl_grant(xml: &mut String, grant: &RenderedAclGrant) {
             xml.push_str(&xml_escape(id.as_str()));
             xml.push_str("</ID>");
         }
-        AclGrantee::AllUsers | AclGrantee::AuthenticatedUsers => {
+        AclGrantee::AllUsers | AclGrantee::AuthenticatedUsers | AclGrantee::LogDelivery => {
             xml.push_str("Group\"><URI>");
             xml.push_str(
                 grant

@@ -8,7 +8,7 @@ use super::*;
 use std::num::NonZeroU32;
 
 const FROZEN: &str = include_str!("testdata/reclaim_rpc_v43.hex");
-const OPTIONAL_FROZEN: &str = include_str!("testdata/reclaim_optional_rpc_v43.hex");
+const OPTIONAL_FROZEN: &str = include_str!("testdata/reclaim_optional_rpc_v43_acl_v2.hex");
 
 #[test]
 fn reclaim_rpc_v40_predecessor_frames_are_rejected() {
@@ -583,7 +583,7 @@ fn reclaim_optional_rpc_v43_writers_and_readers_match_frozen_bytes() {
         .collect::<String>();
     assert_eq!(
         fixture_sha256,
-        "f22c7ceced7e5d78c794775f72aa1016945aa022f1c20b93fcddc8ef72cb3a36"
+        "800f66b29a28358979fab2c912983acb1a3634f01e968767fded1fce09c1b096"
     );
     let frozen = OPTIONAL_FROZEN.trim().lines().collect::<Vec<_>>();
     assert_eq!(cases.len(), frozen.len());
