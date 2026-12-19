@@ -34,6 +34,11 @@ enum Identity {
     PutEncryption(put::EncryptionIdentity),
     GetVersionId,
     GetSelection(server_core::error::GetSelectionError),
+    GetUnsupportedRequester,
+    GetMissingBucket,
+    GetOwnerMismatch,
+    GetLiveDenied,
+    GetExplicitObjectDeny,
     GetMissingKey,
     GetMissingVersion,
     GetCurrentMarker,
@@ -514,16 +519,37 @@ fn get_denial_identity(denial: &crate::coordinator::GetListingDenial) -> Identit
     }
 }
 
-pub(super) fn get_disclosure_denied(
-    failure: super::buffered::GetDisclosureDenial,
+pub(super) fn get_admission_failed(
+    failure: super::buffered::GetAdmissionFailure,
 ) -> DispatchedResponse {
-    let (contract, denial) = failure.into_parts();
+    use super::buffered::GetAdmissionError;
+    use crate::coordinator::GetBucketRejection;
+    let (contract, error) = failure.into_parts();
     let ids = &contract.context.wire_ids;
-    let (source, response) = S3Response::get_listing_denied(&denial, ids);
+    let (identity, source, response) = match error {
+        GetAdmissionError::Requester(auth::UnsupportedAuthorizationIdentity) => {
+            let source = ServerError::AccessDenied;
+            let response = S3Response::error_with_ids(&source, &contract.resource, ids);
+            (Identity::GetUnsupportedRequester, source, response)
+        }
+        GetAdmissionError::Listing(denial) => {
+            let (source, response) = S3Response::get_listing_denied(&denial, ids);
+            (get_denial_identity(&denial), source, response)
+        }
+        GetAdmissionError::Bucket(rejection) => {
+            let identity = match &rejection {
+                GetBucketRejection::Missing { .. } => Identity::GetMissingBucket,
+                GetBucketRejection::OwnerMismatch { .. } => Identity::GetOwnerMismatch,
+            };
+            let source = ServerError::from(rejection);
+            let response = S3Response::error_with_ids(&source, &contract.resource, ids);
+            (identity, source, response)
+        }
+    };
     finish_selected(
         &contract.authority(Stage::Admission),
         Arc::new(source),
-        (get_denial_identity(&denial), response),
+        (identity, response),
         policy_for(ids),
         None,
         None,
@@ -544,6 +570,8 @@ pub(super) fn get_execution_failed(
                 CurrentMarker { .. } => Identity::GetCurrentMarker,
                 MarkerVersion { .. } => Identity::GetMarkerVersion,
                 Denied(denial) => get_denial_identity(denial),
+                LiveDenied => Identity::GetLiveDenied,
+                ExplicitObjectDeny { .. } => Identity::GetExplicitObjectDeny,
             };
             let (source, response) =
                 S3Response::get_lookup_error(failure, &contract.context.wire_ids);

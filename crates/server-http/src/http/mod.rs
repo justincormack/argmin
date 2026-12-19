@@ -1804,8 +1804,16 @@ impl HttpFrontend {
         auth: &AuthContext,
         req: &S3Request,
     ) -> Result<crate::coordinator::Requester, ServerError> {
-        let supported = auth::ConfiguredOrAnonymousAuth::try_from(auth)
-            .map_err(|_| ServerError::AccessDenied)?;
+        self.admit_requester(auth, req)
+            .map_err(|_| ServerError::AccessDenied)
+    }
+
+    fn admit_requester(
+        &self,
+        auth: &AuthContext,
+        req: &S3Request,
+    ) -> Result<crate::coordinator::Requester, auth::UnsupportedAuthorizationIdentity> {
+        let supported = auth::ConfiguredOrAnonymousAuth::try_from(auth)?;
         Ok(crate::coordinator::Requester::from_auth(supported)
             .with_source_ip(req.source_ip())
             .with_request_epoch_seconds(Some(req.request_epoch_seconds()))

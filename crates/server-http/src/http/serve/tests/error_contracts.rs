@@ -209,6 +209,7 @@ async fn scoped_get_rejects_first_managed_encryption_header_even_with_duplicates
     let tmp = test_util::tempdir();
     let mut frontend = setup_frontend(tmp.path());
     Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, "contract-bucket");
     let (addr, _server) = start_test_server(frontend).await;
     let method = ("x-amz-server-side-encryption", "AES256");
     let id = ("x-amz-server-side-encryption-aws-kms-key-id", "first");

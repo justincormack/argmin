@@ -6,8 +6,8 @@ use crate::http::router::BufferedObject;
 use crate::http::*;
 
 use crate::coordinator::{
-    GetConditionHeaders, GetDisclosureFailure, GetListingDenial, GetReadFailure, UnsatisfiedPart,
-    UnsatisfiedRange,
+    GetBucketRejection, GetConditionHeaders, GetDisclosureFailure, GetListingDenial,
+    GetReadFailure, UnsatisfiedPart, UnsatisfiedRange,
 };
 use server_core::conditional::ReadCondition;
 
@@ -138,16 +138,35 @@ impl SelectedGet<'_> {
             read,
         } = self;
         let req = routed.parts().0.request();
+        let requester = match frontend.admit_requester(auth, req) {
+            Ok(requester) => requester,
+            Err(rejection) => {
+                return mapped::get_admission_failed(GetAdmissionFailure {
+                    contract,
+                    error: GetAdmissionError::Requester(rejection),
+                })
+            }
+        };
         let headers = read.headers;
         let input = match read.validate(req, auth.mode) {
             Ok(input) => input,
             Err(error) => {
-                return match error.check_disclosure(frontend, auth, admission, routed, headers) {
+                return match error.check_disclosure(frontend, requester, admission, routed, headers)
+                {
                     Ok(()) => {
                         mapped::get_validation_failed(GetValidationFailure { contract, error })
                     }
                     Err(GetDisclosureFailure::Denied(denial)) => {
-                        mapped::get_disclosure_denied(GetDisclosureDenial { contract, denial })
+                        mapped::get_admission_failed(GetAdmissionFailure {
+                            contract,
+                            error: GetAdmissionError::Listing(denial),
+                        })
+                    }
+                    Err(GetDisclosureFailure::Bucket(rejection)) => {
+                        mapped::get_admission_failed(GetAdmissionFailure {
+                            contract,
+                            error: GetAdmissionError::Bucket(rejection),
+                        })
                     }
                     Err(GetDisclosureFailure::Shared(source)) => contract
                         .authority(Stage::Admission)
@@ -159,9 +178,10 @@ impl SelectedGet<'_> {
         ValidatedGet {
             routed,
             contract,
+            requester,
             input,
         }
-        .execute(frontend, auth, admission)
+        .execute(frontend, admission)
     }
 }
 
@@ -179,7 +199,7 @@ impl GetValidationError {
     fn check_disclosure(
         &self,
         frontend: &HttpFrontend,
-        auth: &AuthContext,
+        requester: crate::coordinator::Requester,
         admission: &storage::StorageClusterRouteAdmission,
         routed: &BufferedObject<'_>,
         headers: GetConditionHeaders,
@@ -187,37 +207,39 @@ impl GetValidationError {
         let (request, bucket, key) = routed.parts();
         let req = request.request();
         let expected = expected_bucket_owner(req);
-        match self {
-            Self::Selection(GetSelectionRejection::ExpectedOwner(_)) => Ok(()),
+        let expected = match self {
+            Self::Selection(GetSelectionRejection::ExpectedOwner(_)) => None,
             Self::VersionId(_) => {
-                let requester = frontend.requester_from_auth(auth, req)?;
-                frontend
+                return frontend
                     .coordinator
                     .authorize_invalid_get_version_on_admitted_route(
                         admission,
                         &object_request(bucket, key, requester, expected)?,
                         headers,
-                    )
+                    );
             }
-            Self::Selection(_) | Self::Customer(_) | Self::Encryption(_) => match expected {
-                Some(owner) => frontend
-                    .coordinator
-                    .check_get_rejection_owner_on_admitted_route(admission, bucket, owner)
-                    .map_err(Into::into),
-                None => Ok(()),
-            },
-        }
+            Self::Selection(_) | Self::Customer(_) | Self::Encryption(_) => expected,
+        };
+        frontend
+            .coordinator
+            .check_get_rejection_bucket_on_admitted_route(admission, bucket, expected)
     }
 }
 
-pub(super) struct GetDisclosureDenial {
-    contract: Arc<Contract>,
-    denial: GetListingDenial,
+pub(super) enum GetAdmissionError {
+    Requester(auth::UnsupportedAuthorizationIdentity),
+    Bucket(GetBucketRejection),
+    Listing(GetListingDenial),
 }
 
-impl GetDisclosureDenial {
-    pub(super) fn into_parts(self) -> (Arc<Contract>, GetListingDenial) {
-        (self.contract, self.denial)
+pub(super) struct GetAdmissionFailure {
+    contract: Arc<Contract>,
+    error: GetAdmissionError,
+}
+
+impl GetAdmissionFailure {
+    pub(super) fn into_parts(self) -> (Arc<Contract>, GetAdmissionError) {
+        (self.contract, self.error)
     }
 }
 
@@ -348,7 +370,10 @@ impl ParsedRead {
             value.len() != s3_types::AWS_ACCOUNT_ID_LEN
                 || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
         }) {
-            return Err(GetSelectionRejection::ExpectedOwner(owner.to_owned()).into());
+            return Err(GetSelectionRejection::ExpectedOwner(
+                request::latin1_header_text(owner).into_owned(),
+            )
+            .into());
         }
         reject_managed_read_headers(req).map_err(GetValidationError::Encryption)?;
         let sse_customer = encryption::customer(req).map_err(GetValidationError::Customer)?;
@@ -380,6 +405,7 @@ impl ParsedRead {
 struct ValidatedGet<'a> {
     routed: &'a BufferedObject<'a>,
     contract: Arc<Contract>,
+    requester: crate::coordinator::Requester,
     input: GetInput,
 }
 
@@ -387,12 +413,12 @@ impl ValidatedGet<'_> {
     fn execute(
         self,
         frontend: &HttpFrontend,
-        auth: &AuthContext,
         admission: &storage::StorageClusterRouteAdmission,
     ) -> DispatchedResponse {
         let Self {
             routed,
             contract,
+            requester,
             input,
         } = self;
         let (request, bucket, key) = routed.parts();
@@ -405,11 +431,8 @@ impl ValidatedGet<'_> {
             checksum_mode,
             sse_customer,
         } = input;
-        let object = frontend
-            .requester_from_auth(auth, req)
-            .and_then(|requester| {
-                object_version_request(bucket, key, version, requester, expected_bucket_owner(req))
-            });
+        let object =
+            object_version_request(bucket, key, version, requester, expected_bucket_owner(req));
         let mut object = match object {
             Ok(object) => object,
             Err(error) => {
@@ -494,6 +517,12 @@ impl ValidatedGet<'_> {
         };
         let error = match result {
             Ok(response) => return DispatchedResponse::get_success(response, contract, overrides),
+            Err(GetReadFailure::Bucket(rejection)) => {
+                return mapped::get_admission_failed(GetAdmissionFailure {
+                    contract,
+                    error: GetAdmissionError::Bucket(rejection),
+                });
+            }
             Err(GetReadFailure::Lookup(failure)) => GetExecutionError::Lookup(failure),
             Err(GetReadFailure::Unsatisfied(error)) => error,
             Err(GetReadFailure::Shared(ServerError::GetEncryption(error))) => {

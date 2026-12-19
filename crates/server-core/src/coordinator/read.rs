@@ -6,7 +6,7 @@ use std::sync::Arc;
 use checksum::RawChecksum;
 use storage::{ObjectLayout, StoredObject};
 
-use super::authz::{GetLookupFailure, SnapshotFailure};
+use super::authz::{GetBucketRejection, GetLookupFailure, SnapshotFailure};
 use super::object_state::SnapshottedMultipartPart;
 use super::read_core::{snapshotted_multipart_parts_from_storage, ReadRuntime};
 #[cfg(test)]
@@ -24,7 +24,7 @@ use crate::system_metadata::SystemMetadata;
 
 /// Only a live object can enter GET condition evaluation and byte selection.
 struct LiveGetSnapshot {
-    bucket: super::BucketSummary,
+    bucket: super::authz::ReadBucketMetadata,
     attribute_permissions: super::authz_results::ObjectAttributePermissions,
     read_runtime: Option<ReadRuntime>,
     record: storage::LiveObjectRecord,
@@ -54,6 +54,7 @@ pub enum GetConditionHeaders {
 /// ```
 #[derive(Debug)]
 pub enum GetReadFailure<S = std::convert::Infallible> {
+    Bucket(GetBucketRejection),
     Lookup(GetLookupFailure),
     Shared(ServerError),
     Unsatisfied(S),
@@ -63,6 +64,7 @@ impl<S> From<SnapshotFailure> for GetReadFailure<S> {
     fn from(failure: SnapshotFailure) -> Self {
         match failure {
             SnapshotFailure::Shared(error) => Self::Shared(error),
+            SnapshotFailure::Bucket(error) => Self::Bucket(error),
             SnapshotFailure::Lookup(error) => Self::Lookup(error),
         }
     }
@@ -71,6 +73,7 @@ impl<S> From<SnapshotFailure> for GetReadFailure<S> {
 impl<S> GetReadFailure<S> {
     pub fn map_selection<T>(self, map: impl FnOnce(S) -> T) -> GetReadFailure<T> {
         match self {
+            Self::Bucket(error) => GetReadFailure::Bucket(error),
             Self::Lookup(error) => GetReadFailure::Lookup(error),
             Self::Shared(error) => GetReadFailure::Shared(error),
             Self::Unsatisfied(selection) => GetReadFailure::Unsatisfied(map(selection)),
@@ -96,6 +99,7 @@ impl GetReadFailure {
 impl<S: Into<ServerError>> GetReadFailure<S> {
     pub(super) fn into_server_error(self) -> ServerError {
         match self {
+            Self::Bucket(error) => error.into(),
             Self::Lookup(error) => error.into(),
             Self::Shared(error) => error,
             Self::Unsatisfied(selection) => selection.into(),
@@ -200,23 +204,13 @@ impl GetSelectionChecksum {
 }
 
 impl Coordinator {
-    /// An expected-owner mismatch takes precedence even when GET validation
-    /// rejects the request before read authorization. Successful reads check
-    /// the owner against the normal authorization snapshot.
-    pub fn check_get_rejection_owner_on_admitted_route(
-        &self,
-        admission: &storage::StorageClusterRouteAdmission,
-        bucket: &storage::BucketName,
-        expected: &str,
-    ) -> Result<(), ServerError> {
-        self.require_storage_route_admission(admission)?;
-        let summary = self.unchecked_active_bucket_summary_for_admitted_route(admission, bucket)?;
-        Self::ensure_expected_bucket_owner(&summary, Some(expected))
-    }
-
     fn take_authorized_object_read_snapshot(
         snapshot: Arc<storage::ObjectReadSnapshot>,
     ) -> Result<storage::ObjectReadSnapshot, ServerError> {
+        #[cfg(test)]
+        if let Some(live) = snapshot.stored.as_live() {
+            super::maybe_run_object_read_handoff_hook(live.bucket.as_str(), live.key.as_str());
+        }
         Arc::try_unwrap(snapshot).map_err(|_| ServerError::InternalError {
             reason: "authorized object snapshot remains shared after payload handoff".to_string(),
         })
@@ -377,8 +371,8 @@ impl Coordinator {
         );
         #[cfg(test)]
         let bucket = req.object.bucket_name();
+        #[cfg(test)]
         let key = req.object.key();
-        let version_id = req.object.version_id;
         let cond = req.cond;
         let LiveGetSnapshot {
             bucket: bucket_summary,
@@ -397,7 +391,6 @@ impl Coordinator {
                 req.object
                     .check_read_conditions(cond, &etag_str, record.last_modified)
             })?;
-        let emit_lifecycle_expiration = version_id.is_none();
 
         if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
             let obj_parts = snapshotted_multipart_parts_from_storage(
@@ -429,18 +422,7 @@ impl Coordinator {
                     req.sse_customer.cloned(),
                 )?
             };
-            let lifecycle_expiration = if emit_lifecycle_expiration {
-                self.current_object_lifecycle_expiration_on_admitted_route(
-                    admission,
-                    &bucket_summary,
-                    key,
-                    record.tags.as_deref(),
-                    record.size,
-                    record.last_modified,
-                )?
-            } else {
-                None
-            };
+            let lifecycle_expiration = bucket_summary.expiration(&record);
             #[cfg(test)]
             maybe_run_multipart_snapshot_hook(bucket, key);
 
@@ -494,18 +476,7 @@ impl Coordinator {
                 )?;
                 body
             };
-            let lifecycle_expiration = if emit_lifecycle_expiration {
-                self.current_object_lifecycle_expiration_on_admitted_route(
-                    admission,
-                    &bucket_summary,
-                    key,
-                    record.tags.as_deref(),
-                    record.size,
-                    record.last_modified,
-                )?
-            } else {
-                None
-            };
+            let lifecycle_expiration = bucket_summary.expiration(&record);
 
             Ok(GetObjectResult {
                 body,
@@ -554,8 +525,8 @@ impl Coordinator {
         );
         #[cfg(test)]
         let bucket = req.object.bucket_name();
+        #[cfg(test)]
         let key = req.object.key();
-        let version_id = req.object.version_id;
         let part_number = req.part_number;
         let cond = req.cond;
         let LiveGetSnapshot {
@@ -575,7 +546,6 @@ impl Coordinator {
                 req.object
                     .check_read_conditions(cond, &etag_str, record.last_modified)
             })?;
-        let emit_lifecycle_expiration = version_id.is_none();
 
         if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
             let obj_parts = snapshotted_multipart_parts_from_storage(
@@ -623,18 +593,7 @@ impl Coordinator {
                     req.sse_customer.cloned(),
                 )?
             };
-            let lifecycle_expiration = if emit_lifecycle_expiration {
-                self.current_object_lifecycle_expiration_on_admitted_route(
-                    admission,
-                    &bucket_summary,
-                    key,
-                    record.tags.as_deref(),
-                    record.size,
-                    record.last_modified,
-                )?
-            } else {
-                None
-            };
+            let lifecycle_expiration = bucket_summary.expiration(&record);
             #[cfg(test)]
             maybe_run_multipart_snapshot_hook(bucket, key);
 
@@ -692,18 +651,7 @@ impl Coordinator {
                 )?;
                 body
             };
-            let lifecycle_expiration = if emit_lifecycle_expiration {
-                self.current_object_lifecycle_expiration_on_admitted_route(
-                    admission,
-                    &bucket_summary,
-                    key,
-                    record.tags.as_deref(),
-                    record.size,
-                    record.last_modified,
-                )?
-            } else {
-                None
-            };
+            let lifecycle_expiration = bucket_summary.expiration(&record);
 
             let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
             let system_metadata = self.deserialize_visible_system_metadata(
@@ -764,7 +712,6 @@ impl Coordinator {
         );
         let bucket = req.object.bucket_name();
         let key = req.object.key();
-        let version_id = req.object.version_id;
         let part_number = req.part_number;
         let cond = req.cond;
         let AuthorizedObjectRead {
@@ -809,22 +756,10 @@ impl Coordinator {
             .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
-        let emit_lifecycle_expiration = version_id.is_none();
 
         if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
             let obj_parts = multipart_parts;
-            let lifecycle_expiration = if emit_lifecycle_expiration {
-                self.current_object_lifecycle_expiration_on_admitted_route(
-                    admission,
-                    &bucket_summary,
-                    key,
-                    record.tags.as_deref(),
-                    record.size,
-                    record.last_modified,
-                )?
-            } else {
-                None
-            };
+            let lifecycle_expiration = bucket_summary.expiration(&record);
 
             let part_index = obj_parts
                 .iter()
@@ -877,18 +812,7 @@ impl Coordinator {
                     parts_count: 1,
                 });
             }
-            let lifecycle_expiration = if emit_lifecycle_expiration {
-                self.current_object_lifecycle_expiration_on_admitted_route(
-                    admission,
-                    &bucket_summary,
-                    key,
-                    record.tags.as_deref(),
-                    record.size,
-                    record.last_modified,
-                )?
-            } else {
-                None
-            };
+            let lifecycle_expiration = bucket_summary.expiration(&record);
 
             let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
             let system_metadata = self.deserialize_visible_system_metadata(
@@ -988,19 +912,7 @@ impl Coordinator {
             .check_read_conditions(cond, &etag_str, record.last_modified)?;
         let sse_customer =
             self.prepare_sse_customer_read_access(&record.encryption, req.sse_customer)?;
-        let emit_lifecycle_expiration = version_id.is_none();
-        let lifecycle_expiration = if emit_lifecycle_expiration {
-            self.current_object_lifecycle_expiration_on_admitted_route(
-                admission,
-                &bucket_summary,
-                key,
-                record.tags.as_deref(),
-                record.size,
-                record.last_modified,
-            )?
-        } else {
-            None
-        };
+        let lifecycle_expiration = bucket_summary.expiration(&record);
 
         let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
         let system_metadata = self.deserialize_visible_system_metadata(
@@ -1218,7 +1130,6 @@ impl Coordinator {
                 req.object
                     .check_read_conditions(cond, &etag_str, record.last_modified)
             })?;
-        let emit_lifecycle_expiration = version_id.is_none();
 
         let resolved = match range.resolve(record.size) {
             Some(resolved) => resolved,
@@ -1333,18 +1244,7 @@ impl Coordinator {
                 }
             }
         };
-        let lifecycle_expiration = if emit_lifecycle_expiration {
-            self.current_object_lifecycle_expiration_on_admitted_route(
-                admission,
-                &bucket_summary,
-                key,
-                record.tags.as_deref(),
-                record.size,
-                record.last_modified,
-            )?
-        } else {
-            None
-        };
+        let lifecycle_expiration = bucket_summary.expiration(&record);
 
         Ok(GetObjectRangeResult {
             body,

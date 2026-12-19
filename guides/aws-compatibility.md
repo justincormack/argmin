@@ -877,8 +877,16 @@ for cross-account requests. Both responses use HTTP 403 and `AccessDenied`
 and omit the marker and version headers. Anonymous callers also receive the
 generic message.
 
-Other authenticated denials, including reads of live objects, may still
-differ in `<Message>`.
+For a live object, an explicit bucket policy deny identifies the same-account
+caller, decoded object key and evaluated action. An ordinary GET uses
+`s3:GetObject`. Selecting a version, including `versionId=null`, uses
+`s3:GetObjectVersion`. A mismatched `x-amz-expected-bucket-owner` returns the
+generic message before object authorization. Argmin compares the expected
+account ID with the account stored directly or identified by the bucket
+creator's IAM ARN. [Signed GET tests](../crates/server-http/src/http/tests.rs)
+cover both BucketOwnerEnforced and ObjectWriter buckets.
+
+Other authenticated denials may still differ in `<Message>`.
 
 A concrete probed example: requesting governance bypass without permission
 (`x-amz-bypass-governance-retention: true` while a bucket policy denies

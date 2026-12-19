@@ -5326,6 +5326,7 @@ mod tests {
     fn anonymous_get_rejects_response_override_params() {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
+        create_test_bucket(&fe.coordinator, "mybucket");
 
         let req = new_req(
             http::Method::GET,
@@ -6071,6 +6072,103 @@ mod tests {
             for name in ["x-amz-checksum-crc32", "x-amz-checksum-type"] {
                 assert_eq!(resp.headers.iter().any(|(k, _)| k == name), enabled, "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn get_expected_owner_resolves_iam_creator_in_both_ownership_modes() {
+        use crate::coordinator::BucketObjectOwnership::{BucketOwnerEnforced, ObjectWriter};
+        const CREATOR: &str = "arn:aws:iam::111122223333:user/creator";
+        const ACCOUNT: &str = "111122223333";
+        const OTHER: &str = "999999999999";
+        let tmp = test_util::tempdir();
+        let mut frontend = setup_frontend(tmp.path());
+        let secret = SecretKey::new(TEST_SIGV4_SECRET.to_string());
+        let mut credentials = auth::CredentialStore::new();
+        credentials.add_record(auth::StoredCredential::configured(
+            TEST_SIGV4_ACCESS_KEY.to_owned(),
+            secret.clone(),
+            auth::AccountIdentity::from_principal(CREATOR),
+            auth::ConfiguredPrincipalIdentity::new(CREATOR.to_owned()),
+            auth::AuthorizationProfile::Standard,
+            None,
+            true,
+        )).unwrap();
+        frontend.identity_provider = auth::IdentityProvider::in_memory(credentials).unwrap();
+
+        for (bucket, ownership) in [("owner-enforced", BucketOwnerEnforced), ("object-writer", ObjectWriter)] {
+            frontend.coordinator.create_bucket(&crate::coordinator::CreateBucketRequest {
+                name: test_bucket_name(bucket),
+                requester: crate::coordinator::test_helpers::requester(CREATOR),
+                namespace: BucketNamespace::Global,
+                acl: crate::coordinator::CreateBucketAcl::DefaultPrivate,
+                ownership,
+                object_lock_enabled: false,
+            }).unwrap();
+            let path = format!("/{bucket}/key");
+            let put = signed_v4_req_for_path_with_credentials(
+                http::Method::PUT, &path, b"live", Vec::new(), TEST_SIGV4_ACCESS_KEY, &secret, None,
+            );
+            assert_eq!(frontend.handle_s3_request(put).status_code(), 200);
+            let get = |suffix: &str, owner: Option<&str>| {
+                let headers = owner.into_iter()
+                    .map(|value| ("x-amz-expected-bucket-owner".to_owned(), value.to_owned()))
+                    .collect();
+                frontend.handle_s3_request(signed_v4_req_for_path_with_credentials(
+                    http::Method::GET, &format!("{path}{suffix}"), b"", headers,
+                    TEST_SIGV4_ACCESS_KEY, &secret, None,
+                ))
+            };
+            // Exercise the first lookup and repeated reads of the same bucket.
+            for owner in [Some(ACCOUNT), None, Some(ACCOUNT)] {
+                let response = get("", owner);
+                assert_eq!(response.status_code(), 200, "{bucket} {owner:?}");
+                assert_eq!(response.into_test_body_bytes().unwrap(), b"live");
+            }
+            for suffix in ["", "?partNumber=1", "?partNumber=bad", "?versionId=bad"] {
+                assert_object_error(get(suffix, Some(OTHER)), 403, "AccessDenied");
+            }
+            for suffix in ["?partNumber=bad", "?versionId=bad"] {
+                assert_object_error(get(suffix, Some(ACCOUNT)), 400, "InvalidArgument");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_unsupported_authenticated_identity_is_denied_at_admission() {
+        const HOST: &str = "get-unsupported-requester";
+        let tmp = test_util::tempdir();
+        let mut frontend = setup_frontend(tmp.path());
+        frontend.host_id = Arc::from(HOST);
+        create_sigv4_test_bucket(&frontend.coordinator, "mybucket", false);
+        let session = install_unsupported_identity_credential(&mut frontend);
+        for (suffix, headers) in [
+            ("", Vec::new()),
+            ("?versionId=bad", Vec::new()),
+            ("?partNumber=1", Vec::new()),
+            ("?versionId=bad", vec![("if-match".to_owned(), "*".to_owned())]),
+            ("", vec![("range".to_owned(), "bytes=0-1".to_owned())]),
+        ] {
+            let request = signed_v4_req_for_path_with_credentials(
+                http::Method::GET, &format!("/mybucket/key{suffix}"), b"", headers,
+                &session.access_key_id, &session.secret_key, Some(&session.token),
+            );
+            let response = frontend.handle_s3_request(request);
+            let observed = response.owner().mapped_failure().unwrap().test_observation();
+            let response = s3_response_to_hyper(
+                response, None, 8192, ResponseFailureDiagnostics::new(false, false),
+            );
+            assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+            let id = response.headers()["x-amz-request-id"].to_str().unwrap().to_owned();
+            let body = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code>\
+                 <Message>Access Denied</Message><RequestId>{id}</RequestId><HostId>{HOST}</HostId></Error>"
+            ).as_bytes());
+            assert_eq!(observed.stage, "Admission");
+            assert_eq!(observed.identity, "GetUnsupportedRequester");
+            assert_eq!(observed.source_code, "AccessDenied");
+            assert!(!observed.evaluation_matches);
         }
     }
 

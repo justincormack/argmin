@@ -214,7 +214,7 @@ pub(super) struct AuthorizedPutBucketAcl {
 }
 
 pub(super) struct AuthorizedObjectRead {
-    pub(super) bucket: BucketSummary,
+    pub(super) bucket: super::authz::ReadBucketMetadata,
     pub(super) snapshot: Arc<ObjectReadSnapshot>,
     pub(super) attribute_permissions: ObjectAttributePermissions,
     pub(super) payload_handoff: Option<LeasedObjectReadSnapshot>,

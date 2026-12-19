@@ -895,6 +895,15 @@ impl S3Response {
             } => Self::delete_marker_method_not_allowed(*version_id, *last_modified)
                 .chunked_xml_body(xml::get_delete_marker_error_xml(request, host)),
             Denied(denial) => return Self::get_listing_denied(denial, ids),
+            LiveDenied => return Self::get_access_denied("Access Denied", ids),
+            ExplicitObjectDeny {
+                principal,
+                action,
+                bucket,
+                key,
+            } => {
+                return Self::get_explicit_deny(principal, action, &format!("{bucket}/{key}"), ids);
+            }
         };
         let source = ServerError::from(failure);
         let response = response.with_error_diagnostic(&source);
@@ -906,17 +915,35 @@ impl S3Response {
         ids: &WireResponseIds,
     ) -> (ServerError, Self) {
         use crate::coordinator::GetListingDenial::*;
-        let message = match denial {
-            Hidden => "Access Denied".to_owned(),
-            Explicit { principal, bucket, action, .. } => format!(
-                "User: {principal} is not authorized to perform: {action} on resource: \"arn:aws:s3:::{bucket}\" with an explicit deny in a resource-based policy"
-            ),
-        };
+        match denial {
+            Hidden => Self::get_access_denied("Access Denied", ids),
+            Explicit {
+                principal,
+                bucket,
+                action,
+                ..
+            } => Self::get_explicit_deny(principal, action, bucket, ids),
+        }
+    }
+
+    fn get_explicit_deny(
+        principal: &str,
+        action: &str,
+        resource: &str,
+        ids: &WireResponseIds,
+    ) -> (ServerError, Self) {
+        let message = format!(
+            "User: {principal} is not authorized to perform: {action} on resource: \
+             \"arn:aws:s3:::{resource}\" with an explicit deny in a resource-based policy"
+        );
+        Self::get_access_denied(&message, ids)
+    }
+
+    fn get_access_denied(message: &str, ids: &WireResponseIds) -> (ServerError, Self) {
         let source = ServerError::AccessDenied;
         let response = Self::new(403)
-            .chunked_xml_body(xml::error_xml_with_host_id(
-                "AccessDenied",
-                &message,
+            .chunked_xml_body(xml::get_access_denied_xml(
+                message,
                 ids.request_id(),
                 ids.host_id(),
             ))

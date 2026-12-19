@@ -786,13 +786,13 @@ where
     ))
 }
 
-pub(super) fn requester_can_read_family_object_action_with_bucket_policy<F>(
+pub(super) fn read_family_authorization<F>(
     coord: &Coordinator,
     request: BucketPolicyRequestContext<'_>,
     object: &StoredObject,
     existing_object_tags_mode: ExistingObjectTagsMode,
     fallback: F,
-) -> Result<bool, ServerError>
+) -> Result<modern::ModernObjectReadAuthorization, ServerError>
 where
     F: FnOnce() -> bool,
 {
@@ -802,12 +802,18 @@ where
         request.action,
         bucket_policy_decision_for_object(coord, request, object, existing_object_tags_mode)?,
     );
-    Ok(bucket_policy_allows_with_fallback(
-        request.requester,
-        request.bucket,
-        decision,
-        fallback,
-    ))
+    use modern::ModernObjectReadAuthorization::*;
+    if decision == auth::PolicyEvaluation::ExplicitDeny {
+        return Ok(ExplicitDeny(request.action));
+    }
+    Ok(
+        if bucket_policy_allows_with_fallback(request.requester, request.bucket, decision, fallback)
+        {
+            Allowed
+        } else {
+            Denied
+        },
+    )
 }
 
 /// Downgrade bucket-policy allows that AWS does not honor on objects owned

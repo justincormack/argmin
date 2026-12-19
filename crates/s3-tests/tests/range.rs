@@ -564,15 +564,18 @@ fn test_get_selection_error_shape_and_precedence() {
             "<Code>InvalidArgument</Code><Message>Header value cannot be represented using ISO-8859-1.</Message><ArgumentName>response-cache-control</ArgumentName><ArgumentValue>€</ArgumentValue>");
         check("k?partNumber=abc", &[("x-amz-server-side-encryption-customer-algorithm", "AES256")], 400,
             "<Code>InvalidArgument</Code><Message>Requests specifying Server Side Encryption with Customer provided keys must provide an appropriate secret key.</Message><ArgumentName>x-amz-server-side-encryption</ArgumentName>");
-        for owner in [
-            "123",
-            "12345678901-",
-            "1234567890.a",
-            "1234567890 a",
-            "12345678901_",
+        for (owner, echoed) in [
+            ("123", "123"),
+            ("12345678901-", "12345678901-"),
+            ("1234567890.a", "1234567890.a"),
+            ("1234567890 a", "1234567890 a"),
+            ("12345678901_", "12345678901_"),
+            ("", ""),
+            ("1234567890é", "1234567890Ã©"),
+            ("abc<&\"", "abc&lt;&amp;\""),
         ] {
             check("k?partNumber=abc", &[("x-amz-expected-bucket-owner", owner)], 400,
-                &format!("<Code>InvalidBucketOwnerAWSAccountID</Code><Message>The value of the expected bucket owner parameter must be an AWS Account ID... [{owner}]</Message>"));
+                &format!("<Code>InvalidBucketOwnerAWSAccountID</Code><Message>The value of the expected bucket owner parameter must be an AWS Account ID... [{echoed}]</Message>"));
         }
         for owner in ["000000000000", "abcdefghijkl", "1234567890Ab"] {
             check(
@@ -1285,6 +1288,159 @@ fn test_get_discovery_prefix_uses_decoded_key_for_denies_and_grants() {
                     );
                 }
             }
+        }
+    });
+}
+
+#[test]
+fn test_get_authorization_missing_bucket_precedes_selection_and_owner() {
+    s3_tests::run(async {
+        let bucket = unique_bucket();
+        let missing = format!(
+            "<Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message>\
+             <BucketName>{bucket}</BucketName>"
+        );
+        for (path, headers) in [
+            ("key", vec![]),
+            ("key", vec![("x-amz-expected-bucket-owner", "bad")]),
+            (
+                "key",
+                vec![("x-amz-expected-bucket-owner", CTX.alt_account_id())],
+            ),
+            ("key", vec![("x-amz-checksum-mode", "bad")]),
+            ("key", vec![("x-amz-server-side-encryption", "AES256")]),
+            (
+                "key",
+                vec![("x-amz-server-side-encryption-customer-algorithm", "AES256")],
+            ),
+            ("key", vec![("range", "bytes=99-")]),
+            ("key?partNumber=1", vec![]),
+            ("key?partNumber=bad", vec![("if-match", "*")]),
+            ("key?versionId=bad", vec![]),
+            ("key?versionId=bad", vec![("if-match", "*")]),
+        ] {
+            assert_selection_error(path, &selection_get(&bucket, path, &headers), 404, &missing);
+        }
+        let anonymous =
+            s3_tests::raw_anonymous("GET", &bucket, "key", Some("response-content-type=a"));
+        assert_selection_error("anonymous override", &anonymous, 404, &missing);
+    });
+}
+
+#[test]
+fn test_get_authorization_live_policy_denial_uses_selected_action_and_key() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        for versioned in [true, false] {
+            let bucket = if versioned {
+                setup_versioned_bucket().await
+            } else {
+                s3_tests::create_bucket_with_ownership(
+                    client,
+                    aws_sdk_s3::types::ObjectOwnership::ObjectWriter,
+                )
+                .await
+            };
+            let key = "dir/a +%<&\u{1}😀";
+            let created = put_object(&bucket, key, b"live").await;
+            let version = created.version_id().unwrap_or("null");
+            let target = "dir/a%20%2B%25%3C%26%01%F0%9F%98%80";
+            let get = |query: &str, headers: &[(&str, &str)]| {
+                selection_get(&bucket, &format!("{target}{query}"), headers)
+            };
+            let owner = ("x-amz-expected-bucket-owner", CTX.account_id());
+            let wrong = ("x-amz-expected-bucket-owner", CTX.alt_account_id());
+            let allowed = get("", &[owner, wrong]);
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Deny",
+                    "Principal": "*",
+                    "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+                    "Resource": format!("arn:aws:s3:::{bucket}/*"),
+                }]
+            });
+            client
+                .put_bucket_policy()
+                .bucket(&bucket)
+                .policy(policy.to_string())
+                .send_retrying_operation_aborted("deny live reads")
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let current = loop {
+                let response = get("", &[]);
+                if response.status == 403 || tokio::time::Instant::now() >= deadline {
+                    break response;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            };
+            let conditional = [("if-match", "\"wrong\""), ("range", "bytes=99-")];
+            let explicit = format!("?versionId={version}");
+            let denied = [
+                ("s3:GetObject", current),
+                ("s3:GetObject", get("", &conditional)),
+                ("s3:GetObject", get("?partNumber=9", &[])),
+                ("s3:GetObjectVersion", get(&explicit, &conditional)),
+                (
+                    "s3:GetObjectVersion",
+                    get(&format!("{explicit}&partNumber=1"), &[]),
+                ),
+            ];
+            let hidden = [
+                get("", &[wrong, owner]),
+                get(&explicit, &[wrong]),
+                get("?partNumber=bad", &[wrong]),
+                get("?versionId=bad", &[wrong]),
+                s3_tests::raw_anonymous("GET", &bucket, key, None),
+            ];
+            let malformed = get("?versionId=bad", &[]);
+            client
+                .delete_bucket_policy()
+                .bucket(&bucket)
+                .send_retrying_operation_aborted("restore live reads")
+                .await
+                .unwrap();
+            // The control byte in this key cannot be sent in DeleteObjects XML.
+            client
+                .delete_object()
+                .bucket(&bucket)
+                .key(key)
+                .set_version_id(created.version_id().map(str::to_owned))
+                .send_retrying_operation_aborted("delete denied read fixture")
+                .await
+                .unwrap();
+            s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;
+            assert_eq!(allowed.body, "live");
+            for (action, response) in denied {
+                let principal =
+                    denied_principal(&response, CTX.account_id()).unwrap_or_else(|| {
+                        panic!(
+                            "missing principal for {action} (versioned={versioned}): {}",
+                            response.body
+                        )
+                    });
+                let fields = format!(
+                    "<Code>AccessDenied</Code><Message>User: {principal} is not authorized to perform: \
+                     {action} on resource: \"arn:aws:s3:::{bucket}/dir/a +%&lt;&amp;&#1;😀\" with an explicit deny in a resource-based policy</Message>"
+                );
+                assert_selection_error(action, &response, 403, &fields);
+            }
+            for response in hidden {
+                assert_selection_error(
+                    "owner mismatch or anonymous",
+                    &response,
+                    403,
+                    GENERIC_DENIAL,
+                );
+            }
+            assert_selection_error(
+                "malformed version",
+                &malformed,
+                400,
+                "<Code>InvalidArgument</Code><Message>Invalid version id specified</Message>\
+                 <ArgumentName>versionId</ArgumentName><ArgumentValue>bad</ArgumentValue>",
+            );
         }
     });
 }

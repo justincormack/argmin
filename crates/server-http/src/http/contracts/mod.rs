@@ -316,7 +316,8 @@ impl Contract {
             E::Auth(_) => stage == Stage::Authentication,
             E::WrongRegion { .. } => matches!(stage, Stage::Authentication | Stage::Admission),
             E::AccessDenied | E::BucketNotFound { .. } => {
-                matches!(stage, Stage::Execution | Stage::Admission)
+                matches!(self.profile, Profile::Put { .. })
+                    && matches!(stage, Stage::Execution | Stage::Admission)
             }
             // Retention updates and protected deletes are separate operations;
             // neither ordinary PUT nor GET produces this specialized denial.

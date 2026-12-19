@@ -6,8 +6,12 @@ use std::{borrow::Cow, sync::Arc};
 mod acl;
 mod bucket;
 mod discovery;
+pub(super) use discovery::ReadBucketMetadata;
 pub(super) use discovery::SnapshotFailure;
-pub use discovery::{GetDisclosureFailure, GetListingDenial, GetLookupFailure, GetLookupOutcome};
+pub use discovery::{
+    GetBucketRejection, GetDisclosureFailure, GetListingDenial, GetLookupFailure, GetLookupOutcome,
+};
+use discovery::{ReadBucketFailure, ReadBucketView};
 #[cfg(test)]
 pub(super) mod modern;
 #[cfg(not(test))]
@@ -436,6 +440,7 @@ impl Coordinator {
             admission,
             req.bucket,
             req.expected_bucket_owner,
+            ReadBucketView::AuthorizationOnly,
         )?;
         let route = ObjectReadSnapshotRoute {
             route: admission
@@ -1327,13 +1332,14 @@ impl Coordinator {
     where
         F: FnOnce() -> bool,
     {
-        policy::requester_can_read_family_object_action_with_bucket_policy(
+        policy::read_family_authorization(
             self,
             request,
             object,
             existing_object_tags_mode,
             fallback,
         )
+        .map(|decision| decision == modern::ModernObjectReadAuthorization::Allowed)
     }
 
     fn requester_can_missing_object_action_with_bucket_policy<F>(
@@ -1798,17 +1804,19 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         bucket: &BucketName,
         expected_bucket_owner: Option<&str>,
-    ) -> Result<LoadedBucketHandle, ServerError> {
+        view: ReadBucketView,
+    ) -> Result<LoadedBucketHandle, ReadBucketFailure> {
         self.require_storage_route_admission(admission)?;
         self.load_bucket_handle_for_modern_object_read_with_snapshot_loader(
             bucket,
             expected_bucket_owner,
+            view,
             |request| {
                 admission
                     .active_bucket_route(bucket)
                     .map_err(super::map_store_failure)?
                     .load_bucket_snapshot(request)
-                    .map_err(BucketHandleLoader::map_bucket_snapshot_error)
+                    .map_err(ReadBucketFailure::from_snapshot)
             },
         )
     }
@@ -1817,23 +1825,34 @@ impl Coordinator {
         &self,
         bucket: &BucketName,
         expected_bucket_owner: Option<&str>,
+        view: ReadBucketView,
         load_snapshot: impl FnOnce(
             storage::BucketSnapshotRequest,
-        ) -> Result<storage::BucketSnapshot, ServerError>,
-    ) -> Result<LoadedBucketHandle, ServerError> {
+        ) -> Result<storage::BucketSnapshot, ReadBucketFailure>,
+    ) -> Result<LoadedBucketHandle, ReadBucketFailure> {
         let request = BucketHandleRequest::new()
             .requiring_policy_view()
             .requiring_bucket_tags_if_abac_enabled();
+        let request = match view {
+            ReadBucketView::CurrentObject => request.requiring_lifecycle_view(),
+            ReadBucketView::AuthorizationOnly => request,
+        };
 
-        if let Some(info) = self.get_bucket_fast_path_if_fresh(bucket) {
+        // The fast path carries lifecycle presence but not the configuration.
+        // A configured bucket needs the original snapshot's lifecycle view.
+        if let Some(info) = self
+            .get_bucket_fast_path_if_fresh(bucket)
+            .filter(|info| !request.lifecycle_view() || !info.bucket_lifecycle_present)
+        {
             if info.state != BucketState::Active {
-                return Err(ServerError::BucketNotFound {
-                    name: bucket.to_string(),
-                });
+                return Err(ReadBucketFailure::missing(bucket));
             }
 
             let bucket_info = Self::modern_bucket_summary_fast(info.clone());
-            Self::ensure_expected_bucket_owner_modern(&bucket_info, expected_bucket_owner)?;
+            super::bucket_handles::OwnerMismatch::check(
+                &bucket_info.owner_principal,
+                expected_bucket_owner,
+            )?;
 
             if Self::is_bucket_owner_enforced(bucket_info.ownership_controls.as_ref()) {
                 let cached_policy = match &info.policy {
@@ -1869,7 +1888,11 @@ impl Coordinator {
                         LoadedBucketSubresources::new(
                             policy,
                             tags,
-                            LoadedBucketValue::NotRequested,
+                            if request.lifecycle_view() {
+                                LoadedBucketValue::Missing
+                            } else {
+                                LoadedBucketValue::NotRequested
+                            },
                             LoadedBucketValue::NotRequested,
                         ),
                     ));
@@ -1895,6 +1918,7 @@ impl Coordinator {
         }
         self.bucket_handle_loader()
             .load_bucket_handle_from_snapshot(snapshot, expected_bucket_owner, request)
+            .map_err(Into::into)
     }
 
     #[cfg(test)]
@@ -2253,10 +2277,8 @@ impl Coordinator {
         bucket: &BucketSummary,
         expected_bucket_owner: Option<&str>,
     ) -> Result<(), ServerError> {
-        if expected_bucket_owner.is_some_and(|expected| expected != bucket.owner_principal) {
-            return Err(ServerError::AccessDenied);
-        }
-        Ok(())
+        super::bucket_handles::OwnerMismatch::check(&bucket.owner_principal, expected_bucket_owner)
+            .map_err(Into::into)
     }
 
     pub(super) fn validate_expected_bucket_owner(
@@ -2265,16 +2287,6 @@ impl Coordinator {
     ) -> Result<ValidatedBucket, ServerError> {
         Self::ensure_expected_bucket_owner(&bucket, expected_bucket_owner)?;
         Ok(ValidatedBucket(bucket))
-    }
-
-    fn ensure_expected_bucket_owner_modern(
-        bucket: &ModernBucketSummary,
-        expected_bucket_owner: Option<&str>,
-    ) -> Result<(), ServerError> {
-        if expected_bucket_owner.is_some_and(|expected| expected != bucket.owner_principal) {
-            return Err(ServerError::AccessDenied);
-        }
-        Ok(())
     }
 
     pub(super) fn requester_principal_required(requester: &Requester) -> Result<&str, ServerError> {

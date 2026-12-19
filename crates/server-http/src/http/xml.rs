@@ -489,6 +489,17 @@ pub(super) fn no_such_version_error_xml(
     )
 }
 
+pub(super) fn get_access_denied_xml(message: &str, request_id: &str, host_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>AccessDenied</Code><Message>{}</Message>\
+         <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        escape_error_text(message),
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
 pub(super) fn get_delete_marker_error_xml(request_id: &str, host_id: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\

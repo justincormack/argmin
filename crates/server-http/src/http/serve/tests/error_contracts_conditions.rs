@@ -88,6 +88,49 @@ async fn scoped_get_disclosure_precedes_conditional_evaluation_on_object_writer_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scoped_get_bucket_and_live_denials_precede_conditional_execution() {
+    const HOST: &str = "contract-get-authorization";
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, BUCKET);
+    put_test_object(&frontend, BUCKET, "key", b"live");
+    frontend.coordinator.put_bucket_policy(&crate::coordinator::PutBucketPolicyRequest {
+        bucket: bucket_request(BUCKET),
+        config: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::contract-bucket/*"}]}"#,
+        confirm_remove_self_bucket_access: false,
+    }).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST, move |event| {
+        tx.send(event).unwrap();
+    });
+    let (addr, _server) = start_test_server(frontend).await;
+    let mismatch = ("x-amz-expected-bucket-owner", "000000000000");
+    let condition = ("if-match", "\"wrong\"");
+    for (path, headers, identity, stage) in [
+        ("/missing-bucket/key", &[condition][..], "GetMissingBucket", "Admission"),
+        ("/missing-bucket/key?partNumber=bad", &[mismatch], "GetMissingBucket", "Admission"),
+        ("/contract-bucket/key", &[condition, mismatch], "GetOwnerMismatch", "Admission"),
+        ("/contract-bucket/key?versionId=bad", &[condition, mismatch], "GetOwnerMismatch", "Admission"),
+        ("/contract-bucket/key?partNumber=bad", &[mismatch], "GetOwnerMismatch", "Admission"),
+        // The fixture's AKID principal has no verified AWS account.
+        ("/contract-bucket/key", &[condition, ("range", "bytes=99-")], "GetLiveDenied", "Execution"),
+    ] {
+        let request = contract_signed_get_at(&addr, path, headers);
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+        let missing = identity == "GetMissingBucket";
+        assert_eq!(response.status, if missing { 404 } else { 403 }, "{}", response.body);
+        response.assert_xml_headers(HOST, None);
+        let observed = rx.try_recv().unwrap();
+        assert_eq!(observed.identity, identity, "{path}");
+        assert_eq!(observed.stage, stage);
+        assert_eq!(observed.source_code, if missing { "NoSuchBucket" } else { "AccessDenied" });
+        assert!(!observed.evaluation_matches);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scoped_get_selection_distinguishes_validation_from_snapshot_failures() {
     const HOST: &str = "contract-get-selection";
     let tmp = test_util::tempdir();

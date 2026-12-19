@@ -196,7 +196,8 @@ async fn source_and_admission_outlive_hyper_body(cancel: bool) {
         .try_recv()
         .expect("real dispatcher mapping before handoff");
     assert_eq!(observation.profile, "Get { conditional: false }");
-    assert_eq!(observation.identity, "Xml(BucketNotFound)");
+    assert_eq!(observation.identity, "GetMissingBucket");
+    assert_eq!(observation.stage, "Admission");
     assert_eq!(observation.channel, "OrdinaryXml");
     assert!(
         observation.source.strong_count() > 0,

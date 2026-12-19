@@ -149,7 +149,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         resource: String::new(),
     }];
     let object_lock_protection = [E::ObjectLockProtectedAccessDenied];
-    let common_authorization = [
+    let put_authorization = [
         E::AccessDenied,
         E::BucketNotFound {
             name: String::new(),
@@ -298,8 +298,8 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                     (payload_hash.as_slice(), !put && stage == Authentication),
                     (object_lock_protection.as_slice(), false),
                     (
-                        common_authorization.as_slice(),
-                        matches!(stage, Admission | Execution),
+                        put_authorization.as_slice(),
+                        put && matches!(stage, Admission | Execution),
                     ),
                     (excluded_raw_errors.as_slice(), false),
                 ] {

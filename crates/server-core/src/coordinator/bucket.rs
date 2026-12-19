@@ -105,16 +105,20 @@ impl Coordinator {
         )
     }
 
-    fn map_bucket_snapshot_load_error_with_metadata_contention(
-        err: storage::BucketSnapshotLoadFailure,
-        metadata_contention: super::MetadataContentionResponse,
-    ) -> ServerError {
+    pub(super) fn trace_bucket_snapshot_load_error(err: &storage::BucketSnapshotLoadFailure) {
         let diagnostic_label = err.diagnostic_cause_label();
         let _ = observability::event(
             TRACE_TARGET,
             "bucket_snapshot_load_error",
             Some(format_args!("cause_label={diagnostic_label}")),
         );
+    }
+
+    fn map_bucket_snapshot_load_error_with_metadata_contention(
+        err: storage::BucketSnapshotLoadFailure,
+        metadata_contention: super::MetadataContentionResponse,
+    ) -> ServerError {
+        Self::trace_bucket_snapshot_load_error(&err);
         match err.kind() {
             storage::BucketSnapshotLoadFailureKind::SlowDown => {
                 ServerError::retained_storage_failure(ServerError::BucketSnapshotLoad(err))

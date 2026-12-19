@@ -13645,7 +13645,9 @@ fn run_boe_read_fast_path_invariant_scenarios(action: Action, scenarios: Vec<Sce
 fn to_modern_outcome(actual: ModernObjectReadAuthorization) -> model::ModernOutcome {
     match actual {
         ModernObjectReadAuthorization::Allowed => model::ModernOutcome::Allow,
-        ModernObjectReadAuthorization::Denied => model::ModernOutcome::Deny,
+        ModernObjectReadAuthorization::Denied | ModernObjectReadAuthorization::ExplicitDeny(_) => {
+            model::ModernOutcome::Deny
+        }
     }
 }
 

@@ -1,11 +1,88 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! GET treats delete markers as absent objects. Permission to disclose either
-//! result comes from the bucket policy and ACL used for this snapshot.
+//! Bucket checks precede GET validation errors. For an authorized bucket,
+//! the object snapshot determines whether to check listing permissions
+//! (missing objects and delete markers) or authorize a live read.
 
 use super::*;
-use crate::coordinator::GetConditionHeaders;
+use crate::coordinator::{
+    bucket_handles::OwnerMismatch, GetConditionHeaders, LifecycleExpirationHeader,
+};
+
+/// Only a bucket lookup can distinguish absence from an owner mismatch.
+///
+/// ```compile_fail,E0639
+/// use server_core::coordinator::GetBucketRejection;
+/// let missing = GetBucketRejection::Missing { name: "other".into() };
+/// ```
+#[derive(Debug)]
+pub enum GetBucketRejection {
+    #[non_exhaustive]
+    Missing { name: String },
+    #[non_exhaustive]
+    OwnerMismatch {},
+}
+
+impl From<GetBucketRejection> for ServerError {
+    fn from(rejection: GetBucketRejection) -> Self {
+        match rejection {
+            GetBucketRejection::Missing { name } => Self::BucketNotFound { name },
+            GetBucketRejection::OwnerMismatch {} => Self::AccessDenied,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ReadBucketFailure {
+    Rejected(GetBucketRejection),
+    Shared(ServerError),
+}
+
+impl ReadBucketFailure {
+    pub(super) fn missing(bucket: &BucketName) -> Self {
+        Self::Rejected(GetBucketRejection::Missing {
+            name: bucket.to_string(),
+        })
+    }
+
+    pub(super) fn from_snapshot(error: storage::BucketSnapshotLoadFailure) -> Self {
+        use storage::BucketSnapshotLoadFailureKind::*;
+        match error.kind() {
+            BucketNotFound { name } => {
+                Coordinator::trace_bucket_snapshot_load_error(&error);
+                Self::missing(name)
+            }
+            SlowDown
+            | MetadataCommandContention
+            | BucketNotEmpty
+            | NoSuchUpload { .. }
+            | InvalidVersioningTransition { .. }
+            | InternalError => Self::Shared(BucketHandleLoader::map_bucket_snapshot_error(error)),
+        }
+    }
+}
+
+impl From<OwnerMismatch> for ReadBucketFailure {
+    fn from(_: OwnerMismatch) -> Self {
+        Self::Rejected(GetBucketRejection::OwnerMismatch {})
+    }
+}
+
+impl From<ServerError> for ReadBucketFailure {
+    fn from(error: ServerError) -> Self {
+        Self::Shared(error)
+    }
+}
+
+impl From<ReadBucketFailure> for ServerError {
+    fn from(error: ReadBucketFailure) -> Self {
+        match error {
+            ReadBucketFailure::Rejected(error) => error.into(),
+            ReadBucketFailure::Shared(error) => error,
+        }
+    }
+}
 
 /// Only an authorized lookup can supply the key or marker metadata for GET.
 ///
@@ -39,6 +116,13 @@ pub enum GetLookupOutcome {
         last_modified: u64,
     },
     Denied(GetListingDenial),
+    LiveDenied,
+    ExplicitObjectDeny {
+        principal: String,
+        action: &'static str,
+        bucket: String,
+        key: String,
+    },
 }
 
 #[derive(Debug)]
@@ -54,8 +138,18 @@ pub enum GetListingDenial {
 
 #[derive(Debug)]
 pub enum GetDisclosureFailure {
+    Bucket(GetBucketRejection),
     Shared(ServerError),
     Denied(GetListingDenial),
+}
+
+impl From<ReadBucketFailure> for GetDisclosureFailure {
+    fn from(error: ReadBucketFailure) -> Self {
+        match error {
+            ReadBucketFailure::Rejected(error) => Self::Bucket(error),
+            ReadBucketFailure::Shared(error) => Self::Shared(error),
+        }
+    }
 }
 
 impl From<ServerError> for GetDisclosureFailure {
@@ -86,15 +180,25 @@ impl From<GetLookupFailure> for ServerError {
             },
             CurrentMarker { bucket, key, .. } => Self::DeleteMarkerHit { bucket, key },
             MarkerVersion { .. } => Self::GetDeleteMarkerMethodNotAllowed,
-            Denied(_) => Self::AccessDenied,
+            Denied(_) | LiveDenied | ExplicitObjectDeny { .. } => Self::AccessDenied,
         }
     }
 }
 
 #[derive(Debug)]
 pub(in crate::coordinator) enum SnapshotFailure {
+    Bucket(GetBucketRejection),
     Shared(ServerError),
     Lookup(GetLookupFailure),
+}
+
+impl From<ReadBucketFailure> for SnapshotFailure {
+    fn from(error: ReadBucketFailure) -> Self {
+        match error {
+            ReadBucketFailure::Rejected(error) => Self::Bucket(error),
+            ReadBucketFailure::Shared(error) => Self::Shared(error),
+        }
+    }
 }
 
 impl From<ServerError> for SnapshotFailure {
@@ -108,6 +212,7 @@ impl SnapshotFailure {
         match self {
             Self::Shared(error) => error,
             Self::Lookup(error) => error.into(),
+            Self::Bucket(error) => error.into(),
         }
     }
 }
@@ -156,6 +261,32 @@ impl<'a> Discovery<'a> {
             }
         };
         Ok(Self::Get(disclosure))
+    }
+
+    fn authorize_read(
+        &self,
+        req: &AuthorizedObjectReadSnapshotRequest<'_>,
+        access: BucketPolicyAccess<'_>,
+        decision: modern::ModernObjectReadAuthorization,
+    ) -> Result<(), SnapshotFailure> {
+        use modern::ModernObjectReadAuthorization::*;
+        let denial = match (self, decision) {
+            (_, Allowed) => return Ok(()),
+            (Self::Legacy(_), Denied | ExplicitDeny(_)) => {
+                return Err(ServerError::AccessDenied.into())
+            }
+            (Self::Get(_), Denied) => GetLookupOutcome::LiveDenied,
+            (Self::Get(_), ExplicitDeny(action)) => match GetDisclosure::denial_principal(access) {
+                Some(principal) => GetLookupOutcome::ExplicitObjectDeny {
+                    principal: principal.to_owned(),
+                    action: action.as_str(),
+                    bucket: req.bucket.to_string(),
+                    key: req.key.to_string(),
+                },
+                None => GetLookupOutcome::LiveDenied,
+            },
+        };
+        Err(SnapshotFailure::Lookup(GetLookupFailure(denial)))
     }
 
     fn storage_failure(
@@ -302,7 +433,88 @@ impl<'a> GetDisclosure<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::coordinator) enum ReadBucketView {
+    AuthorizationOnly,
+    CurrentObject,
+}
+
+/// Read metadata captured from the same bucket handle as authorization.
+pub(in crate::coordinator) struct ReadBucketMetadata {
+    pub(in crate::coordinator) versioning: BucketVersioningState,
+    lifecycle: Option<s3_types::BucketLifecycleConfiguration>,
+}
+
+impl ReadBucketView {
+    fn for_action(action: ModernReadAction) -> Self {
+        match action {
+            ModernReadAction::ReadCurrent => Self::CurrentObject,
+            ModernReadAction::ReadVersion
+            | ModernReadAction::AttributesCurrent
+            | ModernReadAction::AttributesVersion => Self::AuthorizationOnly,
+        }
+    }
+
+    fn capture(
+        self,
+        coordinator: &Coordinator,
+        bucket: &LoadedBucketHandle,
+    ) -> Result<ReadBucketMetadata, ServerError> {
+        let lifecycle = match self {
+            Self::AuthorizationOnly => None,
+            Self::CurrentObject => {
+                match (bucket.bucket().bucket_lifecycle_present, bucket.lifecycle()) {
+                    (true, LoadedBucketValue::Loaded(_)) | (false, LoadedBucketValue::Missing) => {
+                        coordinator.cached_bucket_lifecycle_for_loaded_handle(bucket)?
+                    }
+                    _ => {
+                        return Err(ServerError::InternalError {
+                            reason: "read bucket snapshot lacks required lifecycle view".into(),
+                        });
+                    }
+                }
+            }
+        };
+        Ok(ReadBucketMetadata {
+            versioning: bucket.bucket().versioning,
+            lifecycle,
+        })
+    }
+}
+
+impl ReadBucketMetadata {
+    pub(in crate::coordinator) fn expiration(
+        &self,
+        record: &storage::LiveObjectRecord,
+    ) -> Option<LifecycleExpirationHeader> {
+        Coordinator::current_object_write_lifecycle_expiration_for_config(
+            self.lifecycle.as_ref(),
+            record.key.as_str(),
+            record.tags.as_deref(),
+            record.size,
+            record.last_modified,
+        )
+    }
+}
+
 impl Coordinator {
+    /// Bucket existence precedes GET header and selection rejections. A
+    /// malformed expected owner is itself a rejection, never a comparison.
+    pub fn check_get_rejection_bucket_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected: Option<&str>,
+    ) -> Result<(), GetDisclosureFailure> {
+        self.load_bucket_handle_for_modern_object_read_on_admitted_route(
+            admission,
+            bucket,
+            expected,
+            ReadBucketView::AuthorizationOnly,
+        )?;
+        Ok(())
+    }
+
     /// An invalid version has no execution subject. Evaluate disclosure on
     /// the original route without looking up an object or its marker.
     pub fn authorize_invalid_get_version_on_admitted_route(
@@ -311,9 +523,12 @@ impl Coordinator {
         req: &ObjectRequest<'_>,
         headers: GetConditionHeaders,
     ) -> Result<(), GetDisclosureFailure> {
-        self.require_storage_route_admission(admission)?;
-        let bucket = self
-            .load_bucket_handle_for_bucket_policy_read_on_admitted_route(admission, req.bucket())?;
+        let bucket = self.load_bucket_handle_for_modern_object_read_on_admitted_route(
+            admission,
+            req.bucket_name_typed(),
+            req.expected_bucket_owner(),
+            ReadBucketView::AuthorizationOnly,
+        )?;
         let policy = self.cached_bucket_policy_for_loaded_handle(&bucket)?;
         let tags = Self::loaded_bucket_tags_for_policy(&bucket)?;
         let access = BucketPolicyAccess {
@@ -337,10 +552,12 @@ impl Coordinator {
         req: AuthorizedObjectReadSnapshotRequest<'_>,
     ) -> Result<AuthorizedObjectRead, SnapshotFailure> {
         self.require_storage_route_admission(admission)?;
+        let view = ReadBucketView::for_action(req.modern_action);
         let bucket = self.load_bucket_handle_for_modern_object_read_on_admitted_route(
             admission,
             req.bucket,
             req.expected_bucket_owner,
+            view,
         )?;
         let route = ObjectReadSnapshotRoute {
             route: admission
@@ -391,28 +608,23 @@ impl Coordinator {
                 {
                     return Err(disclosure.absent(&req, Some(marker)));
                 }
-                let allowed = match ObjectAuthLoadedBucketHandle::classify(&bucket) {
+                let decision = match ObjectAuthLoadedBucketHandle::classify(&bucket) {
                     ObjectAuthLoadedBucketHandle::Boe(bucket) => {
                         let summary = ModernBucketSummary::from(bucket.bucket());
-                        matches!(
-                            modern::read_object_authorization_with_bucket_policy(
-                                req.requester,
-                                modern::BoeBucketSummary::assume_boe(&summary),
-                                modern::PreloadedBucketTags::new(access.bucket_tags),
-                                stored,
-                                req.modern_action,
-                                access.policy,
-                            )?,
-                            modern::ModernObjectReadAuthorization::Allowed
-                        )
+                        modern::read_object_authorization_with_bucket_policy(
+                            req.requester,
+                            modern::BoeBucketSummary::assume_boe(&summary),
+                            modern::PreloadedBucketTags::new(access.bucket_tags),
+                            stored,
+                            req.modern_action,
+                            access.policy,
+                        )?
                     }
                     ObjectAuthLoadedBucketHandle::NonBoe(_) => {
-                        self.read_allowed_non_boe(access, stored, req.modern_action)?
+                        self.read_authorization_non_boe(access, stored, req.modern_action)?
                     }
                 };
-                if !allowed {
-                    return Err(ServerError::AccessDenied.into());
-                }
+                discovery.authorize_read(&req, access, decision)?;
                 self.object_attribute_permissions_with_bucket_policy(
                     req.requester,
                     bucket_info,
@@ -425,7 +637,7 @@ impl Coordinator {
             })
             .map_err(|error| discovery.storage_failure(&req, error))??;
         Ok(AuthorizedObjectRead {
-            bucket: bucket_info.clone(),
+            bucket: view.capture(self, &bucket)?,
             snapshot: outcome.snapshot,
             attribute_permissions: outcome.value,
             payload_handoff: outcome.payload_handoff,

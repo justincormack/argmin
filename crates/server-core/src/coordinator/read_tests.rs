@@ -1133,3 +1133,238 @@ fn stream_put_get_object_part() {
     assert_eq!(result.body.read_all().unwrap(), b"partdata");
     assert_eq!(result.part_size, 8);
 }
+
+mod read_lifecycle {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const BUCKET: &str = "read-lifecycle";
+    const KEY: &str = "empty";
+    const OWNER: &str = "111122223333";
+    const REPLACEMENT: &str = "444455556666";
+
+    fn create_bucket(coord: &Coordinator, owner: &str, rule: Option<&str>) {
+        coord
+            .create_bucket(&CreateBucketRequest {
+                name: trusted_bucket_name(BUCKET),
+                requester: test_helpers::requester(owner),
+                namespace: BucketNamespace::Global,
+                acl: CreateBucketAcl::DefaultPrivate,
+                ownership: BucketObjectOwnership::BucketOwnerEnforced,
+                object_lock_enabled: false,
+            })
+            .unwrap();
+        if let Some(id) = rule {
+            let xml = format!(
+                "<LifecycleConfiguration><Rule><ID>{id}</ID><Filter><Prefix/></Filter>\
+                 <Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"
+            );
+            put_bucket_lifecycle_test(coord, BUCKET, &xml, test_helpers::requester(owner), None)
+                .unwrap();
+        }
+    }
+
+    fn put_empty(coord: &Coordinator) -> PutObjectResult {
+        coord
+            .put_object(&PutObjectRequest {
+                object: object_request(BUCKET, KEY, test_helpers::requester(OWNER)),
+                data: b"",
+                metadata: &MetadataBlob::new(),
+                system_metadata: &SystemMetadata::EMPTY,
+                encryption: WriteEncryptionRequest::none(),
+                policy_context: PutObjectPolicyContext::default(),
+                object_lock: ObjectLockState::default(),
+                tags: None,
+                cond: NO_WRITE,
+                acl: NO_PUT_OBJECT_ACL.into(),
+            })
+            .unwrap()
+    }
+
+    fn object(version: Option<VersionId>) -> ObjectVersionRequest<'static> {
+        object_version_request_with_expected_owner(
+            BUCKET,
+            KEY,
+            version,
+            test_helpers::requester(OWNER),
+            Some(OWNER),
+        )
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Read {
+        Get,
+        Range,
+        Part,
+        Head,
+        HeadPart,
+    }
+
+    impl Read {
+        fn expiration(
+            self,
+            coord: &Coordinator,
+        ) -> Result<Option<LifecycleExpirationHeader>, ServerError> {
+            let full = GetObjectRequest {
+                object: object(None),
+                cond: NO_READ,
+                sse_customer: None,
+            };
+            let part = GetObjectPartRequest {
+                object: object(None),
+                part_number: 1,
+                cond: NO_READ,
+                sse_customer: None,
+            };
+            Ok(match self {
+                Self::Get => coord.get_object(&full)?.lifecycle_expiration,
+                Self::Range => {
+                    coord
+                        .get_object_range(&GetObjectRangeRequest {
+                            object: object(None),
+                            range: crate::range::ByteRange::Suffix { length: 1 },
+                            cond: NO_READ,
+                            sse_customer: None,
+                        })?
+                        .lifecycle_expiration
+                }
+                Self::Part => coord.get_object_part(&part)?.lifecycle_expiration,
+                Self::Head => coord.head_object(&full)?.lifecycle_expiration,
+                Self::HeadPart => coord.head_object_part(&part)?.lifecycle_expiration,
+            })
+        }
+    }
+
+    fn assert_snapshot_survives_delete(recreate: bool) {
+        let _serial = RECLAMATION_TEST_SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let dir = test_util::tempdir();
+        let coord = Arc::new(setup_coordinator_without_lifecycle_sweeper(dir.path()));
+        for read in [
+            Read::Get,
+            Read::Range,
+            Read::Part,
+            Read::Head,
+            Read::HeadPart,
+        ] {
+            create_bucket(&coord, OWNER, Some("original"));
+            let expected = put_empty(&coord).lifecycle_expiration.unwrap();
+            assert_eq!(expected.rule_id.as_deref(), Some("original"));
+            // The empty payload does not keep the bucket alive. Delete it after
+            // authorization but before the response metadata is assembled.
+            let fired = Arc::new(AtomicBool::new(false));
+            let hook_fired = Arc::clone(&fired);
+            let writer = Arc::clone(&coord);
+            let hook = install_reclamation_test_hooks(ReclamationTestHooks {
+                target: Some((BUCKET.to_owned(), KEY.to_owned())),
+                after_object_read_handoff: Some(Arc::new(move || {
+                    assert!(!hook_fired.swap(true, Ordering::SeqCst));
+                    writer
+                        .delete_object(&delete_object_request(
+                            BUCKET,
+                            KEY,
+                            None,
+                            test_helpers::requester(OWNER),
+                            false,
+                            &crate::conditional::DeleteCondition::None,
+                        ))
+                        .unwrap();
+                    writer
+                        .delete_bucket(&bucket_request_with_expected_owner(
+                            BUCKET,
+                            test_helpers::requester(OWNER),
+                            None,
+                        ))
+                        .unwrap();
+                    wait_until_bucket_gone(&writer, BUCKET);
+                    if recreate {
+                        create_bucket(&writer, REPLACEMENT, Some("replacement"));
+                    }
+                })),
+                ..ReclamationTestHooks::default()
+            });
+            let result = read.expiration(&coord);
+            drop(hook);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "{read:?} missed the snapshot hook"
+            );
+            assert_eq!(result.unwrap(), Some(expected), "{read:?}");
+            if recreate {
+                coord
+                    .delete_bucket(&bucket_request_with_expected_owner(
+                        BUCKET,
+                        test_helpers::requester(REPLACEMENT),
+                        None,
+                    ))
+                    .unwrap();
+                wait_until_bucket_gone(&coord, BUCKET);
+            }
+        }
+    }
+
+    #[test]
+    fn lifecycle_view_preserves_unconfigured_bucket_fast_path() {
+        let _serial = BUCKET_POLICY_LOAD_TEST_SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let dir = test_util::tempdir();
+        let coord = setup_coordinator_without_lifecycle_sweeper(dir.path());
+        create_bucket(&coord, OWNER, None);
+        put_empty(&coord);
+        assert_eq!(Read::Get.expiration(&coord).unwrap(), None);
+
+        let fast_hit = Arc::new(AtomicBool::new(false));
+        let fast_hit_hook = Arc::clone(&fast_hit);
+        let guard = install_bucket_policy_load_test_hooks(BucketPolicyLoadTestHooks {
+            bucket: Some(BUCKET.to_owned()),
+            before_storage_load: Some(Arc::new(|| panic!("unexpected bucket storage load"))),
+            after_policy_fast_path_hit: Some(Arc::new(move || {
+                fast_hit_hook.store(true, Ordering::SeqCst);
+            })),
+        });
+        for read in [
+            Read::Get,
+            Read::Range,
+            Read::Part,
+            Read::Head,
+            Read::HeadPart,
+        ] {
+            assert_eq!(read.expiration(&coord).unwrap(), None);
+        }
+        assert!(fast_hit.load(Ordering::SeqCst));
+        drop(guard);
+
+        let xml = "<LifecycleConfiguration><Rule><ID>configured</ID><Filter><Prefix/></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>";
+        put_bucket_lifecycle_test(&coord, BUCKET, xml, test_helpers::requester(OWNER), None)
+            .unwrap();
+        let expected = Read::Get.expiration(&coord).unwrap().unwrap();
+        let loaded = Arc::new(AtomicBool::new(false));
+        let loaded_hook = Arc::clone(&loaded);
+        let guard = install_bucket_policy_load_test_hooks(BucketPolicyLoadTestHooks {
+            bucket: Some(BUCKET.to_owned()),
+            before_storage_load: Some(Arc::new(move || {
+                loaded_hook.store(true, Ordering::SeqCst);
+            })),
+            after_policy_fast_path_hit: Some(Arc::new(|| {
+                panic!("configured bucket used lifecycle-less fast path");
+            })),
+        });
+        assert_eq!(Read::Head.expiration(&coord).unwrap(), Some(expected));
+        assert!(loaded.load(Ordering::SeqCst));
+        drop(guard);
+    }
+
+    #[test]
+    fn expiration_survives_bucket_deletion() {
+        assert_snapshot_survives_delete(false);
+    }
+
+    #[test]
+    fn expiration_cannot_come_from_replacement_bucket() {
+        assert_snapshot_survives_delete(true);
+    }
+}

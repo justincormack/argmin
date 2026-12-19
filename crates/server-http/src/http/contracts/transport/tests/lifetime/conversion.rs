@@ -159,7 +159,8 @@ async fn conversion_owners_survive_transport(cancel: bool, trace_path: &std::pat
                 let prior = observed_rx
                     .try_recv()
                     .expect("original real dispatcher mapping");
-                assert_eq!(prior.identity, "Xml(BucketNotFound)");
+                assert_eq!(prior.identity, "GetMissingBucket");
+                assert_eq!(prior.stage, "Admission");
                 assert!(
                     prior.source.upgrade().is_some(),
                     "conversion must retain original mapped source"

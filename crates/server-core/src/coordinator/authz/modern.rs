@@ -89,6 +89,7 @@ impl<'a> PreloadedBucketTags<'a> {
 pub(in crate::coordinator) enum ModernObjectReadAuthorization {
     Allowed,
     Denied,
+    ExplicitDeny(auth::PolicyAction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1115,7 +1116,9 @@ fn modern_read_object_authorization_for_single_action(
         modern_read_object_default_allowed(requester, bucket, object, action);
 
     let outcome = match decision {
-        auth::PolicyEvaluation::ExplicitDeny => ModernObjectReadAuthorization::Denied,
+        auth::PolicyEvaluation::ExplicitDeny => {
+            ModernObjectReadAuthorization::ExplicitDeny(action.policy_action())
+        }
         auth::PolicyEvaluation::ExplicitAllow
             if modern_bucket_policy_allow_survives_restrict_public_buckets(requester, bucket) =>
         {
@@ -1136,13 +1139,11 @@ fn combine_modern_read_authorization(
     first: ModernObjectReadAuthorization,
     second: ModernObjectReadAuthorization,
 ) -> ModernObjectReadAuthorization {
+    use ModernObjectReadAuthorization::*;
     match (first, second) {
-        (ModernObjectReadAuthorization::Denied, _) | (_, ModernObjectReadAuthorization::Denied) => {
-            ModernObjectReadAuthorization::Denied
-        }
-        (ModernObjectReadAuthorization::Allowed, ModernObjectReadAuthorization::Allowed) => {
-            ModernObjectReadAuthorization::Allowed
-        }
+        (ExplicitDeny(action), _) | (_, ExplicitDeny(action)) => ExplicitDeny(action),
+        (Denied, _) | (_, Denied) => Denied,
+        (Allowed, Allowed) => Allowed,
     }
 }
 
@@ -1389,7 +1390,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(outcome, ModernObjectReadAuthorization::Denied);
+        assert_eq!(
+            outcome,
+            ModernObjectReadAuthorization::ExplicitDeny(auth::PolicyAction::GetObject)
+        );
     }
 
     #[test]
@@ -1412,7 +1416,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(outcome, ModernObjectReadAuthorization::Denied);
+        assert_eq!(
+            outcome,
+            ModernObjectReadAuthorization::ExplicitDeny(auth::PolicyAction::GetObject)
+        );
     }
 
     #[test]
@@ -1436,7 +1443,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(outcome, ModernObjectReadAuthorization::Denied);
+        assert_eq!(
+            outcome,
+            ModernObjectReadAuthorization::ExplicitDeny(auth::PolicyAction::GetObject)
+        );
     }
 
     #[test]

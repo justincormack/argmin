@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use s3_types::VersionId;
+use s3_types::{aws_account_id_from_principal, VersionId};
 use std::sync::Arc;
 use storage::{
     BucketName, BucketSnapshot, BucketSnapshotRequest, BucketSnapshotTagsRequest, ObjectKey,
@@ -12,6 +12,26 @@ use storage::{
 
 use super::{BucketSummary, Coordinator};
 use crate::error::ServerError;
+
+/// A bucket was found, but it does not belong to the expected account.
+#[derive(Debug)]
+pub(super) struct OwnerMismatch(());
+
+impl OwnerMismatch {
+    pub(super) fn check(owner_principal: &str, expected: Option<&str>) -> Result<(), Self> {
+        // Metadata can retain an IAM creator ARN. The header names its account.
+        if expected.is_some_and(|id| aws_account_id_from_principal(owner_principal) != Some(id)) {
+            return Err(Self(()));
+        }
+        Ok(())
+    }
+}
+
+impl From<OwnerMismatch> for ServerError {
+    fn from(_: OwnerMismatch) -> Self {
+        Self::AccessDenied
+    }
+}
 
 /// Bucket-tag loading policy for a request family.
 ///
@@ -319,6 +339,7 @@ impl<'a> BucketHandleLoader<'a> {
             .load_bucket_snapshot(name, request.resolve_to_storage_request())
             .map_err(Self::map_bucket_snapshot_error)?;
         self.load_bucket_handle_from_snapshot(snapshot, expected_bucket_owner, request)
+            .map_err(Into::into)
     }
 
     pub(super) fn load_bucket_on_admitted_route(
@@ -336,6 +357,7 @@ impl<'a> BucketHandleLoader<'a> {
             .load_bucket_snapshot(request.resolve_to_storage_request())
             .map_err(Self::map_bucket_snapshot_error)?;
         self.load_bucket_handle_from_snapshot(snapshot, expected_bucket_owner, request)
+            .map_err(Into::into)
     }
 
     pub(super) fn load_bucket_handle_from_snapshot(
@@ -343,15 +365,12 @@ impl<'a> BucketHandleLoader<'a> {
         snapshot: BucketSnapshot,
         expected_bucket_owner: Option<&str>,
         request: BucketHandleRequest,
-    ) -> Result<LoadedBucketHandle, ServerError> {
+    ) -> Result<LoadedBucketHandle, OwnerMismatch> {
         let bucket_incarnation_read_subject = snapshot.bucket_incarnation_read_subject();
         let bucket_execution_generation = snapshot.bucket.bucket_execution_generation;
         let bucket_incarnation_generation = snapshot.bucket.bucket_incarnation_generation;
-        let bucket = Coordinator::validate_expected_bucket_owner(
-            Coordinator::bucket_summary(snapshot.bucket),
-            expected_bucket_owner,
-        )?
-        .into_inner();
+        let bucket = Coordinator::bucket_summary(snapshot.bucket);
+        OwnerMismatch::check(&bucket.owner_principal, expected_bucket_owner)?;
 
         Ok(LoadedBucketHandle::new(
             bucket,

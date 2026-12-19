@@ -103,12 +103,12 @@ regressions, including competing failures and cleanup where applicable.
    - [x] Metadata limits, website redirects and storage class validation
      in both PUT body modes.
    - [x] Canned ACLs, explicit grants and their precedence.
-4. [ ] Finish ordinary GET validation and execution.
+4. [x] Finish ordinary GET validation and execution.
    - [x] Range, part number, response overrides, checksum mode and permission
      to report malformed version IDs.
    - [x] Missing keys and versions, current and explicitly selected delete
      markers, and permission to disclose these outcomes.
-   - [ ] Narrow the remaining bucket and live-object authorization failures,
+   - [x] Narrow the remaining bucket and live-object authorization failures,
      including expected-owner mismatches and same-account denial details.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
    failures across the migrated paths.
@@ -242,6 +242,35 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   action to a same-account caller. Keep cross-account 403 messages generic
   until [organization membership](../guides/aws-compatibility.md#14-accessdenied-does-not-yet-match-aws-principal-specific-error-text)
   can be established. Hidden errors carry no marker metadata.
+- [x] [GET bucket and live-object authorization](../crates/server-core/src/coordinator/authz/discovery.rs)
+  distinguishes missing buckets, owner mismatches, denied live reads and
+  explicit same-account object policy denials. The generic mapper no longer
+  accepts raw AccessDenied or NoSuchBucket for GET. Valid requests check the
+  owner on their read snapshot. Rejected requests check the bucket before
+  disclosing a selection, header or version error. A missing bucket takes
+  precedence even over a malformed expected owner. The first owner field
+  determines the result. Invalid values echo the header octets as Latin-1.
+  [AWS comparisons](../crates/s3-tests/tests/range.rs) cover both ownership
+  modes, competing conditions and unsatisfiable selections. An explicit
+  deny identifies the decoded key and the evaluated action, including
+  `s3:GetObjectVersion` for an explicit null version. A wrong owner remains
+  generic. [Socket tests](../crates/server-http/src/http/serve/tests/error_contracts_conditions.rs)
+  check the admission and execution identities and absence of conditional
+  evaluation.
+- [x] GET and HEAD lifecycle expiration comes from the bucket handle used
+  for read authorization. Current-object reads request the lifecycle view
+  with the original bucket snapshot. A bucket without lifecycle rules retains
+  the cached fast path. Deletion and recreation regressions cover full, range
+  and part reads and prevent replacement-bucket lifecycle rules from entering
+  a response.
+- [x] [Signed GET regressions](../crates/server-http/src/http/tests.rs)
+  cover IAM user ARNs stored as bucket owners under BucketOwnerEnforced and
+  ObjectWriter. Cached and freshly loaded buckets compare the requested
+  account ID with the account resolved from the stored principal. GET admits
+  the requester once before reporting validation errors. An authenticated
+  identity unsupported by the authorization adapter receives a generic 403
+  at admission, including for malformed versions. Authentication and
+  transport failures remain separate work.
 - [x] [AWS wire tests](../crates/s3-tests/tests/versioning.rs) pin invalid
   version responses independently of the [renderer](../crates/server-http/src/http/response.rs).
   GET, version listing and UploadPartCopy echo decimal references such as

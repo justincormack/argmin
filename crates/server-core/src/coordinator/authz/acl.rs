@@ -1043,46 +1043,41 @@ impl Coordinator {
         }
     }
 
-    pub(super) fn read_allowed_non_boe(
+    pub(super) fn read_authorization_non_boe(
         &self,
         access: BucketPolicyAccess<'_>,
         stored: &StoredObject,
         action: ModernReadAction,
-    ) -> Result<bool, ServerError> {
-        let allowed = match action {
-            ModernReadAction::ReadCurrent | ModernReadAction::ReadVersion => self
-                .requester_can_read_object_with_bucket_policy(
-                    access.requester,
-                    access.bucket,
-                    access.bucket_tags,
-                    stored,
-                    action.policy_action(),
-                    access.policy,
-                )?,
-            ModernReadAction::AttributesCurrent | ModernReadAction::AttributesVersion => {
-                let read_action = match action {
-                    ModernReadAction::AttributesCurrent => auth::PolicyAction::GetObject,
-                    ModernReadAction::AttributesVersion => auth::PolicyAction::GetObjectVersion,
-                    _ => unreachable!(),
-                };
-                self.requester_can_read_object_with_bucket_policy(
-                    access.requester,
-                    access.bucket,
-                    access.bucket_tags,
-                    stored,
-                    read_action,
-                    access.policy,
-                )? && self.requester_can_read_object_without_existing_tags_with_bucket_policy(
-                    access.requester,
-                    access.bucket,
-                    access.bucket_tags,
-                    stored,
-                    action.policy_action(),
-                    access.policy,
-                )?
+    ) -> Result<modern::ModernObjectReadAuthorization, ServerError> {
+        use modern::ModernObjectReadAuthorization::Allowed;
+        let read_action = match action {
+            ModernReadAction::ReadCurrent | ModernReadAction::AttributesCurrent => {
+                auth::PolicyAction::GetObject
+            }
+            ModernReadAction::ReadVersion | ModernReadAction::AttributesVersion => {
+                auth::PolicyAction::GetObjectVersion
             }
         };
-        Ok(allowed)
+        let authorize = |action, mode| {
+            policy::read_family_authorization(
+                self,
+                access.request(action, PutObjectPolicyContext::default()),
+                stored,
+                mode,
+                || Self::requester_can_read_object(access.requester, access.bucket, stored),
+            )
+        };
+        let read = authorize(read_action, ExistingObjectTagsMode::Available)?;
+        if read == Allowed
+            && matches!(
+                action,
+                ModernReadAction::AttributesCurrent | ModernReadAction::AttributesVersion
+            )
+        {
+            authorize(action.policy_action(), ExistingObjectTagsMode::NotEvaluable)
+        } else {
+            Ok(read)
+        }
     }
 
     pub(super) fn authorize_copy_source_read_snapshot_non_boe(
