@@ -436,6 +436,32 @@ the authority leader was not serving. The supervisor classified the
 scenario as unexercised. The table uses the `history-spare-traffic`
 rerun. Both evidence test suites passed (31 spare and 49 leadership checks).
 
+**Post-backfill-fix rerun (2026-12-19, `33fc3db5`).** Fresh quiet and traffic
+trials passed for both stable authority and leadership transfer. Each stopped
+the original PG 0 primary (node 0), exercised the fault and closed before
+validation reads. Historical payload placement and all snapshot blockers
+passed; repair and backfill counter deltas through validation were zero and no
+work remained pending. Each trial completed three backfill writes before
+validation. Quiet histories contained 10 attempts and traffic histories 15;
+all four replayed as legal. Times below are from the outage observation start.
+The two leadership trials explicitly transferred Raft leadership and
+reestablished the authority clock before measuring automatic placement recovery.
+
+| Authority | Mode | First and sustained activation | Closing observation | Independent outage write |
+| --- | --- | --- | --- | --- |
+| Stable | Quiet | 57.3 s | 59.6 s | Not scheduled |
+| Stable | Traffic | 55.6 s | 57.8 s | Placed |
+| Transfer | Quiet | 56.5 s | 58.7 s | Not scheduled |
+| Transfer | Traffic | 56.4 s | 58.7 s | Placed |
+
+Both stable-authority readmission reports again classified the returned node
+as `readmitted_unplaced`. The first rerun attempt failed while linking the UAT
+binary (`ld` received SIGBUS), before any trial began; a fresh build and all
+four subsequent trials completed. Artifacts are under
+`/tmp/argmin-history-spare-quiet-retry-20261219`,
+`/tmp/argmin-history-spare-traffic-post-fix-20261219` and
+`/tmp/argmin-history-leadership-post-fix-20261219` on the test host.
+
 After the replacement verdict, the stable-authority spare trial now restarts
 the original disk and observes node re-admission separately, without S3
 traffic. The quiet and traffic runs both found a higher storage incarnation
@@ -617,14 +643,17 @@ model](../crates/storage/src/control_plane/tests/model_checking.rs) treats
 installation and convergence as atomic events. Explore what can happen
 between those events.
 
-First reconcile the [older all-replica rule](../guides/storage-cluster-invariants.md#invariants)
-with the [metadata publication contract](../guides/metadata-command-stream.md)
-and [Direct PUT implementation](../crates/storage/src/cluster/payload_operations.rs).
-For replicated Direct PUT, confirmed witness and primary publication can
-return success while the exact pending command owns trailing convergence.
-Keep the stricter payload and cross-PG dependency requirements explicit.
-Record each internal invariant's owner, durable evidence, failure assumptions
-and corresponding test in the multihost invariant register.
+The [storage-cluster invariant](../guides/storage-cluster-invariants.md#invariants)
+and [M4 register](multihost-followup-plan.md#phase-0-fault-model-and-executable-safety-case)
+were reconciled with the [metadata publication contract](../guides/metadata-command-stream.md)
+and [Direct PUT implementation](../crates/storage/src/cluster/payload_operations.rs)
+on 2026-12-19. Payload shards remain all-required, while replicated Direct PUT
+metadata may acknowledge witness-plus-primary publication with a retained exact
+pending command for trailing convergence. Cross-PG dependencies retain their
+stricter convergence requirement. The existing publisher and Direct PUT tests
+cover local handoff. The next task is the deterministic schedule below, which
+must establish route-change, process-loss, payload-retention and independent-PG
+evidence.
 
 ### First schedule
 

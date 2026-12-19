@@ -4,9 +4,9 @@
 # Storage Cluster Invariants
 
 This guide pins down the storage-cluster boundary during the multihost
-transition. Phase 6.1 is moving metadata reads and writes from the
-metadata-primary bridge to cluster-owned PG-primary routing; later Phase 6 work
-will turn those routed operations into replicated commands.
+transition. Metadata reads and writes route through cluster-owned PG primaries,
+and metadata mutations use replicated commands. The metadata-primary bridge
+remains only for explicit test hooks.
 
 The physical persistence surfaces beneath these routing rules, their sync and
 publication ordering, and their crash-recovery classifications are inventoried
@@ -64,10 +64,17 @@ Every public `StorageCluster` operation must fit one of these classes:
   a clean primary scan withdraws the certificate. Older-epoch pending evidence
   still requires a retained Active historical-primary route and a current
   Peering fence.
-- Phase 6 writes are strict. A successful write must apply to every required
-  metadata acting-set replica and write every required payload shard. The local
-  implementation must not acknowledge quorum writes, degraded writes, or
-  missing-shard writes.
+- Payload writes remain strict: a successful write requires every required
+  payload shard and its validated acknowledgement. For a replicated metadata
+  command, the deterministic off-primary witness must durably apply before the
+  primary. Confirmed witness and primary application publishes serving metadata
+  and may return a successful Direct PUT response while a trailing replica is
+  still behind. The primary's durable pending slot retains the exact command
+  until acting-set convergence and terminal cleanup; a later mutation on that
+  PG cannot skip it. A lost witness or primary response requires exact outcome
+  classification, not an assumed success. Cross-PG dependency commands and
+  destructive drains require complete acting-set convergence before advancing
+  dependent work. See [metadata command publication](metadata-command-stream.md#normal-flow).
 - The remaining metadata-primary bridge is temporary, epoch-fenced, and allowed
   only for current-handle test hooks. Production metadata paths must route by
   PG primary or use explicit local-cluster runtime state for in-memory
@@ -82,11 +89,10 @@ Every public `StorageCluster` operation must fit one of these classes:
 - Payload shard ack rows are metadata rows in the data PG and must route
   through that PG's primary. They hold shard checksums/sizes while payload
   files are placed through the cluster map.
-- Local metadata commands are serialized per `(PG, bucket)` command stream.
-  Bucket metadata commands use the bucket PG; object metadata commands use the
-  object PG for the target object. A pending command for a stream must block
-  later metadata mutations on that same stream until the pending command
-  converges or the bucket incarnation is finalized away.
+- Local metadata commands are serialized per PG command stream. Bucket metadata
+  commands use the bucket PG; object metadata commands use the object PG for the
+  target object. A pending command blocks later mutations on that PG until the
+  exact command converges or is safely abandoned.
 - Direct mutation of command-owned metadata is not a production boundary.
   Legacy `PgMetadataStore` and `SharedStorageNode` mutators for digest-covered
   bucket, object, upload, stream, reclaim, and allocator rows must be test-only,

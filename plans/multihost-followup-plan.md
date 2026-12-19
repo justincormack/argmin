@@ -128,7 +128,7 @@ tests. At minimum:
 | M1 | A serving map descends from the current cluster identity and a linearized authority read. | Keep typed serving/diagnostic boundaries and refresh tests. |
 | M2 | A PG mutation commits only while its exact route permit remains current. | Keep frame drain and commit-coupled route tests. |
 | M3 | A successor cannot serve while an old primary or admitted old operation can commit. | Keep lease/skew and route-publication barriers. |
-| M4 | A success response implies required replicas/durable logs contain the operation, or retry can classify the outcome. | Complete typed ambiguity audit. |
+| M4 | A success response has the required durable publication proof and retains exact convergence work; retry can classify an ambiguous outcome. | Complete typed ambiguity audit and deterministic publication/recovery pilot. |
 | M5 | Active state after migration descends from the last acknowledged metadata proof. | Strengthen and model proof ancestry. |
 | M6 | Reclaim cannot delete a reachable or in-flight physical shard through an epoch alias. | Implement physical-identity fencing. |
 | M7 | One damaged or ambiguous PG cannot silently affect unrelated PGs. | Add per-PG containment and repair state. |
@@ -140,6 +140,30 @@ Add a drift check requiring protocol changes to name affected invariants and
 their tests. The register should live close enough to code that it is updated
 with command, proof, lease, and durability changes rather than during a later
 review.
+
+For M4's replicated Direct PUT path, the owner is the object-PG command
+publisher in `crates/storage/src/cluster/request_ops/metadata_commands.rs` and
+the Direct PUT finisher in `crates/storage/src/cluster/payload_operations.rs`.
+The serving-publication point is the primary's durable apply after the
+deterministic off-primary witness has applied. The primary's durable
+publication-start marker and exact pending command (epoch, PG, index and
+checksum) retain responsibility for trailing apply and terminal cleanup. The
+payload prerequisite remains all required shard writes and validated durable
+acknowledgements. Route permits, primary lease expiry and command identity
+checks fence stale applies; an ambiguous response is classified through exact
+durable observation. The recovery worker must finish the retained command
+before a later PG mutation can allocate a new index. This assumes authenticated
+non-Byzantine nodes, supported durable storage and the documented clock/lease
+bounds. The authority's pending-command recovery listing and the emitted
+recovery admission/outcome events (including admission wait time) are the
+operational signals for unfinished convergence.
+`publication_model_exhausts_publisher_acknowledgement_loss_and_recovery`,
+`publication_model_exhausts_outer_retry_budget_and_handoff_schedules`, and
+`versioned_direct_put_hands_transported_trailing_contention_to_recovery` cover
+the local publication and recovery boundaries. The deterministic pilot in
+`distributed-correctness-testing-plan.md` must add route change, frontend loss,
+payload retention and independent-PG evidence; those are not established by
+the local publisher models.
 
 ### Phase 0 Exit Criteria
 
