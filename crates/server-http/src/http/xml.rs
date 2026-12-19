@@ -207,6 +207,23 @@ pub(super) fn text_argument_error_xml(
     )
 }
 
+pub(super) fn query_argument_error_xml(
+    message: &str,
+    name: &str,
+    value: &str,
+    request_id: &str,
+    host_id: &str,
+) -> String {
+    invalid_argument_error_xml_with_decl(
+        message,
+        name,
+        Some(escape_error_text(value)),
+        request_id,
+        host_id,
+        true,
+    )
+}
+
 fn invalid_argument_error_xml_with_decl(
     message: &str,
     argument_name: &str,

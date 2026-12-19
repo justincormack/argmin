@@ -1452,8 +1452,10 @@ fn get_object_range_bucket_policy_allow_cross_account_read() {
         })
         .unwrap();
     assert_eq!(range.body.read_all().unwrap(), b"public");
-    assert_eq!(range.range_start, 0);
-    assert_eq!(range.range_end, 5);
+    assert_eq!(
+        range.range,
+        crate::range::ResolvedRange::Bytes { start: 0, end: 5 }
+    );
 }
 
 #[test]

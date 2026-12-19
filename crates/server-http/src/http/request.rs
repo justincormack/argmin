@@ -26,6 +26,16 @@ pub use intake::ServiceRequest;
 /// should not exceed that.
 pub(crate) const MAX_BUFFERED_CONTROL_BODY_SIZE: usize = 2_621_440;
 
+/// Interpret field octets as Latin-1 where S3 uses that representation
+/// for validation or error XML. Keep the original bytes for signing.
+pub(super) fn latin1_header_text(raw: &str) -> Cow<'_, str> {
+    if raw.is_ascii() {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(raw.bytes().map(char::from).collect())
+    }
+}
+
 /// Validate a Content-Length header value. Rejects negative and non-numeric values.
 fn validate_content_length(value: &str) -> Result<u64, ServerError> {
     value
@@ -125,13 +135,15 @@ pub(super) fn parse_optional_version_id(
     .transpose()
 }
 
-pub(crate) fn query_pairs(query_string: &str) -> impl Iterator<Item = (&str, &str)> {
+/// Split on wire separators before decoding names. Routing and selection
+/// see equivalent spellings in wire order. Values stay raw until selected.
+fn query_pairs(query_string: &str) -> impl Iterator<Item = (Cow<'_, str>, &str)> {
     query_string
         .split('&')
         .filter(|segment| !segment.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (key, value),
-            None => (pair, ""),
+        .map(|pair| {
+            let (name, raw) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode_query_component(name), raw)
         })
 }
 
@@ -142,7 +154,8 @@ pub(crate) fn query_has_key(query_string: &str, name: &str) -> bool {
 
 #[must_use]
 pub(crate) fn query_has_param(query_string: &str, name: &str, value: &str) -> bool {
-    query_pairs(query_string).any(|(key, candidate)| key == name && candidate == value)
+    query_pairs(query_string)
+        .any(|(key, candidate)| key == name && decode_query_component(candidate) == value)
 }
 
 #[must_use]
@@ -439,14 +452,14 @@ impl S3Request {
 
 #[must_use]
 pub(crate) fn query_param_lossy<'a>(query_string: &'a str, name: &str) -> Option<Cow<'a, str>> {
-    query_param_raw(query_string, name).map(percent_decode_lossy)
+    query_param_raw(query_string, name).map(decode_query_component)
 }
 
 #[must_use]
 pub(crate) fn query_params_lossy<'a>(query_string: &'a str, name: &str) -> Vec<Cow<'a, str>> {
     query_pairs(query_string)
-        .filter(|(key, _)| *key == name)
-        .map(|(_, value)| percent_decode_lossy(value))
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| decode_query_component(value))
         .collect()
 }
 
@@ -547,12 +560,22 @@ pub(crate) fn percent_decode_strict(s: &str) -> Result<String, ServerError> {
     })
 }
 
-/// Percent-decode a string (RFC 3986) into UTF-8, borrowing when unchanged.
-pub(crate) fn percent_decode_lossy(s: &str) -> Cow<'_, str> {
-    if !s.as_bytes().contains(&b'%') {
-        return Cow::Borrowed(s);
+/// Query components interpret a literal plus as a space. Do this before
+/// decoding percent escapes so %2B remains a plus. Paths and the signed
+/// request target retain their own decoding rules.
+fn query_component_bytes(raw: &str) -> Vec<u8> {
+    if raw.contains('+') {
+        percent_decode_bytes(&raw.replace('+', " "))
+    } else {
+        percent_decode_bytes(raw)
     }
-    Cow::Owned(String::from_utf8_lossy(&percent_decode_bytes(s)).into_owned())
+}
+
+fn decode_query_component(raw: &str) -> Cow<'_, str> {
+    if !raw.contains(['%', '+']) {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(s3_types::decode_s3_utf8_lossy(query_component_bytes(raw)))
 }
 
 /// Parse the `x-amz-copy-source` header value into `(bucket, key, version_id)`.
@@ -573,16 +596,8 @@ pub(crate) fn parse_copy_source(
     let (s, version_id) = match s.find('?') {
         Some(pos) => {
             let query = &s[pos + 1..];
-            // In the copy-source query, a literal plus denotes a space.
-            // Decode percent escapes afterwards so %2B remains a plus.
             let vid = query_param_raw(query, "versionId")
-                .map(|raw| {
-                    if raw.contains('+') {
-                        percent_decode_strict(&raw.replace('+', " "))
-                    } else {
-                        percent_decode_strict(raw)
-                    }
-                })
+                .map(|raw| String::from_utf8(query_component_bytes(raw)))
                 .transpose()
                 .map_err(|_| invalid_copy_source())?;
             (&s[..pos], vid)
@@ -633,15 +648,17 @@ mod tests {
 
     #[test]
     fn percent_decode_basic() {
-        assert_eq!(percent_decode_lossy("hello%20world"), "hello world");
-        assert_eq!(percent_decode_lossy("a%2Fb"), "a/b");
-        assert_eq!(percent_decode_lossy("no+encoding"), "no+encoding"); // + is NOT space
+        assert_eq!(decode_query_component("hello%20world"), "hello world");
+        assert_eq!(decode_query_component("a%2Fb"), "a/b");
+        assert_eq!(decode_query_component("a+%2Bb"), "a +b");
+        assert_eq!(percent_decode_strict("a+%2Bb").unwrap(), "a++b");
+        assert_eq!(decode_query_component("%ED%A0%80"), "�");
     }
 
     #[test]
     fn percent_decode_passthrough() {
-        assert_eq!(percent_decode_lossy("plain"), "plain");
-        assert_eq!(percent_decode_lossy(""), "");
+        assert_eq!(decode_query_component("plain"), "plain");
+        assert_eq!(decode_query_component(""), "");
     }
 
     #[test]
@@ -675,6 +692,19 @@ mod tests {
 
     #[test]
     fn query_helpers_handle_flags_and_first_match() {
+        let versions = "%76ersionId=first&versionId=second&version%49d=third";
+        assert_eq!(
+            query_param_lossy(versions, "versionId").as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            query_params_lossy(versions, "versionId"),
+            ["first", "second", "third"]
+        );
+        assert!(query_has_key("%70artNumber=2", "partNumber"));
+        assert!(query_has_param("list%2Dtype=%32", "list-type", "2"));
+        assert!(!query_has_key("%2576ersionId=1", "versionId"));
+        assert!(!query_has_key("other%26versionId=1", "versionId"));
         assert!(query_has_key("flag&&other=1", "flag"));
         assert!(!query_has_key("flag&&other=1", "missing"));
         assert!(query_has_param("list-type=1&list-type=2", "list-type", "2"));
@@ -760,22 +790,22 @@ mod tests {
     #[test]
     fn percent_decode_truncated_escape() {
         // % at end of string — not enough chars for a hex pair
-        assert_eq!(percent_decode_lossy("abc%"), "abc%");
-        assert_eq!(percent_decode_lossy("abc%2"), "abc%2");
+        assert_eq!(decode_query_component("abc%"), "abc%");
+        assert_eq!(decode_query_component("abc%2"), "abc%2");
     }
 
     #[test]
     fn percent_decode_non_hex_after_percent() {
-        assert_eq!(percent_decode_lossy("%ZZ"), "%ZZ");
-        assert_eq!(percent_decode_lossy("%GH"), "%GH");
+        assert_eq!(decode_query_component("%ZZ"), "%ZZ");
+        assert_eq!(decode_query_component("%GH"), "%GH");
     }
 
     #[test]
     fn percent_decode_uppercase_hex() {
-        assert_eq!(percent_decode_lossy("%2F"), "/");
-        assert_eq!(percent_decode_lossy("%2f"), "/");
-        assert_eq!(percent_decode_lossy("%3A"), ":");
-        assert_eq!(percent_decode_lossy("%3a"), ":");
+        assert_eq!(decode_query_component("%2F"), "/");
+        assert_eq!(decode_query_component("%2f"), "/");
+        assert_eq!(decode_query_component("%3A"), ":");
+        assert_eq!(decode_query_component("%3a"), ":");
     }
 
     #[test]

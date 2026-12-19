@@ -103,10 +103,15 @@ regressions, including competing failures and cleanup where applicable.
    - [x] Metadata limits, website redirects and storage class validation
      in both PUT body modes.
    - [x] Canned ACLs, explicit grants and their precedence.
-4. [ ] Finish GET range, part number, response overrides, missing objects,
-   delete markers and authorization outcomes.
+4. [ ] Finish ordinary GET validation and execution.
+   - [x] Range, part number, response overrides, checksum mode and permission
+     to report malformed version IDs.
+   - [ ] Missing objects and versions, delete markers and remaining
+     authorization outcomes, including access denial details.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
    failures across the migrated paths.
+   - [ ] Investigate signed GETs with embedded tabs in checksum-mode values.
+     AWS returned SignatureDoesNotMatch where Argmin reached validation.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection
    from the migrated paths. Require compile-fail coverage for forbidden
    constructions and wire evidence for each permitted response. Avoid a
@@ -162,14 +167,61 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   They check both PUT modes, diagnostic redaction and provider failure before
   any body session starts.
 - [x] Buffered GET parses `versionId` and the read conditions once. Invalid
-  versions cannot supply a subject for conditional evaluation. Validation
-  reports them after encryption and response override checks, before part
-  selection or execution. The diagnostic carries only the rejected value.
+  versions cannot supply a subject for conditional evaluation.
   The shared parser accepts `null` or canonical positive decimal IDs.
   [Selection tests](../crates/server-http/src/http/contracts/tests/permissions.rs)
   verify that `%2B1` and `%2B01` cannot acquire conditional subjects.
   [Socket tests](../crates/server-http/src/http/serve/tests/error_contracts_conditions.rs)
   pin validation precedence and the distinct copy errors.
+- [x] [Ordinary GET selection](../crates/server-http/src/http/contracts/buffered/selection.rs)
+  distinguishes full, range and part reads. A malformed range alone is
+  ignored. Any Range header conflicts with `partNumber`, even if either
+  value is malformed. Part numbers outside 1 through 10000 fail at
+  validation. Only an [authorized read snapshot](../crates/server-core/src/coordinator/read.rs)
+  can supply the part count or object size for the corresponding 416.
+  The scoped mapper no longer accepts raw `InvalidArgument`, `InvalidRange`
+  or `InvalidPartNumber` sources. Response overrides require authentication
+  and apply only to successful GETs, including range and part responses.
+  [Socket tests](../crates/server-http/src/http/serve/tests/error_contracts_conditions.rs)
+  check the actual Latin-1 bytes, error identities and stages.
+  A positive suffix on an empty object returns a full 200 response with
+  any requested checksums and overrides, without Content-Range. A zero
+  suffix or starting offset on that object returns 416.
+- [x] The same authorized snapshot selects the bytes and their checksum.
+  [Raw GET comparisons](../crates/s3-tests/tests/checksums.rs) cover
+  `x-amz-checksum-mode: ENABLED` and omission. With checksums requested,
+  full ranges on single PUTs and multipart uploads with several parts use
+  the object checksum. An exact part range or `partNumber` uses the stored
+  part checksum, including the sole part of a one-part upload. A default
+  object checksum can also cover that sole part. Other partial spans omit
+  both checksum headers. Empty parts return 200 with the multipart count
+  and no Content-Range, even when earlier parts contain data.
+- [x] [GET checksum mode](../crates/server-http/src/http/contracts/buffered/selection.rs)
+  accepts omission or a single case-insensitive `ENABLED` value. Only the
+  validated mode reaches full, range and part rendering. An invalid single
+  value returns InvalidRequest. Repeated fields return InvalidArgument
+  with the second value, even when the first is invalid. The error document
+  interprets that value's wire octets as Latin-1 without changing the signed
+  headers. Neither rejection acquires a conditional execution identity.
+- [x] [Query lookup](../crates/server-http/src/http/request.rs) splits before
+  decoding and keeps the first occurrence across equivalent name spellings.
+  A literal plus decodes to a space and `%2B` to a plus. Malformed UTF-8
+  follows the shared S3 replacement rules. Every response override value
+  must be representable in Latin-1, including later duplicates. The
+  [two-version test](../crates/s3-tests/tests/range.rs) checks the payload,
+  version ID, overrides and If-Match against the same selection.
+  GET accepts twelve ASCII alphanumeric characters for the expected owner
+  syntax check. A well-formed mismatch returns AccessDenied.
+- [x] [Targeted AWS comparisons](../crates/s3-tests/tests/range.rs) pin
+  the complete selection error documents and competing failures. Expected
+  owner and encryption checks precede selection errors. Plain GET checks
+  part selection, overrides, checksum mode and version in that order.
+  A conditional header, even an ignored date, changes the order to
+  overrides, version, part selection and checksum mode. Disclosure of an
+  invalid version requires `s3:ListBucket`
+  for a plain request or `s3:ListBucketVersions` with a conditional header.
+  Cross-account tests grant the two permissions separately. For valid
+  selections, missing keys and failed conditions precede a 416.
 - [x] [AWS wire tests](../crates/s3-tests/tests/versioning.rs) pin invalid
   version responses independently of the [renderer](../crates/server-http/src/http/response.rs).
   GET, version listing and UploadPartCopy echo decimal references such as

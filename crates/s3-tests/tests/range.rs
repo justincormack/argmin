@@ -392,3 +392,452 @@ fn test_get_object_invalid_range_error_shape() {
         cleanup(&bucket, &[key]).await;
     });
 }
+
+fn selection_get(bucket: &str, path: &str, headers: &[(&str, &str)]) -> s3_tests::RawResponse {
+    s3_tests::send_signed_request(
+        "GET",
+        &format!("{}/{bucket}/{path}", CTX.endpoint()),
+        b"",
+        headers.iter().copied(),
+    )
+}
+
+fn assert_selection_error(case: &str, response: &s3_tests::RawResponse, status: u16, fields: &str) {
+    assert_shape(
+        case,
+        response,
+        &shape()
+            .status(status)
+            .headers(error_response_headers())
+            .body(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>{fields}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+            )),
+    );
+}
+
+#[test]
+fn test_get_selection_checksum_mode_validation_and_precedence() {
+    const MODE: &str = "x-amz-checksum-mode";
+    const INVALID: &str = "<Code>InvalidRequest</Code><Message>Value for x-amz-checksum-mode header is invalid.</Message>";
+    const VERSION: &str =
+        "<Code>InvalidArgument</Code><Message>Invalid version id specified</Message>\
+        <ArgumentName>versionId</ArgumentName><ArgumentValue>bad</ArgumentValue>";
+    let duplicate = |value| {
+        format!(
+            "<Code>InvalidArgument</Code><Message>Only one value may be specified.</Message>\
+         <ArgumentName>x-amz-checksum-mode</ArgumentName><ArgumentValue>{value}</ArgumentValue>"
+        )
+    };
+
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let put = raw_object_with(
+            "PUT",
+            &bucket,
+            "k",
+            b"hello",
+            &[("x-amz-checksum-crc32", "NhCmhg==")],
+        );
+        let get = |path: &str, extra: &[(&str, &str)], values: &[&str]| {
+            let mut headers = extra.to_vec();
+            headers.extend(values.iter().map(|value| (MODE, *value)));
+            selection_get(&bucket, path, &headers)
+        };
+        let mut errors = Vec::new();
+        let mut successes = Vec::new();
+        for (path, extra, status) in [
+            ("k", &[][..], 200),
+            ("k", &[("range", "bytes=0-")], 206),
+            ("k?partNumber=1", &[], 206),
+        ] {
+            successes.push((path, status, get(path, extra, &["enabled"])));
+            for (values, expected) in [
+                (&["DISABLED"][..], INVALID.to_owned()),
+                (&[""], INVALID.to_owned()),
+                (&["ENABLED,ENABLED"], INVALID.to_owned()),
+                (&["ENABLED", "ENABLED"], duplicate("ENABLED")),
+                (&["ENABLED", ""], duplicate("")),
+                // S3 echoes the UTF-8 wire bytes C3 A9 as two Latin-1 characters.
+                (&["ENABLED", "é"], duplicate("\u{c3}\u{a9}")),
+                (&["ENABLED", "café", "third"], duplicate("caf\u{c3}\u{a9}")),
+                (&["bad", "b\"&<", "third"], duplicate("b\"&amp;&lt;")),
+            ] {
+                errors.push((
+                    format!("{path} {extra:?} {values:?}"),
+                    get(path, extra, values),
+                    expected,
+                ));
+            }
+        }
+
+        let duplicate_mode = duplicate("second");
+        for (values, mode_error) in [
+            (&["DISABLED"][..], INVALID),
+            (&["bad", "second", "third"], duplicate_mode.as_str()),
+        ] {
+            for (path, extra, expected) in [
+                ("missing", &[][..], mode_error),
+                ("k", &[("if-match", "\"different\"")], mode_error),
+                ("k", &[("range", "bytes=99-")], mode_error),
+                ("k?partNumber=2", &[], mode_error),
+                ("k?versionId=bad", &[], mode_error),
+                ("k?versionId=bad", &[("if-match", "*")], VERSION),
+                ("k?versionId=bad", &[("if-modified-since", "junk")], VERSION),
+                ("k?partNumber=abc", &[], "<Code>InvalidArgument</Code><Message>Part number must be an integer between 1 and 10000, inclusive</Message>\
+                    <ArgumentName>partNumber</ArgumentName><ArgumentValue>abc</ArgumentValue>"),
+                ("k?partNumber=2", &[("range", "bytes=99-")], "<Code>InvalidRequest</Code><Message>Cannot specify both Range header and partNumber query parameter</Message>"),
+                ("k?response-content-type=%E2%82%AC", &[], "<Code>InvalidArgument</Code><Message>Header value cannot be represented using ISO-8859-1.</Message>\
+                    <ArgumentName>response-content-type</ArgumentName><ArgumentValue>€</ArgumentValue>"),
+                ("k", &[("x-amz-server-side-encryption", "AES256")], "<Code>InvalidArgument</Code><Message>x-amz-server-side-encryption header is not supported for this operation.</Message>\
+                    <ArgumentName>x-amz-server-side-encryption</ArgumentName><ArgumentValue>AES256</ArgumentValue>"),
+            ] {
+                errors.push((
+                    format!("{path} {extra:?} {values:?}"),
+                    get(path, extra, values),
+                    expected.to_owned(),
+                ));
+            }
+        }
+        cleanup(&bucket, &["k"]).await;
+        assert_eq!(put.status, 200, "{put:?}");
+        for (case, response, expected) in errors {
+            assert_selection_error(&case, &response, 400, &expected);
+        }
+        for (path, status, response) in successes {
+            assert_eq!(response.status, status, "{path} {response:?}");
+            assert_eq!(response.body, "hello");
+            assert_eq!(
+                s3_tests::raw_response_header(&response, "x-amz-checksum-crc32"),
+                Some("NhCmhg==")
+            );
+            assert_eq!(
+                s3_tests::raw_response_header(&response, "x-amz-checksum-type"),
+                Some("FULL_OBJECT")
+            );
+        }
+    });
+}
+
+#[test]
+fn test_get_selection_error_shape_and_precedence() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        put_object(&bucket, "k", b"abcde").await;
+        // Literal documents keep these assertions independent of the server's formatters.
+        let part = |value: &str| {
+            format!(
+            "<Code>InvalidArgument</Code><Message>Part number must be an integer between 1 and 10000, inclusive</Message>\
+             <ArgumentName>partNumber</ArgumentName><ArgumentValue>{value}</ArgumentValue>"
+        )
+        };
+        let bad_part = part("abc");
+        let override_error = "<Code>InvalidArgument</Code><Message>Header value cannot be represented using ISO-8859-1.</Message>\
+                              <ArgumentName>response-content-type</ArgumentName><ArgumentValue>€</ArgumentValue>";
+        let failed = "<Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message><Condition>If-Match</Condition>";
+        let mismatch = [("if-match", "\"missing\"")];
+        let mut responses = Vec::new();
+        let mut check = |path, headers: &[(&str, &str)], status, fields: &str| {
+            responses.push((
+                path,
+                selection_get(&bucket, path, headers),
+                status,
+                fields.to_owned(),
+            ));
+        };
+        check("k?partNumber=10001", &[], 400, &part("10001"));
+        check("k?partNumber=%22%26%3C", &[], 400, &part("\"&amp;&lt;"));
+        check("k?partNumber=abc&versionId=bad", &[], 400, &bad_part);
+        check("missing?partNumber=abc", &[], 400, &bad_part);
+        check("k?partNumber=abc&versionId=bad", &mismatch, 400,
+            "<Code>InvalidArgument</Code><Message>Invalid version id specified</Message><ArgumentName>versionId</ArgumentName><ArgumentValue>bad</ArgumentValue>");
+        let competing = "k?response-content-type=%E2%82%AC&partNumber=abc";
+        check(competing, &[], 400, &bad_part);
+        check(
+            competing,
+            &[("if-modified-since", "junk")],
+            400,
+            override_error,
+        );
+        check(competing, &[("range", "garbage")], 400,
+            "<Code>InvalidRequest</Code><Message>Cannot specify both Range header and partNumber query parameter</Message>");
+        check("k?response-content-type=%E2%82%AC&response-cache-control=%E2%82%AC", &[], 400,
+            "<Code>InvalidArgument</Code><Message>Header value cannot be represented using ISO-8859-1.</Message><ArgumentName>response-cache-control</ArgumentName><ArgumentValue>€</ArgumentValue>");
+        check("k?partNumber=abc", &[("x-amz-server-side-encryption-customer-algorithm", "AES256")], 400,
+            "<Code>InvalidArgument</Code><Message>Requests specifying Server Side Encryption with Customer provided keys must provide an appropriate secret key.</Message><ArgumentName>x-amz-server-side-encryption</ArgumentName>");
+        for owner in [
+            "123",
+            "12345678901-",
+            "1234567890.a",
+            "1234567890 a",
+            "12345678901_",
+        ] {
+            check("k?partNumber=abc", &[("x-amz-expected-bucket-owner", owner)], 400,
+                &format!("<Code>InvalidBucketOwnerAWSAccountID</Code><Message>The value of the expected bucket owner parameter must be an AWS Account ID... [{owner}]</Message>"));
+        }
+        for owner in ["000000000000", "abcdefghijkl", "1234567890Ab"] {
+            check(
+                "k?partNumber=abc",
+                &[("x-amz-expected-bucket-owner", owner)],
+                403,
+                "<Code>AccessDenied</Code><Message>Access Denied</Message>",
+            );
+        }
+        check("k?response-content-type=a&%72esponse-content-type=%E2%82%AC&response-content-type=%E2%98%83", &[], 400, override_error);
+        check("k?response-cache-control=a&response-cache-control=%E2%82%AC", &[], 400,
+            "<Code>InvalidArgument</Code><Message>Header value cannot be represented using ISO-8859-1.</Message><ArgumentName>response-cache-control</ArgumentName><ArgumentValue>€</ArgumentValue>");
+        check("k?%70artNumber=2&partNumber=1", &[], 416,
+            "<Code>InvalidPartNumber</Code><Message>The requested partnumber is not satisfiable</Message><PartNumberRequested>2</PartNumberRequested><ActualPartCount>1</ActualPartCount>");
+        check("k?partNumber=2&response-content-type=text/plain", &[], 416,
+            "<Code>InvalidPartNumber</Code><Message>The requested partnumber is not satisfiable</Message><PartNumberRequested>2</PartNumberRequested><ActualPartCount>1</ActualPartCount>");
+        check("k?response-content-type=text/plain", &[("range", "bytes=0099-")], 416,
+            "<Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message><RangeRequested>bytes=99-</RangeRequested><ActualObjectSize>5</ActualObjectSize>");
+        check("k?partNumber=2", &mismatch, 412, failed);
+        check("k", &[mismatch[0], ("range", "bytes=99-")], 412, failed);
+        check("missing?partNumber=2", &[], 404,
+            "<Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>missing</Key>");
+        for (query, fields) in [
+            ("response-content-type=text/plain", "<Code>InvalidRequest</Code><Message>Request specific response headers cannot be used for anonymous GET requests.</Message>"),
+            ("response-content-type=%E2%82%AC", override_error),
+            ("response-content-type=a&response-content-type=%E2%82%AC", override_error),
+            ("response-content-type=%ED%A0%80", "<Code>InvalidArgument</Code><Message>Header value cannot be represented using ISO-8859-1.</Message><ArgumentName>response-content-type</ArgumentName><ArgumentValue>�</ArgumentValue>"),
+            ("partNumber=+1", &part(" 1")),
+            ("partNumber=%ED%A0%80", &part("�")),
+            ("response-content-type=text/plain&partNumber=abc", &bad_part),
+        ] {
+            responses.push((query, s3_tests::raw_anonymous("GET", &bucket, "k", Some(query)), 400, fields.to_owned()));
+        }
+        cleanup(&bucket, &["k"]).await;
+        for (path, response, status, fields) in responses {
+            assert_selection_error(path, &response, status, &fields);
+        }
+    });
+}
+
+#[test]
+fn test_get_selection_success_and_ignored_ranges() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        put_object(&bucket, "k", b"abcde").await;
+        put_object(&bucket, "empty", b"").await;
+        let mut responses = Vec::new();
+        let mut check = |key, query, headers: &[(&str, &str)], status, body, range| {
+            let path = format!("{key}?{query}response-content-type=text%2Fplain&response-content-type=other&response-cache-control=a%00b%7Fc%09d");
+            let response = selection_get(&bucket, &path, headers);
+            responses.push((format!("{path} {headers:?}"), response, status, body, range));
+        };
+        for range in [
+            "bytes=3-1",
+            "bytes=+1-2",
+            "bytes=1-+2",
+            "bytes=-+2",
+            "bytes=1-2,3-4",
+            "bytes=9223372036854775808-",
+            "bytes=1-9223372036854775808",
+        ] {
+            check("k", "", &[("range", range)], 200, "abcde", None);
+        }
+        check(
+            "k",
+            "",
+            &[("range", "bytes=1-9223372036854775807")],
+            206,
+            "bcde",
+            Some("bytes 1-4/5"),
+        );
+        check(
+            "k",
+            "",
+            &[("range", "bytes=1-2"), ("range", "bytes=3-")],
+            206,
+            "bc",
+            Some("bytes 1-2/5"),
+        );
+        for query in [
+            "partNumber=%2B001&",
+            "partNumber=1&partNumber=2&",
+            "partNumber=%2B1&%70artNumber=2&",
+            "partNumber=%EF%BC%91&",
+            "partNumber=%D9%A1&",
+        ] {
+            check("k", query, &[], 206, "abcde", Some("bytes 0-4/5"));
+        }
+        check("empty", "partNumber=1&", &[], 200, "", None);
+        cleanup(&bucket, &["k", "empty"]).await;
+        for (case, response, status, body, range) in responses {
+            assert_eq!(response.status, status, "{case} {response:?}");
+            assert_eq!(response.body, body, "{case}");
+            let header = |name| s3_tests::raw_response_header(&response, name);
+            assert_eq!(header("content-range"), range, "{case}");
+            assert_eq!(header("content-type"), Some("text/plain"), "{case}");
+            assert_eq!(header("cache-control"), Some("a b c\td"), "{case}");
+        }
+    });
+}
+
+#[test]
+fn test_get_selection_invalid_version_requires_listing_permission() {
+    use s3_tests::{eventually_raw_alt_object_status, raw_alt_object_request, RawAltObjectRequest};
+
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let plain = RawAltObjectRequest::new("GET", &bucket, "missing").query("versionId=bad");
+        let conditional = plain.extra_headers(&[("if-match", "*")]);
+        let anonymous = s3_tests::raw_anonymous("GET", &bucket, "missing", Some("versionId=bad"));
+        let private = raw_alt_object_request(plain);
+        let part = raw_alt_object_request(plain.query("versionId=bad&partNumber=abc"));
+        let mut checks = Vec::new();
+        for (action, allowed, denied) in [
+            ("ListBucket", plain, conditional),
+            ("ListBucketVersions", conditional, plain),
+        ] {
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": format!("arn:aws:iam::{}:root", CTX.alt_account_id())},
+                    "Action": format!("s3:{action}"),
+                    "Resource": format!("arn:aws:s3:::{bucket}"),
+                }],
+            });
+            CTX.client()
+                .put_bucket_policy()
+                .bucket(&bucket)
+                .policy(policy.to_string())
+                .send_retrying_operation_aborted("allow only the selected listing action")
+                .await
+                .unwrap();
+            let visible = eventually_raw_alt_object_status(action, allowed, 400, None).await;
+            checks.push((action, visible, raw_alt_object_request(denied)));
+        }
+        let ignored_date =
+            raw_alt_object_request(plain.extra_headers(&[("if-modified-since", "junk")]));
+        cleanup(&bucket, &[]).await;
+        for response in [private, anonymous] {
+            assert_eq!(response.status, 403, "{response:?}");
+            assert!(response.body.contains("<Code>AccessDenied</Code>"));
+        }
+        assert_eq!(part.status, 400);
+        assert!(part
+            .body
+            .contains("<ArgumentName>partNumber</ArgumentName>"));
+        for (action, visible, hidden) in checks {
+            assert!(
+                visible
+                    .body
+                    .contains("<ArgumentName>versionId</ArgumentName>"),
+                "{action} {visible:?}"
+            );
+            assert_eq!(hidden.status, 403, "{action} {hidden:?}");
+            assert!(hidden.body.contains("<Code>AccessDenied</Code>"));
+        }
+        assert_eq!(ignored_date.status, 400, "{ignored_date:?}");
+        assert!(ignored_date
+            .body
+            .contains("<ArgumentName>versionId</ArgumentName>"));
+    });
+}
+
+#[test]
+fn test_get_selection_encoded_version_and_override_names() {
+    s3_tests::run(async {
+        let bucket = setup_versioned_bucket().await;
+        let first = put_object(&bucket, "k", b"first").await;
+        let second = put_object(&bucket, "k", b"second").await;
+        let v1 = first.version_id().unwrap();
+        let v2 = second.version_id().unwrap();
+        let mut responses = Vec::new();
+        for query in [
+            format!("%76ersionId={v1}"),
+            format!("version%49d={v1}"),
+            format!("%76ersionId={v1}&versionId={v2}"),
+            format!("versionId={v1}&version%49d={v2}"),
+        ] {
+            let path = format!(
+                "k?{query}&%72esponse-content-type=text%2Fplain&response-content-type=other"
+            );
+            let get = |etag| selection_get(&bucket, &path, &[("if-match", etag)]);
+            responses.push((
+                query,
+                get(first.e_tag().unwrap()),
+                get(second.e_tag().unwrap()),
+            ));
+        }
+        cleanup_versioned_bucket(CTX.client(), &bucket).await;
+        for (query, matched, rejected) in responses {
+            assert_eq!(matched.status, 200, "{query} {matched:?}");
+            assert_eq!(matched.body, "first", "{query}");
+            assert_eq!(
+                s3_tests::raw_response_header(&matched, "x-amz-version-id"),
+                Some(v1)
+            );
+            assert_eq!(
+                s3_tests::raw_response_header(&matched, "content-type"),
+                Some("text/plain")
+            );
+            assert_eq!(rejected.status, 412, "{query} {rejected:?}");
+            assert!(rejected.body.contains("<Condition>If-Match</Condition>"));
+        }
+    });
+}
+
+#[test]
+fn test_get_selection_empty_suffix_preserves_full_response() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let put = raw_object_with("PUT", &bucket, "empty", b"", &[]);
+        let path = "empty?response-content-type=text%2Fplain";
+        let full = selection_get(&bucket, path, &[("x-amz-checksum-mode", "ENABLED")]);
+        let successes = ["bytes=-1", "bytes=-999"].map(|range| {
+            selection_get(
+                &bucket,
+                path,
+                &[("range", range), ("x-amz-checksum-mode", "ENABLED")],
+            )
+        });
+        let failures = ["bytes=-0", "bytes=0-0", "bytes=0-"]
+            .map(|range| (range, selection_get(&bucket, path, &[("range", range)])));
+        let mismatch = selection_get(
+            &bucket,
+            path,
+            &[("range", "bytes=-1"), ("if-match", "\"other\"")],
+        );
+        cleanup(&bucket, &["empty"]).await;
+        assert_eq!(put.status, 200);
+        assert_eq!(full.status, 200);
+        for response in successes {
+            assert_eq!(response.status, 200, "{response:?}");
+            assert_eq!(response.body, "");
+            assert_eq!(
+                s3_tests::raw_response_header(&response, "content-range"),
+                None
+            );
+            assert_eq!(
+                s3_tests::raw_response_header(&response, "content-type"),
+                Some("text/plain")
+            );
+            for name in [
+                "content-length",
+                "etag",
+                "accept-ranges",
+                "x-amz-checksum-crc64nvme",
+                "x-amz-checksum-type",
+            ] {
+                let expected = s3_tests::raw_response_header(&full, name)
+                    .unwrap_or_else(|| panic!("missing {name} in full GET"));
+                assert_eq!(
+                    s3_tests::raw_response_header(&response, name),
+                    Some(expected),
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(mismatch.status, 412, "{mismatch:?}");
+        for (range, response) in failures {
+            assert_shape(range, &response, &shape().status(416).headers(error_response_headers()).body(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRange</Code>\
+                 <Message>The requested range is not satisfiable</Message><RangeRequested>{range}</RangeRequested>\
+                 <ActualObjectSize>0</ActualObjectSize><RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+            )));
+        }
+    });
+}

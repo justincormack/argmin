@@ -16,6 +16,7 @@ use crate::error::ServerError;
 use server_core::conditional::{ConditionalExecution, WriteCondition};
 
 mod buffered;
+pub(super) use buffered::{ChecksumModeError, GetChecksumMode, GetSelectionRejection};
 mod execution;
 mod mapped;
 mod put;
@@ -149,19 +150,6 @@ enum FailureKind {
     PutTags(TagRejection),
     PutEncryption(put::PutEncryptionFailure),
     Checksum(ChecksumRejection),
-}
-
-// This conversion is local to the validation/execution dispatcher below, not
-// available to request helpers as a caller-selected stage annotation.
-enum DispatchFailure {
-    Validation(ServerError),
-    Execution(ServerError),
-}
-
-impl From<ServerError> for DispatchFailure {
-    fn from(error: ServerError) -> Self {
-        Self::Validation(error)
-    }
 }
 
 impl Contract {
@@ -309,11 +297,7 @@ impl Contract {
             E::ConditionalRequestConflict { .. } | E::OperationAborted => false,
             E::SlowDown => self.profile == Profile::Protocol && stage == Stage::Admission,
             E::PreconditionFailed { .. } | E::NotModified { .. } => false,
-            E::ObjectNotFound { .. }
-            | E::VersionNotFound { .. }
-            | E::DeleteMarkerHit { .. }
-            | E::InvalidRange { .. }
-            | E::InvalidPartNumber { .. } => {
+            E::ObjectNotFound { .. } | E::VersionNotFound { .. } | E::DeleteMarkerHit { .. } => {
                 stage == Stage::Execution && matches!(self.profile, Profile::Get { .. })
             }
             E::InvalidChunkSize { .. } => {
@@ -348,9 +332,6 @@ impl Contract {
                 stage,
                 Stage::Authentication | Stage::Validation | Stage::Execution | Stage::RequestBody
             ),
-            E::InvalidArgument { .. } => {
-                stage == Stage::Validation && matches!(self.profile, Profile::Get { .. })
-            }
             // reject_streaming_fallthrough also runs on buffered GET: these
             // describe unsupported streaming input, not write metadata.
             E::MissingContentLength | E::UnsupportedStreamingToken { .. } => {

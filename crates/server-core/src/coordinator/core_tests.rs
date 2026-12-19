@@ -4158,7 +4158,8 @@ fn object_body_reads_recheck_admission_before_retaining_payload_authority() {
                 sse_customer: None,
             },
         )
-        .unwrap_err();
+        .unwrap_err()
+        .into_server_error();
     assert_pressure_evidence(&error, "store_topology_failure");
     drop(admission);
 
@@ -4175,7 +4176,8 @@ fn object_body_reads_recheck_admission_before_retaining_payload_authority() {
                 sse_customer: None,
             },
         )
-        .unwrap_err();
+        .unwrap_err()
+        .into_server_error();
     assert_pressure_evidence(&error, "store_topology_failure");
 }
 
@@ -23714,8 +23716,10 @@ fn get_object_range_basic() {
         })
         .unwrap();
     assert_eq!(result.body.read_all().unwrap(), b"Hello");
-    assert_eq!(result.range_start, 0);
-    assert_eq!(result.range_end, 4);
+    assert_eq!(
+        result.range,
+        crate::range::ResolvedRange::Bytes { start: 0, end: 4 }
+    );
     assert_eq!(result.size, 13);
 }
 
@@ -23830,8 +23834,10 @@ fn get_object_range_suffix() {
         })
         .unwrap();
     assert_eq!(result.body.read_all().unwrap(), b"World!");
-    assert_eq!(result.range_start, 7);
-    assert_eq!(result.range_end, 12);
+    assert_eq!(
+        result.range,
+        crate::range::ResolvedRange::Bytes { start: 7, end: 12 }
+    );
 }
 
 #[test]
@@ -23970,8 +23976,10 @@ fn get_object_range_clamps_end() {
         })
         .unwrap();
     assert_eq!(result.body.read_all().unwrap(), b"Hello");
-    assert_eq!(result.range_start, 0);
-    assert_eq!(result.range_end, 4);
+    assert_eq!(
+        result.range,
+        crate::range::ResolvedRange::Bytes { start: 0, end: 4 }
+    );
 }
 
 // ── Conditional request integration tests ────────────────────────

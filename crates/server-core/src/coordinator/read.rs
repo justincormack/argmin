@@ -6,6 +6,7 @@ use std::sync::Arc;
 use checksum::RawChecksum;
 use storage::{ObjectLayout, StoredObject};
 
+use super::object_state::SnapshottedMultipartPart;
 use super::read_core::{snapshotted_multipart_parts_from_storage, ReadRuntime};
 #[cfg(test)]
 use super::{maybe_run_multipart_snapshot_hook, maybe_run_object_read_snapshot_hook};
@@ -13,12 +14,164 @@ use super::{
     segment_payloads_from_object_segments, AuthorizedObjectRead, Coordinator,
     GetObjectAttributesRequest, GetObjectAttributesResult, GetObjectPartRequest,
     GetObjectPartResult, GetObjectRangeRequest, GetObjectRangeResult, GetObjectRequest,
-    GetObjectResult, HeadObjectPartResult, HeadObjectResult, ObjectPartEntry, ObjectPartsInfo,
-    ObjectVersionRequest, ReadHandle, ReadObjectContext, TRACE_TARGET,
+    GetObjectResult, GetSelectionChecksum, HeadObjectPartResult, HeadObjectResult, ObjectPartEntry,
+    ObjectPartsInfo, ObjectVersionRequest, ReadHandle, ReadObjectContext, TRACE_TARGET,
 };
 use crate::error::{GetEncryptionError, ServerError};
+use crate::range::ResolvedRange;
+use crate::system_metadata::SystemMetadata;
+
+/// Presence controls the listing permission required to disclose an invalid
+/// GET version, even when an invalid date leaves no effective predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetConditionHeaders {
+    Absent,
+    Present,
+}
+
+/// A partial read can fail while loading the object, or the authorized
+/// snapshot can prove that the requested portion does not exist. Each read
+/// method can return only its own kind of unsatisfied selection.
+///
+/// ```compile_fail
+/// use server_core::coordinator::{GetReadFailure, UnsatisfiedRange, UnsatisfiedPart};
+/// fn part_failure(range: UnsatisfiedRange) -> GetReadFailure<UnsatisfiedPart> {
+///     GetReadFailure::Unsatisfied(range)
+/// }
+/// ```
+#[derive(Debug)]
+pub enum GetReadFailure<S> {
+    Shared(ServerError),
+    Unsatisfied(S),
+}
+
+impl<S> From<ServerError> for GetReadFailure<S> {
+    fn from(error: ServerError) -> Self {
+        Self::Shared(error)
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<S: Into<ServerError>> GetReadFailure<S> {
+    pub(super) fn into_server_error(self) -> ServerError {
+        match self {
+            Self::Shared(error) => error,
+            Self::Unsatisfied(selection) => selection.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct UnsatisfiedPart {
+    part_number: u32,
+    parts_count: u32,
+}
+
+impl From<UnsatisfiedPart> for ServerError {
+    fn from(part: UnsatisfiedPart) -> Self {
+        Self::InvalidPartNumber {
+            part_number: part.part_number,
+            parts_count: part.parts_count,
+        }
+    }
+}
+
+/// Only read execution can pair a selection with the observed object size.
+///
+/// ```compile_fail,E0451
+/// use server_core::{coordinator::UnsatisfiedRange, range::ByteRange};
+/// let range = ByteRange::FromStart { start: 99 };
+/// let invented = UnsatisfiedRange { range, total_size: 5 };
+/// ```
+#[derive(Debug)]
+pub struct UnsatisfiedRange {
+    range: crate::range::ByteRange,
+    total_size: u64,
+}
+
+impl From<UnsatisfiedRange> for ServerError {
+    fn from(range: UnsatisfiedRange) -> Self {
+        Self::InvalidRange {
+            range_requested: range.range.to_string(),
+            total_size: range.total_size,
+        }
+    }
+}
+
+fn stored_part_checksum(
+    part: &storage::ObjectReadMultipartPart,
+    metadata: &SystemMetadata,
+) -> Result<Option<RawChecksum>, ServerError> {
+    let (Some(raw), Some(algorithm)) = (part.checksum(), metadata.checksum_algorithm()) else {
+        return Ok(None);
+    };
+    RawChecksum::new(algorithm, raw.as_slice())
+        .map(Some)
+        .map_err(|err| ServerError::InternalError {
+            reason: format!(
+                "stored checksum length {} does not match {} (expected {})",
+                err.actual_len,
+                err.algorithm.as_str(),
+                err.expected_len,
+            ),
+        })
+}
+
+impl GetSelectionChecksum {
+    fn for_part(
+        metadata: &SystemMetadata,
+        part: &storage::ObjectReadMultipartPart,
+        count: usize,
+    ) -> Result<Self, ServerError> {
+        Ok(match stored_part_checksum(part, metadata)? {
+            Some(checksum) => Self::Part(checksum),
+            // A default whole-object checksum also covers the sole part.
+            None if count == 1 => Self::Object,
+            None => Self::Unavailable,
+        })
+    }
+
+    fn for_range(
+        metadata: &SystemMetadata,
+        range: ResolvedRange,
+        size: u64,
+        parts: &[SnapshottedMultipartPart],
+    ) -> Result<Self, ServerError> {
+        let (start, length) = match range {
+            ResolvedRange::EmptyObject => (0, 0),
+            ResolvedRange::Bytes { start, end } => (start, end - start + 1),
+        };
+        // For a one-part upload S3 prefers the part checksum. With several
+        // parts a full range uses the object checksum even if the last part
+        // is empty and the first part spans all bytes.
+        if start == 0 && length == size && parts.len() != 1 {
+            return Ok(Self::Object);
+        }
+        match parts
+            .iter()
+            .find(|p| p.object_offset_start as u64 == start && p.part.size() == length)
+        {
+            Some(part) => Self::for_part(metadata, &part.part, parts.len()),
+            None => Ok(Self::Unavailable),
+        }
+    }
+}
 
 impl Coordinator {
+    /// An expected-owner mismatch takes precedence even when GET validation
+    /// rejects the request before read authorization. Successful reads check
+    /// the owner against the normal authorization snapshot.
+    pub fn check_get_rejection_owner_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        bucket: &storage::BucketName,
+        expected: &str,
+    ) -> Result<(), ServerError> {
+        self.require_storage_route_admission(admission)?;
+        let summary = self.unchecked_active_bucket_summary_for_admitted_route(admission, bucket)?;
+        Self::ensure_expected_bucket_owner(&summary, Some(expected))
+    }
+
     fn take_authorized_object_read_snapshot(
         snapshot: Arc<storage::ObjectReadSnapshot>,
     ) -> Result<storage::ObjectReadSnapshot, ServerError> {
@@ -327,7 +480,7 @@ impl Coordinator {
         &self,
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectPartRequest,
-    ) -> Result<GetObjectPartResult, ServerError> {
+    ) -> Result<GetObjectPartResult, GetReadFailure<UnsatisfiedPart>> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::get_object_part",
@@ -380,10 +533,10 @@ impl Coordinator {
         let record = match stored {
             StoredObject::Live(r) => r,
             StoredObject::DeleteMarker(_) => {
-                return Err(ServerError::DeleteMarkerHit {
+                return Err(GetReadFailure::Shared(ServerError::DeleteMarkerHit {
                     bucket: bucket.to_string(),
                     key: key.to_string(),
-                });
+                }));
             }
         };
 
@@ -405,10 +558,10 @@ impl Coordinator {
             let part = obj_parts
                 .iter()
                 .find(|part| part.part.part_number() == part_number)
-                .ok_or(ServerError::InvalidPartNumber {
+                .ok_or(GetReadFailure::Unsatisfied(UnsatisfiedPart {
                     part_number,
                     parts_count: obj_parts.len() as u32,
-                })?;
+                }))?;
 
             let part_start = part.object_offset_start as u64;
             let part_end = part_start + part.part.size().saturating_sub(1);
@@ -421,23 +574,8 @@ impl Coordinator {
                 req.sse_customer,
             )?;
 
-            let checksum = if let Some(raw) = part.part.checksum() {
-                match system_metadata.checksum_algorithm() {
-                    Some(algo) => Some(RawChecksum::new(algo, raw.as_slice()).map_err(|err| {
-                        ServerError::InternalError {
-                            reason: format!(
-                                "stored checksum length {} does not match {} (expected {})",
-                                err.actual_len,
-                                err.algorithm.as_str(),
-                                err.expected_len,
-                            ),
-                        }
-                    })?),
-                    None => None,
-                }
-            } else {
-                None
-            };
+            let checksum =
+                GetSelectionChecksum::for_part(&system_metadata, &part.part, obj_parts.len())?;
 
             let mut part_body = part.clone();
             part_body.object_offset_start = 0;
@@ -494,10 +632,10 @@ impl Coordinator {
             })
         } else {
             if part_number != 1 {
-                return Err(ServerError::InvalidPartNumber {
+                return Err(GetReadFailure::Unsatisfied(UnsatisfiedPart {
                     part_number,
                     parts_count: 1,
-                });
+                }));
             }
 
             let etag_crc = record.etag.crc64();
@@ -562,7 +700,7 @@ impl Coordinator {
                 bucket_versioning: bucket_summary.versioning,
                 tag_count: self
                     .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
-                checksum: None,
+                checksum: GetSelectionChecksum::Object,
                 managed_encryption: record.encryption.managed_encryption_algorithm(),
                 sse_customer,
                 lifecycle_expiration,
@@ -577,6 +715,7 @@ impl Coordinator {
     ) -> Result<GetObjectPartResult, ServerError> {
         let admission = self.admit_storage_route_for_request()?;
         self.get_object_part_on_admitted_route(&admission, req)
+            .map_err(GetReadFailure::into_server_error)
     }
 
     /// Head a single part of an object by part number (no body).
@@ -680,23 +819,7 @@ impl Coordinator {
                 req.sse_customer,
             )?;
 
-            let checksum = if let Some(raw) = part.checksum() {
-                match system_metadata.checksum_algorithm() {
-                    Some(algo) => Some(RawChecksum::new(algo, raw.as_slice()).map_err(|err| {
-                        ServerError::InternalError {
-                            reason: format!(
-                                "stored checksum length {} does not match {} (expected {})",
-                                err.actual_len,
-                                err.algorithm.as_str(),
-                                err.expected_len,
-                            ),
-                        }
-                    })?),
-                    None => None,
-                }
-            } else {
-                None
-            };
+            let checksum = stored_part_checksum(part, &system_metadata)?;
 
             Ok(HeadObjectPartResult {
                 metadata,
@@ -1029,12 +1152,12 @@ impl Coordinator {
 
     /// Get a byte range of an object from storage (for HTTP Range requests).
     ///
-    /// Returns 206 Partial Content data.
+    /// A positive suffix on an empty object returns a full, empty response.
     pub fn get_object_range_on_admitted_route(
         &self,
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectRangeRequest,
-    ) -> Result<GetObjectRangeResult, ServerError> {
+    ) -> Result<GetObjectRangeResult, GetReadFailure<UnsatisfiedRange>> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::get_object_range",
@@ -1070,7 +1193,7 @@ impl Coordinator {
         )?;
         #[cfg(test)]
         maybe_run_object_read_snapshot_hook(bucket, key);
-        let mut read_runtime = self.retained_read_runtime_for_snapshot(
+        let read_runtime = self.retained_read_runtime_for_snapshot(
             admission,
             &req.object,
             &snapshot,
@@ -1087,10 +1210,10 @@ impl Coordinator {
         let record = match stored {
             StoredObject::Live(r) => r,
             StoredObject::DeleteMarker(_) => {
-                return Err(ServerError::DeleteMarkerHit {
+                return Err(GetReadFailure::Shared(ServerError::DeleteMarkerHit {
                     bucket: bucket.to_string(),
                     key: key.to_string(),
-                });
+                }));
             }
         };
 
@@ -1102,7 +1225,7 @@ impl Coordinator {
             })?;
         let emit_lifecycle_expiration = version_id.is_none();
 
-        let (user_start, user_end) = match range.resolve(record.size) {
+        let resolved = match range.resolve(record.size) {
             Some(resolved) => resolved,
             None => {
                 #[cfg(feature = "deep-tracing")]
@@ -1117,100 +1240,103 @@ impl Coordinator {
                         )),
                     );
                 }
-                return Err(ServerError::InvalidRange {
-                    range_requested: range.to_string(),
+                return Err(GetReadFailure::Unsatisfied(UnsatisfiedRange {
+                    range,
                     total_size: record.size,
-                });
+                }));
             }
         };
-        #[cfg(feature = "deep-tracing")]
-        if let Some(trace) = observability::current_context() {
-            let _ = observability::event_in_context(
-                &trace,
-                TRACE_TARGET,
-                "get_object_range_resolved",
-                Some(format_args!(
-                    "bucket={:?} key={:?} version_id={:?} requested_range={} object_size={} resolved_start={} resolved_end={} resolved_len={}",
-                    bucket,
-                    key,
-                    version_id,
-                    range,
-                    record.size,
-                    user_start,
-                    user_end,
-                    user_end - user_start + 1
-                )),
-            );
-        }
+        let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
+        let system_metadata = self.deserialize_visible_system_metadata(
+            record.system_metadata_blob.as_ref(),
+            &record.encryption,
+            object_encryption_subject.as_deref(),
+            req.sse_customer,
+        )?;
 
-        let (metadata, system_metadata, body) = if matches!(
-            record.layout,
-            ObjectLayout::MultipartManifest { .. }
-        ) {
-            let obj_parts = snapshotted_multipart_parts_from_storage(
+        let parts = if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
+            Some(snapshotted_multipart_parts_from_storage(
                 multipart_parts,
                 multipart_part_segments,
                 &record.encryption,
-            )?;
-            if !obj_parts.iter().any(|part| {
-                let part_start = part.object_offset_start as u64;
-                let part_end_exclusive = part_start + part.part.size();
-                part_end_exclusive > user_start && part_start <= user_end
-            }) {
-                return Err(ServerError::InternalError {
-                    reason: format!(
-                        "multipart range resolved to no parts for {bucket}/{key} version {version_id:?} at {user_start}-{user_end}"
-                    ),
-                });
-            }
-
-            let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
-            let system_metadata = self.deserialize_visible_system_metadata(
-                record.system_metadata_blob.as_ref(),
-                &record.encryption,
-                object_encryption_subject.as_deref(),
-                req.sse_customer,
-            )?;
-
-            let body = ReadHandle::from_multipart_range(
-                read_runtime
-                    .take()
-                    .expect("nonempty live object must retain payload authority"),
-                req.object.bucket_name_typed(),
-                req.object.key_typed(),
-                record.generation_id,
-                obj_parts,
-                (user_start as usize, user_end as usize),
-                req.sse_customer.cloned(),
-            )?;
-            #[cfg(test)]
-            maybe_run_multipart_snapshot_hook(bucket, key);
-            (metadata, system_metadata, body)
+            )?)
         } else {
-            let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
-            let system_metadata = self.deserialize_visible_system_metadata(
-                record.system_metadata_blob.as_ref(),
-                &record.encryption,
-                object_encryption_subject.as_deref(),
-                req.sse_customer,
-            )?;
+            None
+        };
+        let checksum = GetSelectionChecksum::for_range(
+            &system_metadata,
+            resolved,
+            record.size,
+            parts.as_deref().unwrap_or_default(),
+        )?;
+        let body = match resolved {
+            ResolvedRange::EmptyObject => ReadHandle::from_buffered_bytes(Vec::new()),
+            ResolvedRange::Bytes {
+                start: user_start,
+                end: user_end,
+            } => {
+                #[cfg(feature = "deep-tracing")]
+                if let Some(trace) = observability::current_context() {
+                    let _ = observability::event_in_context(
+                        &trace,
+                        TRACE_TARGET,
+                        "get_object_range_resolved",
+                        Some(format_args!(
+                            "bucket={bucket:?} key={key:?} version_id={version_id:?} \
+                             requested_range={range} object_size={} resolved_start={user_start} \
+                             resolved_end={user_end} resolved_len={}",
+                            record.size,
+                            user_end - user_start + 1
+                        )),
+                    );
+                }
 
-            let body = ReadHandle::from_segments_range(
-                ReadObjectContext {
-                    runtime: read_runtime
-                        .take()
-                        .expect("nonempty live object must retain payload authority"),
-                    bucket: req.object.bucket_name_typed(),
-                    key: req.object.key_typed(),
-                    generation_id: record.generation_id,
-                    sse_customer_request: req.sse_customer.cloned(),
-                },
-                segment_payloads_from_object_segments(object_segments, record.encryption.clone()),
-                user_start as usize,
-                user_end as usize,
-            )?;
+                let runtime =
+                    read_runtime.expect("nonempty live object must retain payload authority");
+                if let Some(obj_parts) = parts {
+                    if !obj_parts.iter().any(|part| {
+                        let part_start = part.object_offset_start as u64;
+                        let part_end_exclusive = part_start + part.part.size();
+                        part_end_exclusive > user_start && part_start <= user_end
+                    }) {
+                        return Err(GetReadFailure::Shared(ServerError::InternalError {
+                            reason: format!(
+                                "multipart range resolved to no parts for {bucket}/{key} \
+                                 version {version_id:?} at {user_start}-{user_end}"
+                            ),
+                        }));
+                    }
 
-            (metadata, system_metadata, body)
+                    let body = ReadHandle::from_multipart_range(
+                        runtime,
+                        req.object.bucket_name_typed(),
+                        req.object.key_typed(),
+                        record.generation_id,
+                        obj_parts,
+                        (user_start as usize, user_end as usize),
+                        req.sse_customer.cloned(),
+                    )?;
+                    #[cfg(test)]
+                    maybe_run_multipart_snapshot_hook(bucket, key);
+                    body
+                } else {
+                    ReadHandle::from_segments_range(
+                        ReadObjectContext {
+                            runtime,
+                            bucket: req.object.bucket_name_typed(),
+                            key: req.object.key_typed(),
+                            generation_id: record.generation_id,
+                            sse_customer_request: req.sse_customer.cloned(),
+                        },
+                        segment_payloads_from_object_segments(
+                            object_segments,
+                            record.encryption.clone(),
+                        ),
+                        user_start as usize,
+                        user_end as usize,
+                    )?
+                }
+            }
         };
         let lifecycle_expiration = if emit_lifecycle_expiration {
             self.current_object_lifecycle_expiration_on_admitted_route(
@@ -1233,8 +1359,8 @@ impl Coordinator {
             etag: etag_str,
             size: record.size,
             last_modified: record.last_modified,
-            range_start: user_start,
-            range_end: user_end,
+            range: resolved,
+            checksum,
             version_id: record.version_id,
             bucket_versioning: bucket_summary.versioning,
             tag_count: self.authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
@@ -1251,5 +1377,6 @@ impl Coordinator {
     ) -> Result<GetObjectRangeResult, ServerError> {
         let admission = self.admit_storage_route_for_request()?;
         self.get_object_range_on_admitted_route(&admission, req)
+            .map_err(GetReadFailure::into_server_error)
     }
 }

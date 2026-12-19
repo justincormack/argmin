@@ -3,6 +3,7 @@
 
 //! The only place a dispatched response is opened for HTTP conversion.
 
+use super::super::buffered::Overrides;
 use super::{Contract, FirstRead, MappedFailure, ReadStart, Stage};
 use crate::http::*;
 
@@ -103,6 +104,7 @@ pub struct DispatchedResponse {
     owner: ResponseOwner,
     cors: crate::cors::ActualCorsHeaders,
     close: bool,
+    overrides: Overrides,
 }
 
 impl DispatchedResponse {
@@ -117,6 +119,7 @@ impl DispatchedResponse {
             owner,
             cors: Default::default(),
             close: false,
+            overrides: Overrides::default(),
         }
     }
 
@@ -126,6 +129,17 @@ impl DispatchedResponse {
 
     pub(in crate::http::contracts) fn success(raw: S3Response, contract: Arc<Contract>) -> Self {
         Self::new(raw, ResponseOwner::Success(contract))
+    }
+
+    pub(in crate::http::contracts) fn get_success(
+        raw: S3Response,
+        contract: Arc<Contract>,
+        overrides: Overrides,
+    ) -> Self {
+        Self {
+            overrides,
+            ..Self::success(raw, contract)
+        }
     }
 
     pub(super) fn mapped(raw: S3Response, failure: Arc<MappedFailure>) -> Self {
@@ -507,6 +521,7 @@ pub(in crate::http) fn s3_response_to_hyper(
     for (name, value) in validated_headers {
         response.headers_mut().insert(name, value);
     }
+    dispatched.overrides.apply(response.headers_mut());
     response
 }
 

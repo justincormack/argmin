@@ -68,6 +68,25 @@ pub enum GetEncryptionError {
     WrongKey,
 }
 
+/// Rejected text is retained by the GET renderer only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GetSelectionError {
+    #[error("Cannot specify both Range header and partNumber query parameter")]
+    RangeWithPart,
+    #[error("Part number must be an integer between 1 and 10000, inclusive")]
+    PartNumber,
+    #[error("Request specific response headers cannot be used for anonymous GET requests.")]
+    AnonymousOverride,
+    #[error("Header value cannot be represented using ISO-8859-1.")]
+    OverrideEncoding,
+    #[error("Value for x-amz-checksum-mode header is invalid.")]
+    InvalidChecksumMode,
+    #[error("Only one value may be specified.")]
+    DuplicateChecksumMode,
+    #[error("The value of the expected bucket owner parameter must be an AWS Account ID...")]
+    ExpectedOwner,
+}
+
 /// Rejected tag values belong only to the HTTP response. The coordinator
 /// and the diagnostic chain retain the bounded reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -121,6 +140,9 @@ pub enum ServerError {
 
     #[error("{0}")]
     GetEncryption(GetEncryptionError),
+
+    #[error("{0}")]
+    GetSelection(GetSelectionError),
 
     #[error("The Encryption request you specified is not valid. Only one encryption algorithm should be specified.")]
     DuplicateEncryptionAlgorithm,
@@ -681,6 +703,15 @@ impl ServerError {
             Self::Execution(error) => error.diagnostic_cause_label(),
             Self::EvaluatedCondition(_) => "evaluated_condition",
             Self::InvalidVersionId { .. } => "invalid_version_id",
+            Self::GetSelection(kind) => match kind {
+                GetSelectionError::RangeWithPart => "get_range_with_part",
+                GetSelectionError::PartNumber => "get_invalid_part_number",
+                GetSelectionError::AnonymousOverride => "get_anonymous_response_override",
+                GetSelectionError::OverrideEncoding => "get_response_override_encoding",
+                GetSelectionError::InvalidChecksumMode => "get_invalid_checksum_mode",
+                GetSelectionError::DuplicateChecksumMode => "get_duplicate_checksum_mode",
+                GetSelectionError::ExpectedOwner => "get_invalid_expected_owner",
+            },
             Self::PutTags(kind) => match kind {
                 PutTagError::InvalidHeader => "invalid_tagging_header",
                 PutTagError::InvalidKey => "invalid_tag_key",
@@ -850,6 +881,19 @@ impl ServerError {
             | Self::InvalidRequestHostId { .. }
             | Self::WriteObjectLockRequiresChecksum
             | Self::WriteObjectLockNotConfigured => "InvalidRequest",
+            Self::GetSelection(GetSelectionError::ExpectedOwner) => {
+                "InvalidBucketOwnerAWSAccountID"
+            }
+            Self::GetSelection(
+                GetSelectionError::RangeWithPart
+                | GetSelectionError::AnonymousOverride
+                | GetSelectionError::InvalidChecksumMode,
+            ) => "InvalidRequest",
+            Self::GetSelection(
+                GetSelectionError::PartNumber
+                | GetSelectionError::OverrideEncoding
+                | GetSelectionError::DuplicateChecksumMode,
+            ) => "InvalidArgument",
             Self::PutTags(PutTagError::TooMany) | Self::BadRequest { .. } => "BadRequest",
             Self::PutTags(PutTagError::InvalidHeader) => "InvalidArgument",
             Self::PutTags(
@@ -1045,6 +1089,7 @@ impl ServerError {
             | Self::InvalidManagedEncryptionReadHeader { .. }
             | Self::InvalidVersionId { .. }
             | Self::DuplicateChecksumHeader { .. }
+            | Self::GetSelection(_)
             | Self::PutTags(_)
             | Self::InvalidStorageClass
             | Self::InvalidRedirectLocation { .. }

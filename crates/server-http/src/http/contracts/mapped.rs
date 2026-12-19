@@ -33,6 +33,9 @@ enum Identity {
     GetEncryption(server_core::error::GetEncryptionError),
     PutEncryption(put::EncryptionIdentity),
     GetVersionId,
+    GetSelection(server_core::error::GetSelectionError),
+    GetInvalidPartNumber,
+    GetInvalidRange,
     PutValidation(PutValidationError),
     PutAcl(put::acl::Identity),
     PutMetadata(put::metadata::MetadataIdentity),
@@ -72,15 +75,11 @@ source_identities! {
     ObjectNotFound => ServerError::ObjectNotFound { .. },
     VersionNotFound => ServerError::VersionNotFound { .. },
     DeleteMarkerHit => ServerError::DeleteMarkerHit { .. },
-    InvalidRange => ServerError::InvalidRange { .. },
-    InvalidPartNumber => ServerError::InvalidPartNumber { .. },
     InvalidChunkSize => ServerError::InvalidChunkSize { .. },
     AccessDenied => ServerError::AccessDenied,
     ObjectLockProtected => ServerError::ObjectLockProtectedAccessDenied,
     BucketNotFound => ServerError::BucketNotFound { .. },
     InvalidRequest => ServerError::InvalidRequest { .. },
-    InvalidArgument => ServerError::InvalidArgument { .. },
-    InvalidArgumentValue => ServerError::InvalidArgumentValue { .. },
     MissingContentLength => ServerError::MissingContentLength,
     ContentSha256Mismatch => ServerError::XAmzContentSHA256Mismatch { .. },
     ObjectTooLarge => ServerError::ObjectTooLarge { .. },
@@ -504,17 +503,26 @@ pub(super) fn put_encryption_failed(failure: &put::PutEncryptionFailure) -> Disp
     )
 }
 
-pub(super) fn get_encryption_failed(
-    failure: super::buffered::GetEncryptionFailure,
+pub(super) fn get_execution_failed(
+    failure: super::buffered::GetExecutionFailure,
 ) -> DispatchedResponse {
     let (contract, error) = failure.into_parts();
-    let source = Arc::new(ServerError::GetEncryption(error));
+    use super::buffered::GetExecutionError;
+    let (identity, source) = match error {
+        GetExecutionError::Encryption(error) => (
+            Identity::GetEncryption(error),
+            ServerError::GetEncryption(error),
+        ),
+        GetExecutionError::Part(part) => (Identity::GetInvalidPartNumber, part.into()),
+        GetExecutionError::Range(range) => (Identity::GetInvalidRange, range.into()),
+    };
+    let source = Arc::new(source);
     let response =
         S3Response::error_with_ids(&source, &contract.resource, &contract.context.wire_ids);
     finish_selected(
         &contract.authority(Stage::Execution),
         source,
-        (Identity::GetEncryption(error), response),
+        (identity, response),
         policy_for(&contract.context.wire_ids),
         None,
         None,
@@ -597,6 +605,19 @@ pub(super) fn get_validation_failed(
     use super::buffered::GetValidationError;
     let (contract, error) = failure.into_parts();
     let (identity, source) = match error {
+        GetValidationError::Selection(error) => {
+            let identity = Identity::GetSelection(error.kind());
+            let (source, response) =
+                S3Response::get_selection_error(error, &contract.context.wire_ids);
+            return finish_selected(
+                &contract.authority(Stage::Validation),
+                Arc::new(source),
+                (identity, response),
+                policy_for(&contract.context.wire_ids),
+                None,
+                None,
+            );
+        }
         GetValidationError::Customer(error) => {
             let rejection = error.reject_get();
             let response =

@@ -4,7 +4,7 @@
 use super::*;
 
 #[test]
-fn get_version_id_only_binds_valid_subjects_to_effective_conditions() {
+fn get_selection_only_binds_valid_subjects_to_effective_conditions() {
     use buffered::get_contract_for_test;
     use s3_types::VersionId;
 
@@ -15,14 +15,40 @@ fn get_version_id_only_binds_valid_subjects_to_effective_conditions() {
         "versionId=01",
         "versionId=%2B1",
         "versionId=%2B01",
+        "partNumber=10001",
+        "%70artNumber=+1",
+        "response-content-type=ok&%72esponse-content-type=%ED%A0%80",
+        "%76ersionId=bad&versionId=42",
+        "response-content-type=%E2%82%AC",
     ] {
         let invalid = get_contract_for_test(query, headers.clone());
         assert!(invalid.conditional_request.is_none(), "{query}");
     }
+    let mut mode = headers.clone();
+    mode.insert("x-amz-checksum-mode", "enabled".parse().unwrap());
+    assert!(get_contract_for_test("", mode.clone())
+        .conditional_request
+        .is_some());
+    mode.append("x-amz-checksum-mode", "ENABLED".parse().unwrap());
+    assert!(get_contract_for_test("", mode.clone())
+        .conditional_request
+        .is_none());
+    mode.insert("x-amz-checksum-mode", "DISABLED".parse().unwrap());
+    assert!(get_contract_for_test("", mode)
+        .conditional_request
+        .is_none());
+
+    let mut mixed = headers.clone();
+    mixed.insert(http::header::RANGE, "bytes=1-2".parse().unwrap());
+    assert!(get_contract_for_test("partNumber=1", mixed)
+        .conditional_request
+        .is_none());
     for (query, expected) in [
         ("", None),
         ("versionId=null", Some(VersionId::Null)),
         ("versionId=42", Some(VersionId::from_u64(42))),
+        ("%76ersionId=42&versionId=1", Some(VersionId::from_u64(42))),
+        ("versionId=1&version%49d=42", Some(VersionId::from_u64(1))),
     ] {
         let contract = get_contract_for_test(query, headers.clone());
         assert_eq!(contract.profile, Profile::Get { conditional: true });
@@ -110,9 +136,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
     let unsupported_encryption = [E::NotImplemented {
         feature: String::new(),
     }];
-    let argument = [E::InvalidArgument {
-        reason: String::new(),
-    }];
     let request = [E::InvalidRequest {
         reason: String::new(),
     }];
@@ -134,6 +157,18 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
     ];
     let excluded_raw_errors = [
         // The raw mapper cannot mint typed PUT or GET validation outcomes.
+        E::InvalidArgument {
+            reason: String::new(),
+        },
+        E::GetSelection(server_core::error::GetSelectionError::PartNumber),
+        E::InvalidRange {
+            range_requested: "bytes=20-".into(),
+            total_size: 10,
+        },
+        E::InvalidPartNumber {
+            part_number: 2,
+            parts_count: 1,
+        },
         E::InvalidTag {
             reason: String::new(),
             tag_key: None,
@@ -241,7 +276,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                     (unsupported_encryption.as_slice(), false),
                     (encryption.as_slice(), false),
                     (blocked.as_slice(), false),
-                    (argument.as_slice(), !put && stage == Validation),
                     (
                         request.as_slice(),
                         matches!(stage, Authentication | Validation | Execution)

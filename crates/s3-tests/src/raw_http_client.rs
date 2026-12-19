@@ -712,7 +712,8 @@ async fn execute_request(
         for (name, value) in headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|err| Error::new(format!("invalid header name: {err}")))?;
-            let value = HeaderValue::from_str(&value)
+            // Preserve the signed octets, including non-ASCII field values.
+            let value = HeaderValue::from_bytes(value.as_bytes())
                 .map_err(|err| Error::new(format!("invalid header value: {err}")))?;
             request.headers_mut().append(name, value);
         }

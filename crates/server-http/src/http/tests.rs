@@ -1172,104 +1172,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn response_overrides_apply_valid_values() {
-        let cases = [
-            (
-                "response-content-type=text%2Fplain",
-                "Content-Type",
-                "text/plain",
-            ),
-            (
-                "response-content-disposition=attachment%3B%20filename%3D%22test.txt%22",
-                "Content-Disposition",
-                "attachment; filename=\"test.txt\"",
-            ),
-            ("response-content-encoding=gzip", "Content-Encoding", "gzip"),
-            (
-                "response-content-language=en-US",
-                "Content-Language",
-                "en-US",
-            ),
-            (
-                "response-cache-control=max-age%3D60",
-                "Cache-Control",
-                "max-age=60",
-            ),
-            (
-                "response-expires=Mon%2C%2015%20Jan%202024%2012%3A30%3A45%20GMT",
-                "Expires",
-                "Mon, 15 Jan 2024 12:30:45 GMT",
-            ),
-        ];
-
-        for (query, header_name, expected) in cases {
-            let req = make_req(query);
-            let mut resp = S3Response {
-                status_code: 200,
-                headers: Vec::new(),
-                body: Vec::new(),
-                stream: None,
-                error_diagnostic: None,
-                include_wire_ids: true,
-            };
-            apply_response_overrides(&mut resp, &req);
-            assert_eq!(find_header(&resp, header_name), Some(expected));
-        }
-    }
-
-    #[test]
-    fn response_overrides_sanitize_or_ignore_invalid_values() {
-        let cases = [
-            (
-                "response-content-type=text%2Fplain%0D%0AInjected%3A%20x",
-                "Content-Type",
-                Some("text/plain  Injected: x"),
-            ),
-            (
-                "response-content-disposition=attachment%0D%0AInjected%3A%20x",
-                "Content-Disposition",
-                Some("attachment  Injected: x"),
-            ),
-            (
-                "response-content-encoding=gzip%0D%0AInjected%3A%20x",
-                "Content-Encoding",
-                Some("gzip  Injected: x"),
-            ),
-            (
-                "response-content-language=en-US%0D%0AInjected%3A%20x",
-                "Content-Language",
-                Some("en-US  Injected: x"),
-            ),
-            (
-                "response-cache-control=max-age%3D60%0D%0AInjected%3A%20x",
-                "Cache-Control",
-                Some("max-age=60  Injected: x"),
-            ),
-            ("response-expires=not-a-date", "Expires", Some("not-a-date")),
-        ];
-
-        for (query, header_name, expected) in cases {
-            let req = make_req(query);
-            let mut resp = S3Response {
-                status_code: 200,
-                headers: Vec::new(),
-                body: Vec::new(),
-                stream: None,
-                error_diagnostic: None,
-                include_wire_ids: true,
-            };
-            if header_name == "Content-Type" {
-                resp.headers.push((
-                    "Content-Type".to_string(),
-                    "application/octet-stream".to_string(),
-                ));
-            }
-            apply_response_overrides(&mut resp, &req);
-            assert_eq!(find_header(&resp, header_name), expected);
-        }
-    }
-
     #[tokio::test]
     async fn raw_response_to_hyper_invalid_header_returns_internal_error() {
         let mut resp = S3Response {
@@ -6152,21 +6054,24 @@ mod tests {
             Some("CRC32"),
         );
 
-        // GET partNumber=1 — checksum always emitted for part GETs
-        let req = signed_object_request(http::Method::GET, "/mybucket/k?partNumber=1", vec![], b"");
-        let resp = fe.handle_s3_request(req);
-        assert_eq!(resp.status_code, 206);
-
-        // Should have per-part checksum header (always, not just with ENABLED)
-        let has_checksum = resp
-            .headers
-            .iter()
-            .any(|(k, _)| k == "x-amz-checksum-crc32");
-        assert!(has_checksum, "expected x-amz-checksum-crc32 header");
-
-        // Should also have checksum-type header
-        let has_type = resp.headers.iter().any(|(k, _)| k == "x-amz-checksum-type");
-        assert!(has_type, "expected x-amz-checksum-type header");
+        for enabled in [false, true] {
+            let headers = if enabled {
+                vec![("x-amz-checksum-mode".to_owned(), "ENABLED".to_owned())]
+            } else {
+                vec![]
+            };
+            let req = signed_object_request(
+                http::Method::GET,
+                "/mybucket/k?partNumber=1",
+                headers,
+                b"",
+            );
+            let resp = fe.handle_s3_request(req);
+            assert_eq!(resp.status_code, 206);
+            for name in ["x-amz-checksum-crc32", "x-amz-checksum-type"] {
+                assert_eq!(resp.headers.iter().any(|(k, _)| k == name), enabled, "{name}");
+            }
+        }
     }
 
     // ── aws-chunked decode edge cases ──────────────────────────────────

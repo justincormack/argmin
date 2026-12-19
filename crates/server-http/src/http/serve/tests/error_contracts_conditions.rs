@@ -15,6 +15,56 @@ fn contract_signed_get_at(addr: &str, target: &str, extra: &[(&str, &str)]) -> S
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scoped_get_selection_distinguishes_validation_from_snapshot_failures() {
+    const HOST: &str = "contract-get-selection";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, "contract-bucket");
+    put_test_object(&frontend, "contract-bucket", "key", b"payload");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST, move |event| {
+        tx.send(event).unwrap();
+    });
+    let (addr, _server) = start_test_server(frontend).await;
+    const MODE: &str = "x-amz-checksum-mode";
+    let mismatch = ("if-match", "\"different\"");
+    for (query, headers, status, identity, code) in [
+        ("partNumber=10001", &[][..], 400, "GetSelection(PartNumber)", "InvalidArgument"),
+        ("partNumber=bad", &[("range", "invalid")], 400, "GetSelection(RangeWithPart)", "InvalidRequest"),
+        ("response-content-type=%E2%82%AC", &[], 400, "GetSelection(OverrideEncoding)", "InvalidArgument"),
+        ("", &[mismatch, (MODE, "DISABLED")], 400, "GetSelection(InvalidChecksumMode)", "InvalidRequest"),
+        ("", &[mismatch, (MODE, "ENABLED"), (MODE, "second")], 400, "GetSelection(DuplicateChecksumMode)", "InvalidArgument"),
+        ("partNumber=10000", &[], 416, "GetInvalidPartNumber", "InvalidPartNumber"),
+        ("", &[("range", "bytes=-0")], 416, "GetInvalidRange", "InvalidRange"),
+    ] {
+        let path = format!("/contract-bucket/key?{query}&response-content-type=text/plain");
+        let request = contract_signed_get_at(&addr, &path, headers);
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+        assert_eq!(response.status, status, "{}", response.body);
+        response.assert_xml_headers(HOST, None);
+        assert_eq!(response.headers["transfer-encoding"], "chunked");
+        assert!(!response.headers.contains_key("content-length"));
+        assert!(response.body.contains(&format!("<Code>{code}</Code>")));
+        let observed = rx.try_recv().unwrap();
+        assert_eq!(observed.identity, identity);
+        assert_eq!(observed.stage, if status == 400 { "Validation" } else { "Execution" });
+        assert_eq!(observed.source_code, code);
+        assert_eq!(observed.channel, "OrdinaryXml");
+        assert!(!observed.evaluation_matches);
+    }
+    // Read the octets directly. A UTF-8 response reader would hide the
+    // distinction between the Latin-1 header and an invalid UTF-8 sequence.
+    for (query, headers) in [("", &[][..]), ("partNumber=1&", &[]), ("", &[("range", "bytes=1-2")])] {
+        let path = format!("/contract-bucket/key?{query}response-content-type=a%C3%A9%0D%0Ab");
+        let request = contract_signed_get_at(&addr, &path, headers);
+        let wire = send_raw_http_request_until_transport_end(&addr, &request, b"");
+        let expected = b"\r\ncontent-type: a\xe9  b\r\n";
+        assert!(wire.windows(expected.len()).any(|window| window.eq_ignore_ascii_case(expected)), "{wire:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scoped_get_version_validation_precedes_execution_and_preserves_explicit_null() {
     const HOST: &str = "contract-get-version";
     let tmp = test_util::tempdir();
@@ -331,6 +381,11 @@ async fn scoped_get_rejects_unrelated_operation_and_wrong_stage_sources() {
     observer.use_production_policy();
     let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
     for error in [
+        // Untyped sources cannot substitute for a selected GET rejection or
+        // for evidence from the authorized part/range snapshot.
+        ServerError::InvalidPartNumber { part_number: 2, parts_count: 1 },
+        ServerError::InvalidRange { range_requested: "bytes=99-".into(), total_size: 5 },
+        ServerError::GetSelection(server_core::error::GetSelectionError::PartNumber),
         // Write metadata errors must never escape a GET contract.
         ServerError::InvalidRedirectLocation {
             reason: "private redirect".into(),

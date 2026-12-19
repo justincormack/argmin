@@ -5,22 +5,77 @@ use super::*;
 use crate::http::router::BufferedObject;
 use crate::http::*;
 
+use crate::coordinator::{GetConditionHeaders, GetReadFailure, UnsatisfiedPart, UnsatisfiedRange};
 use server_core::conditional::ReadCondition;
 
-/// Parse GET inputs once. Delay any version rejection until the preceding
-/// authentication, admission and encryption checks have succeeded.
-struct ReadParameters {
-    version: Option<VersionId>,
+mod selection;
+pub(in crate::http::contracts) use selection::Overrides;
+pub(in crate::http) use selection::{
+    ChecksumModeError, GetChecksumMode, Rejection as GetSelectionRejection,
+};
+use selection::{RequestedOverrides, Selection};
+
+/// Parse the selection once. Only a syntactically valid read can supply
+/// a conditional subject. Report errors in S3 order after authentication.
+struct ParsedRead {
+    version: Result<Option<VersionId>, request::InvalidVersionId>,
     condition: ReadCondition,
+    headers: GetConditionHeaders,
+    selection: Result<Selection, GetSelectionRejection>,
+    overrides: Result<RequestedOverrides, GetSelectionRejection>,
+    checksum_mode: Result<GetChecksumMode, ChecksumModeError>,
+}
+
+impl ParsedRead {
+    fn parse(req: &S3Request) -> Self {
+        let condition = read_condition_from_headers(req);
+        // Ignored date values still change validation and discovery order.
+        let headers = if !condition.is_empty()
+            || req.header("if-modified-since").is_some()
+            || req.header("if-unmodified-since").is_some()
+        {
+            GetConditionHeaders::Present
+        } else {
+            GetConditionHeaders::Absent
+        };
+        Self {
+            condition,
+            headers,
+            version: parse_version_id(req),
+            selection: Selection::parse(req),
+            overrides: RequestedOverrides::parse(req),
+            checksum_mode: GetChecksumMode::parse(req),
+        }
+    }
+
+    fn predicate(&self, bucket: &BucketName, key: &str) -> Option<ConditionalRequest> {
+        if self.condition.is_empty()
+            || self.selection.is_err()
+            || self.overrides.is_err()
+            || self.checksum_mode.is_err()
+        {
+            return None;
+        }
+        let version = *self.version.as_ref().ok()?;
+        Some(ConditionalRequest::Read {
+            execution: ConditionalExecution::new(),
+            bucket: bucket.to_string(),
+            key: key.to_owned(),
+            version,
+            condition: self.condition.clone(),
+        })
+    }
 }
 
 enum Selected<'a> {
     Put(BufferedPutRequest<'a>),
-    Get {
-        routed: &'a BufferedObject<'a>,
-        contract: Arc<Contract>,
-        read: Result<ReadParameters, request::InvalidVersionId>,
-    },
+    Get(SelectedGet<'a>),
+}
+
+struct SelectedGet<'a> {
+    routed: &'a BufferedObject<'a>,
+    contract: Arc<Contract>,
+    read: ParsedRead,
 }
 
 impl<'a> Selected<'a> {
@@ -30,25 +85,14 @@ impl<'a> Selected<'a> {
             ObjectMethod::Get(routed) => {
                 let (request, bucket, key) = routed.parts();
                 let req = request.request();
-                let condition = read_condition_from_headers(req);
-                let conditional = !condition.is_empty();
-                let read =
-                    parse_version_id(req).map(|version| ReadParameters { version, condition });
-                let predicate = match &read {
-                    Ok(read) if conditional => Some(ConditionalRequest::Read {
-                        execution: ConditionalExecution::new(),
-                        bucket: bucket.to_string(),
-                        key: key.to_owned(),
-                        version: read.version,
-                        condition: read.condition.clone(),
-                    }),
-                    Ok(_) | Err(_) => None,
-                };
-                Self::Get {
+                let read = ParsedRead::parse(req);
+                let conditional = !read.condition.is_empty();
+                let predicate = read.predicate(bucket, key);
+                Self::Get(SelectedGet {
                     routed,
                     contract: Contract::object(request, Profile::Get { conditional }, predicate),
                     read,
-                }
+                })
             }
         }
     }
@@ -56,7 +100,7 @@ impl<'a> Selected<'a> {
     fn contract(&self) -> &Arc<Contract> {
         match self {
             Self::Put(selected) => selected.contract(),
-            Self::Get { contract, .. } => contract,
+            Self::Get(get) => &get.contract,
         }
     }
 
@@ -73,24 +117,45 @@ impl<'a> Selected<'a> {
                 }
                 Err(failure) => failure.render(),
             },
-            Self::Get {
-                routed,
-                contract,
-                read,
-            } => match validate_get(routed, auth, read) {
-                Ok(input) => finish(
-                    get(frontend, routed, auth, admission, &contract, input),
-                    contract,
-                ),
-                Err(GetRejection::Typed(error)) => {
-                    mapped::get_validation_failed(GetValidationFailure { contract, error })
-                }
-                Err(GetRejection::Shared(error)) => contract
-                    .authority(Stage::Validation)
-                    .failure(error)
-                    .render(),
-            },
+            Self::Get(selected) => selected.dispatch(frontend, auth, admission),
         }
+    }
+}
+
+impl SelectedGet<'_> {
+    fn dispatch(
+        self,
+        frontend: &HttpFrontend,
+        auth: &AuthContext,
+        admission: &storage::StorageClusterRouteAdmission,
+    ) -> DispatchedResponse {
+        let Self {
+            routed,
+            contract,
+            read,
+        } = self;
+        let req = routed.parts().0.request();
+        let headers = read.headers;
+        let input = match read.validate(req, auth.mode) {
+            Ok(input) => input,
+            Err(error) => {
+                if let Err(denial) =
+                    error.check_disclosure(frontend, auth, admission, routed, headers)
+                {
+                    return contract
+                        .authority(Stage::Admission)
+                        .failure(denial)
+                        .render();
+                }
+                return mapped::get_validation_failed(GetValidationFailure { contract, error });
+            }
+        };
+        ValidatedGet {
+            routed,
+            contract,
+            input,
+        }
+        .execute(frontend, auth, admission)
     }
 }
 
@@ -98,6 +163,44 @@ pub(super) enum GetValidationError {
     Encryption(ManagedEncryptionReadHeader),
     Customer(encryption::CustomerError),
     VersionId(request::InvalidVersionId),
+    Selection(GetSelectionRejection),
+}
+
+impl GetValidationError {
+    // Successful reads check the expected owner on their authorized snapshot.
+    // Rejected requests never open one. Invalid versions also require listing
+    // permission before their rejection may be disclosed.
+    fn check_disclosure(
+        &self,
+        frontend: &HttpFrontend,
+        auth: &AuthContext,
+        admission: &storage::StorageClusterRouteAdmission,
+        routed: &BufferedObject<'_>,
+        headers: GetConditionHeaders,
+    ) -> Result<(), ServerError> {
+        let (request, bucket, _) = routed.parts();
+        let req = request.request();
+        let expected = expected_bucket_owner(req);
+        match self {
+            Self::Selection(GetSelectionRejection::ExpectedOwner(_)) => Ok(()),
+            Self::VersionId(_) => {
+                let requester = frontend.requester_from_auth(auth, req)?;
+                frontend
+                    .coordinator
+                    .authorize_invalid_get_version_on_admitted_route(
+                        admission,
+                        &BucketRequest::new(bucket.clone(), requester, expected),
+                        headers,
+                    )
+            }
+            Self::Selection(_) | Self::Customer(_) | Self::Encryption(_) => match expected {
+                Some(owner) => frontend
+                    .coordinator
+                    .check_get_rejection_owner_on_admitted_route(admission, bucket, owner),
+                None => Ok(()),
+            },
+        }
+    }
 }
 
 /// Only the selected GET branch can bind a validation result to its request.
@@ -151,7 +254,7 @@ pub(in crate::http) fn handle(
         Err(error) => {
             let failure = match &selected {
                 Selected::Put(put) => put.authentication_failure(error),
-                Selected::Get { .. } => contract.authority(Stage::Authentication).failure(error),
+                Selected::Get(_) => contract.authority(Stage::Authentication).failure(error),
             };
             let mut response = failure.render();
             if let Some(origin) = req.header("origin") {
@@ -194,168 +297,200 @@ pub(in crate::http) fn handle(
     response
 }
 
-fn finish(
-    result: Result<S3Response, DispatchFailure>,
-    contract: Arc<Contract>,
-) -> DispatchedResponse {
-    match result {
-        Ok(response) => DispatchedResponse::success(response, contract),
-        Err(DispatchFailure::Validation(error)) => contract
-            .authority(Stage::Validation)
-            .failure(error)
-            .render(),
-        Err(DispatchFailure::Execution(ServerError::GetEncryption(error))) => {
-            mapped::get_encryption_failed(GetEncryptionFailure { contract, error })
-        }
-        Err(DispatchFailure::Execution(error)) => {
-            contract.authority(Stage::Execution).failure(error).render()
-        }
-    }
+pub(super) enum GetExecutionError {
+    Encryption(server_core::error::GetEncryptionError),
+    Part(UnsatisfiedPart),
+    Range(UnsatisfiedRange),
 }
 
-pub(super) struct GetEncryptionFailure {
+pub(super) struct GetExecutionFailure {
     contract: Arc<Contract>,
-    error: server_core::error::GetEncryptionError,
+    error: GetExecutionError,
 }
 
-impl GetEncryptionFailure {
-    pub(super) fn into_parts(self) -> (Arc<Contract>, server_core::error::GetEncryptionError) {
+impl GetExecutionFailure {
+    pub(super) fn into_parts(self) -> (Arc<Contract>, GetExecutionError) {
         (self.contract, self.error)
     }
 }
 
-struct ValidatedGet {
-    read: ReadParameters,
+struct GetInput {
+    version: Option<VersionId>,
+    condition: ReadCondition,
+    selection: Selection,
+    overrides: Overrides,
+    checksum_mode: GetChecksumMode,
     sse_customer: Option<SseCustomerRequest>,
 }
 
-enum GetRejection {
-    Typed(GetValidationError),
-    Shared(ServerError),
-}
-
-fn validate_get(
-    routed: &BufferedObject<'_>,
-    auth: &AuthContext,
-    read: Result<ReadParameters, request::InvalidVersionId>,
-) -> Result<ValidatedGet, GetRejection> {
-    let (request, ..) = routed.parts();
-    let req = request.request();
-    reject_managed_read_headers(req)
-        .map_err(|error| GetRejection::Typed(GetValidationError::Encryption(error)))?;
-    reject_anonymous_response_overrides(req, auth).map_err(GetRejection::Shared)?;
-    let sse_customer = encryption::customer(req)
-        .map_err(|error| GetRejection::Typed(GetValidationError::Customer(error)))?;
-    let read = read.map_err(|error| GetRejection::Typed(GetValidationError::VersionId(error)))?;
-    Ok(ValidatedGet { read, sse_customer })
-}
-
-fn get(
-    frontend: &HttpFrontend,
-    routed: &BufferedObject<'_>,
-    auth: &AuthContext,
-    admission: &storage::StorageClusterRouteAdmission,
-    contract: &Contract,
-    input: ValidatedGet,
-) -> Result<S3Response, DispatchFailure> {
-    let (request, bucket, key) = routed.parts();
-    let req = request.request();
-    let ValidatedGet {
-        read: ReadParameters {
-            version: version_id,
-            condition,
-        },
-        sse_customer,
-    } = input;
-    let requester = frontend.requester_from_auth(auth, req)?;
-    let mut object = object_version_request(
-        bucket,
-        key,
-        version_id,
-        requester,
-        expected_bucket_owner(req),
-    )?;
-    object.object = object
-        .object
-        .with_conditional_execution(contract.conditional_execution());
-    let mut response = if let Some(part) = req.query_param_lossy("partNumber") {
-        if req.header("range").is_some() {
-            return Err(ServerError::InvalidRequest {
-                reason: "Cannot specify both Range header and partNumber query parameter"
-                    .to_string(),
-            }
-            .into());
+impl ParsedRead {
+    fn validate(self, req: &S3Request, mode: AuthMode) -> Result<GetInput, GetValidationError> {
+        if let Some(owner) = expected_bucket_owner(req).filter(|value| {
+            value.len() != s3_types::AWS_ACCOUNT_ID_LEN
+                || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }) {
+            return Err(GetSelectionRejection::ExpectedOwner(owner.to_owned()).into());
         }
-        let part_number = request::parse_part_number(part.as_ref())?;
-        #[cfg(feature = "deep-tracing")]
-        let _ = observability::event_in_context(
-            contract.trace(),
-            TRACE_TARGET,
-            "get_object_part_request",
-            Some(format_args!(
-                "bucket={bucket:?} key={key:?} version_id={version_id:?} part_number={part_number}"
-            )),
-        );
-        let result = frontend
-            .coordinator
-            .get_object_part_on_admitted_route(
-                admission,
-                &crate::coordinator::GetObjectPartRequest {
-                    object,
-                    part_number,
-                    cond: &condition,
-                    sse_customer: sse_customer.as_ref(),
-                },
-            )
-            .map_err(DispatchFailure::Execution)?;
-        S3Response::get_object_part(result)
-    } else if let Some(range) = req.header("range").and_then(|raw| {
-        let parsed = crate::range::ByteRange::parse(raw).ok();
-        #[cfg(feature = "deep-tracing")]
-        let _ = match &parsed {
-            Some(range) => observability::event_in_context(
-                contract.trace(), TRACE_TARGET, "get_object_range_request",
-                Some(format_args!(
-                    "bucket={bucket:?} key={key:?} version_id={version_id:?} raw_range={raw:?} parsed_range={range}"
-                )),
-            ),
-            None => observability::event_in_context(
-                contract.trace(), TRACE_TARGET, "get_object_range_ignored",
-                Some(format_args!(
-                    "bucket={bucket:?} key={key:?} version_id={version_id:?} raw_range={raw:?} reason=invalid_header"
-                )),
-            ),
+        reject_managed_read_headers(req).map_err(GetValidationError::Encryption)?;
+        let sse_customer = encryption::customer(req).map_err(GetValidationError::Customer)?;
+        let version = self.version.map_err(GetValidationError::VersionId);
+        let overrides = || self.overrides?.authorize(mode);
+        // A conditional header moves version validation ahead of both part
+        // selection and checksum mode, even for an ignored date.
+        let (selection, overrides, checksum_mode, version) = match self.headers {
+            GetConditionHeaders::Present => {
+                let overrides = overrides()?;
+                let version = version?;
+                (self.selection?, overrides, self.checksum_mode?, version)
+            }
+            GetConditionHeaders::Absent => {
+                (self.selection?, overrides()?, self.checksum_mode?, version?)
+            }
         };
-        parsed
-    }) {
-        let result = frontend
-            .coordinator
-            .get_object_range_on_admitted_route(
-                admission,
-                &crate::coordinator::GetObjectRangeRequest {
-                    object,
-                    range,
-                    cond: &condition,
-                    sse_customer: sse_customer.as_ref(),
-                },
-            )
-            .map_err(DispatchFailure::Execution)?;
-        // Preserve the existing range path's override behavior.
-        return Ok(S3Response::get_object_range(result));
-    } else {
-        let result = frontend
-            .coordinator
-            .get_object_on_admitted_route(
-                admission,
-                &crate::coordinator::GetObjectRequest {
-                    object,
-                    cond: &condition,
-                    sse_customer: sse_customer.as_ref(),
-                },
-            )
-            .map_err(DispatchFailure::Execution)?;
-        S3Response::get_object(result, req.header("x-amz-checksum-mode"))
-    };
-    apply_response_overrides(&mut response, req);
-    Ok(response)
+        Ok(GetInput {
+            version,
+            condition: self.condition,
+            selection,
+            overrides,
+            checksum_mode,
+            sse_customer,
+        })
+    }
+}
+
+struct ValidatedGet<'a> {
+    routed: &'a BufferedObject<'a>,
+    contract: Arc<Contract>,
+    input: GetInput,
+}
+
+impl ValidatedGet<'_> {
+    fn execute(
+        self,
+        frontend: &HttpFrontend,
+        auth: &AuthContext,
+        admission: &storage::StorageClusterRouteAdmission,
+    ) -> DispatchedResponse {
+        let Self {
+            routed,
+            contract,
+            input,
+        } = self;
+        let (request, bucket, key) = routed.parts();
+        let req = request.request();
+        let GetInput {
+            version,
+            condition,
+            selection,
+            overrides,
+            checksum_mode,
+            sse_customer,
+        } = input;
+        let object = frontend
+            .requester_from_auth(auth, req)
+            .and_then(|requester| {
+                object_version_request(bucket, key, version, requester, expected_bucket_owner(req))
+            });
+        let mut object = match object {
+            Ok(object) => object,
+            Err(error) => {
+                return contract
+                    .authority(Stage::Validation)
+                    .failure(error)
+                    .render()
+            }
+        };
+        object.object = object
+            .object
+            .with_conditional_execution(contract.conditional_execution());
+        let cond = &condition;
+        let sse_customer = sse_customer.as_ref();
+        let result = match selection {
+            Selection::Full => {
+                #[cfg(feature = "deep-tracing")]
+                if req.header("range").is_some() {
+                    let _ = observability::event_in_context(
+                        contract.trace(), TRACE_TARGET, "get_object_range_ignored",
+                        Some(format_args!("bucket={bucket:?} key={key:?} version_id={version:?} reason=invalid_header")),
+                    );
+                }
+                frontend
+                    .coordinator
+                    .get_object_on_admitted_route(
+                        admission,
+                        &crate::coordinator::GetObjectRequest {
+                            object,
+                            cond,
+                            sse_customer,
+                        },
+                    )
+                    .map(|result| S3Response::get_object(result, checksum_mode))
+            }
+            Selection::Part(part) => {
+                let part_number = part.get();
+                #[cfg(feature = "deep-tracing")]
+                let _ = observability::event_in_context(
+                    contract.trace(), TRACE_TARGET, "get_object_part_request",
+                    Some(format_args!("bucket={bucket:?} key={key:?} version_id={version:?} part_number={part_number}")),
+                );
+                match frontend.coordinator.get_object_part_on_admitted_route(
+                    admission,
+                    &crate::coordinator::GetObjectPartRequest {
+                        object,
+                        part_number,
+                        cond,
+                        sse_customer,
+                    },
+                ) {
+                    Ok(result) => Ok(S3Response::get_object_part(result, checksum_mode)),
+                    Err(GetReadFailure::Shared(error)) => Err(error),
+                    Err(GetReadFailure::Unsatisfied(part)) => {
+                        return mapped::get_execution_failed(GetExecutionFailure {
+                            contract,
+                            error: GetExecutionError::Part(part),
+                        })
+                    }
+                }
+            }
+            Selection::Range(range) => {
+                #[cfg(feature = "deep-tracing")]
+                let _ = observability::event_in_context(
+                    contract.trace(),
+                    TRACE_TARGET,
+                    "get_object_range_request",
+                    Some(format_args!(
+                        "bucket={bucket:?} key={key:?} version_id={version:?} parsed_range={range}"
+                    )),
+                );
+                match frontend.coordinator.get_object_range_on_admitted_route(
+                    admission,
+                    &crate::coordinator::GetObjectRangeRequest {
+                        object,
+                        range,
+                        cond,
+                        sse_customer,
+                    },
+                ) {
+                    Ok(result) => Ok(S3Response::get_object_range(result, checksum_mode)),
+                    Err(GetReadFailure::Shared(error)) => Err(error),
+                    Err(GetReadFailure::Unsatisfied(range)) => {
+                        return mapped::get_execution_failed(GetExecutionFailure {
+                            contract,
+                            error: GetExecutionError::Range(range),
+                        })
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(response) => DispatchedResponse::get_success(response, contract, overrides),
+            Err(ServerError::GetEncryption(error)) => {
+                mapped::get_execution_failed(GetExecutionFailure {
+                    contract,
+                    error: GetExecutionError::Encryption(error),
+                })
+            }
+            Err(error) => contract.authority(Stage::Execution).failure(error).render(),
+        }
+    }
 }

@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
+use super::contracts::GetChecksumMode;
 use crate::coordinator::{
     BucketSummary, CompleteMultipartUploadResult, CopyObjectResult, DeleteObjectResult,
     DeleteObjectsResult, GetBucketAclResult, GetObjectAclResult, GetObjectPartResult,
-    GetObjectRangeResult, GetObjectResult, HeadObjectPartResult, HeadObjectResult,
-    LifecycleAbortHeaders, LifecycleExpirationHeader, ListObjectVersionsResult, ListObjectsResult,
-    ListPartsResult, PutObjectResult, ReadHandle, UploadPartCopyResult,
+    GetObjectRangeResult, GetObjectResult, GetSelectionChecksum, HeadObjectPartResult,
+    HeadObjectResult, LifecycleAbortHeaders, LifecycleExpirationHeader, ListObjectVersionsResult,
+    ListObjectsResult, ListPartsResult, PutObjectResult, ReadHandle, UploadPartCopyResult,
 };
 use crate::error::{ManagedEncryptionReadHeader, ServerError};
 use auth::canonical::uri_encode;
@@ -348,6 +349,7 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
                 .to_string()
         }
         ServerError::InvalidStorageClass => err.to_string(),
+        ServerError::GetSelection(error) => error.to_string(),
         ServerError::PutTags(error) => error.to_string(),
         ServerError::InvalidTaggingHeader { .. } => server_core::error::PutTagError::InvalidHeader.to_string(),
         ServerError::DeleteObjectsKeyTooLong { .. } => "Your key is too long".to_string(),
@@ -861,6 +863,46 @@ impl S3Response {
         Self::new(400).chunked_xml_body(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message>{fields}<RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
         )).with_error_diagnostic(source)
+    }
+
+    pub(super) fn get_selection_error(
+        rejection: super::contracts::GetSelectionRejection,
+        ids: &WireResponseIds,
+    ) -> (ServerError, Self) {
+        use super::contracts::{ChecksumModeError, GetSelectionRejection as E};
+        let source = ServerError::GetSelection(rejection.kind());
+        let (request, host) = (ids.request_id(), ids.host_id());
+        let message = client_error_message(&source);
+        let argument = |parameter, value: &str| {
+            xml::query_argument_error_xml(&message, parameter, value, request, host)
+        };
+        let body = match rejection {
+            E::PartNumber(value) => argument("partNumber", &value),
+            E::OverrideEncoding { parameter, value } => argument(parameter, &value),
+            E::ChecksumMode(ChecksumModeError::Duplicate(value)) => xml::text_argument_error_xml(
+                &message,
+                "x-amz-checksum-mode",
+                Some(&value),
+                request,
+                host,
+                true,
+            ),
+            E::RangeWithPart
+            | E::AnonymousOverride
+            | E::ChecksumMode(ChecksumModeError::Invalid) => {
+                xml::error_xml_with_host_id(source.s3_error_code(), &message, request, host)
+            }
+            E::ExpectedOwner(value) => xml::error_xml_with_host_id(
+                source.s3_error_code(),
+                &format!("{message} [{value}]"),
+                request,
+                host,
+            ),
+        };
+        let response = Self::new(source.http_status())
+            .chunked_xml_body(body)
+            .with_error_diagnostic(&source);
+        (source, response)
     }
 
     pub(super) fn put_acl_error(rejection: &super::contracts::AclRejection) -> Self {
@@ -2147,6 +2189,32 @@ impl S3Response {
         self
     }
 
+    fn apply_get_checksum(
+        self,
+        mode: GetChecksumMode,
+        checksum: GetSelectionChecksum,
+        metadata: &SystemMetadata,
+    ) -> Self {
+        if mode == GetChecksumMode::Omitted {
+            return self;
+        }
+        match checksum {
+            GetSelectionChecksum::Object => self.apply_checksum_mode_headers(metadata),
+            GetSelectionChecksum::Part(part) => self.apply_part_checksum(&part, metadata),
+            GetSelectionChecksum::Unavailable => self,
+        }
+    }
+
+    fn apply_part_checksum(mut self, part: &RawChecksum, metadata: &SystemMetadata) -> Self {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(part.bytes());
+        self = self.header(part.algorithm().header_name(), &b64);
+        if let Some(checksum_type) = metadata.checksum_type() {
+            self = self.header("x-amz-checksum-type", checksum_type.as_str());
+        }
+        self
+    }
+
     fn apply_lifecycle_expiration_header(
         self,
         expiration: Option<&LifecycleExpirationHeader>,
@@ -2268,9 +2336,9 @@ impl S3Response {
     }
 
     /// Build a response for a successful `GetObject`.
-    /// If `checksum_mode` is `Some("ENABLED")`, include stored checksum headers.
+    /// Include stored checksum headers when requested.
     #[must_use]
-    pub fn get_object(result: GetObjectResult, checksum_mode: Option<&str>) -> Self {
+    pub(super) fn get_object(result: GetObjectResult, checksum_mode: GetChecksumMode) -> Self {
         let mut resp = Self::new(200)
             .header("ETag", &result.etag)
             .header("Last-Modified", &format_http_date(result.last_modified))
@@ -2285,15 +2353,15 @@ impl S3Response {
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
-        // Checksum headers (only when ChecksumMode=ENABLED)
-        if checksum_mode.is_some_and(|m| m.eq_ignore_ascii_case("ENABLED")) {
-            resp = resp.apply_checksum_mode_headers(&result.system_metadata);
-        }
-
-        resp.apply_lifecycle_expiration_header(result.lifecycle_expiration.as_ref())
-            .apply_managed_encryption_headers(result.managed_encryption)
-            .apply_sse_customer_headers(result.sse_customer.as_ref())
-            .streaming_body(result.body, result.size)
+        resp.apply_get_checksum(
+            checksum_mode,
+            GetSelectionChecksum::Object,
+            &result.system_metadata,
+        )
+        .apply_lifecycle_expiration_header(result.lifecycle_expiration.as_ref())
+        .apply_managed_encryption_headers(result.managed_encryption)
+        .apply_sse_customer_headers(result.sse_customer.as_ref())
+        .streaming_body(result.body, result.size)
     }
 
     #[cfg(test)]
@@ -2369,35 +2437,35 @@ impl S3Response {
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
-        // Part-level requests report the part checksum, and the checksum
-        // type only alongside it: AWS omits x-amz-checksum-type on
-        // partNumber responses when the parts carry no checksums, even if
-        // the object has a stored default full-object checksum.
-        if let Some(ref cksum) = result.checksum {
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(cksum.bytes());
-            resp = resp.header(cksum.algorithm().header_name(), &b64);
-            if let Some(checksum_type) = result.system_metadata.checksum_type() {
-                resp = resp.header("x-amz-checksum-type", checksum_type.as_str());
-            }
+        if let Some(ref checksum) = result.checksum {
+            resp = resp.apply_part_checksum(checksum, &result.system_metadata);
         }
 
         resp.apply_lifecycle_expiration_header(result.lifecycle_expiration.as_ref())
             .apply_managed_encryption_headers(result.managed_encryption)
     }
 
-    /// Build a response for a successful range `GetObject` (206 Partial Content).
+    /// Only a nonempty byte span is partial content.
     #[must_use]
-    pub fn get_object_range(result: GetObjectRangeResult) -> Self {
-        let content_range = format!(
-            "bytes {}-{}/{}",
-            result.range_start, result.range_end, result.size
-        );
-        let mut resp = Self::new(206)
+    pub(super) fn get_object_range(
+        result: GetObjectRangeResult,
+        checksum_mode: GetChecksumMode,
+    ) -> Self {
+        use crate::range::ResolvedRange;
+        let (resp, length) = match result.range {
+            ResolvedRange::EmptyObject => (Self::new(200), 0),
+            ResolvedRange::Bytes { start, end } => {
+                let content_range = format!("bytes {start}-{end}/{}", result.size);
+                (
+                    Self::new(206).header("Content-Range", &content_range),
+                    end - start + 1,
+                )
+            }
+        };
+        let mut resp = resp
             .header("ETag", &result.etag)
             .header("Last-Modified", &format_http_date(result.last_modified))
-            .header("Accept-Ranges", "bytes")
-            .header("Content-Range", &content_range);
+            .header("Accept-Ranges", "bytes");
         if result.bucket_versioning != BucketVersioningState::Disabled {
             let vid = format_version_id(result.version_id);
             resp = resp.header("x-amz-version-id", &vid);
@@ -2408,19 +2476,22 @@ impl S3Response {
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
-        resp.apply_lifecycle_expiration_header(result.lifecycle_expiration.as_ref())
+        resp.apply_get_checksum(checksum_mode, result.checksum, &result.system_metadata)
+            .apply_lifecycle_expiration_header(result.lifecycle_expiration.as_ref())
             .apply_managed_encryption_headers(result.managed_encryption)
             .apply_sse_customer_headers(result.sse_customer.as_ref())
-            .streaming_body(result.body, result.range_end - result.range_start + 1)
+            .streaming_body(result.body, length)
     }
 
-    /// Build a response for a part-level `GetObject` (206 Partial Content).
-    /// When the part has a stored checksum it is emitted without requiring
-    /// `ChecksumMode=ENABLED`, with `x-amz-checksum-type` alongside it;
-    /// checksum-less parts get neither header.
+    /// A zero-byte part has no byte range, including a final empty part
+    /// of a nonempty object. Keep its multipart count and selected checksum.
     #[must_use]
-    pub fn get_object_part(result: GetObjectPartResult) -> Self {
-        let mut resp = Self::new(206)
+    pub(super) fn get_object_part(
+        result: GetObjectPartResult,
+        checksum_mode: GetChecksumMode,
+    ) -> Self {
+        let status = if result.part_size == 0 { 200 } else { 206 };
+        let mut resp = Self::new(status)
             .header("ETag", &result.etag)
             .header("Last-Modified", &format_http_date(result.last_modified))
             .header("Accept-Ranges", "bytes");
@@ -2446,20 +2517,8 @@ impl S3Response {
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
-        // Part-level requests report the part checksum, and the checksum
-        // type (e.g. COMPOSITE, FULL_OBJECT) only alongside it: AWS omits
-        // x-amz-checksum-type on partNumber responses when the parts carry
-        // no checksums, even if the object has a stored default checksum.
-        if let Some(ref cksum) = result.checksum {
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(cksum.bytes());
-            resp = resp.header(cksum.algorithm().header_name(), &b64);
-            if let Some(checksum_type) = result.system_metadata.checksum_type() {
-                resp = resp.header("x-amz-checksum-type", checksum_type.as_str());
-            }
-        }
-
-        resp.apply_lifecycle_expiration_header(result.lifecycle_expiration.as_ref())
+        resp.apply_get_checksum(checksum_mode, result.checksum, &result.system_metadata)
+            .apply_lifecycle_expiration_header(result.lifecycle_expiration.as_ref())
             .apply_managed_encryption_headers(result.managed_encryption)
             .apply_sse_customer_headers(result.sse_customer.as_ref())
             .streaming_body(result.body, result.part_size)
@@ -3950,7 +4009,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(find_header(&resp, "x-amz-version-id"), Some("null"));
     }
 
@@ -3964,8 +4023,8 @@ mod tests {
             etag: "\"abc123\"".to_string(),
             size: 1,
             last_modified: 0,
-            range_start: 0,
-            range_end: 0,
+            checksum: crate::coordinator::GetSelectionChecksum::Object,
+            range: crate::range::ResolvedRange::Bytes { start: 0, end: 0 },
             version_id: VersionId::Null,
             bucket_versioning: BucketVersioningState::Suspended,
             tag_count: None,
@@ -3973,7 +4032,7 @@ mod tests {
             sse_customer: None,
             lifecycle_expiration: None,
         };
-        let range_response = S3Response::get_object_range(range);
+        let range_response = S3Response::get_object_range(range, GetChecksumMode::Omitted);
         assert_eq!(
             find_header(&range_response, "x-amz-version-id"),
             Some("null")
@@ -3994,12 +4053,12 @@ mod tests {
             version_id: VersionId::Null,
             bucket_versioning: BucketVersioningState::Suspended,
             tag_count: None,
-            checksum: None,
+            checksum: crate::coordinator::GetSelectionChecksum::Object,
             managed_encryption: None,
             sse_customer: None,
             lifecycle_expiration: None,
         };
-        let part_response = S3Response::get_object_part(part);
+        let part_response = S3Response::get_object_part(part, GetChecksumMode::Omitted);
         assert_eq!(
             find_header(&part_response, "x-amz-version-id"),
             Some("null")
@@ -4073,7 +4132,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(resp.status_code, 200);
         assert_eq!(find_header(&resp, "Content-Type"), Some("text/plain"));
         assert_eq!(resp.into_test_body_bytes().unwrap(), b"hello");
@@ -4096,7 +4155,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(
             find_header(&resp, "Content-Type"),
             Some("binary/octet-stream")
@@ -4121,7 +4180,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(find_header(&resp, "x-amz-meta-author"), Some("alice"));
     }
 
@@ -4149,7 +4208,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(find_header(&resp, "Content-Type"), Some("text/html"));
         assert_eq!(find_header(&resp, "Content-Encoding"), Some("gzip"));
         assert_eq!(find_header(&resp, "Cache-Control"), Some("max-age=3600"));
@@ -4184,7 +4243,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(
             find_header(&resp, "x-amz-website-redirect-location"),
             Some("/docs/get.html")
@@ -4211,7 +4270,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, Some("ENABLED"));
+        let resp = S3Response::get_object(result, GetChecksumMode::Enabled);
         assert_eq!(find_header(&resp, "x-amz-checksum-crc32"), Some("AAAAAA=="));
         assert_eq!(
             find_header(&resp, "x-amz-checksum-type"),
@@ -4239,7 +4298,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(find_header(&resp, "x-amz-checksum-crc32"), None);
         assert_eq!(find_header(&resp, "x-amz-checksum-type"), None);
     }
@@ -4267,7 +4326,7 @@ mod tests {
             managed_encryption: None,
             lifecycle_expiration: None,
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(
             find_header(&resp, "x-amz-object-lock-mode"),
             Some("GOVERNANCE")
@@ -4302,7 +4361,7 @@ mod tests {
                 rule_id: None,
             }),
         };
-        let resp = S3Response::get_object(result, None);
+        let resp = S3Response::get_object(result, GetChecksumMode::Omitted);
         assert_eq!(
             find_header(&resp, "x-amz-expiration"),
             Some("expiry-date=\"Mon, 15 Jan 2024 12:30:45 GMT\"")

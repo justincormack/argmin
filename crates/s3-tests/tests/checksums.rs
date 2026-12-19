@@ -818,6 +818,50 @@ fn test_put_object_without_checksum_headers_defaults_crc64nvme() {
     });
 }
 
+async fn put_unconfigured_multipart(bucket: &str, key: &str, parts: &[&[u8]]) -> String {
+    let create_url = s3_tests::object_url(CTX.endpoint(), bucket, key, Some("uploads"));
+    let create = send_signed_request_retrying_operation_contention(|| {
+        send_signed_request("POST", &create_url, &[], std::iter::empty::<(&str, &str)>())
+    })
+    .await;
+    assert_eq!(create.status, 200, "create response: {create:?}");
+    assert_eq!(
+        response_header(&create.headers, "x-amz-checksum-algorithm"),
+        None
+    );
+    assert_eq!(
+        response_header(&create.headers, "x-amz-checksum-type"),
+        None
+    );
+    let upload_id = xml_text(&create.body, "UploadId").expect("UploadId in response");
+
+    let mut complete_body = String::from("<CompleteMultipartUpload>");
+    for (index, body) in parts.iter().enumerate() {
+        let number = index as u32 + 1;
+        let part_url = raw_upload_part_url(bucket, key, upload_id, number);
+        let part = send_signed_request_retrying_operation_contention(|| {
+            send_signed_request("PUT", &part_url, body, std::iter::empty::<(&str, &str)>())
+        })
+        .await;
+        assert_eq!(part.status, 200, "upload part response: {part:?}");
+        let etag = response_header(&part.headers, "etag").expect("UploadPart ETag");
+        complete_body.push_str(&format!(
+            "<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
+        ));
+    }
+    complete_body.push_str("</CompleteMultipartUpload>");
+    let complete_url = multipart_complete_url(bucket, key, upload_id);
+    let (status, response_body) =
+        send_signed_complete_multipart_post_retrying_operation_contention(
+            &complete_url,
+            complete_body.as_bytes(),
+            &[],
+        )
+        .await;
+    assert_eq!(status, 200, "complete response body: {response_body}");
+    response_body
+}
+
 #[test]
 fn test_complete_multipart_without_checksum_headers_defaults_crc64nvme() {
     s3_tests::run(async {
@@ -825,43 +869,8 @@ fn test_complete_multipart_without_checksum_headers_defaults_crc64nvme() {
         let key = "mpu-without-checksum-headers-defaults-crc64nvme";
         let body = b"multipart default crc64nvme oracle";
 
-        let create_url = s3_tests::object_url(CTX.endpoint(), &bucket, key, Some("uploads"));
-        let create = send_signed_request_retrying_operation_contention(|| {
-            send_signed_request("POST", &create_url, &[], std::iter::empty::<(&str, &str)>())
-        })
-        .await;
-        assert_eq!(create.status, 200, "create response: {create:?}");
-        assert_eq!(
-            response_header(&create.headers, "x-amz-checksum-algorithm"),
-            None
-        );
-        assert_eq!(
-            response_header(&create.headers, "x-amz-checksum-type"),
-            None
-        );
-        let upload_id = xml_text(&create.body, "UploadId").expect("UploadId in response");
-
-        let part_url = raw_upload_part_url(&bucket, key, upload_id, 1);
-        let part = send_signed_request_retrying_operation_contention(|| {
-            send_signed_request("PUT", &part_url, body, std::iter::empty::<(&str, &str)>())
-        })
-        .await;
-        assert_eq!(part.status, 200, "upload part response: {part:?}");
-        let etag = response_header(&part.headers, "etag").expect("UploadPart ETag");
-
-        let complete_url = multipart_complete_url(&bucket, key, upload_id);
-        let complete_body = format!(
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-        );
         let expected = checksum_base64(LocalChecksumAlgorithm::Crc64nvme, body);
-        let (status, response_body) =
-            send_signed_complete_multipart_post_retrying_operation_contention(
-                &complete_url,
-                complete_body.as_bytes(),
-                &[],
-            )
-            .await;
-        assert_eq!(status, 200, "complete response body: {response_body}");
+        let response_body = put_unconfigured_multipart(&bucket, key, &[body]).await;
         assert!(
             response_body.contains(&format!(
                 "<ChecksumCRC64NVME>{expected}</ChecksumCRC64NVME>"
@@ -3888,6 +3897,244 @@ fn test_multipart_use_cksum_helper_sha1() {
     });
 }
 
+async fn put_crc32_multipart(bucket: &str, key: &str, parts_data: &[Vec<u8>]) -> Vec<String> {
+    let client = CTX.client();
+    // Create multipart upload with CRC32
+    let create = client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .checksum_algorithm(ChecksumAlgorithm::Crc32)
+        .send_retrying_operation_aborted("create part-checksum multipart upload")
+        .await
+        .unwrap();
+    let upload_id = create.upload_id().unwrap();
+
+    // Upload parts with CRC32 checksums
+    let mut completed_parts = Vec::new();
+    let mut expected_checksums = Vec::new();
+    for (i, data) in parts_data.iter().enumerate() {
+        let part_number = (i + 1) as i32;
+        let crc = checksum_crc32(data);
+        let resp = upload_part_retrying_operation_contention(|| {
+            client
+                .upload_part()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .part_number(part_number)
+                .body(ByteStream::from(data.clone()))
+                .checksum_algorithm(ChecksumAlgorithm::Crc32)
+                .checksum_crc32(&crc)
+        })
+        .await;
+        let returned_crc = resp.checksum_crc32().unwrap().to_string();
+        assert_eq!(returned_crc, crc);
+        expected_checksums.push(crc.clone());
+        completed_parts.push(
+            CompletedPart::builder()
+                .e_tag(resp.e_tag().unwrap())
+                .part_number(part_number)
+                .checksum_crc32(&crc)
+                .build(),
+        );
+    }
+
+    // Complete
+    client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(completed_parts))
+                .build(),
+        )
+        .send_retrying_operation_aborted("complete part-checksum multipart upload")
+        .await
+        .unwrap();
+
+    expected_checksums
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GetSelection<'a> {
+    Part(u32),
+    Range(&'a str),
+}
+
+fn raw_selection_get(
+    bucket: &str,
+    key: &str,
+    selection: GetSelection<'_>,
+    enabled: bool,
+) -> s3_tests::RawResponse {
+    // The SDK can add checksum mode even when the caller does not specify it.
+    let mut headers = Vec::new();
+    if enabled {
+        headers.push(("x-amz-checksum-mode", "ENABLED"));
+    }
+    let query = match selection {
+        GetSelection::Part(number) => Some(format!("partNumber={number}")),
+        GetSelection::Range(range) => {
+            headers.push(("range", range));
+            None
+        }
+    };
+    let url = s3_tests::object_url(CTX.endpoint(), bucket, key, query.as_deref());
+    send_signed_request("GET", &url, b"", headers)
+}
+
+#[test]
+fn test_get_object_selection_checksums_and_empty_parts() {
+    use GetSelection::{Part, Range};
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let small = b"xyz".to_vec();
+        let single = checksum_crc32(&small);
+        let put = raw_object_with(
+            "PUT",
+            &bucket,
+            "single",
+            &small,
+            &[("x-amz-checksum-crc32", &single)],
+        );
+        assert_eq!(put.status, 200, "{put:?}");
+        let one = put_crc32_multipart(&bucket, "one", std::slice::from_ref(&small)).await;
+        let two = put_crc32_multipart(&bucket, "two", &[vec![b'x'; PART_SIZE], small]).await;
+        let empty = put_crc32_multipart(&bucket, "empty", &[Vec::new()]).await;
+        let tail = put_crc32_multipart(&bucket, "tail", &[vec![b'x'; PART_SIZE], Vec::new()]).await;
+        let whole = composite_checksum_base64(LocalChecksumAlgorithm::Crc32, &two);
+        let whole_tail = composite_checksum_base64(LocalChecksumAlgorithm::Crc32, &tail);
+        let mut responses = Vec::new();
+        // All ranges use inclusive endpoints. A complete one-part range
+        // selects a different digest from an ordinary composite GET.
+        for (key, selection, length, checksum, count) in [
+            ("single", Part(1), 3, Some(&single), None),
+            ("single", Range("bytes=0-"), 3, Some(&single), None),
+            ("single", Range("bytes=-1"), 1, None, None),
+            ("one", Range("bytes=-99"), 3, Some(&one[0]), None),
+            ("one", Part(1), 3, Some(&one[0]), Some("1")),
+            ("two", Range("bytes=0-"), PART_SIZE + 3, Some(&whole), None),
+            (
+                "two",
+                Range("bytes=0-5242879"),
+                PART_SIZE,
+                Some(&two[0]),
+                None,
+            ),
+            ("two", Range("bytes=5242880-"), 3, Some(&two[1]), None),
+            ("two", Range("bytes=-2"), 2, None, None),
+            ("two", Range("bytes=5242879-5242880"), 2, None, None),
+            ("two", Part(2), 3, Some(&two[1]), Some("2")),
+            ("empty", Range("bytes=-1"), 0, Some(&empty[0]), None),
+            ("empty", Part(1), 0, Some(&empty[0]), Some("1")),
+            (
+                "tail",
+                Range("bytes=0-"),
+                PART_SIZE,
+                Some(&whole_tail),
+                None,
+            ),
+            ("tail", Part(2), 0, Some(&tail[1]), Some("2")),
+        ] {
+            for enabled in [false, true] {
+                let response = raw_selection_get(&bucket, key, selection, enabled);
+                let expected = if enabled { checksum } else { None };
+                responses.push((
+                    key,
+                    format!("{key} {selection:?} enabled={enabled}"),
+                    length,
+                    expected,
+                    count,
+                    response.status,
+                    response.body.len(),
+                    response.headers,
+                ));
+            }
+        }
+        cleanup(&bucket, &["single", "one", "two", "empty", "tail"]).await;
+
+        for (key, case, length, expected, count, status, body_len, headers) in responses {
+            assert_eq!(status, if length == 0 { 200 } else { 206 }, "{case}");
+            assert_eq!(body_len, length, "{case}");
+            let header = |name| response_header(&headers, name);
+            assert_eq!(
+                header("content-length").unwrap().parse::<usize>().unwrap(),
+                length,
+                "{case}"
+            );
+            assert_eq!(header("content-range").is_some(), length != 0, "{case}");
+            assert_eq!(header("x-amz-mp-parts-count"), count, "{case}");
+            assert_eq!(
+                header("x-amz-checksum-crc32"),
+                expected.map(String::as_str),
+                "{case}"
+            );
+            let kind = if key == "single" {
+                "FULL_OBJECT"
+            } else {
+                "COMPOSITE"
+            };
+            assert_eq!(
+                header("x-amz-checksum-type"),
+                expected.map(|_| kind),
+                "{case}"
+            );
+            assert_eq!(
+                headers
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("x-amz-checksum-"))
+                    .count(),
+                if expected.is_some() { 2 } else { 0 },
+                "{case}"
+            );
+        }
+    });
+}
+
+#[test]
+fn test_get_object_selection_default_checksum_only_covers_whole_object() {
+    use GetSelection::{Part, Range};
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let small = b"xyz";
+        let expected = checksum_base64(LocalChecksumAlgorithm::Crc64nvme, small);
+        put_unconfigured_multipart(&bucket, "one", &[small]).await;
+        put_unconfigured_multipart(&bucket, "two", &[&vec![b'x'; PART_SIZE], small]).await;
+        let cases = [
+            ("one", Part(1), Some(expected.as_str())),
+            ("one", Range("bytes=0-"), Some(expected.as_str())),
+            ("two", Part(2), None),
+            ("two", Range("bytes=5242880-"), None),
+        ]
+        .map(|(key, selection, checksum)| {
+            (
+                key,
+                selection,
+                checksum,
+                raw_selection_get(&bucket, key, selection, true),
+            )
+        });
+        cleanup(&bucket, &["one", "two"]).await;
+        for (key, selection, checksum, response) in cases {
+            assert_eq!(response.status, 206, "{key} {selection:?}");
+            assert_eq!(response.body.as_bytes(), small);
+            assert_eq!(
+                response_header(&response.headers, "x-amz-checksum-crc64nvme"),
+                checksum,
+                "{key} {selection:?}"
+            );
+            assert_eq!(
+                response_header(&response.headers, "x-amz-checksum-type"),
+                checksum.map(|_| "FULL_OBJECT"),
+                "{key} {selection:?}"
+            );
+        }
+    });
+}
+
 // ── test_get_object_part_with_checksum ────────────────────────────────
 // Multipart CRC32 upload, then GET each part individually and verify
 // data + per-part checksum header.
@@ -3899,69 +4146,15 @@ fn test_get_object_part_with_checksum() {
         let bucket = setup_bucket().await;
         let key = "partnum-cksum";
 
-        // Create multipart upload with CRC32
-        let create = client
-            .create_multipart_upload()
-            .bucket(&bucket)
-            .key(key)
-            .checksum_algorithm(ChecksumAlgorithm::Crc32)
-            .send_retrying_operation_aborted("create part-checksum multipart upload")
-            .await
-            .unwrap();
-        let upload_id = create.upload_id().unwrap();
-
         let parts_data: Vec<Vec<u8>> = vec![
             vec![b'X'; PART_SIZE],
             vec![b'Y'; PART_SIZE],
             vec![b'Z'; 1024],
         ];
 
-        // Upload parts with CRC32 checksums
-        let mut completed_parts = Vec::new();
-        let mut expected_checksums = Vec::new();
-        for (i, data) in parts_data.iter().enumerate() {
-            let part_number = (i + 1) as i32;
-            let crc = checksum_crc32(data);
-            let resp = upload_part_retrying_operation_contention(|| {
-                client
-                    .upload_part()
-                    .bucket(&bucket)
-                    .key(key)
-                    .upload_id(upload_id)
-                    .part_number(part_number)
-                    .body(ByteStream::from(data.clone()))
-                    .checksum_algorithm(ChecksumAlgorithm::Crc32)
-                    .checksum_crc32(&crc)
-            })
-            .await;
-            let returned_crc = resp.checksum_crc32().unwrap().to_string();
-            assert_eq!(returned_crc, crc);
-            expected_checksums.push(crc.clone());
-            completed_parts.push(
-                CompletedPart::builder()
-                    .e_tag(resp.e_tag().unwrap())
-                    .part_number(part_number)
-                    .checksum_crc32(&crc)
-                    .build(),
-            );
-        }
-
-        // Complete
-        client
-            .complete_multipart_upload()
-            .bucket(&bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .set_parts(Some(completed_parts))
-                    .build(),
-            )
-            .send_retrying_operation_aborted("complete part-checksum multipart upload")
-            .await
-            .unwrap();
-
-        // GET each part and verify data + checksum (no ChecksumMode needed)
+        let expected_checksums = put_crc32_multipart(&bucket, key, &parts_data).await;
+        // Request the checksum explicitly. Raw requests below cover the
+        // absence of checksum mode independently of the SDK defaults.
         for (i, data) in parts_data.iter().enumerate() {
             let part_number = (i + 1) as i32;
             let resp = client
@@ -3969,6 +4162,7 @@ fn test_get_object_part_with_checksum() {
                 .bucket(&bucket)
                 .key(key)
                 .part_number(part_number)
+                .checksum_mode(ChecksumMode::Enabled)
                 .send()
                 .await
                 .unwrap();
@@ -3984,7 +4178,7 @@ fn test_get_object_part_with_checksum() {
             // Extract checksum before consuming body
             let got_crc = resp
                 .checksum_crc32()
-                .expect("expected per-part CRC32 checksum without ENABLED")
+                .expect("expected per-part CRC32 checksum with ENABLED")
                 .to_string();
 
             let parts_count = resp.parts_count();

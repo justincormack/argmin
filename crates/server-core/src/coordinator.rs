@@ -41,6 +41,7 @@ pub use self::infra::BackgroundWorkerMode;
 #[cfg(test)]
 use self::payload::encode_parity_scratch_len;
 use self::payload::PayloadBufferPool;
+pub use self::read::{GetConditionHeaders, GetReadFailure, UnsatisfiedPart, UnsatisfiedRange};
 use self::read_core::{
     segment_payloads_from_object_segments, ReadObjectContext, SegmentPayloadRecord,
 };

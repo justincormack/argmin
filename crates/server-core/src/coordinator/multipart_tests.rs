@@ -4750,8 +4750,10 @@ fn get_multipart_object_range_within_part() {
         })
         .unwrap();
     assert_eq!(range.body.read_all().unwrap(), vec![0xAA; 10]);
-    assert_eq!(range.range_start, 10);
-    assert_eq!(range.range_end, 19);
+    assert_eq!(
+        range.range,
+        crate::range::ResolvedRange::Bytes { start: 10, end: 19 }
+    );
 }
 
 #[test]

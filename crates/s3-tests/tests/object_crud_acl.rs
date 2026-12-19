@@ -1540,7 +1540,6 @@ fn test_put_acl_non_ascii_octets_are_not_whitespace() {
             ),
             ("x-amz-acl", "é".into(), "", "x-amz-acl", "Ã©".into()),
         ] {
-            // The raw HTTP test client rejects non-ASCII request headers.
             let result = client
                 .put_object()
                 .bucket(&bucket)

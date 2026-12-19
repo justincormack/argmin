@@ -243,7 +243,16 @@ pub struct GetObjectAttributesResult {
     pub sse_customer: Option<SseCustomerResponseHeaders>,
 }
 
-/// Result of a range GetObject operation (206 Partial Content).
+/// The checksum covering exactly the selected bytes in the authorized
+/// snapshot. Only Object may use the checksum stored in system metadata.
+#[derive(Debug)]
+pub enum GetSelectionChecksum {
+    Object,
+    Part(RawChecksum),
+    Unavailable,
+}
+
+/// Result of a satisfiable range GetObject operation.
 #[derive(Debug)]
 pub struct GetObjectRangeResult {
     pub body: ReadHandle,
@@ -253,8 +262,8 @@ pub struct GetObjectRangeResult {
     pub etag: String,
     pub size: u64,
     pub last_modified: u64,
-    pub range_start: u64,
-    pub range_end: u64,
+    pub range: crate::range::ResolvedRange,
+    pub checksum: GetSelectionChecksum,
     pub version_id: VersionId,
     pub bucket_versioning: BucketVersioningState,
     pub tag_count: Option<usize>,
@@ -280,8 +289,7 @@ pub struct GetObjectPartResult {
     pub version_id: VersionId,
     pub bucket_versioning: BucketVersioningState,
     pub tag_count: Option<usize>,
-    /// Per-part checksum (algorithm + raw bytes).
-    pub checksum: Option<RawChecksum>,
+    pub checksum: GetSelectionChecksum,
     pub managed_encryption: Option<ManagedEncryptionAlgorithm>,
     pub sse_customer: Option<SseCustomerResponseHeaders>,
     pub lifecycle_expiration: Option<LifecycleExpirationHeader>,

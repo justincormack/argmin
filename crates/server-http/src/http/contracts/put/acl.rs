@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::coordinator::{PutObjectAcl, PutObjectWriteAcl};
+use crate::http::request::latin1_header_text;
 use s3_types::{AclGrant, AclGrantee, AclGrants, AclPermission, CanonicalUserId};
-use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::http::contracts) enum Identity {
@@ -119,16 +119,6 @@ const GRANTS: [(&str, AclPermission); 5] = [
 
 const MAX_GRANTS: usize = 100;
 
-/// AWS interprets ACL header octets as Latin-1 for parsing and error
-/// documents. Leave the signed request headers untouched.
-fn acl_text(raw: &str) -> Cow<'_, str> {
-    if raw.is_ascii() {
-        Cow::Borrowed(raw)
-    } else {
-        Cow::Owned(raw.bytes().map(char::from).collect())
-    }
-}
-
 /// Parse a single grant at a time. Resolve the grantee before looking for
 /// a comma, since an invalid ID wins over a later separator error.
 fn next_grant(input: &str) -> Option<(&str, String, &str)> {
@@ -237,7 +227,7 @@ pub(super) fn select<'a>(
             other => parse_put_object_acl(other),
         };
         if let PutObjectAcl::Invalid(value) = acl {
-            return Err(Error::InvalidCanned(acl_text(value).into_owned()).reject(put));
+            return Err(Error::InvalidCanned(latin1_header_text(value).into_owned()).reject(put));
         }
         return Ok((acl.into(), PutObjectGrantHeaders::default()));
     }
@@ -250,12 +240,18 @@ pub(super) fn select<'a>(
     let mut grants = Vec::new();
     for (name, permission) in GRANTS {
         for raw in req.header_values(name) {
-            parse_field(name, &acl_text(raw), permission, &mut grants, |id| {
-                frontend
-                    .identity_provider
-                    .find_account_by_canonical_user_id(id)
-                    .map(|account| account.is_some())
-            })
+            parse_field(
+                name,
+                &latin1_header_text(raw),
+                permission,
+                &mut grants,
+                |id| {
+                    frontend
+                        .identity_provider
+                        .find_account_by_canonical_user_id(id)
+                        .map(|account| account.is_some())
+                },
+            )
             .map_err(|error| match error {
                 ParseError::Grant(error) => error.reject(put),
                 ParseError::Provider(error) => put
