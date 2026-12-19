@@ -464,6 +464,18 @@ fn shard_backfill_worker_executes_remote_storage_node_work() {
         source_cluster_epoch: source_route.cluster_epoch(),
         desired_cluster_epoch: desired_route.cluster_epoch(),
     };
+    // Simulate a previous primary's durable row on a disk that will be
+    // reached over RPC as a replica. The new primary can enqueue the same
+    // segment independently before the old queue is visited.
+    assert_ne!(desired_route.primary_node_id(), NodeId::new(2));
+    source_map
+        .node(NodeId::new(2))
+        .unwrap()
+        .test_node()
+        .get_pg(pg_id.get())
+        .unwrap()
+        .record_placed_segment_shard_backfill(&work_item, 0, None)
+        .unwrap();
     drop(source_cluster);
     drop(source_map);
 
@@ -536,11 +548,20 @@ fn shard_backfill_worker_executes_remote_storage_node_work() {
     desired_cluster
         .record_placed_segment_shard_backfill(&work_item, None)
         .unwrap();
-    crate::StorageShardBackfillSweeper::disabled(
+    let sweeper = crate::StorageShardBackfillSweeper::disabled(
         crate::StorageClusterRouteHandle::from_static_cluster(Arc::clone(&desired_cluster))
             .unwrap(),
-    )
-    .test_backfill_one_pending("remote-backfill-test");
+    );
+    let depth = || {
+        desired_cluster
+            .placed_segment_shard_backfill_backlog_depth()
+            .unwrap()
+    };
+    assert_eq!(depth(), 2);
+    sweeper.test_backfill_one_pending("remote-backfill-test");
+    assert_eq!(depth(), 1);
+    sweeper.test_backfill_one_pending("remote-backfill-test");
+    assert_eq!(depth(), 0);
 
     let rows = desired_cluster
         .list_placed_segment_shard_backfills(written_segment.data_pg_id)

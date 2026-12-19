@@ -3260,6 +3260,128 @@ fn placed_segment_payload_backfill_work_item_targets_current_pg_route() {
 }
 
 #[test]
+fn backfill_worker_drains_former_primary_after_second_replacement() {
+    for already_restored in [false, true] {
+        // First replacement removed node 1 and added node 6. Leave a failed
+        // backfill on primary 0, then bring 1 back on its original disk for 5.
+        let fixture = backfill_route_fixture(b"two-replacements");
+        let previous = &fixture.desired_cluster;
+        let work = crate::PlacedSegmentShardBackfillWorkItem {
+            request: fixture.req,
+            source_cluster_epoch: fixture.source_route.cluster_epoch(),
+            desired_cluster_epoch: fixture.desired_route.cluster_epoch(),
+        };
+        assert_eq!(fixture.desired_route.primary_node_id(), NodeId::new(0));
+        previous
+            .record_placed_segment_shard_backfill(&work, None)
+            .unwrap();
+        let acquire = |now| crate::PlacedSegmentShardBackfillClaimAcquireParams {
+            claim_id: format!("claim-{now}"),
+            owner_token: "backfill-worker".to_string(),
+            claimed_at: now,
+            lease_deadline: now + 100,
+            now,
+        };
+        let old = previous
+            .acquire_next_placed_segment_shard_backfill_claim(&acquire(10))
+            .unwrap()
+            .unwrap();
+        assert!(previous
+            .record_placed_segment_shard_backfill_claim_error(&old, "node 5 unavailable", 20)
+            .unwrap());
+
+        let epoch = ClusterEpoch::new(work.desired_cluster_epoch.get() + 1).unwrap();
+        let routes = previous.local_pg_routes().map(|route| {
+            crate::control_plane::PgRouteSnapshot::reconstructed(
+                epoch,
+                route.pg_id(),
+                NodeId::new(2),
+                [2, 0, 1, 3, 4, 6].map(NodeId::new).to_vec(),
+                PgState::Active,
+            )
+        });
+        let current = previous
+            .test_clone_with_pg_routes(
+                epoch,
+                routes,
+                [fixture.source_route.clone(), fixture.desired_route.clone()],
+            )
+            .unwrap();
+        assert!(current
+            .list_placed_segment_shard_backfills(work.request.data_pg_id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            current
+                .placed_segment_shard_backfill_backlog_depth()
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            current.complete_placed_segment_shard_backfill_claim(&old),
+            Err(StoreError::StalePayloadOperation { .. })
+        ));
+        assert!(current
+            .acquire_next_placed_segment_shard_backfill_claim(&acquire(19))
+            .unwrap()
+            .is_none());
+        let retry = current
+            .acquire_next_placed_segment_shard_backfill_claim(&acquire(21))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.record.work_item, work);
+        assert_eq!(retry.record.attempt_count, 2);
+        assert!(current
+            .record_placed_segment_shard_backfill_claim_error(&retry, "retry on former primary", 22)
+            .unwrap());
+        assert_eq!(
+            previous
+                .list_placed_segment_shard_backfills(work.request.data_pg_id)
+                .unwrap()[0]
+                .last_error
+                .as_deref(),
+            Some("retry on former primary")
+        );
+
+        let destination = current
+            .reconstructed_pg_route_at_epoch(PgId::new(work.request.data_pg_id), epoch)
+            .unwrap();
+        let healthy = || {
+            current
+                .placed_segment_payload_shard_backfill_plan(
+                    &fixture.source_route,
+                    &destination,
+                    work.request,
+                )
+                .unwrap()
+                .is_complete()
+        };
+        assert!(!healthy());
+        if already_restored {
+            current
+                .backfill_placed_segment_payload_shards_for_work_item(&work)
+                .unwrap();
+            assert!(healthy());
+        }
+        crate::StorageShardBackfillSweeper::disabled(
+            crate::StorageClusterRouteHandle::from_static_cluster(Arc::clone(&current)).unwrap(),
+        )
+        .test_backfill_one_pending("replacement-worker");
+        assert!(healthy());
+        assert_eq!(
+            current
+                .placed_segment_shard_backfill_backlog_depth()
+                .unwrap(),
+            0
+        );
+        assert!(previous
+            .list_placed_segment_shard_backfills(work.request.data_pg_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
 fn shard_backfill_worker_uses_refreshed_runtime_map_handle() {
     let tmp = test_util::tempdir();
     let initial = crate::StorageCluster::open_static_local_nodes(
@@ -3636,7 +3758,7 @@ fn durable_backfill_claim_cursor_rotates_past_retrying_pg() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(first.work_item.request.data_pg_id, 0);
+    assert_eq!(first.record.work_item.request.data_pg_id, 0);
     assert!(cluster
         .record_placed_segment_shard_backfill_claim_error(&first, "retry", 0)
         .unwrap());
@@ -3654,7 +3776,7 @@ fn durable_backfill_claim_cursor_rotates_past_retrying_pg() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(second.work_item.request.data_pg_id, 1);
+    assert_eq!(second.record.work_item.request.data_pg_id, 1);
 }
 
 #[test]

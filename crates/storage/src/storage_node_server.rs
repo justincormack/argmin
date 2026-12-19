@@ -7444,17 +7444,15 @@ impl StorageNodeConnectionHandler {
         }
     }
 
+    // Queue counts and claim operations also apply to former primaries still
+    // in the active acting set. validate_pg_route fences membership and epoch.
+    // Creating new work and changing shard acknowledgements remain primary-only.
     fn placed_segment_shard_backfill_count_response(
         &self,
         request: StorageRpcBucketPgRequest,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
         if let Err(error) =
             self.validate_pg_route(request.node_id, request.cluster_epoch, request.pg_id)
-        {
-            return encode_storage_rpc_error_response(&error);
-        }
-        if let Err(error) =
-            self.validate_primary_pg(request.pg_id, "placed segment shard backfill count")
         {
             return encode_storage_rpc_error_response(&error);
         }
@@ -7570,12 +7568,6 @@ impl StorageNodeConnectionHandler {
         ) {
             return encode_storage_rpc_error_response(&error);
         }
-        if let Err(error) = self.validate_primary_pg(
-            request.route.pg_id,
-            "placed segment shard backfill claim acquire",
-        ) {
-            return encode_storage_rpc_error_response(&error);
-        }
         let data_pg_id = self.validated_data_pg(request.route.pg_id);
         let local_client = LocalStorageNodeClient::new(self.config.node_id, Arc::clone(&self.node));
         let Some(lease_deadline) = request.lease_deadline else {
@@ -7619,12 +7611,6 @@ impl StorageNodeConnectionHandler {
             request.route.node_id,
             request.route.cluster_epoch,
             request.route.pg_id,
-        ) {
-            return encode_storage_rpc_error_response(&error);
-        }
-        if let Err(error) = self.validate_primary_pg(
-            request.route.pg_id,
-            "placed segment shard backfill claim complete",
         ) {
             return encode_storage_rpc_error_response(&error);
         }
@@ -7672,12 +7658,6 @@ impl StorageNodeConnectionHandler {
             request.route.node_id,
             request.route.cluster_epoch,
             request.route.pg_id,
-        ) {
-            return encode_storage_rpc_error_response(&error);
-        }
-        if let Err(error) = self.validate_primary_pg(
-            request.route.pg_id,
-            "placed segment shard backfill claim error",
         ) {
             return encode_storage_rpc_error_response(&error);
         }

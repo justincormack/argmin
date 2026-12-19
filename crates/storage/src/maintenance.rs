@@ -9,16 +9,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::cluster::{
-    DirectPutReservationSweepCursor, DurablePlacedSegmentShardRepairEnqueueSummary,
+    BackfillQueue, DirectPutReservationSweepCursor, DurablePlacedSegmentShardRepairEnqueueSummary,
     MetadataCommandCheckpointScanCursor, PlacedSegmentShardBackfillCandidateEnqueueSummary,
-    PlacedSegmentShardBackfillCandidateScanCursor, ShardScavengerAuditPass,
+    PlacedSegmentShardBackfillCandidateScanCursor, RoutedBackfillClaim, ShardScavengerAuditPass,
     StorageClusterRouteAdmissionDomain, StorageClusterRouteHandle, StreamSessionSweepSummary,
 };
 use crate::types::{
-    PlacedSegmentShardBackfillClaimAcquireParams, PlacedSegmentShardBackfillClaimRecord,
-    PlacedSegmentShardRepairClaimAcquireParams, PlacedSegmentShardRepairClaimRecord,
+    PlacedSegmentShardBackfillClaimAcquireParams, PlacedSegmentShardRepairClaimAcquireParams,
+    PlacedSegmentShardRepairClaimRecord,
 };
-use crate::{PgId, StorageNodeFailureClass, StoreError};
+use crate::{StorageNodeFailureClass, StoreError};
 
 mod reclaim;
 pub(crate) use reclaim::bucket_delete_finalize_admission_capacity;
@@ -686,7 +686,7 @@ impl StorageShardBackfillSweeper {
         let handle = std::thread::Builder::new()
             .name("argmin-shard-backfill".to_string())
             .spawn(move || {
-                let mut last_claimed_pg_id = None;
+                let mut last_queue = None;
                 while !stop.load(Ordering::SeqCst) {
                     admission.observe_pressure();
                     run_one_placed_segment_shard_backfill(
@@ -694,7 +694,7 @@ impl StorageShardBackfillSweeper {
                         &worker_identity,
                         &owner_token,
                         &admission,
-                        &mut last_claimed_pg_id,
+                        &mut last_queue,
                     );
 
                     let stop_guard = wake.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -781,7 +781,7 @@ fn run_one_placed_segment_shard_backfill(
     worker_identity: &str,
     owner_token: &str,
     admission: &Arc<StorageMaintenanceAdmission>,
-    last_claimed_pg_id: &mut Option<PgId>,
+    last_queue: &mut Option<BackfillQueue>,
 ) {
     let now_ms = crate::clock::current_time_millis();
     let claim_id = format!(
@@ -790,6 +790,10 @@ fn run_one_placed_segment_shard_backfill(
         SHARD_BACKFILL_CLAIM_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let queue_depth = shard_backfill_queue_depth(storage_cluster);
+    if queue_depth == Some(0) {
+        emit_shard_backfill_event(None, "durable_scan_no_claim", queue_depth, None);
+        return;
+    }
     let claim_acquire = PlacedSegmentShardBackfillClaimAcquireParams {
         claim_id,
         owner_token: owner_token.to_string(),
@@ -797,13 +801,12 @@ fn run_one_placed_segment_shard_backfill(
         lease_deadline: now_ms.saturating_add(SHARD_BACKFILL_CLAIM_LEASE_MILLIS),
         now: now_ms,
     };
-    let claim = match storage_cluster.acquire_next_placed_segment_shard_backfill_claim_with_cursor(
-        &claim_acquire,
-        last_claimed_pg_id,
-    ) {
+    let claim = match storage_cluster
+        .acquire_next_placed_segment_shard_backfill_claim_with_cursor(&claim_acquire, last_queue)
+    {
         Ok(Some(claim)) => {
             emit_shard_backfill_event(
-                Some(claim.work_item.request.data_pg_id),
+                Some(claim.record.work_item.request.data_pg_id),
                 "claim_started",
                 queue_depth,
                 None,
@@ -827,15 +830,15 @@ fn run_one_placed_segment_shard_backfill(
     };
 
     let permit = match shard_backfill_admission_class(
-        claim.remaining_tolerance,
-        claim.work_item.request.ec.m,
+        claim.record.remaining_tolerance,
+        claim.record.work_item.request.ec.m,
     ) {
         ShardBackfillAdmission::KnownDamageRepair => admission.try_known_damage_repair(),
         ShardBackfillAdmission::RoutineBackfill => admission.try_routine_backfill(),
     };
     let Some(_permit) = permit else {
         emit_shard_backfill_event(
-            Some(claim.work_item.request.data_pg_id),
+            Some(claim.record.work_item.request.data_pg_id),
             "admission_denied",
             shard_backfill_queue_depth(storage_cluster),
             None,
@@ -851,15 +854,17 @@ fn run_one_placed_segment_shard_backfill(
     };
 
     emit_shard_backfill_event(
-        Some(claim.work_item.request.data_pg_id),
+        Some(claim.record.work_item.request.data_pg_id),
         "started",
         None,
         None,
     );
-    match storage_cluster.backfill_placed_segment_payload_shards_for_work_item(&claim.work_item) {
+    match storage_cluster
+        .backfill_placed_segment_payload_shards_for_work_item(&claim.record.work_item)
+    {
         Ok(backfilled_acks) => {
             emit_shard_backfill_event(
-                Some(claim.work_item.request.data_pg_id),
+                Some(claim.record.work_item.request.data_pg_id),
                 if backfilled_acks.is_empty() {
                     "resolved_clean"
                 } else {
@@ -870,19 +875,19 @@ fn run_one_placed_segment_shard_backfill(
             );
             match storage_cluster.complete_placed_segment_shard_backfill_claim(&claim) {
                 Ok(true) => emit_shard_backfill_event(
-                    Some(claim.work_item.request.data_pg_id),
+                    Some(claim.record.work_item.request.data_pg_id),
                     "complete_succeeded",
                     shard_backfill_queue_depth(storage_cluster),
                     None,
                 ),
                 Ok(false) => emit_shard_backfill_event(
-                    Some(claim.work_item.request.data_pg_id),
+                    Some(claim.record.work_item.request.data_pg_id),
                     "complete_stale",
                     shard_backfill_queue_depth(storage_cluster),
                     None,
                 ),
                 Err(error) => record_shard_backfill_failure(
-                    Some(claim.work_item.request.data_pg_id),
+                    Some(claim.record.work_item.request.data_pg_id),
                     shard_backfill_completion_error_event(&error),
                     "shard_backfill_complete_error",
                     &error,
@@ -893,7 +898,7 @@ fn run_one_placed_segment_shard_backfill(
         Err(error) => {
             if shard_backfill_error_may_mean_source_is_obsolete(&error) {
                 match storage_cluster
-                    .placed_segment_shard_backfill_source_is_referenced(&claim.work_item)
+                    .placed_segment_shard_backfill_source_is_referenced(&claim.record.work_item)
                 {
                     Ok(false) => {
                         complete_obsolete_placed_segment_shard_backfill(storage_cluster, &claim);
@@ -914,7 +919,7 @@ fn run_one_placed_segment_shard_backfill(
             } else {
                 "failed"
             };
-            let pg_id = claim.work_item.request.data_pg_id;
+            let pg_id = claim.record.work_item.request.data_pg_id;
             observability::record_shard_backfill_error(Some(pg_id), event, error.diagnostic_kind());
             emit_shard_backfill_event(Some(pg_id), event, None, None);
             let _ = observability::event(
@@ -922,7 +927,8 @@ fn run_one_placed_segment_shard_backfill(
                 "shard_backfill_error",
                 Some(format_args!(
                     "pg_id={pg_id} source_epoch={} desired_epoch={} error={error}",
-                    claim.work_item.source_cluster_epoch, claim.work_item.desired_cluster_epoch,
+                    claim.record.work_item.source_cluster_epoch,
+                    claim.record.work_item.desired_cluster_epoch,
                 )),
             );
             record_shard_backfill_claim_error(
@@ -1015,23 +1021,23 @@ fn shard_backfill_record_error_event(error: &StoreError) -> &'static str {
 
 fn complete_obsolete_placed_segment_shard_backfill(
     storage_cluster: &crate::StorageCluster,
-    claim: &PlacedSegmentShardBackfillClaimRecord,
+    claim: &RoutedBackfillClaim,
 ) {
     match storage_cluster.complete_placed_segment_shard_backfill_claim(claim) {
         Ok(true) => emit_shard_backfill_event(
-            Some(claim.work_item.request.data_pg_id),
+            Some(claim.record.work_item.request.data_pg_id),
             "obsolete_source_complete_succeeded",
             shard_backfill_queue_depth(storage_cluster),
             None,
         ),
         Ok(false) => emit_shard_backfill_event(
-            Some(claim.work_item.request.data_pg_id),
+            Some(claim.record.work_item.request.data_pg_id),
             "obsolete_source_complete_stale",
             shard_backfill_queue_depth(storage_cluster),
             None,
         ),
         Err(error) => record_shard_backfill_failure(
-            Some(claim.work_item.request.data_pg_id),
+            Some(claim.record.work_item.request.data_pg_id),
             "obsolete_source_complete_failed",
             "shard_backfill_obsolete_source_complete_error",
             &error,
@@ -1042,7 +1048,7 @@ fn complete_obsolete_placed_segment_shard_backfill(
 
 fn record_shard_backfill_claim_error(
     storage_cluster: &crate::StorageCluster,
-    claim: &PlacedSegmentShardBackfillClaimRecord,
+    claim: &RoutedBackfillClaim,
     last_error: &str,
     next_attempt_after: u64,
     backfill_error: Option<&StoreError>,
@@ -1054,7 +1060,7 @@ fn record_shard_backfill_claim_error(
     ) {
         let event = shard_backfill_record_error_event(&record_error);
         record_shard_backfill_failure(
-            Some(claim.work_item.request.data_pg_id),
+            Some(claim.record.work_item.request.data_pg_id),
             event,
             "shard_backfill_record_error",
             &record_error,

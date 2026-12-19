@@ -12,6 +12,19 @@ fn live_shard_publication_cutoff(cutoff: u64) -> Option<u64> {
 const DIRECT_PUT_RESERVATION_SWEEP_PAGE_SIZE: u32 = 16;
 const DIRECT_PUT_RESERVATION_SWEEP_PG_LIMIT: usize = 8;
 
+// Enqueue uses the current primary, but the queue stays on that disk across
+// primary changes. Keep the issuing node with the claim through completion.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BackfillQueue {
+    pg_id: PgId,
+    node_id: NodeId,
+}
+
+pub(crate) struct RoutedBackfillClaim {
+    queue: BackfillQueue,
+    pub(crate) record: PlacedSegmentShardBackfillClaimRecord,
+}
+
 #[derive(Default)]
 pub(crate) struct DirectPutReservationSweepCursor {
     last_pg_id: Option<PgId>,
@@ -1835,19 +1848,46 @@ impl StorageCluster {
             .placed_segment_shard_backfill_exists(work_item)
     }
 
+    fn backfill_queues(&self) -> impl Iterator<Item = BackfillQueue> + '_ {
+        self.local_pg_routes()
+            .filter(|route| route.state() == PgState::Active)
+            .flat_map(|route| {
+                route
+                    .acting_set()
+                    .iter()
+                    .map(move |&node_id| BackfillQueue {
+                        pg_id: route.pg_id(),
+                        node_id,
+                    })
+            })
+    }
+
+    fn backfill_queue_route(
+        &self,
+        queue: BackfillQueue,
+    ) -> Result<Box<dyn ShardAckRoute + '_>, StoreError> {
+        let epoch = self.operation_epoch();
+        let pg = self.validated_data_pg(queue.pg_id)?;
+        let node = self
+            .local_map
+            .metadata_pg_acting_nodes(epoch, queue.pg_id)?
+            .into_iter()
+            .find(|node| node.node_id() == queue.node_id)
+            .ok_or(StoreError::NodeNotInActingSet {
+                node_id: queue.node_id.as_u32(),
+                pg_id: queue.pg_id.get(),
+                cluster_epoch: epoch,
+            })?;
+        node.shard_ack_client().open_shard_ack_route(epoch, pg)
+    }
+
     pub(crate) fn placed_segment_shard_backfill_backlog_depth(&self) -> Result<usize, StoreError> {
-        let mut depth = 0usize;
-        for route in self.local_pg_routes() {
-            if route.state() != PgState::Active {
-                continue;
-            }
-            let data_pg_id = self.validated_data_pg(route.pg_id())?;
-            depth = depth.saturating_add(
-                self.metadata_pg_primary_shard_ack_route(data_pg_id)?
+        self.backfill_queues().try_fold(0usize, |depth, queue| {
+            Ok(depth.saturating_add(
+                self.backfill_queue_route(queue)?
                     .count_placed_segment_shard_backfills()?,
-            );
-        }
-        Ok(depth)
+            ))
+        })
     }
 
     pub(crate) fn enqueue_placed_segment_shard_backfills_from_scavenger_references(
@@ -2250,13 +2290,19 @@ impl StorageCluster {
         Ok(false)
     }
 
-    pub(crate) fn acquire_placed_segment_shard_backfill_claim(
+    #[cfg(test)]
+    pub(crate) fn acquire_next_placed_segment_shard_backfill_claim(
         &self,
-        data_pg_id: u32,
         params: &PlacedSegmentShardBackfillClaimAcquireParams,
-    ) -> Result<Option<PlacedSegmentShardBackfillClaimRecord>, StoreError> {
-        let data_pg_id = self.validated_data_pg(PgId::new(data_pg_id))?;
-        let route = self.metadata_pg_primary_shard_ack_route(data_pg_id)?;
+    ) -> Result<Option<RoutedBackfillClaim>, StoreError> {
+        self.acquire_next_placed_segment_shard_backfill_claim_with_cursor(params, &mut None)
+    }
+
+    pub(crate) fn acquire_next_placed_segment_shard_backfill_claim_with_cursor(
+        &self,
+        params: &PlacedSegmentShardBackfillClaimAcquireParams,
+        last_queue: &mut Option<BackfillQueue>,
+    ) -> Result<Option<RoutedBackfillClaim>, StoreError> {
         let request = PlacedSegmentShardBackfillClaimAcquire {
             claim_id: params.claim_id.clone(),
             owner_token: params.owner_token.clone(),
@@ -2265,40 +2311,27 @@ impl StorageCluster {
             lease_deadline: params.lease_deadline,
             now: params.now,
         };
-        route.acquire_placed_segment_shard_backfill_claim(&request)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn acquire_next_placed_segment_shard_backfill_claim(
-        &self,
-        params: &PlacedSegmentShardBackfillClaimAcquireParams,
-    ) -> Result<Option<PlacedSegmentShardBackfillClaimRecord>, StoreError> {
-        self.acquire_next_placed_segment_shard_backfill_claim_with_cursor(params, &mut None)
-    }
-
-    pub(crate) fn acquire_next_placed_segment_shard_backfill_claim_with_cursor(
-        &self,
-        params: &PlacedSegmentShardBackfillClaimAcquireParams,
-        last_claimed_pg_id: &mut Option<PgId>,
-    ) -> Result<Option<PlacedSegmentShardBackfillClaimRecord>, StoreError> {
-        let mut routes: Vec<_> = self
-            .local_pg_routes()
-            .filter(|route| route.state() == PgState::Active)
-            .collect();
-        routes.sort_by_key(|route| route.pg_id());
-        let start = last_claimed_pg_id.map_or(0, |last_pg_id| {
-            routes.partition_point(|route| route.pg_id() <= last_pg_id)
-        });
-        for offset in 0..routes.len() {
-            let route = routes[(start + offset) % routes.len()];
-            if let Some(claim) =
-                self.acquire_placed_segment_shard_backfill_claim(route.pg_id().get(), params)?
+        let mut queues: Vec<_> = self.backfill_queues().collect();
+        queues.sort_unstable();
+        let start = last_queue.map_or(0, |last| queues.partition_point(|queue| *queue <= last));
+        let mut first_error = None;
+        for &queue in queues[start..].iter().chain(&queues[..start]) {
+            // A failed member must not starve the remaining queues during replacement.
+            match self
+                .backfill_queue_route(queue)
+                .and_then(|route| route.acquire_placed_segment_shard_backfill_claim(&request))
             {
-                *last_claimed_pg_id = Some(route.pg_id());
-                return Ok(Some(claim));
+                Ok(Some(record)) => {
+                    *last_queue = Some(queue);
+                    return Ok(Some(RoutedBackfillClaim { queue, record }));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(None)
+        first_error.map_or(Ok(None), Err)
     }
 
     fn merge_shard_scavenger_reference_page(
@@ -2344,38 +2377,40 @@ impl StorageCluster {
         Ok(())
     }
 
-    pub(crate) fn complete_placed_segment_shard_backfill_claim(
+    fn claimed_backfill_route(
         &self,
-        claim: &PlacedSegmentShardBackfillClaimRecord,
-    ) -> Result<bool, StoreError> {
-        let data_pg_id = self.validated_data_pg(PgId::new(claim.work_item.request.data_pg_id))?;
-        if claim.cluster_epoch != self.cluster_epoch() {
+        claim: &RoutedBackfillClaim,
+    ) -> Result<Box<dyn ShardAckRoute + '_>, StoreError> {
+        if claim.record.cluster_epoch != self.cluster_epoch() {
             return Err(StoreError::StalePayloadOperation {
-                pg_id: data_pg_id.get(),
-                operation_epoch: claim.cluster_epoch,
+                pg_id: claim.queue.pg_id.get(),
+                operation_epoch: claim.record.cluster_epoch,
                 current_epoch: self.cluster_epoch(),
             });
         }
-        self.metadata_pg_primary_shard_ack_route(data_pg_id)?
-            .complete_placed_segment_shard_backfill_claim(claim)
+        self.backfill_queue_route(claim.queue)
+    }
+
+    pub(crate) fn complete_placed_segment_shard_backfill_claim(
+        &self,
+        claim: &RoutedBackfillClaim,
+    ) -> Result<bool, StoreError> {
+        self.claimed_backfill_route(claim)?
+            .complete_placed_segment_shard_backfill_claim(&claim.record)
     }
 
     pub(crate) fn record_placed_segment_shard_backfill_claim_error(
         &self,
-        claim: &PlacedSegmentShardBackfillClaimRecord,
+        claim: &RoutedBackfillClaim,
         last_error: &str,
         next_attempt_after: u64,
     ) -> Result<bool, StoreError> {
-        let data_pg_id = self.validated_data_pg(PgId::new(claim.work_item.request.data_pg_id))?;
-        if claim.cluster_epoch != self.cluster_epoch() {
-            return Err(StoreError::StalePayloadOperation {
-                pg_id: data_pg_id.get(),
-                operation_epoch: claim.cluster_epoch,
-                current_epoch: self.cluster_epoch(),
-            });
-        }
-        self.metadata_pg_primary_shard_ack_route(data_pg_id)?
-            .record_placed_segment_shard_backfill_claim_error(claim, last_error, next_attempt_after)
+        self.claimed_backfill_route(claim)?
+            .record_placed_segment_shard_backfill_claim_error(
+                &claim.record,
+                last_error,
+                next_attempt_after,
+            )
     }
 
     #[cfg(test)]

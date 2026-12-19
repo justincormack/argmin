@@ -706,17 +706,26 @@ shard bytes and acknowledgements matched. Nevertheless, a durable PG 0
 120-second quiet observation and later validation. Its saved error names
 a failed connection to stopped node 1 at an earlier placement epoch.
 The claim persisted after the serving route excluded node 1, so autonomous
-convergence was unconfirmed. This is a separate observed gap from the
-historical-primary fallback above; its exact cause needs investigation.
+convergence was unconfirmed.
 
-Inspect the claim's source and destination epochs, owner and retry path
-across the second placement change. Determine whether the worker should
-replan onto current members, complete an obsolete claim, or create
-replacement work before changing production behavior. Add a regression
-that runs two replacements with the same returned disk and proves all
-durable backfill obligations drain without S3 reads or operator action.
-Keep the correctness trial's history and on-disk shard checks as the
-end-to-end acceptance gate.
+**Investigation and fix (2026-12-19).** The epoch 15 segment had a row
+on node 2, PG 0's primary at epochs 39 and 41. After 27 attempts the
+worker had released the lease for retry. At epoch 65 node 3 was primary
+and node 2 was still acting. The worker counted and claimed work only
+on node 3. The exact segment's three current files, acknowledgements
+and reconstructed CRC matched, leaving a completed obligation on node 2.
+
+New work still goes to the primary. The sweeper now counts and claims
+durable work across active acting members and sends errors and completion
+to the issuing disk under the current epoch and exact claim identity.
+The worker checks current placement and repairs missing shards before
+retiring a row. A change of epoch alone never discards work. Disks outside
+the acting set are ineligible until they rejoin that PG.
+
+`backfill_worker_drains_former_primary_after_second_replacement` covers
+both healthy and degraded destinations with a returned disk. The Unix RPC
+worker test also covers independent rows for the same segment on two
+nodes. The two-fault trial retains its history and on-disk checks.
 
 ### 3.4 Node Replacement Ceremony
 

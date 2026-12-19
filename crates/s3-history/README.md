@@ -408,17 +408,15 @@ outside the current acting set can remain on disk; they do not count as
 restored redundancy. Per-cycle and aggregate results are saved even when
 evidence is incomplete or convergence fails.
 
-The latest captured two-fault run had 28 successful S3 attempts and a legal
-history, with both faults exercised and all retained shard bytes placed.
-The live observer closed cycle 1 cleanly after 57.5 seconds.
-The second cycle failed the autonomous convergence gate after its
-120-second observation budget: a durable PG 0 backfill claim remained on
-node 2. Its saved error describes a connection failure to stopped node 1,
-which the second replacement had excluded from the acting set. See the
-[production recovery handoff](../../plans/multihost-followup-plan.md#repeated-spare-replacement-backfill-claim-2026-12-18).
-The regression script uses that capture, clears the claim only in memory
-to exercise a passing baseline, and checks that contradictory evidence
-fails the gate. It does not alter the saved failing result.
+An earlier trial left a durable PG 0 backfill row on node 2 after primary
+ownership returned to node 3. The [backfill worker change](../../plans/multihost-followup-plan.md#repeated-spare-replacement-backfill-claim-2026-12-18)
+lets the current worker drain both queues. On 2026-12-19 both replacements
+converged before validation reads in 60 and 72 seconds respectively. All
+28 S3 attempts succeeded and the history replayed as legal.
+
+The regression script accepts this clean capture and the earlier capture.
+It builds an in-memory baseline, injects a stranded row to test detection,
+and leaves the saved evidence and live gate unchanged.
 
 ## Transfer authority during storage recovery
 

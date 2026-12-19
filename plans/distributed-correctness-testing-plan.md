@@ -580,7 +580,7 @@ convergence even if the obligations clear before the next cycle.
 It retains per-cycle diagnostics when the aggregate verdict fails or evidence
 is incomplete.
 
-Three saved runs exercised both faults. In the latest, all 28 S3 attempts
+Three pre-fix runs exercised both faults. In the last of these, all 28 S3 attempts
 succeeded, the one history replayed as legal, and the returned node 0
 served as the second replacement. Both cycles had matching active shard
 files and acknowledgements. Native SQLite segment rows matched their saved
@@ -589,15 +589,22 @@ JSON identities in the live observer, and cycle 1 closed cleanly after
 120-second observation budget and subsequent validation, a durable PG 0
 backfill claim remained on node 2, with a saved connection error naming
 stopped node 1. The route had already excluded node 1. The gate reports
-`converged_before_reads=false` and `passed=false` for cycle 2. Treat the
-claim as an unresolved production recovery gap; the captured evidence does
-not establish why the worker kept it. The [production plan](multihost-followup-plan.md#repeated-spare-replacement-backfill-claim-2026-12-18)
-tracks investigation and a same-cluster regression. The in-memory gate
-regressions establish a passing baseline by clearing only the captured
-claim, then reject retained-shard or active-metadata loss, stale incarnation
-or lease evidence, authority or placement epoch contradictions, fresh writes
-with historical epochs, missing settling observations, incomplete request
-evidence, replica rollback and foreground traffic in the quiet interval.
+`converged_before_reads=false` and `passed=false` for cycle 2.
+The [production fix](multihost-followup-plan.md#repeated-spare-replacement-backfill-claim-2026-12-18)
+drains queues on former primaries that remain active replicas. During the
+2026-12-19 rerun, node 3 and node 2 both held retrying PG 0 rows for the
+same epoch 16 segment, targeting epochs 37 and 40 respectively. Both
+queues drained. PG 0 closed at epoch 66 on nodes 3, 0 and 2. The unmodified
+live gate passed both cycles before validation reads after 60.0 and 72.0
+seconds. All 28 requests returned HTTP 200 and replay was legal.
+
+The 23 offline gate tests pass on both captures. They inject a former
+primary's outstanding work and a retry snapshot explicitly so successful
+trials also exercise those failure checks. They reject retained-shard or
+active-metadata loss, stale incarnation or lease evidence, authority or
+placement epoch contradictions, fresh writes with historical epochs,
+missing settling observations, incomplete request evidence, replica
+rollback and foreground traffic in the quiet interval.
 Native SQLite rows match the saved JSON segment identities; an early polling
 gap followed by a long stable interval still confirms sustained convergence.
 

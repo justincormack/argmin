@@ -1002,10 +1002,13 @@ fn run_local_cluster_trace(ops: &[LocalClusterTraceOp]) -> TestCaseResult {
                     .ok_or_else(|| {
                         TestCaseError::fail("new durable backfill row should be claimable")
                     })?;
-                prop_assert_eq!(claim.work_item, work_item);
-                prop_assert_eq!(claim.remaining_tolerance, plan.source_remaining_tolerance());
-                prop_assert_eq!(claim.cluster_epoch, current_epoch);
-                prop_assert_eq!(claim.attempt_count, 1);
+                prop_assert_eq!(claim.record.work_item, work_item);
+                prop_assert_eq!(
+                    claim.record.remaining_tolerance,
+                    plan.source_remaining_tolerance()
+                );
+                prop_assert_eq!(claim.record.cluster_epoch, current_epoch);
+                prop_assert_eq!(claim.record.attempt_count, 1);
 
                 let busy_acquire = crate::PlacedSegmentShardBackfillClaimAcquireParams {
                     claim_id: format!("trace-backfill-claim-busy-{step}"),

@@ -21,7 +21,9 @@ class SpareCyclesGate(unittest.TestCase):
         self.missing = set()
         for phase in ("quiet_end", "after_reads", "after_writes"):
             sample = deepcopy(real_load(root / "cycle-2", phase))
-            sample["stores"]["0/2"]["work"] = {}
+            # Older captures include the former primary's stranded backfill.
+            # Preserve every other obligation when building the mutation baseline.
+            sample["stores"]["0/2"]["work"].pop("placed_segment_shard_backfills", None)
             self.overrides[("cycle-2", phase)] = sample
         self.processes = real_load(root / "cycle-2", "after_writes")["participants"]
         self.assertTrue(self.verdict()["passed"])
@@ -83,10 +85,8 @@ class SpareCyclesGate(unittest.TestCase):
                 sample["participants"]["frontend"]["pid"] += 1
         self.transition_overrides["cycle-2", "transitions.jsonl"] = transitions
         for phase in gate.PHASES:
-            sample = deepcopy(real_load(root / "cycle-2", phase))
+            sample = self.load(root / "cycle-2", phase)
             sample["participants"]["frontend"]["pid"] += 1
-            if phase in ("quiet_end", "after_reads", "after_writes"):
-                sample["stores"]["0/2"]["work"] = {}
             self.overrides["cycle-2", phase] = sample
         result = self.verdict()
         self.assertFalse(result["passed"])
@@ -96,9 +96,13 @@ class SpareCyclesGate(unittest.TestCase):
     def test_stopped_victim_cannot_revive_during_retry(self):
         transitions = [json.loads(line) for line in
                        real_read_text(root / "cycle-2/transitions.jsonl").splitlines()]
-        retry = next(sample for sample in transitions if "stores" in sample)
-        retry["participants"]["storage1"]["alive"] = True
+        # A clean run may settle on the first closing snapshot.
+        retry = self.load(root / "cycle-2", "quiet_end")
+        retry["at_ns"] = (transitions[-1]["at_ns"] + retry["at_ns"]) // 2
+        transitions.append(retry)
         self.transition_overrides["cycle-2", "transitions.jsonl"] = transitions
+        self.assertTrue(self.verdict()["passed"])
+        retry["participants"]["storage1"]["alive"] = True
         result = self.verdict()
         self.assertFalse(result["passed"])
         self.assertEqual(result["cycles"][1]["fault"], "unexercised")
@@ -109,11 +113,9 @@ class SpareCyclesGate(unittest.TestCase):
         readmitted["metrics"][name] += 1
         self.overrides["cycle-1", "readmitted"] = readmitted
         for phase in gate.PHASES:
-            sample = deepcopy(real_load(root / "cycle-2", phase))
+            sample = self.load(root / "cycle-2", phase)
             for point in ("metrics_start", "metrics"):
                 sample[point][name] += 1
-            if phase in ("quiet_end", "after_reads", "after_writes"):
-                sample["stores"]["0/2"]["work"] = {}
             self.overrides["cycle-2", phase] = sample
         result = self.verdict()
         self.assertFalse(result["passed"])
@@ -189,10 +191,8 @@ class SpareCyclesGate(unittest.TestCase):
         self.transition_overrides["cycle-2", "transitions.jsonl"] = transitions
         samples = [*transitions]
         for phase in gate.PHASES:
-            sample = deepcopy(real_load(root / "cycle-2", phase))
+            sample = self.load(root / "cycle-2", phase)
             self.overrides["cycle-2", phase] = sample
-            if phase in ("quiet_end", "after_reads", "after_writes"):
-                sample["stores"]["0/2"]["work"] = {}
             samples.append(sample)
         for sample in samples:
             for clock in sample["voters"].values():
@@ -241,16 +241,20 @@ class SpareCyclesGate(unittest.TestCase):
     def test_early_poll_gap_starts_new_settling_interval(self):
         samples = [json.loads(line) for line in
                    real_read_text(root / "cycle-2/transitions.jsonl").splitlines()]
-        route = real_load(root / "cycle-2", "quiet_end")["routes"]
-        matching = [index for index, sample in enumerate(samples) if sample["routes"] == route]
-        self.assertGreater(len(matching), 4)
+        # Preserve the complete settling interval even when the first
+        # successful observation was enough to close the trial.
+        closed = self.overrides["cycle-2", "quiet_end"]
+        start = len(samples) + 1 - self.verdict()["cycles"][1]["settling_observations"]
+        early = deepcopy(samples[start])
+        early["at_ns"] -= (gate.MAX_SETTLING_POLL_GAP_MS + 1) * 1_000_000
+        prefix = [s for s in samples[:start] if s["at_ns"] < early["at_ns"]]
         self.transition_overrides["cycle-2", "transitions.jsonl"] = [
-            sample for index, sample in enumerate(samples)
-            if index not in matching[1:3]]
+            *prefix, early, *samples[start:]]
         result = self.verdict()
         self.assertTrue(result["passed"])
         self.assertTrue(result["cycles"][1]["settled"])
-        self.assertGreater(result["cycles"][1]["settled_ms"], 2000)
+        self.assertEqual(result["cycles"][1]["settled_ms"],
+                         (closed["at_ns"] - samples[start]["at_ns"]) / 1e6)
 
     def test_placement_epoch_regression_after_activation_fails(self):
         sample = self.overrides["cycle-2", "after_reads"]
@@ -295,8 +299,9 @@ class SpareCyclesGate(unittest.TestCase):
         self.assertTrue(result["cycles"][0]["passed"])
         self.assertTrue(result["cycles"][1]["evidence_blockers"])
 
-    def test_saved_claim_is_a_recovery_gap(self):
-        self.overrides.pop(("cycle-2", "quiet_end"))
+    def test_former_primary_backfill_is_a_recovery_gap(self):
+        sample = self.overrides["cycle-2", "quiet_end"]
+        sample["stores"]["0/2"]["work"]["placed_segment_shard_backfills"] = [[0]]
         report = self.verdict()
         self.assertFalse(report["passed"])
         self.assertEqual(report["cycles"][1]["fault"], "exercised")
