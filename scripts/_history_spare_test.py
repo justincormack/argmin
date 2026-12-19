@@ -76,6 +76,39 @@ class SpareGate(unittest.TestCase):
     def verdict(self):
         return evaluate(self.snapshots, self.scenario, self.run, self.events, self.processes, 0, self.samples)
 
+    def test_replacement_uses_segment_epoch_and_active_shards(self):
+        original = self.snapshots["before"]
+        closed = self.snapshots["quiet_end"]
+        key = self.keys["affected"]
+        route = closed["routes"]["0"]
+        self.assertGreater(int(route["epoch"]), int(original["routes"]["0"]["epoch"]))
+        self.assertTrue(any(item["node"] == 0 for item in closed["shards"][key]))
+        self.assertTrue(spare.placed(original, closed["shards"][key], key, 0, route))
+
+        changed = deepcopy(closed["shards"][key])
+        active = next(item for item in changed if item["node"] == 3 and item["index"] == 2)
+        active["sha256"] = "00" * 32
+        self.assertFalse(spare.placed(original, changed, key, 0, route))
+
+        changed = deepcopy(closed["shards"][key])
+        active = next(item for item in changed if item["node"] == 3 and item["index"] == 2)
+        active["epoch"] = int(route["epoch"])
+        self.assertFalse(spare.placed(original, changed, key, 0, route))
+
+    def test_fresh_post_replacement_write_rejects_historical_epoch(self):
+        key = self.keys["affected_after"]
+        sample = self.snapshots["after_writes"]
+        for store in sample["stores"].values():
+            for row in store["segments"]:
+                if row[0] == key:
+                    row[4] = 1
+        for shard in sample["shards"][key]:
+            shard["epoch"] = 1
+        result = self.verdict()
+        self.assertFalse(result["passed"])
+        self.assertIn(f"{key} missing or changed shard on expected placement",
+                      result["blockers"]["after_writes"])
+
     def test_returned_node_requires_new_incarnation_and_lease(self):
         before = self.snapshots["before"]
         previous = deepcopy(self.snapshots["after_writes"])

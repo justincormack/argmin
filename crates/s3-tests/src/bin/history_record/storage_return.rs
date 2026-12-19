@@ -164,33 +164,36 @@ impl Trial {
                 .ok_or("could not place storage cycle key")?;
             Ok(selection.into_key_and_data_pg().0.as_str().to_owned())
         };
+        let spare = self.fault == Fault::Spare;
+        let (metadata, independent) = if spare { (3, 7) } else { (1, 2) };
         Ok(Self {
-            fault: Fault::Return,
-            mode: if cycle.is_multiple_of(2) {
+            fault: self.fault,
+            mode: if !spare && cycle.is_multiple_of(2) {
                 Mode::Traffic
             } else {
                 Mode::Quiet
             },
             bucket: self.bucket.clone(),
             bucket_pg: self.bucket_pg,
-            affected: key("affected", 1, 0)?,
-            control: key("control", 3, 2)?,
-            independent_write: key("independent", 3, 2)?,
-            affected_after: key("returned", 1, 0)?,
-            control_after: key("other", 3, 2)?,
+            affected: key("affected", metadata, 0)?,
+            control: key("control", 3, independent)?,
+            independent_write: key("independent", 3, independent)?,
+            affected_after: key("returned", metadata, 0)?,
+            control_after: key("other", 3, independent)?,
             retained,
         })
     }
 
     fn written_keys(&self) -> Vec<(String, u32)> {
+        let independent = if self.fault == Fault::Return { 2 } else { 7 };
         let mut keys = vec![
             (self.affected.clone(), 0),
-            (self.control.clone(), 2),
+            (self.control.clone(), independent),
             (self.affected_after.clone(), 0),
-            (self.control_after.clone(), 2),
+            (self.control_after.clone(), independent),
         ];
         if self.mode == Mode::Traffic {
-            keys.push((self.independent_write.clone(), 2));
+            keys.push((self.independent_write.clone(), independent));
         }
         keys
     }
@@ -328,9 +331,21 @@ impl Trial {
                 .ok_or("missing storage cycle cluster directory")?
                 .join(format!("cycle-{cycle}"));
             std::fs::create_dir(&cycle_dir)?;
+            let mut scenario = trial.scenario();
+            if self.fault == Fault::Spare {
+                let victim = cycle - 1;
+                scenario["cycle"] = json!(cycle);
+                scenario["victim"] = json!(victim);
+                scenario["boundary"] = json!(format!(
+                    "terminate storage {victim} between requests and hold it down; retain earlier stopped storage only after separate readmission"
+                ));
+                scenario["recovery"] = json!(
+                    "automatic replacement on all eight PGs, retained historical shards and no outstanding work before reads"
+                );
+            }
             serde_json::to_writer_pretty(
                 File::create_new(cycle_dir.join("scenario.json"))?,
-                &trial.scenario(),
+                &scenario,
             )?;
             let prefix = format!("cycle-{cycle}-");
             expected += (if trial.mode == Mode::Traffic { 15 } else { 10 }) + 2 * retained.len();
@@ -350,11 +365,21 @@ impl Trial {
         run["topology"] = self.scenario()["topology"].clone();
         run["phase_barriers"] = cuts;
         run["cycles"] = json!(count);
+        let name = if self.fault == Fault::Spare {
+            "storage-spare"
+        } else {
+            "storage-return"
+        };
         run["faults"] = json!((1..=count)
-            .map(|cycle| format!("storage-return-{cycle}"))
+            .map(|cycle| format!("{name}-{cycle}"))
             .collect::<Vec<_>>());
         run["recovery"] = json!("see supervisor result.json and cycle-N/result.json");
-        let passed = persist(ReportKind::StorageCycles, dir, history, &observations, run)?;
+        let report = if self.fault == Fault::Spare {
+            ReportKind::StorageSpareCycles
+        } else {
+            ReportKind::StorageCycles
+        };
+        let passed = persist(report, dir, history, &observations, run)?;
         if let Some(error) = failure {
             return Err(error);
         }

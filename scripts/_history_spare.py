@@ -248,21 +248,42 @@ def disks(root, trial):
     stores = {f"{pg}/{node}": read_db(root / f"storage-node-{node:04}/pg-{pg:04}", trial["bucket"])
               for pg in range(8) for node in range(4)}
     shards = {}
-    for key, *segment in stores["3/1"]["segments"]:
+    segments = {(key, *segment) for node in range(4)
+                for key, *segment in stores[f"3/{node}"]["segments"]}
+    for key, *segment in sorted(segments):
         shards.setdefault(key, []).extend(shard_evidence(root, 3, *segment, owners=range(4)))
     return stores, shards
 
 
-def placed(original, items, key, pg, current):
+def placed(original, items, key, pg, current, fresh_epoch_bounds=None):
     # With three candidates and three shards the placer uses canonical node
     # order. Backfill can retain old files and acknowledgement rows alongside
     # new ones. Check each live location against the original shard identity.
     route = original["routes"].get(str(pg))
     if not route or not current:
         return False
-    expected = [x for x in original["shards"].get(key, []) if x["sha256"]]
+    source_owners = sorted(route["acting_set"])
+    if len(source_owners) != 3:
+        return False
+    if "stores" in original:
+        epochs = {row[4] for store in original["stores"].values()
+                  for row in store["segments"] if row[0] == key and row[3] == pg}
+        if len(epochs) != 1:
+            return False
+        segment_epoch = epochs.pop()
+    else:
+        # An outage write can carry a bounded synthetic route in lieu of a
+        # complete serving map. Its shard record supplies the same epoch.
+        segment_epoch = int(route["epoch"])
+    if segment_epoch > int(route["epoch"]):
+        return False
+    if fresh_epoch_bounds is not None and not fresh_epoch_bounds[0] <= segment_epoch <= fresh_epoch_bounds[1]:
+        return False
+    expected = [x for x in original["shards"].get(key, [])
+                if x["sha256"] and x["index"] in (0, 1, 2)
+                and x["node"] == source_owners[x["index"]]]
     expected.sort(key=lambda x: x["index"])
-    if ([x["node"] for x in expected] != sorted(route["acting_set"])
+    if ([x["node"] for x in expected] != source_owners
             or [x["index"] for x in expected] != [0, 1, 2]):
         return False
     owners = sorted(current["acting_set"])
@@ -275,7 +296,7 @@ def placed(original, items, key, pg, current):
             return False
         item = files[0]
         if (item["ec"] != [2, 1] or item["metadata_pg"] != 3 or item["data_pg"] != pg
-                or item["epoch"] != int(route["epoch"])
+                or item["epoch"] != segment_epoch or src["epoch"] != segment_epoch
                 or any(item[field] != src[field] for field in ("shard", "sha256", "size"))):
             return False
         # The data PG primary holds acknowledgements separately from the files.
@@ -349,6 +370,16 @@ def original_shards(trial, before, down, outage, following):
 def check_shards(snapshots, trial, checks, samples):
     before, down, outage, closed, reads, writes = [snapshots[p] for p in PHASES]
     keys = original_shards(trial, before, down, outage, [*samples, closed, reads, writes])
+    setup_epoch = authority_epoch(before)
+    read_epoch = authority_epoch(reads)
+    write_epoch = authority_epoch(writes)
+    setup_bounds = (setup_epoch, setup_epoch) if setup_epoch is not None else (1, 0)
+    post_bounds = ((read_epoch, write_epoch)
+                   if read_epoch is not None and write_epoch is not None else (1, 0))
+    fresh_bounds = {trial["affected"]: setup_bounds,
+                    trial["control"]: setup_bounds,
+                    trial["affected_after"]: post_bounds,
+                    trial["control_after"]: post_bounds}
     results = {}
     for sample in samples:
         if "stage" in sample and "stores" in sample:
@@ -367,7 +398,8 @@ def check_shards(snapshots, trial, checks, samples):
             # even if the control plane cannot currently serve a runtime map.
             placement = original if phase in ("down", "outage") else sample
             route = placement["routes"].get(str(pg))
-            results[phase, key] = placed(original, sample["shards"].get(key, []), key, pg, route)
+            results[phase, key] = placed(original, sample["shards"].get(key, []), key, pg, route,
+                                         fresh_epoch_bounds=fresh_bounds.get(key))
             if phase == "outage" and key == trial["independent_write"] and not route:
                 checks[phase].append(f"{key} outage PUT epoch or acknowledgement owner unconfirmed")
             elif not results[phase, key]:

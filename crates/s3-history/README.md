@@ -333,6 +333,8 @@ while an old GET still depends on its last two EC 2+1 shards. The gate
 checks all three original shard hashes at their new locations. From the
 first observation of each PUT it also compares each file's CRC-64/NVME
 with its acknowledgement, including parity that GET may never read.
+Fresh setup PUTs must use the pre-fault serving epoch; post-validation PUTs
+must use an epoch between the surrounding serving-map observations.
 Snapshots without file checksums cannot establish redundancy.
 The gate ignores retained copies at old locations
 when counting restored redundancy. After the closing snapshot, the recorder
@@ -360,6 +362,63 @@ classification. Replay also reads the named stopped-node snapshots and
 `transitions.jsonl`. An unavailable pre-restart map leaves
 `pre_restart_map_coherent` false and the readmission classification
 `unconfirmed`; the earlier replacement verdict remains saved separately.
+
+## Replace a second storage replica after readmission
+
+```sh
+out=$(mktemp -d)
+./scripts/uat-s3-tests --smoke history-spare-cycles --data-dir "$out"
+python3 -B scripts/_history_spare_cycles_test.py "$out"
+cargo run -q -p s3-history -- "$out/history-spare-cycles/history.json"
+cat "$out/history-spare-cycles/result.json"
+```
+
+This trial keeps one cluster, bucket, recorder and S3 history through two
+quiet storage outages. The first fault stops storage 0 and replaces it with
+storage 3. The supervisor restarts storage 0 with its original disk and
+records its readmission before stopping storage 1. The second replacement
+must select storage 0, giving PG 0 an acting set of 0, 2 and 3. No S3 request
+is sent from either stop through its closing replacement snapshot.
+
+Each cycle writes fresh objects on PGs 0 and 7, validates earlier objects
+after the quiet interval, then writes and reads new objects. The aggregate
+gate derives retained keys and PGs from successful PUTs, checks request
+order and barriers against the one history, and verifies all live shard
+files against their original hashes, sizes and acknowledged CRC-64/NVME.
+Every retained segment must also keep its original identity on all three
+active metadata replicas. The gate compares native SQLite BLOBs with saved
+JSON hex identifiers by their canonical segment values. Fresh PUT segment
+epochs must fit the surrounding serving-map observations; retained objects
+keep their committed historical epochs. The gate binds the second
+replacement to the readmitted node 0 incarnation and checks active leases
+against committed authority time.
+It requires one authority and monotonic committed time and placement epochs
+across both cycles and readmission. The closing replacement route must be
+observed throughout the final contiguous settling interval; a polling gap
+starts a new interval, including a gap caused by slow closing-snapshot
+collection. The live observer checks the collected snapshot's timestamp
+before accepting it. Surviving process identities must persist through
+readmission, the stopped victim must remain down during full retry snapshots,
+and maintenance counters must stay stable through the second cycle's opening
+snapshot. The readmission snapshot must also have no pending durable work
+or recovery queue depth, even if that work clears before the next cycle.
+The gate also checks every PG's replica progress across full
+observations, pending recovery work, and final participants. Old shard files
+outside the current acting set can remain on disk; they do not count as
+restored redundancy. Per-cycle and aggregate results are saved even when
+evidence is incomplete or convergence fails.
+
+The latest captured two-fault run had 28 successful S3 attempts and a legal
+history, with both faults exercised and all retained shard bytes placed.
+The live observer closed cycle 1 cleanly after 57.5 seconds.
+The second cycle failed the autonomous convergence gate after its
+120-second observation budget: a durable PG 0 backfill claim remained on
+node 2. Its saved error describes a connection failure to stopped node 1,
+which the second replacement had excluded from the acting set. See the
+[production recovery handoff](../../plans/multihost-followup-plan.md#repeated-spare-replacement-backfill-claim-2026-12-18).
+The regression script uses that capture, clears the claim only in memory
+to exercise a passing baseline, and checks that contradictory evidence
+fails the gate. It does not alter the saved failing result.
 
 ## Transfer authority during storage recovery
 

@@ -13,6 +13,16 @@ storage_barrier() {
 }
 
 storage_snapshot() {
+    if [[ "$smoke" == history-spare-cycles ]]; then
+        if [[ "$1" == readmission ]]; then
+            python3 -B "$ROOT/scripts/_history_spare.py" "$trial_dir" readmission "$endpoint" "$built_binary" \
+                "$stop_status" "$recorder_status" "$frontend_pid" "${control_plane_pids[@]}" "${storage_node_pids[@]}"
+        else
+            python3 -B "$ROOT/scripts/_history_spare_cycles.py" "$trial_dir" "$1" "$endpoint" "$built_binary" \
+                "$stop_status" "$recorder_status" "$frontend_pid" "${control_plane_pids[@]}" "${storage_node_pids[@]}"
+        fi
+        return
+    fi
     if [[ "$flag" != --storage-return ]]; then
         python3 -B "$ROOT/scripts/_history_spare.py" "$trial_dir" "$1" "$endpoint" "$built_binary" \
             "$stop_status" "$recorder_status" "$frontend_pid" "${control_plane_pids[@]}" "${storage_node_pids[@]}"
@@ -93,6 +103,10 @@ run_storage_trials() {
         run_storage_cycles
         return
     fi
+    if [[ "$smoke" == history-spare-cycles ]]; then
+        run_spare_cycles
+        return
+    fi
     if [[ "$replicated_history" == 1 ]]; then
         local scenario="${smoke%-*}"
         storage_trial "$data_dir/trial" "${smoke##*-}" "--storage-${scenario#history-}"
@@ -154,4 +168,57 @@ run_storage_cycles() {
     wait "$client_pid" || recorder_status=$?
     python3 -B "$ROOT/scripts/_history_cycles.py" "$data_dir" "$repeat_count" "$recorder_status" \
         "$frontend_pid" "$history_control_pid" "${storage_node_pids[@]}"
+}
+
+run_spare_cycles() {
+    local stop_status=0 recorder_status=0
+    local trial_dir cycle victim old index
+    coproc RECORDER { exec "$ROOT/target/debug/history_record" "$data_dir/history-spare-cycles" \
+        --endpoint "$endpoint" --storage-spare-cycles 2; }
+    local client_pid="$RECORDER_PID" reader writer
+    exec {reader}<&"${RECORDER[0]}" {writer}>&"${RECORDER[1]}"
+
+    for cycle in 1 2; do
+        victim=$((cycle - 1))
+        trial_dir="$data_dir/cycle-$cycle"
+        stop_status=0
+        storage_barrier "cycle-$cycle-prepared"
+        storage_snapshot before
+        old="${storage_node_pids[victim]}"
+        wait_for_process "$old" "${storage_node_logs[victim]}" "storage-node-$victim"
+        kill -TERM "$old"
+        wait "$old" || stop_status=$?
+        for index in "${!server_pids[@]}"; do
+            if [[ "${server_pids[index]}" == "$old" ]]; then
+                server_pids[index]=""
+            fi
+        done
+        mv "${storage_node_logs[victim]}" "$trial_dir/stopped.log"
+        storage_snapshot down
+        printf 'cycle-%s-prepared\n' "$cycle" >&"$writer"
+
+        storage_barrier "cycle-$cycle-outage"
+        storage_snapshot outage
+        storage_snapshot quiet_end
+        printf 'cycle-%s-outage\n' "$cycle" >&"$writer"
+
+        storage_barrier "cycle-$cycle-validated"
+        storage_snapshot after_reads
+        printf 'cycle-%s-validated\n' "$cycle" >&"$writer"
+        storage_barrier "cycle-$cycle-written"
+        storage_snapshot after_writes
+        if ((cycle == 1)); then
+            start_storage_node 0
+            wait_for_storage_node_socket 0
+            storage_snapshot readmission
+            storage_snapshot readmitted
+        fi
+        printf 'cycle-%s-written\n' "$cycle" >&"$writer"
+    done
+    exec {writer}>&-
+    cat <&"$reader"
+    exec {reader}<&-
+    wait "$client_pid" || recorder_status=$?
+    python3 -B "$ROOT/scripts/_history_spare_cycles.py" "$data_dir" result "$recorder_status" \
+        "$frontend_pid" "${control_plane_pids[@]}" "${storage_node_pids[@]}"
 }

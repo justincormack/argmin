@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use wire::Frontend;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic | --storage-cycles N | --storage-spare quiet|traffic | --storage-leadership quiet|traffic]";
+const USAGE: &str = "usage: history_record NEW_DIR [--local 1|2 | --endpoint URL [--endpoint URL]] [--seed N] [--bytes N] [--frontend-exit UAT_BINARY | --storage-return quiet|traffic | --storage-cycles N | --storage-spare-cycles 2 | --storage-spare quiet|traffic | --storage-leadership quiet|traffic]";
 
 struct Config {
     dir: PathBuf,
@@ -38,7 +38,7 @@ struct Config {
     #[cfg(feature = "uat-pg-topology")]
     storage_trial: Option<(storage_return::Fault, storage_return::Mode)>,
     #[cfg(feature = "uat-pg-topology")]
-    storage_cycles: Option<usize>,
+    storage_cycles: Option<(storage_return::Fault, usize)>,
 }
 
 fn origin(input: &str) -> Result<String, Error> {
@@ -87,12 +87,22 @@ impl Config {
                     storage_trial = Some((fault, storage_return::Mode::parse(&value)?));
                 }
                 #[cfg(feature = "uat-pg-topology")]
-                "--storage-cycles" if storage_trial.is_none() && storage_cycles.is_none() => {
+                "--storage-cycles" | "--storage-spare-cycles"
+                    if storage_trial.is_none() && storage_cycles.is_none() =>
+                {
                     let count: usize = value.parse()?;
-                    if !(2..=16).contains(&count) {
-                        return Err("storage cycles must be between 2 and 16".into());
-                    }
-                    storage_cycles = Some(count);
+                    let fault = if flag == "--storage-spare-cycles" {
+                        if count != 2 {
+                            return Err("spare cycles require exactly two faults".into());
+                        }
+                        storage_return::Fault::Spare
+                    } else {
+                        if !(2..=16).contains(&count) {
+                            return Err("storage cycles must be between 2 and 16".into());
+                        }
+                        storage_return::Fault::Return
+                    };
+                    storage_cycles = Some((fault, count));
                 }
                 "--frontend-exit" => frontend_exit = Some(PathBuf::from(value)),
                 "--seed" => seed = value.parse()?,
@@ -167,6 +177,8 @@ enum ReportKind {
     #[cfg(feature = "uat-pg-topology")]
     StorageCycles,
     #[cfg(feature = "uat-pg-topology")]
+    StorageSpareCycles,
+    #[cfg(feature = "uat-pg-topology")]
     StorageSpare,
     #[cfg(feature = "uat-pg-topology")]
     StorageLeadership,
@@ -205,6 +217,8 @@ fn persist(
         ReportKind::StorageReturn => ("s3-storage-return-run-v1", "recorder_passed"),
         #[cfg(feature = "uat-pg-topology")]
         ReportKind::StorageCycles => ("s3-storage-cycles-run-v1", "recorder_passed"),
+        #[cfg(feature = "uat-pg-topology")]
+        ReportKind::StorageSpareCycles => ("s3-storage-spare-cycles-run-v1", "recorder_passed"),
         ReportKind::FrontendExit => ("s3-frontend-exit-run-v2", "recorder_passed"),
     };
     run["format"] = json!(format);
@@ -309,9 +323,7 @@ async fn run(mut config: Config) -> Result<(), Error> {
     #[cfg(feature = "uat-pg-topology")]
     let cycle_trial = config
         .storage_cycles
-        .map(|_| {
-            storage_return::Trial::new((storage_return::Fault::Return, storage_return::Mode::Quiet))
-        })
+        .map(|(fault, _)| storage_return::Trial::new((fault, storage_return::Mode::Quiet)))
         .transpose()?;
     #[cfg(feature = "uat-pg-topology")]
     let bucket = storage_trial
@@ -348,7 +360,7 @@ async fn run(mut config: Config) -> Result<(), Error> {
                 &config.dir,
                 recorder,
                 run,
-                config.storage_cycles.expect("cycle count"),
+                config.storage_cycles.expect("cycle count").1,
             )
             .await;
     }

@@ -694,6 +694,30 @@ uses an unavailable Unix socket throughout discovery and execution. It
 checks that mismatched segment checksums fail and compares regenerated
 acknowledgements with the originals.
 
+#### Repeated spare replacement backfill claim (2026-12-18)
+
+The [two-fault correctness trial](distributed-correctness-testing-plan.md#repeated-spare-replacements-on-one-cluster)
+first replaced stopped node 0 with node 3, then restarted node 0 with its
+intact disk and observed it readmitted without placement. It next stopped
+node 1 and observed automatic replacement onto nodes 0, 2 and 3. The
+28 recorded S3 attempts succeeded, the history was legal, and retained
+shard bytes and acknowledgements matched. Nevertheless, a durable PG 0
+`placed_segment_shard_backfills` claim remained on node 2 through the
+120-second quiet observation and later validation. Its saved error names
+a failed connection to stopped node 1 at an earlier placement epoch.
+The claim persisted after the serving route excluded node 1, so autonomous
+convergence was unconfirmed. This is a separate observed gap from the
+historical-primary fallback above; its exact cause needs investigation.
+
+Inspect the claim's source and destination epochs, owner and retry path
+across the second placement change. Determine whether the worker should
+replan onto current members, complete an obsolete claim, or create
+replacement work before changing production behavior. Add a regression
+that runs two replacements with the same returned disk and proves all
+durable backfill obligations drain without S3 reads or operator action.
+Keep the correctness trial's history and on-disk shard checks as the
+end-to-end acceptance gate.
+
 ### 3.4 Node Replacement Ceremony
 
 Loss of established durable state is replacement, not initialization or path

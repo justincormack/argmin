@@ -11,8 +11,9 @@ The leadership transfer trial separates the new-term fence and explicit
 clock recovery from later automatic placement recovery. A repeated intact-disk
 outage trial now checks retained data and accumulated work on one cluster.
 The spare trial now records original-disk re-admission separately after its
-replacement verdict. Next in milestone 3, prove that the returned node can
-serve as the spare during another fault on the same cluster.
+replacement verdict. A two-fault trial confirmed that the returned node
+can serve as the spare on the same cluster, while exposing a durable backfill
+claim that did not drain within the recovery budget.
 This work proceeds independently of production recovery and automatic rejoin.
 
 ## Decision
@@ -542,6 +543,63 @@ missing final participant even when the individual cycle reports pass.
 This trial measures repeated intact-disk return. Repeating a long outage
 that consumes the sole spare requires explicit node re-admission or another
 spare; record either intervention before attributing recovery.
+
+### Repeated spare replacements on one cluster
+
+The [two-fault trial](../crates/s3-history/README.md#replace-a-second-storage-replica-after-readmission)
+keeps one recorder, bucket and history across two quiet spare replacements.
+It stops node 0, waits for automatic replacement onto nodes 1, 2 and 3,
+and then restarts node 0 with its original disk. Its separate readmission
+observation must classify node 0 as leased but unplaced. The next fault
+stops node 1; the replacement must select the returned node 0, making
+nodes 0, 2 and 3 the serving set. No administrative placement or clock
+operation is issued.
+
+Each cycle writes independent PG 0 and PG 7 objects, preserves every earlier
+write, and validates retained objects only after a no-foreground-S3 quiet
+interval. The gate checks fault activation, stable authority, exact S3
+attempt order and one-to-one history correspondence, readmission evidence,
+all eight PGs, active shard bytes and acknowledgements, outstanding work,
+replica log progress across observations, and final participant status.
+It excludes inactive old copies from restored-redundancy evidence and
+requires each retained segment's original identity on every active metadata
+replica. It normalizes native SQLite BLOB rows and saved JSON rows before
+comparing identities in the live observer and offline replay. Fresh PUT
+epochs are bounded by the observed serving maps, while
+retained segments keep their original epochs. The gate checks the returned
+node's incarnation and active lease deadlines, authority and committed-time
+continuity across readmission, nonregressing placement epochs, and the final
+contiguous settling interval before validation. A polling gap restarts that
+interval, including a gap during slow closing-snapshot collection; the live
+observer checks the collected timestamp before accepting the snapshot.
+Survivor process identities must persist across readmission,
+the stopped victim must remain down in full retry snapshots, and maintenance
+counters must stay stable through the second cycle's opening snapshot.
+Pending durable work and queue depth in the readmission snapshot also block
+convergence even if the obligations clear before the next cycle.
+It retains per-cycle diagnostics when the aggregate verdict fails or evidence
+is incomplete.
+
+Three saved runs exercised both faults. In the latest, all 28 S3 attempts
+succeeded, the one history replayed as legal, and the returned node 0
+served as the second replacement. Both cycles had matching active shard
+files and acknowledgements. Native SQLite segment rows matched their saved
+JSON identities in the live observer, and cycle 1 closed cleanly after
+57.5 seconds. Cycle 2 did not converge. After the
+120-second observation budget and subsequent validation, a durable PG 0
+backfill claim remained on node 2, with a saved connection error naming
+stopped node 1. The route had already excluded node 1. The gate reports
+`converged_before_reads=false` and `passed=false` for cycle 2. Treat the
+claim as an unresolved production recovery gap; the captured evidence does
+not establish why the worker kept it. The [production plan](multihost-followup-plan.md#repeated-spare-replacement-backfill-claim-2026-12-18)
+tracks investigation and a same-cluster regression. The in-memory gate
+regressions establish a passing baseline by clearing only the captured
+claim, then reject retained-shard or active-metadata loss, stale incarnation
+or lease evidence, authority or placement epoch contradictions, fresh writes
+with historical epochs, missing settling observations, incomplete request
+evidence, replica rollback and foreground traffic in the quiet interval.
+Native SQLite rows match the saved JSON segment identities; an early polling
+gap followed by a long stable interval still confirms sustained convergence.
 
 ## 4. Deterministic publication and recovery pilot
 

@@ -22,7 +22,7 @@ Options:
   --repeat N            Repeat the selected s3-tests command N times (default: 1)
   --smoke NAME           Run a focused smoke instead of the full suite:
                          history-frontend-exit, history-storage-return, history-storage-cycles,
-                         history-spare, history-leadership
+                         history-spare, history-spare-cycles, history-leadership
                          (quiet and traffic on fresh clusters, keeps artifacts),
                          storage-node-restart, storage-node-kill-fails-closed,
                          storage-node-primary-kill-fails-closed,
@@ -152,7 +152,7 @@ case "$topology" in
         ;;
 esac
 case "$smoke" in
-    ""|history-frontend-exit|history-storage-return|history-storage-cycles|history-spare|history-spare-quiet|history-spare-traffic|history-leadership|history-leadership-quiet|history-leadership-traffic|storage-node-restart|storage-node-kill-fails-closed|storage-node-primary-kill-fails-closed|control-plane-runtime-map|shard-repair|shard-repair-restart|route-change|route-change-node-restart|route-change-restart|route-change-control-plane-restart|route-change-frontend-restart|route-change-full-restart|pg-backfill-migration|metadata-pg-migration|metadata-pg-migration-failover|cleanup-versioned-stress)
+    ""|history-frontend-exit|history-storage-return|history-storage-cycles|history-spare|history-spare-quiet|history-spare-traffic|history-spare-cycles|history-leadership|history-leadership-quiet|history-leadership-traffic|storage-node-restart|storage-node-kill-fails-closed|storage-node-primary-kill-fails-closed|control-plane-runtime-map|shard-repair|shard-repair-restart|route-change|route-change-node-restart|route-change-restart|route-change-control-plane-restart|route-change-frontend-restart|route-change-full-restart|pg-backfill-migration|metadata-pg-migration|metadata-pg-migration-failover|cleanup-versioned-stress)
         ;;
     *)
         die "unknown smoke: $smoke (see --help)"
