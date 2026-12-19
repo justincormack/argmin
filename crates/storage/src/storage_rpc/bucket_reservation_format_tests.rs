@@ -435,7 +435,7 @@ fn families() -> [(&'static str, StorageRpcMessageKind); 7] {
 
 fn frozen() -> BTreeMap<String, Vec<u8>> {
     let mut cases = BTreeMap::new();
-    for line in include_str!("testdata/bucket_reservation_rpc_v41.hex")
+    for line in include_str!("testdata/bucket_reservation_rpc_v42.hex")
         .lines()
         .filter(|line| !line.starts_with('#'))
     {
@@ -445,6 +445,21 @@ fn frozen() -> BTreeMap<String, Vec<u8>> {
             .is_none());
     }
     cases
+}
+
+#[test]
+fn bucket_reservation_v41_predecessor_frames_are_rejected() {
+    for line in include_str!("testdata/bucket_reservation_rpc_v41.hex")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+    {
+        let (_, hex) = line.split_once(' ').unwrap();
+        let bytes = crate::tests::frozen_hex_fixture(hex);
+        assert_eq!(
+            decode_storage_rpc_frame(&bytes),
+            Err(StorageRpcFrameError::UnsupportedVersion(41))
+        );
+    }
 }
 
 #[test]
@@ -479,7 +494,7 @@ fn retired_bucket_reservation_v39_frames_are_rejected() {
 
 #[test]
 fn bucket_reservation_v34_writer_and_reader_match_frozen_lifecycle() {
-    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 41);
+    assert_eq!(STORAGE_RPC_FRAME_ENCODING_VERSION, 42);
     assert_eq!(
         families().map(|(_, kind)| kind as u16),
         [38, 39, 123, 40, 11, 84, 83]
@@ -524,7 +539,7 @@ fn bucket_reservation_v34_rejects_truncation_trailing_data_and_other_versions() 
         let mut trailing = frame.payload.clone();
         trailing.push(0);
         assert!(case.rejects(&trailing), "{name}: accepted trailing data");
-        for version in [34, 35, 36, 37, 38, 39, 40, 42] {
+        for version in [34, 35, 36, 37, 38, 39, 40, 41, 43] {
             let bytes = encode_storage_rpc_frame_with_version_for_test(
                 REQUEST_ID,
                 case.kind(),

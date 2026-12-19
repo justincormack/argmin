@@ -1919,7 +1919,7 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
-        paths.shard_file_mutations.publish(key, || {
+        paths.shard_file_mutations.entry(key)?.publish(|| {
             paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable(&paths.tmp_dir, &paths.shards_dir, key, data)
         })
@@ -1944,7 +1944,7 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
-        paths.shard_file_mutations.publish(key, || {
+        paths.shard_file_mutations.entry(key)?.publish(|| {
             paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable_if_absent(
                 &paths.tmp_dir,
@@ -1974,7 +1974,7 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
-        paths.shard_file_mutations.publish(key, || {
+        paths.shard_file_mutations.entry(key)?.publish(|| {
             paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable_with_effect_fence(
                 &paths.tmp_dir,
@@ -2005,7 +2005,7 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
-        paths.shard_file_mutations.publish(key, || {
+        paths.shard_file_mutations.entry(key)?.publish(|| {
             paths.shard_file_mutations.require_write_allowed(key)?;
             PgStore::write_shard_file_durable_if_absent_with_effect_fence(
                 &paths.tmp_dir,
@@ -2015,6 +2015,24 @@ impl SharedStorageNode {
                 effect_fence,
             )
         })
+    }
+
+    /// Collect drops every earlier pin if any candidate is unavailable.
+    pub(in crate::node_runtime) fn pin_shard_reads(
+        &self,
+        entries: &[(crate::cluster::ShardLocation, ShardKey)],
+    ) -> Result<Vec<super::pg_store::ShardReadPin>, StoreError> {
+        entries
+            .iter()
+            .map(|(location, key)| {
+                let pg_id = location.data_pg_id().get();
+                self.pg_paths
+                    .get(&pg_id)
+                    .ok_or(StoreError::PgNotFound { pg_id })?
+                    .shard_file_mutations
+                    .pin(key)
+            })
+            .collect()
     }
 
     /// Read a shard file directly without taking the per-PG mutex.
@@ -2034,6 +2052,7 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
+        let _pin = paths.shard_file_mutations.pin(key)?;
         let shard_path = PgStore::shard_path_for_shards_dir(&paths.shards_dir, key);
         let payload = fs::read(&shard_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -2071,6 +2090,7 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
+        let _pin = paths.shard_file_mutations.pin(key)?;
         let shard_path = PgStore::shard_path_for_shards_dir(&paths.shards_dir, key);
         let mut file = fs::File::open(&shard_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -2150,6 +2170,7 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
+        let _pin = paths.shard_file_mutations.pin(key)?;
         let shard_path = PgStore::shard_path_for_shards_dir(&paths.shards_dir, key);
         let file = fs::File::open(&shard_path).map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
@@ -2232,9 +2253,10 @@ impl SharedStorageNode {
             .pg_paths
             .get(&pg_id)
             .ok_or(StoreError::PgNotFound { pg_id })?;
-        paths.shard_file_mutations.delete(key, || {
-            PgStore::delete_shard_file_durable(&paths.shards_dir, key)
-        })
+        paths
+            .shard_file_mutations
+            .entry(key)?
+            .delete(|| PgStore::delete_shard_file_durable(&paths.shards_dir, key))
     }
 
     /// Durably revoke a prepared write before deleting the file under its

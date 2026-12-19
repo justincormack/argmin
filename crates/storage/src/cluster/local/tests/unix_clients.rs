@@ -697,6 +697,12 @@ impl RetainedPlacedShardNodeClient for RecordingPlacedShardClient {
 }
 
 impl RetainedPlacedShardRoute for RecordingRetainedPlacedShardRoute {
+    fn acquire_read(
+        self: Box<Self>,
+    ) -> Result<Box<dyn crate::node_client::RetainedShardReadLease>, StoreError> {
+        unreachable!("recording client only supports writes")
+    }
+
     fn read_placed_shard_for_historical_inspection(
         &self,
     ) -> Result<(Vec<u8>, WriteAck), StoreError> {
@@ -12332,6 +12338,24 @@ fn retained_payload_cleanup_binds_unix_files_and_historical_ack_primary() {
                 .unwrap(),
         );
     }
+    // The retained session and the current route name the same file.
+    let old = locations[0];
+    let current = ShardLocation::new(epoch, pg, old.shard_index(), old.node_id());
+    let mut lease = map.acquire_retained_shard_read(old, &keys[0]).unwrap();
+    assert!(matches!(
+        map.delete_payload_shard_for_current_route(epoch, current, &keys[0]),
+        Err(ShardIoError::Store {
+            source: StoreError::StorageRpcResourceExhausted { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        remotes[&old.node_id()].write_shard_file(pg.get(), &keys[0], b"repair"),
+        Err(StoreError::ShardReadInProgress)
+    ));
+    assert_eq!(lease.read().unwrap(), (bytes.to_vec(), acks[0]));
+    lease.release().unwrap();
+
     let old_node = &remotes[&old_primary];
     for (key, ack) in keys.iter().zip(&acks) {
         old_node
@@ -13099,4 +13123,288 @@ fn remote_shard_ack_rows_on_wrong_node_are_not_publishable() {
             Err(StoreError::NotFound)
         ));
     }
+}
+
+fn unix_recovery_fixture(
+    root: &std::path::Path,
+) -> (
+    LocalClusterMap,
+    CommittedDirectSegment,
+    crate::SegmentStoredBytesRequest,
+) {
+    let nodes = [0, 1, 2, 3, 4, 5].map(NodeId::new);
+    let map = Arc::new(
+        LocalClusterMap::open(root, &nodes, &[0], SharedStorageNode::DEFAULT_EC_SHAPE).unwrap(),
+    );
+    let cluster = StorageCluster::from_static_local_map(map.clone()).unwrap();
+    let segment = write_committed_direct_segment(&cluster, b"surviving shard reconstruction");
+    let request = crate::SegmentStoredBytesRequest {
+        data_pg_id: segment.written.data_pg_id,
+        segment_okh: segment.segment_okh,
+        segment_vid: segment.generation_id,
+        stored_size: segment.encrypted.storage_bytes.len(),
+        segment_crc64: segment.encrypted.storage_crc64,
+        ec: segment.written.ec,
+    };
+    drop(cluster);
+    (Arc::try_unwrap(map).ok().unwrap(), segment, request)
+}
+
+#[test]
+fn retained_read_handle_delayed_response_cannot_invalidate_reconstruction() {
+    use crate::storage_rpc::*;
+    use std::io::Read;
+    let (_serial, tmp) = unix_client_tempdir();
+    let (mut map, segment, request) = unix_recovery_fixture(tmp.path());
+    let socket = tmp.path().join("sockets/slow.sock");
+    private_socket_dir(socket.parent().unwrap());
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let location = segment.locations[1];
+    let node = location.node_id();
+    map.nodes.get_mut(&node).unwrap().retained_shard_client = Arc::new(UnixStorageNodeClient::new(
+        node,
+        ClusterEpoch::INITIAL,
+        socket,
+    ));
+    let cluster = StorageCluster::from_static_local_map(Arc::new(map)).unwrap();
+    let route = cluster
+        .reconstructed_pg_route_at_epoch(PgId::new(0), ClusterEpoch::INITIAL)
+        .unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let acquire = read_storage_rpc_frame_from(&mut stream).unwrap();
+        assert_eq!(
+            acquire.kind,
+            StorageRpcMessageKind::RetainedReadHandlesAcquire
+        );
+        let payload = encode_read_handle_acquire_response(&StorageRpcReadHandleAcquireResponse {
+            locations: vec![location.into()],
+        })
+        .unwrap();
+        write_storage_rpc_frame_to(
+            &mut stream,
+            &StorageRpcFrame {
+                request_id: acquire.request_id,
+                kind: acquire.kind,
+                payload: encode_storage_rpc_success_response(&payload),
+            },
+        )
+        .unwrap();
+        let read = read_storage_rpc_frame_from(&mut stream).unwrap();
+        assert_eq!(read.kind, StorageRpcMessageKind::ShardHistoricalRead);
+        // Withhold the reply until the client times out. A release on this
+        // stream would consume the late read reply as its own response.
+        let received = stream.read(&mut [0; 1]).unwrap();
+        let _ = write_storage_rpc_frame_to(
+            &mut stream,
+            &StorageRpcFrame {
+                request_id: read.request_id,
+                kind: read.kind,
+                payload: encode_storage_rpc_success_response(
+                    &encode_historical_shard_read_response(b"late").unwrap(),
+                ),
+            },
+        );
+        assert_eq!(received, 0, "expected disconnect without a release frame");
+    });
+    // Excluding the first owner forces fallback, leaving exactly k healthy shards.
+    let leased = segment.locations[1..]
+        .iter()
+        .map(|loc| loc.node_id())
+        .collect();
+    let mut dst = Vec::new();
+    let mut targets = Vec::new();
+    assert!(cluster
+        .try_read_placed_segment_stored_bytes_for_pg_route_snapshot_into(
+            &route,
+            request,
+            None,
+            &mut dst,
+            Some(&leased),
+            Some(&mut targets)
+        )
+        .unwrap());
+    peer.join().unwrap();
+    assert_eq!(dst, segment.encrypted.storage_bytes);
+    assert!(targets.is_empty());
+}
+
+fn reject_read_handle_during_delete(
+    listener: std::os::unix::net::UnixListener,
+    expected: crate::storage_rpc::StorageRpcMessageKind,
+) -> std::thread::JoinHandle<()> {
+    use crate::storage_rpc::*;
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let acquire = read_storage_rpc_frame_from(&mut stream).unwrap();
+        assert_eq!(acquire.kind, expected);
+        let payload = encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::ShardDeleteInProgress,
+            message: "shard deletion in progress".to_string(),
+        })
+        .unwrap();
+        write_storage_rpc_frame_to(
+            &mut stream,
+            &StorageRpcFrame {
+                request_id: acquire.request_id,
+                kind: acquire.kind,
+                payload,
+            },
+        )
+        .unwrap();
+    })
+}
+
+#[test]
+fn unused_parity_read_handle_deletion_conflict_does_not_queue_repair() {
+    use crate::storage_rpc::*;
+    let (_serial, tmp) = unix_client_tempdir();
+    let (mut map, segment, request) = unix_recovery_fixture(tmp.path());
+    let socket = tmp.path().join("sockets/deleting.sock");
+    private_socket_dir(socket.parent().unwrap());
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let node = segment.locations.last().unwrap().node_id();
+    map.replace_shard_read_handle_client_for_tests(
+        node,
+        Arc::new(UnixStorageNodeClient::new(
+            node,
+            ClusterEpoch::INITIAL,
+            socket,
+        )),
+    );
+    let cluster = StorageCluster::from_static_local_map(Arc::new(map)).unwrap();
+    let peer =
+        reject_read_handle_during_delete(listener, StorageRpcMessageKind::ReadHandlesAcquire);
+    let direct = AtomicBool::new(true);
+    let _guard =
+        cluster.test_install_before_placed_payload_shard_read_hook(Arc::new(move |location, _| {
+            if direct.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::StorageRpc {
+                    node_id: location.node_id().as_u32(),
+                    operation: "shard read",
+                    failure: StorageRpcErrorCode::TransportClosed,
+                    detail: crate::StorageNodeFailureDetail::new("direct read interrupted"),
+                });
+            }
+            Ok(())
+        }));
+    let mut dst = Vec::new();
+    cluster
+        .read_segment_payload_stored_bytes_into(request, &mut dst)
+        .unwrap();
+    peer.join().unwrap();
+    assert_eq!(dst, segment.encrypted.storage_bytes);
+    assert!(cluster
+        .try_take_placed_segment_shard_repair_work()
+        .is_none());
+    assert!(cluster
+        .list_placed_segment_shard_repairs(segment.written.data_pg_id)
+        .unwrap()
+        .is_empty());
+}
+
+fn assert_read_conflict_is_retryable(error: StoreError) {
+    let mut summary = crate::cluster::PlacedSegmentShardBackfillCandidateEnqueueSummary::default();
+    crate::cluster::note_shard_backfill_candidate_error(&mut summary, &error);
+    assert_eq!((summary.deferred, summary.failed), (1, 0));
+    assert_eq!(
+        error.operation_failure_class(),
+        crate::StoreOperationFailureClass::ResourceExhausted
+    );
+    let failure = crate::ObjectReadFailure::from_store(error);
+    assert_eq!(
+        failure.kind(),
+        crate::ObjectReadFailureKind::ResourceExhausted
+    );
+    assert_eq!(
+        failure.diagnostic_cause_label(),
+        crate::ObjectReadFailure::from_store(StoreError::ShardMutationInProgress)
+            .diagnostic_cause_label()
+    );
+}
+
+#[test]
+fn active_read_handle_deletion_conflict_below_k_is_retryable() {
+    let (_serial, tmp) = unix_client_tempdir();
+    let (mut map, segment, request) = unix_recovery_fixture(tmp.path());
+    let socket = tmp.path().join("sockets/deleting.sock");
+    private_socket_dir(socket.parent().unwrap());
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let node = segment.locations.last().unwrap().node_id();
+    map.replace_shard_read_handle_client_for_tests(
+        node,
+        Arc::new(UnixStorageNodeClient::new(
+            node,
+            ClusterEpoch::INITIAL,
+            socket,
+        )),
+    );
+    let cluster = StorageCluster::from_static_local_map(Arc::new(map)).unwrap();
+    // Missing data forces fallback. The last parity owner is now essential.
+    for index in 0..request.ec.m {
+        let path = cluster
+            .test_payload_shard_file_path(
+                request.data_pg_id,
+                request.ec,
+                &request.segment_okh,
+                request.segment_vid,
+                index,
+            )
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    let peer = reject_read_handle_during_delete(
+        listener,
+        crate::storage_rpc::StorageRpcMessageKind::ReadHandlesAcquire,
+    );
+    let error = cluster
+        .read_segment_payload_stored_bytes_into(request, &mut Vec::new())
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_read_conflict_is_retryable(error);
+}
+
+#[test]
+fn retained_read_handle_deletion_conflict_below_k_is_retryable() {
+    let (_serial, tmp) = unix_client_tempdir();
+    let (mut map, segment, request) = unix_recovery_fixture(tmp.path());
+    let socket = tmp.path().join("sockets/deleting.sock");
+    private_socket_dir(socket.parent().unwrap());
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // Leave exactly k eligible owners, excluding the first direct shard.
+    let leased = segment.locations[1..=usize::from(request.ec.k)]
+        .iter()
+        .map(|loc| loc.node_id())
+        .collect();
+    let node = segment.locations[1].node_id();
+    map.nodes.get_mut(&node).unwrap().retained_shard_client = Arc::new(UnixStorageNodeClient::new(
+        node,
+        ClusterEpoch::INITIAL,
+        socket,
+    ));
+    let cluster = StorageCluster::from_static_local_map(Arc::new(map)).unwrap();
+    let route = cluster
+        .reconstructed_pg_route_at_epoch(PgId::new(0), ClusterEpoch::INITIAL)
+        .unwrap();
+    let peer = reject_read_handle_during_delete(
+        listener,
+        crate::storage_rpc::StorageRpcMessageKind::RetainedReadHandlesAcquire,
+    );
+    let mut targets = Vec::new();
+    let error = cluster
+        .try_read_placed_segment_stored_bytes_for_pg_route_snapshot_into(
+            &route,
+            request,
+            None,
+            &mut Vec::new(),
+            Some(&leased),
+            Some(&mut targets),
+        )
+        .unwrap_err();
+    peer.join().unwrap();
+    assert!(targets.is_empty());
+    assert_read_conflict_is_retryable(error);
 }

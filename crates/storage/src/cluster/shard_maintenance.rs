@@ -191,7 +191,7 @@ fn systematic_range_read_requires_full_fallback(error: ShardIoError) -> Result<(
     placed_segment_recoverable_shard_error(error).map(|_| ())
 }
 
-fn release_systematic_range_read_handles_after_failure(
+fn release_recoverable_read_handles(
     read_handles: &mut LocalPlacedSegmentShardReadHandles<'_>,
 ) -> Result<(), StoreError> {
     let Err(error) = read_handles.release() else {
@@ -3329,7 +3329,7 @@ impl StorageCluster {
             {
                 dst.clear();
                 let fallback = systematic_range_read_requires_full_fallback(error);
-                let release = release_systematic_range_read_handles_after_failure(&mut read_handles);
+                let release = release_recoverable_read_handles(&mut read_handles);
                 fallback?;
                 release?;
                 return Ok(ObjectPayloadRangeReadOutcome::FullSegmentFallbackRequired);
@@ -3343,7 +3343,7 @@ impl StorageCluster {
             ) {
                 dst.clear();
                 let fallback = systematic_range_read_requires_full_fallback(error);
-                let release = release_systematic_range_read_handles_after_failure(&mut read_handles);
+                let release = release_recoverable_read_handles(&mut read_handles);
                 fallback?;
                 release?;
                 return Ok(ObjectPayloadRangeReadOutcome::FullSegmentFallbackRequired);
@@ -3397,7 +3397,7 @@ impl StorageCluster {
             .expect("leased final systematic shard has a derived key");
         if let Err(error) = self.maybe_run_before_placed_payload_shard_read_hook(location, &shard_key)
         {
-            let release = release_systematic_range_read_handles_after_failure(&mut read_handles);
+            let release = release_recoverable_read_handles(&mut read_handles);
             let error = shard_io_error_to_store(error);
             release?;
             return Err(error);
@@ -3410,7 +3410,7 @@ impl StorageCluster {
             dst.as_mut_slice(),
         ) {
             dst.clear();
-            let release = release_systematic_range_read_handles_after_failure(&mut read_handles);
+            let release = release_recoverable_read_handles(&mut read_handles);
             let error = shard_io_error_to_store(error);
             release?;
             return Err(error);
@@ -3645,20 +3645,54 @@ impl StorageCluster {
         let mut present_count = 0usize;
         let mut temporarily_unavailable = temporarily_unavailable;
 
-        for shard_index in 0..total_shards {
-            self.try_load_placed_segment_shard_for_historical_inspection(
-                &req.segment_okh,
-                req.segment_vid,
-                shard_integrity,
-                &locations,
-                leased_node_ids,
-                shard_index,
-                shard_size,
-                &mut all_shards,
-                &mut present_count,
-                &mut temporarily_unavailable,
-                repair_targets.as_deref_mut(),
-            )?;
+        // Pin the reachable retained candidates before reading any of them.
+        // A missing owner may be tolerated, but a fatal acquisition error
+        // drops the entire set, including its dedicated RPC sessions.
+        let mut candidates = Vec::with_capacity(total_shards);
+        for (index, &location) in locations.iter().enumerate() {
+            if leased_node_ids.is_some_and(|nodes| !nodes.contains(&location.node_id())) {
+                continue;
+            }
+            let key = ShardKey::new(&req.segment_okh, req.segment_vid.get(), index as u8);
+            match self.local_map.acquire_retained_shard_read(location, &key) {
+                Ok(lease) => candidates.push((index, location, key, lease)),
+                Err(error) => {
+                    match placed_segment_recoverable_shard_error(error)? {
+                        RecoverableShardReadFailure::RepairRequired => {
+                            Self::record_placed_segment_repair_target(repair_targets.as_deref_mut(), index);
+                        }
+                        RecoverableShardReadFailure::TemporarilyUnavailable(error) => {
+                            temporarily_unavailable.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.len() >= k {
+            for (index, location, key, lease) in &mut candidates {
+                self.try_load_placed_segment_shard_for_historical_inspection(
+                    *location,
+                    key,
+                    lease.as_mut(),
+                    shard_integrity,
+                    *index,
+                    shard_size,
+                    &mut all_shards,
+                    &mut present_count,
+                    &mut temporarily_unavailable,
+                    repair_targets.as_deref_mut(),
+                )?;
+            }
+        }
+        for (_, _, _, lease) in candidates {
+            // A broken session drops its pins on disconnect. Keep the bytes
+            // from surviving owners available for degraded reconstruction.
+            if let Err(error) = lease.release() {
+                if !storage_node_transport_unavailable(&error) {
+                    return Err(error);
+                }
+                temporarily_unavailable.get_or_insert(error);
+            }
         }
 
         if present_count < k {
@@ -4087,37 +4121,54 @@ impl StorageCluster {
         let m = req.ec.m as usize;
         let padded = req.stored_size.div_ceil(k) * k;
         let shard_size = padded / k;
+        let mut all_shards = vec![None; k + m];
+        let mut present_count = 0usize;
+        let mut repair_targets = Vec::new();
+        // Acquire the entire candidate set before copying the first shard.
+        // Acquisition rolls back on failure. Only retry a strictly smaller
+        // set, so a failed node cannot prevent degraded reconstruction.
+        let mut candidates: Vec<_> = (0..k + m).collect();
         let reader = self.current_placed_segment_shard_reader(
             req.data_pg_id,
             req.ec,
             &req.segment_okh,
             req.segment_vid,
         )?;
-        let mut all_shards = vec![None; k + m];
-        let mut present_count = 0usize;
-        let mut repair_targets = Vec::new();
-        for shard_index in 0..k {
-            self.try_load_placed_segment_shard(
-                req.data_pg_id,
-                &reader,
-                shard_index,
-                shard_integrity,
-                shard_size,
-                &mut all_shards,
-                &mut present_count,
-                &mut temporarily_unavailable,
-                Some(&mut repair_targets),
-            )?;
-        }
-
-        if present_count < k {
-            for shard_index in k..(k + m) {
+        while candidates.len() >= k {
+            let mut handles = match reader.acquire_read_handles(candidates.iter().copied()) {
+                Ok(handles) => handles,
+                Err(error) => {
+                    let ShardIoError::Store { node_id, .. } = &error else {
+                        return Err(shard_io_error_to_store(error));
+                    };
+                    let node_id = *node_id;
+                    let failure = placed_segment_recoverable_shard_error(error)?;
+                    let previous = candidates.len();
+                    candidates.retain(|&index| {
+                        if reader.location(index).is_none_or(|loc| loc.node_id().as_u32() != node_id) {
+                            return true;
+                        }
+                        if matches!(failure, RecoverableShardReadFailure::RepairRequired) {
+                            Self::record_placed_segment_repair_target(Some(&mut repair_targets), index);
+                        }
+                        false
+                    });
+                    if let RecoverableShardReadFailure::TemporarilyUnavailable(error) = failure {
+                        temporarily_unavailable.get_or_insert(error);
+                    }
+                    if previous == candidates.len() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            for &shard_index in &candidates {
                 if present_count >= k {
                     break;
                 }
                 self.try_load_placed_segment_shard(
                     req.data_pg_id,
-                    &reader,
+                    &mut handles,
                     shard_index,
                     shard_integrity,
                     shard_size,
@@ -4127,6 +4178,8 @@ impl StorageCluster {
                     Some(&mut repair_targets),
                 )?;
             }
+            release_recoverable_read_handles(&mut handles)?;
+            break;
         }
 
         if present_count < k {
@@ -4247,7 +4300,7 @@ impl StorageCluster {
     fn try_load_placed_segment_shard(
         &self,
         data_pg_id: u32,
-        reader: &LocalPlacedSegmentShardReader<'_>,
+        reader: &mut LocalPlacedSegmentShardReadHandles<'_>,
         shard_index: usize,
         shard_integrity: Option<&crate::types::SegmentShardIntegrityRecord>,
         shard_size: usize,
@@ -4290,8 +4343,9 @@ impl StorageCluster {
             }
             return Ok(());
         }
-        match reader.read(shard_index, ack) {
-            Ok(shard) => {
+        let mut shard = vec![0; shard_size];
+        match reader.read_into(shard_index, ack, &mut shard) {
+            Ok(()) => {
                 all_shards[shard_index] = Some(shard);
                 *present_count += 1;
             }
@@ -4312,11 +4366,10 @@ impl StorageCluster {
     #[allow(clippy::too_many_arguments)]
     fn try_load_placed_segment_shard_for_historical_inspection(
         &self,
-        segment_okh: &[u8; 16],
-        segment_vid: GenerationId,
+        location: ShardLocation,
+        shard_key: &ShardKey,
+        lease: &mut dyn crate::node_client::RetainedShardReadLease,
         shard_integrity: Option<&crate::types::SegmentShardIntegrityRecord>,
-        locations: &[ShardLocation],
-        leased_node_ids: Option<&BTreeSet<NodeId>>,
         shard_index: usize,
         shard_size: usize,
         all_shards: &mut [Option<Vec<u8>>],
@@ -4324,31 +4377,16 @@ impl StorageCluster {
         temporarily_unavailable: &mut Option<StoreError>,
         repair_targets: Option<&mut Vec<ShardIndex>>,
     ) -> Result<(), StoreError> {
-        let Some(location) = locations.get(shard_index).copied() else {
-            return Ok(());
-        };
-        if leased_node_ids.is_some_and(|node_ids| !node_ids.contains(&location.node_id())) {
-            return Ok(());
-        }
-        let shard_key = ShardKey::new(segment_okh, segment_vid.get(), shard_index as u8);
-        if let Err(error) =
-            self.maybe_run_before_placed_payload_shard_read_hook(location, &shard_key)
-        {
-            match placed_segment_recoverable_shard_error(error)? {
-                RecoverableShardReadFailure::RepairRequired => {
-                    Self::record_placed_segment_repair_target(repair_targets, shard_index);
-                }
-                RecoverableShardReadFailure::TemporarilyUnavailable(error) => {
-                    temporarily_unavailable.get_or_insert(error);
-                }
-            }
-            return Ok(());
-        }
-        match self
-            .read_payload_shard_for_historical_inspection_self_validating(location, &shard_key)
-        {
+        let result = self.maybe_run_before_placed_payload_shard_read_hook(location, shard_key)
+            .and_then(|()| lease.read().map_err(|source| ShardIoError::Store {
+                node_id: location.node_id().as_u32(),
+                pg_id: location.data_pg_id().get(),
+                cluster_epoch: location.cluster_epoch(),
+                source,
+            }));
+        match result {
             Ok((shard, ack))
-                if ack.stored_size == shard_size as u64
+                if shard.len() == shard_size && ack.stored_size == shard_size as u64
                     && shard_integrity
                         .and_then(|witness| witness.expected_ack(shard_index))
                         .is_none_or(|expected| expected == ack) =>

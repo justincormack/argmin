@@ -1251,7 +1251,7 @@ impl LocalRetainedPlacedSegmentShardReader<'_> {
     }
 }
 
-impl<'a> LocalPlacedSegmentShardReader<'a> {
+impl LocalPlacedSegmentShardReader<'_> {
     pub(super) fn locations(&self) -> &[ShardLocation] {
         self.subject.locations()
     }
@@ -1275,9 +1275,9 @@ impl<'a> LocalPlacedSegmentShardReader<'a> {
     }
 
     pub(super) fn acquire_read_handles(
-        self,
+        &self,
         shard_indices: impl IntoIterator<Item = usize>,
-    ) -> Result<LocalPlacedSegmentShardReadHandles<'a>, ShardIoError> {
+    ) -> Result<LocalPlacedSegmentShardReadHandles<'_>, ShardIoError> {
         let mut leased_shard_indices = BTreeSet::new();
         let mut entries = Vec::new();
         for shard_index in shard_indices {
@@ -1408,7 +1408,7 @@ enum LocalPlacedSegmentShardDeleteRouteKind {
 }
 
 pub(super) struct LocalPlacedSegmentShardReadHandles<'a> {
-    reader: LocalPlacedSegmentShardReader<'a>,
+    reader: &'a LocalPlacedSegmentShardReader<'a>,
     read_handles: LocalShardReadHandleSet,
     leased_shard_indices: BTreeSet<usize>,
 }
@@ -6724,6 +6724,21 @@ impl LocalClusterMap {
         expected: WriteAck,
     ) -> Result<Vec<u8>, ShardIoError> {
         self.read_payload_shard(operation_epoch, location, key, expected)
+    }
+
+    pub(super) fn acquire_retained_shard_read(
+        &self,
+        location: ShardLocation,
+        key: &ShardKey,
+    ) -> Result<Box<dyn crate::node_client::RetainedShardReadLease>, ShardIoError> {
+        self.retained_payload_shard_route(location, key)?
+            .acquire_read()
+            .map_err(|source| ShardIoError::Store {
+                node_id: location.node_id().as_u32(),
+                pg_id: location.data_pg_id().get(),
+                cluster_epoch: location.cluster_epoch(),
+                source,
+            })
     }
 
     fn retained_payload_shard_route(

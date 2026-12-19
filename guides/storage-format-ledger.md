@@ -20,10 +20,25 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Retained shard read handles
+
+Storage RPC **42** adds message kind 178, `RetainedReadHandlesAcquire`.
+It pins historical shard files on the requesting session without granting
+active read authority. The frozen acquire frame in `storage_rpc/tests.rs`
+checks the tag and payload and rejects versions 41 and 43. The v41 frame
+corpora remain unchanged as rejection fixtures. The inner metadata command
+and durable formats are unchanged.
+
+The [RPC-v42 reclaim](../crates/storage/src/storage_rpc/testdata/reclaim_rpc_v42.hex)
+and [optional reclaim](../crates/storage/src/storage_rpc/testdata/reclaim_optional_rpc_v42.hex)
+full-frame corpora have SHA-256 values
+`64af84818c07aa7163f70d87eb331b7b9b7122f47c0eb119ad1c04734464cee7`
+and `ee460a341685bbf7522014e706e038a372c37ddf13d389c47be346edeabbf808`.
+
 ## Reclaim historical placement ownership
 
 The current vector is PG schema **19**, canonical state **14**, checkpoint
-**12**, applied metadata command **20**, and storage RPC **41**. Standard and
+**12**, applied metadata command **20**, and storage RPC **42**. Standard and
 multipart reclaim child rows require a positive `placement_cluster_epoch`.
 The command and RPC reclaim segment encodings carry that epoch after
 `data_pg_id`; the canonical digest and checkpoint inventory include the new

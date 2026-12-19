@@ -75,14 +75,18 @@ fn unix_file_cleanup_waits_through_admitted_publication() {
                     .unwrap()
             });
             paused_rx.recv_timeout(WAIT).unwrap();
+            let path = PgStore::shard_path_for_shards_dir(&config.data_dir.join("pg-0000/shards"), &key);
+            // Inspect the paused publisher's physical state independently of
+            // the read API, which must exclude both publication phases.
             if after_publication {
-                assert_eq!(node.read_shard_file(0, &key).unwrap(), PAYLOAD);
+                assert_eq!(std::fs::read(&path).unwrap(), PAYLOAD);
             } else {
-                assert!(matches!(
-                    node.read_shard_file(0, &key),
-                    Err(StoreError::NotFound)
-                ));
+                assert_eq!(std::fs::read(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
             }
+            assert!(matches!(
+                node.read_shard_file(0, &key),
+                Err(StoreError::ShardMutationInProgress)
+            ));
             let deleting_server = Arc::clone(&server);
             let inspecting_node = Arc::clone(&node);
             let expected_key = key.clone();
@@ -97,10 +101,11 @@ fn unix_file_cleanup_waits_through_admitted_publication() {
                             Point::DeleteAcquired => {
                                 // Inspect under exclusive file access, immediately before
                                 // the real unlink: absence cannot satisfy this canary.
-                                assert_eq!(
-                                    inspecting_node.read_shard_file(0, key).unwrap(),
-                                    PAYLOAD
-                                );
+                                assert_eq!(std::fs::read(&path).unwrap(), PAYLOAD);
+                                assert!(matches!(
+                                    inspecting_node.read_shard_file(0, key),
+                                    Err(StoreError::ShardMutationInProgress)
+                                ));
                                 checked.store(true, Ordering::SeqCst);
                             }
                             Point::PublishWaiting => panic!("delete worker attempted publication"),

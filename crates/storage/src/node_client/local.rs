@@ -86,7 +86,7 @@ struct LocalShardReadHandleRoute {
 struct LocalStorageNodeReadHandleLease {
     storage_node: Arc<SharedStorageNode>,
     entries: Vec<(crate::cluster::ShardLocation, ShardKey)>,
-    released: bool,
+    pins: Option<Vec<crate::node_runtime::pg_store::ShardReadPin>>,
 }
 
 struct LocalRetainedShardAckRoute {
@@ -657,7 +657,32 @@ impl RetainedPlacedShardNodeClient for LocalStorageNodeClient {
     }
 }
 
+struct LocalRetainedShardReadLease {
+    route: Box<LocalRetainedPlacedShardRoute>,
+    _pins: Vec<crate::node_runtime::pg_store::ShardReadPin>,
+}
+
+impl RetainedShardReadLease for LocalRetainedShardReadLease {
+    fn read(&mut self) -> Result<(Vec<u8>, WriteAck), StoreError> {
+        self.route.read_placed_shard_for_historical_inspection()
+    }
+
+    fn release(self: Box<Self>) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
 impl RetainedPlacedShardRoute for LocalRetainedPlacedShardRoute {
+    fn acquire_read(self: Box<Self>) -> Result<Box<dyn RetainedShardReadLease>, StoreError> {
+        let pins = self
+            .storage_node
+            .pin_shard_reads(&[(self.location, self.key.clone())])?;
+        Ok(Box::new(LocalRetainedShardReadLease {
+            route: self,
+            _pins: pins,
+        }))
+    }
+
     fn read_placed_shard_for_historical_inspection(
         &self,
     ) -> Result<(Vec<u8>, WriteAck), StoreError> {
@@ -753,10 +778,11 @@ impl ShardReadHandleNodeClient for LocalStorageNodeClient {
 
 impl ShardReadHandleRoute for LocalShardReadHandleRoute {
     fn acquire(self: Box<Self>) -> Result<Box<dyn ShardReadHandleLease>, StoreError> {
+        let pins = self.storage_node.pin_shard_reads(&self.entries)?;
         Ok(Box::new(LocalStorageNodeReadHandleLease {
             storage_node: self.storage_node,
             entries: self.entries,
-            released: false,
+            pins: Some(pins),
         }))
     }
 }
@@ -888,7 +914,7 @@ impl ShardReadHandleLease for LocalStorageNodeReadHandleLease {
         offset: u64,
         dst: &mut [u8],
     ) -> Result<(), StoreError> {
-        if self.released {
+        if self.pins.is_none() {
             return Err(StoreError::RouteCapabilitySubjectMismatch {
                 operation: "read placed shard through released read-handle lease",
             });
@@ -912,7 +938,7 @@ impl ShardReadHandleLease for LocalStorageNodeReadHandleLease {
     }
 
     fn release(&mut self) -> Result<(), StoreError> {
-        self.released = true;
+        self.pins = None;
         Ok(())
     }
 }

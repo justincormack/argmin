@@ -1480,7 +1480,11 @@ fn authorized_roles(kind: StorageRpcMessageKind) -> StorageRpcAuthorizedRoles {
             StorageRpcAuthorizedRoles::MAINTENANCE_ONLY
         }
 
-        StorageRpcMessageKind::ShardHistoricalRead
+        // Release is scoped to the caller's session. Every retained reader
+        // needs to be able to return its pins without disconnecting.
+        StorageRpcMessageKind::RetainedReadHandlesAcquire
+        | StorageRpcMessageKind::ReadHandlesRelease
+        | StorageRpcMessageKind::ShardHistoricalRead
         | StorageRpcMessageKind::ShardHistoricalReadRange => {
             StorageRpcAuthorizedRoles::FRONTEND_STORAGE_MAINTENANCE
         }
@@ -1551,7 +1555,6 @@ fn authorized_roles(kind: StorageRpcMessageKind) -> StorageRpcAuthorizedRoles {
         | StorageRpcMessageKind::ShardRead
         | StorageRpcMessageKind::ShardReadRange
         | StorageRpcMessageKind::ReadHandlesAcquire
-        | StorageRpcMessageKind::ReadHandlesRelease
         | StorageRpcMessageKind::BucketCreateCommandBuild
         | StorageRpcMessageKind::ObjectGenerationNext
         | StorageRpcMessageKind::ObjectGenerationReservation
@@ -1858,7 +1861,9 @@ mod tests {
     ];
 
     const FOREGROUND_RETAINED_PAYLOAD_READ_WORKFLOW: &[StorageRpcMessageKind] = &[
+        StorageRpcMessageKind::RetainedReadHandlesAcquire,
         StorageRpcMessageKind::ShardHistoricalRead,
+        StorageRpcMessageKind::ReadHandlesRelease,
         StorageRpcMessageKind::ShardHistoricalReadRange,
         StorageRpcMessageKind::ObjectPayloadReclaimExists,
     ];
@@ -2318,9 +2323,14 @@ mod tests {
             decode_binding(&historical_v38_request),
             Err(StorageRpcAuthBindingError::Malformed)
         );
+        let historical_v41_request = crate::tests::frozen_hex_fixture("4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d6529000807060504030201030003000000a4960906bc8098a4616263");
+        assert_eq!(
+            decode_binding(&historical_v41_request),
+            Err(StorageRpcAuthBindingError::Malformed)
+        );
         assert_eq!(
             hex_bytes(&request),
-            "4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d6529000807060504030201030003000000a4960906bc8098a4616263"
+            "4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d652a000807060504030201030003000000fc10dee2a376cb89616263"
         );
 
         let transcript = storage_rpc_request_transcript(b"fixed authenticated request envelope");
@@ -2433,9 +2443,14 @@ mod tests {
             decode_binding(&historical_v38_response),
             Err(StorageRpcAuthBindingError::Malformed)
         );
+        let historical_v41_response = crate::tests::frozen_hex_fixture("41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d6529000807060504030201030003000000a4960906bc8098a4616263");
+        assert_eq!(
+            decode_binding(&historical_v41_response),
+            Err(StorageRpcAuthBindingError::Malformed)
+        );
         assert_eq!(
             hex_bytes(&response),
-            "41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d6529000807060504030201030003000000a4960906bc8098a4616263"
+            "41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d652a000807060504030201030003000000fc10dee2a376cb89616263"
         );
 
         let decoded_request = decode_binding(&request).unwrap();
@@ -2849,7 +2864,22 @@ mod tests {
         };
         let kinds = recognized_storage_rpc_message_kinds();
 
-        assert_eq!(kinds.len(), 174, "every wire kind must be classified");
+        assert_eq!(kinds.len(), 175, "every wire kind must be classified");
+        for principal in [&frontend, &storage, &maintenance] {
+            for kind in [
+                StorageRpcMessageKind::RetainedReadHandlesAcquire,
+                StorageRpcMessageKind::ShardHistoricalRead,
+                StorageRpcMessageKind::ReadHandlesRelease,
+            ] {
+                assert!(principal_allows_operation(principal, kind));
+            }
+        }
+        for principal in [&storage, &maintenance] {
+            assert!(!principal_allows_operation(
+                principal,
+                StorageRpcMessageKind::ReadHandlesAcquire
+            ));
+        }
         for kind in kinds {
             assert!(
                 [&frontend, &storage, &admin, &maintenance,]

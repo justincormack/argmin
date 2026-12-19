@@ -83,7 +83,12 @@ fn exclusion_case(writer: Writer, after_publication: bool, locked_delete: bool) 
         }
     });
     paused_rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(node.read_shard_file(0, &key).is_ok(), after_publication);
+    let path = PgStore::shard_path_for_shards_dir(&tmp.path().join("pg-0000/shards"), &key);
+    assert_eq!(path.exists(), after_publication);
+    assert!(matches!(
+        node.read_shard_file(0, &key),
+        Err(StoreError::ShardMutationInProgress)
+    ));
 
     let (blocked_tx, blocked_rx) = mpsc::channel();
     let expected_key = key.clone();
@@ -141,7 +146,7 @@ fn shard_file_mutations_recheck_deadline_after_waiting_for_delete() {
         let writer_gate = Arc::clone(&gate);
         let writer_node = Arc::clone(&node);
         let writer_key = key.clone();
-        let writing = gate.delete(&key, || {
+        let writing = gate.entry(&key).unwrap().delete(|| {
             let writing = std::thread::spawn(move || {
                 let clock = crate::clock::test_time_override_guard(1_000);
                 let control = clock.control();
@@ -202,19 +207,19 @@ fn shard_file_mutations_allow_concurrent_publishers_and_reclaim_entries() {
     let other_gate = Arc::clone(&gate);
     let other_key = key.clone();
     let first = std::thread::spawn(move || {
-        other_gate.publish(&other_key, || {
+        other_gate.entry(&other_key).unwrap().publish(|| {
             entered_tx.send(()).unwrap();
             resume_rx.recv_timeout(WAIT).unwrap();
         });
     });
     entered_rx.recv_timeout(WAIT).unwrap();
-    let entry = gate.entry(&key);
+    let entry = gate.entry(&key).unwrap();
     assert!(entry.lock().try_read().is_ok());
     assert!(matches!(
         entry.lock().try_write(),
         Err(TryLockError::WouldBlock)
     ));
-    gate.publish(&key, || {});
+    gate.entry(&key).unwrap().publish(|| {});
     drop(entry);
     assert_eq!(gate.entries.lock().unwrap().len(), 1);
     resume_tx.send(()).unwrap();
@@ -239,13 +244,13 @@ fn shard_file_mutations_reclaim_after_overlapping_finishers() {
         let first_gate = &gate;
         let first_key = &key;
         let first = scope.spawn(move || {
-            first_gate.publish(first_key, || {
+            first_gate.entry(first_key).unwrap().publish(|| {
                 entered_tx.send(()).unwrap();
                 finish_rx.recv_timeout(WAIT).unwrap();
             });
         });
         entered_rx.recv_timeout(WAIT).unwrap();
-        gate.publish(&key, || {
+        gate.entry(&key).unwrap().publish(|| {
             // Both publishers own an entry before either finishes. Pause the
             // first after releasing the registry mutex but before Drop returns.
             finish_tx.send(()).unwrap();
@@ -267,23 +272,31 @@ fn shard_file_mutations_release_after_errors_and_unwind() {
     for delete in [false, true] {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if delete {
-                gate.delete(&key, || panic!("injected delete unwind"));
+                gate.entry(&key)
+                    .unwrap()
+                    .delete(|| panic!("injected delete unwind"));
             } else {
-                gate.publish(&key, || panic!("injected write unwind"));
+                gate.entry(&key)
+                    .unwrap()
+                    .publish(|| panic!("injected write unwind"));
             }
         }));
         assert!(result.is_err());
         assert!(gate.entries.lock().unwrap().is_empty());
         assert_eq!(
-            gate.publish(&key, || Err::<(), _>("write error")),
+            gate.entry(&key)
+                .unwrap()
+                .publish(|| Err::<(), _>("write error")),
             Err("write error")
         );
         assert_eq!(
-            gate.delete(&key, || Err::<(), _>("delete error")),
+            gate.entry(&key)
+                .unwrap()
+                .delete(|| Err::<(), _>("delete error")),
             Err("delete error")
         );
         assert!(gate.entries.lock().unwrap().is_empty());
-        gate.publish(&key, || {});
-        gate.delete(&key, || {});
+        gate.entry(&key).unwrap().publish(|| {});
+        gate.entry(&key).unwrap().delete(|| {});
     }
 }

@@ -152,26 +152,33 @@ review.
 
 ### 1.1 Fence Physical Shard Identity Across Epochs
 
-Close the still-open `RPC4` mechanism from the July reviews and
-`guides/storage-cluster-invariants.md`: epoch-bearing `ShardLocation` values can
-name the same physical shard file. Read handles and delete fences must therefore
-key the physical object independently of routing epoch.
+Implemented 2026-12-19. The storage node and opened data PG select a shared
+file registry. The shard key includes the index and selects one file across
+all route epochs. Locked and unlocked reads, repair publication, backfill,
+reclaim and scavenging use that registry. A conflict returns immediately,
+leaving durable cleanup available for retry. No additional durable write or
+sync is needed.
 
-- define one canonical physical shard identity, at least `(data_pg_id,
-  shard_key, shard_index/node where required)`;
-- acquire all-or-release read protection for every physical shard candidate
-  used by EC reconstruction;
-- require reclaim, repair replacement, backfill cleanup, and scavenging to
-  consult the same identity fence;
-- retain route/epoch validation for authority, but do not use it as the file
-  identity; and
-- test old/new routes that alias one file, retained reads concurrent with
-  reclaim, repair replacement, and process restart.
+Current recovery rolls back incomplete batches before excluding an unavailable
+owner. Retained recovery pins eligible reachable candidates before copying
+any bytes, using storage RPC v42 `RetainedReadHandlesAcquire` and the same
+connection for the historical read. The retained pin grants no active read
+authority. Disconnect releases it. Restart requires fresh handles.
 
-Implement the fence independently of whether physical files remain stable or
-later become generation-addressed. If the versioned-file option is adopted, it
-must preserve the same read-handle, publication, scavenging, and reclaim
-invariants rather than replacing them with implicit filename assumptions.
+The v41 frames remain rejection fixtures. A delayed Unix read regression
+checks that transport timeout disconnects the session while k surviving
+shards still reconstruct the segment. A concurrent deletion on unused
+parity during handle acquisition leaves both durable and queued repair empty.
+With fewer than k survivors, active and retained acquisition conflicts
+map to `503 SlowDown` and defer backfill. Unrelated deletion failures remain
+hard errors.
+
+Regression coverage includes both cross-epoch race orders, a busy second
+candidate, parity protection during reconstruction, repair and deletion
+against live pins, and store reopen. The Unix retained cleanup test exercises
+an epoch 7 read against an epoch 9 deletion on the same file. The invariant
+is recorded in [storage cluster invariants](../guides/storage-cluster-invariants.md).
+Any future generation-addressed layout must preserve this exclusion.
 
 ### 1.2 Contain Recovery Failure Per PG
 
@@ -1126,7 +1133,7 @@ This follow-up is complete when:
 Carried forward from the completed multihost plan:
 
 - incomplete Phase 11 cleanup/runtime-state convergence;
-- physical shard identity fencing;
+- physical shard identity fencing (implemented in §1.1);
 - background admission and historical checkpoint policy tuning;
 - dynamic topology, membership, replacement, and expansion;
 - automatic unavailable-node PG reconciliation onto committed spare capacity;

@@ -79,8 +79,13 @@ converted to missing-upload errors.
 ### Local shard-file mutation exclusion
 
 Each opened PG owns a process-local, per-`ShardKey` file-mutation registry shared
-by `PgStore` and `SharedStorageNode`'s unlocked file facade. Publishers take
-shared access; deletion takes exclusive access. Hold access through final-name
+by `PgStore` and `SharedStorageNode`'s unlocked file facade. A registry entry
+holds either a count of read pins or the lock shared by queued and active
+mutations. The registry and key identify the file independently of routing
+epoch. Acquisition fails immediately on a reader/mutator conflict, so a
+worker holding the PG mutex never waits for a remote reader. Session pins
+span calls. Standalone file reads pin through the copy. Among mutations,
+publishers take shared access and deletion takes exclusive access. Hold access through final-name
 publication/unlink, its directory sync and file `WriteAck` production. Multiple
 matching publishers retain the hard-link path's existing concurrency semantics;
 unrelated keys and separate PGs use independent locks. Entries are removed when
@@ -95,9 +100,9 @@ and no network request may run under either lock. Captured effect fences are
 checked inside the guarded file operation, so waiting cannot turn an expired
 request into a new publication.
 
-This guard serializes local file effects, not allocation or cleanup authority.
-It does not revoke a delayed request, establish a durable owner, or protect
-payload after the file operation returns. Separate acknowledgement-row mutation
+The registry serializes local file effects. Protection ends with the last
+pin or mutation guard. Durable ownership and revocation of delayed requests
+require independent checks. Separate acknowledgement-row mutation
 remains under its owning PG's SQL/lock boundary; file acknowledgement production
 is not a cross-node acknowledgement-persistence lease. The durable-cleanup plan
 must still establish finite write authority, reference protection and closure

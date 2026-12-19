@@ -1,7 +1,7 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Process-local exclusion between final-file publication and deletion.
+//! Process-local exclusion for physical shard reads, publication and deletion.
 //!
 //! One registry belongs to an opened PG and is shared by its locked store and
 //! unlocked file-IO facade. It is not durable write authority: a delayed request
@@ -58,7 +58,7 @@ type MutationHook = Box<dyn FnOnce(&ShardKey) + Send>;
 
 #[derive(Default)]
 pub(in crate::node_runtime) struct ShardFileMutations {
-    entries: Mutex<HashMap<ShardKey, Arc<RwLock<()>>>>,
+    entries: Mutex<HashMap<ShardKey, Access>>,
     // Rebuilt from the PG's durable revocation table before serving file I/O.
     revoked: RwLock<HashSet<ShardKey>>,
     #[cfg(test)]
@@ -69,7 +69,37 @@ pub(in crate::node_runtime) struct ShardFileMutations {
     after_entry_release: Mutex<Option<MutationHook>>,
 }
 
-struct Entry<'a> {
+// The registry selects the node and PG. ShardKey (including its index)
+// selects the filename, independently of the epoch used to authorize IO.
+// Never wait for a session to release a pin while holding a PG lock.
+enum Access {
+    Readers(usize),
+    Mutations(Arc<RwLock<()>>),
+}
+
+pub(in crate::node_runtime) struct ShardReadPin {
+    registry: Arc<ShardFileMutations>,
+    key: ShardKey,
+}
+
+impl Drop for ShardReadPin {
+    fn drop(&mut self) {
+        let mut entries = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(Access::Readers(count)) = entries.get_mut(&self.key) else {
+            unreachable!("live pin owns a reader count")
+        };
+        *count -= 1;
+        if *count == 0 {
+            entries.remove(&self.key);
+        }
+    }
+}
+
+pub(in crate::node_runtime) struct Entry<'a> {
     registry: &'a ShardFileMutations,
     key: ShardKey,
     // Taken only by Drop, so its reference can be released under the registry mutex.
@@ -105,40 +135,57 @@ impl ShardFileMutations {
         Ok(())
     }
 
-    fn entry(&self, key: &ShardKey) -> Entry<'_> {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        Entry {
-            registry: self,
+    pub(in crate::node_runtime) fn pin(
+        self: &Arc<Self>,
+        key: &ShardKey,
+    ) -> Result<ShardReadPin, StoreError> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Access::Readers(count) = entries.entry(key.clone()).or_insert(Access::Readers(0))
+        else {
+            return Err(StoreError::ShardMutationInProgress);
+        };
+        *count += 1;
+        Ok(ShardReadPin {
+            registry: Arc::clone(self),
             key: key.clone(),
-            lock: Some(Arc::clone(entries.entry(key.clone()).or_default())),
-        }
+        })
     }
 
-    pub(in crate::node_runtime) fn publish<T>(
-        &self,
-        key: &ShardKey,
-        action: impl FnOnce() -> T,
-    ) -> T {
-        let entry = self.entry(key);
+    pub(in crate::node_runtime) fn entry(&self, key: &ShardKey) -> Result<Entry<'_>, StoreError> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Access::Mutations(lock) = entries
+            .entry(key.clone())
+            .or_insert_with(|| Access::Mutations(Arc::default()))
+        else {
+            return Err(StoreError::ShardReadInProgress);
+        };
+        Ok(Entry {
+            registry: self,
+            key: key.clone(),
+            lock: Some(Arc::clone(lock)),
+        })
+    }
+}
+
+impl Entry<'_> {
+    pub(in crate::node_runtime) fn publish<T>(self, action: impl FnOnce() -> T) -> T {
+        #[cfg(test)]
+        let key = &self.key;
         // Concurrent exact publications keep the existing hard-link semantics.
         // Poison carries no protected data here: unwind has ended that IO task.
-        let _guard = match entry.lock().try_read() {
+        let _guard = match self.lock().try_read() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 {
                     test_hook::run(test_hook::Point::PublishWaiting, key);
-                    let hook = self.before_publish_wait.lock().unwrap().take();
+                    let hook = self.registry.before_publish_wait.lock().unwrap().take();
                     if let Some(hook) = hook {
                         hook(key);
                     }
                 }
-                entry
-                    .lock()
+                self.lock()
                     .read()
                     .unwrap_or_else(|error| error.into_inner())
             }
@@ -146,26 +193,22 @@ impl ShardFileMutations {
         action()
     }
 
-    pub(in crate::node_runtime) fn delete<T>(
-        &self,
-        key: &ShardKey,
-        action: impl FnOnce() -> T,
-    ) -> T {
-        let entry = self.entry(key);
-        let _guard = match entry.lock().try_write() {
+    pub(in crate::node_runtime) fn delete<T>(self, action: impl FnOnce() -> T) -> T {
+        #[cfg(test)]
+        let key = &self.key;
+        let _guard = match self.lock().try_write() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 {
                     test_hook::run(test_hook::Point::DeleteWaiting, key);
-                    let hook = self.before_delete_wait.lock().unwrap().take();
+                    let hook = self.registry.before_delete_wait.lock().unwrap().take();
                     if let Some(hook) = hook {
                         hook(key);
                     }
                 }
-                entry
-                    .lock()
+                self.lock()
                     .write()
                     .unwrap_or_else(|error| error.into_inner())
             }

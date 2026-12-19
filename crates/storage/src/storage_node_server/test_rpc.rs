@@ -4663,6 +4663,175 @@
     }
 
     #[test]
+    fn physical_shard_fence_spans_epochs_but_read_authority_does_not() {
+        use crate::node_runtime::clients::ShardReadHandleNodeClient;
+        use crate::node_runtime::traits::ShardStore;
+
+        let tmp = test_util::tempdir();
+        let old = test_location(1, 0, 7);
+        let current = test_location(2, 0, 7);
+        let key = test_shard_key(0);
+        {
+            let node = Arc::new(SharedStorageNode::open(tmp.path(), &[0]).unwrap());
+            let ack = node
+                .get_pg(0)
+                .unwrap()
+                .write_shard(&key, b"original")
+                .unwrap();
+            let shared = Arc::new(Mutex::new(StorageNodeReadHandleState::default()));
+            let mut session = StorageNodeSession::new(Arc::clone(&shared), Arc::clone(&node));
+            let acquire = || ValidatedReadHandleAcquireRequest {
+                scope: ReadHandleScope::Active,
+                read_operation_id: "current".to_string(),
+                entries: vec![(current, key.clone())],
+            };
+            shared.lock().unwrap().try_begin_delete(old, &key).unwrap();
+            assert_eq!(
+                session.acquire_read_handles(acquire()).unwrap_err().code,
+                StorageRpcErrorCode::ShardDeleteInProgress
+            );
+            shared.lock().unwrap().finish_delete(old, &key);
+            session.acquire_read_handles(acquire()).unwrap();
+            session.require_active_read_handle(current, &key).unwrap();
+            session.require_active_read_handle(old, &key).unwrap_err();
+            assert_eq!(
+                shared
+                    .lock()
+                    .unwrap()
+                    .try_begin_delete(old, &key)
+                    .unwrap_err()
+                    .code,
+                StorageRpcErrorCode::ResourceExhausted
+            );
+            // Maintenance bypasses RPC admission and still sees the pin.
+            assert!(matches!(
+                node.write_shard_file(0, &key, b"repair"),
+                Err(StoreError::ShardReadInProgress)
+            ));
+            assert!(matches!(
+                node.get_pg(0).unwrap().delete_shard(&key),
+                Err(StoreError::ShardReadInProgress)
+            ));
+            let local = LocalStorageNodeClient::new(old.node_id(), Arc::clone(&node));
+            let mut lease = local
+                .open_shard_read_handle_route(old.cluster_epoch(), "retained", vec![(old, key.clone())])
+                .unwrap()
+                .acquire()
+                .unwrap();
+            drop(session);
+            assert!(matches!(
+                node.delete_shard_file(0, &key),
+                Err(StoreError::ShardReadInProgress)
+            ));
+            let mut dst = [0; 8];
+            lease
+                .read_placed_shard_range_into(old, &key, ack, 0, &mut dst)
+                .unwrap();
+            assert_eq!(&dst, b"original");
+            lease.release().unwrap();
+            node.write_shard_file(0, &key, b"original").unwrap();
+            // Disconnect without explicit release before reopening the store.
+            let mut session = StorageNodeSession::new(shared, Arc::clone(&node));
+            session.acquire_read_handles(acquire()).unwrap();
+        }
+        let reopened = SharedStorageNode::open(tmp.path(), &[0]).unwrap();
+        assert_eq!(reopened.read_shard_file(0, &key).unwrap(), b"original");
+        reopened.get_pg(0).unwrap().delete_shard(&key).unwrap();
+        assert!(matches!(
+            reopened.read_shard_file(0, &key),
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn physical_shard_busy_candidate_releases_entire_read_handle_batch() {
+        let tmp = test_util::tempdir();
+        let node = Arc::new(SharedStorageNode::open(tmp.path(), &[0]).unwrap());
+        let shared = Arc::new(Mutex::new(StorageNodeReadHandleState::default()));
+        let mut session = StorageNodeSession::new(Arc::clone(&shared), Arc::clone(&node));
+        let first = test_location(2, 0, 7);
+        let second = test_location_with_shard(2, 0, 7, 1);
+        let gate = node.get_pg(0).unwrap().shard_file_mutations();
+        let acquire = || ValidatedReadHandleAcquireRequest {
+            scope: ReadHandleScope::Active,
+            read_operation_id: "batch".to_string(),
+            entries: vec![(first, test_shard_key(0)), (second, test_shard_key(1))],
+        };
+        gate.entry(&test_shard_key(1)).unwrap().delete(|| {
+            assert_eq!(
+                session.acquire_read_handles(acquire()).unwrap_err().code,
+                StorageRpcErrorCode::ResourceExhausted
+            );
+            assert_eq!(shared.lock().unwrap().live_read_operations, 0);
+            node.write_shard_file(0, &test_shard_key(0), b"released")
+                .unwrap();
+        });
+        session.acquire_read_handles(acquire()).unwrap();
+        session.release_read_handles("batch");
+        node.delete_shard_file(0, &test_shard_key(0)).unwrap();
+    }
+
+    #[test]
+    fn retained_read_handle_rejects_future_epoch_and_cannot_authorize_active_reads() {
+        let tmp = test_util::tempdir();
+        let config = test_config(&tmp);
+        private_socket_dir(config.socket_path.parent().unwrap());
+        let server = Arc::new(StorageNodeServer::bind(config.clone()).unwrap());
+        let node = server.test_storage_node();
+        let location = test_location(1, 0, 7);
+        let key = test_shard_key(0);
+        let ack = node.write_shard_file(0, &key, b"retained").unwrap();
+        let worker = Arc::clone(&server);
+        let join = thread::spawn(move || worker.accept_one().unwrap());
+        let mut client = UnixStream::connect(config.socket_path).unwrap();
+        let future = send_frame(
+            &mut client,
+            1,
+            StorageRpcMessageKind::RetainedReadHandlesAcquire,
+            read_handle_acquire_payload("retained", test_location(2, 0, 7)),
+        );
+        assert_eq!(
+            decode_storage_rpc_response_payload(&future.payload)
+                .unwrap()
+                .unwrap_err()
+                .code,
+            StorageRpcErrorCode::StaleShardLocation
+        );
+        assert_eq!(server.read_handle_count(location), 0);
+        let acquired = send_frame(
+            &mut client,
+            2,
+            StorageRpcMessageKind::RetainedReadHandlesAcquire,
+            read_handle_acquire_payload("retained", location),
+        );
+        decode_storage_rpc_response_payload(&acquired.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.read_handle_count(location), 1);
+        let read = send_frame(
+            &mut client,
+            3,
+            StorageRpcMessageKind::ShardRead,
+            encode_shard_read_request(&StorageRpcShardReadRequest {
+                location: location.into(),
+                shard_key: key.clone(),
+                expected_ack: ack,
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            decode_storage_rpc_response_payload(&read.payload)
+                .unwrap()
+                .unwrap_err()
+                .code,
+            StorageRpcErrorCode::PayloadDecode
+        );
+        drop(client);
+        join.join().unwrap();
+        node.delete_shard_file(0, &key).unwrap();
+    }
+
+    #[test]
     fn storage_node_server_validates_route_before_acquiring_read_handle() {
         let tmp = test_util::tempdir();
         let config = test_config(&tmp);
@@ -4781,14 +4950,15 @@
     #[test]
     fn storage_node_session_rejects_read_operation_count_over_limit() {
         let shared_handles = Arc::new(Mutex::new(StorageNodeReadHandleState::default()));
-        let node =
-            Arc::new(SharedStorageNode::topology_only(&[0], EcShape { k: 1, m: 0 }).unwrap());
+        let tmp = test_util::tempdir();
+        let node = Arc::new(SharedStorageNode::open(tmp.path(), &[0]).unwrap());
         let mut session = StorageNodeSession::new(Arc::clone(&shared_handles), node);
         let location = test_location(1, 0, 7);
 
         for i in 0..STORAGE_NODE_MAX_READ_OPERATIONS_PER_SESSION {
             session
                 .acquire_read_handles(ValidatedReadHandleAcquireRequest {
+                    scope: ReadHandleScope::Active,
                     read_operation_id: format!("read-op-{i}"),
                     entries: vec![(location, test_shard_key(location.shard_index().get()))],
                 })
@@ -4796,6 +4966,7 @@
         }
         let error = session
             .acquire_read_handles(ValidatedReadHandleAcquireRequest {
+                scope: ReadHandleScope::Active,
                 read_operation_id: "read-op-over-limit".to_string(),
                 entries: vec![(location, test_shard_key(location.shard_index().get()))],
             })

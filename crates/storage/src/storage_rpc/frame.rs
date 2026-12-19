@@ -242,7 +242,7 @@ fn message_kind_request_max_payload_len(
         StorageRpcMessageKind::ShardWrite | StorageRpcMessageKind::ShardRepairWrite => {
             STORAGE_RPC_MAX_PAYLOAD_LEN
         }
-        StorageRpcMessageKind::ReadHandlesAcquire => {
+        StorageRpcMessageKind::ReadHandlesAcquire | StorageRpcMessageKind::RetainedReadHandlesAcquire => {
             STORAGE_RPC_MAX_READ_HANDLE_ACQUIRE_PAYLOAD_LEN
         }
         StorageRpcMessageKind::ReadHandlesRelease => {

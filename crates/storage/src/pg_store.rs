@@ -162,7 +162,7 @@ use schema::{init_pg_schema, require_current_pg_schema};
 pub(in crate::node_runtime) use allocation_lifetime::ReplacementLifetime as PgAllocationReplacement;
 #[cfg(test)]
 pub(in crate::node_runtime) use shard_file_mutations::test_hook as shard_file_mutation_test_hook;
-pub(in crate::node_runtime) use shard_file_mutations::ShardFileMutations;
+pub(in crate::node_runtime) use shard_file_mutations::{ShardFileMutations, ShardReadPin};
 
 #[cfg(test)]
 pub(crate) use crate::control_plane::METADATA_CANONICAL_STATE_ENCODING_VERSION;

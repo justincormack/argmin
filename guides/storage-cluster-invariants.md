@@ -297,10 +297,7 @@ families as follows:
   drains, and control-plane activation cannot precede the persisted previous
   primary deadline. This is the completion guard for non-metadata effects.
 
-This closes the DCC-1 validate-then-transition race by effect. It does not
-close RPC4: retained cleanup locations from different epochs can still name
-the same physical shard file, so physical shard identity must be fenced across
-epochs separately. The socket-level
+This closes the DCC-1 validate-then-transition race by effect. The socket-level
 `storage_node_route_transition_orders_old_command_before_successor_activation`
 regression pins an admitted old command behind the session PG lock, starts the
 Peering transition, releases the lock through the drain-safe cleanup frame,
@@ -660,6 +657,24 @@ segment. A batched reader additionally retains the exact shard-index subset
 for which read handles were acquired and rejects access to every other index.
 The write-side publish validator uses the same reader to prove acknowledged
 shard files still match their `WriteAck` before publishing metadata.
+
+**RPC4.** Two routes to the same node, data PG and shard key share a physical
+file fence across epochs. The key includes the shard index. Active read
+authority still requires the exact epoch and key. A retained read handle
+can exclude mutations but cannot authorize an active read. Each historical
+read revalidates its retained route.
+
+Recovery pins its candidate set before copying data, including parity.
+Current-route acquisition rolls back partial batches before retrying with a
+smaller set. Historical recovery selects reachable eligible owners, keeping
+the pin and read on the same session. It needs at least k candidates before
+copying. Only owned bytes participate in reconstruction after release.
+A mutation conflict during acquisition is temporary unavailability and
+provides no evidence for repair. An interrupted exchange closes the session
+so a late reply cannot be consumed by a subsequent release.
+Disconnect and restart discard volatile pins. A new session must revalidate
+the route and acquire fresh handles. Durable work and write revocations
+remain independent of these pins. See [local file exclusion](object-concurrency.md#local-shard-file-mutation-exclusion).
 
 `ReleasedObjectPayloadLease::remaining`, `ReleasedObjectPayloadLease::payload_reclaim_exists`,
 and `ReleasedObjectPayloadLease::enqueue_object_payload_reclaim` are release

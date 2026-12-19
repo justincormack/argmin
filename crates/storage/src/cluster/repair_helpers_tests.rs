@@ -378,6 +378,7 @@ fn metadata_command_checkpoint_record_decision(
 fn shard_backfill_candidate_error_is_deferred(error: &StoreError) -> bool {
     match error {
         StoreError::ShardStore { source, .. } => shard_backfill_candidate_error_is_deferred(source),
+        _ if error.is_read_handle_delete_conflict() => true,
         StoreError::PgNotActive { .. }
         | StoreError::ShardPgNotActive { .. }
         | StoreError::StalePayloadOperation { .. }
@@ -388,6 +389,8 @@ fn shard_backfill_candidate_error_is_deferred(error: &StoreError) -> bool {
         | StoreError::RouteMapExpired { .. }
         | StoreError::StaleShardOperation { .. }
         | StoreError::StaleShardLocation { .. }
+        | StoreError::ShardReadInProgress
+        | StoreError::ShardMutationInProgress
         | StoreError::StorageRpcResourceExhausted { .. } => true,
         StoreError::Io {
             context: "connect storage-node RPC socket",
@@ -591,7 +594,15 @@ fn storage_node_transport_unavailable(error: &StoreError) -> bool {
 fn placed_segment_recoverable_shard_error(
     error: ShardIoError,
 ) -> Result<RecoverableShardReadFailure, StoreError> {
-    let temporarily_unavailable = matches!(&error, ShardIoError::Store { source, .. } if storage_node_transport_unavailable(source));
+    // A racing publication or deletion supplies no evidence of damage.
+    let temporarily_unavailable = matches!(&error, ShardIoError::Store { source, .. }
+        if storage_node_transport_unavailable(source) || source.is_read_handle_delete_conflict() || matches!(source,
+            StoreError::ShardMutationInProgress
+            | StoreError::StorageRpcResourceExhausted {
+                operation: "read handles acquire" | "retained read handles acquire" | "shard read" | "shard read range"
+                    | "shard historical read" | "shard historical read range", ..
+            }
+        ));
     if temporarily_unavailable {
         return Ok(RecoverableShardReadFailure::TemporarilyUnavailable(
             shard_io_error_to_store(error),
@@ -609,14 +620,6 @@ fn placed_segment_recoverable_shard_error(
         }
         | ShardIoError::Store {
             source: StoreError::ShardAckMismatch { .. },
-            ..
-        }
-        | ShardIoError::Store {
-            source:
-                StoreError::StorageRpcShardDeleteInProgress {
-                    operation: "read handles acquire",
-                    ..
-                },
             ..
         } => Ok(RecoverableShardReadFailure::RepairRequired),
         ShardIoError::Store {
@@ -951,21 +954,22 @@ mod reissue_decision_tests {
 
     #[test]
     fn placed_segment_direct_read_recovers_when_read_handle_acquire_hits_delete_fence() {
-        let error = ShardIoError::Store {
-            node_id: 5,
-            pg_id: 13,
-            cluster_epoch: ClusterEpoch::INITIAL,
-            source: StoreError::StorageRpcShardDeleteInProgress {
+        for operation in ["read handles acquire", "retained read handles acquire"] {
+            let error = ShardIoError::Store {
                 node_id: 5,
-                operation: "read handles acquire",
-                detail: crate::StorageNodeFailureDetail::new("shard is being deleted"),
-            },
-        };
-
-        assert!(matches!(
-            placed_segment_recoverable_shard_error(error),
-            Ok(RecoverableShardReadFailure::RepairRequired)
-        ));
+                pg_id: 13,
+                cluster_epoch: ClusterEpoch::INITIAL,
+                source: StoreError::StorageRpcShardDeleteInProgress {
+                    node_id: 5,
+                    operation,
+                    detail: crate::StorageNodeFailureDetail::new("shard is being deleted"),
+                },
+            };
+            assert!(matches!(
+                placed_segment_recoverable_shard_error(error),
+                Ok(RecoverableShardReadFailure::TemporarilyUnavailable(_))
+            ));
+        }
     }
 
     #[test]
@@ -981,10 +985,10 @@ mod reissue_decision_tests {
             },
         };
 
-        assert!(matches!(
-            placed_segment_recoverable_shard_error(error),
-            Err(StoreError::ShardStore { .. })
-        ));
+        let error = placed_segment_recoverable_shard_error(error).unwrap_err();
+        assert!(matches!(error, StoreError::ShardStore { .. }));
+        assert!(!shard_backfill_candidate_error_is_deferred(&error));
+        assert_eq!(error.operation_failure_class(), crate::StoreOperationFailureClass::Other);
     }
 
     #[test]

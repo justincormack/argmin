@@ -6,7 +6,7 @@ use super::*;
 pub(crate) struct UnixStorageNodeReadHandleSession {
     node_id: NodeId,
     route_cluster_epoch: ClusterEpoch,
-    connection: StorageRpcRequestConnection,
+    connection: Option<StorageRpcRequestConnection>,
     next_request_id: u64,
     io_timeout: Duration,
     last_connection_reusable: bool,
@@ -125,7 +125,7 @@ impl UnixStorageNodeClient {
         Ok(UnixStorageNodeReadHandleSession {
             node_id: self.node_id,
             route_cluster_epoch: self.cluster_epoch,
-            connection,
+            connection: Some(connection),
             next_request_id: 1,
             io_timeout,
             last_connection_reusable: false,
@@ -167,7 +167,7 @@ impl UnixStorageNodeClient {
         Ok(UnixStorageNodeReadHandleSession {
             node_id: self.node_id,
             route_cluster_epoch: self.cluster_epoch,
-            connection,
+            connection: Some(connection),
             next_request_id: 1,
             io_timeout,
             last_connection_reusable: false,
@@ -300,6 +300,19 @@ impl UnixStorageNodeReadHandleSession {
         read_operation_id: impl Into<String>,
         entries: Vec<(crate::cluster::ShardLocation, ShardKey)>,
     ) -> Result<Vec<crate::cluster::ShardLocation>, StoreError> {
+        self.acquire_handles(
+            StorageRpcMessageKind::ReadHandlesAcquire,
+            read_operation_id,
+            entries,
+        )
+    }
+
+    fn acquire_handles(
+        &mut self,
+        kind: StorageRpcMessageKind,
+        read_operation_id: impl Into<String>,
+        entries: Vec<(crate::cluster::ShardLocation, ShardKey)>,
+    ) -> Result<Vec<crate::cluster::ShardLocation>, StoreError> {
         let (locations, shard_keys): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         let read_operation_id = read_operation_id.into();
         let request = StorageRpcReadHandleAcquireRequest {
@@ -310,7 +323,7 @@ impl UnixStorageNodeReadHandleSession {
         let payload = encode_read_handle_acquire_request(&request).map_err(|error| {
             self.rpc_payload_error("encode read handle acquire request", error.to_string())
         })?;
-        let response = self.rpc_request(StorageRpcMessageKind::ReadHandlesAcquire, payload)?;
+        let response = self.rpc_request(kind, payload)?;
         let response = decode_read_handle_acquire_response(&response).map_err(|error| {
             self.rpc_payload_error("decode read handle acquire response", error.to_string())
         })?;
@@ -331,6 +344,11 @@ impl UnixStorageNodeReadHandleSession {
         &mut self,
         read_operation_id: impl Into<String>,
     ) -> Result<(), StoreError> {
+        if self.connection.is_none() {
+            // Disconnect releases every pin owned by the session.
+            self.active_read_operation_ids.clear();
+            return Ok(());
+        }
         let read_operation_id = read_operation_id.into();
         let request = StorageRpcReadHandleReleaseRequest {
             read_operation_id: read_operation_id.clone(),
@@ -517,7 +535,18 @@ impl UnixStorageNodeReadHandleSession {
                 "storage-node read-handle RPC deadline overflowed".to_string(),
             )
         })?;
-        self.connection
+        // A timeout may leave a late response on the stream. Only restore
+        // the connection after receiving a complete, matching response.
+        let mut connection = self
+            .connection
+            .take()
+            .ok_or_else(|| StoreError::StorageRpc {
+                node_id: self.node_id.as_u32(),
+                operation: kind.operation_name(),
+                failure: StorageRpcErrorCode::TransportClosed,
+                detail: crate::StorageNodeFailureDetail::new("read-handle session disconnected"),
+            })?;
+        connection
             .stream_mut()
             .set_operation_deadline(deadline)
             .map_err(|source| StoreError::Io {
@@ -537,14 +566,14 @@ impl UnixStorageNodeReadHandleSession {
             payload,
         };
         let request_proof = write_unix_storage_rpc_request(
-            self.connection.stream_mut(),
+            connection.stream_mut(),
             self.node_id,
             self.rpc_auth.as_deref(),
             &request,
             "write read-handle RPC request",
         )?;
         let response = read_unix_storage_rpc_response(
-            self.connection.stream_mut(),
+            connection.stream_mut(),
             self.node_id,
             self.rpc_auth.as_deref(),
             request_proof.as_ref(),
@@ -564,6 +593,7 @@ impl UnixStorageNodeReadHandleSession {
                 .map_err(|error| {
                     self.rpc_payload_error("decode read-handle RPC response", error.to_string())
                 })?;
+        self.connection = Some(connection);
         self.last_connection_reusable = response.connection_reusable;
         match response.response {
             Ok(payload) => Ok(payload),
@@ -573,7 +603,9 @@ impl UnixStorageNodeReadHandleSession {
 
     fn mark_connection_reusable_if_server_allows(&mut self) {
         if self.last_connection_reusable {
-            self.connection.mark_reusable();
+            if let Some(connection) = &mut self.connection {
+                connection.mark_reusable();
+            }
         }
     }
 
@@ -2671,6 +2703,57 @@ impl MetadataCommandNodeClient for UnixStorageNodeMetadataCommandSession {
         MetadataCommandRecoveryCriticalSection::record_metadata_command_abandoned(self, command)
     }
 }
+struct UnixRetainedShardReadLease {
+    session: UnixStorageNodeReadHandleSession,
+    request: StorageRpcHistoricalShardReadRequest,
+}
+
+// Each retained candidate has a dedicated session. Disconnect also releases
+// the operation if a later candidate or the caller fails.
+const RETAINED_READ_ID: &str = "retained-candidate";
+
+impl UnixStorageNodeClient {
+    pub(super) fn acquire_retained_shard_read(
+        &self,
+        location: crate::cluster::ShardLocation,
+        key: ShardKey,
+    ) -> Result<Box<dyn RetainedShardReadLease>, StoreError> {
+        let mut session = self.open_read_handle_session()?;
+        session.acquire_handles(
+            StorageRpcMessageKind::RetainedReadHandlesAcquire,
+            RETAINED_READ_ID,
+            vec![(location, key.clone())],
+        )?;
+        Ok(Box::new(UnixRetainedShardReadLease {
+            session,
+            request: StorageRpcHistoricalShardReadRequest {
+                location: location.into(),
+                shard_key: key,
+            },
+        }))
+    }
+}
+
+impl RetainedShardReadLease for UnixRetainedShardReadLease {
+    fn read(&mut self) -> Result<(Vec<u8>, WriteAck), StoreError> {
+        let payload = encode_historical_shard_read_request(&self.request).map_err(|error| {
+            self.session
+                .rpc_payload_error("encode historical shard read request", error.to_string())
+        })?;
+        let response = self
+            .session
+            .rpc_request(StorageRpcMessageKind::ShardHistoricalRead, payload)?;
+        decode_historical_shard_read_response(&response).map_err(|error| {
+            self.session
+                .rpc_payload_error("decode historical shard read response", error.to_string())
+        })
+    }
+
+    fn release(mut self: Box<Self>) -> Result<(), StoreError> {
+        self.session.release_read_handles(RETAINED_READ_ID)
+    }
+}
+
 impl ShardReadHandleNodeClient for UnixStorageNodeClient {
     fn open_shard_read_handle_route(
         &self,
@@ -3087,9 +3170,9 @@ mod tests {
         let read_session = UnixStorageNodeReadHandleSession {
             node_id: NodeId::new(8),
             route_cluster_epoch: ClusterEpoch::new(1).unwrap(),
-            connection: StorageRpcRequestConnection::unpooled_for_test(
+            connection: Some(StorageRpcRequestConnection::unpooled_for_test(
                 accepted_unix_stream(read_stream, Instant::now() + io_timeout).unwrap(),
-            ),
+            )),
             next_request_id: 1,
             io_timeout,
             last_connection_reusable: false,

@@ -1,14 +1,42 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact RPC v41 evidence for both durable reclaim payload layouts, with
-//! immutable v40 predecessor rejection evidence.
+//! Exact RPC v42 evidence for both durable reclaim payload layouts, with
+//! immutable v41 predecessor rejection evidence.
 
 use super::*;
 use std::num::NonZeroU32;
 
-const FROZEN: &str = include_str!("testdata/reclaim_rpc_v41.hex");
-const OPTIONAL_FROZEN: &str = include_str!("testdata/reclaim_optional_rpc_v41.hex");
+const FROZEN: &str = include_str!("testdata/reclaim_rpc_v42.hex");
+const OPTIONAL_FROZEN: &str = include_str!("testdata/reclaim_optional_rpc_v42.hex");
+
+#[test]
+fn reclaim_rpc_v41_predecessor_frames_are_rejected() {
+    for (fixture, expected_sha256) in [
+        (
+            include_str!("testdata/reclaim_rpc_v41.hex"),
+            "3b04b08ed22f6318e1a999788a04f09cdb4e277de89f955ba6631c77d7903649",
+        ),
+        (
+            include_str!("testdata/reclaim_optional_rpc_v41.hex"),
+            "111765a5d4f44aec353aee1d30d629c6e5f27c2fb30c96a23cbbed8661b06082",
+        ),
+    ] {
+        let sha256 = checksum::sha256::digest(fixture.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(sha256, expected_sha256);
+        for line in fixture.lines() {
+            let (_, hex) = line.split_once(':').unwrap();
+            let bytes = crate::tests::frozen_hex_fixture(hex);
+            assert_eq!(
+                decode_storage_rpc_frame(&bytes),
+                Err(StorageRpcFrameError::UnsupportedVersion(41))
+            );
+        }
+    }
+}
 
 #[test]
 fn reclaim_rpc_v40_predecessor_frames_are_rejected() {
@@ -468,14 +496,14 @@ fn examples() -> Vec<(
 }
 
 #[test]
-fn reclaim_rpc_v41_writers_and_readers_match_frozen_bytes() {
+fn reclaim_rpc_v42_writers_and_readers_match_frozen_bytes() {
     let fixture_sha256 = checksum::sha256::digest(FROZEN.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     assert_eq!(
         fixture_sha256,
-        "3b04b08ed22f6318e1a999788a04f09cdb4e277de89f955ba6631c77d7903649"
+        "64af84818c07aa7163f70d87eb331b7b9b7122f47c0eb119ad1c04734464cee7"
     );
     let cases = examples();
     let frozen = FROZEN.trim().lines().collect::<Vec<_>>();
@@ -519,7 +547,7 @@ fn reclaim_rpc_v41_writers_and_readers_match_frozen_bytes() {
 }
 
 #[test]
-fn reclaim_optional_rpc_v41_writers_and_readers_match_frozen_bytes() {
+fn reclaim_optional_rpc_v42_writers_and_readers_match_frozen_bytes() {
     let cases = optional_examples();
     let fixture_sha256 = checksum::sha256::digest(OPTIONAL_FROZEN.as_bytes())
         .iter()
@@ -527,7 +555,7 @@ fn reclaim_optional_rpc_v41_writers_and_readers_match_frozen_bytes() {
         .collect::<String>();
     assert_eq!(
         fixture_sha256,
-        "111765a5d4f44aec353aee1d30d629c6e5f27c2fb30c96a23cbbed8661b06082"
+        "ee460a341685bbf7522014e706e038a372c37ddf13d389c47be346edeabbf808"
     );
     let frozen = OPTIONAL_FROZEN.trim().lines().collect::<Vec<_>>();
     assert_eq!(cases.len(), frozen.len());

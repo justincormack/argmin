@@ -231,7 +231,8 @@ impl PgStore {
         S: FnOnce(&Path, &fs::File) -> std::io::Result<()>,
     {
         self.shard_file_mutations
-            .delete(key, || self.delete_shard_exclusively_with_sync(key, sync))
+            .entry(key)?
+            .delete(|| self.delete_shard_exclusively_with_sync(key, sync))
     }
 
     fn delete_shard_exclusively_with_sync<S>(
@@ -1064,7 +1065,7 @@ impl ShardStore for PgStore {
             key,
             data.len()
         );
-        self.shard_file_mutations.publish(key, || {
+        self.shard_file_mutations.entry(key)?.publish(|| {
             self.shard_file_mutations.require_write_allowed(key)?;
             let ack = Self::write_shard_file_durable(&self.tmp_dir, &self.shards_dir, key, data)?;
             self.register_written_shard(key, ack)?;
@@ -1080,6 +1081,7 @@ impl ShardStore for PgStore {
             self.pg_id,
             key
         );
+        let _pin = self.shard_file_mutations.pin(key)?;
         // Look up shard in SQLite.
         let row: Option<(i64, i64, i64)> = self
             .conn

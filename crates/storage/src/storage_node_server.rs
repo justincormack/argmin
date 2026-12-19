@@ -866,6 +866,7 @@ impl StorageNodeConnectionHandler {
                         | StorageRpcMessageKind::LifecycleSweepClaimRelease
                         | StorageRpcMessageKind::ObjectPayloadReclaimClaimRelease
                         | StorageRpcMessageKind::ReadHandlesRelease
+                        | StorageRpcMessageKind::RetainedReadHandlesAcquire
                         | StorageRpcMessageKind::ShardHistoricalRead
                         | StorageRpcMessageKind::ShardHistoricalReadRange
                         | StorageRpcMessageKind::ShardDelete
@@ -1006,10 +1007,16 @@ impl StorageNodeConnectionHandler {
                     }),
                 }
             }
-            StorageRpcMessageKind::ReadHandlesAcquire => {
+            StorageRpcMessageKind::ReadHandlesAcquire
+            | StorageRpcMessageKind::RetainedReadHandlesAcquire => {
                 match decode_read_handle_acquire_request(&frame.payload) {
                     Ok(request) => {
-                        self.read_handles_acquire_response(session, route_permit, request)
+                        let scope = if frame.kind == StorageRpcMessageKind::ReadHandlesAcquire {
+                            ReadHandleScope::Active
+                        } else {
+                            ReadHandleScope::Retained
+                        };
+                        self.read_handles_acquire_response(session, route_permit, request, scope)
                     }
                     Err(error) => encode_storage_rpc_error_response(&StorageRpcErrorResponse {
                         code: StorageRpcErrorCode::PayloadDecode,
@@ -2725,17 +2732,22 @@ impl StorageNodeConnectionHandler {
         session: &mut StorageNodeSession,
         route_permit: &StorageNodeRouteAdmissionPermit,
         request: StorageRpcReadHandleAcquireRequest,
+        scope: ReadHandleScope,
     ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
-        let route = match self.active_read_handle_acquire_route(
-            route_permit,
-            session,
-            &request,
-            "read handle acquire",
-        ) {
-            Ok(route) => route,
-            Err(error) => return encode_storage_rpc_error_response(&error),
+        let acquired = match scope {
+            ReadHandleScope::Active => self
+                .active_read_handle_acquire_route(
+                    route_permit,
+                    session,
+                    &request,
+                    "read handle acquire",
+                )
+                .and_then(StorageNodeActiveReadHandleAcquireRoute::acquire),
+            ReadHandleScope::Retained => {
+                self.acquire_retained_read_handles(route_permit, session, request)
+            }
         };
-        let response = match route.acquire() {
+        let response = match acquired {
             Ok(locations) => {
                 let payload =
                     encode_read_handle_acquire_response(&StorageRpcReadHandleAcquireResponse {

@@ -180,6 +180,7 @@ pub(crate) enum StorageRpcMessageKind {
     ShardHistoricalReadRange = 175,
     ObjectGenerationReserveCommandBuild = 176,
     ObjectStreamAppendCommandBuild = 177,
+    RetainedReadHandlesAcquire = 178,
 }
 
 /// Opaque diagnostic identifying a failure reported by a storage node.
@@ -336,6 +337,7 @@ impl StorageRpcMessageKind {
             Self::ShardReadRange => "shard read range",
             Self::ShardDelete => "shard delete",
             Self::ReadHandlesAcquire => "read handles acquire",
+            Self::RetainedReadHandlesAcquire => "retained read handles acquire",
             Self::ReadHandlesRelease => "read handles release",
             Self::ClaimHeartbeat => "claim heartbeat",
             Self::ClaimRelease => "claim release",
@@ -739,6 +741,7 @@ impl StorageRpcMessageKind {
             175 => Ok(Self::ShardHistoricalReadRange),
             176 => Ok(Self::ObjectGenerationReserveCommandBuild),
             177 => Ok(Self::ObjectStreamAppendCommandBuild),
+            178 => Ok(Self::RetainedReadHandlesAcquire),
             _ => Err(StorageRpcFrameError::UnknownMessageKind(value)),
         }
     }

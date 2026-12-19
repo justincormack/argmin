@@ -370,6 +370,12 @@ pub(crate) enum StoreError {
         detail: StorageNodeFailureDetail,
     },
 
+    #[error("shard has active read handles")]
+    ShardReadInProgress,
+
+    #[error("shard publication or deletion in progress")]
+    ShardMutationInProgress,
+
     #[error("storage-node {operation} on node {node_id} exhausted resources: {detail}")]
     StorageRpcResourceExhausted {
         node_id: u32,
@@ -788,6 +794,18 @@ impl StoreError {
         }
     }
 
+    /// Only acquisition reports a competing deletion as read contention.
+    /// The same wire code on unrelated operations remains a hard failure.
+    pub(crate) fn is_read_handle_delete_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::StorageRpcShardDeleteInProgress {
+                operation: "read handles acquire" | "retained read handles acquire",
+                ..
+            }
+        )
+    }
+
     /// Classify this failure for a higher-layer request operation.
     ///
     /// The match is intentionally exhaustive. Storage owns recursive adapter and
@@ -796,7 +814,12 @@ impl StoreError {
     #[must_use]
     pub fn operation_failure_class(&self) -> StoreOperationFailureClass {
         match self {
+            _ if self.is_read_handle_delete_conflict() => {
+                StoreOperationFailureClass::ResourceExhausted
+            }
             Self::ClusterMapHistoryReferenceLimitExceeded { .. }
+            | Self::ShardReadInProgress
+            | Self::ShardMutationInProgress
             | Self::StorageRpcResourceExhausted { .. } => {
                 StoreOperationFailureClass::ResourceExhausted
             }
@@ -920,6 +943,9 @@ impl StoreError {
 
     fn failure_diagnostic_category(&self) -> StoreFailureDiagnosticCategory {
         match self {
+            _ if self.is_read_handle_delete_conflict() => {
+                StoreFailureDiagnosticCategory::ResourceExhausted
+            }
             Self::NotFound | Self::PlacedSegmentBackfillSourceUnavailable => {
                 StoreFailureDiagnosticCategory::NotFound
             }
@@ -980,6 +1006,8 @@ impl StoreError {
                 StoreFailureDiagnosticCategory::MetadataConsistency
             }
             Self::ClusterMapHistoryReferenceLimitExceeded { .. }
+            | Self::ShardReadInProgress
+            | Self::ShardMutationInProgress
             | Self::StorageRpcResourceExhausted { .. } => {
                 StoreFailureDiagnosticCategory::ResourceExhausted
             }
@@ -1160,6 +1188,8 @@ impl StoreError {
             Self::ShardPgNotActive { .. } => "shard_pg_not_active",
             Self::ShardStore { source, .. } => source.diagnostic_kind(),
             Self::StorageRpc { .. } => "storage_node_failure",
+            Self::ShardReadInProgress => "shard_read_in_progress",
+            Self::ShardMutationInProgress => "shard_mutation_in_progress",
             Self::StorageRpcResourceExhausted { .. } => "storage_rpc_resource_exhausted",
             Self::StorageRpcShardDeleteInProgress { .. } => "storage_rpc_shard_delete_in_progress",
             Self::StalePayloadOperation { .. } => "stale_payload_operation",

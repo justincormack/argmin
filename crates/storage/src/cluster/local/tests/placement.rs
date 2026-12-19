@@ -2293,6 +2293,47 @@ fn placed_segment_recovery_treats_missing_shard_as_recoverable() {
         .unwrap();
     std::fs::remove_file(&shard_path).unwrap();
 
+    // At the first parity read, even the unused second parity candidate
+    // must already be protected against repair and reclaim.
+    let parity = segment.written.ec.k;
+    let other = parity + 1;
+    let placement_key =
+        crate::cluster::segment_payload_placement_key(&segment.segment_okh, segment.generation_id);
+    let locations = cluster
+        .place_payload_shards(
+            DataPgId::new_for_test(PgId::new(segment.written.data_pg_id)),
+            segment.written.ec,
+            &placement_key,
+        )
+        .unwrap();
+    let node = Arc::clone(
+        cluster
+            .local_map
+            .node(locations[usize::from(other)].node_id())
+            .unwrap()
+            .storage_node(),
+    );
+    let key = ShardKey::new(&segment.segment_okh, segment.generation_id.get(), other);
+    let observed = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&observed);
+    let candidate = Arc::clone(&node);
+    let candidate_key = key.clone();
+    let _guard =
+        cluster.test_install_before_placed_payload_shard_read_hook(Arc::new(move |location, _| {
+            if location.shard_index().get() == parity {
+                assert!(matches!(
+                    candidate.delete_shard_file(0, &candidate_key),
+                    Err(StoreError::ShardReadInProgress)
+                ));
+                assert!(matches!(
+                    candidate.write_shard_file(0, &candidate_key, b"repair"),
+                    Err(StoreError::ShardReadInProgress)
+                ));
+                marker.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+
     let mut recovered = Vec::new();
     cluster
         .read_segment_payload_stored_bytes_into(
@@ -2308,6 +2349,8 @@ fn placed_segment_recovery_treats_missing_shard_as_recoverable() {
         )
         .unwrap();
 
+    assert!(observed.load(Ordering::SeqCst));
+    node.delete_shard_file(0, &key).unwrap();
     assert_eq!(recovered, segment.encrypted.storage_bytes);
 }
 

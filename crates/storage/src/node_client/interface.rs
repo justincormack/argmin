@@ -1291,7 +1291,16 @@ pub(crate) trait RetainedPlacedShardNodeClient: Send + Sync {
     ) -> Result<Box<dyn RetainedPlacedShardRoute + '_>, StoreError>;
 }
 
+/// Keeps the exact physical candidate pinned until the batch is released.
+/// Every read still passes retained route validation.
+pub(crate) trait RetainedShardReadLease: Send {
+    fn read(&mut self) -> Result<(Vec<u8>, WriteAck), StoreError>;
+    fn release(self: Box<Self>) -> Result<(), StoreError>;
+}
+
 pub(crate) trait RetainedPlacedShardRoute: Send {
+    fn acquire_read(self: Box<Self>) -> Result<Box<dyn RetainedShardReadLease>, StoreError>;
+
     /// Read the exact retained shard and return an acknowledgement computed
     /// from those returned bytes. Implementations crossing a transport must
     /// reject a response whose payload does not match its acknowledgement.

@@ -1260,6 +1260,11 @@ impl RetainedPlacedShardNodeClient for UnixStorageNodeClient {
 }
 
 impl RetainedPlacedShardRoute for UnixRetainedPlacedShardRoute<'_> {
+    fn acquire_read(self: Box<Self>) -> Result<Box<dyn RetainedShardReadLease>, StoreError> {
+        self.client
+            .acquire_retained_shard_read(self.location, self.key)
+    }
+
     fn read_placed_shard_for_historical_inspection(
         &self,
     ) -> Result<(Vec<u8>, WriteAck), StoreError> {

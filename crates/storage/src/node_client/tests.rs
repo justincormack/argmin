@@ -399,12 +399,16 @@ fn local_shard_read_handle_route_is_bound_to_exact_batch() {
         key.shard_index(),
         NodeId::new(7),
     );
+    let payload = b"local read-handle payload";
+    let expected_ack = storage_node.write_shard_file(0, &key, payload).unwrap();
     let mut lease = client
         .open_shard_read_handle_route(epoch, "bound-read", vec![(location, key.clone())])
         .and_then(|route| route.acquire())
         .unwrap();
-    let payload = b"local read-handle payload";
-    let expected_ack = storage_node.write_shard_file(0, &key, payload).unwrap();
+    assert!(matches!(
+        storage_node.write_shard_file(0, &key, b"replacement"),
+        Err(StoreError::ShardReadInProgress)
+    ));
     let mut read = vec![0; payload.len()];
     lease
         .read_placed_shard_into(location, &key, expected_ack, &mut read)

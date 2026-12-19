@@ -330,7 +330,6 @@ impl Drop for StorageNodeShardDeleteFence {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ShardLocationKey {
-    cluster_epoch: u64,
     data_pg_id: u32,
     shard_index: u8,
     node_id: u32,
@@ -339,7 +338,6 @@ struct ShardLocationKey {
 impl From<ShardLocation> for ShardLocationKey {
     fn from(location: ShardLocation) -> Self {
         Self {
-            cluster_epoch: location.cluster_epoch().get(),
             data_pg_id: location.data_pg_id().get(),
             shard_index: location.shard_index().get(),
             node_id: location.node_id().as_u32(),
@@ -403,7 +401,14 @@ struct StorageNodeSessionMetadataCommandGuard {
     _guard: StorageNodeMetadataCommandGuard,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadHandleScope {
+    Active,
+    Retained,
+}
+
 struct ValidatedReadHandleAcquireRequest {
+    scope: ReadHandleScope,
     read_operation_id: String,
     entries: Vec<(ShardLocation, ShardKey)>,
 }
@@ -546,7 +551,8 @@ impl StorageNodeSession {
             });
         }
         match self.read_operations.get(&request.read_operation_id) {
-            Some(existing) if existing.entries == request.entries && existing.is_acquired => {
+            Some(existing) if existing.scope == request.scope
+                && existing.entries == request.entries && existing.is_acquired => {
                 return Ok(existing
                     .entries
                     .iter()
@@ -575,6 +581,15 @@ impl StorageNodeSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .try_acquire(&request.entries)?;
+        // Reserve RPC admission first so retained deletes retain their specific
+        // wire error. Local maintenance shares the file registry below.
+        let pins = self.node.pin_shard_reads(&request.entries).map_err(|error| {
+            self.shared_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(&request.entries);
+            store_error_response(error)
+        })?;
         let locations = request
             .entries
             .iter()
@@ -583,6 +598,8 @@ impl StorageNodeSession {
         self.read_operations.insert(
             request.read_operation_id,
             SessionReadHandle {
+                scope: request.scope,
+                _pins: pins,
                 entries: request.entries,
                 is_acquired: true,
             },
@@ -610,6 +627,7 @@ impl StorageNodeSession {
     ) -> Result<(), StorageRpcErrorResponse> {
         if self.read_operations.values().any(|operation| {
             operation.is_acquired
+                && operation.scope == ReadHandleScope::Active
                 && operation
                     .entries
                     .iter()
@@ -730,8 +748,9 @@ impl Drop for StorageNodeSession {
     }
 }
 
-#[derive(Debug)]
 struct SessionReadHandle {
+    scope: ReadHandleScope,
+    _pins: Vec<crate::node_runtime::pg_store::ShardReadPin>,
     entries: Vec<(ShardLocation, ShardKey)>,
     is_acquired: bool,
 }
@@ -894,7 +913,9 @@ fn store_error_response(error: StoreError) -> StorageRpcErrorResponse {
             code: StorageRpcErrorCode::TransportTimeout,
             message: error.to_string(),
         },
-        error @ StoreError::ClusterMapHistoryReferenceLimitExceeded { .. } => {
+        error @ (StoreError::ShardReadInProgress
+            | StoreError::ShardMutationInProgress
+            | StoreError::ClusterMapHistoryReferenceLimitExceeded { .. }) => {
             StorageRpcErrorResponse {
                 code: StorageRpcErrorCode::ResourceExhausted,
                 message: error.to_string(),

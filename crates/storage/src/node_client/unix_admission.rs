@@ -518,6 +518,7 @@ pub(crate) fn storage_rpc_admission_class(
         | StorageRpcMessageKind::ShardHistoricalRead
         | StorageRpcMessageKind::ShardHistoricalReadRange
         | StorageRpcMessageKind::ShardReadRange
+        | StorageRpcMessageKind::RetainedReadHandlesAcquire
         | StorageRpcMessageKind::ReadHandlesAcquire
         | StorageRpcMessageKind::BucketDeleteReplicaHead
         | StorageRpcMessageKind::BucketHeadRaw

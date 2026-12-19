@@ -2059,6 +2059,33 @@ impl StorageNodeConnectionHandler {
         })
     }
 
+    fn acquire_retained_read_handles(
+        &self,
+        route_permit: &StorageNodeRouteAdmissionPermit,
+        session: &mut StorageNodeSession,
+        request: StorageRpcReadHandleAcquireRequest,
+    ) -> Result<Vec<ShardLocation>, StorageRpcErrorResponse> {
+        let operation = "retained read handles acquire";
+        self.validate_read_handle_session(session, operation)?;
+        validate_read_handle_acquire_request(&request).map_err(|error| StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::PayloadDecode,
+            message: format!("invalid {operation} subject: {error}"),
+        })?;
+        let mut entries = Vec::with_capacity(request.locations.len());
+        for (location, key) in request.locations.into_iter().zip(request.shard_keys) {
+            self.validate_retained_shard_route(
+                route_permit, location.node_id, location.cluster_epoch, location.pg_id,
+                location.shard_index, &key, operation,
+            )?;
+            entries.push((self.validated_shard_location(location), key));
+        }
+        session.acquire_read_handles(ValidatedReadHandleAcquireRequest {
+            scope: ReadHandleScope::Retained,
+            read_operation_id: request.read_operation_id,
+            entries,
+        })
+    }
+
     fn retained_read_handle_release_route<'a>(
         &'a self,
         route_permit: &'a StorageNodeRouteAdmissionPermit,

@@ -3705,6 +3705,7 @@ impl StorageNodeActiveReadHandleAcquireRoute<'_> {
         self.require_valid_now()?;
         self.session
             .acquire_read_handles(ValidatedReadHandleAcquireRequest {
+                scope: ReadHandleScope::Active,
                 read_operation_id: self.read_operation_id,
                 entries: self.entries,
             })
