@@ -7552,6 +7552,13 @@ pub struct AuthorizedMultipartUploadCompletion {
 }
 
 impl AuthorizedMultipartUploadCompletion {
+    /// Allow the metadata owner to validate the nested format before
+    /// carrying these exact bytes from an active upload into an object.
+    #[must_use]
+    pub fn user_metadata(&self) -> &SerializedMetadataBlob {
+        &self.upload.metadata_blob
+    }
+
     pub(crate) fn assume_authorized(
         upload: MultipartUploadRecord,
         object_encryption_subject: ObjectEncryptionSubject,

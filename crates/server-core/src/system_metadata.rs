@@ -99,6 +99,12 @@ pub fn is_checksum_algorithm_header_name(name: &str) -> bool {
 }
 
 pub fn is_system_metadata_header_name(name: &str) -> bool {
+    is_content_header_name(name)
+        || matches!(name, "x-amz-checksum-algorithm" | "x-amz-checksum-type")
+        || checksum_algorithm_from_header_name(name).is_some()
+}
+
+pub fn is_content_header_name(name: &str) -> bool {
     matches!(
         name,
         "content-type"
@@ -108,9 +114,15 @@ pub fn is_system_metadata_header_name(name: &str) -> bool {
             | "content-language"
             | "expires"
             | "x-amz-website-redirect-location"
-            | "x-amz-checksum-algorithm"
-            | "x-amz-checksum-type"
-    ) || checksum_algorithm_from_header_name(name).is_some()
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ContentHeaderError {
+    #[error("system metadata value for '{0}' contains invalid header bytes")]
+    InvalidValue(String),
+    #[error(transparent)]
+    Redirect(s3_types::WebsiteRedirectLocationError),
 }
 
 impl SystemMetadata {
@@ -128,6 +140,64 @@ impl SystemMetadata {
     #[must_use]
     pub const fn new() -> Self {
         Self::EMPTY
+    }
+
+    /// Ordinary PUT owns checksums separately until the body has been verified.
+    /// This constructor can only populate the content fields.
+    ///
+    /// A caller must handle the content-specific failure before it can
+    /// return a generic server error.
+    /// ```compile_fail,E0277
+    /// use server_core::{error::ServerError, system_metadata::SystemMetadata};
+    /// fn parse(headers: &[(&str, &str)]) -> Result<SystemMetadata, ServerError> {
+    ///     Ok(SystemMetadata::from_content_headers(headers.iter().copied())?)
+    /// }
+    /// ```
+    pub fn from_content_headers<'a>(
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, ContentHeaderError> {
+        let mut out = Self::new();
+        for (name, value) in headers {
+            out.apply_content_header(&name.to_ascii_lowercase(), value)?;
+        }
+        Ok(out.finish_content_headers())
+    }
+
+    fn finish_content_headers(mut self) -> Self {
+        // An empty first field still wins over later Content-Encoding
+        // fields. Only discard it once all occurrences have been seen.
+        self.content_encoding = self.content_encoding.filter(|v| !v.as_str().is_empty());
+        self
+    }
+
+    fn apply_content_header(&mut self, lower: &str, value: &str) -> Result<(), ContentHeaderError> {
+        match lower {
+            "content-type" if self.content_type.is_none() => {
+                self.content_type = Some(parse_system_metadata_value(lower, value)?);
+            }
+            "content-encoding" if self.content_encoding.is_none() => {
+                self.content_encoding = Some(parse_system_metadata_value(lower, value)?);
+            }
+            "cache-control" if self.cache_control.is_none() => {
+                self.cache_control = Some(parse_system_metadata_value(lower, value)?);
+            }
+            "content-disposition" if self.content_disposition.is_none() => {
+                self.content_disposition = Some(parse_system_metadata_value(lower, value)?);
+            }
+            "content-language" if self.content_language.is_none() => {
+                self.content_language = Some(parse_system_metadata_value(lower, value)?);
+            }
+            "expires" if self.expires.is_none() => {
+                self.expires = Some(parse_system_metadata_value(lower, value)?);
+            }
+            "x-amz-website-redirect-location" => {
+                self.website_redirect_location = Some(
+                    WebsiteRedirectLocation::new(value).map_err(ContentHeaderError::Redirect)?,
+                );
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub fn from_headers(headers: &[(&str, &str)]) -> Result<Self, ServerError> {
@@ -153,32 +223,6 @@ impl SystemMetadata {
                 });
             }
             match lower.as_str() {
-                "content-type" => {
-                    out.content_type = Some(parse_system_metadata_value(&lower, value)?);
-                }
-                "content-encoding" => {
-                    out.content_encoding = Some(parse_system_metadata_value(&lower, value)?);
-                }
-                "cache-control" => {
-                    out.cache_control = Some(parse_system_metadata_value(&lower, value)?);
-                }
-                "content-disposition" => {
-                    out.content_disposition = Some(parse_system_metadata_value(&lower, value)?);
-                }
-                "content-language" => {
-                    out.content_language = Some(parse_system_metadata_value(&lower, value)?);
-                }
-                "expires" => {
-                    out.expires = Some(parse_system_metadata_value(&lower, value)?);
-                }
-                "x-amz-website-redirect-location" => {
-                    out.website_redirect_location =
-                        Some(WebsiteRedirectLocation::new(value).map_err(|err| {
-                            ServerError::InvalidRequest {
-                                reason: err.to_string(),
-                            }
-                        })?);
-                }
                 "x-amz-checksum-algorithm" => {
                     declared_checksum_algorithm = Some(
                         ChecksumAlgorithm::parse(value)
@@ -213,7 +257,11 @@ impl SystemMetadata {
                         }
                     }
                 }
-                _ => {}
+                _ => out.apply_content_header(&lower, value).map_err(|error| {
+                    ServerError::InvalidRequest {
+                        reason: error.to_string(),
+                    }
+                })?,
             }
         }
 
@@ -234,7 +282,7 @@ impl SystemMetadata {
             out.checksum = Some(ObjectChecksumMetadata::new(algorithm, checksum_type, value));
         }
 
-        Ok(out)
+        Ok(out.finish_content_headers())
     }
 
     #[must_use]
@@ -311,7 +359,9 @@ impl SystemMetadata {
         self.checksum = None;
     }
 
-    pub fn strip_aws_chunked_content_encoding(&mut self) -> Result<(), ServerError> {
+    pub fn strip_aws_chunked_content_encoding(
+        &mut self,
+    ) -> Result<(), s3_types::ContentEncodingError> {
         let Some(encoding) = self.content_encoding.as_ref() else {
             return Ok(());
         };
@@ -340,13 +390,7 @@ impl SystemMetadata {
                 }
             }
             let normalized = normalized.trim_end_matches(' ').to_owned();
-            self.content_encoding = Some(ContentEncoding::new(normalized).map_err(|err| {
-                ServerError::InternalError {
-                    reason: format!(
-                        "failed to normalize content-encoding after stripping aws-chunked: {err}"
-                    ),
-                }
-            })?);
+            self.content_encoding = Some(ContentEncoding::new(normalized)?);
         }
         Ok(())
     }
@@ -646,19 +690,39 @@ impl SystemMetadata {
     }
 }
 
-fn parse_system_metadata_value<T, E>(header_name: &str, value: &str) -> Result<T, ServerError>
-where
-    T: TryFrom<String, Error = E>,
-    E: std::fmt::Display,
-{
-    T::try_from(value.to_string()).map_err(|err| ServerError::InvalidRequest {
-        reason: format!("system metadata value for '{header_name}' is invalid: {err}"),
-    })
+fn parse_system_metadata_value<T: TryFrom<String>>(
+    header_name: &str,
+    value: &str,
+) -> Result<T, ContentHeaderError> {
+    T::try_from(value.to_string())
+        .map_err(|_| ContentHeaderError::InvalidValue(header_name.to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_headers_exclude_unverified_checksums() {
+        let metadata = SystemMetadata::from_content_headers([
+            ("Content-Type", "text/plain"),
+            ("X-Amz-Checksum-Type", "BOGUS"),
+            ("X-Amz-Checksum-Crc32", "AAAAAA=="),
+        ])
+        .unwrap();
+        assert_eq!(metadata.content_type().unwrap().as_str(), "text/plain");
+        assert!(metadata.checksum().is_none());
+    }
+
+    #[test]
+    fn content_headers_preserve_redirect_rejection() {
+        let err = SystemMetadata::from_content_headers([("X-Amz-Website-Redirect-Location", "")])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ContentHeaderError::Redirect(s3_types::WebsiteRedirectLocationError::Empty)
+        ));
+    }
 
     #[test]
     fn from_headers_extracts_only_system_headers() {
@@ -878,6 +942,27 @@ mod tests {
                 SystemMetadata::deserialize(malformed).is_err(),
                 "unexpectedly accepted {malformed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn content_encoding_uses_first_field_even_when_empty() {
+        for (values, expected) in [
+            (vec![""], None),
+            (vec!["", "gzip"], None),
+            (vec!["gzip", ""], Some("gzip")),
+        ] {
+            let headers = values.into_iter().map(|v| ("Content-Encoding", v));
+            for metadata in [
+                SystemMetadata::from_content_headers(headers.clone()).unwrap(),
+                SystemMetadata::from_header_iter(headers).unwrap(),
+            ] {
+                let stored = SystemMetadata::deserialize(&metadata.serialize().unwrap()).unwrap();
+                assert_eq!(
+                    stored.content_encoding().map(ContentEncoding::as_str),
+                    expected
+                );
+            }
         }
     }
 

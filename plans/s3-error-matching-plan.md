@@ -100,9 +100,9 @@ regressions, including competing failures and cleanup where applicable.
    - [x] Object Lock declarations, explicit and default retention, legal hold
      checksum requirements, configuration changes and millisecond expiry.
    - [x] Inline object tags in both PUT body modes.
-   - [ ] Metadata and remaining ACL errors. Include the AWS precedence of
-     `InvalidStorageClass` over invalid inline tags, with the submitted
-     class in `StorageClassRequested`.
+   - [x] Metadata limits, website redirects and storage class validation
+     in both PUT body modes.
+   - [ ] Remaining ACL errors and their precedence.
 4. [ ] Finish GET range, part number, response overrides, missing objects,
    delete markers and authorization outcomes.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
@@ -199,7 +199,8 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   For the competing cases tested, duplicates precede rename source, then
   write offset, renameObject and unsupported conditions. A conflicting pair
   of conditions wins over an invalid individual value. Unsupported If-Match
-  wins over malformed Content-MD5, object lock, redirect and incomplete SSE-C.
+  wins over malformed Content-MD5, object lock, a single invalid redirect
+  and incomplete SSE-C.
   The 501s have Cache-Control no-store, a Header or QueryParameter and both
   IDs without Resource. Condition errors also have additionalMessage.
   Standalone rename-source conditions allow an ordinary write.
@@ -215,6 +216,40 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   at body completion. Both use the same [SHA-256 error XML](../crates/s3-tests/tests/headers.rs)
   without Resource. Presigned transport still
   uses `MalformedTrailerError`.
+- [x] [PUT metadata](../crates/server-http/src/http/contracts/put/metadata.rs)
+  uses the selected route for size checks, content parsing and checksum
+  declarations. Authorization uses the parsed redirect. Content parsing
+  cannot install unverified checksums. The scoped mapper no longer accepts
+  generic header size, metadata size or redirect errors.
+  [AWS comparisons](../crates/s3-tests/tests/object_crud.rs) cover the
+  8 KiB header section and the two 2 KiB metadata limits. The section
+  limit wins first, then user metadata, then system metadata, all before
+  expected-owner mismatch. The [header size boundary](../guides/aws-compatibility.md#put-header-size-near-the-8-kib-limit)
+  includes the target and field framing. Reserve 206 bytes for the
+  observed overhead because AWS varies at the boundary.
+  Count every field, remove one `x-amz-meta-` prefix per user field and
+  measure user values after interpreting their octets as Latin-1.
+  [User metadata](../crates/server-core/src/metadata_blob.rs) decodes
+  RFC 2047 words after sizing, then joins repeated values with commas.
+  Independently padded Base64 groups share a single charset conversion.
+  Q decoding stops at `=-1`. For nonempty words that yield no bytes,
+  unsupported charsets take precedence over the empty result. Both
+  rejections preserve the object in both PUT modes. [Readback tests](../crates/s3-tests/tests/object_crud.rs)
+  cover distinct ASCII and US-ASCII decoding and malformed UTF-16 pairs.
+  [User metadata v2](../guides/storage-format-ledger.md#user-metadata-v2)
+  stores decoded Unicode. [GET and HEAD](../guides/aws-compatibility.md#user-metadata-size-and-readback)
+  choose the response representation, including line breaks and distinct
+  handling of UTF-16 word boundaries. Content headers use the first value.
+  Omit empty Content-Encoding on readback. Both PUT modes reject oversized
+  Unicode and header sections without overwriting a readable object.
+  Duplicate redirects follow duplicate conditions and precede unsupported
+  conditions. Trailer declarations precede user metadata decoding,
+  followed by redirect value checks, then
+  storage class validation, then inline checksums and tags.
+  `InvalidStorageClass` echoes the submitted class in `StorageClassRequested`
+  or the second value for duplicate fields. [Both body modes](../crates/server-http/src/http/serve/tests/error_contracts_metadata.rs)
+  preserve existing data on rejection. [Storage tiers](../guides/aws-compatibility.md#17-putobject-storage-classes)
+  remain a separate compatibility gap.
 - [x] [Inline object tags](../crates/server-http/src/http/xml.rs) use the
   first `x-amz-tagging` field. PUT binds the parsed tags to the write or
   carries a request-bound rejection. Only the XML renderer receives rejected
@@ -248,7 +283,7 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
 
 - [x] [PUT Object Lock](../crates/server-http/src/http/object_lock.rs) carries a
   parsed declaration or a typed rejection through authorization. Expected
-  owner mismatches precede header errors. Invalid canned ACLs precede
+  owner mismatches precede Object Lock header errors. Invalid canned ACLs precede
   unsupported encryption methods. Access and ACL checks precede reporting a lock rejection. [AWS comparisons](../crates/s3-tests/tests/object_lock.rs)
   cover competing checksum, encryption, redirect, tagging and ACL errors.
   Duplicate date, mode and legal hold headers precede pairing, legal hold
@@ -675,7 +710,7 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | `precondition_failed_error_xml`; `upload_part_copy_precondition_failed_error_xml`; `precondition_failed_with_ids`; `conditional_request_conflict_error_xml` | Covered: GET If-Match and UploadPartCopy source If-Match; pending: conditional conflict | Conditional/unconditional barriers and mutation profiles; aliases confer no permission |
 | `not_modified` | Covered: GET If-None-Match 304 | Dispatcher-owned profile and headers-only channel enforcement |
 | `key_too_long_error_xml`; `delete_objects_key_too_long_error_xml` | Covered: pre-operation PUT key length; pending: DeleteObjects shape | Route scope and per-entry versus whole-request assignments |
-| `metadata_too_large_error_xml` | Covered: detailed PUT redirect metadata overflow, exact local max-first plus two accepted AWS orders | Generic metadata overflow and remaining request profiles |
+| `metadata_too_large_error_xml` | PUT user and system totals, repeated fields, redirect overflow, exact local max-first plus two accepted AWS orders | Generic metadata overflow and remaining request profiles |
 | `request_header_section_too_large_error_xml`; MaxMessageLengthExceeded inline shape | Pending | Size fields, status/headers, operation/protocol profiles |
 | ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Ordinary PUT declarations and verification covered in both modes, including Content-MD5 and CRC32 wire fields | Finish signature and presigned transport selectors. Check other operations with their own migrations. |
 | `complete_multipart_missing_part_checksum_error_xml`; `complete_multipart_checksum_header_invalid_error_xml` | Covered: scoped missing SHA256 part checksum/malformed header bodies | Exact external envelope/channel still unresolved (oracle accepts 400/200); runtime mapping |

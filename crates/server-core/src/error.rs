@@ -263,6 +263,9 @@ pub enum ServerError {
     #[error("duplicate checksum header: {header}")]
     DuplicateChecksumHeader { header: String, value: String },
 
+    #[error("The storage class you specified is not valid")]
+    InvalidStorageClass,
+
     #[error("invalid redirect location: {reason}")]
     InvalidRedirectLocation { reason: String },
 
@@ -866,6 +869,7 @@ impl ServerError {
             | Self::InvalidManagedEncryptionReadHeader { .. }
             | Self::InvalidVersionId { .. }
             | Self::DuplicateChecksumHeader { .. } => "InvalidArgument",
+            Self::InvalidStorageClass => "InvalidStorageClass",
             Self::InvalidRedirectLocation { .. } => "InvalidRedirectLocation",
             Self::UnexpectedContent => "UnexpectedContent",
             Self::InvalidURI { .. } => "InvalidURI",
@@ -1042,6 +1046,7 @@ impl ServerError {
             | Self::InvalidVersionId { .. }
             | Self::DuplicateChecksumHeader { .. }
             | Self::PutTags(_)
+            | Self::InvalidStorageClass
             | Self::InvalidRedirectLocation { .. }
             | Self::UnexpectedContent
             | Self::InvalidURI { .. }

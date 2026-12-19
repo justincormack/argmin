@@ -15,6 +15,32 @@ pub mod tag;
 pub use lifecycle::*;
 pub use tag::*;
 
+/// S3 replaces malformed UTF-8 sequences in tag fields and RFC 2047
+/// metadata words before interpreting the decoded text.
+#[must_use]
+pub fn decode_s3_utf8_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| {
+        // S3 replaces a surrogate prefix (ED A0..BF) and its optional
+        // final continuation byte together, even at the end of a field.
+        // Keep the normal UTF-8 replacement rules for everything else.
+        let mut bytes = error.as_bytes();
+        let mut decoded = String::with_capacity(bytes.len());
+        while let Some(start) = bytes
+            .windows(2)
+            .position(|pair| matches!(pair, [0xed, 0xa0..=0xbf]))
+        {
+            decoded.push_str(&String::from_utf8_lossy(&bytes[..start]));
+            decoded.push(char::REPLACEMENT_CHARACTER);
+            bytes = &bytes[start + 2..];
+            if let [0x80..=0xbf, rest @ ..] = bytes {
+                bytes = rest;
+            }
+        }
+        decoded.push_str(&String::from_utf8_lossy(bytes));
+        decoded
+    })
+}
+
 /// Maximum supported principal string length stored in metadata.
 pub const MAX_PRINCIPAL_LEN: usize = 256;
 pub const WEBSITE_REDIRECT_LOCATION_HEADER_NAME: &str = "x-amz-website-redirect-location";

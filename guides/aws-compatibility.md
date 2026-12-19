@@ -227,6 +227,68 @@ contract to preserve. The AWS-backed `s3-tests` coverage for these cases is
 allowed to accept either the live AWS `500` or Argmin's `4xx` response, and this
 should not be treated as a general license to ignore AWS results elsewhere.
 
+### PUT header size near the 8 KiB limit
+
+S3 reports `MaxSizeAllowed` of 8192 for `RequestHeaderSectionTooLarge`.
+The usable space depends on the request target and number of fields.
+For signed HTTP/1.1 PUTs, count the path and query as sent, and add the
+byte length of each header name and value plus four bytes per field for
+`: ` and CRLF. Include repeated fields, signing headers and Content-Length.
+
+In live comparisons, increasing the field count from 6 to 25 reduced the
+accepted total of names and values by 76 bytes. Longer paths and queries
+also reduced the available space. With 200 to 205 bytes remaining after
+the calculation above, AWS sometimes accepted and sometimes rejected the
+same signed request. With 205 bytes left, for example, seven attempts
+succeeded and one failed. The cause of this variation is unknown.
+
+Argmin reserves 206 bytes, the smallest margin consistently accepted in
+these probes. A PUT in the variable range can therefore fail locally
+even when AWS accepts it. [Comparisons against S3](../crates/s3-tests/tests/object_crud.rs)
+cover both sides of this range. [Local tests](../crates/server-http/src/http/serve/tests/error_contracts_metadata.rs)
+pin the exact boundary for both body modes.
+
+### User metadata size and readback
+
+The 2 KiB user metadata budget counts each field before duplicate values
+are joined and before RFC 2047 decoding. Each value octet is interpreted
+as a Latin-1 character and its UTF-8 length counts toward the limit.
+For example, the UTF-8 bytes of `é` count as four bytes. A one-byte key
+and 512 such characters produce `MetadataTooLarge` with `Size` 2049.
+
+On GET and HEAD, repeated user fields are joined with commas. A field
+named only `x-amz-meta-` contributes to `x-amz-missing-meta`. Repeated
+content fields use their first value. An empty first `Content-Encoding`
+omits the header even if a later field specifies `gzip`.
+[Encoded words](../crates/server-core/src/metadata_blob/encoded_word.rs)
+support Q and Base64 with UTF-8, UTF-16, ISO-8859-1, ASCII, US-ASCII and
+Windows-1252. Other character sets can produce `InvalidArgument` locally
+even if S3 recognizes them.
+
+S3 treats `US-ASCII` as Latin-1. With `ASCII` or `ISO646-US`, each byte
+above 127 becomes a replacement character. In UTF-16, a high surrogate
+consumes the next code unit even when the pair is malformed. The entire
+malformed pair becomes one replacement character.
+
+In Q encoding, `=-1` ends the word. For example, `=?UTF-8?Q?a=-1b?=`
+reads back as `a`. A nonempty payload that produces no bytes, such as
+`=?UTF-8?Q?=-1?=`, returns `500 InternalError`. An unsupported charset
+takes precedence and returns `400 InvalidArgument`. Both rejections
+preserve the existing object.
+
+S3 decodes complete Base64 groups independently. For example,
+`=?UTF-8?B?YQ==Yg==?=` reads back as `ab`. Changing the charset to `BAD`
+rejects the write. For plain ASCII readback, each decoded CR or LF becomes
+a space. Encoded responses retain the line breaks inside the encoded text.
+
+**HEAD can lose a supplementary character that GET preserves.** Both
+operations split long encoded words near the midpoint in UTF-16 units.
+When that midpoint falls inside a surrogate pair, HEAD replaces each
+half with a question mark. GET starts the second word with the intact
+character. Argmin matches these [observed responses](../crates/s3-tests/tests/object_crud.rs)
+for both Q and Base64. Stored metadata retains the original character.
+Use GET when recovering such values.
+
 ### MetadataTooLarge size-field ordering can vary
 
 The PutObject metadata-overflow shape tests historically passed with `Size`
@@ -835,6 +897,17 @@ collisions and the number of other tags in the request. Argmin deliberately
 uses [request order](../crates/server-http/src/http/xml.rs) to keep this
 diagnostic predictable. Malformed header structure and duplicate decoded
 keys still take precedence over individual tag errors.
+
+### 17. PutObject storage classes
+
+`PutObject` [validates the storage class](../crates/server-http/src/http/contracts/put/metadata.rs)
+for general-purpose buckets. Argmin stores accepted writes as `STANDARD`,
+even when a client requests another recognized class such as `STANDARD_IA`
+or `GLACIER`. Clients cannot rely on the requested tier being preserved on
+readback or on archive retrieval restrictions taking effect.
+
+The [AWS comparisons](../crates/s3-tests/tests/object_crud.rs) exercise
+invalid and duplicate class names and their precedence over invalid tags.
 
 ## How to treat new differences
 

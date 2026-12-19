@@ -2037,3 +2037,665 @@ fn test_put_object_key_too_long_error_shape() {
         s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;
     });
 }
+
+#[test]
+fn test_put_metadata_storage_class_and_redirect_documents() {
+    s3_tests::run(async {
+        const CLASS: &str = "x-amz-storage-class";
+        const REDIRECT: &str = "x-amz-website-redirect-location";
+        let bucket = setup_bucket().await;
+        let put =
+            |headers: &[(&str, &str)]| raw_object_with("PUT", &bucket, "key", b"data", headers);
+        let error = |code: &str, message: &str, fields: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code>\
+                 <Message>{message}</Message>{fields}<RequestId>{{request_id}}</RequestId>\
+                 <HostId>{{host_id}}</HostId></Error>"
+            )
+        };
+        let duplicate_redirect = |value: &str| {
+            error(
+                "InvalidArgument",
+                "Only one header for website redirect location may be specified.",
+                &format!(
+                    "<ArgumentName>{REDIRECT}</ArgumentName><ArgumentValue>{value}</ArgumentValue>"
+                ),
+            )
+        };
+        let invalid = |value: &str| {
+            error(
+                "InvalidStorageClass",
+                "The storage class you specified is not valid",
+                &format!("<StorageClassRequested>{value}</StorageClassRequested>"),
+            )
+        };
+        let tag = ("x-amz-tagging", "a=%23");
+        let bad = (CLASS, "bad");
+        let md5 = ("content-md5", "bad");
+        let redirect = (REDIRECT, "bad");
+        let empty_redirect = error(
+            "InvalidRedirectLocation",
+            "The website redirect location must be non-empty.",
+            "",
+        );
+        let unsupported_trailer = error(
+            "InvalidRequest",
+            "The value specified in the x-amz-trailer header is not supported",
+            "",
+        );
+        let mut cases = vec![
+            ("invalid class", put(&[bad]), invalid("bad")),
+            (
+                "case sensitive",
+                put(&[(CLASS, "standard")]),
+                invalid("standard"),
+            ),
+            ("empty class", put(&[(CLASS, "")]), invalid("")),
+            (
+                "escaped class",
+                put(&[(CLASS, "S&<\""), tag]),
+                invalid("S&amp;&lt;\""),
+            ),
+            (
+                "class before duplicate tags",
+                put(&[bad, ("x-amz-tagging", "a&a")]),
+                invalid("bad"),
+            ),
+            ("class before MD5", put(&[bad, md5]), invalid("bad")),
+            (
+                "class before CRC32",
+                put(&[bad, ("x-amz-checksum-crc32", "bad")]),
+                invalid("bad"),
+            ),
+            (
+                "duplicate class",
+                put(&[(CLASS, "STANDARD"), (CLASS, "STANDARD")]),
+                invalid("STANDARD"),
+            ),
+            (
+                "second class",
+                put(&[bad, (CLASS, "two"), (CLASS, "three")]),
+                invalid("two"),
+            ),
+            (
+                "empty redirect",
+                put(&[(REDIRECT, ""), tag]),
+                empty_redirect,
+            ),
+            (
+                "duplicate redirect before condition",
+                put(&[(REDIRECT, "/a"), (REDIRECT, "/b"), ("if-match", "*")]),
+                duplicate_redirect("/b"),
+            ),
+            (
+                "duplicate redirect echoes second value",
+                put(&[(REDIRECT, "/ok"), (REDIRECT, "/\""), md5]),
+                duplicate_redirect("/\""),
+            ),
+            (
+                "unsupported trailer before class",
+                put(&[bad, ("x-amz-trailer", "bad")]),
+                unsupported_trailer,
+            ),
+        ];
+        for competing in [bad, md5, ("x-amz-checksum-crc32", "bad")] {
+            let expected = error(
+                "InvalidRedirectLocation",
+                "The website redirect location must have a prefix of 'http://' or 'https://' or '/'.",
+                "",
+            );
+            cases.push((competing.0, put(&[competing, redirect]), expected));
+        }
+        for class in ["OUTPOSTS", "SNOW", "EXPRESS_ONEZONE"] {
+            cases.push((class, put(&[(CLASS, class), tag]), invalid(class)));
+        }
+        for class in ["FSX_OPENZFS", "FSX_ONTAP"] {
+            let expected = error(
+                "InvalidArgument",
+                &format!("{class} is not allowed."),
+                &format!(
+                    "<ArgumentName>{CLASS}</ArgumentName><ArgumentValue>{class}</ArgumentValue>"
+                ),
+            );
+            cases.push((class, put(&[(CLASS, class), tag]), expected));
+        }
+        for class in [
+            "STANDARD",
+            "REDUCED_REDUNDANCY",
+            "STANDARD_IA",
+            "ONEZONE_IA",
+            "INTELLIGENT_TIERING",
+            "GLACIER",
+            "GLACIER_IR",
+            "DEEP_ARCHIVE",
+        ] {
+            cases.push((
+                class,
+                put(&[(CLASS, class), tag]),
+                error(
+                    "InvalidTag",
+                    "The TagValue you have provided is invalid",
+                    "<TagKey>a</TagKey><TagValue>#</TagValue>",
+                ),
+            ));
+        }
+        let head = raw_object("HEAD", &bucket, "key");
+        delete_all_and_bucket(CTX.client(), &bucket, &["key".to_owned()]).await;
+        for (label, response, body) in cases {
+            assert_shape(
+                label,
+                &response,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(body),
+            );
+        }
+        assert_eq!(head.status, 404);
+    });
+}
+
+#[test]
+fn test_put_metadata_complete_sizes_and_precedence() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let large = "x".repeat(2100);
+        let user = ("x-amz-meta-u", large.as_str());
+        let system = ("content-disposition", large.as_str());
+        let owner = ("x-amz-expected-bucket-owner", "999999999999");
+        let invalid = ("x-amz-storage-class", "bad");
+        let redirect = ("x-amz-website-redirect-location", "bad");
+        let put =
+            |headers: &[(&str, &str)]| raw_object_with("PUT", &bucket, "key", b"data", headers);
+        let cases = [
+            ("owner", put(&[user, owner]), 2101),
+            (
+                "system before condition",
+                put(&[system, ("if-match", "*")]),
+                2119,
+            ),
+            ("class", put(&[invalid, user]), 2101),
+            ("system first", put(&[system, user]), 2101),
+            ("user first", put(&[user, system]), 2101),
+            ("user total", put(&[user, ("x-amz-meta-foo", "bar")]), 2107),
+            ("duplicate user fields", put(&[user, user]), 4202),
+            (
+                "single prefix",
+                put(&[("x-amz-meta-x-amz-meta-k", &large)]),
+                2112,
+            ),
+            (
+                "system total",
+                put(&[system, ("content-type", "example/type")]),
+                2143,
+            ),
+            ("redirect included", put(&[redirect, system]), 2153),
+            (
+                "redirect before prefix validation",
+                put(&[("x-amz-website-redirect-location", &large)]),
+                2131,
+            ),
+        ];
+        let padding = "p".repeat(9000);
+        let too_large = put(&[("x-test-padding", &padding), user, owner]);
+        let head = raw_object("HEAD", &bucket, "key");
+        delete_all_and_bucket(CTX.client(), &bucket, &["key".to_owned()]).await;
+        for (label, response, size) in cases {
+            assert_shape_one_of(
+                label,
+                &response,
+                &expected_error::metadata_too_large_alternatives(size, 2048).map(|body| {
+                    shape()
+                        .status(400)
+                        .headers(error_response_headers())
+                        .body(body)
+                }),
+            );
+        }
+        assert_shape(
+            "section before metadata and owner",
+            &too_large,
+            &shape()
+                .status(400)
+                .headers(error_response_headers())
+                .body(expected_error::request_header_section_too_large(8192)),
+        );
+        assert_eq!(head.status, 404);
+    });
+}
+
+#[test]
+fn test_put_metadata_unicode_limit_preserves_object() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let client = CTX.client();
+        let key = "metadata-unicode";
+        let mut results = Vec::new();
+        for n in [511, 512, 513, 1023] {
+            let result = client
+                .put_object()
+                .bucket(&bucket)
+                .key(key)
+                .metadata("m", "é".repeat(n))
+                .body(ByteStream::from(n.to_string().into_bytes()))
+                .send()
+                .await;
+            results.push((n, result));
+        }
+        let read = raw_object("GET", &bucket, key);
+        delete_all_and_bucket(client, &bucket, &[key.to_owned()]).await;
+        for (n, result) in results {
+            if n == 511 {
+                result.unwrap();
+                continue;
+            }
+            assert_s3_err_code(&result, "MetadataTooLarge");
+            let err = result.unwrap_err();
+            let raw = err.raw_response().unwrap();
+            assert_eq!(raw.status().as_u16(), 400);
+            let xml = std::str::from_utf8(raw.body().bytes().unwrap()).unwrap();
+            assert!(
+                xml.contains(&format!("<Size>{}</Size>", 1 + 4 * n)),
+                "{xml}"
+            );
+        }
+        assert_eq!(read.status, 200);
+        assert_eq!(read.body, "511");
+    });
+}
+
+#[test]
+fn test_put_metadata_repeated_fields_and_encoded_words() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "metadata-readback";
+        let first = [
+            ("Content-Type", "text/plain"),
+            ("Content-Encoding", "identity"),
+            ("Content-Disposition", "inline"),
+            ("Content-Language", "en"),
+            ("Cache-Control", "private"),
+            ("Expires", "Mon, 15 Jan 2024 12:30:45 GMT"),
+        ];
+        let mut fields = first.to_vec();
+        fields.extend([
+            ("content-type", "text/html"),
+            ("content-encoding", "gzip"),
+            ("content-disposition", "attachment"),
+            ("content-language", "de"),
+            ("cache-control", "no-cache"),
+            ("expires", "Tue, 16 Jan 2024 12:30:45 GMT"),
+            ("x-amz-meta-a", "first"),
+            ("X-Amz-Meta-A", "second"),
+            ("x-amz-meta-", "yes"),
+            ("x-amz-meta-encoded", "=?UTF-8?Q?hello_world?="),
+            ("x-amz-meta-encoded", "=?UTF-8?B?aGVsbG8gd29ybGQ=?="),
+            ("x-amz-meta-adjacent", "=?utf-8?Q?one?= =?utf-8?B?dHdv?="),
+            ("x-amz-meta-latin", "=?ISO-8859-1?Q?caf=E9?="),
+            ("x-amz-meta-euro", "=?UTF-8?Q?=E2=82=AC?="),
+            ("x-amz-meta-malformed", "=?UTF-8?Q?abc=GG?="),
+            ("x-amz-meta-safe", "=?UTF-8?Q?a=0D=0Ab?="),
+        ]);
+        let put = raw_object_with("PUT", &bucket, key, b"data", &fields);
+        let head = raw_object("HEAD", &bucket, key);
+        let get = raw_object("GET", &bucket, key);
+        let bad = raw_object_with(
+            "PUT",
+            &bucket,
+            key,
+            b"replacement",
+            &[
+                ("x-amz-meta-unknown", "=?BAD?Q?hello?="),
+                ("x-amz-storage-class", "bad"),
+            ],
+        );
+        delete_all_and_bucket(CTX.client(), &bucket, &[key.to_owned()]).await;
+        assert_eq!(put.status, 200, "{}", put.body);
+        for response in [head, get] {
+            assert_eq!(response.status, 200);
+            assert_eq!(response_header(&response.headers, "x-amz-meta-"), None);
+            for (name, expected) in first.into_iter().chain([
+                ("x-amz-missing-meta", "1"),
+                ("x-amz-meta-a", "first,second"),
+                ("x-amz-meta-encoded", "hello world,hello world"),
+                ("x-amz-meta-adjacent", "onetwo"),
+                ("x-amz-meta-latin", "=?UTF-8?Q?caf=C3=A9?="),
+                ("x-amz-meta-euro", "=?UTF-8?B?4oKs?="),
+                ("x-amz-meta-malformed", "=?UTF-8?Q?abc=GG?="),
+                ("x-amz-meta-safe", "a  b"),
+            ]) {
+                assert_eq!(
+                    response_header(&response.headers, name).as_deref(),
+                    Some(expected),
+                    "{name}"
+                );
+            }
+        }
+        assert_shape("invalid metadata before storage class", &bad,
+            &shape().status(400).headers(error_response_headers()).body(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+                 <Message>Invalid header value.</Message><ArgumentName>x-amz-meta-unknown</ArgumentName>\
+                 <ArgumentValue>=?BAD?Q?hello?=</ArgumentValue><RequestId>{request_id}</RequestId>\
+                 <HostId>{host_id}</HostId></Error>"));
+    });
+}
+
+#[test]
+fn test_put_metadata_signed_header_section_boundaries() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let keys = ["key".to_owned(), "k".repeat(201)];
+        let mut cases = Vec::new();
+        for (key, names) in [
+            (&keys[0], vec!["x-pad"]),
+            (&keys[0], vec!["x-longer-padding-name", "x-other"]),
+            (&keys[1], vec!["x-pad"; 6]),
+        ] {
+            let url = format!("{}/{bucket}/{key}", CTX.endpoint());
+            let signed = s3_tests::sign_request_headers_with_credentials(
+                "PUT",
+                &url,
+                b"ok",
+                names.iter().map(|name| (*name, "")),
+                s3_tests::SignedRequestCredentials {
+                    access_key: CTX.access_key(),
+                    secret_key: CTX.secret_key(),
+                    region: CTX.region(),
+                    tls_ca_pem: CTX.tls_ca_pem(),
+                },
+            );
+            // Measure the target, the signed field lines, and the one field
+            // automatically supplied by the raw client. Stay on either side
+            // of the narrow band where identical requests vary on S3.
+            let fixed = format!("/{bucket}/{key}").len()
+                + "content-length: 2\r\n".len()
+                + signed
+                    .headers()
+                    .map(|(k, v)| k.len() + v.len() + 4)
+                    .sum::<usize>();
+            let send = |size: usize, body: &[u8]| {
+                let padding = size - fixed;
+                let fields = names.iter().enumerate().map(|(index, name)| {
+                    let len = padding / names.len() + usize::from(index < padding % names.len());
+                    (*name, "p".repeat(len))
+                });
+                send_signed_request("PUT", &url, body, fields)
+            };
+            let accepted = send(7980, b"ok");
+            let rejected = send(8000, b"no");
+            let read = raw_object("GET", &bucket, key);
+            cases.push((accepted, rejected, read));
+        }
+        delete_all_and_bucket(CTX.client(), &bucket, &keys).await;
+        for (accepted, rejected, read) in cases {
+            assert_eq!(accepted.status, 200, "{}", accepted.body);
+            assert_shape(
+                "signed header section overflow",
+                &rejected,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(expected_error::request_header_section_too_large(8192)),
+            );
+            assert_eq!(read.status, 200);
+            assert_eq!(read.body, "ok");
+        }
+    });
+}
+
+#[test]
+fn test_put_metadata_padded_groups_preserve_object_on_invalid_charset() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "encoded-groups";
+        let mut cases = Vec::new();
+        for repeated in [false, true] {
+            let mut headers = vec![
+                ("content-encoding", ""),
+                ("x-amz-meta-a", "=?UTF-8?B?YQ==Yg==?="),
+                ("x-amz-meta-b", "=?UTF-8?B?YWI=Yw==?="),
+                ("x-amz-meta-c", "=?UTF-8?B?YQ==Yg?="),
+                ("x-amz-meta-d", "=?UTF-8?B?YQ=A?="),
+                ("x-amz-meta-e", "=?UTF-8?B?ww==qQ==?="),
+                ("x-amz-meta-f", "=?UTF-8?Q?=C3=A9=0Ab?="),
+                ("x-amz-meta-g", "=?UTF-8?Q?a=0D=0Ab?="),
+                ("x-amz-meta-h", "=?UTF-8?Q?a=0Ab?="),
+                ("x-amz-meta-h", "=?UTF-8?Q?=C3=A9?="),
+            ];
+            if repeated {
+                headers.push(("content-encoding", "gzip"));
+            }
+            let put = raw_object_with("PUT", &bucket, key, b"original", &headers);
+            let bad = raw_object_with(
+                "PUT",
+                &bucket,
+                key,
+                b"replacement",
+                &[("x-amz-meta-a", "=?BAD?B?YQ==Yg==?=")],
+            );
+            let head = raw_object("HEAD", &bucket, key);
+            let get = raw_object("GET", &bucket, key);
+            cases.push((put, bad, head, get));
+        }
+        delete_all_and_bucket(CTX.client(), &bucket, &[key.to_owned()]).await;
+        for (put, bad, head, get) in cases {
+            assert_eq!(put.status, 200, "{}", put.body);
+            let expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+                <Message>Invalid header value.</Message><ArgumentName>x-amz-meta-a</ArgumentName>\
+                <ArgumentValue>=?BAD?B?YQ==Yg==?=</ArgumentValue><RequestId>{request_id}</RequestId>\
+                <HostId>{host_id}</HostId></Error>";
+            assert_shape(
+                "unsupported charset after padded Base64",
+                &bad,
+                &shape()
+                    .status(400)
+                    .headers(error_response_headers())
+                    .body(expected),
+            );
+            assert_eq!(get.body, "original");
+            for response in [head, get] {
+                assert_eq!(response.status, 200);
+                assert_eq!(response_header(&response.headers, "content-encoding"), None);
+                for (field, expected) in [
+                    ("a", "ab"),
+                    ("b", "abc"),
+                    ("c", "=?UTF-8?B?YQ==Yg?="),
+                    ("d", "a"),
+                    ("e", "=?UTF-8?B?w6k=?="),
+                    ("f", "=?UTF-8?Q?=C3=A9=0Ab?="),
+                    ("g", "a  b"),
+                    ("h", "=?UTF-8?Q?a=0Ab,=C3=A9?="),
+                ] {
+                    let name = format!("x-amz-meta-{field}");
+                    assert_eq!(
+                        response_header(&response.headers, &name).as_deref(),
+                        Some(expected),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn test_put_metadata_utf16_word_boundaries() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "encoded-boundary";
+        let quoted = format!(
+            "=?UTF-8?Q?{}=F0=9F=98=80{}?=",
+            "a".repeat(33),
+            "b".repeat(33)
+        );
+        let base64 = format!(
+            "=?UTF-8?Q?{}=F0=9F=98=80{}?=",
+            "=C3=A9".repeat(14),
+            "=C3=A9".repeat(14)
+        );
+        let intact = format!("=?UTF-8?Q?=F0=9F=98=80{}?=", "a".repeat(66));
+        let put = raw_object_with(
+            "PUT",
+            &bucket,
+            key,
+            b"data",
+            &[
+                ("x-amz-meta-q", &quoted),
+                ("x-amz-meta-b", &base64),
+                ("x-amz-meta-intact", &intact),
+            ],
+        );
+        let head = raw_object("HEAD", &bucket, key);
+        let get = raw_object("GET", &bucket, key);
+        delete_all_and_bucket(CTX.client(), &bucket, &[key.to_owned()]).await;
+        assert_eq!(put.status, 200, "{}", put.body);
+        for response in [&head, &get] {
+            assert_eq!(response.status, 200);
+            let field = |name| response_header(&response.headers, name).unwrap();
+            assert_eq!(
+                field("x-amz-meta-intact"),
+                format!(
+                    "=?UTF-8?Q?=F0=9F=98=80{}?= =?UTF-8?Q?{}?=",
+                    "a".repeat(32),
+                    "a".repeat(34)
+                )
+            );
+        }
+        // Repeated reads of the same object show that HEAD splits the
+        // surrogate pair, while GET starts its second word with the emoji.
+        assert_eq!(
+            response_header(&head.headers, "x-amz-meta-q").unwrap(),
+            format!(
+                "=?UTF-8?Q?{}=3F?= =?UTF-8?Q?=3F{}?=",
+                "a".repeat(33),
+                "b".repeat(33)
+            )
+        );
+        assert_eq!(
+            response_header(&get.headers, "x-amz-meta-q").unwrap(),
+            format!(
+                "=?UTF-8?Q?{}?= =?UTF-8?Q?=F0=9F=98=80{}?=",
+                "a".repeat(33),
+                "b".repeat(33)
+            )
+        );
+        assert_eq!(
+            response_header(&head.headers, "x-amz-meta-b").unwrap(),
+            "=?UTF-8?B?w6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqT8=?= \
+             =?UTF-8?B?P8Opw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6k=?="
+        );
+        assert_eq!(
+            response_header(&get.headers, "x-amz-meta-b").unwrap(),
+            "=?UTF-8?B?w6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqQ==?= \
+             =?UTF-8?B?8J+YgMOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6k=?="
+        );
+    });
+}
+
+#[test]
+fn test_put_metadata_signed_q_invalid_charset_preserves_original() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "signed-q";
+        let put = raw_object_with(
+            "PUT",
+            &bucket,
+            key,
+            b"original",
+            &[("x-amz-meta-a", "=?UTF-8?Q?a=-1b?=")],
+        );
+        let rejected = raw_object_with(
+            "PUT",
+            &bucket,
+            key,
+            b"replacement",
+            &[("x-amz-meta-a", "=?BAD?Q?=-1?=")],
+        );
+        let read = raw_object("GET", &bucket, key);
+        delete_all_and_bucket(CTX.client(), &bucket, &[key.to_owned()]).await;
+        assert_eq!(put.status, 200, "{}", put.body);
+        assert_shape(
+            "unsupported charset before empty Q result",
+            &rejected,
+            &shape().status(400).headers(error_response_headers()).body(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code>\
+                <Message>Invalid header value.</Message><ArgumentName>x-amz-meta-a</ArgumentName>\
+                <ArgumentValue>=?BAD?Q?=-1?=</ArgumentValue><RequestId>{request_id}</RequestId>\
+                <HostId>{host_id}</HostId></Error>",
+            ),
+        );
+        assert_eq!(read.status, 200);
+        assert_eq!(read.body, "original");
+        assert_eq!(
+            response_header(&read.headers, "x-amz-meta-a").as_deref(),
+            Some("a")
+        );
+    });
+}
+
+#[test]
+fn test_put_metadata_decoding_on_get_and_head() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "metadata-charsets";
+        let cases = [
+            ("x-amz-meta-end", "=?UTF-8?Q?a=-1=GG?=", "a"),
+            (
+                "x-amz-meta-neg",
+                "=?UTF-8?Q?a=-2b?=",
+                "=?UTF-8?Q?a=EF=BF=BDb?=",
+            ),
+            ("x-amz-meta-plus", "=?UTF-8?Q?a=+1b?=", "=?UTF-8?Q?a=+1b?="),
+            (
+                "x-amz-meta-ff",
+                "=?UTF-8?Q?a=FFb?=",
+                "=?UTF-8?Q?a=EF=BF=BDb?=",
+            ),
+            (
+                "x-amz-meta-be",
+                "=?UTF-16BE?Q?=D8=00=00=41=00=42?=",
+                "=?UTF-8?B?77+9Qg==?=",
+            ),
+            (
+                "x-amz-meta-le",
+                "=?UTF-16LE?Q?=00=D8=41=00=42=00?=",
+                "=?UTF-8?B?77+9Qg==?=",
+            ),
+            (
+                "x-amz-meta-partial",
+                "=?UTF-16?Q?=D8=00=41?=",
+                "=?UTF-8?B?77+9?=",
+            ),
+            (
+                "x-amz-meta-low",
+                "=?UTF-16?Q?=DC=00=00=41?=",
+                "=?UTF-8?B?77+9QQ==?=",
+            ),
+            ("x-amz-meta-ascii", "=?ASCII?Q?=E9?=", "=?UTF-8?B?77+9?="),
+            (
+                "x-amz-meta-pair",
+                "=?ascii?Q?=C3=A9?=",
+                "=?UTF-8?B?77+977+9?=",
+            ),
+            ("x-amz-meta-us", "=?US-ASCII?Q?=E9?=", "=?UTF-8?B?w6k=?="),
+            ("x-amz-meta-b64", "=?ASCII?B?6Q==?=", "=?UTF-8?B?77+9?="),
+            ("x-amz-meta-iso", "=?iso646-us?Q?=E9?=", "=?UTF-8?B?77+9?="),
+        ];
+        let fields = cases.map(|(name, input, _)| (name, input));
+        let put = raw_object_with("PUT", &bucket, key, b"data", &fields);
+        let head = raw_object("HEAD", &bucket, key);
+        let get = raw_object("GET", &bucket, key);
+        delete_all_and_bucket(CTX.client(), &bucket, &[key.to_owned()]).await;
+        assert_eq!(put.status, 200, "{}", put.body);
+        for response in [head, get] {
+            assert_eq!(response.status, 200);
+            for (name, input, expected) in cases {
+                assert_eq!(
+                    response_header(&response.headers, name).as_deref(),
+                    Some(expected),
+                    "{input}"
+                );
+            }
+        }
+    });
+}

@@ -34,6 +34,7 @@ enum Identity {
     PutEncryption(put::EncryptionIdentity),
     GetVersionId,
     PutValidation(PutValidationError),
+    PutMetadata(put::metadata::MetadataIdentity),
     PutTags(server_core::error::PutTagError),
     PutChecksum(put::checksums::ChecksumIdentity),
     CredentialRegion,
@@ -79,10 +80,6 @@ source_identities! {
     InvalidRequest => ServerError::InvalidRequest { .. },
     InvalidArgument => ServerError::InvalidArgument { .. },
     InvalidArgumentValue => ServerError::InvalidArgumentValue { .. },
-    InvalidRedirectLocation => ServerError::InvalidRedirectLocation { .. },
-    MetadataTooLarge => ServerError::MetadataTooLarge,
-    MetadataTooLargeDetailed => ServerError::MetadataTooLargeDetailed { .. },
-    RequestHeaderSectionTooLarge => ServerError::RequestHeaderSectionTooLarge,
     MissingContentLength => ServerError::MissingContentLength,
     ContentSha256Mismatch => ServerError::XAmzContentSHA256Mismatch { .. },
     ObjectTooLarge => ServerError::ObjectTooLarge { .. },
@@ -530,6 +527,20 @@ pub(super) fn put_checksum_failed(rejection: &ChecksumRejection) -> DispatchedRe
         (
             Identity::PutChecksum(rejection.identity()),
             S3Response::put_checksum_error(rejection),
+        ),
+        policy_for(rejection.ids()),
+        None,
+        None,
+    )
+}
+
+pub(super) fn put_metadata_failed(rejection: &MetadataRejection) -> DispatchedResponse {
+    finish_selected(
+        rejection.authority(),
+        Arc::clone(rejection.source()),
+        (
+            Identity::PutMetadata(rejection.identity()),
+            S3Response::put_metadata_error(rejection),
         ),
         policy_for(rejection.ids()),
         None,

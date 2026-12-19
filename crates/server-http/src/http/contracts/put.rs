@@ -6,6 +6,7 @@
 
 use super::*;
 pub(in crate::http) mod checksums;
+pub(in crate::http) mod metadata;
 use crate::http::conditional::{parse_put_condition, WriteConditionError};
 use crate::http::router::BufferedPut;
 use crate::http::serve::put_body::Ready;
@@ -470,14 +471,7 @@ impl SelectedPut {
 }
 
 impl PutRoute<'_> {
-    fn authorize<C>(
-        self,
-        frontend: &HttpFrontend,
-        auth: &AuthContext,
-        admission: &storage::StorageClusterRouteAdmission,
-        retain_cleanup: impl FnOnce(&ObjectKey) -> Result<C, ServerError>,
-    ) -> Result<(PreparedWrite, C), Failure> {
-        use PutValidationError as E;
+    fn parts(&self) -> (&SelectedPut, &S3Request, &BucketName, &str) {
         let (put, (request, bucket, key)) = match self {
             Self::Buffered(buffered) => (&buffered.put, buffered.selected.parts()),
             Self::Streaming {
@@ -490,7 +484,19 @@ impl PutRoute<'_> {
                 )
             }
         };
-        let req = request.request();
+        (put, request.request(), bucket, key)
+    }
+
+    fn authorize<C>(
+        self,
+        frontend: &HttpFrontend,
+        auth: &AuthContext,
+        admission: &storage::StorageClusterRouteAdmission,
+        retain_cleanup: impl FnOnce(&ObjectKey) -> Result<C, ServerError>,
+    ) -> Result<(PreparedWrite, C), Failure> {
+        use PutValidationError as E;
+        let (put, req, bucket, key) = self.parts();
+        let headers = metadata::Headers::measure(&self)?;
         if let Some(owner) = expected_bucket_owner(req) {
             frontend
                 .coordinator
@@ -499,22 +505,17 @@ impl PutRoute<'_> {
         }
         let encryption_headers = encryption::PutHeaders::select(req)
             .map_err(|rejection| put.encryption_failure(EncryptionOutcome::Header(rejection)))?;
-        let condition = put.condition.as_ref().map_err(|e| put.reject(*e))?;
+        let metadata::Validated {
+            condition,
+            metadata,
+            system_metadata,
+            checksums,
+        } = headers.validate()?;
         let shared = |error| put.contract.authority(Stage::Validation).failure(error);
-        let checksums = Checksums::declare(put, req)?;
         if matches!(self, Self::Streaming { chunked: false, .. })
             && req.header("content-length").is_none()
         {
             return Err(shared(ServerError::MissingContentLength));
-        }
-        let headers: Vec<_> = req.header_iter().collect();
-        validate_write_request_header_section_size(&headers).map_err(shared)?;
-        let (metadata, mut system_metadata) =
-            parse_request_metadata_without_checksum_headers(headers).map_err(shared)?;
-        if matches!(self, Self::Streaming { chunked: true, .. }) {
-            system_metadata
-                .strip_aws_chunked_content_encoding()
-                .map_err(shared)?;
         }
         // S3 checks the metadata limits and redirect before the first
         // tagging field. Later x-amz-tagging fields are ignored.
@@ -555,7 +556,9 @@ impl PutRoute<'_> {
             req,
             inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
             None,
-            None,
+            system_metadata
+                .website_redirect_location()
+                .map(WebsiteRedirectLocation::as_str),
             acl.policy_condition_value(),
             encryption,
             PutObjectConditionalHeaders::for_put(condition),

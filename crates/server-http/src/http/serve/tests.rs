@@ -41,6 +41,7 @@ mod tests {
     include!("tests/error_contracts_encryption.rs");
     include!("tests/error_contracts_object_lock.rs");
     include!("tests/error_contracts_tags.rs");
+    include!("tests/error_contracts_metadata.rs");
     include!("tests/error_contracts_cors_worker.rs");
     include!("tests/error_contracts_head.rs");
     include!("tests/error_contracts_pressure.rs");
@@ -410,7 +411,7 @@ Connection: close\r\n\r\n",
     fn make_parts(method: &str, uri: &str, headers: &[(&str, &str)]) -> http::request::Parts {
         let mut builder = http::Request::builder().method(method).uri(uri);
         for (k, v) in headers {
-            builder = builder.header(*k, *v);
+            builder = builder.header(*k, v.as_bytes());
         }
         let (parts, _body) = builder.body(()).unwrap().into_parts();
         parts

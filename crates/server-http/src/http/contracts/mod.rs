@@ -19,6 +19,7 @@ mod buffered;
 mod execution;
 mod mapped;
 mod put;
+pub(super) use put::metadata::{Error as PutMetadataError, MetadataRejection};
 pub use put::{BufferedPutRequest, StreamingPutRequest};
 pub(super) use put::{PutRejection, PutValidationError, TagRejection};
 #[cfg(test)]
@@ -142,6 +143,7 @@ pub(super) struct Failure(FailureKind);
 enum FailureKind {
     Shared(Authority, Arc<ServerError>),
     Put(PutRejection),
+    PutMetadata(MetadataRejection),
     PutTags(TagRejection),
     PutEncryption(put::PutEncryptionFailure),
     Checksum(ChecksumRejection),
@@ -350,11 +352,6 @@ impl Contract {
             E::MissingContentLength | E::UnsupportedStreamingToken { .. } => {
                 stage == Stage::Validation
             }
-            E::InvalidRedirectLocation { .. }
-            | E::MetadataTooLargeDetailed { .. }
-            | E::RequestHeaderSectionTooLarge => {
-                stage == Stage::Validation && matches!(self.profile, Profile::Put { .. })
-            }
             E::ObjectTooLarge { .. } => {
                 matches!(
                     self.profile,
@@ -379,7 +376,7 @@ impl Contract {
                     )
             }
             // Legacy aliases have no producer on these scoped paths.
-            E::InvalidArgumentValue { .. } | E::MetadataTooLarge | E::BadDigest => false,
+            E::InvalidArgumentValue { .. } | E::BadDigest => false,
             E::Store(_)
             | E::BucketSnapshotLoad(_)
             | E::ObjectRead(_)
@@ -406,6 +403,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(_, error) => error,
             FailureKind::Put(rejection) => rejection.source(),
+            FailureKind::PutMetadata(rejection) => rejection.source(),
             FailureKind::PutTags(rejection) => rejection.source(),
             FailureKind::PutEncryption(rejection) => rejection.source(),
             FailureKind::Checksum(rejection) => rejection.source(),
@@ -417,6 +415,7 @@ impl Failure {
         let source = match self.0 {
             FailureKind::Shared(_, source) => source,
             FailureKind::Put(rejection) => rejection.into_source(),
+            FailureKind::PutMetadata(rejection) => Arc::clone(rejection.source()),
             FailureKind::PutTags(rejection) => Arc::clone(rejection.source()),
             FailureKind::PutEncryption(rejection) => Arc::clone(rejection.source()),
             FailureKind::Checksum(rejection) => rejection.into_source(),
@@ -428,6 +427,7 @@ impl Failure {
         match &self.0 {
             FailureKind::Shared(authority, error) => mapped::render(authority, Arc::clone(error)),
             FailureKind::Put(rejection) => mapped::put_validation_failed(rejection),
+            FailureKind::PutMetadata(rejection) => mapped::put_metadata_failed(rejection),
             FailureKind::PutTags(rejection) => mapped::put_tags_failed(rejection),
             FailureKind::PutEncryption(rejection) => mapped::put_encryption_failed(rejection),
             FailureKind::Checksum(rejection) => mapped::put_checksum_failed(rejection),

@@ -10192,3 +10192,117 @@ fn stream_put_overwrite_with_stream_put() {
         .unwrap();
     assert_eq!(result.body.read_all().unwrap(), b"new-data");
 }
+
+#[test]
+fn multipart_completion_checks_user_metadata_version_before_publication() {
+    let tmp = test_util::tempdir();
+    let coord = setup_coordinator(tmp.path());
+    coord
+        .create_bucket_for_owner("default-owner", "bucket", false)
+        .unwrap();
+    let bucket = trusted_bucket_name("bucket");
+    let owner = storage::OwnerIdentity::from_principal("default-owner");
+    for version in [1, 2, 3] {
+        let name = format!("key-{version}");
+        let key = trusted_object_key(&name);
+        // Seed a real upload at the storage boundary. The only difference
+        // between the three validly framed fields is the nested version.
+        let upload_id = {
+            let admission = coord.admit_storage_route_for_request().unwrap();
+            let route = admission
+                .active_multipart_object_route(&bucket, &key)
+                .unwrap();
+            let input = storage::CreateMultipartUploadInput {
+                tags: None,
+                metadata_blob: storage::SerializedMetadataBlob::new(vec![
+                    26, 0, 0, 0, version, 1, 0, 12, 0, b'x', b'-', b'a', b'm', b'z', b'-', b'm',
+                    b'e', b't', b'a', b'-', b'k', 3, 0, b'o', b'n', b'e',
+                ]),
+                system_metadata_blob: storage::SerializedSystemMetadataBlob::from(
+                    SystemMetadata::EMPTY.serialize().unwrap(),
+                ),
+                initiator: owner.clone(),
+                owner: owner.clone(),
+                acl_grants: AclGrants::default(),
+                public_read: false,
+                object_lock: ObjectLockState::default(),
+                checksum: None,
+                encryption: coord
+                    .prepare_managed_write_context()
+                    .unwrap()
+                    .encryption()
+                    .clone(),
+            };
+            route
+                .create_multipart_upload_with_ordered_id(
+                    storage::BucketSnapshotRequest::default(),
+                    |_, _| Ok::<_, ()>(((), input.clone())),
+                )
+                .unwrap()
+                .unwrap()
+                .upload_id
+        };
+        let upload = || {
+            multipart_object_request_with_expected_owner(
+                "bucket",
+                &name,
+                &upload_id,
+                test_requester(),
+                None,
+            )
+        };
+        let part = test_helpers::upload_part(
+            &coord,
+            &UploadPartRequest {
+                upload: upload(),
+                part_number: 1,
+                data: b"payload",
+                claimed_checksum: None,
+                sse_customer: None,
+            },
+        )
+        .unwrap();
+        let result = coord.complete_multipart_upload(&CompleteMultipartUploadRequest {
+            upload: upload(),
+            parts: &[CompletePart {
+                part_number: 1,
+                etag: part.etag,
+                checksum: None,
+            }],
+            claimed_checksum: None,
+            expected_object_size: None,
+            cond: &WriteCondition::default(),
+            sse_customer: None,
+        });
+        let read = coord.get_object(&GetObjectRequest {
+            object: object_version_request_with_expected_owner(
+                "bucket",
+                &name,
+                None,
+                test_requester(),
+                None,
+            ),
+            cond: &ReadCondition::default(),
+            sse_customer: None,
+        });
+        if version == 2 {
+            result.unwrap();
+            let object = read.unwrap();
+            assert_eq!(object.metadata.get("x-amz-meta-k"), Some("one"));
+            assert_eq!(object.body.read_all().unwrap(), b"payload");
+        } else {
+            assert!(
+                matches!(result, Err(ServerError::MetadataBlobError { reason })
+                if reason == format!("unknown metadata blob version: {version}"))
+            );
+            assert!(matches!(read, Err(ServerError::ObjectNotFound { .. })));
+            assert!(storage::test_support::multipart_upload_exists(
+                &coord.storage_node(),
+                &bucket,
+                &key,
+                &upload_id
+            )
+            .unwrap());
+        }
+    }
+}

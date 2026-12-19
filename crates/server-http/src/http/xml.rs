@@ -4492,26 +4492,7 @@ fn percent_decode_tag(input: &str) -> Option<String> {
             _ => b,
         });
     }
-    Some(String::from_utf8(bytes).unwrap_or_else(|error| {
-        // S3 replaces a surrogate prefix (ED A0..BF) and its optional
-        // final continuation byte together, even at the end of a field.
-        // Keep the normal UTF-8 replacement rules for everything else.
-        let mut bytes = error.as_bytes();
-        let mut decoded = String::with_capacity(bytes.len());
-        while let Some(start) = bytes
-            .windows(2)
-            .position(|pair| matches!(pair, [0xed, 0xa0..=0xbf]))
-        {
-            decoded.push_str(&String::from_utf8_lossy(&bytes[..start]));
-            decoded.push(char::REPLACEMENT_CHARACTER);
-            bytes = &bytes[start + 2..];
-            if let [0x80..=0xbf, rest @ ..] = bytes {
-                bytes = rest;
-            }
-        }
-        decoded.push_str(&String::from_utf8_lossy(bytes));
-        decoded
-    }))
+    Some(s3_types::decode_s3_utf8_lossy(bytes))
 }
 
 /// Decode a pair of hex characters into a byte.

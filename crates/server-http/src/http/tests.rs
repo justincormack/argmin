@@ -683,30 +683,18 @@ mod tests {
     }
 
     #[test]
-    fn validate_write_request_header_section_size_accepts_headers_at_limit() {
-        let headers = [(
-            "x-test-padding",
-            "p".repeat(MAX_WRITE_REQUEST_HEADER_SECTION_SIZE - "x-test-padding".len()),
-        )];
-        let refs: Vec<(&str, &str)> = headers
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
-        validate_write_request_header_section_size(&refs).unwrap();
-    }
-
-    #[test]
-    fn validate_write_request_header_section_size_rejects_headers_over_limit() {
-        let headers = [(
-            "x-test-padding",
-            "p".repeat(MAX_WRITE_REQUEST_HEADER_SECTION_SIZE - "x-test-padding".len() + 1),
-        )];
-        let refs: Vec<(&str, &str)> = headers
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
-        let err = validate_write_request_header_section_size(&refs).unwrap_err();
-        assert!(matches!(err, ServerError::RequestHeaderSectionTooLarge));
+    fn validate_write_request_header_section_size_counts_target_and_repeated_lines() {
+        let mut headers = http::HeaderMap::new();
+        // 206 bytes of overhead, 8 bytes of target, two 5-byte field
+        // names, two sets of ": " and CRLF, and 7960 bytes of values.
+        headers.append("x-pad", "a".parse().unwrap());
+        headers.append("x-pad", "p".repeat(7959).parse().unwrap());
+        let mut req = S3Request::new_for_test(http::Method::PUT, "/b/k", "a=b", headers, vec![], 0);
+        validate_write_request_header_section_size(&req).unwrap();
+        req.uri = "/b/k?a=bc".parse().unwrap();
+        assert_eq!(validate_write_request_header_section_size(&req), Err(WriteSizeError::Section));
+        req.uri = "/b/key123".parse().unwrap();
+        assert_eq!(validate_write_request_header_section_size(&req), Err(WriteSizeError::Section));
     }
 
     #[test]
@@ -716,12 +704,14 @@ mod tests {
 
         let (metadata, system_metadata) = parse_request_metadata([(key, value.as_str())]).unwrap();
 
-        assert_eq!(metadata.get("x-amz-meta-limit"), Some(value.as_str()));
+        let entry = metadata.iter().next().unwrap();
+        assert_eq!(entry.key, key);
+        assert_eq!(entry.response_value(crate::metadata_blob::MetadataRead::Get), value);
         assert_eq!(system_metadata, SystemMetadata::EMPTY);
     }
 
     #[test]
-    fn parse_put_object_request_metadata_ignores_invalid_checksum_type() {
+    fn legacy_metadata_without_checksums_ignores_invalid_checksum_type() {
         let (metadata, system_metadata) =
             parse_request_metadata_without_checksum_headers([("x-amz-checksum-type", "BOGUS")]).unwrap();
 
@@ -730,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn put_metadata_excludes_unverified_checksum_values() {
+    fn legacy_metadata_without_checksums_excludes_unverified_values() {
         let (metadata, system_metadata) = parse_request_metadata_without_checksum_headers([
             ("x-amz-checksum-type", "COMPOSITE"),
             ("x-amz-checksum-crc32", "AAAAAA=="),

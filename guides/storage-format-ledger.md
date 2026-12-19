@@ -648,7 +648,7 @@ to add an inner frame. Neither status permits adding a fallback reader.
 | Raft WAL file | `storage` | magic `ARGMINCPRAFTWALFILE`; file encoding 2 using the shared durable-journal frame stream | Recorded: exact current all-record bytes, typed production-reader rejection, fixed restart-offset semantics, and complete restart v1/v3 rejection before replay, torn-tail repair, mutation, or authority construction are pinned |
 | Raft WAL frame and records | `storage` | magic `ARGMINCPRAFTWAL`; frame/record encoding 2 | Recorded: a sealed current aggregate covers every record and entry-payload kind plus both optional arms; the exact frame-v1 full file and compacted suffix remain pinned and rejected, while typed malformed-frame rejection and complete restart v0/v3 rejection before replay, repair, mutation, or authority construction are pinned |
 | Standalone route identity and initialization marker | `storage` | static route-map digest 3; combined-route digest 3; shared artifact format 3 with distinct identity/initialization magic values | Recorded: exact current identity, marker, static digest, and combined digest fixtures; separate marker magic/version failures; exact versions 2/4; deterministic post-metadata truncation/extension rejection for both artifacts |
-| User and system object metadata | `server-core` | user metadata 1; system metadata 1 | Recorded |
+| User and system object metadata | `server-core` | user metadata 2, system metadata 1 | [User metadata v2](#user-metadata-v2) |
 | Shared checksum algorithm/type tag encoding | `checksum` | untagged `u8` algorithm tags 0-9, type tags 0-1, and absent-type sentinel 255 | Recorded: one checksum-owned production definition generates the complete registry plus encode/decode methods, an exact owner fixture pins every tag and the absent sentinel, direct enum casts are absent, and fixed production fixtures bind representative tags to PG schema v9, metadata-command v12, storage-RPC v28, canonical-state v8, and metadata-checkpoint v6, with all prior RPC/command/checkpoint evidence retained. |
 | Encrypted checksum-metadata plaintext frame | `server-core` | checksum metadata 1; version, algorithm/type tags, big-endian `u16` UTF-8 value length, and value | Recorded: the shared name, private typed decoder, exact all-tag/option/value corpus, malformed matrix, redacted public mapping, and effective 65,514-byte value bound are pinned; correctly authenticated versions 0/2 in both current outer profiles are rejected through key-aware Head/Get and Copy source paths before response or destination mutation |
 | SSE-C checksum-sealing profile | `server-core` | AES-256-GCM with 12-byte nonce and 16-byte tag, selected by outer SSE-C state 7. Provisional binding uses AAD `argmin:sse-c:checksum:v1`; committed-object binding uses the V2 checksum-purpose subject | Recorded: the exact legacy end-to-end vector remains pinned. Standard-object terminal paths rewrap the same DEK and reseal checksum metadata under one exact storage-minted object subject when customer-key authority is available; production reads open committed payload/checksum state only through that subject and reject crossed subjects and subjectless committed reads. Multipart upload and part state remains provisional until terminal completion. AWS-compatible CompleteMultipartUpload without repeated SSE-C headers and without checksum metadata retains only the exact durable provisional upload state because the server cannot unwrap the customer DEK. |
@@ -664,6 +664,29 @@ to add an inner frame. Neither status permits adding a fallback reader.
 | Static control-plane outer identity | `argmin-s3` | magic `ARGSCPID`; identity encoding 2 with a trailing lowercase-hex SHA-256 digest | Recorded: exact established and unestablished v2 bytes, private typed integrity/framing/field/version failures, bounded regular-file admission, and correctly resealed versions 1/3 rejected through initialization, establishment, and the production Raft startup gate before authority opening or durable mutation |
 | Temporary-credential session token | `auth` | `ARGST1` envelope / version 1 | Recorded |
 | Internal TLS protocol identifiers | `storage` | storage RPC `argmin-storage-rpc/1`, control-plane RPC `argmin-control-plane/1`, and Raft peer `argmin-raft/1` | Recorded: one private exhaustive registry and conspicuously named exact fixture own all three identifiers; each production TLS 1.3 client/server profile negotiates its exact current value, while adjacent `/0` and `/2` peers are rejected in both directions before application framing |
+
+### User metadata v2
+
+[MetadataBlob](../crates/server-core/src/metadata_blob.rs) owns the nested
+user metadata format. V2 stores decoded Unicode values, including control
+characters from RFC 2047 words. V1 restricted values to Latin-1 and excluded
+ASCII controls.
+V2 retains the little-endian total length, version byte, entry count and
+length-prefixed UTF-8 key and value pairs. Keys are lowercase HTTP tokens
+with the `x-amz-meta-` prefix. The request parser rejects literal controls
+before decoding. Logical values stay private. The GET and HEAD renderers
+encode or flatten controls before writing any HTTP header.
+
+The original empty and populated v1 fixtures are rejection cases. V2 has
+empty, ASCII, decoded Unicode and line-break fixtures. The [coordinator](../crates/server-core/src/coordinator/object_state.rs)
+rejects other versions on read. [Multipart completion](../crates/server-core/src/coordinator/multipart.rs)
+checks the authorized upload's bytes before committing the object. The
+[publication test](../crates/server-core/src/coordinator/multipart_tests.rs)
+covers v1, v2 and an unknown v3 with otherwise identical data.
+
+Storage rows, commands and RPCs transport opaque bytes. Their outer framing
+and versions are unchanged. System metadata remains at v1. There is no
+fallback reader or migration for prerelease v1 user metadata.
 
 ### Versioned-format bump regressions
 

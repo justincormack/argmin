@@ -47,6 +47,8 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
     use ServerError as E;
     use Stage::*;
     let write_headers = [
+        E::InvalidStorageClass,
+        E::MetadataTooLarge,
         E::InvalidRedirectLocation {
             reason: String::new(),
         },
@@ -227,7 +229,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             );
             for stage in stages {
                 for (errors, expected) in [
-                    (write_headers.as_slice(), put && stage == Validation),
+                    (write_headers.as_slice(), false),
                     (common_headers.as_slice(), stage == Validation),
                     (checksums.as_slice(), false),
                     (body_errors.as_slice(), streaming && stage == RequestBody),

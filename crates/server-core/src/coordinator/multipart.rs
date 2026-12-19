@@ -659,6 +659,9 @@ impl Coordinator {
 
             let requested_part_numbers: Vec<u32> =
                 parts.iter().map(|part| part.part_number).collect();
+            // Completion retains the original upload's opaque metadata. Do
+            // not publish an object whose metadata this server cannot read.
+            Self::deserialize_user_metadata(Some(upload.user_metadata()))?;
             let checksum_config = completion_context.checksum_config();
             #[cfg(test)]
             maybe_run_multipart_complete_snapshot_hook(bucket.as_str(), key.as_str());

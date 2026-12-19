@@ -246,56 +246,10 @@ impl Checksums {
         Ok(selected)
     }
 
-    fn parse(req: &S3Request) -> Result<Self, DeclarationError> {
-        use DeclarationError as E;
-        const SDK: &str = "x-amz-sdk-checksum-algorithm";
-        const TRAILER: &str = "x-amz-trailer";
-        if let Some(value) = first_duplicate_header_value(req, TRAILER) {
-            return Err(E::Duplicate(TRAILER, value.into()));
-        }
-        // For repeated Content-MD5 fields S3 uses the first value.
-        let md5 = req
-            .header("content-md5")
-            .map(|value| {
-                ContentMd5Claim::parse(value).ok_or_else(|| E::InvalidContentMd5(value.to_owned()))
-            })
-            .transpose();
-        let parse_inline = || {
-            inline_checksum_header(req)
-                .map_err(|err| match err {
-                    InlineHeaderError::Duplicate(name, value) => E::Duplicate(name, value),
-                    InlineHeaderError::Multiple => E::Multiple,
-                })?
-                .map(|(algorithm, value)| {
-                    ChecksumClaim::decode(algorithm, value).map_err(|_| E::InvalidInline(algorithm))
-                })
-                .transpose()
-        };
-        // AWS validates the trailer declaration and any conflicting inline
-        // value before Content-MD5. Without a trailer, Content-MD5 comes first.
-        let trailer = Self::trailer_algorithm(req.header(TRAILER).unwrap_or_default())?;
-        let (md5, claim) = if let Some(algorithm) = trailer {
-            if parse_inline()?.is_some() {
-                return Err(E::InlineAndTrailer);
-            }
-            (md5?, Some(Claim::Trailer(algorithm)))
-        } else {
-            (md5?, parse_inline()?.map(Claim::Inline))
-        };
-        if let Some(value) = first_duplicate_header_value(req, SDK) {
-            return Err(E::Duplicate(SDK, value.into()));
-        }
-        if let Some(name) = req.header(SDK) {
-            let algorithm = claim.as_ref().ok_or(E::MissingSdkValue)?.algorithm();
-            if !name.eq_ignore_ascii_case(algorithm.as_str()) {
-                return Err(E::InvalidSdkAlgorithm);
-            }
-        }
-        Ok(Self { md5, claim })
-    }
-
-    pub(super) fn declare(put: &SelectedPut, req: &S3Request) -> Result<Self, Failure> {
-        Self::parse(req).map_err(|error| error.reject(put))
+    pub(super) fn declaration<'a>(route: &'a PutRoute<'_>) -> Result<Declaration<'a>, Failure> {
+        let (put, req, ..) = route.parts();
+        let trailer = Declaration::parse_trailer(req).map_err(|error| error.reject(put))?;
+        Ok(Declaration { put, req, trailer })
     }
 
     pub(super) fn lock_declaration(
@@ -346,6 +300,73 @@ pub(super) fn verify_buffered<'a>(
     verifier
         .finish(&[], write.system_metadata, body)
         .map_err(|error| error.reject(put.contract().authority(Stage::RequestBody)))
+}
+
+/// A malformed trailer declaration precedes redirect and storage-class
+/// validation. Other digest declarations follow it. Retain the same request
+/// and trailer selection across that boundary.
+pub(super) struct Declaration<'a> {
+    put: &'a SelectedPut,
+    req: &'a S3Request,
+    trailer: Option<ChecksumAlgorithm>,
+}
+
+impl Declaration<'_> {
+    fn parse_trailer(req: &S3Request) -> Result<Option<ChecksumAlgorithm>, DeclarationError> {
+        const TRAILER: &str = "x-amz-trailer";
+        if let Some(value) = first_duplicate_header_value(req, TRAILER) {
+            return Err(DeclarationError::Duplicate(TRAILER, value.into()));
+        }
+        let trailer = Checksums::trailer_algorithm(req.header(TRAILER).unwrap_or_default())?;
+        if trailer.is_some() && Self::parse_inline(req)?.is_some() {
+            return Err(DeclarationError::InlineAndTrailer);
+        }
+        Ok(trailer)
+    }
+
+    fn parse_inline(req: &S3Request) -> Result<Option<ChecksumClaim>, DeclarationError> {
+        use DeclarationError as E;
+        inline_checksum_header(req)
+            .map_err(|err| match err {
+                InlineHeaderError::Duplicate(name, value) => E::Duplicate(name, value),
+                InlineHeaderError::Multiple => E::Multiple,
+            })?
+            .map(|(algorithm, value)| {
+                ChecksumClaim::decode(algorithm, value).map_err(|_| E::InvalidInline(algorithm))
+            })
+            .transpose()
+    }
+
+    fn parse_digests(&self) -> Result<Checksums, DeclarationError> {
+        use DeclarationError as E;
+        const SDK: &str = "x-amz-sdk-checksum-algorithm";
+        let req = self.req;
+        // For repeated Content-MD5 fields S3 uses the first value.
+        let md5 = req
+            .header("content-md5")
+            .map(|value| {
+                ContentMd5Claim::parse(value).ok_or_else(|| E::InvalidContentMd5(value.to_owned()))
+            })
+            .transpose()?;
+        let claim = match self.trailer {
+            Some(algorithm) => Some(Claim::Trailer(algorithm)),
+            None => Self::parse_inline(req)?.map(Claim::Inline),
+        };
+        if let Some(value) = first_duplicate_header_value(req, SDK) {
+            return Err(E::Duplicate(SDK, value.into()));
+        }
+        if let Some(name) = req.header(SDK) {
+            let algorithm = claim.as_ref().ok_or(E::MissingSdkValue)?.algorithm();
+            if !name.eq_ignore_ascii_case(algorithm.as_str()) {
+                return Err(E::InvalidSdkAlgorithm);
+            }
+        }
+        Ok(Checksums { md5, claim })
+    }
+
+    pub(super) fn finish(self) -> Result<Checksums, Failure> {
+        self.parse_digests().map_err(|error| error.reject(self.put))
+    }
 }
 
 struct Verifier {

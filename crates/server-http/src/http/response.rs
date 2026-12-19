@@ -20,6 +20,7 @@ use s3_types::{
     LegalHoldStatus, ObjectLockState, ObjectRetention, VersionId,
 };
 use server_core::conditional::ConditionalOutcome;
+use server_core::metadata_blob::MetadataRead;
 use server_core::sse::{SseCustomerResponseHeaders, SSE_CUSTOMER_ALGORITHM};
 use server_core::system_metadata::SystemMetadata;
 use storage::{EffectiveBucketEncryptionConfig, ManagedEncryptionAlgorithm, UploadId};
@@ -64,37 +65,6 @@ impl WireResponseIds {
 #[must_use]
 pub fn format_version_id(version_id: VersionId) -> String {
     version_id.to_string()
-}
-
-/// RFC 2047 Q-encoding for non-ASCII header values.
-///
-/// AWS S3 returns non-ASCII user metadata (x-amz-meta-*) encoded as RFC 2047
-/// encoded-words. This is a legacy HTTP convention (see RFC 9110 §5.5, RFC 2047)
-/// that AWS follows for metadata round-tripping. Values are encoded as
-/// `=?UTF-8?Q?...?=` where non-printable-ASCII bytes become `=XX` hex pairs
-/// and spaces become underscores.
-///
-/// Reference: <https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html>
-#[allow(clippy::format_push_string)]
-fn rfc2047_encode(value: &str) -> String {
-    let mut encoded = String::from("=?UTF-8?Q?");
-    for byte in value.bytes() {
-        match byte {
-            // Printable ASCII (except =, ?, _) pass through
-            b'!'..=b'<' | b'>'..=b'>' | b'@'..=b'^' | b'`'..=b'~' => {
-                encoded.push(byte as char);
-            }
-            // Space → underscore (RFC 2047 convention)
-            b' ' => encoded.push('_'),
-            // Everything else (non-ASCII, control chars, =, ?, _) → =XX
-            _ => {
-                encoded.push('=');
-                encoded.push_str(&format!("{byte:02X}"));
-            }
-        }
-    }
-    encoded.push_str("?=");
-    encoded
 }
 
 fn success_action_redirect_location(
@@ -377,6 +347,7 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
              our published schema"
                 .to_string()
         }
+        ServerError::InvalidStorageClass => err.to_string(),
         ServerError::PutTags(error) => error.to_string(),
         ServerError::InvalidTaggingHeader { .. } => server_core::error::PutTagError::InvalidHeader.to_string(),
         ServerError::DeleteObjectsKeyTooLong { .. } => "Your key is too long".to_string(),
@@ -890,6 +861,98 @@ impl S3Response {
         Self::new(400).chunked_xml_body(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message>{fields}<RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
         )).with_error_diagnostic(source)
+    }
+
+    pub(super) fn put_metadata_error(rejection: &super::contracts::MetadataRejection) -> Self {
+        use super::contracts::PutMetadataError as E;
+        use super::WriteSizeError as Size;
+        use server_core::metadata_blob::UserMetadataError;
+        use server_core::system_metadata::ContentHeaderError;
+        let ids = rejection.ids();
+        let source = rejection.source();
+        let (request, host) = (ids.request_id(), ids.host_id());
+        let body = match rejection.error() {
+            E::Size(Size::Section) => xml::request_header_section_too_large_error_xml(
+                super::MAX_WRITE_REQUEST_HEADER_SECTION_SIZE,
+                request,
+                host,
+            ),
+            E::Size(Size::User(size)) => xml::metadata_too_large_error_xml(
+                *size,
+                super::USER_METADATA_SIZE_LIMIT,
+                request,
+                host,
+            ),
+            E::Size(Size::System(size)) => xml::metadata_too_large_error_xml(
+                *size,
+                super::SYSTEM_METADATA_SIZE_LIMIT,
+                request,
+                host,
+            ),
+            E::Content(ContentHeaderError::Redirect(_)) => xml::error_xml_with_host_id(
+                "InvalidRedirectLocation",
+                &client_error_message(source),
+                request,
+                host,
+            ),
+            E::DuplicateRedirect(value) => xml::text_argument_error_xml(
+                &client_error_message(source),
+                s3_types::WEBSITE_REDIRECT_LOCATION_HEADER_NAME,
+                Some(value),
+                request,
+                host,
+                true,
+            ),
+            E::DuplicateStorageClass(value) | E::InvalidStorageClass(value) => format!(
+                "{XML_DECLARATION}<Error><Code>InvalidStorageClass</Code><Message>{}</Message>\
+                 <StorageClassRequested>{}</StorageClassRequested>\
+                 <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+                client_error_message(source),
+                xml::xml_escape_text(value),
+                xml::xml_escape(request),
+                xml::xml_escape(host)
+            ),
+            E::DisallowedStorageClass(value) => xml::text_argument_error_xml(
+                &client_error_message(source),
+                "x-amz-storage-class",
+                Some(value),
+                request,
+                host,
+                true,
+            ),
+            E::User(UserMetadataError::InvalidEncoding { name, value }) => {
+                xml::text_argument_error_xml(
+                    &client_error_message(source),
+                    name,
+                    Some(value.argument_value()),
+                    request,
+                    host,
+                    true,
+                )
+            }
+            E::User(UserMetadataError::EmptyDecodedWord) => xml::error_xml_with_host_id(
+                "InternalError",
+                &client_error_message(source),
+                request,
+                host,
+            ),
+            E::User(UserMetadataError::InvalidValue(_) | UserMetadataError::InvalidEntry(_))
+            | E::Content(ContentHeaderError::InvalidValue(_)) => xml::error_xml(
+                "InvalidRequest",
+                &client_error_message(source),
+                rejection.resource(),
+                request,
+            ),
+            E::Encoding(_) => xml::error_xml(
+                "InternalError",
+                &client_error_message(source),
+                rejection.resource(),
+                request,
+            ),
+        };
+        Self::new(source.http_status())
+            .chunked_xml_body(body)
+            .with_error_diagnostic(source)
     }
 
     pub(super) fn put_tags_error(rejection: &super::contracts::TagRejection) -> Self {
@@ -1914,16 +1977,6 @@ impl S3Response {
         self
     }
 
-    /// Set a metadata header, RFC 2047 encoding the value if it contains
-    /// non-ASCII bytes (matching AWS S3 behavior).
-    fn meta_header(self, name: &str, value: &str) -> Self {
-        if value.is_ascii() {
-            self.header(name, value)
-        } else {
-            self.header(name, &rfc2047_encode(value))
-        }
-    }
-
     fn xml_body(mut self, xml: String) -> Self {
         self.body = xml.into_bytes();
         self.stream = None;
@@ -2036,10 +2089,13 @@ impl S3Response {
     fn apply_user_metadata_headers(
         mut self,
         metadata: &crate::metadata_blob::MetadataBlob,
+        read: MetadataRead,
     ) -> Self {
         for entry in metadata.iter() {
-            if entry.key.starts_with("x-amz-meta-") {
-                self = self.meta_header(&entry.key, &entry.value);
+            if entry.key == "x-amz-meta-" {
+                self = self.header("x-amz-missing-meta", "1");
+            } else {
+                self = self.header(&entry.key, &entry.response_value(read));
             }
         }
         self
@@ -2207,7 +2263,7 @@ impl S3Response {
         }
         resp = resp
             .apply_system_metadata_headers(&result.system_metadata)
-            .apply_user_metadata_headers(&result.metadata)
+            .apply_user_metadata_headers(&result.metadata, MetadataRead::Get)
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
@@ -2253,7 +2309,7 @@ impl S3Response {
         }
         resp = resp
             .apply_system_metadata_headers(&result.system_metadata)
-            .apply_user_metadata_headers(&result.metadata)
+            .apply_user_metadata_headers(&result.metadata, MetadataRead::Head)
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
@@ -2291,7 +2347,7 @@ impl S3Response {
         }
         resp = resp
             .apply_system_metadata_headers(&result.system_metadata)
-            .apply_user_metadata_headers(&result.metadata)
+            .apply_user_metadata_headers(&result.metadata, MetadataRead::Head)
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
@@ -2330,7 +2386,7 @@ impl S3Response {
         }
         resp = resp
             .apply_system_metadata_headers(&result.system_metadata)
-            .apply_user_metadata_headers(&result.metadata)
+            .apply_user_metadata_headers(&result.metadata, MetadataRead::Get)
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 
@@ -2368,7 +2424,7 @@ impl S3Response {
         }
         resp = resp
             .apply_system_metadata_headers(&result.system_metadata)
-            .apply_user_metadata_headers(&result.metadata)
+            .apply_user_metadata_headers(&result.metadata, MetadataRead::Get)
             .apply_object_lock_headers(result.object_lock)
             .apply_tagging_count_header(result.tag_count);
 

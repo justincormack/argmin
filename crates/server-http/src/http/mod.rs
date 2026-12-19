@@ -423,16 +423,77 @@ pub fn fuzz_upload_id_query_entrypoints(
 
 const MAX_WRITE_REQUEST_HEADER_SECTION_SIZE: usize = 8 * 1024;
 
-fn validate_write_request_header_section_size(headers: &[(&str, &str)]) -> Result<(), ServerError> {
-    let mut total_header_section_size = 0usize;
-    for (name, value) in headers {
-        total_header_section_size = total_header_section_size
-            .checked_add(name.len())
-            .and_then(|size| size.checked_add(value.len()))
-            .ok_or(ServerError::RequestHeaderSectionTooLarge)?;
-        if total_header_section_size > MAX_WRITE_REQUEST_HEADER_SECTION_SIZE {
-            return Err(ServerError::RequestHeaderSectionTooLarge);
+/// Measure the complete section before resolving the independent metadata
+/// limits. S3 reports the full size, including fields after the first overflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteSizeError {
+    Section,
+    User(usize),
+    System(usize),
+}
+
+impl WriteSizeError {
+    fn diagnostic(self) -> ServerError {
+        match self {
+            Self::Section => ServerError::RequestHeaderSectionTooLarge,
+            Self::User(size) => ServerError::MetadataTooLargeDetailed {
+                size,
+                max_size_allowed: USER_METADATA_SIZE_LIMIT,
+            },
+            Self::System(size) => ServerError::MetadataTooLargeDetailed {
+                size,
+                max_size_allowed: SYSTEM_METADATA_SIZE_LIMIT,
+            },
         }
+    }
+}
+
+fn validate_write_request_header_section_size(req: &S3Request) -> Result<(), WriteSizeError> {
+    // Live S3 PUTs charge the request target and four framing bytes per
+    // field. After those, identical requests sometimes disagree with
+    // 200..=205 bytes left. Reserve the smallest consistently accepted
+    // margin. See guides/aws-compatibility.md for the measurements.
+    const S3_REQUEST_OVERHEAD: usize = 206;
+    let target_len = req
+        .uri
+        .path_and_query()
+        .map_or(1, |target| target.as_str().len());
+    let mut total = S3_REQUEST_OVERHEAD.saturating_add(target_len);
+    for (name, value) in req.header_iter() {
+        total = total
+            .saturating_add(name.len())
+            .saturating_add(b": ".len())
+            .saturating_add(value.len())
+            .saturating_add(b"\r\n".len());
+    }
+    if total > MAX_WRITE_REQUEST_HEADER_SECTION_SIZE {
+        return Err(WriteSizeError::Section);
+    }
+    Ok(())
+}
+
+fn validate_metadata_size(
+    headers: &[(&str, &str)],
+    system_header: fn(&str) -> bool,
+) -> Result<(), WriteSizeError> {
+    let (mut user, mut system) = (0usize, 0usize);
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if let Some(key) = lower.strip_prefix("x-amz-meta-") {
+            user = user
+                .saturating_add(key.len())
+                .saturating_add(crate::metadata_blob::user_metadata_value_size(value));
+        } else if system_header(&lower) {
+            system = system
+                .saturating_add(name.len())
+                .saturating_add(value.len());
+        }
+    }
+    if user > USER_METADATA_SIZE_LIMIT {
+        return Err(WriteSizeError::User(user));
+    }
+    if system > SYSTEM_METADATA_SIZE_LIMIT {
+        return Err(WriteSizeError::System(system));
     }
     Ok(())
 }
@@ -452,46 +513,15 @@ where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
     let headers: Vec<(&str, &str)> = headers.into_iter().collect();
-    let mut total_user_metadata_size = 0usize;
-    let mut total_system_metadata_size = 0usize;
+    validate_metadata_size(&headers, is_system_metadata_header_name)
+        .map_err(WriteSizeError::diagnostic)?;
     for (name, value) in &headers {
-        let lower = name.to_ascii_lowercase();
-        if lower == WEBSITE_REDIRECT_LOCATION_HEADER_NAME {
-            let _ = parse_website_redirect_location(value)?;
-        }
-        if lower.starts_with("x-amz-meta-") {
-            let user_key_len = lower.trim_start_matches("x-amz-meta-").len();
-            total_user_metadata_size = total_user_metadata_size
-                .checked_add(user_key_len)
-                .and_then(|size| size.checked_add(value.len()))
-                .ok_or(ServerError::MetadataTooLargeDetailed {
-                    size: usize::MAX,
-                    max_size_allowed: USER_METADATA_SIZE_LIMIT,
-                })?;
-            if total_user_metadata_size > USER_METADATA_SIZE_LIMIT {
-                return Err(ServerError::MetadataTooLargeDetailed {
-                    size: total_user_metadata_size,
-                    max_size_allowed: USER_METADATA_SIZE_LIMIT,
-                });
-            }
-        } else if is_system_metadata_header_name(&lower) {
-            total_system_metadata_size = total_system_metadata_size
-                .checked_add(lower.len())
-                .and_then(|size| size.checked_add(value.len()))
-                .ok_or(ServerError::MetadataTooLargeDetailed {
-                    size: usize::MAX,
-                    max_size_allowed: SYSTEM_METADATA_SIZE_LIMIT,
-                })?;
-            if total_system_metadata_size > SYSTEM_METADATA_SIZE_LIMIT {
-                return Err(ServerError::MetadataTooLargeDetailed {
-                    size: total_system_metadata_size,
-                    max_size_allowed: SYSTEM_METADATA_SIZE_LIMIT,
-                });
-            }
+        if name.eq_ignore_ascii_case(WEBSITE_REDIRECT_LOCATION_HEADER_NAME) {
+            parse_website_redirect_location(value)?;
         }
     }
     Ok((
-        MetadataBlob::from_header_iter(headers.iter().copied())?,
+        MetadataBlob::from_headers(&headers)?,
         SystemMetadata::from_header_iter(headers)?,
     ))
 }
@@ -2364,7 +2394,8 @@ impl HttpFrontend {
                 let src_cond = copy_source_condition_from_headers(req);
                 let dst_cond = write_condition_from_headers(req)?;
                 let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
-                validate_write_request_header_section_size(&request_headers)?;
+                validate_write_request_header_section_size(req)
+                    .map_err(WriteSizeError::diagnostic)?;
                 let website_redirect_location = req
                     .header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME)
                     .map(parse_website_redirect_location)
@@ -2439,8 +2470,8 @@ impl HttpFrontend {
                 let policy_context = put_object_policy_context_from_request(
                     req,
                     replace_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                    Some(copy_source),
-                    directive.policy_condition_value(),
+                    Some((copy_source, directive.policy_condition_value())),
+                    req.header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
                     acl.policy_condition_value(),
                     encryption,
                     PutObjectConditionalHeaders::legacy(req),
@@ -3264,7 +3295,8 @@ impl HttpFrontend {
                     .as_ref()
                     .map(SseCustomerRequest::response_headers);
                 let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
-                validate_write_request_header_section_size(&request_headers)?;
+                validate_write_request_header_section_size(req)
+                    .map_err(WriteSizeError::diagnostic)?;
                 let (metadata, system_metadata) = parse_request_metadata_without_checksum_headers(
                     request_headers.iter().copied(),
                 )?;
@@ -3332,7 +3364,7 @@ impl HttpFrontend {
                     req,
                     inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     None,
-                    None,
+                    req.header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
                     acl.policy_condition_value(),
                     encryption,
                     PutObjectConditionalHeaders::legacy(req),
@@ -5961,18 +5993,18 @@ fn parse_put_object_write_acl(
 fn put_object_policy_context_from_request<'a>(
     req: &'a S3Request,
     tags: Option<&'a s3_types::TagSet>,
-    copy_source: Option<&'a str>,
-    metadata_directive: Option<&'a str>,
+    copy: Option<(&'a str, Option<&'a str>)>,
+    website_redirect_location: Option<&'a str>,
     canned_acl: Option<&'a str>,
     encryption: crate::coordinator::WriteEncryptionRequest<'a>,
     conditions: PutObjectConditionalHeaders<'a>,
 ) -> crate::coordinator::PutObjectPolicyContext<'a> {
     put_object_policy_context_from_request_fields(PutObjectPolicyContextFields {
         tags,
-        copy_source,
-        metadata_directive,
+        copy_source: copy.map(|(source, _)| source),
+        metadata_directive: copy.and_then(|(_, directive)| directive),
         canned_acl,
-        website_redirect_location: req.header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME),
+        website_redirect_location,
         managed_encryption: encryption.explicit_managed_encryption(),
         sse_customer_algorithm: encryption
             .sse_customer_request()
