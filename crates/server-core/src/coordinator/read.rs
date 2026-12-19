@@ -6,6 +6,7 @@ use std::sync::Arc;
 use checksum::RawChecksum;
 use storage::{ObjectLayout, StoredObject};
 
+use super::authz::{GetLookupFailure, SnapshotFailure};
 use super::object_state::SnapshottedMultipartPart;
 use super::read_core::{snapshotted_multipart_parts_from_storage, ReadRuntime};
 #[cfg(test)]
@@ -21,6 +22,18 @@ use crate::error::{GetEncryptionError, ServerError};
 use crate::range::ResolvedRange;
 use crate::system_metadata::SystemMetadata;
 
+/// Only a live object can enter GET condition evaluation and byte selection.
+struct LiveGetSnapshot {
+    bucket: super::BucketSummary,
+    attribute_permissions: super::authz_results::ObjectAttributePermissions,
+    read_runtime: Option<ReadRuntime>,
+    record: storage::LiveObjectRecord,
+    object_segments: Vec<storage::ObjectPayloadSegment>,
+    multipart_parts: Vec<storage::ObjectReadMultipartPart>,
+    multipart_part_segments: Vec<storage::ObjectPayloadSegment>,
+    object_encryption_subject: Option<Arc<storage::ObjectEncryptionSubject>>,
+}
+
 /// Presence controls the listing permission required to disclose an invalid
 /// GET version, even when an invalid date leaves no effective predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +42,9 @@ pub enum GetConditionHeaders {
     Present,
 }
 
-/// A partial read can fail while loading the object, or the authorized
-/// snapshot can prove that the requested portion does not exist. Each read
-/// method can return only its own kind of unsatisfied selection.
+/// Only a live, authorized object can have an unsatisfied byte or part
+/// selection. A full GET has no such failure. Missing targets and markers
+/// require disclosure evidence from the original lookup in all three modes.
 ///
 /// ```compile_fail
 /// use server_core::coordinator::{GetReadFailure, UnsatisfiedRange, UnsatisfiedPart};
@@ -40,9 +53,29 @@ pub enum GetConditionHeaders {
 /// }
 /// ```
 #[derive(Debug)]
-pub enum GetReadFailure<S> {
+pub enum GetReadFailure<S = std::convert::Infallible> {
+    Lookup(GetLookupFailure),
     Shared(ServerError),
     Unsatisfied(S),
+}
+
+impl<S> From<SnapshotFailure> for GetReadFailure<S> {
+    fn from(failure: SnapshotFailure) -> Self {
+        match failure {
+            SnapshotFailure::Shared(error) => Self::Shared(error),
+            SnapshotFailure::Lookup(error) => Self::Lookup(error),
+        }
+    }
+}
+
+impl<S> GetReadFailure<S> {
+    pub fn map_selection<T>(self, map: impl FnOnce(S) -> T) -> GetReadFailure<T> {
+        match self {
+            Self::Lookup(error) => GetReadFailure::Lookup(error),
+            Self::Shared(error) => GetReadFailure::Shared(error),
+            Self::Unsatisfied(selection) => GetReadFailure::Unsatisfied(map(selection)),
+        }
+    }
 }
 
 impl<S> From<ServerError> for GetReadFailure<S> {
@@ -52,9 +85,18 @@ impl<S> From<ServerError> for GetReadFailure<S> {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
+impl GetReadFailure {
+    pub(super) fn into_full_read_error(self) -> ServerError {
+        self.map_selection::<ServerError>(|never| match never {})
+            .into_server_error()
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 impl<S: Into<ServerError>> GetReadFailure<S> {
     pub(super) fn into_server_error(self) -> ServerError {
         match self {
+            Self::Lookup(error) => error.into(),
             Self::Shared(error) => error,
             Self::Unsatisfied(selection) => selection.into(),
         }
@@ -280,12 +322,51 @@ impl Coordinator {
             })
     }
 
+    fn open_get_snapshot(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        object: &ObjectVersionRequest<'_>,
+    ) -> Result<LiveGetSnapshot, SnapshotFailure> {
+        let AuthorizedObjectRead {
+            bucket,
+            snapshot,
+            attribute_permissions,
+            payload_handoff,
+        } = self.authorize_get_object_on_admitted_route(admission, object)?;
+        #[cfg(test)]
+        maybe_run_object_read_snapshot_hook(object.bucket_name(), object.key());
+        let read_runtime =
+            self.retained_read_runtime_for_snapshot(admission, object, &snapshot, payload_handoff)?;
+        let storage::ObjectReadSnapshot {
+            stored,
+            object_segments,
+            multipart_parts,
+            multipart_part_segments,
+            object_encryption_subject,
+        } = Self::take_authorized_object_read_snapshot(snapshot)?;
+        let record = stored
+            .into_live()
+            .ok_or_else(|| ServerError::InternalError {
+                reason: "GET authorization returned a delete marker as a live object".into(),
+            })?;
+        Ok(LiveGetSnapshot {
+            bucket,
+            attribute_permissions,
+            read_runtime,
+            record,
+            object_segments,
+            multipart_parts,
+            multipart_part_segments,
+            object_encryption_subject,
+        })
+    }
+
     /// Get an object from storage.
     pub fn get_object_on_admitted_route(
         &self,
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectRequest,
-    ) -> Result<GetObjectResult, ServerError> {
+    ) -> Result<GetObjectResult, GetReadFailure> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::get_object",
@@ -294,41 +375,21 @@ impl Coordinator {
             req.object.key(),
             req.object.version_id
         );
+        #[cfg(test)]
         let bucket = req.object.bucket_name();
         let key = req.object.key();
         let version_id = req.object.version_id;
         let cond = req.cond;
-        let AuthorizedObjectRead {
+        let LiveGetSnapshot {
             bucket: bucket_summary,
-            snapshot,
             attribute_permissions,
-            payload_handoff,
-        } = self.authorize_get_object_on_admitted_route(admission, req)?;
-        #[cfg(test)]
-        maybe_run_object_read_snapshot_hook(bucket, key);
-        let mut read_runtime = self.retained_read_runtime_for_snapshot(
-            admission,
-            &req.object,
-            &snapshot,
-            payload_handoff,
-        )?;
-        let storage::ObjectReadSnapshot {
-            stored,
+            mut read_runtime,
+            record,
             object_segments,
             multipart_parts,
             multipart_part_segments,
             object_encryption_subject,
-        } = Self::take_authorized_object_read_snapshot(snapshot)?;
-
-        let record = match stored {
-            StoredObject::Live(r) => r,
-            StoredObject::DeleteMarker(_) => {
-                return Err(ServerError::DeleteMarkerHit {
-                    bucket: bucket.to_string(),
-                    key: key.to_string(),
-                });
-            }
-        };
+        } = self.open_get_snapshot(admission, &req.object)?;
 
         let etag_str = record.etag.format();
         let sse_customer =
@@ -469,6 +530,7 @@ impl Coordinator {
     pub fn get_object(&self, req: &GetObjectRequest) -> Result<GetObjectResult, ServerError> {
         let admission = self.admit_storage_route_for_request()?;
         self.get_object_on_admitted_route(&admission, req)
+            .map_err(GetReadFailure::into_full_read_error)
     }
 
     /// Retrieve a single part of an object by part number.
@@ -490,55 +552,22 @@ impl Coordinator {
             req.part_number,
             req.object.version_id
         );
+        #[cfg(test)]
         let bucket = req.object.bucket_name();
         let key = req.object.key();
         let version_id = req.object.version_id;
         let part_number = req.part_number;
         let cond = req.cond;
-        let AuthorizedObjectRead {
+        let LiveGetSnapshot {
             bucket: bucket_summary,
-            snapshot,
             attribute_permissions,
-            payload_handoff,
-        } = self.authorize_get_object_on_admitted_route(
-            admission,
-            &GetObjectRequest {
-                object: ObjectVersionRequest::new(
-                    req.object.bucket_name_typed().clone(),
-                    req.object.key_typed().clone(),
-                    req.object.version_id,
-                    req.object.requester().clone(),
-                    req.expected_bucket_owner(),
-                ),
-                cond: req.cond,
-                sse_customer: req.sse_customer,
-            },
-        )?;
-        #[cfg(test)]
-        maybe_run_object_read_snapshot_hook(bucket, key);
-        let mut read_runtime = self.retained_read_runtime_for_snapshot(
-            admission,
-            &req.object,
-            &snapshot,
-            payload_handoff,
-        )?;
-        let storage::ObjectReadSnapshot {
-            stored,
+            mut read_runtime,
+            record,
             object_segments,
             multipart_parts,
             multipart_part_segments,
             object_encryption_subject,
-        } = Self::take_authorized_object_read_snapshot(snapshot)?;
-
-        let record = match stored {
-            StoredObject::Live(r) => r,
-            StoredObject::DeleteMarker(_) => {
-                return Err(GetReadFailure::Shared(ServerError::DeleteMarkerHit {
-                    bucket: bucket.to_string(),
-                    key: key.to_string(),
-                }));
-            }
-        };
+        } = self.open_get_snapshot(admission, &req.object)?;
 
         let etag_str = record.etag.format();
         let sse_customer =
@@ -1172,50 +1201,16 @@ impl Coordinator {
         let version_id = req.object.version_id;
         let range = req.range;
         let cond = req.cond;
-        let AuthorizedObjectRead {
+        let LiveGetSnapshot {
             bucket: bucket_summary,
-            snapshot,
             attribute_permissions,
-            payload_handoff,
-        } = self.authorize_get_object_on_admitted_route(
-            admission,
-            &GetObjectRequest {
-                object: ObjectVersionRequest::new(
-                    req.object.bucket_name_typed().clone(),
-                    req.object.key_typed().clone(),
-                    req.object.version_id,
-                    req.object.requester().clone(),
-                    req.expected_bucket_owner(),
-                ),
-                cond: req.cond,
-                sse_customer: req.sse_customer,
-            },
-        )?;
-        #[cfg(test)]
-        maybe_run_object_read_snapshot_hook(bucket, key);
-        let read_runtime = self.retained_read_runtime_for_snapshot(
-            admission,
-            &req.object,
-            &snapshot,
-            payload_handoff,
-        )?;
-        let storage::ObjectReadSnapshot {
-            stored,
+            read_runtime,
+            record,
             object_segments,
             multipart_parts,
             multipart_part_segments,
             object_encryption_subject,
-        } = Self::take_authorized_object_read_snapshot(snapshot)?;
-
-        let record = match stored {
-            StoredObject::Live(r) => r,
-            StoredObject::DeleteMarker(_) => {
-                return Err(GetReadFailure::Shared(ServerError::DeleteMarkerHit {
-                    bucket: bucket.to_string(),
-                    key: key.to_string(),
-                }));
-            }
-        };
+        } = self.open_get_snapshot(admission, &req.object)?;
 
         let etag_str = record.etag.format();
         let sse_customer =

@@ -5,6 +5,9 @@ use std::{borrow::Cow, sync::Arc};
 
 mod acl;
 mod bucket;
+mod discovery;
+pub(super) use discovery::SnapshotFailure;
+pub use discovery::{GetDisclosureFailure, GetListingDenial, GetLookupFailure, GetLookupOutcome};
 #[cfg(test)]
 pub(super) mod modern;
 #[cfg(not(test))]
@@ -78,30 +81,17 @@ use crate::sse::SseCustomerRequest;
 
 #[derive(Clone, Copy)]
 enum MissingObjectDiscovery {
+    Get,
     ReadBucket,
     ReadObjectAttributes,
 }
 
-impl MissingObjectDiscovery {
-    fn requester_can_discover_missing(
-        self,
-        coord: &Coordinator,
-        access: BucketPolicyAccess<'_>,
-        key: &str,
-        version_id: Option<VersionId>,
-    ) -> Result<bool, ServerError> {
-        match self {
-            Self::ReadBucket => Ok(Coordinator::requester_can_discover_missing_object(
-                access.requester,
-                access.bucket,
-            ) || coord
-                .requester_can_list_bucket_with_bucket_policy(access)?),
-            Self::ReadObjectAttributes => {
-                Coordinator::requester_can_discover_missing_object_attrs_with_bucket_policy(
-                    coord, access, key, version_id,
-                )
-            }
-        }
+impl Coordinator {
+    fn legacy_read_discovery(&self, access: BucketPolicyAccess<'_>) -> Result<bool, ServerError> {
+        Ok(
+            Self::requester_can_discover_missing_object(access.requester, access.bucket)
+                || self.requester_can_list_bucket_with_bucket_policy(access)?,
+        )
     }
 }
 
@@ -434,47 +424,6 @@ impl Coordinator {
                     ),
             },
         )
-    }
-
-    fn authorize_object_read_snapshot_on_admitted_route(
-        &self,
-        admission: &storage::StorageClusterRouteAdmission,
-        req: AuthorizedObjectReadSnapshotRequest<'_>,
-    ) -> Result<
-        (
-            BucketSummary,
-            Arc<storage::ObjectReadSnapshot>,
-            ObjectAttributePermissions,
-            Option<storage::LeasedObjectReadSnapshot>,
-        ),
-        ServerError,
-    > {
-        self.require_storage_route_admission(admission)?;
-        let bucket = self.load_bucket_handle_for_modern_object_read_on_admitted_route(
-            admission,
-            req.bucket,
-            req.expected_bucket_owner,
-        )?;
-        let route = ObjectReadSnapshotRoute {
-            route: admission
-                .active_object_payload_read_route(
-                    req.bucket,
-                    req.key,
-                    req.version_id,
-                    req.snapshot_mode,
-                    bucket.bucket_incarnation_read_subject(),
-                )
-                .map_err(super::map_store_failure)?,
-            retain_payload: req.snapshot_mode == ObjectReadSnapshotMode::FullPayloadLayout,
-        };
-        match ObjectAuthLoadedBucketHandle::classify(&bucket) {
-            ObjectAuthLoadedBucketHandle::Boe(bucket) => {
-                self.authorize_object_read_snapshot_boe(&route, req, bucket)
-            }
-            ObjectAuthLoadedBucketHandle::NonBoe(bucket) => {
-                self.authorize_object_read_snapshot_non_boe(&route, req, bucket)
-            }
-        }
     }
 
     fn authorize_copy_source_read_snapshot(
@@ -1271,24 +1220,6 @@ impl Coordinator {
         )
     }
 
-    fn bucket_policy_decision_for_bucket_loaded_with_tags(
-        &self,
-        requester: &Requester,
-        bucket: &BucketSummary,
-        bucket_tags: Option<&[(String, String)]>,
-        action: auth::PolicyAction,
-        policy: Option<&auth::BucketPolicy>,
-    ) -> Result<auth::PolicyEvaluation, ServerError> {
-        policy::bucket_policy_decision_for_bucket_loaded_with_tags(
-            self,
-            requester,
-            bucket,
-            bucket_tags,
-            action,
-            policy,
-        )
-    }
-
     fn bucket_policy_decision_for_loaded_handle(
         &self,
         requester: &Requester,
@@ -1781,12 +1712,16 @@ impl Coordinator {
         policy: Option<&auth::BucketPolicy>,
         default_allowed: bool,
     ) -> Result<bool, ServerError> {
-        let decision = self.bucket_policy_decision_for_bucket_loaded_with_tags(
-            requester,
-            bucket,
-            bucket_tags,
+        let decision = policy::bucket_policy_decision_with_prefix(
+            self,
+            BucketPolicyAccess {
+                requester,
+                bucket,
+                bucket_tags,
+                policy,
+            },
             action,
-            policy,
+            None,
         )?;
         Ok(Self::bucket_policy_allows_with_fallback(
             requester,

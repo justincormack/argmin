@@ -15,6 +15,79 @@ fn contract_signed_get_at(addr: &str, target: &str, extra: &[(&str, &str)]) -> S
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scoped_get_disclosure_precedes_conditional_evaluation_on_object_writer_buckets() {
+    const HOST: &str = "contract-get-disclosure";
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_bucket_with_lock_setting(&frontend, BUCKET, true);
+    let marker = frontend
+        .coordinator
+        .delete_object(&crate::coordinator::DeleteObjectRequest {
+            object: crate::coordinator::ObjectVersionRequest::from_object(object_request(BUCKET, "dead"), None),
+            bypass_governance: false,
+            cond: &server_core::conditional::DeleteCondition::None,
+        })
+        .unwrap()
+        .version_id
+        .unwrap()
+        .to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST, move |event| {
+        tx.send(event).unwrap();
+    });
+    let (addr, _server) = start_test_server(frontend).await;
+    let explicit = format!("dead?versionId={marker}");
+    for (path, status, identity, code) in [
+        ("absent", 404, "GetMissingKey", "NoSuchKey"),
+        ("absent?versionId=null", 404, "GetMissingVersion", "NoSuchVersion"),
+        ("dead", 404, "GetCurrentMarker", "NoSuchKey"),
+        (&explicit, 405, "GetMarkerVersion", "MethodNotAllowed"),
+    ] {
+        let target = format!("/{BUCKET}/{path}");
+        for anonymous in [false, true] {
+            let request = if anonymous {
+                format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            } else {
+                contract_signed_get_at(&addr, &target, &[("if-match", "*"), ("range", "bytes=99-")])
+            };
+            let mut response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+            assert_eq!(response.status, if anonymous { 403 } else { status }, "{}", response.body);
+            if !anonymous && path.starts_with("dead") {
+                assert_eq!(response.headers.remove("x-amz-version-id").as_ref(), Some(&marker));
+                assert_eq!(response.headers.remove("x-amz-delete-marker").as_deref(), Some("true"));
+                if status == 405 {
+                    assert_eq!(response.headers.remove("allow").as_deref(), Some("DELETE"));
+                    assert!(response.headers.remove("last-modified").is_some());
+                }
+            }
+            response.assert_xml_headers(HOST, None);
+            let observed = rx.try_recv().unwrap();
+            assert_eq!(observed.identity, if anonymous { "GetHidden" } else { identity });
+            assert_eq!(observed.source_code, if anonymous { "AccessDenied" } else { code });
+            assert_eq!(observed.stage, "Execution");
+            assert!(!observed.evaluation_matches);
+        }
+    }
+    // Even a conditional malformed version must be hidden before execution.
+    for condition in ["", "If-Match: *\r\n", "If-Modified-Since: junk\r\n"] {
+        let request = format!(
+            "GET /{BUCKET}/dead?versionId=bad HTTP/1.1\r\nHost: {addr}\r\n{condition}Connection: close\r\n\r\n"
+        );
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+        assert_eq!(response.status, 403, "{}", response.body);
+        response.assert_xml_headers(HOST, None);
+        let observed = rx.try_recv().unwrap();
+        assert_eq!(observed.identity, "GetHidden");
+        assert_eq!(observed.source_code, "AccessDenied");
+        assert_eq!(observed.stage, "Admission");
+        assert!(!observed.evaluation_matches);
+    }
+
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scoped_get_selection_distinguishes_validation_from_snapshot_failures() {
     const HOST: &str = "contract-get-selection";
     let tmp = test_util::tempdir();
@@ -386,6 +459,11 @@ async fn scoped_get_rejects_unrelated_operation_and_wrong_stage_sources() {
         ServerError::InvalidPartNumber { part_number: 2, parts_count: 1 },
         ServerError::InvalidRange { range_requested: "bytes=99-".into(), total_size: 5 },
         ServerError::GetSelection(server_core::error::GetSelectionError::PartNumber),
+        // The snapshot is the sole authority for disclosing absence or marker metadata.
+        ServerError::ObjectNotFound { bucket: "private".into(), key: "private".into() },
+        ServerError::VersionNotFound { bucket: "private".into(), key: "private".into(), version_id: "42".into() },
+        ServerError::DeleteMarkerHit { bucket: "private".into(), key: "private".into() },
+        ServerError::GetDeleteMarkerMethodNotAllowed,
         // Write metadata errors must never escape a GET contract.
         ServerError::InvalidRedirectLocation {
             reason: "private redirect".into(),

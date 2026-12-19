@@ -1242,12 +1242,6 @@ impl<'a> GetObjectPartRequest<'a> {
     }
 }
 
-impl<'a> GetObjectRangeRequest<'a> {
-    pub(super) fn expected_bucket_owner(&self) -> Option<&str> {
-        self.object.expected_bucket_owner()
-    }
-}
-
 impl<'a> ListPartsRequest<'a> {
     pub(super) fn expected_bucket_owner(&self) -> Option<&str> {
         self.upload.expected_bucket_owner()

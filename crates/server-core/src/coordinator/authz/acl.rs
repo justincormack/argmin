@@ -1043,123 +1043,46 @@ impl Coordinator {
         }
     }
 
-    pub(super) fn authorize_object_read_snapshot_non_boe(
+    pub(super) fn read_allowed_non_boe(
         &self,
-        route: &ObjectReadSnapshotRoute<'_>,
-        req: AuthorizedObjectReadSnapshotRequest<'_>,
-        bucket: NonBoeLoadedBucketHandle<'_>,
-    ) -> Result<
-        (
-            BucketSummary,
-            Arc<storage::ObjectReadSnapshot>,
-            ObjectAttributePermissions,
-            Option<storage::LeasedObjectReadSnapshot>,
-        ),
-        ServerError,
-    > {
-        let bucket_summary = bucket.bucket().clone();
-        let bucket_info = ValidatedBucket(bucket.bucket().clone());
-        let bucket_policy = self.cached_bucket_policy_for_loaded_handle(&bucket)?;
-        let bucket_tags = if bucket_policy.is_some() {
-            Self::loaded_bucket_tags_for_policy(&bucket)?
-        } else {
-            None
-        };
-        let can_discover_missing = req.missing_discovery.requester_can_discover_missing(
-            self,
-            BucketPolicyAccess {
-                requester: req.requester,
-                bucket: &bucket_info,
-                bucket_tags: bucket_tags.as_deref(),
-                policy: bucket_policy.as_deref(),
-            },
-            req.key.as_str(),
-            req.version_id,
-        )?;
-        #[cfg(test)]
-        if self.should_probe_object_read_snapshot(bucket.bucket().name.as_str()) {
-            let object_pg_ready = route.try_probe_object_pg_available().map_err(|error| {
-                Self::map_object_read_snapshot_error(
-                    &bucket.bucket().name,
-                    req.key,
-                    req.version_id,
-                    can_discover_missing,
-                    error,
-                )
-            })?;
-            if !object_pg_ready {
-                return Err(ServerError::InternalError {
-                    reason: "test probe: object pg still locked before object read snapshot"
-                        .to_string(),
-                });
-            }
-        }
-        let outcome = route
-            .load(|stored| {
-                let allowed = match req.modern_action {
-                    ModernReadAction::ReadCurrent | ModernReadAction::ReadVersion => self
-                        .requester_can_read_object_with_bucket_policy(
-                            req.requester,
-                            &bucket_info,
-                            bucket_tags.as_deref(),
-                            stored,
-                            req.modern_action.policy_action(),
-                            bucket_policy.as_deref(),
-                        )?,
-                    ModernReadAction::AttributesCurrent | ModernReadAction::AttributesVersion => {
-                        let read_action = match req.modern_action {
-                            ModernReadAction::AttributesCurrent => auth::PolicyAction::GetObject,
-                            ModernReadAction::AttributesVersion => {
-                                auth::PolicyAction::GetObjectVersion
-                            }
-                            _ => unreachable!(),
-                        };
-                        self.requester_can_read_object_with_bucket_policy(
-                            req.requester,
-                            &bucket_info,
-                            bucket_tags.as_deref(),
-                            stored,
-                            read_action,
-                            bucket_policy.as_deref(),
-                        )? && self
-                            .requester_can_read_object_without_existing_tags_with_bucket_policy(
-                                req.requester,
-                                &bucket_info,
-                                bucket_tags.as_deref(),
-                                stored,
-                                req.modern_action.policy_action(),
-                                bucket_policy.as_deref(),
-                            )?
-                    }
+        access: BucketPolicyAccess<'_>,
+        stored: &StoredObject,
+        action: ModernReadAction,
+    ) -> Result<bool, ServerError> {
+        let allowed = match action {
+            ModernReadAction::ReadCurrent | ModernReadAction::ReadVersion => self
+                .requester_can_read_object_with_bucket_policy(
+                    access.requester,
+                    access.bucket,
+                    access.bucket_tags,
+                    stored,
+                    action.policy_action(),
+                    access.policy,
+                )?,
+            ModernReadAction::AttributesCurrent | ModernReadAction::AttributesVersion => {
+                let read_action = match action {
+                    ModernReadAction::AttributesCurrent => auth::PolicyAction::GetObject,
+                    ModernReadAction::AttributesVersion => auth::PolicyAction::GetObjectVersion,
+                    _ => unreachable!(),
                 };
-                if allowed {
-                    self.object_attribute_permissions_with_bucket_policy(
-                        req.requester,
-                        &bucket_info,
-                        bucket_tags.as_deref(),
-                        stored,
-                        req.modern_action,
-                        bucket_policy.as_deref(),
-                    )
-                } else {
-                    Err(ServerError::AccessDenied)
-                }
-            })
-            .map_err(|error| {
-                Self::map_object_read_snapshot_error(
-                    &bucket.bucket().name,
-                    req.key,
-                    req.version_id,
-                    can_discover_missing,
-                    error,
-                )
-            })??;
-        Ok((
-            bucket_summary,
-            outcome.snapshot,
-            outcome.value,
-            outcome.payload_handoff,
-        ))
+                self.requester_can_read_object_with_bucket_policy(
+                    access.requester,
+                    access.bucket,
+                    access.bucket_tags,
+                    stored,
+                    read_action,
+                    access.policy,
+                )? && self.requester_can_read_object_without_existing_tags_with_bucket_policy(
+                    access.requester,
+                    access.bucket,
+                    access.bucket_tags,
+                    stored,
+                    action.policy_action(),
+                    access.policy,
+                )?
+            }
+        };
+        Ok(allowed)
     }
 
     pub(super) fn authorize_copy_source_read_snapshot_non_boe(
@@ -1175,18 +1098,12 @@ impl Coordinator {
         } else {
             None
         };
-        let can_discover_missing = MissingObjectDiscovery::ReadBucket
-            .requester_can_discover_missing(
-                self,
-                BucketPolicyAccess {
-                    requester: req.requester,
-                    bucket: &bucket_info,
-                    bucket_tags: bucket_tags.as_deref(),
-                    policy: bucket_policy.as_deref(),
-                },
-                req.key.as_str(),
-                req.version_id,
-            )?;
+        let can_discover_missing = self.legacy_read_discovery(BucketPolicyAccess {
+            requester: req.requester,
+            bucket: &bucket_info,
+            bucket_tags: bucket_tags.as_deref(),
+            policy: bucket_policy.as_deref(),
+        })?;
         let outcome = route
             .load(|stored| {
                 let allowed = if matches!(
@@ -1277,34 +1194,28 @@ impl Coordinator {
         req: &GetObjectRequest<'_>,
     ) -> Result<AuthorizedObjectRead, ServerError> {
         let admission = self.admit_storage_route_for_request()?;
-        self.authorize_get_object_on_admitted_route(&admission, req)
+        self.authorize_get_object_on_admitted_route(&admission, &req.object)
+            .map_err(SnapshotFailure::into_server_error)
     }
 
     pub(in crate::coordinator) fn authorize_get_object_on_admitted_route(
         &self,
         admission: &storage::StorageClusterRouteAdmission,
-        req: &GetObjectRequest<'_>,
-    ) -> Result<AuthorizedObjectRead, ServerError> {
-        let (bucket, snapshot, attribute_permissions, payload_handoff) = self
-            .authorize_object_read_snapshot_on_admitted_route(
-                admission,
-                AuthorizedObjectReadSnapshotRequest {
-                    requester: req.object.requester(),
-                    bucket: req.object.bucket_name_typed(),
-                    key: req.object.key_typed(),
-                    version_id: req.object.version_id,
-                    expected_bucket_owner: req.expected_bucket_owner(),
-                    missing_discovery: MissingObjectDiscovery::ReadBucket,
-                    modern_action: ModernReadAction::from_get_object_version(req.object.version_id),
-                    snapshot_mode: ObjectReadSnapshotMode::FullPayloadLayout,
-                },
-            )?;
-        Ok(AuthorizedObjectRead {
-            bucket,
-            snapshot,
-            attribute_permissions,
-            payload_handoff,
-        })
+        object: &ObjectVersionRequest<'_>,
+    ) -> Result<AuthorizedObjectRead, SnapshotFailure> {
+        self.authorize_object_read_snapshot_on_admitted_route(
+            admission,
+            AuthorizedObjectReadSnapshotRequest {
+                requester: object.requester(),
+                bucket: object.bucket_name_typed(),
+                key: object.key_typed(),
+                version_id: object.version_id,
+                expected_bucket_owner: object.expected_bucket_owner(),
+                missing_discovery: MissingObjectDiscovery::Get,
+                modern_action: ModernReadAction::from_get_object_version(object.version_id),
+                snapshot_mode: ObjectReadSnapshotMode::FullPayloadLayout,
+            },
+        )
     }
 
     pub(in crate::coordinator) fn authorize_head_object_on_admitted_route(
@@ -1312,26 +1223,20 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectRequest<'_>,
     ) -> Result<AuthorizedObjectRead, ServerError> {
-        let (bucket, snapshot, attribute_permissions, payload_handoff) = self
-            .authorize_object_read_snapshot_on_admitted_route(
-                admission,
-                AuthorizedObjectReadSnapshotRequest {
-                    requester: req.object.requester(),
-                    bucket: req.object.bucket_name_typed(),
-                    key: req.object.key_typed(),
-                    version_id: req.object.version_id,
-                    expected_bucket_owner: req.expected_bucket_owner(),
-                    missing_discovery: MissingObjectDiscovery::ReadBucket,
-                    modern_action: ModernReadAction::from_get_object_version(req.object.version_id),
-                    snapshot_mode: ObjectReadSnapshotMode::MetadataOnly,
-                },
-            )?;
-        Ok(AuthorizedObjectRead {
-            bucket,
-            snapshot,
-            attribute_permissions,
-            payload_handoff,
-        })
+        self.authorize_object_read_snapshot_on_admitted_route(
+            admission,
+            AuthorizedObjectReadSnapshotRequest {
+                requester: req.object.requester(),
+                bucket: req.object.bucket_name_typed(),
+                key: req.object.key_typed(),
+                version_id: req.object.version_id,
+                expected_bucket_owner: req.expected_bucket_owner(),
+                missing_discovery: MissingObjectDiscovery::ReadBucket,
+                modern_action: ModernReadAction::from_get_object_version(req.object.version_id),
+                snapshot_mode: ObjectReadSnapshotMode::MetadataOnly,
+            },
+        )
+        .map_err(SnapshotFailure::into_server_error)
     }
 
     pub(in crate::coordinator) fn authorize_get_object_attributes_on_admitted_route(
@@ -1339,32 +1244,26 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectAttributesRequest<'_>,
     ) -> Result<AuthorizedObjectRead, ServerError> {
-        let (bucket, snapshot, attribute_permissions, payload_handoff) = self
-            .authorize_object_read_snapshot_on_admitted_route(
-                admission,
-                AuthorizedObjectReadSnapshotRequest {
-                    requester: req.object.requester(),
-                    bucket: req.object.bucket_name_typed(),
-                    key: req.object.key_typed(),
-                    version_id: req.object.version_id,
-                    expected_bucket_owner: req.expected_bucket_owner(),
-                    missing_discovery: MissingObjectDiscovery::ReadObjectAttributes,
-                    modern_action: ModernReadAction::from_get_object_attributes_version(
-                        req.object.version_id,
-                    ),
-                    snapshot_mode: if req.want_parts {
-                        ObjectReadSnapshotMode::MultipartParts
-                    } else {
-                        ObjectReadSnapshotMode::MetadataOnly
-                    },
+        self.authorize_object_read_snapshot_on_admitted_route(
+            admission,
+            AuthorizedObjectReadSnapshotRequest {
+                requester: req.object.requester(),
+                bucket: req.object.bucket_name_typed(),
+                key: req.object.key_typed(),
+                version_id: req.object.version_id,
+                expected_bucket_owner: req.expected_bucket_owner(),
+                missing_discovery: MissingObjectDiscovery::ReadObjectAttributes,
+                modern_action: ModernReadAction::from_get_object_attributes_version(
+                    req.object.version_id,
+                ),
+                snapshot_mode: if req.want_parts {
+                    ObjectReadSnapshotMode::MultipartParts
+                } else {
+                    ObjectReadSnapshotMode::MetadataOnly
                 },
-            )?;
-        Ok(AuthorizedObjectRead {
-            bucket,
-            snapshot,
-            attribute_permissions,
-            payload_handoff,
-        })
+            },
+        )
+        .map_err(SnapshotFailure::into_server_error)
     }
 
     pub(in crate::coordinator) fn authorize_head_object_for_part_on_admitted_route(
@@ -1372,25 +1271,19 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectRequest<'_>,
     ) -> Result<AuthorizedObjectRead, ServerError> {
-        let (bucket, snapshot, attribute_permissions, payload_handoff) = self
-            .authorize_object_read_snapshot_on_admitted_route(
-                admission,
-                AuthorizedObjectReadSnapshotRequest {
-                    requester: req.object.requester(),
-                    bucket: req.object.bucket_name_typed(),
-                    key: req.object.key_typed(),
-                    version_id: req.object.version_id,
-                    expected_bucket_owner: req.expected_bucket_owner(),
-                    missing_discovery: MissingObjectDiscovery::ReadBucket,
-                    modern_action: ModernReadAction::from_get_object_version(req.object.version_id),
-                    snapshot_mode: ObjectReadSnapshotMode::MultipartParts,
-                },
-            )?;
-        Ok(AuthorizedObjectRead {
-            bucket,
-            snapshot,
-            attribute_permissions,
-            payload_handoff,
-        })
+        self.authorize_object_read_snapshot_on_admitted_route(
+            admission,
+            AuthorizedObjectReadSnapshotRequest {
+                requester: req.object.requester(),
+                bucket: req.object.bucket_name_typed(),
+                key: req.object.key_typed(),
+                version_id: req.object.version_id,
+                expected_bucket_owner: req.expected_bucket_owner(),
+                missing_discovery: MissingObjectDiscovery::ReadBucket,
+                modern_action: ModernReadAction::from_get_object_version(req.object.version_id),
+                snapshot_mode: ObjectReadSnapshotMode::MultipartParts,
+            },
+        )
+        .map_err(SnapshotFailure::into_server_error)
     }
 }

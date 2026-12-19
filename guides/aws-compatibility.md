@@ -859,13 +859,26 @@ Related plan:
 
 ### 14. `AccessDenied` does not yet match AWS principal-specific error text
 
-Argmin now matches the generic XML error shape for several `AccessDenied`
-cases, but it does not yet reproduce AWS's more specific denial messages that
-name the requester principal and the denied action/resource.
+For ordinary `GetObject`, an explicit bucket policy deny of `s3:ListBucket`
+can prevent disclosure of a missing key, missing version or delete marker.
+S3 and Argmin evaluate `s3:prefix` against the decoded object key for these
+lookups and for malformed version IDs on unconditional GETs. A malformed
+version ID with a conditional header triggers a separate check of
+`s3:ListBucketVersions` with no prefix. Argmin identifies the caller,
+action and bucket in an explicit listing denial when it can verify that
+the caller belongs to the bucket owner's account.
 
-In practice this means anonymous/private-object `AccessDenied` responses are
-covered, but authenticated denials that AWS renders with caller-specific IAM
-or account details may still differ in `<Message>`.
+[AWS also provides enhanced denial messages](https://docs.aws.amazon.com/AmazonS3/latest/userguide/troubleshoot-403-errors.html)
+when the accounts belong to the same AWS organization. In a cross-account
+GET comparison, AWS identified the alternate caller and explained that no
+resource policy allowed `s3:ListBucket`. Argmin does not model organization
+membership and deliberately returns the generic `Access Denied` message
+for cross-account requests. Both responses use HTTP 403 and `AccessDenied`
+and omit the marker and version headers. Anonymous callers also receive the
+generic message.
+
+Other authenticated denials, including reads of live objects, may still
+differ in `<Message>`.
 
 A concrete probed example: requesting governance bypass without permission
 (`x-amz-bypass-governance-retention: true` while a bucket policy denies

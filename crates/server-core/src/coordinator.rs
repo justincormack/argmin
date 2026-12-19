@@ -34,6 +34,7 @@ use storage::{
     PublicAccessBlockConfig, SessionId, StoredObject, UploadId, UploadState,
 };
 
+pub use self::authz::{GetDisclosureFailure, GetListingDenial, GetLookupFailure, GetLookupOutcome};
 use self::authz_results::*;
 use self::authz_types::ActiveWriteEncryption;
 pub use self::authz_types::AuthorizedPutObjectWrite;

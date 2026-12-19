@@ -4141,7 +4141,8 @@ fn object_body_reads_recheck_admission_before_retaining_payload_authority() {
                 sse_customer: None,
             },
         )
-        .unwrap_err();
+        .unwrap_err()
+        .into_full_read_error();
     assert_pressure_evidence(&error, "store_topology_failure");
     drop(admission);
 

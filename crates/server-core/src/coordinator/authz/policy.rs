@@ -494,14 +494,18 @@ pub(super) fn bucket_policy_decision_for_key(
     Ok(policy.evaluate(&policy_request))
 }
 
-pub(super) fn bucket_policy_decision_for_bucket_loaded_with_tags(
+pub(super) fn bucket_policy_decision_with_prefix(
     coord: &Coordinator,
-    requester: &Requester,
-    bucket: &BucketSummary,
-    bucket_tags: Option<&[(String, String)]>,
+    access: BucketPolicyAccess<'_>,
     action: auth::PolicyAction,
-    policy: Option<&auth::BucketPolicy>,
+    prefix: Option<&str>,
 ) -> Result<auth::PolicyEvaluation, ServerError> {
+    let BucketPolicyAccess {
+        requester,
+        bucket,
+        bucket_tags,
+        policy,
+    } = access;
     let Some(policy) = policy else {
         return Ok(auth::PolicyEvaluation::NoMatch);
     };
@@ -534,7 +538,8 @@ pub(super) fn bucket_policy_decision_for_bucket_loaded_with_tags(
         request_tags: None,
         policy_context: None,
         requested_max_keys: None,
-    })?;
+    })?
+    .with_prefix(prefix);
     Ok(policy.evaluate(&request))
 }
 
@@ -546,13 +551,16 @@ pub(super) fn bucket_policy_decision_for_loaded_handle(
     policy: Option<&auth::BucketPolicy>,
 ) -> Result<auth::PolicyEvaluation, ServerError> {
     let bucket_tags = Coordinator::loaded_bucket_tags_for_policy(bucket)?;
-    bucket_policy_decision_for_bucket_loaded_with_tags(
+    bucket_policy_decision_with_prefix(
         coord,
-        requester,
-        bucket.bucket(),
-        bucket_tags.as_deref(),
+        BucketPolicyAccess {
+            requester,
+            bucket: bucket.bucket(),
+            bucket_tags: bucket_tags.as_deref(),
+            policy,
+        },
         action,
-        policy,
+        None,
     )
 }
 

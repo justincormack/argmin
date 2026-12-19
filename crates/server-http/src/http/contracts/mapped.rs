@@ -34,6 +34,12 @@ enum Identity {
     PutEncryption(put::EncryptionIdentity),
     GetVersionId,
     GetSelection(server_core::error::GetSelectionError),
+    GetMissingKey,
+    GetMissingVersion,
+    GetCurrentMarker,
+    GetMarkerVersion,
+    GetHidden,
+    GetExplicitListDeny,
     GetInvalidPartNumber,
     GetInvalidRange,
     PutValidation(PutValidationError),
@@ -72,9 +78,6 @@ macro_rules! source_identities {
 
 source_identities! {
     XmlIdentity, xml_identity, ServerError;
-    ObjectNotFound => ServerError::ObjectNotFound { .. },
-    VersionNotFound => ServerError::VersionNotFound { .. },
-    DeleteMarkerHit => ServerError::DeleteMarkerHit { .. },
     InvalidChunkSize => ServerError::InvalidChunkSize { .. },
     AccessDenied => ServerError::AccessDenied,
     ObjectLockProtected => ServerError::ObjectLockProtectedAccessDenied,
@@ -503,12 +506,56 @@ pub(super) fn put_encryption_failed(failure: &put::PutEncryptionFailure) -> Disp
     )
 }
 
+fn get_denial_identity(denial: &crate::coordinator::GetListingDenial) -> Identity {
+    use crate::coordinator::GetListingDenial::*;
+    match denial {
+        Hidden => Identity::GetHidden,
+        Explicit { .. } => Identity::GetExplicitListDeny,
+    }
+}
+
+pub(super) fn get_disclosure_denied(
+    failure: super::buffered::GetDisclosureDenial,
+) -> DispatchedResponse {
+    let (contract, denial) = failure.into_parts();
+    let ids = &contract.context.wire_ids;
+    let (source, response) = S3Response::get_listing_denied(&denial, ids);
+    finish_selected(
+        &contract.authority(Stage::Admission),
+        Arc::new(source),
+        (get_denial_identity(&denial), response),
+        policy_for(ids),
+        None,
+        None,
+    )
+}
+
 pub(super) fn get_execution_failed(
     failure: super::buffered::GetExecutionFailure,
 ) -> DispatchedResponse {
     let (contract, error) = failure.into_parts();
     use super::buffered::GetExecutionError;
     let (identity, source) = match error {
+        GetExecutionError::Lookup(failure) => {
+            use crate::coordinator::GetLookupOutcome::*;
+            let identity = match failure.outcome() {
+                MissingKey { .. } => Identity::GetMissingKey,
+                MissingVersion { .. } => Identity::GetMissingVersion,
+                CurrentMarker { .. } => Identity::GetCurrentMarker,
+                MarkerVersion { .. } => Identity::GetMarkerVersion,
+                Denied(denial) => get_denial_identity(denial),
+            };
+            let (source, response) =
+                S3Response::get_lookup_error(failure, &contract.context.wire_ids);
+            return finish_selected(
+                &contract.authority(Stage::Execution),
+                Arc::new(source),
+                (identity, response),
+                policy_for(&contract.context.wire_ids),
+                None,
+                None,
+            );
+        }
         GetExecutionError::Encryption(error) => (
             Identity::GetEncryption(error),
             ServerError::GetEncryption(error),
@@ -711,11 +758,6 @@ fn finish_selected(
             }
             None => {}
         }
-    }
-    if identity == Identity::Xml(XmlIdentity::DeleteMarkerHit) {
-        response
-            .headers
-            .push(("x-amz-delete-marker".to_string(), "true".to_string()));
     }
     let mut diagnostic = response.error_diagnostic.clone().unwrap_or_else(|| {
         super::super::response::ErrorDiagnostic {

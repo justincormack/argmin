@@ -297,9 +297,6 @@ impl Contract {
             E::ConditionalRequestConflict { .. } | E::OperationAborted => false,
             E::SlowDown => self.profile == Profile::Protocol && stage == Stage::Admission,
             E::PreconditionFailed { .. } | E::NotModified { .. } => false,
-            E::ObjectNotFound { .. } | E::VersionNotFound { .. } | E::DeleteMarkerHit { .. } => {
-                stage == Stage::Execution && matches!(self.profile, Profile::Get { .. })
-            }
             E::InvalidChunkSize { .. } => {
                 stage == Stage::RequestBody
                     && matches!(

@@ -347,6 +347,9 @@ pub enum ServerError {
     #[error("PUT is not allowed on a multipart upload resource")]
     PutMultipartUploadMethodNotAllowed,
 
+    #[error("GET on delete marker version not allowed")]
+    GetDeleteMarkerMethodNotAllowed,
+
     #[error("head on delete marker version not allowed")]
     HeadDeleteMarkerMethodNotAllowed {
         version_id: VersionId,
@@ -932,6 +935,7 @@ impl ServerError {
             Self::MaxMessageLengthExceeded { .. } => "MaxMessageLengthExceeded",
             Self::MethodNotAllowed
             | Self::PutMultipartUploadMethodNotAllowed
+            | Self::GetDeleteMarkerMethodNotAllowed
             | Self::HeadDeleteMarkerMethodNotAllowed { .. } => "MethodNotAllowed",
             Self::InvalidRange { .. } => "InvalidRange",
             Self::InvalidPartNumber { .. } => "InvalidPartNumber",
@@ -1172,6 +1176,7 @@ impl ServerError {
             | Self::RequestHeaderSectionTooLarge => 400,
             Self::MethodNotAllowed
             | Self::PutMultipartUploadMethodNotAllowed
+            | Self::GetDeleteMarkerMethodNotAllowed
             | Self::HeadDeleteMarkerMethodNotAllowed { .. } => 405,
             Self::InvalidRange { .. } | Self::InvalidPartNumber { .. } => 416,
             Self::PreconditionFailed { .. } | Self::UploadPartCopyPreconditionFailed { .. } => 412,

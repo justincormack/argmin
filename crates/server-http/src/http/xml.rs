@@ -466,7 +466,36 @@ pub fn no_such_key_error_xml(key: &str, request_id: &str, host_id: &str) -> Stri
          <RequestId>{}</RequestId>\
          <HostId>{}</HostId>\
          </Error>",
-        xml_escape(key),
+        escape_error_text(key),
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
+pub(super) fn no_such_version_error_xml(
+    key: &str,
+    version_id: s3_types::VersionId,
+    request_id: &str,
+    host_id: &str,
+) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>NoSuchVersion</Code><Message>The specified version does not exist.</Message>\
+         <Key>{}</Key><VersionId>{version_id}</VersionId>\
+         <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        escape_error_text(key),
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
+pub(super) fn get_delete_marker_error_xml(request_id: &str, host_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>MethodNotAllowed</Code>\
+         <Message>The specified method is not allowed against this resource.</Message>\
+         <Method>GET</Method><ResourceType>DeleteMarker</ResourceType>\
+         <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
         xml_escape(request_id),
         xml_escape(host_id),
     )

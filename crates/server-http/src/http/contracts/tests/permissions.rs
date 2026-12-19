@@ -205,6 +205,20 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         },
         E::AccessControlListNotSupported,
         E::MethodNotAllowed,
+        E::ObjectNotFound {
+            bucket: "bucket".into(),
+            key: "key".into(),
+        },
+        E::VersionNotFound {
+            bucket: "bucket".into(),
+            key: "key".into(),
+            version_id: "null".into(),
+        },
+        E::DeleteMarkerHit {
+            bucket: "bucket".into(),
+            key: "key".into(),
+        },
+        E::GetDeleteMarkerMethodNotAllowed,
         E::WriteObjectLockNotConfigured,
         E::WriteObjectLockRequiresChecksum,
         E::WriteObjectLockHeader(server_core::error::WriteObjectLockError::PastDate),

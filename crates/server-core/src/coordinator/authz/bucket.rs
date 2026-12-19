@@ -67,38 +67,7 @@ impl Coordinator {
         req: &BucketRequest<'_>,
         bucket: LoadedBucketHandle,
     ) -> Result<AuthorizedHeadBucket, ServerError> {
-        self.authorize_bucket_listing(req, &bucket, auth::PolicyAction::ListBucket)?;
-        Ok(AuthorizedHeadBucket {
-            bucket_info: bucket.bucket().clone(),
-        })
-    }
-
-    /// A malformed version cannot be an object read subject. Only callers
-    /// allowed to discover it through listing can see the validation error.
-    pub fn authorize_invalid_get_version_on_admitted_route(
-        &self,
-        admission: &StorageClusterRouteAdmission,
-        req: &BucketRequest<'_>,
-        headers: crate::coordinator::GetConditionHeaders,
-    ) -> Result<(), ServerError> {
-        use crate::coordinator::GetConditionHeaders;
-        self.require_storage_route_admission(admission)?;
-        let bucket =
-            self.load_bucket_handle_for_bucket_policy_read_on_admitted_route(admission, req)?;
-        let action = match headers {
-            GetConditionHeaders::Absent => auth::PolicyAction::ListBucket,
-            GetConditionHeaders::Present => auth::PolicyAction::ListBucketVersions,
-        };
-        self.authorize_bucket_listing(req, &bucket, action)
-    }
-
-    fn authorize_bucket_listing(
-        &self,
-        req: &BucketRequest<'_>,
-        bucket: &LoadedBucketHandle,
-        action: auth::PolicyAction,
-    ) -> Result<(), ServerError> {
-        let bucket_policy = self.cached_bucket_policy_for_loaded_handle(bucket)?;
+        let bucket_policy = self.cached_bucket_policy_for_loaded_handle(&bucket)?;
         let bucket_read_fallback = || {
             Self::requester_can_read_bucket(
                 req.requester(),
@@ -110,8 +79,8 @@ impl Coordinator {
         };
         let list_decision = self.bucket_policy_decision_for_loaded_handle(
             req.requester(),
-            bucket,
-            action,
+            &bucket,
+            auth::PolicyAction::ListBucket,
             bucket_policy.as_deref(),
         )?;
         let list_allowed = Self::bucket_policy_allows_with_fallback(
@@ -123,7 +92,9 @@ impl Coordinator {
         if !list_allowed {
             return Err(ServerError::AccessDenied);
         }
-        Ok(())
+        Ok(AuthorizedHeadBucket {
+            bucket_info: bucket.bucket().clone(),
+        })
     }
 
     #[cfg(test)]

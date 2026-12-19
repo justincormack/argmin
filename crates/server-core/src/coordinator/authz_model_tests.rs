@@ -1143,9 +1143,10 @@ mod model {
 
         pub(super) fn expected_outcome(self) -> MissingOutcome {
             let reveal = match self.action {
-                Action::GetObject => {
-                    self.base_get_object_discovery_allowed() || self.list_bucket_allowed()
-                }
+                Action::GetObject => self.policy_decision_allows(
+                    self.policy.list_decision(),
+                    self.base_get_object_discovery_allowed(),
+                ),
                 Action::GetObjectAttributes => {
                     let read_allowed = self.policy_decision_allows(
                         self.policy.read_decision(),

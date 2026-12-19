@@ -841,3 +841,450 @@ fn test_get_selection_empty_suffix_preserves_full_response() {
         }
     });
 }
+
+const MISSING_KEY: &str =
+    "<Code>NoSuchKey</Code><Message>The specified key does not exist.</Message>";
+const MISSING_VERSION: &str =
+    "<Code>NoSuchVersion</Code><Message>The specified version does not exist.</Message>";
+
+fn assert_get_marker(response: &s3_tests::RawResponse, key: &str, version: &str, explicit: bool) {
+    let mut expected = shape()
+        .headers(error_response_headers())
+        .header("x-amz-delete-marker", "true")
+        .header("x-amz-version-id", version);
+    let fields = if explicit {
+        expected = expected
+            .status(405)
+            .header("allow", "DELETE")
+            .header("last-modified", "{http_date}");
+        "<Code>MethodNotAllowed</Code><Message>The specified method is not allowed against this resource.</Message>\
+         <Method>GET</Method><ResourceType>DeleteMarker</ResourceType>".to_string()
+    } else {
+        expected = expected.status(404);
+        format!("{MISSING_KEY}<Key>{key}</Key>")
+    };
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>{fields}<RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+    );
+    assert_shape("GetObject delete marker", response, &expected.body(body));
+}
+
+#[test]
+fn test_get_discovery_versions_and_markers_precede_conditions_and_selection_bounds() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = setup_versioned_bucket().await;
+        let original = put_object(&bucket, "dead", b"original").await;
+        let live = original.version_id().unwrap();
+        let mut missing = Vec::new();
+        let mut markers = Vec::new();
+        for suspended in [false, true] {
+            if suspended {
+                client
+                    .put_bucket_versioning()
+                    .bucket(&bucket)
+                    .versioning_configuration(
+                        VersioningConfiguration::builder()
+                            .status(BucketVersioningStatus::Suspended)
+                            .build(),
+                    )
+                    .send_retrying_operation_aborted("suspend versioning for a null marker")
+                    .await
+                    .unwrap();
+            }
+            let deleted =
+                s3_tests::delete_object_retrying_operation_aborted(client, &bucket, "dead")
+                    .await
+                    .unwrap();
+            let marker = deleted.version_id().unwrap();
+            let query = format!("versionId={marker}");
+            for (extra, headers) in [
+                ("", &[][..]),
+                ("", &[("range", "bytes=99-"), ("if-match", "*")]),
+                ("&partNumber=9", &[("if-none-match", "*")]),
+            ] {
+                let get = |key: &str, query: &str| {
+                    selection_get(
+                        &bucket,
+                        &format!("{key}?response-content-type=text/plain{query}{extra}"),
+                        headers,
+                    )
+                };
+                markers.push((
+                    suspended,
+                    marker.to_owned(),
+                    get("dead", ""),
+                    get("dead", &format!("&{query}")),
+                ));
+                missing.push((get("absent", ""), format!("{MISSING_KEY}<Key>absent</Key>")));
+                missing.push((
+                    get("absent", &format!("&versionId={live}")),
+                    format!("{MISSING_VERSION}<Key>absent</Key><VersionId>{live}</VersionId>"),
+                ));
+            }
+        }
+        // A historical marker must still return 405 after the key becomes live again.
+        put_object(&bucket, "dead", b"new").await;
+        let first_marker = &markers[0].1;
+        let historical = selection_get(&bucket, &format!("dead?versionId={first_marker}"), &[]);
+        let original_read = selection_get(&bucket, &format!("dead?versionId={live}"), &[]);
+        for (path, fields) in [
+            (
+                "%22%3C%3E%26?versionId=null",
+                format!("{MISSING_VERSION}<Key>\"&lt;&gt;&amp;</Key><VersionId>null</VersionId>"),
+            ),
+            ("%F0%9F%98%80%01", format!("{MISSING_KEY}<Key>😀&#1;</Key>")),
+        ] {
+            missing.push((selection_get(&bucket, path, &[]), fields));
+        }
+        cleanup_versioned_bucket(client, &bucket).await;
+        assert_eq!(original_read.body, "original");
+        assert_get_marker(&historical, "dead", first_marker, true);
+        for (suspended, version, current, explicit) in markers {
+            assert_eq!(version == "null", suspended);
+            assert_get_marker(&current, "dead", &version, false);
+            assert_get_marker(&explicit, "dead", &version, true);
+        }
+        for (response, fields) in missing {
+            assert_selection_error("missing GET", &response, 404, &fields);
+        }
+    });
+}
+
+#[test]
+fn test_get_discovery_list_bucket_controls_marker_and_version_disclosure() {
+    use s3_tests::{eventually_raw_alt_object_status, raw_alt_object_request, RawAltObjectRequest};
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = setup_versioned_bucket().await;
+        let deleted = s3_tests::delete_object_retrying_operation_aborted(client, &bucket, "dead")
+            .await
+            .unwrap();
+        let marker = deleted.version_id().unwrap();
+        let query = format!("versionId={marker}");
+        let current = RawAltObjectRequest::new("GET", &bucket, "dead");
+        let explicit = current.query(&query).extra_headers(&[("if-match", "*")]);
+        let absent = RawAltObjectRequest::new("GET", &bucket, "absent").query("versionId=null");
+        let anonymous = s3_tests::raw_anonymous("GET", &bucket, "dead", Some(&query));
+        let check = async |allow_list: bool| {
+            let actions = if allow_list {
+                vec!["s3:ListBucket"]
+            } else {
+                vec![
+                    "s3:ListBucketVersions",
+                    "s3:GetObject",
+                    "s3:GetObjectVersion",
+                ]
+            };
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": format!("arn:aws:iam::{}:root", CTX.alt_account_id())},
+                    "Action": actions,
+                    "Resource": [format!("arn:aws:s3:::{bucket}"), format!("arn:aws:s3:::{bucket}/*")],
+                }],
+            });
+            client
+                .put_bucket_policy()
+                .bucket(&bucket)
+                .policy(policy.to_string())
+                .send_retrying_operation_aborted("change GET disclosure permission")
+                .await
+                .unwrap();
+            // Wait for the listing permission independently of marker handling.
+            let missing = eventually_raw_alt_object_status(
+                "missing version",
+                absent,
+                if allow_list { 404 } else { 403 },
+                None,
+            )
+            .await;
+            [
+                missing,
+                raw_alt_object_request(current),
+                raw_alt_object_request(explicit),
+            ]
+        };
+        let [missing, current_marker, marker_version] = check(true).await;
+        let hidden = check(false).await;
+        cleanup_versioned_bucket(client, &bucket).await;
+        assert_selection_error(
+            "visible version",
+            &missing,
+            404,
+            &format!("{MISSING_VERSION}<Key>absent</Key><VersionId>null</VersionId>"),
+        );
+        assert_get_marker(&current_marker, "dead", marker, false);
+        assert_get_marker(&marker_version, "dead", marker, true);
+        assert_selection_error("anonymous marker", &anonymous, 403, GENERIC_DENIAL);
+        for response in hidden {
+            assert_hidden_alt_get(&response, &bucket, "s3:ListBucket");
+        }
+    });
+}
+
+fn assert_hidden_alt_get(response: &s3_tests::RawResponse, bucket: &str, action: &str) {
+    // AWS Organizations membership determines whether S3 includes
+    // the caller and action. Neither form discloses marker metadata.
+    let caller = denied_principal(response, CTX.alt_account_id());
+    if std::env::var_os("S3_TEST_ENDPOINT").is_none() {
+        assert!(caller.is_none(), "no organization relationship in Argmin");
+    }
+    let fields = match caller {
+        Some(principal) => format!(
+            "<Code>AccessDenied</Code><Message>User: {principal} is not authorized to perform: \
+             {action} on resource: \"arn:aws:s3:::{bucket}\" because no resource-based policy \
+             allows the {action} action</Message>"
+        ),
+        None => GENERIC_DENIAL.to_string(),
+    };
+    assert_selection_error("hidden GET", response, 403, &fields);
+}
+
+const GENERIC_DENIAL: &str = "<Code>AccessDenied</Code><Message>Access Denied</Message>";
+
+fn denied_principal<'a>(response: &'a s3_tests::RawResponse, account: &str) -> Option<&'a str> {
+    let principal = response
+        .body
+        .split_once("<Message>User: ")?
+        .1
+        .split_once(" is not authorized")?
+        .0;
+    assert!(
+        principal == account || principal.starts_with(&format!("arn:aws:iam::{account}:")),
+        "unexpected caller {principal}"
+    );
+    Some(principal)
+}
+
+#[test]
+fn test_get_discovery_owner_list_deny_overrides_default_access() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = setup_versioned_bucket().await;
+        put_object(&bucket, "live", b"live").await;
+        let deleted = s3_tests::delete_object_retrying_operation_aborted(client, &bucket, "dead")
+            .await
+            .unwrap();
+        let marker = deleted.version_id().unwrap();
+        let policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": "s3:ListBucket",
+                "Resource": format!("arn:aws:s3:::{bucket}"),
+            }, {
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": "s3:ListBucketVersions",
+                "Resource": format!("arn:aws:s3:::{bucket}"),
+                "Condition": {"Null":{"s3:prefix":"true"}},
+            }],
+        });
+        client
+            .put_bucket_policy()
+            .bucket(&bucket)
+            .policy(policy.to_string())
+            .send_retrying_operation_aborted("deny discovery to the owner")
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let absent = loop {
+            let result = selection_get(&bucket, "absent", &[]);
+            if result.status == 403 || tokio::time::Instant::now() >= deadline {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+        let denied = [
+            absent,
+            selection_get(&bucket, "absent?versionId=null", &[("range", "bytes=1-")]),
+            selection_get(&bucket, "dead?partNumber=1", &[]),
+            selection_get(
+                &bucket,
+                &format!("dead?versionId={marker}"),
+                &[("if-match", "*")],
+            ),
+        ];
+        let conditional = selection_get(
+            &bucket,
+            "absent?versionId=bad",
+            &[("if-modified-since", "junk")],
+        );
+        let live = selection_get(&bucket, "live", &[]);
+        client
+            .delete_bucket_policy()
+            .bucket(&bucket)
+            .send_retrying_operation_aborted("restore listing")
+            .await
+            .unwrap();
+        cleanup_versioned_bucket(client, &bucket).await;
+        assert_eq!(live.body, "live");
+        assert_list_deny(&conditional, &bucket, "s3:ListBucketVersions");
+        for response in &denied {
+            assert_list_deny(response, &bucket, "s3:ListBucket");
+        }
+    });
+}
+
+fn assert_list_deny(response: &s3_tests::RawResponse, bucket: &str, action: &str) {
+    let principal =
+        denied_principal(response, CTX.account_id()).expect("owner denial must identify caller");
+    let fields = format!(
+        "<Code>AccessDenied</Code><Message>User: {principal} is not authorized to perform: \
+         {action} on resource: \"arn:aws:s3:::{bucket}\" with an explicit deny in a resource-based policy</Message>"
+    );
+    assert_selection_error("owner listing denial", response, 403, &fields);
+}
+
+#[test]
+fn test_get_discovery_prefix_uses_decoded_key_for_denies_and_grants() {
+    use s3_tests::{eventually_raw_alt_object_status, RawAltObjectRequest};
+    const INVALID_VERSION: &str =
+        "<Code>InvalidArgument</Code><Message>Invalid version id specified</Message>\
+        <ArgumentName>versionId</ArgumentName><ArgumentValue>bad</ArgumentValue>";
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = setup_versioned_bucket().await;
+        // Match the entire decoded key, including a space, plus and percent sign.
+        let mut cases = Vec::new();
+        for folder in ["folder", "other"] {
+            let dead = format!("{folder}/dead +%");
+            let absent = format!("{folder}/absent +%");
+            let marker = s3_tests::delete_object_retrying_operation_aborted(client, &bucket, &dead)
+                .await
+                .unwrap()
+                .version_id()
+                .unwrap()
+                .to_owned();
+            cases.push((dead, absent, marker));
+        }
+        let policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny",
+                "Principal": {"AWS": format!("arn:aws:iam::{}:root", CTX.account_id())},
+                "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+                "Resource": format!("arn:aws:s3:::{bucket}"),
+                "Condition": {"StringEquals": {"s3:prefix": ["folder/dead +%", "folder/absent +%"]}},
+            }, {
+                "Effect": "Allow",
+                "Principal": {"AWS": format!("arn:aws:iam::{}:root", CTX.alt_account_id())},
+                "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+                "Resource": format!("arn:aws:s3:::{bucket}"),
+                "Condition": {"StringLike": {"s3:prefix": "folder/*"}},
+            }]
+        });
+        client
+            .put_bucket_policy()
+            .bucket(&bucket)
+            .policy(policy.to_string())
+            .send_retrying_operation_aborted("restrict discovery to the requested key")
+            .await
+            .unwrap();
+        let mut checks = Vec::new();
+        for (dead, absent, marker) in &cases {
+            let matched = dead.starts_with("folder/");
+            if matched {
+                eventually_raw_alt_object_status(
+                    "prefix grant",
+                    RawAltObjectRequest::new("GET", &bucket, absent),
+                    404,
+                    None,
+                )
+                .await;
+            }
+            for alt in [false, true] {
+                let get = |key: &str, query: &str, headers: &[(&str, &str)]| {
+                    let url = s3_tests::object_url(
+                        CTX.endpoint(),
+                        &bucket,
+                        key,
+                        (!query.is_empty()).then_some(query),
+                    );
+                    if alt {
+                        s3_tests::send_signed_request_with_credentials(
+                            "GET",
+                            &url,
+                            b"",
+                            headers.iter().copied(),
+                            s3_tests::raw_alt_credentials(),
+                        )
+                    } else {
+                        s3_tests::send_signed_request("GET", &url, b"", headers.iter().copied())
+                    }
+                };
+                let conditional = [("if-match", "*")];
+                let reads = [
+                    get(absent, "", &[]),
+                    get(absent, "versionId=null", &conditional),
+                    get(dead, "", &[("range", "bytes=10-")]),
+                    get(
+                        dead,
+                        &format!("versionId={marker}&partNumber=2"),
+                        &conditional,
+                    ),
+                    get(absent, "versionId=bad", &[]),
+                ];
+                let malformed = [
+                    get(absent, "versionId=bad", &conditional),
+                    get(absent, "versionId=bad", &[("if-modified-since", "junk")]),
+                ];
+                checks.push((dead, absent, marker, alt, matched, reads, malformed));
+            }
+        }
+        client
+            .delete_bucket_policy()
+            .bucket(&bucket)
+            .send_retrying_operation_aborted("restore listing")
+            .await
+            .unwrap();
+        cleanup_versioned_bucket(client, &bucket).await;
+        for (dead, absent, marker, alt, matched, reads, malformed) in checks {
+            // The same prefix denies the owner and grants the alternate account.
+            let can_discover = alt == matched;
+            if can_discover {
+                let [key, version, current, explicit, invalid] = &reads;
+                assert_selection_error(
+                    "missing key",
+                    key,
+                    404,
+                    &format!("{MISSING_KEY}<Key>{absent}</Key>"),
+                );
+                assert_selection_error(
+                    "missing version",
+                    version,
+                    404,
+                    &format!("{MISSING_VERSION}<Key>{absent}</Key><VersionId>null</VersionId>"),
+                );
+                assert_get_marker(current, dead, marker, false);
+                assert_get_marker(explicit, dead, marker, true);
+                assert_selection_error("invalid version", invalid, 400, INVALID_VERSION);
+            } else {
+                for response in &reads {
+                    if alt {
+                        assert_hidden_alt_get(response, &bucket, "s3:ListBucket");
+                    } else {
+                        assert_list_deny(response, &bucket, "s3:ListBucket");
+                    }
+                }
+            }
+            // Conditional malformed versions check ListBucketVersions with
+            // no prefix, even when the date header is ignored.
+            for response in malformed {
+                if alt {
+                    assert_hidden_alt_get(&response, &bucket, "s3:ListBucketVersions");
+                } else {
+                    assert_selection_error(
+                        "conditional invalid version",
+                        &response,
+                        400,
+                        INVALID_VERSION,
+                    );
+                }
+            }
+        }
+    });
+}

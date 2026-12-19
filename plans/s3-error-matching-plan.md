@@ -106,8 +106,10 @@ regressions, including competing failures and cleanup where applicable.
 4. [ ] Finish ordinary GET validation and execution.
    - [x] Range, part number, response overrides, checksum mode and permission
      to report malformed version IDs.
-   - [ ] Missing objects and versions, delete markers and remaining
-     authorization outcomes, including access denial details.
+   - [x] Missing keys and versions, current and explicitly selected delete
+     markers, and permission to disclose these outcomes.
+   - [ ] Narrow the remaining bucket and live-object authorization failures,
+     including expected-owner mismatches and same-account denial details.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
    failures across the migrated paths.
    - [ ] Investigate signed GETs with embedded tabs in checksum-mode values.
@@ -218,10 +220,28 @@ Defer transport tuning and RPC changes solely to relocate those budgets.
   part selection, overrides, checksum mode and version in that order.
   A conditional header, even an ignored date, changes the order to
   overrides, version, part selection and checksum mode. Disclosure of an
-  invalid version requires `s3:ListBucket`
-  for a plain request or `s3:ListBucketVersions` with a conditional header.
-  Cross-account tests grant the two permissions separately. For valid
+  invalid version requires `s3:ListBucket` with the decoded object key as
+  `s3:prefix` for a plain request. With a conditional header, S3 instead
+  checks `s3:ListBucketVersions` with the prefix absent, even for an ignored
+  date. Cross-account tests grant the two permissions separately. For valid
   selections, missing keys and failed conditions precede a 416.
+- [x] [GET discovery](../crates/server-core/src/coordinator/authz/discovery.rs)
+  evaluates `s3:ListBucket` with the decoded object key as `s3:prefix` for
+  missing keys and missing valid versions, including conditional reads.
+  A delete marker uses the same disclosure decision inside the storage
+  callback. Matching and nonmatching prefix grants and denies are tested
+  against AWS for all four outcomes and malformed versions. Only live
+  objects proceed to conditional evaluation and byte selection. The generic
+  mapper no longer accepts raw missing-key, missing-version or delete-marker
+  errors.
+  [Wire comparisons](../crates/s3-tests/tests/range.rs) cover full, range and
+  part reads with enabled and suspended versioning. A current marker returns
+  404 NoSuchKey with marker and version headers. Requesting its version
+  returns 405 MethodNotAllowed with Allow and Last-Modified as well.
+  An explicit listing deny overrides owner access and identifies the denied
+  action to a same-account caller. Keep cross-account 403 messages generic
+  until [organization membership](../guides/aws-compatibility.md#14-accessdenied-does-not-yet-match-aws-principal-specific-error-text)
+  can be established. Hidden errors carry no marker metadata.
 - [x] [AWS wire tests](../crates/s3-tests/tests/versioning.rs) pin invalid
   version responses independently of the [renderer](../crates/server-http/src/http/response.rs).
   GET, version listing and UploadPartCopy echo decimal references such as

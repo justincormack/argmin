@@ -379,7 +379,7 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
         }
         ServerError::MaxMessageLengthExceeded { .. } => "Your request was too big.".to_string(),
         ServerError::MethodNotAllowed => "method not allowed".to_string(),
-        ServerError::PutMultipartUploadMethodNotAllowed => {
+        ServerError::GetDeleteMarkerMethodNotAllowed | ServerError::PutMultipartUploadMethodNotAllowed => {
             "The specified method is not allowed against this resource.".to_string()
         }
         ServerError::HeadDeleteMarkerMethodNotAllowed { .. } => {
@@ -865,6 +865,65 @@ impl S3Response {
         )).with_error_diagnostic(source)
     }
 
+    pub(super) fn get_lookup_error(
+        failure: crate::coordinator::GetLookupFailure,
+        ids: &WireResponseIds,
+    ) -> (ServerError, Self) {
+        use crate::coordinator::GetLookupOutcome::*;
+        let (request, host) = (ids.request_id(), ids.host_id());
+        let response = match failure.outcome() {
+            MissingKey { key, .. } => {
+                Self::new(404).chunked_xml_body(xml::no_such_key_error_xml(key, request, host))
+            }
+            MissingVersion {
+                key, version_id, ..
+            } => Self::new(404).chunked_xml_body(xml::no_such_version_error_xml(
+                key,
+                *version_id,
+                request,
+                host,
+            )),
+            CurrentMarker {
+                key, version_id, ..
+            } => Self::new(404)
+                .header("x-amz-delete-marker", "true")
+                .header("x-amz-version-id", &format_version_id(*version_id))
+                .chunked_xml_body(xml::no_such_key_error_xml(key, request, host)),
+            MarkerVersion {
+                version_id,
+                last_modified,
+            } => Self::delete_marker_method_not_allowed(*version_id, *last_modified)
+                .chunked_xml_body(xml::get_delete_marker_error_xml(request, host)),
+            Denied(denial) => return Self::get_listing_denied(denial, ids),
+        };
+        let source = ServerError::from(failure);
+        let response = response.with_error_diagnostic(&source);
+        (source, response)
+    }
+
+    pub(super) fn get_listing_denied(
+        denial: &crate::coordinator::GetListingDenial,
+        ids: &WireResponseIds,
+    ) -> (ServerError, Self) {
+        use crate::coordinator::GetListingDenial::*;
+        let message = match denial {
+            Hidden => "Access Denied".to_owned(),
+            Explicit { principal, bucket, action, .. } => format!(
+                "User: {principal} is not authorized to perform: {action} on resource: \"arn:aws:s3:::{bucket}\" with an explicit deny in a resource-based policy"
+            ),
+        };
+        let source = ServerError::AccessDenied;
+        let response = Self::new(403)
+            .chunked_xml_body(xml::error_xml_with_host_id(
+                "AccessDenied",
+                &message,
+                ids.request_id(),
+                ids.host_id(),
+            ))
+            .with_error_diagnostic(&source);
+        (source, response)
+    }
+
     pub(super) fn get_selection_error(
         rejection: super::contracts::GetSelectionRejection,
         ids: &WireResponseIds,
@@ -1163,7 +1222,7 @@ impl S3Response {
             ServerError::HeadDeleteMarkerMethodNotAllowed {
                 version_id,
                 last_modified,
-            } => Self::head_delete_marker_method_not_allowed(*version_id, *last_modified),
+            } => Self::delete_marker_method_not_allowed(*version_id, *last_modified),
             ServerError::PutMultipartUploadMethodNotAllowed => {
                 let body =
                     xml::put_multipart_upload_method_not_allowed_error_xml(request_id, host_id);
@@ -2538,12 +2597,9 @@ impl S3Response {
         resp
     }
 
-    /// Build a response for `HeadObject` against a delete-marker version.
+    /// Headers shared by GET and HEAD against a delete-marker version.
     #[must_use]
-    pub fn head_delete_marker_method_not_allowed(
-        version_id: VersionId,
-        last_modified: u64,
-    ) -> Self {
+    fn delete_marker_method_not_allowed(version_id: VersionId, last_modified: u64) -> Self {
         Self::new(405)
             .header("Allow", "DELETE")
             .header("x-amz-delete-marker", "true")
@@ -4640,10 +4696,8 @@ mod tests {
 
     #[test]
     fn head_delete_marker_method_not_allowed_response() {
-        let resp = S3Response::head_delete_marker_method_not_allowed(
-            VersionId::from_u64(5),
-            1_705_321_845_000,
-        );
+        let resp =
+            S3Response::delete_marker_method_not_allowed(VersionId::from_u64(5), 1_705_321_845_000);
         assert_eq!(resp.status_code, 405);
         assert_eq!(find_header(&resp, "Allow"), Some("DELETE"));
         assert_eq!(find_header(&resp, "x-amz-delete-marker"), Some("true"));
