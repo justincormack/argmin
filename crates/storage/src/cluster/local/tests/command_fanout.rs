@@ -385,6 +385,45 @@ fn cluster_bucket_write_snapshot_uses_durable_reservation_rows() {
 }
 
 #[test]
+fn bucket_write_snapshot_keeps_action_denial_when_reservation_release_fails() {
+    let tmp = test_util::tempdir();
+    let map = Arc::new(
+        LocalClusterMap::open(
+            tmp.path(),
+            &[NodeId::new(0), NodeId::new(1), NodeId::new(2)],
+            &[0],
+            EcShape { k: 2, m: 1 },
+        )
+        .unwrap(),
+    );
+    let cluster = crate::StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    let bucket = crate::tests::bucket_name("snapshot-release-denial");
+    create_test_bucket(&cluster, &bucket);
+    let primary = map
+        .metadata_pg_primary_node(map.epoch, PgId::new(0))
+        .unwrap();
+    let pg = primary.storage_node().get_pg(0).unwrap();
+    pg.test_set_bucket_reservation_release_failure(true)
+        .unwrap();
+    drop(pg);
+
+    let handle = crate::StorageClusterRouteHandle::from_static_cluster(cluster).unwrap();
+    let admission = handle.admit_current_route().unwrap();
+    let route = admission.active_bucket_route(&bucket).unwrap();
+    let completion = route
+        .with_bucket_write_snapshot_and_release(Default::default(), |snapshot| {
+            assert_eq!(snapshot.bucket.name, bucket);
+            Err::<(), _>("authorization denied")
+        })
+        .unwrap();
+    assert_eq!(completion.action, Err("authorization denied"));
+    assert!(completion.release.is_err());
+    let pg = primary.storage_node().get_pg(0).unwrap();
+    pg.test_set_bucket_reservation_release_failure(false)
+        .unwrap();
+}
+
+#[test]
 fn cluster_bucket_write_snapshot_clears_expired_active_delete_drain() {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];

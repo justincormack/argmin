@@ -115,11 +115,15 @@ regressions, including competing failures and cleanup where applicable.
    - [ ] Investigate signed GETs with embedded tabs in checksum-mode values.
      AWS returned SignatureDoesNotMatch where Argmin reached validation.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
-     a privately constructed view of the bucket handle selected by the
-     operation. Deletion and recreation regressions cover success, missing
+     a bucket snapshot and carries its evidence in the operation result. The
+     request-shared mutable capture has been removed. Deletion and recreation
+     regressions cover full, range and part-number GET, PUT success, missing
      objects, missing buckets and expected-owner rejections. A successful PUT
      owner precheck supplies CORS only until write authorization captures its
      bucket; authorization replaces that view if the bucket incarnation changes.
+     Reservation cleanup preserves the authorization outcome and acquired CORS
+     evidence. A loaded snapshot without its required CORS view suppresses any
+     later bucket lookup.
      If authorization finds the bucket deleted, it also supersedes the precheck
      view. Validation failures before authorization retain the precheck view.
      Confirmed missing buckets suppress later CORS lookups. Failures before

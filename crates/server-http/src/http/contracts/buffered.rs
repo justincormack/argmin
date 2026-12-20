@@ -75,11 +75,66 @@ enum Selected<'a> {
     Get(SelectedGet<'a>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CorsMode {
+    Absent,
+    Requested,
+}
+
+impl CorsMode {
+    pub(super) fn for_request(req: &S3Request) -> Self {
+        if req.header("origin").is_some() {
+            Self::Requested
+        } else {
+            Self::Absent
+        }
+    }
+
+    pub(super) fn run<T, E>(
+        self,
+        scoped: impl FnOnce() -> crate::coordinator::BucketCorsResult<T, E>,
+        plain: impl FnOnce() -> Result<T, E>,
+    ) -> (Result<T, E>, crate::coordinator::BucketCorsSource) {
+        match self {
+            Self::Requested => scoped().into_parts(),
+            Self::Absent => (
+                plain(),
+                crate::coordinator::BucketCorsSource::before_acquisition(),
+            ),
+        }
+    }
+
+    pub(super) fn run_scoped<T, E>(
+        self,
+        scoped: impl FnOnce() -> crate::coordinator::BucketCorsResult<T, E>,
+        plain: impl FnOnce() -> Result<T, E>,
+    ) -> crate::coordinator::BucketCorsResult<T, E> {
+        match self {
+            Self::Requested => scoped(),
+            Self::Absent => crate::coordinator::BucketCorsResult::before_acquisition(plain()),
+        }
+    }
+}
+
+struct CorsDispatch {
+    response: DispatchedResponse,
+    source: crate::coordinator::BucketCorsSource,
+}
+
+impl CorsDispatch {
+    fn before_acquisition(response: DispatchedResponse) -> Self {
+        Self {
+            response,
+            source: crate::coordinator::BucketCorsSource::before_acquisition(),
+        }
+    }
+}
+
 struct SelectedGet<'a> {
     routed: &'a BufferedObject<'a>,
     contract: Arc<Contract>,
     read: ParsedRead,
-    cors_capture: Option<crate::coordinator::BucketCorsCapture>,
+    cors_mode: CorsMode,
 }
 
 impl<'a> Selected<'a> {
@@ -96,9 +151,7 @@ impl<'a> Selected<'a> {
                     routed,
                     contract: Contract::object(request, Profile::Get { conditional }, predicate),
                     read,
-                    cors_capture: req
-                        .header("origin")
-                        .map(|_| crate::coordinator::BucketCorsCapture::new()),
+                    cors_mode: CorsMode::for_request(req),
                 })
             }
         }
@@ -111,26 +164,23 @@ impl<'a> Selected<'a> {
         }
     }
 
-    fn cors_capture(&self) -> Option<&crate::coordinator::BucketCorsCapture> {
-        match self {
-            Self::Put(put) => put.cors_capture.as_ref(),
-            Self::Get(get) => get.cors_capture.as_ref(),
-        }
-    }
-
     fn dispatch(
         self,
         frontend: &HttpFrontend,
         auth: &AuthContext,
         admission: &storage::StorageClusterRouteAdmission,
-    ) -> DispatchedResponse {
+    ) -> CorsDispatch {
         match self {
-            Self::Put(selected) => match selected.execute(frontend, auth, admission) {
-                Ok(response) => {
-                    DispatchedResponse::success(response, Arc::clone(selected.contract()))
-                }
-                Err(failure) => failure.render(),
-            },
+            Self::Put(selected) => {
+                let (result, source) = selected.execute(frontend, auth, admission);
+                let response = match result {
+                    Ok(response) => {
+                        DispatchedResponse::success(response, Arc::clone(selected.contract()))
+                    }
+                    Err(failure) => failure.render(),
+                };
+                CorsDispatch { response, source }
+            }
             Self::Get(selected) => selected.dispatch(frontend, auth, admission),
         }
     }
@@ -142,35 +192,32 @@ impl SelectedGet<'_> {
         frontend: &HttpFrontend,
         auth: &AuthContext,
         admission: &storage::StorageClusterRouteAdmission,
-    ) -> DispatchedResponse {
+    ) -> CorsDispatch {
         let Self {
             routed,
             contract,
             read,
-            cors_capture,
+            cors_mode,
         } = self;
         let req = routed.parts().0.request();
         let requester = match frontend.admit_requester(auth, req) {
             Ok(requester) => requester,
             Err(rejection) => {
-                return mapped::get_admission_failed(GetAdmissionFailure {
-                    contract,
-                    error: GetAdmissionError::Requester(rejection),
-                })
+                return CorsDispatch::before_acquisition(mapped::get_admission_failed(
+                    GetAdmissionFailure {
+                        contract,
+                        error: GetAdmissionError::Requester(rejection),
+                    },
+                ))
             }
         };
         let headers = read.headers;
         let input = match read.validate(req, auth.mode) {
             Ok(input) => input,
             Err(error) => {
-                return match error.check_disclosure(
-                    frontend,
-                    requester,
-                    admission,
-                    routed,
-                    headers,
-                    cors_capture.as_ref(),
-                ) {
+                let (disclosure, source) = error
+                    .check_disclosure(frontend, requester, admission, routed, headers, cors_mode);
+                let response = match disclosure {
                     Ok(()) => {
                         mapped::get_validation_failed(GetValidationFailure { contract, error })
                     }
@@ -191,6 +238,7 @@ impl SelectedGet<'_> {
                         .failure(source)
                         .render(),
                 };
+                return CorsDispatch { response, source };
             }
         };
         ValidatedGet {
@@ -198,7 +246,7 @@ impl SelectedGet<'_> {
             contract,
             requester,
             input,
-            cors_capture,
+            cors_mode,
         }
         .execute(frontend, admission)
     }
@@ -222,28 +270,59 @@ impl GetValidationError {
         admission: &storage::StorageClusterRouteAdmission,
         routed: &BufferedObject<'_>,
         headers: GetConditionHeaders,
-        cors_capture: Option<&crate::coordinator::BucketCorsCapture>,
-    ) -> Result<(), GetDisclosureFailure> {
+        cors_mode: CorsMode,
+    ) -> (
+        Result<(), GetDisclosureFailure>,
+        crate::coordinator::BucketCorsSource,
+    ) {
         let (request, bucket, key) = routed.parts();
         let req = request.request();
         let expected = expected_bucket_owner(req);
         let expected = match self {
             Self::Selection(GetSelectionRejection::ExpectedOwner(_)) => None,
             Self::VersionId(_) => {
-                return frontend
-                    .coordinator
-                    .authorize_invalid_get_version_on_admitted_route(
-                        admission,
-                        &object_request(bucket, key, requester, expected)?
-                            .with_cors_capture(cors_capture.cloned()),
-                        headers,
-                    );
+                let object = match object_request(bucket, key, requester, expected) {
+                    Ok(object) => object,
+                    Err(error) => {
+                        return (
+                            Err(error.into()),
+                            crate::coordinator::BucketCorsSource::before_acquisition(),
+                        );
+                    }
+                };
+                return cors_mode.run(
+                    || {
+                        frontend
+                            .coordinator
+                            .authorize_invalid_get_version_with_cors_on_admitted_route(
+                                admission, &object, headers,
+                            )
+                    },
+                    || {
+                        frontend
+                            .coordinator
+                            .authorize_invalid_get_version_on_admitted_route(
+                                admission, &object, headers,
+                            )
+                    },
+                );
             }
             Self::Selection(_) | Self::Customer(_) | Self::Encryption(_) => expected,
         };
-        frontend
-            .coordinator
-            .check_get_rejection_bucket_on_admitted_route(admission, bucket, expected, cors_capture)
+        cors_mode.run(
+            || {
+                frontend
+                    .coordinator
+                    .check_get_rejection_bucket_with_cors_on_admitted_route(
+                        admission, bucket, expected,
+                    )
+            },
+            || {
+                frontend
+                    .coordinator
+                    .check_get_rejection_bucket_on_admitted_route(admission, bucket, expected)
+            },
+        )
     }
 }
 
@@ -300,7 +379,6 @@ pub(in crate::http) fn handle(
     let (request, bucket, _) = routed.parts();
     let req = request.request();
     let selected = Selected::new(&routed);
-    let cors_capture = selected.cors_capture().cloned();
     let contract = selected.contract();
     if let Some(receipt) = request.receipt() {
         receipt.selected(contract);
@@ -344,25 +422,26 @@ pub(in crate::http) fn handle(
                 .reject_streaming_fallthrough(req)
                 .map_err(|error| contract.authority(Stage::Validation).failure(error))
         });
-    let mut response = match result {
-        Err(error) => error.render(),
+    let mut dispatch = match result {
+        Err(error) => CorsDispatch::before_acquisition(error.render()),
         Ok(()) => selected.dispatch(frontend, &auth, &admission),
     };
     if let Some(origin) = req.header("origin") {
         #[cfg(test)]
         testing::before_cors_lookup(&frontend.host_id);
-        let outcome = cors_capture.as_ref().map(|capture| capture.outcome());
-        let cors = match outcome {
-            Some(crate::coordinator::BucketCorsOutcome::FromHandle(view)) => frontend
-                .actual_cors_headers_from_config(view.config_xml(), origin, req.method.as_str()),
-            Some(crate::coordinator::BucketCorsOutcome::MissingBucket) => Default::default(),
-            Some(crate::coordinator::BucketCorsOutcome::BeforeAcquisition) | None => {
+        let cors = match dispatch.source.selection() {
+            crate::coordinator::BucketCorsSelection::FromBucketSnapshot(xml) => {
+                frontend.actual_cors_headers_from_config(xml, origin, req.method.as_str())
+            }
+            crate::coordinator::BucketCorsSelection::MissingBucket
+            | crate::coordinator::BucketCorsSelection::EvidenceUnavailable => Default::default(),
+            crate::coordinator::BucketCorsSelection::BeforeAcquisition => {
                 frontend.actual_cors_headers(&admission, bucket, origin, req.method.as_str())
             }
         };
-        response.add_cors(cors);
+        dispatch.response.add_cors(cors);
     }
-    response
+    dispatch.response
 }
 
 pub(super) enum GetExecutionError {
@@ -435,7 +514,7 @@ struct ValidatedGet<'a> {
     contract: Arc<Contract>,
     requester: crate::coordinator::Requester,
     input: GetInput,
-    cors_capture: Option<crate::coordinator::BucketCorsCapture>,
+    cors_mode: CorsMode,
 }
 
 impl ValidatedGet<'_> {
@@ -443,13 +522,13 @@ impl ValidatedGet<'_> {
         self,
         frontend: &HttpFrontend,
         admission: &storage::StorageClusterRouteAdmission,
-    ) -> DispatchedResponse {
+    ) -> CorsDispatch {
         let Self {
             routed,
             contract,
             requester,
             input,
-            cors_capture,
+            cors_mode,
         } = self;
         let (request, bucket, key) = routed.parts();
         let req = request.request();
@@ -466,19 +545,20 @@ impl ValidatedGet<'_> {
         let mut object = match object {
             Ok(object) => object,
             Err(error) => {
-                return contract
-                    .authority(Stage::Validation)
-                    .failure(error)
-                    .render()
+                return CorsDispatch::before_acquisition(
+                    contract
+                        .authority(Stage::Validation)
+                        .failure(error)
+                        .render(),
+                )
             }
         };
         object.object = object
             .object
-            .with_cors_capture(cors_capture)
             .with_conditional_execution(contract.conditional_execution());
         let cond = &condition;
         let sse_customer = sse_customer.as_ref();
-        let result = match selection {
+        let (result, source) = match selection {
             Selection::Full => {
                 #[cfg(feature = "deep-tracing")]
                 if req.header("range").is_some() {
@@ -487,18 +567,29 @@ impl ValidatedGet<'_> {
                         Some(format_args!("bucket={bucket:?} key={key:?} version_id={version:?} reason=invalid_header")),
                     );
                 }
-                frontend
-                    .coordinator
-                    .get_object_on_admitted_route(
-                        admission,
-                        &crate::coordinator::GetObjectRequest {
-                            object,
-                            cond,
-                            sse_customer,
-                        },
-                    )
-                    .map(|result| S3Response::get_object(result, checksum_mode))
-                    .map_err(|error| error.map_selection(|never| match never {}))
+                let request = crate::coordinator::GetObjectRequest {
+                    object,
+                    cond,
+                    sse_customer,
+                };
+                let (result, source) = cors_mode.run(
+                    || {
+                        frontend
+                            .coordinator
+                            .get_object_with_cors_on_admitted_route(admission, &request)
+                    },
+                    || {
+                        frontend
+                            .coordinator
+                            .get_object_on_admitted_route(admission, &request)
+                    },
+                );
+                (
+                    result
+                        .map(|result| S3Response::get_object(result, checksum_mode))
+                        .map_err(|error| error.map_selection(|never| match never {})),
+                    source,
+                )
             }
             Selection::Part(part) => {
                 let part_number = part.get();
@@ -507,19 +598,30 @@ impl ValidatedGet<'_> {
                     contract.trace(), TRACE_TARGET, "get_object_part_request",
                     Some(format_args!("bucket={bucket:?} key={key:?} version_id={version:?} part_number={part_number}")),
                 );
-                frontend
-                    .coordinator
-                    .get_object_part_on_admitted_route(
-                        admission,
-                        &crate::coordinator::GetObjectPartRequest {
-                            object,
-                            part_number,
-                            cond,
-                            sse_customer,
-                        },
-                    )
-                    .map(|result| S3Response::get_object_part(result, checksum_mode))
-                    .map_err(|error| error.map_selection(GetExecutionError::Part))
+                let request = crate::coordinator::GetObjectPartRequest {
+                    object,
+                    part_number,
+                    cond,
+                    sse_customer,
+                };
+                let (result, source) = cors_mode.run(
+                    || {
+                        frontend
+                            .coordinator
+                            .get_object_part_with_cors_on_admitted_route(admission, &request)
+                    },
+                    || {
+                        frontend
+                            .coordinator
+                            .get_object_part_on_admitted_route(admission, &request)
+                    },
+                );
+                (
+                    result
+                        .map(|result| S3Response::get_object_part(result, checksum_mode))
+                        .map_err(|error| error.map_selection(GetExecutionError::Part)),
+                    source,
+                )
             }
             Selection::Range(range) => {
                 #[cfg(feature = "deep-tracing")]
@@ -531,28 +633,47 @@ impl ValidatedGet<'_> {
                         "bucket={bucket:?} key={key:?} version_id={version:?} parsed_range={range}"
                     )),
                 );
-                frontend
-                    .coordinator
-                    .get_object_range_on_admitted_route(
-                        admission,
-                        &crate::coordinator::GetObjectRangeRequest {
-                            object,
-                            range,
-                            cond,
-                            sse_customer,
-                        },
-                    )
-                    .map(|result| S3Response::get_object_range(result, checksum_mode))
-                    .map_err(|error| error.map_selection(GetExecutionError::Range))
+                let request = crate::coordinator::GetObjectRangeRequest {
+                    object,
+                    range,
+                    cond,
+                    sse_customer,
+                };
+                let (result, source) = cors_mode.run(
+                    || {
+                        frontend
+                            .coordinator
+                            .get_object_range_with_cors_on_admitted_route(admission, &request)
+                    },
+                    || {
+                        frontend
+                            .coordinator
+                            .get_object_range_on_admitted_route(admission, &request)
+                    },
+                );
+                (
+                    result
+                        .map(|result| S3Response::get_object_range(result, checksum_mode))
+                        .map_err(|error| error.map_selection(GetExecutionError::Range)),
+                    source,
+                )
             }
         };
         let error = match result {
-            Ok(response) => return DispatchedResponse::get_success(response, contract, overrides),
+            Ok(response) => {
+                return CorsDispatch {
+                    response: DispatchedResponse::get_success(response, contract, overrides),
+                    source,
+                }
+            }
             Err(GetReadFailure::Bucket(rejection)) => {
-                return mapped::get_admission_failed(GetAdmissionFailure {
-                    contract,
-                    error: GetAdmissionError::Bucket(rejection),
-                });
+                return CorsDispatch {
+                    response: mapped::get_admission_failed(GetAdmissionFailure {
+                        contract,
+                        error: GetAdmissionError::Bucket(rejection),
+                    }),
+                    source,
+                };
             }
             Err(GetReadFailure::Lookup(failure)) => GetExecutionError::Lookup(failure),
             Err(GetReadFailure::Unsatisfied(error)) => error,
@@ -560,9 +681,15 @@ impl ValidatedGet<'_> {
                 GetExecutionError::Encryption(error)
             }
             Err(GetReadFailure::Shared(error)) => {
-                return contract.authority(Stage::Execution).failure(error).render()
+                return CorsDispatch {
+                    response: contract.authority(Stage::Execution).failure(error).render(),
+                    source,
+                }
             }
         };
-        mapped::get_execution_failed(GetExecutionFailure { contract, error })
+        CorsDispatch {
+            response: mapped::get_execution_failed(GetExecutionFailure { contract, error }),
+            source,
+        }
     }
 }

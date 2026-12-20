@@ -89,10 +89,6 @@ impl BucketHandleRequest {
         self.0.lifecycle
     }
 
-    pub(super) const fn cors_view(self) -> bool {
-        self.0.cors
-    }
-
     pub(super) const fn merge(self, other: Self) -> Self {
         Self(BucketSnapshotRequest {
             policy: self.0.policy || other.0.policy,

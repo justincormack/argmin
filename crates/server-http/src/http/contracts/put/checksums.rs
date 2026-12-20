@@ -282,24 +282,32 @@ pub(super) fn verify_buffered<'a>(
     frontend: &HttpFrontend,
     auth: &AuthContext,
     admission: &'a storage::StorageClusterRouteAdmission,
-) -> Result<VerifiedBody<BufferedWrite<'a>>, Failure> {
-    let (write, ()) = PutRoute::Buffered(put).authorize(frontend, auth, admission, |_| Ok(()))?;
-    let request = put.route().parts().0.request();
-    let body = BufferedWrite {
-        contract: put.contract(),
-        admission,
-        bytes: &request.body,
-        retain_until_header: request.header(object_lock::DATE),
-        metadata: write.metadata,
-        condition: write.condition,
-        authorized: write.authorized,
-        sse_customer: write.sse_customer,
-    };
-    let mut verifier = write.checksums.begin();
-    verifier.update(body.bytes);
-    verifier
-        .finish(&[], write.system_metadata, body)
-        .map_err(|error| error.reject(put.contract().authority(Stage::RequestBody)))
+) -> (
+    Result<VerifiedBody<BufferedWrite<'a>>, Failure>,
+    crate::coordinator::BucketCorsSource,
+) {
+    let (authorized, source) =
+        PutRoute::Buffered(put).authorize_scoped(frontend, auth, admission, |_| Ok(()));
+    let result = (|| {
+        let (write, ()) = authorized?;
+        let request = put.route().parts().0.request();
+        let body = BufferedWrite {
+            contract: put.contract(),
+            admission,
+            bytes: &request.body,
+            retain_until_header: request.header(object_lock::DATE),
+            metadata: write.metadata,
+            condition: write.condition,
+            authorized: write.authorized,
+            sse_customer: write.sse_customer,
+        };
+        let mut verifier = write.checksums.begin();
+        verifier.update(body.bytes);
+        verifier
+            .finish(&[], write.system_metadata, body)
+            .map_err(|error| error.reject(put.contract().authority(Stage::RequestBody)))
+    })();
+    (result, source)
 }
 
 /// A malformed trailer declaration precedes redirect and storage-class

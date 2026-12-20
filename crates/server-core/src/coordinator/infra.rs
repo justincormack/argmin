@@ -12,7 +12,7 @@ use super::authz_types::{AuthorizedPutObjectWrite, ValidatedBucket};
 use super::bucket_handles::{BucketHandleRequest, OwnerMismatch};
 use super::payload::PayloadBufferPool;
 use super::read_core::ReadRuntime;
-use super::request_types::{AuthorizePutObjectRequest, BucketCorsCapture};
+use super::request_types::AuthorizePutObjectRequest;
 use super::response_types::{BucketSummary, ModernBucketSummary};
 use super::runtime::{
     acquire_pending_metadata_command_recovery_sweeper, acquire_shard_backfill_sweeper,
@@ -25,6 +25,7 @@ use super::trusted_bucket_name;
 use super::{
     map_store_failure, shared_caches_for_storage_cluster, Coordinator, CoordinatorSharedCaches,
 };
+use super::{BucketCorsResult, BucketCorsSource};
 use crate::error::ServerError;
 use crate::sse::{SseCustomerValidatorConfig, StaticManagedKeyProvider};
 use storage::{
@@ -168,6 +169,14 @@ impl Coordinator {
     ) -> Result<AuthorizedPutObjectWrite, ServerError> {
         self.require_storage_route_admission(admission)?;
         self.authorize_put_object_write_on_admitted_route(admission, req)
+    }
+
+    pub fn prepare_put_object_write_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &AuthorizePutObjectRequest<'_>,
+    ) -> BucketCorsResult<AuthorizedPutObjectWrite, ServerError> {
+        self.authorize_put_object_write_with_cors_on_admitted_route(admission, req)
     }
 
     pub(super) fn bucket_summary(info: BucketInfo) -> BucketSummary {
@@ -316,29 +325,38 @@ impl Coordinator {
         Ok(())
     }
 
-    pub fn check_put_bucket_owner_with_cors(
+    pub fn check_put_bucket_owner_with_cors_result(
         &self,
         admission: &StorageClusterRouteAdmission,
         bucket: &BucketName,
         expected: &str,
-        cors_capture: Option<&BucketCorsCapture>,
-    ) -> Result<(), ServerError> {
-        let Some(capture) = cors_capture else {
-            return self.check_put_bucket_owner(admission, bucket, expected);
-        };
-        let result = self.bucket_handle_loader().load_bucket_on_admitted_route(
+    ) -> BucketCorsResult<(), ServerError> {
+        let handle = self.bucket_handle_loader().load_bucket_on_admitted_route(
             admission,
             bucket,
             None,
             BucketHandleRequest::new().requiring_cors_view(),
         );
-        if matches!(result, Err(ServerError::BucketNotFound { .. })) {
-            capture.mark_missing_bucket();
+        match handle {
+            Ok(handle) => match BucketCorsSource::from_handle(&handle) {
+                Ok(source) => BucketCorsResult::new(
+                    OwnerMismatch::check(&handle.bucket().owner_principal, Some(expected))
+                        .map_err(ServerError::from),
+                    source,
+                ),
+                Err(error) => {
+                    BucketCorsResult::new(Err(error), BucketCorsSource::evidence_unavailable())
+                }
+            },
+            Err(error) => {
+                let source = if matches!(error, ServerError::BucketNotFound { .. }) {
+                    BucketCorsSource::missing_bucket()
+                } else {
+                    BucketCorsSource::before_acquisition()
+                };
+                BucketCorsResult::new(Err(error), source)
+            }
         }
-        let handle = result?;
-        capture.record_precheck_from_loaded_handle(&handle)?;
-        OwnerMismatch::check(&handle.bucket().owner_principal, Some(expected))?;
-        Ok(())
     }
 
     pub(super) fn checked_active_bucket_summary_for_admitted_route(

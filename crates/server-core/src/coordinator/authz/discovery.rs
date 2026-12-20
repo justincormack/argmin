@@ -513,16 +513,30 @@ impl Coordinator {
         admission: &StorageClusterRouteAdmission,
         bucket: &BucketName,
         expected: Option<&str>,
-        cors_capture: Option<&BucketCorsCapture>,
     ) -> Result<(), GetDisclosureFailure> {
         self.load_bucket_handle_for_modern_object_read_on_admitted_route(
             admission,
             bucket,
             expected,
             ReadBucketView::AuthorizationOnly,
-            cors_capture,
         )?;
         Ok(())
+    }
+
+    pub fn check_get_rejection_bucket_with_cors_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected: Option<&str>,
+    ) -> BucketCorsResult<(), GetDisclosureFailure> {
+        self.load_bucket_handle_for_modern_object_read_with_cors_on_admitted_route(
+            admission,
+            bucket,
+            expected,
+            ReadBucketView::AuthorizationOnly,
+        )
+        .map_err(GetDisclosureFailure::from)
+        .and_then(|_| Ok(()))
     }
 
     /// An invalid version has no execution subject. Evaluate disclosure on
@@ -538,8 +552,32 @@ impl Coordinator {
             req.bucket_name_typed(),
             req.expected_bucket_owner(),
             ReadBucketView::AuthorizationOnly,
-            req.cors_capture(),
         )?;
+        self.authorize_invalid_get_version_with_bucket(req, headers, bucket)
+    }
+
+    pub fn authorize_invalid_get_version_with_cors_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        req: &ObjectRequest<'_>,
+        headers: GetConditionHeaders,
+    ) -> BucketCorsResult<(), GetDisclosureFailure> {
+        self.load_bucket_handle_for_modern_object_read_with_cors_on_admitted_route(
+            admission,
+            req.bucket_name_typed(),
+            req.expected_bucket_owner(),
+            ReadBucketView::AuthorizationOnly,
+        )
+        .map_err(GetDisclosureFailure::from)
+        .and_then(|bucket| self.authorize_invalid_get_version_with_bucket(req, headers, bucket))
+    }
+
+    fn authorize_invalid_get_version_with_bucket(
+        &self,
+        req: &ObjectRequest<'_>,
+        headers: GetConditionHeaders,
+        bucket: LoadedBucketHandle,
+    ) -> Result<(), GetDisclosureFailure> {
         let policy = self.cached_bucket_policy_for_loaded_handle(&bucket)?;
         let tags = Self::loaded_bucket_tags_for_policy(&bucket)?;
         let access = BucketPolicyAccess {
@@ -569,8 +607,35 @@ impl Coordinator {
             req.bucket,
             req.expected_bucket_owner,
             view,
-            req.cors_capture,
         )?;
+        self.authorize_object_read_snapshot_with_bucket(admission, req, view, bucket)
+    }
+
+    pub(super) fn authorize_object_read_snapshot_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: AuthorizedObjectReadSnapshotRequest<'_>,
+    ) -> BucketCorsResult<AuthorizedObjectRead, SnapshotFailure> {
+        let view = ReadBucketView::for_action(req.modern_action);
+        self.load_bucket_handle_for_modern_object_read_with_cors_on_admitted_route(
+            admission,
+            req.bucket,
+            req.expected_bucket_owner,
+            view,
+        )
+        .map_err(SnapshotFailure::from)
+        .and_then(|bucket| {
+            self.authorize_object_read_snapshot_with_bucket(admission, req, view, bucket)
+        })
+    }
+
+    fn authorize_object_read_snapshot_with_bucket(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: AuthorizedObjectReadSnapshotRequest<'_>,
+        view: ReadBucketView,
+        bucket: LoadedBucketHandle,
+    ) -> Result<AuthorizedObjectRead, SnapshotFailure> {
         let route = ObjectReadSnapshotRoute {
             route: admission
                 .active_object_payload_read_route(

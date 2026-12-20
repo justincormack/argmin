@@ -12,11 +12,12 @@ use super::read_core::{snapshotted_multipart_parts_from_storage, ReadRuntime};
 #[cfg(test)]
 use super::{maybe_run_multipart_snapshot_hook, maybe_run_object_read_snapshot_hook};
 use super::{
-    segment_payloads_from_object_segments, AuthorizedObjectRead, Coordinator,
-    GetObjectAttributesRequest, GetObjectAttributesResult, GetObjectPartRequest,
-    GetObjectPartResult, GetObjectRangeRequest, GetObjectRangeResult, GetObjectRequest,
-    GetObjectResult, GetSelectionChecksum, HeadObjectPartResult, HeadObjectResult, ObjectPartEntry,
-    ObjectPartsInfo, ObjectVersionRequest, ReadHandle, ReadObjectContext, TRACE_TARGET,
+    segment_payloads_from_object_segments, AuthorizedObjectRead, BucketCorsResult,
+    BucketCorsSource, Coordinator, GetObjectAttributesRequest, GetObjectAttributesResult,
+    GetObjectPartRequest, GetObjectPartResult, GetObjectRangeRequest, GetObjectRangeResult,
+    GetObjectRequest, GetObjectResult, GetSelectionChecksum, HeadObjectPartResult,
+    HeadObjectResult, ObjectPartEntry, ObjectPartsInfo, ObjectVersionRequest, ReadHandle,
+    ReadObjectContext, TRACE_TARGET,
 };
 use crate::error::{GetEncryptionError, ServerError};
 use crate::range::ResolvedRange;
@@ -316,42 +317,57 @@ impl Coordinator {
             })
     }
 
-    fn open_get_snapshot(
+    fn open_get_snapshot_scoped(
         &self,
         admission: &storage::StorageClusterRouteAdmission,
         object: &ObjectVersionRequest<'_>,
-    ) -> Result<LiveGetSnapshot, SnapshotFailure> {
-        let AuthorizedObjectRead {
-            bucket,
-            snapshot,
-            attribute_permissions,
-            payload_handoff,
-        } = self.authorize_get_object_on_admitted_route(admission, object)?;
-        #[cfg(test)]
-        maybe_run_object_read_snapshot_hook(object.bucket_name(), object.key());
-        let read_runtime =
-            self.retained_read_runtime_for_snapshot(admission, object, &snapshot, payload_handoff)?;
-        let storage::ObjectReadSnapshot {
-            stored,
-            object_segments,
-            multipart_parts,
-            multipart_part_segments,
-            object_encryption_subject,
-        } = Self::take_authorized_object_read_snapshot(snapshot)?;
-        let record = stored
-            .into_live()
-            .ok_or_else(|| ServerError::InternalError {
-                reason: "GET authorization returned a delete marker as a live object".into(),
-            })?;
-        Ok(LiveGetSnapshot {
-            bucket,
-            attribute_permissions,
-            read_runtime,
-            record,
-            object_segments,
-            multipart_parts,
-            multipart_part_segments,
-            object_encryption_subject,
+        with_cors: bool,
+    ) -> BucketCorsResult<LiveGetSnapshot, SnapshotFailure> {
+        let authorized = if with_cors {
+            self.authorize_get_object_with_cors_on_admitted_route(admission, object)
+        } else {
+            BucketCorsResult::new(
+                self.authorize_get_object_on_admitted_route(admission, object),
+                BucketCorsSource::before_acquisition(),
+            )
+        };
+        authorized.and_then(|authorized| {
+            let AuthorizedObjectRead {
+                bucket,
+                snapshot,
+                attribute_permissions,
+                payload_handoff,
+            } = authorized;
+            #[cfg(test)]
+            maybe_run_object_read_snapshot_hook(object.bucket_name(), object.key());
+            let read_runtime = self.retained_read_runtime_for_snapshot(
+                admission,
+                object,
+                &snapshot,
+                payload_handoff,
+            )?;
+            let storage::ObjectReadSnapshot {
+                stored,
+                object_segments,
+                multipart_parts,
+                multipart_part_segments,
+                object_encryption_subject,
+            } = Self::take_authorized_object_read_snapshot(snapshot)?;
+            let record = stored
+                .into_live()
+                .ok_or_else(|| ServerError::InternalError {
+                    reason: "GET authorization returned a delete marker as a live object".into(),
+                })?;
+            Ok(LiveGetSnapshot {
+                bucket,
+                attribute_permissions,
+                read_runtime,
+                record,
+                object_segments,
+                multipart_parts,
+                multipart_part_segments,
+                object_encryption_subject,
+            })
         })
     }
 
@@ -361,6 +377,23 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectRequest,
     ) -> Result<GetObjectResult, GetReadFailure> {
+        self.get_object_scoped(admission, req, false).into_result()
+    }
+
+    pub fn get_object_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &GetObjectRequest,
+    ) -> BucketCorsResult<GetObjectResult, GetReadFailure> {
+        self.get_object_scoped(admission, req, true)
+    }
+
+    fn get_object_scoped(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &GetObjectRequest,
+        with_cors: bool,
+    ) -> BucketCorsResult<GetObjectResult, GetReadFailure> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::get_object",
@@ -374,127 +407,136 @@ impl Coordinator {
         #[cfg(test)]
         let key = req.object.key();
         let cond = req.cond;
-        let LiveGetSnapshot {
-            bucket: bucket_summary,
-            attribute_permissions,
-            mut read_runtime,
-            record,
-            object_segments,
-            multipart_parts,
-            multipart_part_segments,
-            object_encryption_subject,
-        } = self.open_get_snapshot(admission, &req.object)?;
-
-        let etag_str = record.etag.format();
-        let sse_customer =
-            self.check_get_encryption_and_conditions(&record.encryption, req.sse_customer, || {
-                req.object
-                    .check_read_conditions(cond, &etag_str, record.last_modified)
-            })?;
-
-        if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
-            let obj_parts = snapshotted_multipart_parts_from_storage(
+        let (snapshot, source) = self
+            .open_get_snapshot_scoped(admission, &req.object, with_cors)
+            .into_parts();
+        let result = (|| -> Result<GetObjectResult, GetReadFailure> {
+            let LiveGetSnapshot {
+                bucket: bucket_summary,
+                attribute_permissions,
+                mut read_runtime,
+                record,
+                object_segments,
                 multipart_parts,
                 multipart_part_segments,
-                &record.encryption,
-            )?;
+                object_encryption_subject,
+            } = snapshot?;
 
-            let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
-            let system_metadata = self.deserialize_visible_system_metadata(
-                record.system_metadata_blob.as_ref(),
+            let etag_str = record.etag.format();
+            let sse_customer = self.check_get_encryption_and_conditions(
                 &record.encryption,
-                object_encryption_subject.as_deref(),
                 req.sse_customer,
+                || {
+                    req.object
+                        .check_read_conditions(cond, &etag_str, record.last_modified)
+                },
             )?;
 
-            let body = if record.size == 0 {
-                ReadHandle::from_buffered_bytes(vec![])
-            } else {
-                ReadHandle::from_multipart(
-                    read_runtime
-                        .take()
-                        .expect("nonempty live object must retain payload authority"),
-                    req.object.bucket_name_typed(),
-                    req.object.key_typed(),
-                    record.generation_id,
-                    obj_parts,
-                    record.size as usize,
-                    req.sse_customer.cloned(),
-                )?
-            };
-            let lifecycle_expiration = bucket_summary.expiration(&record);
-            #[cfg(test)]
-            maybe_run_multipart_snapshot_hook(bucket, key);
+            if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
+                let obj_parts = snapshotted_multipart_parts_from_storage(
+                    multipart_parts,
+                    multipart_part_segments,
+                    &record.encryption,
+                )?;
 
-            Ok(GetObjectResult {
-                body,
-                metadata,
-                system_metadata,
-                object_lock: attribute_permissions.visible_object_lock(record.object_lock),
-                etag: etag_str,
-                size: record.size,
-                last_modified: record.last_modified,
-                version_id: record.version_id,
-                bucket_versioning: bucket_summary.versioning,
-                tag_count: self
-                    .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
-                managed_encryption: record.encryption.managed_encryption_algorithm(),
-                sse_customer,
-                lifecycle_expiration,
-            })
-        } else {
-            let etag_crc = record.etag.crc64();
-            let user_size = record.size as usize;
+                let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
+                let system_metadata = self.deserialize_visible_system_metadata(
+                    record.system_metadata_blob.as_ref(),
+                    &record.encryption,
+                    object_encryption_subject.as_deref(),
+                    req.sse_customer,
+                )?;
 
-            let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
-            let system_metadata = self.deserialize_visible_system_metadata(
-                record.system_metadata_blob.as_ref(),
-                &record.encryption,
-                object_encryption_subject.as_deref(),
-                req.sse_customer,
-            )?;
-
-            let body = if user_size == 0 {
-                ReadHandle::from_buffered_bytes(vec![])
-            } else {
-                let body = ReadHandle::from_segments(
-                    ReadObjectContext {
-                        runtime: read_runtime
+                let body = if record.size == 0 {
+                    ReadHandle::from_buffered_bytes(vec![])
+                } else {
+                    ReadHandle::from_multipart(
+                        read_runtime
                             .take()
                             .expect("nonempty live object must retain payload authority"),
-                        bucket: req.object.bucket_name_typed(),
-                        key: req.object.key_typed(),
-                        generation_id: record.generation_id,
-                        sse_customer_request: req.sse_customer.cloned(),
-                    },
-                    segment_payloads_from_object_segments(
-                        object_segments,
-                        record.encryption.clone(),
-                    ),
-                    user_size,
-                    Some(etag_crc),
-                )?;
-                body
-            };
-            let lifecycle_expiration = bucket_summary.expiration(&record);
+                        req.object.bucket_name_typed(),
+                        req.object.key_typed(),
+                        record.generation_id,
+                        obj_parts,
+                        record.size as usize,
+                        req.sse_customer.cloned(),
+                    )?
+                };
+                let lifecycle_expiration = bucket_summary.expiration(&record);
+                #[cfg(test)]
+                maybe_run_multipart_snapshot_hook(bucket, key);
 
-            Ok(GetObjectResult {
-                body,
-                metadata,
-                system_metadata,
-                object_lock: attribute_permissions.visible_object_lock(record.object_lock),
-                etag: etag_str,
-                size: record.size,
-                last_modified: record.last_modified,
-                version_id: record.version_id,
-                bucket_versioning: bucket_summary.versioning,
-                tag_count: self
-                    .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
-                managed_encryption: record.encryption.managed_encryption_algorithm(),
-                sse_customer,
-                lifecycle_expiration,
-            })
-        }
+                Ok(GetObjectResult {
+                    body,
+                    metadata,
+                    system_metadata,
+                    object_lock: attribute_permissions.visible_object_lock(record.object_lock),
+                    etag: etag_str,
+                    size: record.size,
+                    last_modified: record.last_modified,
+                    version_id: record.version_id,
+                    bucket_versioning: bucket_summary.versioning,
+                    tag_count: self
+                        .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
+                    managed_encryption: record.encryption.managed_encryption_algorithm(),
+                    sse_customer,
+                    lifecycle_expiration,
+                })
+            } else {
+                let etag_crc = record.etag.crc64();
+                let user_size = record.size as usize;
+
+                let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
+                let system_metadata = self.deserialize_visible_system_metadata(
+                    record.system_metadata_blob.as_ref(),
+                    &record.encryption,
+                    object_encryption_subject.as_deref(),
+                    req.sse_customer,
+                )?;
+
+                let body = if user_size == 0 {
+                    ReadHandle::from_buffered_bytes(vec![])
+                } else {
+                    let body = ReadHandle::from_segments(
+                        ReadObjectContext {
+                            runtime: read_runtime
+                                .take()
+                                .expect("nonempty live object must retain payload authority"),
+                            bucket: req.object.bucket_name_typed(),
+                            key: req.object.key_typed(),
+                            generation_id: record.generation_id,
+                            sse_customer_request: req.sse_customer.cloned(),
+                        },
+                        segment_payloads_from_object_segments(
+                            object_segments,
+                            record.encryption.clone(),
+                        ),
+                        user_size,
+                        Some(etag_crc),
+                    )?;
+                    body
+                };
+                let lifecycle_expiration = bucket_summary.expiration(&record);
+
+                Ok(GetObjectResult {
+                    body,
+                    metadata,
+                    system_metadata,
+                    object_lock: attribute_permissions.visible_object_lock(record.object_lock),
+                    etag: etag_str,
+                    size: record.size,
+                    last_modified: record.last_modified,
+                    version_id: record.version_id,
+                    bucket_versioning: bucket_summary.versioning,
+                    tag_count: self
+                        .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
+                    managed_encryption: record.encryption.managed_encryption_algorithm(),
+                    sse_customer,
+                    lifecycle_expiration,
+                })
+            }
+        })();
+        BucketCorsResult::new(result, source)
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -514,6 +556,24 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectPartRequest,
     ) -> Result<GetObjectPartResult, GetReadFailure<UnsatisfiedPart>> {
+        self.get_object_part_scoped(admission, req, false)
+            .into_result()
+    }
+
+    pub fn get_object_part_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &GetObjectPartRequest,
+    ) -> BucketCorsResult<GetObjectPartResult, GetReadFailure<UnsatisfiedPart>> {
+        self.get_object_part_scoped(admission, req, true)
+    }
+
+    fn get_object_part_scoped(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &GetObjectPartRequest,
+        with_cors: bool,
+    ) -> BucketCorsResult<GetObjectPartResult, GetReadFailure<UnsatisfiedPart>> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::get_object_part",
@@ -529,160 +589,169 @@ impl Coordinator {
         let key = req.object.key();
         let part_number = req.part_number;
         let cond = req.cond;
-        let LiveGetSnapshot {
-            bucket: bucket_summary,
-            attribute_permissions,
-            mut read_runtime,
-            record,
-            object_segments,
-            multipart_parts,
-            multipart_part_segments,
-            object_encryption_subject,
-        } = self.open_get_snapshot(admission, &req.object)?;
-
-        let etag_str = record.etag.format();
-        let sse_customer =
-            self.check_get_encryption_and_conditions(&record.encryption, req.sse_customer, || {
-                req.object
-                    .check_read_conditions(cond, &etag_str, record.last_modified)
-            })?;
-
-        if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
-            let obj_parts = snapshotted_multipart_parts_from_storage(
+        let (snapshot, source) = self
+            .open_get_snapshot_scoped(admission, &req.object, with_cors)
+            .into_parts();
+        let result = (|| -> Result<GetObjectPartResult, GetReadFailure<UnsatisfiedPart>> {
+            let LiveGetSnapshot {
+                bucket: bucket_summary,
+                attribute_permissions,
+                mut read_runtime,
+                record,
+                object_segments,
                 multipart_parts,
                 multipart_part_segments,
+                object_encryption_subject,
+            } = snapshot?;
+
+            let etag_str = record.etag.format();
+            let sse_customer = self.check_get_encryption_and_conditions(
                 &record.encryption,
-            )?;
-
-            let part = obj_parts
-                .iter()
-                .find(|part| part.part.part_number() == part_number)
-                .ok_or(GetReadFailure::Unsatisfied(UnsatisfiedPart {
-                    part_number,
-                    parts_count: obj_parts.len() as u32,
-                }))?;
-
-            let part_start = part.object_offset_start as u64;
-            let part_end = part_start + part.part.size().saturating_sub(1);
-
-            let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
-            let system_metadata = self.deserialize_visible_system_metadata(
-                record.system_metadata_blob.as_ref(),
-                &record.encryption,
-                object_encryption_subject.as_deref(),
                 req.sse_customer,
+                || {
+                    req.object
+                        .check_read_conditions(cond, &etag_str, record.last_modified)
+                },
             )?;
 
-            let checksum =
-                GetSelectionChecksum::for_part(&system_metadata, &part.part, obj_parts.len())?;
+            if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
+                let obj_parts = snapshotted_multipart_parts_from_storage(
+                    multipart_parts,
+                    multipart_part_segments,
+                    &record.encryption,
+                )?;
 
-            let mut part_body = part.clone();
-            part_body.object_offset_start = 0;
-            let body = if part.part.size() == 0 {
-                ReadHandle::from_buffered_bytes(vec![])
-            } else {
-                ReadHandle::from_multipart(
-                    read_runtime
-                        .take()
-                        .expect("nonempty live object must retain payload authority"),
-                    req.object.bucket_name_typed(),
-                    req.object.key_typed(),
-                    record.generation_id,
-                    vec![part_body],
-                    part.part.size() as usize,
-                    req.sse_customer.cloned(),
-                )?
-            };
-            let lifecycle_expiration = bucket_summary.expiration(&record);
-            #[cfg(test)]
-            maybe_run_multipart_snapshot_hook(bucket, key);
+                let part = obj_parts
+                    .iter()
+                    .find(|part| part.part.part_number() == part_number)
+                    .ok_or(GetReadFailure::Unsatisfied(UnsatisfiedPart {
+                        part_number,
+                        parts_count: obj_parts.len() as u32,
+                    }))?;
 
-            Ok(GetObjectPartResult {
-                body,
-                metadata,
-                system_metadata,
-                object_lock: attribute_permissions.visible_object_lock(record.object_lock),
-                etag: etag_str,
-                size: record.size,
-                part_size: part.part.size(),
-                last_modified: record.last_modified,
-                part_start,
-                part_end,
-                parts_count: Some(obj_parts.len() as u32),
-                version_id: record.version_id,
-                bucket_versioning: bucket_summary.versioning,
-                tag_count: self
-                    .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
-                checksum,
-                managed_encryption: record.encryption.managed_encryption_algorithm(),
-                sse_customer,
-                lifecycle_expiration,
-            })
-        } else {
-            if part_number != 1 {
-                return Err(GetReadFailure::Unsatisfied(UnsatisfiedPart {
-                    part_number,
-                    parts_count: 1,
-                }));
-            }
+                let part_start = part.object_offset_start as u64;
+                let part_end = part_start + part.part.size().saturating_sub(1);
 
-            let etag_crc = record.etag.crc64();
-            let user_size = record.size as usize;
+                let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
+                let system_metadata = self.deserialize_visible_system_metadata(
+                    record.system_metadata_blob.as_ref(),
+                    &record.encryption,
+                    object_encryption_subject.as_deref(),
+                    req.sse_customer,
+                )?;
 
-            let body = if user_size == 0 {
-                ReadHandle::from_buffered_bytes(vec![])
-            } else {
-                let body = ReadHandle::from_segments(
-                    ReadObjectContext {
-                        runtime: read_runtime
+                let checksum =
+                    GetSelectionChecksum::for_part(&system_metadata, &part.part, obj_parts.len())?;
+
+                let mut part_body = part.clone();
+                part_body.object_offset_start = 0;
+                let body = if part.part.size() == 0 {
+                    ReadHandle::from_buffered_bytes(vec![])
+                } else {
+                    ReadHandle::from_multipart(
+                        read_runtime
                             .take()
                             .expect("nonempty live object must retain payload authority"),
-                        bucket: req.object.bucket_name_typed(),
-                        key: req.object.key_typed(),
-                        generation_id: record.generation_id,
-                        sse_customer_request: req.sse_customer.cloned(),
-                    },
-                    segment_payloads_from_object_segments(
-                        object_segments,
-                        record.encryption.clone(),
-                    ),
-                    user_size,
-                    Some(etag_crc),
+                        req.object.bucket_name_typed(),
+                        req.object.key_typed(),
+                        record.generation_id,
+                        vec![part_body],
+                        part.part.size() as usize,
+                        req.sse_customer.cloned(),
+                    )?
+                };
+                let lifecycle_expiration = bucket_summary.expiration(&record);
+                #[cfg(test)]
+                maybe_run_multipart_snapshot_hook(bucket, key);
+
+                Ok(GetObjectPartResult {
+                    body,
+                    metadata,
+                    system_metadata,
+                    object_lock: attribute_permissions.visible_object_lock(record.object_lock),
+                    etag: etag_str,
+                    size: record.size,
+                    part_size: part.part.size(),
+                    last_modified: record.last_modified,
+                    part_start,
+                    part_end,
+                    parts_count: Some(obj_parts.len() as u32),
+                    version_id: record.version_id,
+                    bucket_versioning: bucket_summary.versioning,
+                    tag_count: self
+                        .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
+                    checksum,
+                    managed_encryption: record.encryption.managed_encryption_algorithm(),
+                    sse_customer,
+                    lifecycle_expiration,
+                })
+            } else {
+                if part_number != 1 {
+                    return Err(GetReadFailure::Unsatisfied(UnsatisfiedPart {
+                        part_number,
+                        parts_count: 1,
+                    }));
+                }
+
+                let etag_crc = record.etag.crc64();
+                let user_size = record.size as usize;
+
+                let body = if user_size == 0 {
+                    ReadHandle::from_buffered_bytes(vec![])
+                } else {
+                    let body = ReadHandle::from_segments(
+                        ReadObjectContext {
+                            runtime: read_runtime
+                                .take()
+                                .expect("nonempty live object must retain payload authority"),
+                            bucket: req.object.bucket_name_typed(),
+                            key: req.object.key_typed(),
+                            generation_id: record.generation_id,
+                            sse_customer_request: req.sse_customer.cloned(),
+                        },
+                        segment_payloads_from_object_segments(
+                            object_segments,
+                            record.encryption.clone(),
+                        ),
+                        user_size,
+                        Some(etag_crc),
+                    )?;
+                    body
+                };
+                let lifecycle_expiration = bucket_summary.expiration(&record);
+
+                let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
+                let system_metadata = self.deserialize_visible_system_metadata(
+                    record.system_metadata_blob.as_ref(),
+                    &record.encryption,
+                    object_encryption_subject.as_deref(),
+                    req.sse_customer,
                 )?;
-                body
-            };
-            let lifecycle_expiration = bucket_summary.expiration(&record);
 
-            let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
-            let system_metadata = self.deserialize_visible_system_metadata(
-                record.system_metadata_blob.as_ref(),
-                &record.encryption,
-                object_encryption_subject.as_deref(),
-                req.sse_customer,
-            )?;
-
-            Ok(GetObjectPartResult {
-                body,
-                metadata,
-                system_metadata,
-                object_lock: attribute_permissions.visible_object_lock(record.object_lock),
-                etag: etag_str,
-                size: record.size,
-                part_size: record.size,
-                last_modified: record.last_modified,
-                part_start: 0,
-                part_end: record.size.saturating_sub(1),
-                parts_count: None,
-                version_id: record.version_id,
-                bucket_versioning: bucket_summary.versioning,
-                tag_count: self
-                    .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
-                checksum: GetSelectionChecksum::Object,
-                managed_encryption: record.encryption.managed_encryption_algorithm(),
-                sse_customer,
-                lifecycle_expiration,
-            })
-        }
+                Ok(GetObjectPartResult {
+                    body,
+                    metadata,
+                    system_metadata,
+                    object_lock: attribute_permissions.visible_object_lock(record.object_lock),
+                    etag: etag_str,
+                    size: record.size,
+                    part_size: record.size,
+                    last_modified: record.last_modified,
+                    part_start: 0,
+                    part_end: record.size.saturating_sub(1),
+                    parts_count: None,
+                    version_id: record.version_id,
+                    bucket_versioning: bucket_summary.versioning,
+                    tag_count: self
+                        .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
+                    checksum: GetSelectionChecksum::Object,
+                    managed_encryption: record.encryption.managed_encryption_algorithm(),
+                    sse_customer,
+                    lifecycle_expiration,
+                })
+            }
+        })();
+        BucketCorsResult::new(result, source)
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -1099,6 +1168,24 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         req: &GetObjectRangeRequest,
     ) -> Result<GetObjectRangeResult, GetReadFailure<UnsatisfiedRange>> {
+        self.get_object_range_scoped(admission, req, false)
+            .into_result()
+    }
+
+    pub fn get_object_range_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &GetObjectRangeRequest,
+    ) -> BucketCorsResult<GetObjectRangeResult, GetReadFailure<UnsatisfiedRange>> {
+        self.get_object_range_scoped(admission, req, true)
+    }
+
+    fn get_object_range_scoped(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &GetObjectRangeRequest,
+        with_cors: bool,
+    ) -> BucketCorsResult<GetObjectRangeResult, GetReadFailure<UnsatisfiedRange>> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::get_object_range",
@@ -1113,30 +1200,37 @@ impl Coordinator {
         let version_id = req.object.version_id;
         let range = req.range;
         let cond = req.cond;
-        let LiveGetSnapshot {
-            bucket: bucket_summary,
-            attribute_permissions,
-            read_runtime,
-            record,
-            object_segments,
-            multipart_parts,
-            multipart_part_segments,
-            object_encryption_subject,
-        } = self.open_get_snapshot(admission, &req.object)?;
+        let (snapshot, source) = self
+            .open_get_snapshot_scoped(admission, &req.object, with_cors)
+            .into_parts();
+        let result = (|| -> Result<GetObjectRangeResult, GetReadFailure<UnsatisfiedRange>> {
+            let LiveGetSnapshot {
+                bucket: bucket_summary,
+                attribute_permissions,
+                read_runtime,
+                record,
+                object_segments,
+                multipart_parts,
+                multipart_part_segments,
+                object_encryption_subject,
+            } = snapshot?;
 
-        let etag_str = record.etag.format();
-        let sse_customer =
-            self.check_get_encryption_and_conditions(&record.encryption, req.sse_customer, || {
-                req.object
-                    .check_read_conditions(cond, &etag_str, record.last_modified)
-            })?;
+            let etag_str = record.etag.format();
+            let sse_customer = self.check_get_encryption_and_conditions(
+                &record.encryption,
+                req.sse_customer,
+                || {
+                    req.object
+                        .check_read_conditions(cond, &etag_str, record.last_modified)
+                },
+            )?;
 
-        let resolved = match range.resolve(record.size) {
-            Some(resolved) => resolved,
-            None => {
-                #[cfg(feature = "deep-tracing")]
-                if let Some(trace) = observability::current_context() {
-                    let _ = observability::event_in_context(
+            let resolved = match range.resolve(record.size) {
+                Some(resolved) => resolved,
+                None => {
+                    #[cfg(feature = "deep-tracing")]
+                    if let Some(trace) = observability::current_context() {
+                        let _ = observability::event_in_context(
                         &trace,
                         TRACE_TARGET,
                         "get_object_range_invalid",
@@ -1145,124 +1239,127 @@ impl Coordinator {
                             bucket, key, version_id, range, record.size
                         )),
                     );
+                    }
+                    return Err(GetReadFailure::Unsatisfied(UnsatisfiedRange {
+                        range,
+                        total_size: record.size,
+                    }));
                 }
-                return Err(GetReadFailure::Unsatisfied(UnsatisfiedRange {
-                    range,
-                    total_size: record.size,
-                }));
-            }
-        };
-        let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
-        let system_metadata = self.deserialize_visible_system_metadata(
-            record.system_metadata_blob.as_ref(),
-            &record.encryption,
-            object_encryption_subject.as_deref(),
-            req.sse_customer,
-        )?;
-
-        let parts = if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
-            Some(snapshotted_multipart_parts_from_storage(
-                multipart_parts,
-                multipart_part_segments,
+            };
+            let metadata = Self::deserialize_user_metadata(record.metadata_blob.as_ref())?;
+            let system_metadata = self.deserialize_visible_system_metadata(
+                record.system_metadata_blob.as_ref(),
                 &record.encryption,
-            )?)
-        } else {
-            None
-        };
-        let checksum = GetSelectionChecksum::for_range(
-            &system_metadata,
-            resolved,
-            record.size,
-            parts.as_deref().unwrap_or_default(),
-        )?;
-        let body = match resolved {
-            ResolvedRange::EmptyObject => ReadHandle::from_buffered_bytes(Vec::new()),
-            ResolvedRange::Bytes {
-                start: user_start,
-                end: user_end,
-            } => {
-                #[cfg(feature = "deep-tracing")]
-                if let Some(trace) = observability::current_context() {
-                    let _ = observability::event_in_context(
-                        &trace,
-                        TRACE_TARGET,
-                        "get_object_range_resolved",
-                        Some(format_args!(
-                            "bucket={bucket:?} key={key:?} version_id={version_id:?} \
+                object_encryption_subject.as_deref(),
+                req.sse_customer,
+            )?;
+
+            let parts = if matches!(record.layout, ObjectLayout::MultipartManifest { .. }) {
+                Some(snapshotted_multipart_parts_from_storage(
+                    multipart_parts,
+                    multipart_part_segments,
+                    &record.encryption,
+                )?)
+            } else {
+                None
+            };
+            let checksum = GetSelectionChecksum::for_range(
+                &system_metadata,
+                resolved,
+                record.size,
+                parts.as_deref().unwrap_or_default(),
+            )?;
+            let body = match resolved {
+                ResolvedRange::EmptyObject => ReadHandle::from_buffered_bytes(Vec::new()),
+                ResolvedRange::Bytes {
+                    start: user_start,
+                    end: user_end,
+                } => {
+                    #[cfg(feature = "deep-tracing")]
+                    if let Some(trace) = observability::current_context() {
+                        let _ = observability::event_in_context(
+                            &trace,
+                            TRACE_TARGET,
+                            "get_object_range_resolved",
+                            Some(format_args!(
+                                "bucket={bucket:?} key={key:?} version_id={version_id:?} \
                              requested_range={range} object_size={} resolved_start={user_start} \
                              resolved_end={user_end} resolved_len={}",
-                            record.size,
-                            user_end - user_start + 1
-                        )),
-                    );
-                }
-
-                let runtime =
-                    read_runtime.expect("nonempty live object must retain payload authority");
-                if let Some(obj_parts) = parts {
-                    if !obj_parts.iter().any(|part| {
-                        let part_start = part.object_offset_start as u64;
-                        let part_end_exclusive = part_start + part.part.size();
-                        part_end_exclusive > user_start && part_start <= user_end
-                    }) {
-                        return Err(GetReadFailure::Shared(ServerError::InternalError {
-                            reason: format!(
-                                "multipart range resolved to no parts for {bucket}/{key} \
-                                 version {version_id:?} at {user_start}-{user_end}"
-                            ),
-                        }));
+                                record.size,
+                                user_end - user_start + 1
+                            )),
+                        );
                     }
 
-                    let body = ReadHandle::from_multipart_range(
-                        runtime,
-                        req.object.bucket_name_typed(),
-                        req.object.key_typed(),
-                        record.generation_id,
-                        obj_parts,
-                        (user_start as usize, user_end as usize),
-                        req.sse_customer.cloned(),
-                    )?;
-                    #[cfg(test)]
-                    maybe_run_multipart_snapshot_hook(bucket, key);
-                    body
-                } else {
-                    ReadHandle::from_segments_range(
-                        ReadObjectContext {
-                            runtime,
-                            bucket: req.object.bucket_name_typed(),
-                            key: req.object.key_typed(),
-                            generation_id: record.generation_id,
-                            sse_customer_request: req.sse_customer.cloned(),
-                        },
-                        segment_payloads_from_object_segments(
-                            object_segments,
-                            record.encryption.clone(),
-                        ),
-                        user_start as usize,
-                        user_end as usize,
-                    )?
-                }
-            }
-        };
-        let lifecycle_expiration = bucket_summary.expiration(&record);
+                    let runtime =
+                        read_runtime.expect("nonempty live object must retain payload authority");
+                    if let Some(obj_parts) = parts {
+                        if !obj_parts.iter().any(|part| {
+                            let part_start = part.object_offset_start as u64;
+                            let part_end_exclusive = part_start + part.part.size();
+                            part_end_exclusive > user_start && part_start <= user_end
+                        }) {
+                            return Err(GetReadFailure::Shared(ServerError::InternalError {
+                                reason: format!(
+                                    "multipart range resolved to no parts for {bucket}/{key} \
+                                 version {version_id:?} at {user_start}-{user_end}"
+                                ),
+                            }));
+                        }
 
-        Ok(GetObjectRangeResult {
-            body,
-            metadata,
-            system_metadata,
-            object_lock: attribute_permissions.visible_object_lock(record.object_lock),
-            etag: etag_str,
-            size: record.size,
-            last_modified: record.last_modified,
-            range: resolved,
-            checksum,
-            version_id: record.version_id,
-            bucket_versioning: bucket_summary.versioning,
-            tag_count: self.authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
-            managed_encryption: record.encryption.managed_encryption_algorithm(),
-            sse_customer,
-            lifecycle_expiration,
-        })
+                        let body = ReadHandle::from_multipart_range(
+                            runtime,
+                            req.object.bucket_name_typed(),
+                            req.object.key_typed(),
+                            record.generation_id,
+                            obj_parts,
+                            (user_start as usize, user_end as usize),
+                            req.sse_customer.cloned(),
+                        )?;
+                        #[cfg(test)]
+                        maybe_run_multipart_snapshot_hook(bucket, key);
+                        body
+                    } else {
+                        ReadHandle::from_segments_range(
+                            ReadObjectContext {
+                                runtime,
+                                bucket: req.object.bucket_name_typed(),
+                                key: req.object.key_typed(),
+                                generation_id: record.generation_id,
+                                sse_customer_request: req.sse_customer.cloned(),
+                            },
+                            segment_payloads_from_object_segments(
+                                object_segments,
+                                record.encryption.clone(),
+                            ),
+                            user_start as usize,
+                            user_end as usize,
+                        )?
+                    }
+                }
+            };
+            let lifecycle_expiration = bucket_summary.expiration(&record);
+
+            Ok(GetObjectRangeResult {
+                body,
+                metadata,
+                system_metadata,
+                object_lock: attribute_permissions.visible_object_lock(record.object_lock),
+                etag: etag_str,
+                size: record.size,
+                last_modified: record.last_modified,
+                range: resolved,
+                checksum,
+                version_id: record.version_id,
+                bucket_versioning: bucket_summary.versioning,
+                tag_count: self
+                    .authorized_tag_count(attribute_permissions, record.tags.as_ref())?,
+                managed_encryption: record.encryption.managed_encryption_algorithm(),
+                sse_customer,
+                lifecycle_expiration,
+            })
+        })();
+        BucketCorsResult::new(result, source)
     }
 
     #[cfg(any(test, feature = "test-utils"))]

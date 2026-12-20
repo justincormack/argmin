@@ -115,7 +115,7 @@ impl StreamingPutRequest {
 pub struct BufferedPutRequest<'a> {
     selected: &'a BufferedPut<'a>,
     put: SelectedPut,
-    pub(super) cors_capture: Option<crate::coordinator::BucketCorsCapture>,
+    pub(super) cors_mode: super::buffered::CorsMode,
 }
 
 impl<'a> BufferedPutRequest<'a> {
@@ -125,10 +125,7 @@ impl<'a> BufferedPutRequest<'a> {
         Self {
             selected,
             put: SelectedPut::new(request, bucket, key, BodyMode::Buffered),
-            cors_capture: request
-                .request()
-                .header("origin")
-                .map(|_| crate::coordinator::BucketCorsCapture::new()),
+            cors_mode: super::buffered::CorsMode::for_request(request.request()),
         }
     }
 
@@ -145,9 +142,15 @@ impl<'a> BufferedPutRequest<'a> {
         frontend: &HttpFrontend,
         auth: &AuthContext,
         admission: &storage::StorageClusterRouteAdmission,
-    ) -> Result<S3Response, Failure> {
-        let verified = checksums::verify_buffered(self, frontend, auth, admission)?;
-        verified.commit(frontend)
+    ) -> (
+        Result<S3Response, Failure>,
+        crate::coordinator::BucketCorsSource,
+    ) {
+        let (verified, source) = checksums::verify_buffered(self, frontend, auth, admission);
+        (
+            verified.and_then(|verified| verified.commit(frontend)),
+            source,
+        )
     }
 }
 
@@ -498,96 +501,158 @@ impl PutRoute<'_> {
         admission: &storage::StorageClusterRouteAdmission,
         retain_cleanup: impl FnOnce(&ObjectKey) -> Result<C, ServerError>,
     ) -> Result<(PreparedWrite, C), Failure> {
+        self.authorize_scoped(frontend, auth, admission, retain_cleanup)
+            .0
+    }
+
+    fn authorize_scoped<C>(
+        self,
+        frontend: &HttpFrontend,
+        auth: &AuthContext,
+        admission: &storage::StorageClusterRouteAdmission,
+        retain_cleanup: impl FnOnce(&ObjectKey) -> Result<C, ServerError>,
+    ) -> (
+        Result<(PreparedWrite, C), Failure>,
+        crate::coordinator::BucketCorsSource,
+    ) {
         use PutValidationError as E;
-        let cors_capture = match &self {
-            Self::Buffered(put) => put.cors_capture.clone(),
-            Self::Streaming { .. } => None,
+        let cors_mode = match &self {
+            Self::Buffered(put) => put.cors_mode,
+            Self::Streaming { .. } => super::buffered::CorsMode::Absent,
         };
         let (put, req, bucket, key) = self.parts();
-        let headers = metadata::Headers::measure(&self)?;
-        if let Some(owner) = expected_bucket_owner(req) {
-            frontend
-                .coordinator
-                .check_put_bucket_owner_with_cors(admission, bucket, owner, cors_capture.as_ref())
-                .map_err(|error| put.contract.authority(Stage::Execution).failure(error))?;
+        let headers = match metadata::Headers::measure(&self) {
+            Ok(headers) => headers,
+            Err(error) => {
+                return crate::coordinator::BucketCorsResult::before_acquisition(Err(error))
+                    .into_parts();
+            }
+        };
+        let precheck = if let Some(owner) = expected_bucket_owner(req) {
+            cors_mode
+                .run_scoped(
+                    || {
+                        frontend
+                            .coordinator
+                            .check_put_bucket_owner_with_cors_result(admission, bucket, owner)
+                    },
+                    || {
+                        frontend
+                            .coordinator
+                            .check_put_bucket_owner(admission, bucket, owner)
+                    },
+                )
+                .map_err(|error| put.contract.authority(Stage::Execution).failure(error))
+        } else {
+            crate::coordinator::BucketCorsResult::before_acquisition(Ok(()))
+        };
+        let validated = precheck.and_then(|()| {
             #[cfg(test)]
-            if matches!(self, Self::Buffered(_)) {
+            if expected_bucket_owner(req).is_some() && matches!(self, Self::Buffered(_)) {
                 super::testing::after_put_owner_precheck(frontend);
             }
-        }
-        let encryption_headers = encryption::PutHeaders::select(req)
-            .map_err(|rejection| put.encryption_failure(EncryptionOutcome::Header(rejection)))?;
-        let metadata::Validated {
-            condition,
-            metadata,
-            system_metadata,
-            checksums,
-        } = headers.validate()?;
-        let shared = |error| put.contract.authority(Stage::Validation).failure(error);
-        if matches!(self, Self::Streaming { chunked: false, .. })
-            && req.header("content-length").is_none()
-        {
-            return Err(shared(ServerError::MissingContentLength));
-        }
-        // S3 checks the metadata limits and redirect before the first
-        // tagging field. Later x-amz-tagging fields are ignored.
-        let inline_tags = req
-            .header("x-amz-tagging")
-            .map(xml::parse_url_encoded_tags)
-            .transpose()
-            .map_err(|error| {
-                Failure(FailureKind::PutTags(TagRejection {
-                    authority: put.contract.authority(Stage::Validation),
-                    source: Arc::new(ServerError::PutTags(error.cause())),
-                    error,
-                }))
-            })?
-            .filter(|tags| !tags.is_empty());
-        let (acl, grants) = acl::select(&self, frontend)?;
-        let selected_encryption = encryption_headers.validate().map_err(|error| match error {
-            encryption::PutError::Invalid(rejection) => {
-                put.encryption_failure(EncryptionOutcome::Header(rejection))
-            }
-            encryption::PutError::Kms => put.reject(E::Kms),
-        })?;
-        let encryption = selected_encryption.request();
-        let key = parse_object_key(key).map_err(shared)?;
-        let requester = frontend.requester_from_auth(auth, req).map_err(shared)?;
-        let policy_context = put_object_policy_context_from_request(
-            grants,
-            inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-            None,
-            system_metadata
-                .website_redirect_location()
-                .map(WebsiteRedirectLocation::as_str),
-            acl.policy_condition_value(),
-            encryption,
-            PutObjectConditionalHeaders::for_put(condition),
-        );
-        // Streaming retains cleanup first. Coordinator preparation then checks
-        // that the same route admission is still live before accepting the body.
-        let cleanup = retain_cleanup(&key)
-            .map_err(|error| put.contract.authority(Stage::Execution).failure(error))?;
-        #[cfg(test)]
-        if matches!(self, Self::Streaming { .. }) {
-            super::testing::before_preparation(&frontend.host_id);
-            super::testing::before_request_worker(
-                &frontend.host_id,
-                super::testing::RequestWorkerPoint::Preparation,
-            );
-        }
-        let authorized = frontend
-            .coordinator
-            .prepare_put_object_write_with_storage_admission(
-                admission,
-                &AuthorizePutObjectRequest {
+            (|| {
+                let encryption_headers =
+                    encryption::PutHeaders::select(req).map_err(|rejection| {
+                        put.encryption_failure(EncryptionOutcome::Header(rejection))
+                    })?;
+                let metadata::Validated {
+                    condition,
+                    metadata,
+                    system_metadata,
+                    checksums,
+                } = headers.validate()?;
+                let shared = |error| put.contract.authority(Stage::Validation).failure(error);
+                if matches!(self, Self::Streaming { chunked: false, .. })
+                    && req.header("content-length").is_none()
+                {
+                    return Err(shared(ServerError::MissingContentLength));
+                }
+                // S3 checks the metadata limits and redirect before the first
+                // tagging field. Later x-amz-tagging fields are ignored.
+                let inline_tags = req
+                    .header("x-amz-tagging")
+                    .map(xml::parse_url_encoded_tags)
+                    .transpose()
+                    .map_err(|error| {
+                        Failure(FailureKind::PutTags(TagRejection {
+                            authority: put.contract.authority(Stage::Validation),
+                            source: Arc::new(ServerError::PutTags(error.cause())),
+                            error,
+                        }))
+                    })?
+                    .filter(|tags| !tags.is_empty());
+                let (acl, grants) = acl::select(&self, frontend)?;
+                let selected_encryption =
+                    encryption_headers.validate().map_err(|error| match error {
+                        encryption::PutError::Invalid(rejection) => {
+                            put.encryption_failure(EncryptionOutcome::Header(rejection))
+                        }
+                        encryption::PutError::Kms => put.reject(E::Kms),
+                    })?;
+                let key = parse_object_key(key).map_err(shared)?;
+                let requester = frontend.requester_from_auth(auth, req).map_err(shared)?;
+                // Streaming retains cleanup first. Coordinator preparation then checks
+                // that the same route admission is still live before accepting the body.
+                let cleanup = retain_cleanup(&key)
+                    .map_err(|error| put.contract.authority(Stage::Execution).failure(error))?;
+                Ok((
+                    condition,
+                    metadata,
+                    system_metadata,
+                    checksums,
+                    inline_tags,
+                    acl,
+                    grants,
+                    selected_encryption,
+                    key,
+                    requester,
+                    cleanup,
+                ))
+            })()
+        });
+        validated
+            .and_then_scoped(|validated| {
+                let (
+                    condition,
+                    metadata,
+                    system_metadata,
+                    checksums,
+                    inline_tags,
+                    acl,
+                    grants,
+                    selected_encryption,
+                    key,
+                    requester,
+                    cleanup,
+                ) = validated;
+                let encryption = selected_encryption.request();
+                let policy_context = put_object_policy_context_from_request(
+                    grants,
+                    inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
+                    None,
+                    system_metadata
+                        .website_redirect_location()
+                        .map(WebsiteRedirectLocation::as_str),
+                    acl.policy_condition_value(),
+                    encryption,
+                    PutObjectConditionalHeaders::for_put(condition),
+                );
+                #[cfg(test)]
+                if matches!(self, Self::Streaming { .. }) {
+                    super::testing::before_preparation(&frontend.host_id);
+                    super::testing::before_request_worker(
+                        &frontend.host_id,
+                        super::testing::RequestWorkerPoint::Preparation,
+                    );
+                }
+                let request = AuthorizePutObjectRequest {
                     object: ObjectRequest::new(
                         bucket.clone(),
                         key.clone(),
                         requester,
                         expected_bucket_owner(req),
                     )
-                    .with_cors_capture(cors_capture)
                     .with_conditional_execution(put.contract.conditional_execution()),
                     acl,
                     policy_context,
@@ -595,43 +660,69 @@ impl PutRoute<'_> {
                         .map(|state| checksums.lock_declaration(state)),
                     tags: inline_tags.as_ref().map(xml::TagSet::as_aws_tag_set),
                     encryption,
-                },
-            )
-            .map_err(|error| match error {
-                ServerError::WriteObjectLockRequiresChecksum => {
-                    ChecksumRejection::object_lock(put.contract.authority(Stage::Validation))
-                }
-                ServerError::WriteObjectLockHeader(error) => PutRejection::reject(
-                    put.contract.authority(Stage::Validation),
-                    E::ObjectLock(error),
-                    object_lock::argument_value(req, error),
-                ),
-                ServerError::AccessControlListNotSupported => PutRejection::reject(
-                    put.contract.authority(Stage::Execution),
-                    E::AclNotSupported,
-                    None,
-                ),
-                ServerError::WriteObjectLockNotConfigured => put.reject(E::LockNotConfigured),
-                ServerError::WriteEncryptionUnavailable(provider) => {
-                    put.encryption_failure(EncryptionOutcome::Provider(provider, Arc::new(error)))
-                }
-                ServerError::SseCBlockedAccessDenied { .. } => {
-                    put.encryption_failure(EncryptionOutcome::Blocked(Arc::new(error)))
-                }
-                error => put.contract.authority(Stage::Execution).failure(error),
-            })?;
-        Ok((
-            PreparedWrite {
-                key,
-                condition: condition.clone(),
-                checksums,
-                sse_customer: selected_encryption.into_customer(),
-                metadata,
-                system_metadata,
-                authorized,
-            },
-            cleanup,
-        ))
+                };
+                cors_mode
+                    .run_scoped(
+                        || {
+                            frontend
+                                .coordinator
+                                .prepare_put_object_write_with_cors_on_admitted_route(
+                                    admission, &request,
+                                )
+                        },
+                        || {
+                            frontend
+                                .coordinator
+                                .prepare_put_object_write_with_storage_admission(
+                                    admission, &request,
+                                )
+                        },
+                    )
+                    .map_err(|error| match error {
+                        ServerError::WriteObjectLockRequiresChecksum => {
+                            ChecksumRejection::object_lock(
+                                put.contract.authority(Stage::Validation),
+                            )
+                        }
+                        ServerError::WriteObjectLockHeader(error) => PutRejection::reject(
+                            put.contract.authority(Stage::Validation),
+                            E::ObjectLock(error),
+                            object_lock::argument_value(req, error),
+                        ),
+                        ServerError::AccessControlListNotSupported => PutRejection::reject(
+                            put.contract.authority(Stage::Execution),
+                            E::AclNotSupported,
+                            None,
+                        ),
+                        ServerError::WriteObjectLockNotConfigured => {
+                            put.reject(E::LockNotConfigured)
+                        }
+                        ServerError::WriteEncryptionUnavailable(provider) => put
+                            .encryption_failure(EncryptionOutcome::Provider(
+                                provider,
+                                Arc::new(error),
+                            )),
+                        ServerError::SseCBlockedAccessDenied { .. } => {
+                            put.encryption_failure(EncryptionOutcome::Blocked(Arc::new(error)))
+                        }
+                        error => put.contract.authority(Stage::Execution).failure(error),
+                    })
+                    .and_then(|authorized| {
+                        Ok((
+                            PreparedWrite {
+                                key,
+                                condition: condition.clone(),
+                                checksums,
+                                sse_customer: selected_encryption.into_customer(),
+                                metadata,
+                                system_metadata,
+                                authorized,
+                            },
+                            cleanup,
+                        ))
+                    })
+            })
+            .into_parts()
     }
 }
 

@@ -276,13 +276,29 @@ fn scoped_zero_read_budget_is_not_an_eof_proof_or_successful_get() {
     assert_eq!(observation.channel, "OrdinaryXml");
 }
 
-async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_owner: bool) {
-    const HOST: &str = "contract-buffered-cors-recreation";
+#[derive(Clone, Copy, Debug)]
+enum BufferedCorsRequest {
+    MissingGet,
+    FullGet,
+    RangeGet,
+    PartGet,
+    Put,
+}
+
+async fn assert_buffered_cors_survives_bucket_recreation(
+    operation: BufferedCorsRequest,
+    wrong_owner: bool,
+) {
     const BUCKET: &str = "contract-bucket";
+    let host = format!("contract-buffered-cors-recreation-{operation:?}-{wrong_owner}");
+    let method = if matches!(operation, BufferedCorsRequest::Put) { "PUT" } else { "GET" };
     let tmp = test_util::tempdir();
     let mut frontend = setup_frontend(tmp.path());
-    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host.as_str());
     create_test_bucket(&frontend, BUCKET);
+    if matches!(operation, BufferedCorsRequest::FullGet | BufferedCorsRequest::RangeGet | BufferedCorsRequest::PartGet) {
+        put_test_object(&frontend, BUCKET, "read-object", b"");
+    }
     let original_config = format!(
         "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>{method}</AllowedMethod></CORSRule></CORSConfiguration>"
     );
@@ -291,14 +307,14 @@ async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_own
         config: &original_config,
     }).unwrap();
 
-    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let observer = crate::http::contracts::testing::observe_host(&host, |_| {});
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let (finished_tx, _finished_rx) = tokio::sync::oneshot::channel();
     observer.pause_next_cors_lookup(entered_tx, release_rx, finished_tx);
 
     let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
-    let signed_headers = if wrong_owner {
+    let mut signed_headers = if wrong_owner {
         vec![
             ("origin", "https://example.com"),
             ("x-amz-expected-bucket-owner", "999999999999"),
@@ -306,10 +322,19 @@ async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_own
     } else {
         vec![("origin", "https://example.com")]
     };
+    if matches!(operation, BufferedCorsRequest::RangeGet) {
+        signed_headers.push(("range", "bytes=-1"));
+    }
     let worker = if method == "GET" {
+        let path = match operation {
+            BufferedCorsRequest::MissingGet => "/contract-bucket/absent",
+            BufferedCorsRequest::FullGet | BufferedCorsRequest::RangeGet => "/contract-bucket/read-object",
+            BufferedCorsRequest::PartGet => "/contract-bucket/read-object?partNumber=1",
+            BufferedCorsRequest::Put => unreachable!(),
+        };
         let signed = sign_headers(
             "GET",
-            "/contract-bucket/absent",
+            path,
             &addr,
             b"",
             &signed_headers,
@@ -319,8 +344,13 @@ async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_own
         } else {
             ""
         };
+        let range_header = if matches!(operation, BufferedCorsRequest::RangeGet) {
+            "Range: bytes=-1\r\n"
+        } else {
+            ""
+        };
         let request = format!(
-            "GET /contract-bucket/absent HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\n{owner_header}Connection: close\r\n\r\n",
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\n{owner_header}{range_header}Connection: close\r\n\r\n",
             signed.authorization, signed.amz_date, signed.amz_content_sha256
         );
         std::thread::spawn(move || {
@@ -370,10 +400,20 @@ async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_own
         })
     };
     entered_rx.await.expect("buffered CORS enrichment");
-    if method == "PUT" && !wrong_owner {
+    if matches!(operation, BufferedCorsRequest::Put) && !wrong_owner {
         frontend.coordinator.delete_object(&crate::coordinator::DeleteObjectRequest {
             object: crate::coordinator::ObjectVersionRequest::from_object(
                 object_request(BUCKET, "new-object"),
+                None,
+            ),
+            bypass_governance: false,
+            cond: &server_core::conditional::DeleteCondition::None,
+        }).unwrap();
+    }
+    if matches!(operation, BufferedCorsRequest::FullGet | BufferedCorsRequest::RangeGet | BufferedCorsRequest::PartGet) {
+        frontend.coordinator.delete_object(&crate::coordinator::DeleteObjectRequest {
+            object: crate::coordinator::ObjectVersionRequest::from_object(
+                object_request(BUCKET, "read-object"),
                 None,
             ),
             bypass_governance: false,
@@ -394,10 +434,12 @@ async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_own
         status,
         if wrong_owner {
             403
-        } else if method == "GET" {
-            404
         } else {
-            200
+            match operation {
+                BufferedCorsRequest::MissingGet => 404,
+                BufferedCorsRequest::FullGet | BufferedCorsRequest::Put => 200,
+                BufferedCorsRequest::RangeGet | BufferedCorsRequest::PartGet => 200,
+            }
         }
     );
     assert_eq!(cors.as_deref(), Some("https://example.com"));
@@ -407,23 +449,38 @@ async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_own
 
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_get_keeps_original_cors_after_bucket_recreation() {
-    assert_buffered_cors_survives_bucket_recreation("GET", false).await;
+    assert_buffered_cors_survives_bucket_recreation(BufferedCorsRequest::MissingGet, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_put_keeps_original_cors_after_bucket_recreation() {
-    assert_buffered_cors_survives_bucket_recreation("PUT", false).await;
+    assert_buffered_cors_survives_bucket_recreation(BufferedCorsRequest::Put, false).await;
 }
 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_get_owner_rejection_keeps_original_cors_after_recreation() {
-    assert_buffered_cors_survives_bucket_recreation("GET", true).await;
+    assert_buffered_cors_survives_bucket_recreation(BufferedCorsRequest::MissingGet, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_put_owner_rejection_keeps_original_cors_after_recreation() {
-    assert_buffered_cors_survives_bucket_recreation("PUT", true).await;
+    assert_buffered_cors_survives_bucket_recreation(BufferedCorsRequest::Put, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_full_get_keeps_snapshot_cors_after_recreation() {
+    assert_buffered_cors_survives_bucket_recreation(BufferedCorsRequest::FullGet, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_range_get_keeps_snapshot_cors_after_recreation() {
+    assert_buffered_cors_survives_bucket_recreation(BufferedCorsRequest::RangeGet, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_part_get_keeps_snapshot_cors_after_recreation() {
+    assert_buffered_cors_survives_bucket_recreation(BufferedCorsRequest::PartGet, false).await;
 }
 
 #[derive(Clone, Copy)]

@@ -58,19 +58,19 @@ use super::bucket_handles::{
 };
 use super::request_types::{
     authorization_policy_context_for_put_object_write_acl, AuthorizePutObjectRequest,
-    BeginStreamPartRequest, BucketAcl, BucketCorsCapture, BucketRequest,
-    BucketScopedAuthorizationRequest, BucketScopedRequest, BucketTagControlAction,
-    BucketTagControlRequest, CompleteMultipartUploadRequest, CopyObjectRequest, CreateBucketAcl,
-    CreateBucketRequest, CreateMultipartUploadRequest, DeleteEntry, DeleteObjectRequest,
-    DeleteObjectsRequest, ExpectedBucketOwnerRequest, GetObjectAttributesRequest, GetObjectRequest,
-    ListBucketsRequest, ListMultipartUploadsRequest, ListObjectVersionsRequest,
-    ListObjectsV2Request, ListPartsRequest, MultipartObjectRequest, ObjectRequest,
-    ObjectVersionRequest, PutBucketAbacRequest, PutBucketAclInput, PutBucketAclRequest,
-    PutBucketConfigRequest, PutBucketEncryptionRequest, PutBucketObjectLockConfigurationRequest,
-    PutBucketOwnershipControlsRequest, PutBucketPolicyRequest, PutBucketPublicAccessBlockRequest,
-    PutBucketTagControlRequest, PutBucketTagsForUntagResourceRequest, PutBucketTagsRequest,
-    PutBucketVersioningRequest, PutObjectAcl, PutObjectPolicyContext, PutObjectWriteAcl, Requester,
-    TaggingDirective, UntagBucketTagControlRequest, UploadPartCopyRequest,
+    BeginStreamPartRequest, BucketAcl, BucketRequest, BucketScopedAuthorizationRequest,
+    BucketScopedRequest, BucketTagControlAction, BucketTagControlRequest,
+    CompleteMultipartUploadRequest, CopyObjectRequest, CreateBucketAcl, CreateBucketRequest,
+    CreateMultipartUploadRequest, DeleteEntry, DeleteObjectRequest, DeleteObjectsRequest,
+    ExpectedBucketOwnerRequest, GetObjectAttributesRequest, GetObjectRequest, ListBucketsRequest,
+    ListMultipartUploadsRequest, ListObjectVersionsRequest, ListObjectsV2Request, ListPartsRequest,
+    MultipartObjectRequest, ObjectRequest, ObjectVersionRequest, PutBucketAbacRequest,
+    PutBucketAclInput, PutBucketAclRequest, PutBucketConfigRequest, PutBucketEncryptionRequest,
+    PutBucketObjectLockConfigurationRequest, PutBucketOwnershipControlsRequest,
+    PutBucketPolicyRequest, PutBucketPublicAccessBlockRequest, PutBucketTagControlRequest,
+    PutBucketTagsForUntagResourceRequest, PutBucketTagsRequest, PutBucketVersioningRequest,
+    PutObjectAcl, PutObjectPolicyContext, PutObjectWriteAcl, Requester, TaggingDirective,
+    UntagBucketTagControlRequest, UploadPartCopyRequest,
 };
 use super::response_types::{BucketSummary, GetBucketAclResult, ModernBucketSummary};
 use super::Coordinator;
@@ -80,6 +80,7 @@ use super::{
     maybe_run_bucket_policy_fast_path_hook, maybe_run_bucket_policy_storage_load_hook,
     should_probe_multipart_complete_auth_lookup,
 };
+use super::{BucketCorsResult, BucketCorsSource};
 use crate::error::ServerError;
 use crate::sse::SseCustomerRequest;
 
@@ -182,7 +183,6 @@ struct AuthorizedObjectReadSnapshotRequest<'a> {
     missing_discovery: MissingObjectDiscovery,
     modern_action: ModernReadAction,
     snapshot_mode: ObjectReadSnapshotMode,
-    cors_capture: Option<&'a BucketCorsCapture>,
 }
 
 struct ObjectReadSnapshotRoute<'a> {
@@ -442,7 +442,6 @@ impl Coordinator {
             req.bucket,
             req.expected_bucket_owner,
             ReadBucketView::AuthorizationOnly,
-            None,
         )?;
         let route = ObjectReadSnapshotRoute {
             route: admission
@@ -1807,14 +1806,12 @@ impl Coordinator {
         bucket: &BucketName,
         expected_bucket_owner: Option<&str>,
         view: ReadBucketView,
-        cors_capture: Option<&BucketCorsCapture>,
     ) -> Result<LoadedBucketHandle, ReadBucketFailure> {
         self.require_storage_route_admission(admission)?;
-        let result = self.load_bucket_handle_for_modern_object_read_with_snapshot_loader(
+        self.load_bucket_handle_for_modern_object_read_with_snapshot_loader(
             bucket,
             expected_bucket_owner,
             view,
-            cors_capture,
             |request| {
                 admission
                     .active_bucket_route(bucket)
@@ -1822,16 +1819,88 @@ impl Coordinator {
                     .load_bucket_snapshot(request)
                     .map_err(ReadBucketFailure::from_snapshot)
             },
-        );
-        if result
-            .as_ref()
-            .is_err_and(ReadBucketFailure::is_missing_bucket)
-        {
-            if let Some(capture) = cors_capture {
-                capture.mark_missing_bucket();
-            }
+        )
+    }
+
+    fn load_bucket_handle_for_modern_object_read_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected_bucket_owner: Option<&str>,
+        view: ReadBucketView,
+    ) -> BucketCorsResult<LoadedBucketHandle, ReadBucketFailure> {
+        if let Err(error) = self.require_storage_route_admission(admission) {
+            return BucketCorsResult::new(
+                Err(error.into()),
+                BucketCorsSource::before_acquisition(),
+            );
         }
-        result
+        let request = BucketHandleRequest::new()
+            .requiring_policy_view()
+            .requiring_bucket_tags_if_abac_enabled()
+            .requiring_cors_view();
+        let request = match view {
+            ReadBucketView::CurrentObject => request.requiring_lifecycle_view(),
+            ReadBucketView::AuthorizationOnly => request,
+        };
+        let route = match admission.active_bucket_route(bucket) {
+            Ok(route) => route,
+            Err(error) => {
+                return BucketCorsResult::new(
+                    Err(ReadBucketFailure::from(super::map_store_failure(error))),
+                    BucketCorsSource::before_acquisition(),
+                );
+            }
+        };
+        let snapshot = match route.load_bucket_snapshot(request.resolve_to_storage_request()) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let error = ReadBucketFailure::from_snapshot(error);
+                let source = if error.is_missing_bucket() {
+                    BucketCorsSource::missing_bucket()
+                } else {
+                    BucketCorsSource::before_acquisition()
+                };
+                self.remove_bucket_fast_path(bucket);
+                return BucketCorsResult::new(Err(error), source);
+            }
+        };
+        let source = match BucketCorsSource::from_snapshot(&snapshot) {
+            Ok(source) => source,
+            Err(error) => {
+                return BucketCorsResult::new(
+                    Err(error.into()),
+                    BucketCorsSource::evidence_unavailable(),
+                );
+            }
+        };
+        let bucket_is_boe =
+            Self::is_bucket_owner_enforced(snapshot.bucket.ownership_controls.as_ref());
+        if bucket_is_boe {
+            if let Err(error) = self.upsert_bucket_fast_path((&snapshot).into()) {
+                return BucketCorsResult::new(Err(error.into()), source);
+            }
+        } else {
+            self.remove_bucket_fast_path(bucket);
+        }
+        let handle = match self
+            .bucket_handle_loader()
+            .load_bucket_handle_from_snapshot(snapshot, None, request)
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                return BucketCorsResult::new(Err(error.into()), source);
+            }
+        };
+        BucketCorsResult::new(
+            super::bucket_handles::OwnerMismatch::check(
+                &handle.bucket().owner_principal,
+                expected_bucket_owner,
+            )
+            .map(|()| handle)
+            .map_err(ReadBucketFailure::from),
+            source,
+        )
     }
 
     fn load_bucket_handle_for_modern_object_read_with_snapshot_loader(
@@ -1839,7 +1908,6 @@ impl Coordinator {
         bucket: &BucketName,
         expected_bucket_owner: Option<&str>,
         view: ReadBucketView,
-        cors_capture: Option<&BucketCorsCapture>,
         load_snapshot: impl FnOnce(
             storage::BucketSnapshotRequest,
         ) -> Result<storage::BucketSnapshot, ReadBucketFailure>,
@@ -1851,17 +1919,13 @@ impl Coordinator {
             ReadBucketView::CurrentObject => request.requiring_lifecycle_view(),
             ReadBucketView::AuthorizationOnly => request,
         };
-        let request = if cors_capture.is_some() {
-            request.requiring_cors_view()
-        } else {
-            request
-        };
 
         // The fast path carries lifecycle presence but not the configuration.
         // A configured bucket needs the original snapshot's lifecycle view.
-        if let Some(info) = self.get_bucket_fast_path_if_fresh(bucket).filter(|info| {
-            !request.cors_view() && (!request.lifecycle_view() || !info.bucket_lifecycle_present)
-        }) {
+        if let Some(info) = self
+            .get_bucket_fast_path_if_fresh(bucket)
+            .filter(|info| !request.lifecycle_view() || !info.bucket_lifecycle_present)
+        {
             if info.state != BucketState::Active {
                 return Err(ReadBucketFailure::missing(bucket));
             }
@@ -1937,9 +2001,6 @@ impl Coordinator {
         let handle = self
             .bucket_handle_loader()
             .load_bucket_handle_from_snapshot(snapshot, None, request)?;
-        if let Some(capture) = cors_capture {
-            capture.record_authorized_from_loaded_handle(&handle)?;
-        }
         super::bucket_handles::OwnerMismatch::check(
             &handle.bucket().owner_principal,
             expected_bucket_owner,
@@ -2003,39 +2064,15 @@ impl Coordinator {
     where
         R: BucketScopedRequest + ExpectedBucketOwnerRequest + ?Sized,
     {
-        self.with_bucket_write_handle_and_cors_on_admitted_route(
-            admission, req, request, None, action,
-        )
-    }
-
-    pub(super) fn with_bucket_write_handle_and_cors_on_admitted_route<R, T>(
-        &self,
-        admission: &storage::StorageClusterRouteAdmission,
-        req: &R,
-        request: BucketHandleRequest,
-        cors_capture: Option<&BucketCorsCapture>,
-        action: impl FnOnce(LoadedBucketHandle) -> Result<T, ServerError>,
-    ) -> Result<T, ServerError>
-    where
-        R: BucketScopedRequest + ExpectedBucketOwnerRequest + ?Sized,
-    {
         self.require_storage_route_admission(admission)?;
-        let request = if cors_capture.is_some() {
-            request.requiring_cors_view()
-        } else {
-            request
-        };
         let expected_bucket_owner = req.expected_bucket_owner();
-        let result = admission
+        admission
             .active_bucket_route(req.bucket_name_typed())
             .map_err(super::map_store_failure)?
             .with_bucket_write_snapshot(request.resolve_to_storage_request(), |snapshot| {
                 let bucket = self
                     .bucket_handle_loader()
                     .load_bucket_handle_from_snapshot(snapshot, None, request)?;
-                if let Some(capture) = cors_capture {
-                    capture.record_authorized_from_loaded_handle(&bucket)?;
-                }
                 super::bucket_handles::OwnerMismatch::check(
                     &bucket.bucket().owner_principal,
                     expected_bucket_owner,
@@ -2044,14 +2081,75 @@ impl Coordinator {
                 self.maybe_run_bucket_write_handle_loaded_hook(req.bucket_name_typed().as_str());
                 action(bucket)
             })
-            .map_err(BucketHandleLoader::map_bucket_snapshot_error)
-            .and_then(|outcome| outcome);
-        if matches!(result, Err(ServerError::BucketNotFound { .. })) {
-            if let Some(capture) = cors_capture {
-                capture.mark_missing_bucket();
+            .map_err(BucketHandleLoader::map_bucket_snapshot_error)?
+    }
+
+    pub(super) fn with_bucket_write_handle_with_cors_on_admitted_route<R, T>(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &R,
+        request: BucketHandleRequest,
+        action: impl FnOnce(LoadedBucketHandle) -> Result<T, ServerError>,
+    ) -> BucketCorsResult<T, ServerError>
+    where
+        R: BucketScopedRequest + ExpectedBucketOwnerRequest + ?Sized,
+    {
+        if let Err(error) = self.require_storage_route_admission(admission) {
+            return BucketCorsResult::new(Err(error), BucketCorsSource::before_acquisition());
+        }
+        let route = match admission.active_bucket_route(req.bucket_name_typed()) {
+            Ok(route) => route,
+            Err(error) => {
+                return BucketCorsResult::new(
+                    Err(super::map_store_failure(error)),
+                    BucketCorsSource::before_acquisition(),
+                );
+            }
+        };
+        let expected_owner = req.expected_bucket_owner();
+        let request = request.requiring_cors_view();
+        match route.with_bucket_write_snapshot_and_release(
+            request.resolve_to_storage_request(),
+            |snapshot| {
+                let source = BucketCorsSource::from_snapshot(&snapshot)
+                    .map_err(|error| (error, BucketCorsSource::evidence_unavailable()))?;
+                let result = self
+                    .bucket_handle_loader()
+                    .load_bucket_handle_from_snapshot(snapshot, None, request)
+                    .map_err(ServerError::from)
+                    .and_then(|bucket| {
+                        super::bucket_handles::OwnerMismatch::check(
+                            &bucket.bucket().owner_principal,
+                            expected_owner,
+                        )
+                        .map_err(ServerError::from)?;
+                        #[cfg(test)]
+                        self.maybe_run_bucket_write_handle_loaded_hook(
+                            req.bucket_name_typed().as_str(),
+                        );
+                        action(bucket)
+                    });
+                match result {
+                    Ok(value) => Ok((value, source)),
+                    Err(error) => Err((error, source)),
+                }
+            },
+        ) {
+            Ok(completion) => BucketCorsResult::after_reservation_release(
+                completion.action,
+                completion.release,
+                BucketHandleLoader::map_bucket_snapshot_error,
+            ),
+            Err(error) => {
+                let error = BucketHandleLoader::map_bucket_snapshot_error(error);
+                let source = if matches!(error, ServerError::BucketNotFound { .. }) {
+                    BucketCorsSource::missing_bucket()
+                } else {
+                    BucketCorsSource::before_acquisition()
+                };
+                BucketCorsResult::new(Err(error), source)
             }
         }
-        result
     }
 
     #[cfg(test)]

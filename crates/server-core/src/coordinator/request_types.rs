@@ -532,115 +532,12 @@ pub struct BucketRequest<'a> {
     pub(super) expected_bucket_owner: Option<&'a str>,
 }
 
-/// CORS rules captured from the bucket handle selected by this request.
-/// An empty view records that the bucket had no CORS configuration.
-///
-/// ```compile_fail
-/// use server_core::coordinator::BucketCorsView;
-/// let _ = BucketCorsView { config_xml: Some("invented".into()) };
-/// ```
-#[derive(Debug)]
-pub struct BucketCorsView {
-    config_xml: Option<String>,
-}
-
-impl BucketCorsView {
-    pub fn config_xml(&self) -> Option<&str> {
-        self.config_xml.as_deref()
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BucketCorsCapture(std::sync::Arc<std::sync::Mutex<BucketCorsCaptureState>>);
-
-#[derive(Debug, Default)]
-enum BucketCorsCaptureState {
-    #[default]
-    BeforeAcquisition,
-    MissingBucket,
-    Precheck(std::sync::Arc<BucketCorsView>),
-    Authorized(std::sync::Arc<BucketCorsView>),
-}
-
-pub enum BucketCorsOutcome {
-    BeforeAcquisition,
-    MissingBucket,
-    FromHandle(std::sync::Arc<BucketCorsView>),
-}
-
-impl BucketCorsCapture {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn outcome(&self) -> BucketCorsOutcome {
-        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        match &*state {
-            BucketCorsCaptureState::BeforeAcquisition => BucketCorsOutcome::BeforeAcquisition,
-            BucketCorsCaptureState::MissingBucket => BucketCorsOutcome::MissingBucket,
-            BucketCorsCaptureState::Precheck(view) | BucketCorsCaptureState::Authorized(view) => {
-                BucketCorsOutcome::FromHandle(std::sync::Arc::clone(view))
-            }
-        }
-    }
-
-    pub(in crate::coordinator) fn mark_missing_bucket(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        // A write authorization that finds no bucket supersedes its earlier
-        // owner precheck. An acquired authorization view remains authoritative.
-        if matches!(
-            *state,
-            BucketCorsCaptureState::BeforeAcquisition | BucketCorsCaptureState::Precheck(_)
-        ) {
-            *state = BucketCorsCaptureState::MissingBucket;
-        }
-    }
-
-    pub(in crate::coordinator) fn record_precheck_from_loaded_handle(
-        &self,
-        bucket: &super::bucket_handles::LoadedBucketHandle,
-    ) -> Result<(), ServerError> {
-        let view = Self::view_from_loaded_handle(bucket)?;
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if matches!(*state, BucketCorsCaptureState::BeforeAcquisition) {
-            *state = BucketCorsCaptureState::Precheck(view);
-        }
-        Ok(())
-    }
-
-    pub(in crate::coordinator) fn record_authorized_from_loaded_handle(
-        &self,
-        bucket: &super::bucket_handles::LoadedBucketHandle,
-    ) -> Result<(), ServerError> {
-        let view = Self::view_from_loaded_handle(bucket)?;
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) =
-            BucketCorsCaptureState::Authorized(view);
-        Ok(())
-    }
-
-    fn view_from_loaded_handle(
-        bucket: &super::bucket_handles::LoadedBucketHandle,
-    ) -> Result<std::sync::Arc<BucketCorsView>, ServerError> {
-        let config_xml = match bucket.cors() {
-            super::bucket_handles::LoadedBucketValue::Loaded(xml) => Some(xml.clone()),
-            super::bucket_handles::LoadedBucketValue::Missing => None,
-            super::bucket_handles::LoadedBucketValue::NotRequested => {
-                return Err(ServerError::InternalError {
-                    reason: "request bucket handle lacks required CORS view".into(),
-                });
-            }
-        };
-        Ok(std::sync::Arc::new(BucketCorsView { config_xml }))
-    }
-}
-
 /// Request for an object-scoped operation.
 #[derive(Debug)]
 pub struct ObjectRequest<'a> {
     pub bucket: BucketRequest<'a>,
     pub key: ObjectKey,
     pub(super) conditional_execution: Option<crate::conditional::ConditionalExecution>,
-    pub(super) cors_capture: Option<BucketCorsCapture>,
 }
 
 /// Request for a bucket-scoped string configuration operation.
@@ -1073,7 +970,6 @@ impl<'a> ObjectRequest<'a> {
             bucket: BucketRequest::new(bucket, requester, expected_bucket_owner),
             key,
             conditional_execution: None,
-            cors_capture: None,
         }
     }
 
@@ -1082,17 +978,7 @@ impl<'a> ObjectRequest<'a> {
             bucket,
             key,
             conditional_execution: None,
-            cors_capture: None,
         }
-    }
-
-    pub fn with_cors_capture(mut self, capture: Option<BucketCorsCapture>) -> Self {
-        self.cors_capture = capture;
-        self
-    }
-
-    pub fn cors_capture(&self) -> Option<&BucketCorsCapture> {
-        self.cors_capture.as_ref()
     }
 
     /// Associate condition evaluation with its originating execution. A fresh

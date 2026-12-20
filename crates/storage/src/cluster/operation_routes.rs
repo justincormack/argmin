@@ -1,6 +1,14 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+/// The callback result and reservation release result for a bucket write
+/// snapshot. Keeping both preserves the callback's failure and any evidence
+/// it returned, even when reservation cleanup also fails.
+pub struct BucketWriteSnapshotCompletion<T, E, F> {
+    pub action: Result<T, E>,
+    pub release: Result<(), F>,
+}
+
 /// Request-scoped, subject-bound authority for removing one abandoned stream
 /// upload, including a prompt attempt after the active route deadline elapses.
 ///
@@ -3215,6 +3223,34 @@ impl ActiveBucketRoute<'_> {
                 request,
                 action,
             )
+            .map_err(crate::BucketSnapshotLoadFailure::from)
+    }
+
+    /// Preserve the action outcome and reservation release outcome separately.
+    /// A caller that carries evidence from the snapshot can retain it when
+    /// release fails, while still giving an action error precedence.
+    pub fn with_bucket_write_snapshot_and_release<T, E>(
+        &self,
+        request: BucketSnapshotRequest,
+        action: impl FnOnce(BucketSnapshot) -> Result<T, E>,
+    ) -> Result<
+        BucketWriteSnapshotCompletion<T, E, crate::BucketSnapshotLoadFailure>,
+        crate::BucketSnapshotLoadFailure,
+    > {
+        self.admission
+            .cluster
+            .with_bucket_write_snapshot_and_release_with_route_validation(
+                self.mutation_effect_route(),
+                || self.admission.require_valid_now_raw(),
+                request,
+                action,
+            )
+            .map(|completion| BucketWriteSnapshotCompletion {
+                action: completion.action,
+                release: completion
+                    .release
+                    .map_err(crate::BucketSnapshotLoadFailure::from),
+            })
             .map_err(crate::BucketSnapshotLoadFailure::from)
     }
 

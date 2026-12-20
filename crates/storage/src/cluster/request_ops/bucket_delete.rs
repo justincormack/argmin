@@ -591,7 +591,24 @@ impl super::StorageCluster {
         request: BucketSnapshotRequest,
         action: impl FnOnce(BucketSnapshot) -> Result<T, E>,
     ) -> Result<Result<T, E>, BucketSnapshotLoadError> {
-        self.with_bucket_write_reservation_snapshot_with_route_validation(
+        let completion = self
+            .with_bucket_write_snapshot_and_release_with_route_validation(
+                route,
+                require_valid_route,
+                request,
+                action,
+            )?;
+        Self::finish_bucket_write_snapshot_operation(Ok(completion.action), completion.release)
+    }
+
+    pub(super) fn with_bucket_write_snapshot_and_release_with_route_validation<T, E>(
+        &self,
+        route: super::BucketMetadataMutationEffectRoute<'_>,
+        require_valid_route: impl FnMut() -> Result<(), StoreError>,
+        request: BucketSnapshotRequest,
+        action: impl FnOnce(BucketSnapshot) -> Result<T, E>,
+    ) -> Result<super::BucketWriteSnapshotCompletion<T, E, BucketSnapshotLoadError>, BucketSnapshotLoadError> {
+        self.with_bucket_write_reservation_snapshot_and_release_with_route_validation(
             route,
             require_valid_route,
             request,
@@ -724,13 +741,13 @@ impl super::StorageCluster {
         }
     }
 
-    fn with_bucket_write_reservation_snapshot_with_route_validation<T, E>(
+    fn with_bucket_write_reservation_snapshot_and_release_with_route_validation<T, E>(
         &self,
         route: super::BucketMetadataMutationEffectRoute<'_>,
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
         request: BucketSnapshotRequest,
         action: impl FnOnce(BucketSnapshot) -> Result<Result<T, E>, BucketSnapshotLoadError>,
-    ) -> Result<Result<T, E>, BucketSnapshotLoadError> {
+    ) -> Result<super::BucketWriteSnapshotCompletion<T, E, BucketSnapshotLoadError>, BucketSnapshotLoadError> {
         let super::BucketMetadataMutationEffectRoute {
             pg_id: bucket_pg_id,
             bucket,
@@ -770,7 +787,10 @@ impl super::StorageCluster {
                 action(snapshot)
             })();
             let release_result = self.release_durable_bucket_write_reservation(reservation);
-            return Self::finish_bucket_write_snapshot_operation(result, release_result);
+            return result.map(|action| super::BucketWriteSnapshotCompletion {
+                action,
+                release: release_result,
+            });
         }
     }
 

@@ -40,6 +40,7 @@ pub use self::authz::{
 use self::authz_results::*;
 use self::authz_types::ActiveWriteEncryption;
 pub use self::authz_types::AuthorizedPutObjectWrite;
+pub use self::cors_result::{BucketCorsResult, BucketCorsSelection, BucketCorsSource};
 pub use self::infra::BackgroundWorkerMode;
 #[cfg(test)]
 use self::payload::encode_parity_scratch_len;
@@ -727,6 +728,7 @@ mod bucket_tests;
 mod copy;
 #[cfg(test)]
 mod core_tests;
+mod cors_result;
 mod delete;
 mod infra;
 mod lifecycle;
