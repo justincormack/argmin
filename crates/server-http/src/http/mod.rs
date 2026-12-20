@@ -1719,6 +1719,18 @@ impl HttpFrontend {
             Ok(Some(xml)) => xml,
             _ => return crate::cors::ActualCorsHeaders::default(),
         };
+        self.actual_cors_headers_from_config(Some(&cors_config_xml), origin, method)
+    }
+
+    pub(crate) fn actual_cors_headers_from_config(
+        &self,
+        cors_config_xml: Option<&str>,
+        origin: &str,
+        method: &str,
+    ) -> crate::cors::ActualCorsHeaders {
+        let Some(cors_config_xml) = cors_config_xml else {
+            return crate::cors::ActualCorsHeaders::default();
+        };
         let config = match crate::http::xml::parse_cors_config_xml(cors_config_xml.as_bytes()) {
             Ok(c) => c,
             Err(_) => return crate::cors::ActualCorsHeaders::default(),

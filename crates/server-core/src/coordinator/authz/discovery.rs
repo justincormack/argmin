@@ -40,6 +40,14 @@ pub(super) enum ReadBucketFailure {
 }
 
 impl ReadBucketFailure {
+    pub(super) fn is_missing_bucket(&self) -> bool {
+        matches!(
+            self,
+            Self::Rejected(GetBucketRejection::Missing { .. })
+                | Self::Shared(ServerError::BucketNotFound { .. })
+        )
+    }
+
     pub(super) fn missing(bucket: &BucketName) -> Self {
         Self::Rejected(GetBucketRejection::Missing {
             name: bucket.to_string(),
@@ -505,12 +513,14 @@ impl Coordinator {
         admission: &StorageClusterRouteAdmission,
         bucket: &BucketName,
         expected: Option<&str>,
+        cors_capture: Option<&BucketCorsCapture>,
     ) -> Result<(), GetDisclosureFailure> {
         self.load_bucket_handle_for_modern_object_read_on_admitted_route(
             admission,
             bucket,
             expected,
             ReadBucketView::AuthorizationOnly,
+            cors_capture,
         )?;
         Ok(())
     }
@@ -528,6 +538,7 @@ impl Coordinator {
             req.bucket_name_typed(),
             req.expected_bucket_owner(),
             ReadBucketView::AuthorizationOnly,
+            req.cors_capture(),
         )?;
         let policy = self.cached_bucket_policy_for_loaded_handle(&bucket)?;
         let tags = Self::loaded_bucket_tags_for_policy(&bucket)?;
@@ -558,6 +569,7 @@ impl Coordinator {
             req.bucket,
             req.expected_bucket_owner,
             view,
+            req.cors_capture,
         )?;
         let route = ObjectReadSnapshotRoute {
             route: admission

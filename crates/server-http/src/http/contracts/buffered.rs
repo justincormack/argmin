@@ -79,6 +79,7 @@ struct SelectedGet<'a> {
     routed: &'a BufferedObject<'a>,
     contract: Arc<Contract>,
     read: ParsedRead,
+    cors_capture: Option<crate::coordinator::BucketCorsCapture>,
 }
 
 impl<'a> Selected<'a> {
@@ -95,6 +96,9 @@ impl<'a> Selected<'a> {
                     routed,
                     contract: Contract::object(request, Profile::Get { conditional }, predicate),
                     read,
+                    cors_capture: req
+                        .header("origin")
+                        .map(|_| crate::coordinator::BucketCorsCapture::new()),
                 })
             }
         }
@@ -104,6 +108,13 @@ impl<'a> Selected<'a> {
         match self {
             Self::Put(selected) => selected.contract(),
             Self::Get(get) => &get.contract,
+        }
+    }
+
+    fn cors_capture(&self) -> Option<&crate::coordinator::BucketCorsCapture> {
+        match self {
+            Self::Put(put) => put.cors_capture.as_ref(),
+            Self::Get(get) => get.cors_capture.as_ref(),
         }
     }
 
@@ -136,6 +147,7 @@ impl SelectedGet<'_> {
             routed,
             contract,
             read,
+            cors_capture,
         } = self;
         let req = routed.parts().0.request();
         let requester = match frontend.admit_requester(auth, req) {
@@ -151,8 +163,14 @@ impl SelectedGet<'_> {
         let input = match read.validate(req, auth.mode) {
             Ok(input) => input,
             Err(error) => {
-                return match error.check_disclosure(frontend, requester, admission, routed, headers)
-                {
+                return match error.check_disclosure(
+                    frontend,
+                    requester,
+                    admission,
+                    routed,
+                    headers,
+                    cors_capture.as_ref(),
+                ) {
                     Ok(()) => {
                         mapped::get_validation_failed(GetValidationFailure { contract, error })
                     }
@@ -180,6 +198,7 @@ impl SelectedGet<'_> {
             contract,
             requester,
             input,
+            cors_capture,
         }
         .execute(frontend, admission)
     }
@@ -203,6 +222,7 @@ impl GetValidationError {
         admission: &storage::StorageClusterRouteAdmission,
         routed: &BufferedObject<'_>,
         headers: GetConditionHeaders,
+        cors_capture: Option<&crate::coordinator::BucketCorsCapture>,
     ) -> Result<(), GetDisclosureFailure> {
         let (request, bucket, key) = routed.parts();
         let req = request.request();
@@ -214,7 +234,8 @@ impl GetValidationError {
                     .coordinator
                     .authorize_invalid_get_version_on_admitted_route(
                         admission,
-                        &object_request(bucket, key, requester, expected)?,
+                        &object_request(bucket, key, requester, expected)?
+                            .with_cors_capture(cors_capture.cloned()),
                         headers,
                     );
             }
@@ -222,7 +243,7 @@ impl GetValidationError {
         };
         frontend
             .coordinator
-            .check_get_rejection_bucket_on_admitted_route(admission, bucket, expected)
+            .check_get_rejection_bucket_on_admitted_route(admission, bucket, expected, cors_capture)
     }
 }
 
@@ -279,6 +300,7 @@ pub(in crate::http) fn handle(
     let (request, bucket, _) = routed.parts();
     let req = request.request();
     let selected = Selected::new(&routed);
+    let cors_capture = selected.cors_capture().cloned();
     let contract = selected.contract();
     if let Some(receipt) = request.receipt() {
         receipt.selected(contract);
@@ -327,12 +349,18 @@ pub(in crate::http) fn handle(
         Ok(()) => selected.dispatch(frontend, &auth, &admission),
     };
     if let Some(origin) = req.header("origin") {
-        response.add_cors(frontend.actual_cors_headers(
-            &admission,
-            bucket,
-            origin,
-            req.method.as_str(),
-        ));
+        #[cfg(test)]
+        testing::before_cors_lookup(&frontend.host_id);
+        let outcome = cors_capture.as_ref().map(|capture| capture.outcome());
+        let cors = match outcome {
+            Some(crate::coordinator::BucketCorsOutcome::FromHandle(view)) => frontend
+                .actual_cors_headers_from_config(view.config_xml(), origin, req.method.as_str()),
+            Some(crate::coordinator::BucketCorsOutcome::MissingBucket) => Default::default(),
+            Some(crate::coordinator::BucketCorsOutcome::BeforeAcquisition) | None => {
+                frontend.actual_cors_headers(&admission, bucket, origin, req.method.as_str())
+            }
+        };
+        response.add_cors(cors);
     }
     response
 }
@@ -407,6 +435,7 @@ struct ValidatedGet<'a> {
     contract: Arc<Contract>,
     requester: crate::coordinator::Requester,
     input: GetInput,
+    cors_capture: Option<crate::coordinator::BucketCorsCapture>,
 }
 
 impl ValidatedGet<'_> {
@@ -420,6 +449,7 @@ impl ValidatedGet<'_> {
             contract,
             requester,
             input,
+            cors_capture,
         } = self;
         let (request, bucket, key) = routed.parts();
         let req = request.request();
@@ -444,6 +474,7 @@ impl ValidatedGet<'_> {
         };
         object.object = object
             .object
+            .with_cors_capture(cors_capture)
             .with_conditional_execution(contract.conditional_execution());
         let cond = &condition;
         let sse_customer = sse_customer.as_ref();

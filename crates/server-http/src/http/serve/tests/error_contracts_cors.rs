@@ -47,6 +47,45 @@ fn contract_expected_octets(text: &str) -> String {
         .join(" ")
 }
 
+fn cors_bucket_request(bucket: &str, principal: &str) -> crate::coordinator::BucketRequest<'static> {
+    crate::coordinator::BucketRequest::new(
+        storage::BucketName::try_from(bucket.to_owned()).unwrap(),
+        server_core::coordinator::test_helpers::requester(principal),
+        None,
+    )
+}
+
+fn recreate_contract_bucket(frontend: &HttpFrontend, bucket: &str, principal: &str, cors_config: &str) {
+    frontend
+        .coordinator
+        .delete_bucket(&cors_bucket_request(bucket, principal))
+        .unwrap();
+    // Local bucket deletion converges asynchronously.
+    let mut recreated = false;
+    for _ in 0..100 {
+        let result = frontend
+            .coordinator
+            .create_bucket(&crate::coordinator::CreateBucketRequest {
+                name: storage::BucketName::try_from(bucket.to_owned()).unwrap(),
+                requester: server_core::coordinator::test_helpers::requester(principal),
+                namespace: s3_types::BucketNamespace::Global,
+                acl: crate::coordinator::CreateBucketAcl::DefaultPrivate,
+                ownership: crate::coordinator::BucketObjectOwnership::ObjectWriter,
+                object_lock_enabled: false,
+            });
+        if result.is_ok() {
+            recreated = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(recreated, "replacement bucket could not be created");
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: cors_bucket_request(bucket, principal),
+        config: cors_config,
+    }).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_active_admission_signature_failure_keeps_cors_and_complete_diagnostics() {
     const HOST_ID: &str = "contract-cors-signature";
@@ -173,7 +212,7 @@ async fn scoped_first_record_corruption_keeps_admitted_cors_but_not_object_heade
             request_id = request_id
         )
     );
-    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 1);
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
     assert_eq!(
         after.payload_read_decrypted_bytes_total - before.payload_read_decrypted_bytes_total,
         0
@@ -235,4 +274,344 @@ fn scoped_zero_read_budget_is_not_an_eof_proof_or_successful_get() {
     assert_eq!(observation.stage, "OutgoingPreflight");
     assert_eq!(observation.identity, "Xml(Internal)");
     assert_eq!(observation.channel, "OrdinaryXml");
+}
+
+async fn assert_buffered_cors_survives_bucket_recreation(method: &str, wrong_owner: bool) {
+    const HOST: &str = "contract-buffered-cors-recreation";
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, BUCKET);
+    let original_config = format!(
+        "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>{method}</AllowedMethod></CORSRule></CORSConfiguration>"
+    );
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: &original_config,
+    }).unwrap();
+
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (finished_tx, _finished_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_lookup(entered_tx, release_rx, finished_tx);
+
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let signed_headers = if wrong_owner {
+        vec![
+            ("origin", "https://example.com"),
+            ("x-amz-expected-bucket-owner", "999999999999"),
+        ]
+    } else {
+        vec![("origin", "https://example.com")]
+    };
+    let worker = if method == "GET" {
+        let signed = sign_headers(
+            "GET",
+            "/contract-bucket/absent",
+            &addr,
+            b"",
+            &signed_headers,
+        );
+        let owner_header = if wrong_owner {
+            "x-amz-expected-bucket-owner: 999999999999\r\n"
+        } else {
+            ""
+        };
+        let request = format!(
+            "GET /contract-bucket/absent HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\n{owner_header}Connection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256
+        );
+        std::thread::spawn(move || {
+            let raw = send_raw_http_request(&addr, &request, b"");
+            let response = ContractWireResponse::from_wire(&raw);
+            (
+                response.status,
+                response.headers.get("access-control-allow-origin").cloned(),
+            )
+        })
+    } else {
+        let signed = sign_headers(
+            "PUT",
+            "/contract-bucket/new-object",
+            "localhost",
+            b"",
+            &signed_headers,
+        );
+        let worker_frontend = Arc::clone(&frontend);
+        std::thread::spawn(move || {
+            let mut headers = vec![
+                    ("host", "localhost"),
+                    ("authorization", &signed.authorization),
+                    ("x-amz-date", &signed.amz_date),
+                    ("x-amz-content-sha256", &signed.amz_content_sha256),
+                    ("origin", "https://example.com"),
+                    ("content-length", "0"),
+                ];
+            if wrong_owner {
+                headers.push(("x-amz-expected-bucket-owner", "999999999999"));
+            }
+            let request = make_s3req("PUT", "/contract-bucket/new-object", &headers);
+            let dispatched = worker_frontend.handle_s3_request(request);
+            let response = s3_response_to_hyper(
+                dispatched,
+                None,
+                8192,
+                crate::http::ResponseFailureDiagnostics::new(false, false),
+            );
+            (
+                response.status().as_u16(),
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .map(|value| value.to_str().unwrap().to_owned()),
+            )
+        })
+    };
+    entered_rx.await.expect("buffered CORS enrichment");
+    if method == "PUT" && !wrong_owner {
+        frontend.coordinator.delete_object(&crate::coordinator::DeleteObjectRequest {
+            object: crate::coordinator::ObjectVersionRequest::from_object(
+                object_request(BUCKET, "new-object"),
+                None,
+            ),
+            bypass_governance: false,
+            cond: &server_core::conditional::DeleteCondition::None,
+        }).unwrap();
+    }
+
+    recreate_contract_bucket(
+        &frontend,
+        BUCKET,
+        TEST_ACCESS_KEY,
+        "<CORSConfiguration><CORSRule><AllowedOrigin>https://replacement.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>",
+    );
+
+    release_tx.send(()).unwrap();
+    let (status, cors) = worker.join().unwrap();
+    assert_eq!(
+        status,
+        if wrong_owner {
+            403
+        } else if method == "GET" {
+            404
+        } else {
+            200
+        }
+    );
+    assert_eq!(cors.as_deref(), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_get_keeps_original_cors_after_bucket_recreation() {
+    assert_buffered_cors_survives_bucket_recreation("GET", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_put_keeps_original_cors_after_bucket_recreation() {
+    assert_buffered_cors_survives_bucket_recreation("PUT", false).await;
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_get_owner_rejection_keeps_original_cors_after_recreation() {
+    assert_buffered_cors_survives_bucket_recreation("GET", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_put_owner_rejection_keeps_original_cors_after_recreation() {
+    assert_buffered_cors_survives_bucket_recreation("PUT", true).await;
+}
+
+#[derive(Clone, Copy)]
+enum PrecheckBucketChange {
+    Recreate,
+    Delete,
+    DeleteThenValidationFailure,
+}
+
+async fn assert_buffered_put_cors_after_owner_precheck_bucket_change(change: PrecheckBucketChange) {
+    let host = match change {
+        PrecheckBucketChange::Recreate => "contract-put-cors-precheck-recreation",
+        PrecheckBucketChange::Delete => "contract-put-cors-precheck-deletion",
+        PrecheckBucketChange::DeleteThenValidationFailure => {
+            "contract-put-cors-precheck-validation"
+        }
+    };
+    const BUCKET: &str = "contract-bucket";
+    const OWNER: &str = "111122223333";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    let mut credentials = auth::CredentialStore::new();
+    credentials.add(OWNER.to_owned(), auth::SecretKey::new(TEST_SECRET_KEY.to_owned())).unwrap();
+    let mutable_frontend = Arc::get_mut(&mut frontend).unwrap();
+    mutable_frontend.host_id = Arc::from(host);
+    mutable_frontend.identity_provider = auth::IdentityProvider::in_memory(credentials).unwrap();
+    frontend.coordinator.create_bucket(&crate::coordinator::CreateBucketRequest {
+        name: storage::BucketName::try_from(BUCKET.to_owned()).unwrap(),
+        requester: server_core::coordinator::test_helpers::requester(OWNER),
+        namespace: s3_types::BucketNamespace::Global,
+        acl: crate::coordinator::CreateBucketAcl::DefaultPrivate,
+        ownership: crate::coordinator::BucketObjectOwnership::ObjectWriter,
+        object_lock_enabled: false,
+    }).unwrap();
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: cors_bucket_request(BUCKET, OWNER),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let observer = crate::http::contracts::testing::observe_host(host, |_| {});
+    observer.on_next_put_owner_precheck(move |frontend| {
+        if matches!(change, PrecheckBucketChange::Delete | PrecheckBucketChange::DeleteThenValidationFailure) {
+            frontend.coordinator.delete_bucket(&cors_bucket_request(BUCKET, OWNER)).unwrap();
+        } else {
+            recreate_contract_bucket(
+                frontend,
+                BUCKET,
+                OWNER,
+                "<CORSConfiguration><CORSRule><AllowedOrigin>https://replacement.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+            );
+        }
+    });
+    let mut signed_headers = vec![
+        ("origin", "https://example.com"),
+        ("x-amz-expected-bucket-owner", OWNER),
+    ];
+    if matches!(change, PrecheckBucketChange::DeleteThenValidationFailure) {
+        signed_headers.push(("content-md5", "not-base64"));
+    }
+    let signed = sign_headers(
+        "PUT",
+        "/contract-bucket/new-object",
+        "localhost",
+        b"",
+        &signed_headers,
+    );
+    let authorization = signed.authorization.replace(TEST_ACCESS_KEY, OWNER);
+    let mut headers = vec![
+        ("host", "localhost"),
+        ("authorization", authorization.as_str()),
+        ("x-amz-date", &signed.amz_date),
+        ("x-amz-content-sha256", &signed.amz_content_sha256),
+        ("origin", "https://example.com"),
+        ("x-amz-expected-bucket-owner", OWNER),
+        ("content-length", "0"),
+    ];
+    if matches!(change, PrecheckBucketChange::DeleteThenValidationFailure) {
+        headers.push(("content-md5", "not-base64"));
+    }
+    let request = make_s3req("PUT", "/contract-bucket/new-object", &headers);
+    let dispatched = frontend.handle_s3_request(request);
+    let response = s3_response_to_hyper(
+        dispatched,
+        None,
+        8192,
+        crate::http::ResponseFailureDiagnostics::new(false, false),
+    );
+    assert_eq!(response.status().as_u16(), match change {
+        PrecheckBucketChange::Recreate => 200,
+        PrecheckBucketChange::Delete => 404,
+        PrecheckBucketChange::DeleteThenValidationFailure => 400,
+    });
+    let expected_origin = if matches!(change, PrecheckBucketChange::DeleteThenValidationFailure) {
+        Some("https://example.com")
+    } else {
+        None
+    };
+    assert_eq!(response.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap()), expected_origin);
+    assert_eq!(response.headers().get("access-control-allow-credentials").map(|v| v.to_str().unwrap()), expected_origin.map(|_| "true"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+    if !matches!(change, PrecheckBucketChange::Recreate) {
+        return;
+    }
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let signed = sign_headers("GET", "/contract-bucket/new-object", &addr, b"", &[]);
+    let authorization = signed.authorization.replace(TEST_ACCESS_KEY, OWNER);
+    let request = format!(
+        "GET /contract-bucket/new-object HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {authorization}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nConnection: close\r\n\r\n",
+        signed.amz_date, signed.amz_content_sha256
+    );
+    let raw = send_raw_http_request(&addr, &request, b"");
+    assert_eq!(ContractWireResponse::from_wire(&raw).status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_put_uses_authorized_bucket_cors_after_owner_precheck_recreation() {
+    assert_buffered_put_cors_after_owner_precheck_bucket_change(PrecheckBucketChange::Recreate).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_put_omits_deleted_bucket_cors_after_owner_precheck() {
+    assert_buffered_put_cors_after_owner_precheck_bucket_change(PrecheckBucketChange::Delete).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_put_pre_authorization_rejection_keeps_precheck_cors() {
+    assert_buffered_put_cors_after_owner_precheck_bucket_change(PrecheckBucketChange::DeleteThenValidationFailure).await;
+}
+
+async fn assert_missing_bucket_cannot_adopt_new_cors(method: &str) {
+    const HOST: &str = "contract-missing-bucket-cors-recreation";
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (finished_tx, _finished_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_lookup(entered_tx, release_rx, finished_tx);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let worker = if method == "GET" {
+        let signed = sign_headers("GET", "/contract-bucket/key", &addr, b"", &[("origin", "https://example.com")]);
+        let request = format!(
+            "GET /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256
+        );
+        std::thread::spawn(move || {
+            let raw = send_raw_http_request(&addr, &request, b"");
+            let response = ContractWireResponse::from_wire(&raw);
+            (response.status, response.headers.get("access-control-allow-origin").cloned())
+        })
+    } else {
+        let signed = sign_headers("PUT", "/contract-bucket/key", "localhost", b"", &[("origin", "https://example.com")]);
+        let worker_frontend = Arc::clone(&frontend);
+        std::thread::spawn(move || {
+            let headers = [
+                ("host", "localhost"),
+                ("authorization", &signed.authorization),
+                ("x-amz-date", &signed.amz_date),
+                ("x-amz-content-sha256", &signed.amz_content_sha256),
+                ("origin", "https://example.com"),
+                ("content-length", "0"),
+            ];
+            let request = make_s3req("PUT", "/contract-bucket/key", &headers);
+            let dispatched = worker_frontend.handle_s3_request(request);
+            let response = s3_response_to_hyper(dispatched, None, 8192, crate::http::ResponseFailureDiagnostics::new(false, false));
+            (response.status().as_u16(), response.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_owned()))
+        })
+    };
+    entered_rx.await.expect("buffered CORS enrichment");
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    release_tx.send(()).unwrap();
+    let (status, cors) = worker.join().unwrap();
+    assert_eq!(status, 404);
+    assert!(cors.is_none(), "{method} returned CORS {cors:?} with {} late lookups", frontend.test_actual_cors_metadata_lookup_count());
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_get_missing_bucket_cannot_adopt_new_cors() {
+    assert_missing_bucket_cannot_adopt_new_cors("GET").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_put_missing_bucket_cannot_adopt_new_cors() {
+    assert_missing_bucket_cannot_adopt_new_cors("PUT").await;
 }

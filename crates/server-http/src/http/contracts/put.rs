@@ -115,6 +115,7 @@ impl StreamingPutRequest {
 pub struct BufferedPutRequest<'a> {
     selected: &'a BufferedPut<'a>,
     put: SelectedPut,
+    pub(super) cors_capture: Option<crate::coordinator::BucketCorsCapture>,
 }
 
 impl<'a> BufferedPutRequest<'a> {
@@ -124,6 +125,10 @@ impl<'a> BufferedPutRequest<'a> {
         Self {
             selected,
             put: SelectedPut::new(request, bucket, key, BodyMode::Buffered),
+            cors_capture: request
+                .request()
+                .header("origin")
+                .map(|_| crate::coordinator::BucketCorsCapture::new()),
         }
     }
 
@@ -494,13 +499,21 @@ impl PutRoute<'_> {
         retain_cleanup: impl FnOnce(&ObjectKey) -> Result<C, ServerError>,
     ) -> Result<(PreparedWrite, C), Failure> {
         use PutValidationError as E;
+        let cors_capture = match &self {
+            Self::Buffered(put) => put.cors_capture.clone(),
+            Self::Streaming { .. } => None,
+        };
         let (put, req, bucket, key) = self.parts();
         let headers = metadata::Headers::measure(&self)?;
         if let Some(owner) = expected_bucket_owner(req) {
             frontend
                 .coordinator
-                .check_put_bucket_owner(admission, bucket, owner)
+                .check_put_bucket_owner_with_cors(admission, bucket, owner, cors_capture.as_ref())
                 .map_err(|error| put.contract.authority(Stage::Execution).failure(error))?;
+            #[cfg(test)]
+            if matches!(self, Self::Buffered(_)) {
+                super::testing::after_put_owner_precheck(frontend);
+            }
         }
         let encryption_headers = encryption::PutHeaders::select(req)
             .map_err(|rejection| put.encryption_failure(EncryptionOutcome::Header(rejection)))?;
@@ -574,6 +587,7 @@ impl PutRoute<'_> {
                         requester,
                         expected_bucket_owner(req),
                     )
+                    .with_cors_capture(cors_capture)
                     .with_conditional_execution(put.contract.conditional_execution()),
                     acl,
                     policy_context,

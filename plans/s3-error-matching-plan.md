@@ -114,6 +114,20 @@ regressions, including competing failures and cleanup where applicable.
    failures across the migrated paths.
    - [ ] Investigate signed GETs with embedded tabs in checksum-mode values.
      AWS returned SignatureDoesNotMatch where Argmin reached validation.
+   - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
+     a privately constructed view of the bucket handle selected by the
+     operation. Deletion and recreation regressions cover success, missing
+     objects, missing buckets and expected-owner rejections. A successful PUT
+     owner precheck supplies CORS only until write authorization captures its
+     bucket; authorization replaces that view if the bucket incarnation changes.
+     If authorization finds the bucket deleted, it also supersedes the precheck
+     view. Validation failures before authorization retain the precheck view.
+     Confirmed missing buckets suppress later CORS lookups. Failures before
+     bucket acquisition still load CORS independently.
+   - [ ] Migrate the streaming CORS worker and other operation families to
+     request-owned bucket snapshots. The worker currently reopens the bucket
+     after dispatch. Cover deletion and recreation after streaming dispatch,
+     plus failures before a bucket snapshot is available.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection
    from the migrated paths. Require compile-fail coverage for forbidden
    constructions and wire evidence for each permitted response. Avoid a

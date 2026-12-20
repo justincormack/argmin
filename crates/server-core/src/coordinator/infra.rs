@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use storage::test_support::StorageMaintenanceSweeperTestSupport as _;
 
 use super::authz_types::{AuthorizedPutObjectWrite, ValidatedBucket};
+use super::bucket_handles::{BucketHandleRequest, OwnerMismatch};
 use super::payload::PayloadBufferPool;
 use super::read_core::ReadRuntime;
-use super::request_types::AuthorizePutObjectRequest;
+use super::request_types::{AuthorizePutObjectRequest, BucketCorsCapture};
 use super::response_types::{BucketSummary, ModernBucketSummary};
 use super::runtime::{
     acquire_pending_metadata_command_recovery_sweeper, acquire_shard_backfill_sweeper,
@@ -312,6 +313,31 @@ impl Coordinator {
         expected: &str,
     ) -> Result<(), ServerError> {
         self.checked_active_bucket_summary_for_admitted_route(admission, bucket, Some(expected))?;
+        Ok(())
+    }
+
+    pub fn check_put_bucket_owner_with_cors(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected: &str,
+        cors_capture: Option<&BucketCorsCapture>,
+    ) -> Result<(), ServerError> {
+        let Some(capture) = cors_capture else {
+            return self.check_put_bucket_owner(admission, bucket, expected);
+        };
+        let result = self.bucket_handle_loader().load_bucket_on_admitted_route(
+            admission,
+            bucket,
+            None,
+            BucketHandleRequest::new().requiring_cors_view(),
+        );
+        if matches!(result, Err(ServerError::BucketNotFound { .. })) {
+            capture.mark_missing_bucket();
+        }
+        let handle = result?;
+        capture.record_precheck_from_loaded_handle(&handle)?;
+        OwnerMismatch::check(&handle.bucket().owner_principal, Some(expected))?;
         Ok(())
     }
 

@@ -54,6 +54,7 @@ type WorkGate = (
 );
 type PutCommitAction = Box<dyn FnOnce(&crate::http::HttpFrontend) + Send>;
 struct Controls {
+    after_put_owner_precheck: Option<PutCommitAction>,
     before_put_commit: Option<PutCommitAction>,
     observer: Observer,
     preparation_gate: Option<WorkGate>,
@@ -88,6 +89,7 @@ pub(in crate::http) fn observe_host(
         panic!("test controls already registered for this server host");
     };
     entry.insert(Controls {
+        after_put_owner_precheck: None,
         before_put_commit: None,
         observer: Arc::new(observer),
         preparation_gate: None,
@@ -116,7 +118,32 @@ pub(super) fn before_put_commit(frontend: &crate::http::HttpFrontend) {
     }
 }
 
+pub(super) fn after_put_owner_precheck(frontend: &crate::http::HttpFrontend) {
+    let action = controls()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(frontend.host_id.as_ref())
+        .and_then(|controls| controls.after_put_owner_precheck.take());
+    if let Some(action) = action {
+        action(frontend);
+    }
+}
+
 impl ObserverGuard {
+    pub(in crate::http) fn on_next_put_owner_precheck(
+        &self,
+        action: impl FnOnce(&crate::http::HttpFrontend) + Send + 'static,
+    ) {
+        let previous = controls()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&self.0)
+            .unwrap()
+            .after_put_owner_precheck
+            .replace(Box::new(action));
+        assert!(previous.is_none());
+    }
+
     pub(in crate::http) fn on_next_put_commit(
         &self,
         action: impl FnOnce(&crate::http::HttpFrontend) + Send + 'static,

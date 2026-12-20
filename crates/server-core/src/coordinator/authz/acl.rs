@@ -126,16 +126,22 @@ impl Coordinator {
         let put_route = admission
             .active_put_object_route(req.object.bucket.name_typed(), req.object.key_typed())
             .map_err(super::super::map_store_failure)?;
-        self.with_bucket_write_handle_on_admitted_route(admission, &req.object, request, |bucket| {
-            let existing_object = put_route
-                .load_existing_live_object()
-                .map_err(Coordinator::map_direct_put_failure)?;
-            self.authorize_put_object_write_with_existing_object(
-                req,
-                &bucket,
-                existing_object.as_ref(),
-            )
-        })
+        self.with_bucket_write_handle_and_cors_on_admitted_route(
+            admission,
+            &req.object,
+            request,
+            req.object.cors_capture(),
+            |bucket| {
+                let existing_object = put_route
+                    .load_existing_live_object()
+                    .map_err(Coordinator::map_direct_put_failure)?;
+                self.authorize_put_object_write_with_existing_object(
+                    req,
+                    &bucket,
+                    existing_object.as_ref(),
+                )
+            },
+        )
     }
 
     pub(in crate::coordinator) fn authorize_put_object_write_with_existing_object_non_boe(
@@ -1206,6 +1212,7 @@ impl Coordinator {
                 key: object.key_typed(),
                 version_id: object.version_id,
                 expected_bucket_owner: object.expected_bucket_owner(),
+                cors_capture: object.object.cors_capture(),
                 missing_discovery: MissingObjectDiscovery::Get,
                 modern_action: ModernReadAction::from_get_object_version(object.version_id),
                 snapshot_mode: ObjectReadSnapshotMode::FullPayloadLayout,
@@ -1226,6 +1233,7 @@ impl Coordinator {
                 key: req.object.key_typed(),
                 version_id: req.object.version_id,
                 expected_bucket_owner: req.expected_bucket_owner(),
+                cors_capture: req.object.object.cors_capture(),
                 missing_discovery: MissingObjectDiscovery::ReadBucket,
                 modern_action: ModernReadAction::from_get_object_version(req.object.version_id),
                 snapshot_mode: ObjectReadSnapshotMode::MetadataOnly,
@@ -1247,6 +1255,7 @@ impl Coordinator {
                 key: req.object.key_typed(),
                 version_id: req.object.version_id,
                 expected_bucket_owner: req.expected_bucket_owner(),
+                cors_capture: req.object.object.cors_capture(),
                 missing_discovery: MissingObjectDiscovery::ReadObjectAttributes,
                 modern_action: ModernReadAction::from_get_object_attributes_version(
                     req.object.version_id,
@@ -1274,6 +1283,7 @@ impl Coordinator {
                 key: req.object.key_typed(),
                 version_id: req.object.version_id,
                 expected_bucket_owner: req.expected_bucket_owner(),
+                cors_capture: req.object.object.cors_capture(),
                 missing_discovery: MissingObjectDiscovery::ReadBucket,
                 modern_action: ModernReadAction::from_get_object_version(req.object.version_id),
                 snapshot_mode: ObjectReadSnapshotMode::MultipartParts,
