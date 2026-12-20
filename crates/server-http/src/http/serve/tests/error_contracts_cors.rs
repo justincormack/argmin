@@ -1202,3 +1202,517 @@ async fn buffered_get_missing_bucket_cannot_adopt_new_cors() {
 async fn buffered_put_missing_bucket_cannot_adopt_new_cors() {
     assert_missing_bucket_cannot_adopt_new_cors("PUT").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_uses_authorization_bucket_cors_after_recreation() {
+    const HOST: &str = "contract-upload-part-cors-snapshot";
+    const BUCKET: &str = "contract-bucket";
+    const KEY: &str = "part-object";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let upload_id = create_test_bucket_and_upload(&frontend, BUCKET, KEY);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_enrichment(entered_tx, release_rx);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = format!("/{BUCKET}/{KEY}?partNumber=1&uploadId={upload_id}");
+    let body = b"part payload";
+    let signed = sign_headers("PUT", &path, &addr, body, &[("origin", "https://example.com")]);
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+    );
+    let worker = std::thread::spawn(move || {
+        ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, body))
+    });
+    entered_rx.await.expect("UploadPart reached CORS enrichment");
+    frontend.coordinator.abort_multipart_upload(&crate::coordinator::MultipartObjectRequest::new(
+        storage::BucketName::try_from(BUCKET.to_owned()).unwrap(),
+        storage::ObjectKey::try_from(KEY.to_owned()).unwrap(),
+        storage::UploadId::try_from(upload_id).unwrap(),
+        server_core::coordinator::test_helpers::requester(TEST_ACCESS_KEY),
+        None,
+    )).unwrap();
+    recreate_contract_bucket(
+        &frontend,
+        BUCKET,
+        TEST_ACCESS_KEY,
+        "<CORSConfiguration><CORSRule><AllowedOrigin>https://replacement.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    );
+    release_tx.send(()).unwrap();
+    let response = worker.join().unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_object_uses_authorization_bucket_cors_after_recreation() {
+    const HOST: &str = "contract-post-object-cors-snapshot";
+    const BUCKET: &str = "contract-bucket";
+    const KEY: &str = "post-object";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>POST</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_enrichment(entered_tx, release_rx);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let fields = sign_post_policy_fields(BUCKET, KEY, &[], &[]);
+    let (content_type, prefix, suffix) = build_streaming_multipart_parts(&fields, "upload.txt");
+    let mut body = prefix;
+    body.extend_from_slice(b"post payload");
+    body.extend_from_slice(&suffix);
+    let request = format!(
+        "POST /{BUCKET} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let worker = std::thread::spawn(move || {
+        ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body))
+    });
+    entered_rx.await.expect("POST Object reached CORS enrichment");
+    frontend.coordinator.delete_object(&crate::coordinator::DeleteObjectRequest {
+        object: crate::coordinator::ObjectVersionRequest::from_object(
+            object_request(BUCKET, KEY),
+            None,
+        ),
+        bypass_governance: false,
+        cond: &server_core::conditional::DeleteCondition::None,
+    }).unwrap();
+    recreate_contract_bucket(
+        &frontend,
+        BUCKET,
+        TEST_ACCESS_KEY,
+        "<CORSConfiguration><CORSRule><AllowedOrigin>https://replacement.example</AllowedOrigin><AllowedMethod>POST</AllowedMethod></CORSRule></CORSConfiguration>",
+    );
+    release_tx.send(()).unwrap();
+    let response = worker.join().unwrap();
+    assert_eq!(response.status, 204, "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_bad_digest_keeps_authorization_bucket_cors() {
+    const HOST: &str = "contract-upload-part-cors-bad-digest";
+    const BUCKET: &str = "contract-bucket";
+    const KEY: &str = "part-object";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let upload_id = create_test_bucket_and_upload(&frontend, BUCKET, KEY);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_enrichment(entered_tx, release_rx);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = format!("/{BUCKET}/{KEY}?partNumber=1&uploadId={upload_id}");
+    let body = b"part payload";
+    let checksum = "AAAAAA==";
+    let signed = sign_headers("PUT", &path, &addr, body, &[("origin", "https://example.com"), ("x-amz-checksum-crc32", checksum)]);
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nx-amz-checksum-crc32: {checksum}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+    );
+    let worker = std::thread::spawn(move || {
+        ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, body))
+    });
+    entered_rx.await.expect("UploadPart reached CORS enrichment");
+    frontend.coordinator.abort_multipart_upload(&crate::coordinator::MultipartObjectRequest::new(
+        storage::BucketName::try_from(BUCKET.to_owned()).unwrap(),
+        storage::ObjectKey::try_from(KEY.to_owned()).unwrap(),
+        storage::UploadId::try_from(upload_id).unwrap(),
+        server_core::coordinator::test_helpers::requester(TEST_ACCESS_KEY),
+        None,
+    )).unwrap();
+    recreate_contract_bucket(
+        &frontend,
+        BUCKET,
+        TEST_ACCESS_KEY,
+        "<CORSConfiguration><CORSRule><AllowedOrigin>https://replacement.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    );
+    release_tx.send(()).unwrap();
+    let response = worker.join().unwrap();
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("<Code>BadDigest</Code>"), "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_object_incomplete_body_keeps_authorization_bucket_cors() {
+    const HOST: &str = "contract-post-object-cors-incomplete-body";
+    const BUCKET: &str = "contract-bucket";
+    const KEY: &str = "post-object";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>POST</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_enrichment(entered_tx, release_rx);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let fields = sign_post_policy_fields(BUCKET, KEY, &[], &[]);
+    let (content_type, mut body, _suffix) = build_streaming_multipart_parts(&fields, "upload.txt");
+    body.extend_from_slice(b"post payload");
+    let request = format!(
+        "POST /{BUCKET} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let worker = std::thread::spawn(move || {
+        ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body))
+    });
+    entered_rx.await.expect("POST Object reached CORS enrichment");
+    recreate_contract_bucket(
+        &frontend,
+        BUCKET,
+        TEST_ACCESS_KEY,
+        "<CORSConfiguration><CORSRule><AllowedOrigin>https://replacement.example</AllowedOrigin><AllowedMethod>POST</AllowedMethod></CORSRule></CORSConfiguration>",
+    );
+    release_tx.send(()).unwrap();
+    let response = worker.join().unwrap();
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("<Code>IncompleteBody</Code>"), "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_object_session_install_failure_keeps_authorization_bucket_cors() {
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let cluster = open_dynamic_test_storage_cluster(tmp.path());
+    let frontend = setup_frontend_with_storage_handle(test_storage_route_handle(Arc::clone(&cluster)));
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>POST</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let expired_route = Arc::clone(&cluster);
+    let _hook = storage::test_support::StorageClusterSchedulingTestSupport::test_install_before_stream_put_create_pending_install_hook(
+        cluster.as_ref(),
+        Arc::new(move || {
+            expired_route.test_store_route_map_validity(
+                storage::RouteMapValidity::until_ms(storage::clock::current_time_millis()).unwrap(),
+            );
+        }),
+    );
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let fields = sign_post_policy_fields(BUCKET, "key", &[], &[]);
+    let (content_type, mut body, suffix) = build_streaming_multipart_parts(&fields, "upload.txt");
+    body.extend_from_slice(b"payload");
+    body.extend_from_slice(&suffix);
+    let request = format!(
+        "POST /{BUCKET} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body));
+    assert_eq!(response.status, 503, "{}", response.body);
+    assert!(response.body.contains("<Code>SlowDown</Code>"), "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_object_missing_bucket_cannot_adopt_new_cors() {
+    const HOST: &str = "contract-post-object-cors-missing-bucket";
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_enrichment(entered_tx, release_rx);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let fields = sign_post_policy_fields(BUCKET, "key", &[], &[]);
+    let (content_type, mut body, suffix) = build_streaming_multipart_parts(&fields, "upload.txt");
+    body.extend_from_slice(b"payload");
+    body.extend_from_slice(&suffix);
+    let request = format!(
+        "POST /{BUCKET} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let worker = std::thread::spawn(move || {
+        ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body))
+    });
+    entered_rx.await.expect("POST Object reached CORS enrichment");
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>POST</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    release_tx.send(()).unwrap();
+    let response = worker.join().unwrap();
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert!(
+        !response.headers.contains_key("access-control-allow-origin"),
+        "body={}, headers={:?}, late_lookups={}",
+        response.body,
+        response.headers,
+        frontend.test_actual_cors_metadata_lookup_count()
+    );
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_missing_bucket_cannot_adopt_new_cors() {
+    const HOST: &str = "contract-upload-part-cors-missing-bucket";
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let upload_id = create_test_bucket_and_upload(&frontend, BUCKET, "key");
+    frontend.coordinator.abort_multipart_upload(&crate::coordinator::MultipartObjectRequest::new(
+        storage::BucketName::try_from(BUCKET.to_owned()).unwrap(),
+        storage::ObjectKey::try_from("key".to_owned()).unwrap(),
+        storage::UploadId::try_from(upload_id.clone()).unwrap(),
+        server_core::coordinator::test_helpers::requester(TEST_ACCESS_KEY),
+        None,
+    )).unwrap();
+    frontend.coordinator.delete_bucket(&bucket_request(BUCKET)).unwrap();
+    let observer = crate::http::contracts::testing::observe_host(HOST, |_| {});
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    observer.pause_next_cors_enrichment(entered_tx, release_rx);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = format!("/{BUCKET}/key?partNumber=1&uploadId={upload_id}");
+    let body = b"payload";
+    let plain_signed = sign_headers("PUT", &path, &addr, body, &[]);
+    let plain_request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        plain_signed.authorization, plain_signed.amz_date, plain_signed.amz_content_sha256, body.len()
+    );
+    let plain = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &plain_request, body));
+    assert_eq!(plain.status, 404, "{}", plain.body);
+    assert!(plain.body.contains("<Code>NoSuchBucket</Code>"), "{}", plain.body);
+    let signed = sign_headers("PUT", &path, &addr, body, &[("origin", "https://example.com")]);
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+    );
+    let worker = std::thread::spawn(move || {
+        ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, body))
+    });
+    entered_rx.await.expect("UploadPart reached CORS enrichment");
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    release_tx.send(()).unwrap();
+    let response = worker.join().unwrap();
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert!(response.body.contains("<Code>NoSuchBucket</Code>"), "{}", response.body);
+    assert!(
+        !response.headers.contains_key("access-control-allow-origin"),
+        "body={}, headers={:?}, late_lookups={}",
+        response.body,
+        response.headers,
+        frontend.test_actual_cors_metadata_lookup_count()
+    );
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_missing_upload_uses_target_snapshot_cors() {
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    let upload_id = create_test_bucket_and_upload(&frontend, BUCKET, "key");
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    frontend.coordinator.abort_multipart_upload(&crate::coordinator::MultipartObjectRequest::new(
+        storage::BucketName::try_from(BUCKET.to_owned()).unwrap(),
+        storage::ObjectKey::try_from("key".to_owned()).unwrap(),
+        storage::UploadId::try_from(upload_id.clone()).unwrap(),
+        server_core::coordinator::test_helpers::requester(TEST_ACCESS_KEY),
+        None,
+    )).unwrap();
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = format!("/{BUCKET}/key?partNumber=1&uploadId={upload_id}");
+    let body = b"payload";
+    let signed = sign_headers("PUT", &path, &addr, body, &[("origin", "https://example.com")]);
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, body));
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert!(response.body.contains("<Code>NoSuchUpload</Code>"), "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_invalid_id_uses_bucket_snapshot_cors() {
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = format!("/{BUCKET}/key?partNumber=1&uploadId=missing-upload");
+    let body = b"payload";
+    let signed = sign_headers("PUT", &path, &addr, body, &[("origin", "https://example.com")]);
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, body));
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_missing_or_empty_id_uses_pre_acquisition_cors() {
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let body = b"payload";
+    for bucket_exists in [false, true] {
+        if bucket_exists {
+            create_test_bucket(&frontend, BUCKET);
+            frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+                bucket: bucket_request(BUCKET),
+                config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+            }).unwrap();
+        }
+        for query in ["partNumber=1", "partNumber=1&uploadId="] {
+            let path = format!("/{BUCKET}/key?{query}");
+            for origin in [None, Some("https://example.com")] {
+                let extra = origin.map_or_else(Vec::new, |value| vec![("origin", value)]);
+                let signed = sign_headers("PUT", &path, &addr, body, &extra);
+                let origin_header = origin.map_or(String::new(), |value| format!("Origin: {value}\r\n"));
+                let request = format!(
+                    "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{origin_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+                );
+                let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, body));
+                assert_eq!(response.status, 400, "bucket_exists={bucket_exists} query={query} origin={origin:?}: {}", response.body);
+                assert!(response.body.contains("<Code>InvalidArgument</Code>"), "bucket_exists={bucket_exists} query={query} origin={origin:?}: {}", response.body);
+                assert_eq!(
+                    response.headers.get("access-control-allow-origin").map(String::as_str),
+                    if bucket_exists { origin } else { None },
+                    "bucket_exists={bucket_exists} query={query} origin={origin:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_bucket_precedes_upload_id_validation_with_or_without_origin() {
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let body = b"payload";
+    for bucket_exists in [false, true] {
+        if bucket_exists {
+            create_test_bucket(&frontend, BUCKET);
+            frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+                bucket: bucket_request(BUCKET),
+                config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod></CORSRule></CORSConfiguration>",
+            }).unwrap();
+        }
+        for length in [14, 128, 1025] {
+            let upload_id = "a".repeat(length);
+            let path = format!("/{BUCKET}/key?partNumber=1&uploadId={upload_id}");
+            for origin in [None, Some("https://example.com")] {
+                let extra = origin.map_or_else(Vec::new, |value| vec![("origin", value)]);
+                let signed = sign_headers("PUT", &path, &addr, body, &extra);
+                let origin_header = origin.map_or(String::new(), |value| format!("Origin: {value}\r\n"));
+                let request = format!(
+                    "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{origin_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+                );
+                let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, body));
+                let code = if bucket_exists { "NoSuchUpload" } else { "NoSuchBucket" };
+                assert_eq!(response.status, 404, "bucket_exists={bucket_exists} length={length} origin={origin:?}: {}", response.body);
+                assert!(response.body.contains(&format!("<Code>{code}</Code>")), "bucket_exists={bucket_exists} length={length} origin={origin:?}: {}", response.body);
+                assert_eq!(
+                    response.headers.get("access-control-allow-origin").map(String::as_str),
+                    if bucket_exists { origin } else { None },
+                    "bucket_exists={bucket_exists} length={length} origin={origin:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_object_wrong_content_type_uses_pre_acquisition_cors_lookup() {
+    const BUCKET: &str = "contract-bucket";
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    create_test_bucket(&frontend, BUCKET);
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request(BUCKET),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>POST</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let request = format!(
+        "POST /{BUCKET} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nOrigin: https://example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+    assert_eq!(response.status, 412, "{}", response.body);
+    assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"));
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_part_wrong_region_missing_account_bucket_omits_region_hint() {
+    const BUCKET: &str = "contract-bucket-111122223333-us-west-2-an";
+    let tmp = test_util::tempdir();
+    let cluster = open_dynamic_test_storage_cluster(tmp.path());
+    let frontend = setup_frontend_with_storage_handle_in_region(
+        test_storage_route_handle(cluster),
+        "us-west-2",
+    );
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = format!("/{BUCKET}/key?partNumber=1&uploadId=missing-upload");
+    for origin in [None, Some("https://example.com")] {
+        let extra = origin.map_or_else(Vec::new, |value| vec![("origin", value)]);
+        let signed = sign_headers("PUT", &path, &addr, b"payload", &extra);
+        let origin_header = origin.map_or(String::new(), |value| format!("Origin: {value}\r\n"));
+        let request = format!(
+            "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n{origin_header}Content-Length: 7\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256
+        );
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b"payload"));
+        assert_eq!(response.status, 400, "origin={origin:?}: {}", response.body);
+        assert!(response.body.contains("<Code>AuthorizationHeaderMalformed</Code>"), "{}", response.body);
+        assert!(!response.headers.contains_key("x-amz-bucket-region"), "origin={origin:?}");
+    }
+}

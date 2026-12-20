@@ -73,6 +73,12 @@ pub(in crate::http) fn route_streaming(
     let Some(op) = select(intake.endpoint(), intake.parts())? else {
         return Ok(StreamingRoute::Buffered(intake));
     };
+    let origin = intake
+        .parts()
+        .headers
+        .get("origin")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let parse = || intake.parse(bytes::Bytes::new(), admission.clone());
     Ok(match op {
         StreamingWriteOp::PutObject { bucket, key } => StreamingRoute::PutObject(StreamingPut {
@@ -86,7 +92,11 @@ pub(in crate::http) fn route_streaming(
             upload_id,
             part_number,
         } => StreamingRoute::UploadPart {
-            request: parse().map_err(StreamingEntryFailure::Legacy)?,
+            request: parse().map_err(|error| {
+                StreamingEntryFailure::UploadPartBeforeAcquisition(Box::new(
+                    SelectedUploadPartRejection::new(error, bucket.clone(), origin),
+                ))
+            })?,
             bucket,
             key,
             upload_id,
@@ -100,13 +110,35 @@ pub(in crate::http) fn route_streaming(
 pub(in crate::http) enum StreamingEntryFailure {
     Parsing(ServerError),
     Protocol(ServerError),
-    Legacy(ServerError),
+    UploadPartBeforeAcquisition(Box<SelectedUploadPartRejection>),
+}
+
+/// Only the router constructs this context from its selected UploadPart route.
+pub(in crate::http) struct SelectedUploadPartRejection {
+    error: ServerError,
+    bucket: BucketName,
+    origin: Option<String>,
+}
+
+impl SelectedUploadPartRejection {
+    fn new(error: ServerError, bucket: BucketName, origin: Option<String>) -> Self {
+        Self {
+            error,
+            bucket,
+            origin,
+        }
+    }
+
+    pub(in crate::http) fn into_parts(self) -> (ServerError, BucketName, Option<String>) {
+        (self.error, self.bucket, self.origin)
+    }
 }
 
 impl StreamingEntryFailure {
     pub(in crate::http) fn into_error(self) -> ServerError {
         match self {
-            Self::Protocol(error) | Self::Legacy(error) | Self::Parsing(error) => error,
+            Self::Protocol(error) | Self::Parsing(error) => error,
+            Self::UploadPartBeforeAcquisition(rejection) => rejection.error,
         }
     }
 }
@@ -174,7 +206,19 @@ fn select(
         S3Operation::UploadPart { bucket, key } => {
             let (upload_id, part_number) =
                 parse_upload_part_query_raw(query, ServerError::UploadPartMissingUploadId)
-                    .map_err(StreamingEntryFailure::Legacy)?;
+                    .map_err(|error| {
+                        StreamingEntryFailure::UploadPartBeforeAcquisition(Box::new(
+                            SelectedUploadPartRejection::new(
+                                error,
+                                bucket.clone(),
+                                parts
+                                    .headers
+                                    .get("origin")
+                                    .and_then(|value| value.to_str().ok())
+                                    .map(str::to_owned),
+                            ),
+                        ))
+                    })?;
             Ok(Some(StreamingWriteOp::UploadPart {
                 bucket,
                 key,

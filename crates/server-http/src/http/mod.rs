@@ -3849,10 +3849,19 @@ impl HttpFrontend {
         bucket: &BucketName,
         verify_payload_hash: bool,
     ) -> crate::coordinator::BucketCorsResult<AuthContext, ServerError> {
+        self.authenticate_object_with_cors_raw(req, bucket.as_str(), verify_payload_hash)
+    }
+
+    fn authenticate_object_with_cors_raw(
+        &self,
+        req: &S3Request,
+        bucket: &str,
+        verify_payload_hash: bool,
+    ) -> crate::coordinator::BucketCorsResult<AuthContext, ServerError> {
         self.authenticate_with_region_presence(
             req,
             verify_payload_hash,
-            RegionHintScope::Object(bucket.as_str()),
+            RegionHintScope::Object(bucket),
             auth::SigningService::S3,
             req.path(),
             |bucket| {
@@ -3865,6 +3874,23 @@ impl HttpFrontend {
                     .bucket_region_presence_with_cors_on_admitted_route(&admission, bucket)
             },
         )
+    }
+
+    fn authenticate_object_without_cors_raw(
+        &self,
+        req: &S3Request,
+        bucket: &str,
+        verify_payload_hash: bool,
+    ) -> Result<AuthContext, ServerError> {
+        self.authenticate_with_region_presence(
+            req,
+            verify_payload_hash,
+            RegionHintScope::Object(bucket),
+            auth::SigningService::S3,
+            req.path(),
+            |bucket| self.region_presence_without_cors(bucket),
+        )
+        .into_result()
     }
 
     fn authenticate_object_with_payload_check(
@@ -4198,6 +4224,7 @@ impl HttpFrontend {
     /// Prepare a streaming `PostObject` session after multipart field parsing.
     ///
     /// `form_fields` are non-file multipart fields parsed in order.
+    #[cfg(test)]
     fn prepare_streaming_post_object(
         &self,
         req: &S3Request,
@@ -4205,246 +4232,279 @@ impl HttpFrontend {
         form_fields: &[(String, String)],
         file_name: Option<&str>,
     ) -> Result<StreamingPostContext, ServerError> {
-        observability::trace_scope!(
-            TRACE_TARGET,
-            "HttpFrontend::prepare_streaming_post_object",
-            "bucket={:?} file_name_present={}",
-            bucket,
-            file_name.is_some()
-        );
-        if req.header_count("authorization") == 1
-            && req
-                .header("authorization")
-                .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256"))
-        {
-            Self::require_content_sha256_for_sigv4_header_auth(req)?;
-            return Err(ServerError::PostObjectHeaderAuthUnsupported);
-        }
-        // AWS routes POST Object away from form authentication when this HTTP
-        // header is present, regardless of its value. The header is therefore
-        // neither decoded nor considered as a fallback form token.
-        if req.header_count("x-amz-security-token") != 0 {
-            return Err(ServerError::PostObjectNoAccessKeyPresented);
-        }
-        let header_auth = self.authenticate_with_payload_check(req, false, Some(bucket))?;
+        self.prepare_streaming_post_object_with_cors(req, bucket, form_fields, file_name)
+            .into_result()
+    }
 
-        let field = |name: &str| -> Option<&str> {
-            form_fields
+    fn prepare_streaming_post_object_with_cors(
+        &self,
+        req: &S3Request,
+        bucket: &str,
+        form_fields: &[(String, String)],
+        file_name: Option<&str>,
+    ) -> crate::coordinator::BucketCorsResult<StreamingPostContext, ServerError> {
+        let prepared: Result<
+            crate::coordinator::BucketCorsResult<StreamingPostContext, ServerError>,
+            ServerError,
+        > = (|| {
+            observability::trace_scope!(
+                TRACE_TARGET,
+                "HttpFrontend::prepare_streaming_post_object",
+                "bucket={:?} file_name_present={}",
+                bucket,
+                file_name.is_some()
+            );
+            if req.header_count("authorization") == 1
+                && req
+                    .header("authorization")
+                    .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256"))
+            {
+                Self::require_content_sha256_for_sigv4_header_auth(req)?;
+                return Err(ServerError::PostObjectHeaderAuthUnsupported);
+            }
+            // AWS routes POST Object away from form authentication when this HTTP
+            // header is present, regardless of its value. The header is therefore
+            // neither decoded nor considered as a fallback form token.
+            if req.header_count("x-amz-security-token") != 0 {
+                return Err(ServerError::PostObjectNoAccessKeyPresented);
+            }
+            let header_auth = self.authenticate_with_payload_check(req, false, Some(bucket))?;
+
+            let field = |name: &str| -> Option<&str> {
+                form_fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+            };
+            let now = current_auth_epoch_secs()?;
+            let security_tokens = form_fields
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.as_str())
-        };
-        let now = current_auth_epoch_secs()?;
-        let security_tokens = form_fields
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>();
+
+            let post_auth = if [
+                "x-amz-algorithm",
+                "x-amz-credential",
+                "x-amz-date",
+                "policy",
+                "x-amz-signature",
+            ]
             .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token"))
-            .map(|(_, value)| value.as_str())
-            .collect::<Vec<_>>();
+            .any(|name| field(name).is_some())
+            {
+                let algo = field("x-amz-algorithm").ok_or_else(|| ServerError::InvalidRequest {
+                    reason: "missing x-amz-algorithm".to_string(),
+                })?;
+                auth::authenticate_post_sigv4(
+                    auth::PostSigV4Request {
+                        algorithm: algo,
+                        credential: field("x-amz-credential").ok_or_else(|| {
+                            ServerError::InvalidRequest {
+                                reason: "missing x-amz-credential".to_string(),
+                            }
+                        })?,
+                        date: field("x-amz-date").ok_or_else(|| ServerError::InvalidRequest {
+                            reason: "missing x-amz-date".to_string(),
+                        })?,
+                        policy_b64: field("policy").ok_or_else(|| ServerError::InvalidRequest {
+                            reason: "missing policy".to_string(),
+                        })?,
+                        signature_hex: field("x-amz-signature").ok_or_else(|| {
+                            ServerError::InvalidRequest {
+                                reason: "missing x-amz-signature".to_string(),
+                            }
+                        })?,
+                        security_tokens: &security_tokens,
+                    },
+                    &self.identity_provider,
+                    auth::ExpectedCredentialScope::new(
+                        auth::ExpectedSigningRegion::ExactEndpointRegion(self.coordinator.region()),
+                        "s3",
+                    ),
+                    now,
+                )
+                .map_err(Self::map_auth_error)?
+            } else {
+                AuthContext::anonymous()
+            };
 
-        let post_auth = if [
-            "x-amz-algorithm",
-            "x-amz-credential",
-            "x-amz-date",
-            "policy",
-            "x-amz-signature",
-        ]
-        .iter()
-        .any(|name| field(name).is_some())
-        {
-            let algo = field("x-amz-algorithm").ok_or_else(|| ServerError::InvalidRequest {
-                reason: "missing x-amz-algorithm".to_string(),
-            })?;
-            auth::authenticate_post_sigv4(
-                auth::PostSigV4Request {
-                    algorithm: algo,
-                    credential: field("x-amz-credential").ok_or_else(|| {
-                        ServerError::InvalidRequest {
-                            reason: "missing x-amz-credential".to_string(),
-                        }
-                    })?,
-                    date: field("x-amz-date").ok_or_else(|| ServerError::InvalidRequest {
-                        reason: "missing x-amz-date".to_string(),
-                    })?,
-                    policy_b64: field("policy").ok_or_else(|| ServerError::InvalidRequest {
-                        reason: "missing policy".to_string(),
-                    })?,
-                    signature_hex: field("x-amz-signature").ok_or_else(|| {
-                        ServerError::InvalidRequest {
-                            reason: "missing x-amz-signature".to_string(),
-                        }
-                    })?,
-                    security_tokens: &security_tokens,
-                },
-                &self.identity_provider,
-                auth::ExpectedCredentialScope::new(
-                    auth::ExpectedSigningRegion::ExactEndpointRegion(self.coordinator.region()),
-                    "s3",
-                ),
-                now,
-            )
-            .map_err(Self::map_auth_error)?
-        } else {
-            AuthContext::anonymous()
-        };
+            // Resolve object key (with ${filename} substitution).
+            let pseudo_form = multipart::PostFormData {
+                fields: form_fields.to_vec(),
+                file_data: Vec::new(),
+                file_name: file_name.map(std::string::ToString::to_string),
+            };
+            let key = pseudo_form.resolve_key()?;
 
-        // Resolve object key (with ${filename} substitution).
-        let pseudo_form = multipart::PostFormData {
-            fields: form_fields.to_vec(),
-            file_data: Vec::new(),
-            file_name: file_name.map(std::string::ToString::to_string),
-        };
-        let key = pseudo_form.resolve_key()?;
+            // Prefer explicit POST auth when present; otherwise fall back to header
+            // auth, which may be anonymous for public-write buckets.
+            let effective_auth = if post_auth.mode == AuthMode::Anonymous {
+                &header_auth
+            } else {
+                &post_auth
+            };
+            let storage_route_admission = self.coordinator.admit_storage_route_for_request()?;
+            self.enforce_bucket_region_raw(&storage_route_admission, bucket, effective_auth)?;
 
-        // Prefer explicit POST auth when present; otherwise fall back to header
-        // auth, which may be anonymous for public-write buckets.
-        let effective_auth = if post_auth.mode == AuthMode::Anonymous {
-            &header_auth
-        } else {
-            &post_auth
-        };
-        let storage_route_admission = self.coordinator.admit_storage_route_for_request()?;
-        self.enforce_bucket_region_raw(&storage_route_admission, bucket, effective_auth)?;
+            let post_policy = if let Some(policy_b64) = field("policy") {
+                let mut field_pairs: Vec<(&str, &str)> = form_fields
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("key"))
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                field_pairs.push(("key", key.as_str()));
+                Some(
+                    auth::prepare_post_policy(policy_b64, &field_pairs, bucket, now)
+                        .map_err(Self::map_post_policy_error)?,
+                )
+            } else {
+                None
+            };
 
-        let post_policy = if let Some(policy_b64) = field("policy") {
-            let mut field_pairs: Vec<(&str, &str)> = form_fields
+            // Build metadata headers from form fields.
+            let mut header_pairs: Vec<(String, String)> = Vec::new();
+            if let Some(ct) = field("Content-Type") {
+                header_pairs.push(("content-type".to_string(), ct.to_string()));
+            }
+            // Pass through x-amz-meta-* fields.
+            for (k, v) in form_fields {
+                if k.to_ascii_lowercase().starts_with("x-amz-meta-") {
+                    header_pairs.push((k.to_ascii_lowercase(), v.clone()));
+                }
+            }
+            // Also pass cache-control, content-disposition, etc.
+            for name in &[
+                "cache-control",
+                "content-disposition",
+                "content-encoding",
+                "content-language",
+                "expires",
+                WEBSITE_REDIRECT_LOCATION_HEADER_NAME,
+            ] {
+                if let Some(val) = field(name) {
+                    header_pairs.push((name.to_string(), val.to_string()));
+                }
+            }
+            let hp_refs: Vec<(&str, &str)> = header_pairs
                 .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("key"))
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            field_pairs.push(("key", key.as_str()));
-            Some(
-                auth::prepare_post_policy(policy_b64, &field_pairs, bucket, now)
-                    .map_err(Self::map_post_policy_error)?,
-            )
-        } else {
-            None
-        };
-
-        // Build metadata headers from form fields.
-        let mut header_pairs: Vec<(String, String)> = Vec::new();
-        if let Some(ct) = field("Content-Type") {
-            header_pairs.push(("content-type".to_string(), ct.to_string()));
-        }
-        // Pass through x-amz-meta-* fields.
-        for (k, v) in form_fields {
-            if k.to_ascii_lowercase().starts_with("x-amz-meta-") {
-                header_pairs.push((k.to_ascii_lowercase(), v.clone()));
-            }
-        }
-        // Also pass cache-control, content-disposition, etc.
-        for name in &[
-            "cache-control",
-            "content-disposition",
-            "content-encoding",
-            "content-language",
-            "expires",
-            WEBSITE_REDIRECT_LOCATION_HEADER_NAME,
-        ] {
-            if let Some(val) = field(name) {
-                header_pairs.push((name.to_string(), val.to_string()));
-            }
-        }
-        let hp_refs: Vec<(&str, &str)> = header_pairs
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let (metadata_blob, system_metadata) = parse_request_metadata(hp_refs.iter().copied())?;
-        let tags = if let Some(tagging_field) = field("tagging") {
-            let tags = xml::TagSet::parse_object_tagging_xml(tagging_field.as_bytes())?;
-            if tags.is_empty() {
+            let (metadata_blob, system_metadata) = parse_request_metadata(hp_refs.iter().copied())?;
+            let tags = if let Some(tagging_field) = field("tagging") {
+                let tags = xml::TagSet::parse_object_tagging_xml(tagging_field.as_bytes())?;
+                if tags.is_empty() {
+                    None
+                } else {
+                    Some(tags)
+                }
+            } else {
                 None
-            } else {
-                Some(tags)
-            }
-        } else {
-            None
-        };
-        let sse_customer_request =
-            parse_sse_customer_form_fields(req.transport_security, form_fields)?;
-        let managed_encryption =
-            parse_managed_encryption_form_fields(form_fields, sse_customer_request.is_some())?;
-        let cond = write_condition_from_headers(req)?;
-
-        let requester = self.requester_from_auth(effective_auth, req)?;
-        let acl = parse_put_object_acl(field("acl"));
-        let request_encryption = crate::coordinator::WriteEncryptionRequest::from_request_parts(
-            sse_customer_request.as_ref(),
-            managed_encryption,
-        )?;
-        let bucket_name = parse_bucket_name(bucket)?;
-        let stream_cleanup = self.coordinator.retained_stream_upload_cleanup(
-            &storage_route_admission,
-            &bucket_name,
-            &key,
-        )?;
-        let prepared_put = self
-            .coordinator
-            .begin_stream_put_with_storage_admission_and_cleanup_deadline(
-                &storage_route_admission,
-                &AuthorizePutObjectRequest {
-                    object: ObjectRequest::new(
-                        bucket_name.clone(),
-                        key.clone(),
-                        requester.clone(),
-                        None,
-                    ),
-                    acl: acl.into(),
-                    policy_context: crate::coordinator::PutObjectPolicyContext::new(
-                        None,
-                        None,
-                        acl.policy_condition_value(),
-                    )
-                    .with_if_match(req.header("if-match"))
-                    .with_if_none_match(cond.if_none_match_policy_value())
-                    .with_managed_encryption(managed_encryption)
-                    .with_sse_customer_algorithm(
-                        sse_customer_request.as_ref().map(|req| req.algorithm()),
-                    )
-                    .with_website_redirect_location(field(WEBSITE_REDIRECT_LOCATION_HEADER_NAME))
-                    .with_request_object_tags(tags.as_ref().map(xml::TagSet::as_aws_tag_set)),
-                    object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
-                        ObjectLockState::default(),
-                    )),
-                    tags: tags.as_ref().map(xml::TagSet::as_aws_tag_set),
-                    encryption: request_encryption,
-                },
-                storage_route_admission.authority_valid_until_ms(),
-            )?;
-
-        let success_status = field("success_action_status")
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(204);
-        let success_redirect = field("success_action_redirect")
-            .or_else(|| field("redirect"))
-            .filter(|s| !s.is_empty())
-            .map(std::string::ToString::to_string);
-        let response_location = req.header("host").map(|host| {
-            let scheme = if req.transport_security.is_secure() {
-                "https"
-            } else {
-                "http"
             };
-            format!(
-                "{scheme}://{host}/{}/{}",
-                percent_encode_location_path_segment(bucket_name.as_str()),
-                percent_encode_location_key(key.as_str())
-            )
-        });
+            let sse_customer_request =
+                parse_sse_customer_form_fields(req.transport_security, form_fields)?;
+            let managed_encryption =
+                parse_managed_encryption_form_fields(form_fields, sse_customer_request.is_some())?;
+            let cond = write_condition_from_headers(req)?;
 
-        Ok(StreamingPostContext {
-            trace: current_trace_context(),
-            storage_route_admission,
-            stream_cleanup,
-            session_id: prepared_put.session_id,
-            metadata_blob,
-            system_metadata,
-            success_status,
-            success_redirect,
-            response_location,
-            post_policy,
-            checksum: post_checksum_claim_from_fields(form_fields)?,
-            sse_customer: sse_customer_request,
-            authorized_write: prepared_put.authorized_write,
+            let requester = self.requester_from_auth(effective_auth, req)?;
+            let acl = parse_put_object_acl(field("acl"));
+            let request_encryption =
+                crate::coordinator::WriteEncryptionRequest::from_request_parts(
+                    sse_customer_request.as_ref(),
+                    managed_encryption,
+                )?;
+            let bucket_name = parse_bucket_name(bucket)?;
+            let stream_cleanup = self.coordinator.retained_stream_upload_cleanup(
+                &storage_route_admission,
+                &bucket_name,
+                &key,
+            )?;
+            let write_request = AuthorizePutObjectRequest {
+                object: ObjectRequest::new(
+                    bucket_name.clone(),
+                    key.clone(),
+                    requester.clone(),
+                    None,
+                ),
+                acl: acl.into(),
+                policy_context: crate::coordinator::PutObjectPolicyContext::new(
+                    None,
+                    None,
+                    acl.policy_condition_value(),
+                )
+                .with_if_match(req.header("if-match"))
+                .with_if_none_match(cond.if_none_match_policy_value())
+                .with_managed_encryption(managed_encryption)
+                .with_sse_customer_algorithm(
+                    sse_customer_request.as_ref().map(|req| req.algorithm()),
+                )
+                .with_website_redirect_location(field(WEBSITE_REDIRECT_LOCATION_HEADER_NAME))
+                .with_request_object_tags(tags.as_ref().map(xml::TagSet::as_aws_tag_set)),
+                object_lock: Ok(crate::coordinator::WriteObjectLock::Other(
+                    ObjectLockState::default(),
+                )),
+                tags: tags.as_ref().map(xml::TagSet::as_aws_tag_set),
+                encryption: request_encryption,
+            };
+            let begin_result = if req.header("origin").is_some() {
+                self.coordinator
+                    .begin_stream_put_with_cors_on_admitted_route(
+                        &storage_route_admission,
+                        &write_request,
+                        storage_route_admission.authority_valid_until_ms(),
+                    )
+            } else {
+                crate::coordinator::BucketCorsResult::before_acquisition(
+                    self.coordinator
+                        .begin_stream_put_with_storage_admission_and_cleanup_deadline(
+                            &storage_route_admission,
+                            &write_request,
+                            storage_route_admission.authority_valid_until_ms(),
+                        ),
+                )
+            };
+
+            let success_status = field("success_action_status")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(204);
+            let success_redirect = field("success_action_redirect")
+                .or_else(|| field("redirect"))
+                .filter(|s| !s.is_empty())
+                .map(std::string::ToString::to_string);
+            let response_location = req.header("host").map(|host| {
+                let scheme = if req.transport_security.is_secure() {
+                    "https"
+                } else {
+                    "http"
+                };
+                format!(
+                    "{scheme}://{host}/{}/{}",
+                    percent_encode_location_path_segment(bucket_name.as_str()),
+                    percent_encode_location_key(key.as_str())
+                )
+            });
+
+            Ok(begin_result.and_then(|prepared_put| {
+                Ok(StreamingPostContext {
+                    trace: current_trace_context(),
+                    storage_route_admission,
+                    stream_cleanup,
+                    session_id: prepared_put.session_id,
+                    metadata_blob,
+                    system_metadata,
+                    success_status,
+                    success_redirect,
+                    response_location,
+                    post_policy,
+                    checksum: post_checksum_claim_from_fields(form_fields)?,
+                    sse_customer: sse_customer_request,
+                    authorized_write: prepared_put.authorized_write,
+                })
+            }))
+        })();
+        prepared.unwrap_or_else(|error| {
+            crate::coordinator::BucketCorsResult::before_acquisition(Err(error))
         })
     }
 
@@ -4837,6 +4897,7 @@ impl HttpFrontend {
     }
 
     /// Prepare a streaming `UploadPart` session.
+    #[cfg(test)]
     fn prepare_streaming_part(
         &self,
         req: &S3Request,
@@ -4845,6 +4906,18 @@ impl HttpFrontend {
         upload_id: &str,
         part_number: &str,
     ) -> Result<StreamingPartContext, ServerError> {
+        self.prepare_streaming_part_with_cors(req, bucket, key, upload_id, part_number)
+            .into_result()
+    }
+
+    fn prepare_streaming_part_with_cors(
+        &self,
+        req: &S3Request,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: &str,
+    ) -> crate::coordinator::BucketCorsResult<StreamingPartContext, ServerError> {
         observability::trace_scope!(
             TRACE_TARGET,
             "HttpFrontend::prepare_streaming_part",
@@ -4854,81 +4927,141 @@ impl HttpFrontend {
             upload_id,
             part_number
         );
-        Self::require_content_sha256_for_sigv4_header_auth(req)?;
-        let auth = self.authenticate_with_payload_check(req, false, Some(bucket))?;
-        let storage_route_admission = self.coordinator.admit_storage_route_for_request()?;
-        self.enforce_bucket_region_raw(&storage_route_admission, bucket, &auth)?;
-
-        let requester = self.requester_from_auth(&auth, req)?;
-        let expected_bucket_owner = expected_bucket_owner(req).map(str::to_string);
-        let bucket_name = parse_bucket_name(bucket)?;
-        let upload = multipart_object_request(
-            &bucket_name,
-            key,
-            parse_present_upload_id(upload_id)?,
-            requester.clone(),
-            expected_bucket_owner.as_deref(),
-        )?;
-        self.coordinator
-            .validate_in_progress_multipart_upload_target_on_admitted_route(
-                &storage_route_admission,
-                &upload,
-            )?;
-
-        let content_md5 = validate_request_checksum_headers(req, false, false)?.content_md5;
-        let claimed_checksum = extract_checksum_header(req)?;
-        let sse_customer_request = parse_sse_customer_request(req)?;
-        let mut checksum_response: Vec<(String, String)> = Vec::new();
-        for (_, header) in checksum_headers() {
-            if let Some(val) = req.header(header) {
-                checksum_response.push((header.to_string(), val.to_string()));
+        let auth = match Self::require_content_sha256_for_sigv4_header_auth(req) {
+            Ok(()) if req.header("origin").is_some() => {
+                self.authenticate_object_with_cors_raw(req, bucket, false)
             }
-        }
-
-        let part_number = request::parse_upload_part_number_value(part_number)?;
-        let binding_upload_id = upload.upload_id().clone();
-        let binding_bucket = upload.object.bucket.name.clone();
-        let binding_key = upload.object.key.clone();
-        let stream_cleanup = self.coordinator.retained_stream_upload_cleanup(
-            &storage_route_admission,
-            &binding_bucket,
-            &binding_key,
-        )?;
-        let begin = self.coordinator.begin_stream_part_on_admitted_route(
-            &storage_route_admission,
-            &BeginStreamPartRequest {
-                upload,
-                part_number,
-                policy_context: crate::coordinator::PutObjectPolicyContext::default()
-                    .with_sse_customer_algorithm(
-                        sse_customer_request
-                            .as_ref()
-                            .map(SseCustomerRequest::algorithm),
-                    )
-                    .with_object_creation_operation(false),
-                sse_customer: sse_customer_request.as_ref(),
-            },
-        )?;
-        Ok(StreamingPartContext {
-            trace: current_trace_context(),
-            storage_route_admission,
-            stream_cleanup,
-            binding: StreamPartBinding::new(
-                StreamObjectBinding::new(begin.session_id, binding_bucket, binding_key),
-                binding_upload_id,
-                part_number,
+            Ok(()) => crate::coordinator::BucketCorsResult::before_acquisition(
+                self.authenticate_object_without_cors_raw(req, bucket, false),
             ),
-            requester,
-            expected_bucket_owner,
-            checksum: StreamingPartChecksumContract {
-                content_md5,
-                upload_checksum_algorithm: begin.checksum_algorithm,
-                claim: claimed_checksum,
-                response_headers: ChecksumResponseHeaders(checksum_response),
-            },
-            sse_customer: begin.sse_customer,
-            auth_mode: auth.mode,
-            streaming_signing: auth.streaming,
+            Err(error) => crate::coordinator::BucketCorsResult::before_acquisition(Err(error)),
+        };
+        auth.and_then(|auth| {
+            self.coordinator
+                .admit_storage_route_for_request()
+                .map(|admission| (auth, admission))
+        })
+        .and_then_scoped(|(auth, storage_route_admission)| {
+            let bucket_name = match parse_bucket_name(bucket) {
+                Ok(bucket) => bucket,
+                Err(error) => {
+                    return crate::coordinator::BucketCorsResult::before_acquisition(Err(error))
+                }
+            };
+            let region = if req.header("origin").is_some() {
+                self.enforce_bucket_region_with_cors(&storage_route_admission, &bucket_name, &auth)
+            } else {
+                crate::coordinator::BucketCorsResult::before_acquisition(
+                    self.enforce_bucket_region(&storage_route_admission, &bucket_name, &auth),
+                )
+            };
+            region.and_then_scoped(|()| {
+                let requester = match self.requester_from_auth(&auth, req) {
+                    Ok(requester) => requester,
+                    Err(error) => {
+                        return crate::coordinator::BucketCorsResult::before_acquisition(Err(
+                            error,
+                        ));
+                    }
+                };
+                let expected_bucket_owner = expected_bucket_owner(req).map(str::to_string);
+                let target = self
+                    .coordinator
+                    .select_upload_part_target_on_admitted_route(
+                        &storage_route_admission,
+                        crate::coordinator::UploadPartTargetInput::new(
+                            &bucket_name,
+                            key,
+                            upload_id,
+                            requester.clone(),
+                            expected_bucket_owner.as_deref(),
+                        ),
+                        req.header("origin").is_some(),
+                    );
+                target.and_then_scoped(|upload| {
+                    let prepared: Result<
+                        crate::coordinator::BucketCorsResult<StreamingPartContext, ServerError>,
+                        ServerError,
+                    > = (|| {
+                        let content_md5 =
+                            validate_request_checksum_headers(req, false, false)?.content_md5;
+                        let claimed_checksum = extract_checksum_header(req)?;
+                        let sse_customer_request = parse_sse_customer_request(req)?;
+                        let mut checksum_response: Vec<(String, String)> = Vec::new();
+                        for (_, header) in checksum_headers() {
+                            if let Some(val) = req.header(header) {
+                                checksum_response.push((header.to_string(), val.to_string()));
+                            }
+                        }
+
+                        let part_number = request::parse_upload_part_number_value(part_number)?;
+                        let binding_upload_id = upload.upload_id().clone();
+                        let binding_bucket = upload.object.bucket.name.clone();
+                        let binding_key = upload.object.key.clone();
+                        let stream_cleanup = self.coordinator.retained_stream_upload_cleanup(
+                            &storage_route_admission,
+                            &binding_bucket,
+                            &binding_key,
+                        )?;
+                        let begin_request = BeginStreamPartRequest {
+                            upload,
+                            part_number,
+                            policy_context: crate::coordinator::PutObjectPolicyContext::default()
+                                .with_sse_customer_algorithm(
+                                    sse_customer_request
+                                        .as_ref()
+                                        .map(SseCustomerRequest::algorithm),
+                                )
+                                .with_object_creation_operation(false),
+                            sse_customer: sse_customer_request.as_ref(),
+                        };
+                        let begin = if req.header("origin").is_some() {
+                            self.coordinator
+                                .begin_stream_part_with_cors_on_admitted_route(
+                                    &storage_route_admission,
+                                    &begin_request,
+                                )
+                        } else {
+                            crate::coordinator::BucketCorsResult::before_acquisition(
+                                self.coordinator.begin_stream_part_on_admitted_route(
+                                    &storage_route_admission,
+                                    &begin_request,
+                                ),
+                            )
+                        };
+                        Ok(begin.and_then(|begin| {
+                            Ok(StreamingPartContext {
+                                trace: current_trace_context(),
+                                storage_route_admission,
+                                stream_cleanup,
+                                binding: StreamPartBinding::new(
+                                    StreamObjectBinding::new(
+                                        begin.session_id,
+                                        binding_bucket,
+                                        binding_key,
+                                    ),
+                                    binding_upload_id,
+                                    part_number,
+                                ),
+                                requester,
+                                expected_bucket_owner: expected_bucket_owner.clone(),
+                                checksum: StreamingPartChecksumContract {
+                                    content_md5,
+                                    upload_checksum_algorithm: begin.checksum_algorithm,
+                                    claim: claimed_checksum,
+                                    response_headers: ChecksumResponseHeaders(checksum_response),
+                                },
+                                sse_customer: begin.sse_customer,
+                                auth_mode: auth.mode,
+                                streaming_signing: auth.streaming,
+                            })
+                        }))
+                    })();
+                    prepared.unwrap_or_else(|error| {
+                        crate::coordinator::BucketCorsResult::before_acquisition(Err(error))
+                    })
+                })
+            })
         })
     }
 

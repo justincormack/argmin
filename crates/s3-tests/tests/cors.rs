@@ -930,6 +930,158 @@ fn test_cors_actual_signed_put() {
 }
 
 #[test]
+fn test_cors_actual_upload_part() {
+    s3_tests::run(async {
+        let bucket = setup_cors_bucket(vec![simple_rule("https://example.com", &["PUT"])]).await;
+        let client = CTX.client();
+        let upload = client
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key("part-object")
+            .send()
+            .await
+            .unwrap();
+        let upload_id = upload.upload_id().expect("multipart upload ID");
+        let url = format!(
+            "{}/{bucket}/part-object?partNumber=1&uploadId={upload_id}",
+            CTX.endpoint()
+        );
+        let response = send_signed_request(
+            "PUT",
+            &url,
+            b"part payload",
+            [("Origin", "https://example.com")],
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                .map(|(_, value)| value.as_str()),
+            Some("https://example.com")
+        );
+        client
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key("part-object")
+            .upload_id(upload_id)
+            .send()
+            .await
+            .unwrap();
+        let missing = send_signed_request(
+            "PUT",
+            &url,
+            b"part payload",
+            [("Origin", "https://example.com")],
+        );
+        assert_eq!(missing.status, 404, "{}", missing.body);
+        assert!(
+            missing.body.contains("<Code>NoSuchUpload</Code>"),
+            "{}",
+            missing.body
+        );
+        assert_eq!(
+            missing
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                .map(|(_, value)| value.as_str()),
+            Some("https://example.com")
+        );
+        let check_missing_id = |bucket_exists: bool| {
+            for query in ["partNumber=1", "partNumber=1&uploadId="] {
+                let url = format!("{}/{bucket}/part-object?{query}", CTX.endpoint());
+                for origin in [None, Some("https://example.com")] {
+                    let response = send_signed_request(
+                        "PUT",
+                        &url,
+                        b"part payload",
+                        origin.into_iter().map(|value| ("Origin", value)),
+                    );
+                    assert_eq!(
+                        response.status, 400,
+                        "bucket_exists={bucket_exists} query={query} origin={origin:?}: {}",
+                        response.body
+                    );
+                    assert!(
+                        response.body.contains("<Code>InvalidArgument</Code>"),
+                        "bucket_exists={bucket_exists} query={query} origin={origin:?}: {}",
+                        response.body
+                    );
+                    assert_eq!(
+                        response
+                            .headers
+                            .iter()
+                            .find(|(name, _)| name
+                                .eq_ignore_ascii_case("access-control-allow-origin"))
+                            .map(|(_, value)| value.as_str()),
+                        if bucket_exists { origin } else { None },
+                        "bucket_exists={bucket_exists} query={query} origin={origin:?}"
+                    );
+                }
+            }
+        };
+        check_missing_id(true);
+        cleanup(&bucket, &[]).await;
+        check_missing_id(false);
+        let absent_bucket = send_signed_request(
+            "PUT",
+            &url,
+            b"part payload",
+            [("Origin", "https://example.com")],
+        );
+        assert_eq!(absent_bucket.status, 404, "{}", absent_bucket.body);
+        assert!(
+            absent_bucket.body.contains("<Code>NoSuchBucket</Code>"),
+            "{}",
+            absent_bucket.body
+        );
+        assert!(
+            absent_bucket
+                .headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("access-control-allow-origin")),
+            "missing bucket supplied CORS: {:?}",
+            absent_bucket.headers
+        );
+        for length in [14, 128, 1025] {
+            let upload_id = "a".repeat(length);
+            let url = format!(
+                "{}/{bucket}/part-object?partNumber=1&uploadId={upload_id}",
+                CTX.endpoint()
+            );
+            for origin in [None, Some("https://example.com")] {
+                let response = send_signed_request(
+                    "PUT",
+                    &url,
+                    b"part payload",
+                    origin.into_iter().map(|value| ("Origin", value)),
+                );
+                assert_eq!(
+                    response.status, 404,
+                    "length={length} origin={origin:?}: {}",
+                    response.body
+                );
+                assert!(
+                    response.body.contains("<Code>NoSuchBucket</Code>"),
+                    "length={length} origin={origin:?}: {}",
+                    response.body
+                );
+                assert!(
+                    response
+                        .headers
+                        .iter()
+                        .all(|(name, _)| !name.eq_ignore_ascii_case("access-control-allow-origin")),
+                    "length={length} origin={origin:?}: {:?}",
+                    response.headers
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn test_cors_actual_streaming_transport_rejection() {
     s3_tests::run(async {
         let bucket = setup_cors_bucket(vec![simple_rule("https://example.com", &["PUT"])]).await;

@@ -691,6 +691,34 @@ pub struct MultipartObjectRequest<'a> {
     upload_id: UploadId,
 }
 
+/// Unparsed UploadPart target. The coordinator establishes bucket existence
+/// before parsing the upload ID and returns a bound `MultipartObjectRequest`.
+pub struct UploadPartTargetInput<'a> {
+    pub(in crate::coordinator) bucket: &'a BucketName,
+    pub(in crate::coordinator) key: &'a str,
+    pub(in crate::coordinator) upload_id: &'a str,
+    pub(in crate::coordinator) requester: Requester,
+    pub(in crate::coordinator) expected_bucket_owner: Option<&'a str>,
+}
+
+impl<'a> UploadPartTargetInput<'a> {
+    pub fn new(
+        bucket: &'a BucketName,
+        key: &'a str,
+        upload_id: &'a str,
+        requester: Requester,
+        expected_bucket_owner: Option<&'a str>,
+    ) -> Self {
+        Self {
+            bucket,
+            key,
+            upload_id,
+            requester,
+            expected_bucket_owner,
+        }
+    }
+}
+
 /// Request for a PutObjectTagging operation.
 #[derive(Debug)]
 pub struct PutObjectTagsRequest<'a> {

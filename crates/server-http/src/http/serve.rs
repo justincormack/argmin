@@ -989,25 +989,40 @@ async fn handle(
             // still be sending the declared body. Keep the unread Incoming
             // alive until Hyper has delivered the response body; dropping it
             // first can close the connection after only the response headers.
+            let resp = match failure {
+                StreamingEntryFailure::Protocol(err) => super::contracts::routing_rejected(
+                    err,
+                    "",
+                    Some(request_admission.clone()),
+                    &response_trace,
+                ),
+                StreamingEntryFailure::Parsing(err) => super::contracts::parsing_rejected(
+                    err,
+                    Some(request_admission.clone()),
+                    &response_trace,
+                ),
+                StreamingEntryFailure::UploadPartBeforeAcquisition(rejection) => {
+                    let (error, bucket, origin) = rejection.into_parts();
+                    let mut resp = DispatchedResponse::legacy(
+                        S3Response::error_with_ids(&error, "", wire_ids),
+                        &response_trace,
+                    );
+                    append_actual_cors_headers(
+                        &state,
+                        &mut resp,
+                        &bucket,
+                        origin.as_deref(),
+                        method,
+                        &request_admission,
+                        None,
+                    )
+                    .await;
+                    resp
+                }
+            };
             return Ok(response_to_hyper_with_request_body(
                 &state,
-                match failure {
-                    StreamingEntryFailure::Protocol(err) => super::contracts::routing_rejected(
-                        err,
-                        "",
-                        Some(request_admission.clone()),
-                        &response_trace,
-                    ),
-                    StreamingEntryFailure::Parsing(err) => super::contracts::parsing_rejected(
-                        err,
-                        Some(request_admission.clone()),
-                        &response_trace,
-                    ),
-                    StreamingEntryFailure::Legacy(err) => DispatchedResponse::legacy(
-                        S3Response::error_with_ids(&err, "", wire_ids),
-                        &response_trace,
-                    ),
-                },
+                resp,
                 body,
                 Some(request_admission),
             ));
@@ -1068,32 +1083,41 @@ async fn handle(
             let chunked = match parse_chunked_mode(s3req.request()) {
                 Ok(mode) => mode,
                 Err(err) => {
+                    let mut resp = DispatchedResponse::legacy(
+                        error_response(&err, &s3req.context().wire_ids),
+                        s3req.context(),
+                    );
+                    append_actual_cors_headers(
+                        &state,
+                        &mut resp,
+                        &bucket,
+                        origin.as_deref(),
+                        method,
+                        &request_admission,
+                        None,
+                    )
+                    .await;
                     return Ok(response_to_hyper_with_request_body(
                         &state,
-                        DispatchedResponse::legacy(
-                            error_response(&err, &s3req.context().wire_ids),
-                            s3req.context(),
-                        ),
+                        resp,
                         body,
                         Some(request_admission),
-                    ))
+                    ));
                 }
             };
             let context = s3req.context().clone();
-            let mut resp = DispatchedResponse::legacy(
-                handle_streaming_part(
-                    Arc::clone(&state),
-                    s3req,
-                    &mut body,
-                    bucket.clone(),
-                    key,
-                    upload_id,
-                    part_number,
-                    chunked,
-                )
-                .await,
-                &context,
-            );
+            let (response, cors_source) = handle_streaming_part(
+                Arc::clone(&state),
+                s3req,
+                &mut body,
+                bucket.clone(),
+                key,
+                upload_id,
+                part_number,
+                chunked,
+            )
+            .await;
+            let mut resp = DispatchedResponse::legacy(response, &context);
             append_actual_cors_headers(
                 &state,
                 &mut resp,
@@ -1101,7 +1125,7 @@ async fn handle(
                 origin.as_deref(),
                 method,
                 &request_admission,
-                None,
+                Some(&cors_source),
             )
             .await;
             return Ok(response_to_hyper_with_request_body(
@@ -1133,11 +1157,10 @@ async fn handle(
             let origin = s3req.request().header("origin").map(str::to_string);
             let method = s3req.request().method.as_str().to_string();
             let context = s3req.context().clone();
-            let mut resp = DispatchedResponse::legacy(
+            let (response, cors_source) =
                 handle_streaming_post_object(Arc::clone(&state), s3req, &mut body, bucket.clone())
-                    .await,
-                &context,
-            );
+                    .await;
+            let mut resp = DispatchedResponse::legacy(response, &context);
             append_actual_cors_headers(
                 &state,
                 &mut resp,
@@ -1145,7 +1168,7 @@ async fn handle(
                 origin.as_deref(),
                 &method,
                 &request_admission,
-                None,
+                Some(&cors_source),
             )
             .await;
             return Ok(response_to_hyper_with_request_body(
@@ -2676,6 +2699,19 @@ async fn handle_streaming_post_object(
     request: ServiceRequest,
     body: &mut TrackedIncoming,
     bucket: BucketName,
+) -> (S3Response, crate::coordinator::BucketCorsSource) {
+    let mut source = crate::coordinator::BucketCorsSource::before_acquisition();
+    let response =
+        handle_streaming_post_object_inner(state, request, body, bucket, &mut source).await;
+    (response, source)
+}
+
+async fn handle_streaming_post_object_inner(
+    state: Arc<ServerState>,
+    request: ServiceRequest,
+    body: &mut TrackedIncoming,
+    bucket: BucketName,
+    cors_source: &mut crate::coordinator::BucketCorsSource,
 ) -> S3Response {
     let trace = request.trace().clone();
     let wire_ids = request.context().wire_ids.clone();
@@ -2816,35 +2852,44 @@ async fn handle_streaming_post_object(
                                 let abort_guard_for_worker = Arc::clone(&abort_guard);
                                 let ctx_res = spawn_blocking_with_trace(trace.clone(), move || {
                                     let frontend = acquire_frontend(&st);
-                                    let result = frontend.prepare_streaming_post_object(
+                                    let result = frontend.prepare_streaming_post_object_with_cors(
                                         req.request(),
                                         bucket_clone.as_str(),
                                         &fields_clone,
                                         file_name.as_deref(),
                                     );
-                                    result.map(|ctx| {
+                                    result.and_then(|ctx| {
                                         let ctx = Arc::new(ctx);
                                         abort_guard_for_worker.arm_post(&ctx);
-                                        ctx
+                                        Ok(ctx)
                                     })
                                 })
                                 .await;
                                 match ctx_res {
-                                    Ok(Ok(c)) => {
+                                    Ok(result) => {
+                                        let (result, source) = result.into_parts();
+                                        *cors_source = source;
+                                        let c = match result {
+                                            Ok(c) => c,
+                                            Err(err) => {
+                                                return finish_streaming_post_rejection(
+                                                    error_response(&err, &wire_ids),
+                                                    body,
+                                                    idle_timeout,
+                                                )
+                                                .await;
+                                            }
+                                        };
                                         post_checksum_hasher = c.checksum.as_ref().map(|claim| {
                                             checksum::ChecksumHasher::new(claim.algorithm())
                                         });
                                         ctx = Some(c);
                                     }
-                                    Ok(Err(err)) => {
-                                        return finish_streaming_post_rejection(
-                                            error_response(&err, &wire_ids),
-                                            body,
-                                            idle_timeout,
-                                        )
-                                        .await;
+                                    Err(_) => {
+                                        *cors_source =
+                                            crate::coordinator::BucketCorsSource::acquisition_unknown();
+                                        return internal_error_response(&wire_ids);
                                     }
-                                    Err(_) => return internal_error_response(&wire_ids),
                                 }
                             }
                             PostMultipartEvent::FileChunk(data) => {
@@ -3883,6 +3928,34 @@ async fn handle_streaming_part(
     upload_id: String,
     part_number: String,
     chunked: ChunkedMode,
+) -> (S3Response, crate::coordinator::BucketCorsSource) {
+    let mut source = crate::coordinator::BucketCorsSource::before_acquisition();
+    let response = handle_streaming_part_inner(
+        state,
+        request,
+        body,
+        bucket,
+        key,
+        upload_id,
+        part_number,
+        chunked,
+        &mut source,
+    )
+    .await;
+    (response, source)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_streaming_part_inner(
+    state: Arc<ServerState>,
+    request: ServiceRequest,
+    body: &mut TrackedIncoming,
+    bucket: BucketName,
+    key: String,
+    upload_id: String,
+    part_number: String,
+    chunked: ChunkedMode,
+    cors_source: &mut crate::coordinator::BucketCorsSource,
 ) -> S3Response {
     let trace = request.trace().clone();
     let wire_ids = request.context().wire_ids.clone();
@@ -3909,33 +3982,40 @@ async fn handle_streaming_part(
     let ctx = match spawn_blocking_with_trace(trace, move || {
         let frontend = acquire_frontend(&state2);
         let s3req = request.request();
-        let result = frontend.prepare_streaming_part(
+        let result = frontend.prepare_streaming_part_with_cors(
             s3req,
             bucket_clone.as_str(),
             &key_clone,
             &upload_id_clone,
             &part_number,
         );
-        result.map(|ctx| {
+        result.and_then(|ctx| {
             let ctx = Arc::new(ctx);
             abort_guard_for_prepare.arm_part(&ctx);
-            ctx
+            Ok(ctx)
         })
     })
     .await
     {
-        Ok(Ok(ctx)) => ctx,
-        Ok(Err(err)) => {
-            return finish_streaming_prepare_failure(
-                error_response(&err, &wire_ids),
-                &err,
-                has_auth_attempt,
-                body,
-                idle_timeout,
-            )
-            .await
+        Ok(result) => {
+            let (result, source) = result.into_parts();
+            *cors_source = source;
+            match result {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    return finish_streaming_prepare_failure(
+                        error_response(&err, &wire_ids),
+                        &err,
+                        has_auth_attempt,
+                        body,
+                        idle_timeout,
+                    )
+                    .await;
+                }
+            }
         }
         Err(_) => {
+            *cors_source = crate::coordinator::BucketCorsSource::acquisition_unknown();
             let err = internal_error();
             return finish_streaming_prepare_failure(
                 internal_error_response(&wire_ids),

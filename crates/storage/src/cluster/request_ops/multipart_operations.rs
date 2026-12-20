@@ -114,7 +114,7 @@ impl super::StorageCluster {
             Option<StoredObject>,
         ) -> Result<(T, CreateStreamUploadReq), E>,
     ) -> Result<Result<T, E>, BucketSnapshotLoadError> {
-        self.create_put_object_stream_session_with_route_validation(
+        self.create_put_object_stream_session_with_route_validation_without_observation(
             super::PutObjectMutationEffectRoute {
                 bucket_pg_id: self.bucket_metadata_pg(bucket),
                 object_pg_id: self.object_metadata_pg(bucket, key),
@@ -151,7 +151,56 @@ impl super::StorageCluster {
         .map_err(crate::BucketSnapshotLoadFailure::from)
     }
 
-    pub(super) fn create_put_object_stream_session_with_route_validation<T, E>(
+    pub(super) fn create_put_object_stream_session_with_route_validation_without_observation<T, E>(
+        &self,
+        route: super::PutObjectMutationEffectRoute<'_>,
+        require_valid_route: impl FnMut() -> Result<(), StoreError>,
+        request: BucketSnapshotRequest,
+        cleanup_after: Option<u64>,
+        mut action: impl FnMut(
+            BucketSnapshot,
+            Option<StoredObject>,
+        ) -> Result<(T, CreateStreamUploadReq), E>,
+    ) -> Result<Result<T, E>, BucketSnapshotLoadError> {
+        self.create_put_object_stream_session_with_route_validation_observed(
+            route,
+            require_valid_route,
+            request,
+            cleanup_after,
+            |snapshot, existing| ((), action(snapshot, existing)),
+        )
+        .0
+    }
+
+    /// Retain the latest authorization observation even if session creation
+    /// subsequently fails during installation, retry, or reservation release.
+    pub(super) fn create_put_object_stream_session_with_route_validation_observed<T, E, O>(
+        &self,
+        route: super::PutObjectMutationEffectRoute<'_>,
+        mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
+        request: BucketSnapshotRequest,
+        cleanup_after: Option<u64>,
+        mut action: impl FnMut(
+            BucketSnapshot,
+            Option<StoredObject>,
+        ) -> (O, Result<(T, CreateStreamUploadReq), E>),
+    ) -> (Result<Result<T, E>, BucketSnapshotLoadError>, Option<O>) {
+        let mut latest_observation = None;
+        let outcome = self.create_put_object_stream_session_with_route_validation(
+            route,
+            &mut require_valid_route,
+            request,
+            cleanup_after,
+            |snapshot, existing| {
+                let (observation, result) = action(snapshot, existing);
+                latest_observation = Some(observation);
+                result
+            },
+        );
+        (outcome, latest_observation)
+    }
+
+    fn create_put_object_stream_session_with_route_validation<T, E>(
         &self,
         route: super::PutObjectMutationEffectRoute<'_>,
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,

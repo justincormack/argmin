@@ -1010,6 +1010,61 @@ fn test_post_object_default_success_headers() {
 }
 
 #[test]
+fn test_post_object_actual_cors_headers() {
+    s3_tests::run(async {
+        let client = CTX.client();
+        let bucket = setup_bucket().await;
+        let cors = aws_sdk_s3::types::CorsConfiguration::builder()
+            .cors_rules(
+                aws_sdk_s3::types::CorsRule::builder()
+                    .allowed_origins("https://example.com")
+                    .allowed_methods("POST")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        client
+            .put_bucket_cors()
+            .bucket(&bucket)
+            .cors_configuration(cors)
+            .send()
+            .await
+            .unwrap();
+        client
+            .get_bucket_cors()
+            .bucket(&bucket)
+            .send()
+            .await
+            .unwrap();
+
+        let fields = sigv4_fields(&bucket, "post-cors-object", &[]);
+        let response = post_object_raw_to_test_endpoint_with_headers(
+            CTX.endpoint(),
+            CTX.tls_ca_pem(),
+            &bucket,
+            &fields,
+            b"post payload",
+            "upload.txt",
+            &[("Origin".to_string(), "https://example.com".to_string())],
+        );
+        assert_eq!(response.status, 204, "{}", response.body);
+        assert_eq!(
+            response_header_value(&response, "access-control-allow-origin"),
+            Some("https://example.com")
+        );
+        client
+            .delete_object()
+            .bucket(&bucket)
+            .key("post-cors-object")
+            .send()
+            .await
+            .unwrap();
+        s3_tests::delete_bucket_retrying_operation_aborted(client, &bucket).await;
+    });
+}
+
+#[test]
 fn test_post_object_ignores_expected_bucket_owner() {
     s3_tests::run(async {
         let client = CTX.client();

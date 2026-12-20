@@ -47,7 +47,7 @@ use super::bucket_handles::{BucketHandleLoader, BucketHandleRequest};
 use super::request_types::{
     AppendStreamPartRequest, BeginStreamPartRequest, CompleteMultipartUploadRequest, CompletePart,
     CreateMultipartUploadRequest, FinalizeStreamPartRequest, ListMultipartUploadsRequest,
-    ListPartsRequest, MultipartObjectRequest,
+    ListPartsRequest, MultipartObjectRequest, UploadPartTargetInput,
 };
 use super::response_types::{
     BeginStreamPartResult, CompleteMultipartUploadResult, CreateMultipartUploadResult,
@@ -55,8 +55,8 @@ use super::response_types::{
     MultipartUploadEntry, PartEntry, UploadPartResult,
 };
 use super::{
-    compute_checksum, optional_list_object_key, Coordinator, MAX_MULTIPART_PARTS, MIN_PART_SIZE,
-    TRACE_TARGET,
+    compute_checksum, optional_list_object_key, BucketCorsResult, BucketCorsSource, Coordinator,
+    MAX_MULTIPART_PARTS, MIN_PART_SIZE, TRACE_TARGET,
 };
 #[cfg(test)]
 use super::{
@@ -360,6 +360,24 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         req: &BeginStreamPartRequest<'_>,
     ) -> Result<BeginStreamPartResult, ServerError> {
+        self.begin_stream_part_with_optional_cors_on_admitted_route(admission, req, false)
+            .into_result()
+    }
+
+    pub fn begin_stream_part_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &BeginStreamPartRequest<'_>,
+    ) -> BucketCorsResult<BeginStreamPartResult, ServerError> {
+        self.begin_stream_part_with_optional_cors_on_admitted_route(admission, req, true)
+    }
+
+    fn begin_stream_part_with_optional_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &BeginStreamPartRequest<'_>,
+        capture_cors: bool,
+    ) -> BucketCorsResult<BeginStreamPartResult, ServerError> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::begin_stream_part",
@@ -369,48 +387,72 @@ impl Coordinator {
             req.upload.upload_id(),
             req.part_number
         );
-        Self::validate_upload_part_number(req.part_number)?;
-        self.require_storage_route_admission(admission)?;
-        let route = admission
-            .active_multipart_object_route(req.upload.bucket_name_typed(), req.upload.key_typed())
-            .map_err(super::map_store_failure)?;
+        let route = (|| {
+            Self::validate_upload_part_number(req.part_number)?;
+            self.require_storage_route_admission(admission)?;
+            admission
+                .active_multipart_object_route(
+                    req.upload.bucket_name_typed(),
+                    req.upload.key_typed(),
+                )
+                .map_err(super::map_store_failure)
+        })();
+        let route = match route {
+            Ok(route) => route,
+            Err(error) => return BucketCorsResult::before_acquisition(Err(error)),
+        };
         let request = BucketHandleRequest::new()
             .requiring_policy_view()
             .requiring_bucket_tags_if_abac_enabled();
-        let authorized = self.with_bucket_write_handle_on_admitted_route(
-            admission,
-            &req.upload,
-            request,
-            |bucket_handle| {
-                let upload = route
-                    .load_multipart_upload_for_part(req.upload.upload_id())
-                    .map_err(|error| {
-                        Self::map_multipart_management_failure(req.upload.upload_id(), error)
-                    })?;
-                self.authorize_begin_stream_part_with_upload(req, &bucket_handle, upload)
-            },
-        )?;
-        #[cfg(test)]
-        if self.should_probe_begin_stream_part_session(req.upload.bucket_name()) {
-            let object_pg_ready = route.try_probe_object_pg_available().map_err(|error| {
-                Self::map_multipart_management_failure(req.upload.upload_id(), error)
-            })?;
-            if !object_pg_ready {
-                return Err(ServerError::InternalError {
-                    reason: "test probe: object pg still locked before begin_stream_part session"
-                        .to_string(),
-                });
+        let authorize = |bucket_handle| {
+            let upload = route
+                .load_multipart_upload_for_part(req.upload.upload_id())
+                .map_err(|error| {
+                    Self::map_multipart_management_failure(req.upload.upload_id(), error)
+                })?;
+            self.authorize_begin_stream_part_with_upload(req, &bucket_handle, upload)
+        };
+        let authorized = if capture_cors {
+            self.with_bucket_write_handle_with_cors_on_admitted_route(
+                admission,
+                &req.upload,
+                request,
+                authorize,
+            )
+        } else {
+            BucketCorsResult::before_acquisition(self.with_bucket_write_handle_on_admitted_route(
+                admission,
+                &req.upload,
+                request,
+                authorize,
+            ))
+        };
+        authorized.and_then(|authorized| {
+            #[cfg(test)]
+            if self.should_probe_begin_stream_part_session(req.upload.bucket_name()) {
+                let object_pg_ready = route.try_probe_object_pg_available().map_err(|error| {
+                    Self::map_multipart_management_failure(req.upload.upload_id(), error)
+                })?;
+                if !object_pg_ready {
+                    return Err(ServerError::InternalError {
+                        reason:
+                            "test probe: object pg still locked before begin_stream_part session"
+                                .to_string(),
+                    });
+                }
             }
-        }
-        let checksum_algorithm = authorized.checksum_algorithm;
-        let session_id = Self::random_session_id("failed to generate session ID")?;
-        let session_id = route
-            .create_upload_part_stream_session(authorized.upload, &session_id)
-            .map_err(|error| Self::map_upload_part_stream_error(req.upload.upload_id(), error))?;
-        Ok(BeginStreamPartResult {
-            session_id,
-            checksum_algorithm,
-            sse_customer: authorized.sse_customer,
+            let checksum_algorithm = authorized.checksum_algorithm;
+            let session_id = Self::random_session_id("failed to generate session ID")?;
+            let session_id = route
+                .create_upload_part_stream_session(authorized.upload, &session_id)
+                .map_err(|error| {
+                    Self::map_upload_part_stream_error(req.upload.upload_id(), error)
+                })?;
+            Ok(BeginStreamPartResult {
+                session_id,
+                checksum_algorithm,
+                sse_customer: authorized.sse_customer,
+            })
         })
     }
 
@@ -1139,12 +1181,129 @@ impl Coordinator {
         admission: &storage::StorageClusterRouteAdmission,
         upload: &MultipartObjectRequest<'_>,
     ) -> Result<(), ServerError> {
+        self.validate_in_progress_multipart_upload_target_with_optional_cors_on_admitted_route(
+            admission, upload, false,
+        )
+        .into_result()
+    }
+
+    fn validate_in_progress_multipart_upload_target_on_admitted_route_raw(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        upload: &MultipartObjectRequest<'_>,
+    ) -> Result<(), ServerError> {
         self.require_storage_route_admission(admission)?;
         admission
             .active_multipart_object_route(upload.bucket_name_typed(), upload.key_typed())
             .map_err(super::map_store_failure)?
             .require_in_progress_multipart_upload(upload.upload_id())
             .map_err(|error| Self::map_multipart_management_failure(upload.upload_id(), error))
+    }
+
+    fn validate_in_progress_multipart_upload_target_with_optional_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        upload: &MultipartObjectRequest<'_>,
+        capture_cors: bool,
+    ) -> BucketCorsResult<(), ServerError> {
+        self.with_multipart_target_bucket_snapshot(
+            admission,
+            upload.bucket_name_typed(),
+            capture_cors,
+            || {
+                self.validate_in_progress_multipart_upload_target_on_admitted_route_raw(
+                    admission, upload,
+                )
+            },
+        )
+    }
+
+    /// Select the UploadPart target only after establishing which bucket
+    /// snapshot exists. Invalid IDs must not hide NoSuchBucket, and the same
+    /// snapshot supplies CORS for an invalid or absent upload.
+    pub fn select_upload_part_target_on_admitted_route<'a>(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        target: UploadPartTargetInput<'a>,
+        capture_cors: bool,
+    ) -> BucketCorsResult<MultipartObjectRequest<'a>, ServerError> {
+        self.with_multipart_target_bucket_snapshot(admission, target.bucket, capture_cors, || {
+            let upload_id = UploadId::try_from(target.upload_id.to_owned()).map_err(|_| {
+                ServerError::NoSuchUpload {
+                    upload_id: target.upload_id.to_owned(),
+                }
+            })?;
+            let key = storage::ObjectKey::try_from(target.key.to_owned()).map_err(|error| {
+                ServerError::InvalidRequest {
+                    reason: error.to_string(),
+                }
+            })?;
+            let upload = MultipartObjectRequest::new(
+                target.bucket.clone(),
+                key,
+                upload_id,
+                target.requester,
+                target.expected_bucket_owner,
+            );
+            self.validate_in_progress_multipart_upload_target_on_admitted_route_raw(
+                admission, &upload,
+            )?;
+            Ok(upload)
+        })
+    }
+
+    fn with_multipart_target_bucket_snapshot<T>(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        bucket: &storage::BucketName,
+        capture_cors: bool,
+        action: impl FnOnce() -> Result<T, ServerError>,
+    ) -> BucketCorsResult<T, ServerError> {
+        if let Err(error) = self.require_storage_route_admission(admission) {
+            return BucketCorsResult::before_acquisition(Err(error));
+        }
+        let route = match admission.active_bucket_route(bucket) {
+            Ok(route) => route,
+            Err(error) => {
+                return BucketCorsResult::before_acquisition(Err(super::map_store_failure(error)));
+            }
+        };
+        let request = BucketHandleRequest::new();
+        let request = if capture_cors {
+            request.requiring_cors_view()
+        } else {
+            request
+        };
+        match route.with_bucket_write_snapshot_and_release(
+            request.resolve_to_storage_request(),
+            |snapshot| {
+                let source = if capture_cors {
+                    BucketCorsSource::from_snapshot(&snapshot)
+                        .map_err(|error| (error, BucketCorsSource::evidence_unavailable()))?
+                } else {
+                    BucketCorsSource::before_acquisition()
+                };
+                match action() {
+                    Ok(value) => Ok((value, source)),
+                    Err(error) => Err((error, source)),
+                }
+            },
+        ) {
+            Ok(completion) => BucketCorsResult::after_reservation_release(
+                completion.action,
+                completion.release,
+                BucketHandleLoader::map_bucket_snapshot_error,
+            ),
+            Err(error) => {
+                let error = BucketHandleLoader::map_bucket_snapshot_error(error);
+                let source = if matches!(error, ServerError::BucketNotFound { .. }) {
+                    BucketCorsSource::missing_bucket()
+                } else {
+                    BucketCorsSource::acquisition_unknown()
+                };
+                BucketCorsResult::new(Err(error), source)
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]

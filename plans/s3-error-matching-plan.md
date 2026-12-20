@@ -148,10 +148,27 @@ regressions, including competing failures and cleanup where applicable.
      Reservation release failure and cancellation regressions cover both
      provenance and request lifetime. Targeted AWS comparisons pin actual
      CORS headers on a signed successful PUT and a pre-acquisition 411.
-   - [ ] Migrate UploadPart, POST Object and other operation families to
-     request-owned bucket snapshots. Their actual-response CORS worker still
-     reopens the bucket after dispatch. Cover deletion and recreation after
-     dispatch, plus failures before a bucket snapshot is available.
+   - [x] UploadPart and POST Object carry CORS from their authorization bucket
+     snapshots through body verification and final response rendering. An
+     UploadPart target rejection captures CORS with the target precheck, which
+     precedes header validation and current-policy authorization; a later
+     authorization snapshot supersedes that precheck view. Missing buckets
+     suppress late lookups, while failures before a bucket observation retain
+     independent CORS enrichment. UploadPart uses the same target validation
+     and object-scoped authentication with or without Origin, preserving
+     NoSuchBucket ahead of malformed upload IDs and the route-specific
+     wrong-region hint. Storage returns
+     the latest POST authorization observation alongside session-creation
+     failures, including failures after retries or reservation cleanup.
+     UploadPart query-shape rejection retains the router-selected bucket for
+     pre-acquisition CORS enrichment, while missing and empty upload IDs keep
+     their InvalidArgument precedence over bucket existence.
+     Deletion, recreation and post-authorization failure regressions cover
+     successful responses and rejected bodies. Targeted AWS tests pin actual
+     CORS headers and exact error codes for UploadPart with a missing upload
+     or bucket.
+   - [ ] Migrate other operation families to request-owned bucket snapshots.
+     Their actual-response CORS worker still reopens the bucket after dispatch.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection
    from the migrated paths. Require compile-fail coverage for forbidden
    constructions and wire evidence for each permitted response. Avoid a

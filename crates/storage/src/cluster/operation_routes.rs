@@ -1425,7 +1425,7 @@ impl<'admission> ActivePutObjectRoute<'admission> {
     ) -> Result<Result<T, E>, crate::BucketSnapshotLoadFailure> {
         self.admission
             .cluster
-            .create_put_object_stream_session_with_route_validation(
+            .create_put_object_stream_session_with_route_validation_without_observation(
                 self.effect_route(),
                 || self.admission.require_valid_now_raw(),
                 request,
@@ -1433,6 +1433,34 @@ impl<'admission> ActivePutObjectRoute<'admission> {
                 action,
             )
             .map_err(crate::BucketSnapshotLoadFailure::from)
+    }
+
+    /// Return the latest callback observation alongside session creation.
+    /// An installation failure after authorization still retains that
+    /// observation, including when the operation retried first.
+    pub fn create_stream_session_observed<T, E, O>(
+        &self,
+        request: BucketSnapshotRequest,
+        cleanup_after: Option<u64>,
+        action: impl FnMut(
+            BucketSnapshot,
+            Option<StoredObject>,
+        ) -> (O, Result<(T, CreateStreamUploadReq), E>),
+    ) -> (Result<Result<T, E>, crate::BucketSnapshotLoadFailure>, Option<O>) {
+        let (outcome, observation) = self
+            .admission
+            .cluster
+            .create_put_object_stream_session_with_route_validation_observed(
+                self.effect_route(),
+                || self.admission.require_valid_now_raw(),
+                request,
+                cleanup_after,
+                action,
+            );
+        (
+            outcome.map_err(crate::BucketSnapshotLoadFailure::from),
+            observation,
+        )
     }
 
     pub fn create_stream_session_record(

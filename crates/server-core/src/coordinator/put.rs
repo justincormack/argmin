@@ -10,8 +10,9 @@ use super::bucket_handles::{BucketHandleLoader, BucketHandleRequest, LoadedBucke
 use super::{
     ActiveWriteEncryption, AppendStreamPutRequest, AuthorizePutObjectRequest,
     AuthorizedFinalizeStreamPutRequest, AuthorizedPutObjectCommitRequest, AuthorizedPutObjectWrite,
-    AuthorizedWriteTags, Coordinator, FinalizeStreamPutRequest, ObjectRequest, PreparedStreamPut,
-    PutObjectPolicyContext, PutObjectRequest, PutObjectResult, INTERNAL_SEGMENT_SIZE, TRACE_TARGET,
+    AuthorizedWriteTags, BucketCorsResult, BucketCorsSource, Coordinator, FinalizeStreamPutRequest,
+    ObjectRequest, PreparedStreamPut, PutObjectPolicyContext, PutObjectRequest, PutObjectResult,
+    INTERNAL_SEGMENT_SIZE, TRACE_TARGET,
 };
 use crate::error::{commit_direct_put, finalize_stream_put, ServerError};
 use crate::etag::format_etag;
@@ -379,19 +380,73 @@ impl Coordinator {
         req: &AuthorizePutObjectRequest<'_>,
         cleanup_after: Option<u64>,
     ) -> Result<PreparedStreamPut, ServerError> {
-        self.require_storage_route_admission(admission)?;
-        let route = admission
-            .active_put_object_route(req.object.bucket_name_typed(), req.object.key_typed())
-            .map_err(super::map_store_failure)?;
-        let session_id = Self::random_session_id("failed to generate session ID")?;
+        self.begin_stream_put_with_optional_cors_on_admitted_route(
+            admission,
+            req,
+            cleanup_after,
+            false,
+        )
+        .into_result()
+    }
+
+    pub fn begin_stream_put_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &AuthorizePutObjectRequest<'_>,
+        cleanup_after: Option<u64>,
+    ) -> BucketCorsResult<PreparedStreamPut, ServerError> {
+        self.begin_stream_put_with_optional_cors_on_admitted_route(
+            admission,
+            req,
+            cleanup_after,
+            true,
+        )
+    }
+
+    fn begin_stream_put_with_optional_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &AuthorizePutObjectRequest<'_>,
+        cleanup_after: Option<u64>,
+        capture_cors: bool,
+    ) -> BucketCorsResult<PreparedStreamPut, ServerError> {
+        let route = (|| {
+            self.require_storage_route_admission(admission)?;
+            admission
+                .active_put_object_route(req.object.bucket_name_typed(), req.object.key_typed())
+                .map_err(super::map_store_failure)
+        })();
+        let route = match route {
+            Ok(route) => route,
+            Err(error) => return BucketCorsResult::before_acquisition(Err(error)),
+        };
+        let session_id = match Self::random_session_id("failed to generate session ID") {
+            Ok(session_id) => session_id,
+            Err(error) => return BucketCorsResult::before_acquisition(Err(error)),
+        };
         let request = BucketHandleRequest::new()
             .requiring_policy_view()
             .requiring_bucket_tags_if_abac_enabled();
-        route
-            .create_stream_session(
-                request.resolve_to_storage_request(),
-                cleanup_after,
-                |snapshot, existing_object| {
+        let request = if capture_cors {
+            request.requiring_cors_view()
+        } else {
+            request
+        };
+        let (outcome, observed_source) = route.create_stream_session_observed(
+            request.resolve_to_storage_request(),
+            cleanup_after,
+            |snapshot, existing_object| {
+                let source = if capture_cors {
+                    match BucketCorsSource::from_snapshot(&snapshot) {
+                        Ok(source) => source,
+                        Err(error) => {
+                            return (BucketCorsSource::evidence_unavailable(), Err(error));
+                        }
+                    }
+                } else {
+                    BucketCorsSource::before_acquisition()
+                };
+                let result = (|| {
                     let bucket = self
                         .bucket_handle_loader()
                         .load_bucket_handle_from_snapshot(
@@ -422,9 +477,27 @@ impl Coordinator {
                         },
                         create,
                     ))
-                },
-            )
-            .map_err(BucketHandleLoader::map_bucket_snapshot_error)?
+                })();
+                (source, result)
+            },
+        );
+        match outcome {
+            Ok(result) => BucketCorsResult::new(
+                result,
+                observed_source.unwrap_or_else(BucketCorsSource::acquisition_unknown),
+            ),
+            Err(error) => {
+                let error = BucketHandleLoader::map_bucket_snapshot_error(error);
+                let source = observed_source.unwrap_or_else(|| {
+                    if matches!(error, ServerError::BucketNotFound { .. }) {
+                        BucketCorsSource::missing_bucket()
+                    } else {
+                        BucketCorsSource::acquisition_unknown()
+                    }
+                });
+                BucketCorsResult::new(Err(error), source)
+            }
+        }
     }
 
     #[cfg(test)]
