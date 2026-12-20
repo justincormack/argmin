@@ -5,7 +5,9 @@ use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::{ClusterEpoch, ObjectPgActionError, StorageCluster, StoreError};
+use crate::{
+    BucketSnapshotLoadError, ClusterEpoch, ObjectPgActionError, StorageCluster, StoreError,
+};
 
 /// Opaque guard for a storage-owned deterministic failure scenario.
 pub struct TestStorageFailureGuard {
@@ -52,6 +54,9 @@ pub trait StorageClusterFailureTestSupport {
 
     /// Fail reclaim claim release with a storage I/O error.
     fn test_fail_reclaim_claim_release(&self) -> TestStorageFailureGuard;
+
+    /// Fail bucket write reservation release before the storage effect.
+    fn test_fail_bucket_write_reservation_release(&self) -> TestStorageFailureGuard;
 
     /// Fail every payload-shard read with storage-node resource exhaustion.
     fn test_fail_payload_shard_reads_with_resource_exhaustion(&self) -> TestStorageFailureGuard;
@@ -173,6 +178,18 @@ impl StorageClusterFailureTestSupport for StorageCluster {
             Err(injected_reclaim_io(
                 "injected reclaim claim release failure",
             ))
+        }));
+        TestStorageFailureGuard::new(guard, invocations)
+    }
+
+    fn test_fail_bucket_write_reservation_release(&self) -> TestStorageFailureGuard {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let hook_invocations = Arc::clone(&invocations);
+        let guard = self.test_install_before_bucket_reservation_release_hook(Arc::new(move || {
+            hook_invocations.fetch_add(1, Ordering::SeqCst);
+            Err(BucketSnapshotLoadError::Store(injected_cleanup_io(
+                "injected bucket write reservation release failure",
+            )))
         }));
         TestStorageFailureGuard::new(guard, invocations)
     }

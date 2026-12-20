@@ -128,10 +128,30 @@ regressions, including competing failures and cleanup where applicable.
      view. Validation failures before authorization retain the precheck view.
      Confirmed missing buckets suppress later CORS lookups. Failures before
      bucket acquisition still load CORS independently.
-   - [ ] Migrate the streaming CORS worker and other operation families to
-     request-owned bucket snapshots. The worker currently reopens the bucket
-     after dispatch. Cover deletion and recreation after streaming dispatch,
-     plus failures before a bucket snapshot is available.
+     Buffered wrong-region GET and PUT use the same bucket observation for
+     the region hint and CORS evidence. A failed CORS observation preserves
+     AuthorizationHeaderMalformed and suppresses a later bucket lookup.
+     Targeted AWS comparisons show that a missing account-regional bucket
+     supplies a name-derived region hint for bucket-level GET, while object
+     GET and PUT omit the hint, with or without Origin. Typed object paths
+     follow that route distinction.
+   - [x] Streaming PUT carries CORS evidence from its authorization snapshot
+     through body verification, direct and promoted finalization, and failure
+     rendering. Deletion and recreation after dispatch cannot substitute a
+     bucket's rules. Missing buckets suppress a later lookup; authentication
+     and transport failures before acquisition retain the independent lookup.
+     Wrong-region authentication derives the region hint and CORS rules from
+     one bucket observation. A preparation worker failure has unknown
+     acquisition status and suppresses enrichment rather than reopening a
+     bucket by name. Failed optional observation preserves the wrong-region
+     authentication rejection.
+     Reservation release failure and cancellation regressions cover both
+     provenance and request lifetime. Targeted AWS comparisons pin actual
+     CORS headers on a signed successful PUT and a pre-acquisition 411.
+   - [ ] Migrate UploadPart, POST Object and other operation families to
+     request-owned bucket snapshots. Their actual-response CORS worker still
+     reopens the bucket after dispatch. Cover deletion and recreation after
+     dispatch, plus failures before a bucket snapshot is available.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection
    from the migrated paths. Require compile-fail coverage for forbidden
    constructions and wire evidence for each permitted response. Avoid a

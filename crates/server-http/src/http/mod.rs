@@ -683,6 +683,11 @@ pub struct HttpFrontend {
     actual_cors_metadata_lookup_count: std::sync::atomic::AtomicUsize,
 }
 
+enum RegionHintScope<'a> {
+    Bucket(Option<&'a str>),
+    Object(&'a str),
+}
+
 impl Clone for HttpFrontend {
     fn clone(&self) -> Self {
         Self {
@@ -3838,6 +3843,63 @@ impl HttpFrontend {
         )
     }
 
+    fn authenticate_object_with_cors(
+        &self,
+        req: &S3Request,
+        bucket: &BucketName,
+        verify_payload_hash: bool,
+    ) -> crate::coordinator::BucketCorsResult<AuthContext, ServerError> {
+        self.authenticate_with_region_presence(
+            req,
+            verify_payload_hash,
+            RegionHintScope::Object(bucket.as_str()),
+            auth::SigningService::S3,
+            req.path(),
+            |bucket| {
+                let Ok(admission) = self.coordinator.admit_storage_route_for_request() else {
+                    return crate::coordinator::BucketCorsResult::before_acquisition(Ok(false));
+                };
+                #[cfg(test)]
+                contracts::testing::before_region_bucket_observation(self);
+                self.coordinator
+                    .bucket_region_presence_with_cors_on_admitted_route(&admission, bucket)
+            },
+        )
+    }
+
+    fn authenticate_object_with_payload_check(
+        &self,
+        req: &S3Request,
+        verify_payload_hash: bool,
+        bucket: &BucketName,
+    ) -> Result<AuthContext, ServerError> {
+        self.authenticate_with_region_presence(
+            req,
+            verify_payload_hash,
+            RegionHintScope::Object(bucket.as_str()),
+            auth::SigningService::S3,
+            req.path(),
+            |bucket| self.region_presence_without_cors(bucket),
+        )
+        .into_result()
+    }
+
+    fn region_presence_without_cors(
+        &self,
+        bucket: &BucketName,
+    ) -> crate::coordinator::BucketCorsResult<bool, ServerError> {
+        let exists = self
+            .coordinator
+            .admit_storage_route_for_request()
+            .ok()
+            .is_some_and(|admission| {
+                self.coordinator
+                    .bucket_exists_on_admitted_route(&admission, bucket)
+                    .unwrap_or(false)
+            });
+        crate::coordinator::BucketCorsResult::before_acquisition(Ok(exists))
+    }
+
     fn authenticate_with_payload_check_for_service(
         &self,
         req: &S3Request,
@@ -3846,7 +3908,33 @@ impl HttpFrontend {
         expected_service: auth::SigningService,
         canonical_path: &str,
     ) -> Result<AuthContext, ServerError> {
-        let now = current_auth_epoch_secs()?;
+        self.authenticate_with_region_presence(
+            req,
+            verify_payload_hash,
+            RegionHintScope::Bucket(bucket),
+            expected_service,
+            canonical_path,
+            |bucket| self.region_presence_without_cors(bucket),
+        )
+        .into_result()
+    }
+
+    fn authenticate_with_region_presence(
+        &self,
+        req: &S3Request,
+        verify_payload_hash: bool,
+        scope: RegionHintScope<'_>,
+        expected_service: auth::SigningService,
+        canonical_path: &str,
+        region_presence: impl FnOnce(
+            &BucketName,
+        ) -> crate::coordinator::BucketCorsResult<bool, ServerError>,
+    ) -> crate::coordinator::BucketCorsResult<AuthContext, ServerError> {
+        let before = crate::coordinator::BucketCorsResult::before_acquisition;
+        let now = match current_auth_epoch_secs() {
+            Ok(now) => now,
+            Err(error) => return before(Err(error)),
+        };
 
         let auth_result = authenticate_request(
             req.method.as_str(),
@@ -3866,42 +3954,52 @@ impl HttpFrontend {
             // Missing x-amz-date when declared as signed → AccessDenied
             // AWS: "AWS authentication requires a valid Date or x-amz-date header"
             Err(auth::AuthError::MissingSignedHeader { header }) if header == "x-amz-date" => {
-                return Err(ServerError::Auth(auth::AuthError::AccessDenied));
+                return before(Err(ServerError::Auth(auth::AuthError::AccessDenied)));
             }
             Err(auth::AuthError::UnsupportedAuthType) => {
                 if let Some(err) = Self::unsupported_sigv2_error(
                     req.header("authorization"),
                     self.coordinator.region(),
                 ) {
-                    return Err(err);
+                    return before(Err(err));
                 }
-                return Err(ServerError::Auth(auth::AuthError::UnsupportedAuthType));
+                return before(Err(ServerError::Auth(auth::AuthError::UnsupportedAuthType)));
             }
             Err(auth::AuthError::InvalidHeaderCredentialRegion {
                 provided_region,
                 expected_region,
             }) => {
-                let bucket_region_header = if let Some(bucket) = bucket {
-                    let bucket = parse_bucket_name(bucket)?;
-                    self.coordinator
-                        .admit_storage_route_for_request()
-                        .ok()
-                        .is_some_and(|admission| {
-                            self.coordinator
-                                .bucket_exists_on_admitted_route(&admission, &bucket)
-                                .unwrap_or(false)
-                        })
-                        || self.account_regional_bucket_region_is_known(&bucket)
-                } else {
-                    false
+                let bucket = match scope {
+                    RegionHintScope::Bucket(bucket) => bucket.map(|name| (name, true)),
+                    RegionHintScope::Object(bucket) => Some((bucket, false)),
                 };
-                return Err(ServerError::WrongRegion {
-                    provided_region,
-                    expected_region,
-                    bucket_region_header,
+                let (presence, name_has_region_hint) = if let Some((bucket, allow_name_hint)) =
+                    bucket
+                {
+                    let bucket = match parse_bucket_name(bucket) {
+                        Ok(bucket) => bucket,
+                        Err(error) => return before(Err(error)),
+                    };
+                    (
+                        region_presence(&bucket),
+                        allow_name_hint && self.account_regional_bucket_region_is_known(&bucket),
+                    )
+                } else {
+                    (
+                        crate::coordinator::BucketCorsResult::before_acquisition(Ok(false)),
+                        false,
+                    )
+                };
+                return presence.map_outcome(|observation| {
+                    let bucket_region_header = observation.unwrap_or(false) || name_has_region_hint;
+                    Err(ServerError::WrongRegion {
+                        provided_region,
+                        expected_region,
+                        bucket_region_header,
+                    })
                 });
             }
-            Err(err) => return Err(Self::map_auth_error(err)),
+            Err(err) => return before(Err(Self::map_auth_error(err))),
         };
 
         // Verify payload integrity: if the client provided an actual content hash
@@ -3913,16 +4011,16 @@ impl HttpFrontend {
                 if claimed != "UNSIGNED-PAYLOAD" && !claimed.starts_with("STREAMING-") {
                     let actual = auth::canonical::sha256_hex(&req.body);
                     if actual != claimed {
-                        return Err(ServerError::XAmzContentSHA256Mismatch {
+                        return before(Err(ServerError::XAmzContentSHA256Mismatch {
                             client_hash: claimed.to_string(),
                             server_hash: actual,
-                        });
+                        }));
                     }
                 }
             }
         }
 
-        Ok(auth)
+        before(Ok(auth))
     }
 
     fn require_content_sha256_for_sigv4_header_auth(req: &S3Request) -> Result<(), ServerError> {
@@ -3987,6 +4085,34 @@ impl HttpFrontend {
             }
             AuthMode::Anonymous => Ok(()),
         }
+    }
+
+    fn enforce_bucket_region_with_cors(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        auth: &AuthContext,
+    ) -> crate::coordinator::BucketCorsResult<(), ServerError> {
+        if auth.mode == AuthMode::HeaderSigV4
+            && auth
+                .signing_region
+                .as_deref()
+                .is_some_and(|region| region != self.coordinator.region())
+        {
+            return self
+                .coordinator
+                .bucket_region_presence_with_cors_on_admitted_route(admission, bucket)
+                .map_outcome(|observation| {
+                    Err(ServerError::WrongRegion {
+                        provided_region: auth.signing_region.clone().unwrap_or_default(),
+                        expected_region: self.coordinator.region().to_string(),
+                        bucket_region_header: observation.unwrap_or(false),
+                    })
+                });
+        }
+        crate::coordinator::BucketCorsResult::before_acquisition(
+            self.enforce_bucket_region(admission, bucket, auth),
+        )
     }
 
     fn enforce_bucket_region_raw(
@@ -4507,6 +4633,7 @@ impl HttpFrontend {
         StreamingPutRequest::new(selected)
             .prepare(self, uses_aws_chunked_transport)
             .map_err(contracts::Failure::into_error)
+            .into_result()
     }
 
     /// Start a stream-backed `PutObject` session after the body has exceeded

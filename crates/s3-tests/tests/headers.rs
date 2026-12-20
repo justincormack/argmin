@@ -2036,6 +2036,68 @@ fn test_missing_account_regional_bucket_wrong_region_returns_header_malformed() 
 }
 
 #[test]
+fn test_missing_account_regional_bucket_wrong_region_hint_depends_on_route() {
+    s3_tests::run(async {
+        let bucket = unique_account_regional_bucket();
+        let wrong_region = if CTX.region() == "us-east-1" {
+            "us-west-2"
+        } else {
+            "us-east-1"
+        };
+        for (method, object_path) in [("GET", false), ("GET", true), ("PUT", true)] {
+            for origin in [None, Some("https://example.com")] {
+                let path = if object_path {
+                    format!("/{bucket}/probe")
+                } else {
+                    format!("/{bucket}")
+                };
+                let signed = Signer::new(method, &path)
+                    .body_hash(&sha256_hex(b""))
+                    .region(wrong_region)
+                    .sign();
+                let url = format!("{}{}", CTX.endpoint(), path);
+                let mut request = match method {
+                    "GET" => agent().get(&url),
+                    "PUT" => agent().put(&url),
+                    _ => unreachable!(),
+                }
+                .header("Authorization", &signed.authorization)
+                .header("x-amz-date", &signed.amz_date)
+                .header("x-amz-content-sha256", &signed.amz_content_sha256);
+                if let Some(origin) = origin {
+                    request = request.header("Origin", origin);
+                }
+                let mut response = if method == "GET" {
+                    request.call().expect("GET transport error")
+                } else {
+                    request.send(b"").expect("PUT transport error")
+                };
+                let status = response.status().as_u16();
+                let region_hint = response
+                    .headers()
+                    .get("x-amz-bucket-region")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let cors = response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let body = response.body_mut().read_to_string().unwrap();
+                assert_eq!(status, 400, "{method} {origin:?}: {body}");
+                assert_error_code(&body, "AuthorizationHeaderMalformed");
+                assert_eq!(
+                    region_hint.as_deref(),
+                    (!object_path).then_some(CTX.region()),
+                    "{method} object_path={object_path} origin={origin:?}"
+                );
+                assert_eq!(cors, None, "{method} {origin:?}");
+            }
+        }
+    });
+}
+
+#[test]
 fn test_put_object_wrong_region_includes_region_hint() {
     s3_tests::run(async {
         let bucket = setup_bucket().await;

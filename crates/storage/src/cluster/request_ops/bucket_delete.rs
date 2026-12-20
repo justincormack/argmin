@@ -1055,6 +1055,13 @@ impl super::StorageCluster {
         &self,
         reservation: super::DurableBucketWriteReservation,
     ) -> Result<(), BucketSnapshotLoadError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let hook = self.test_hooks.lock().unwrap().before_bucket_reservation_release.clone();
+            if let Some(hook) = hook {
+                hook()?;
+            }
+        }
         let node = self
             .local_map
             .metadata_pg_primary_node(self.operation_epoch(), PgId::new(reservation.pg_id))?;
@@ -1065,6 +1072,17 @@ impl super::StorageCluster {
             )?
             .release_durable_bucket_write_reservation(&reservation.record)?;
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn test_install_before_bucket_reservation_release_hook(
+        &self,
+        hook: super::BucketReservationReleaseTestHook,
+    ) -> super::BucketReservationReleaseTestHookGuard {
+        self.test_hooks.lock().unwrap().before_bucket_reservation_release = Some(hook);
+        super::BucketReservationReleaseTestHookGuard {
+            hooks: std::sync::Arc::clone(&self.test_hooks),
+        }
     }
 
     pub(super) fn wait_for_durable_bucket_write_drain(

@@ -909,6 +909,52 @@ fn test_cors_actual_request_headers() {
     });
 }
 
+#[test]
+fn test_cors_actual_signed_put() {
+    s3_tests::run(async {
+        let bucket = setup_cors_bucket(vec![simple_rule("https://example.com", &["PUT"])]).await;
+        let url = format!("{}/{bucket}/obj", CTX.endpoint());
+        let response =
+            send_signed_request("PUT", &url, b"hello", [("Origin", "https://example.com")]);
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                .map(|(_, value)| value.as_str()),
+            Some("https://example.com")
+        );
+        cleanup(&bucket, &["obj"]).await;
+    });
+}
+
+#[test]
+fn test_cors_actual_streaming_transport_rejection() {
+    s3_tests::run(async {
+        let bucket = setup_cors_bucket(vec![simple_rule("https://example.com", &["PUT"])]).await;
+        let url = format!("{}/{bucket}/obj", CTX.endpoint());
+        let mut response = agent()
+            .put(&url)
+            .header("Origin", "https://example.com")
+            .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+            .header("Content-Encoding", "aws-chunked")
+            .header("x-amz-trailer", "x-amz-checksum-crc32")
+            .header("Content-Length", "0")
+            .send(&b""[..])
+            .expect("transport error");
+        let status = response.status().as_u16();
+        let allow_origin = response
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .map(|value| value.to_str().unwrap().to_owned());
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        assert_eq!(status, 411, "{body}");
+        assert_eq!(allow_origin.as_deref(), Some("https://example.com"));
+        cleanup(&bucket, &[]).await;
+    });
+}
+
 // ── Multiple rules ──────────────────────────────────────────────────────
 
 #[test]

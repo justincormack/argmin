@@ -17,7 +17,10 @@ async fn rejected_encrypted_put(
         else {
             panic!("expected ordinary PUT");
         };
-        match crate::http::StreamingPutRequest::new(selected).prepare(frontend, false) {
+        match crate::http::StreamingPutRequest::new(selected)
+            .prepare(frontend, false)
+            .into_result()
+        {
             Err(failure) => failure.render(),
             Ok(_) => panic!("unexpected streaming body admission"),
         }

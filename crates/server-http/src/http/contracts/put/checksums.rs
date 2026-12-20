@@ -286,8 +286,9 @@ pub(super) fn verify_buffered<'a>(
     Result<VerifiedBody<BufferedWrite<'a>>, Failure>,
     crate::coordinator::BucketCorsSource,
 ) {
-    let (authorized, source) =
-        PutRoute::Buffered(put).authorize_scoped(frontend, auth, admission, |_| Ok(()));
+    let (authorized, source) = PutRoute::Buffered(put)
+        .authorize_scoped(frontend, auth, admission, |_| Ok(()))
+        .into_parts();
     let result = (|| {
         let (write, ()) = authorized?;
         let request = put.route().parts().0.request();

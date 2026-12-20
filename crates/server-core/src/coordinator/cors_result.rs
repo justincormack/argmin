@@ -15,6 +15,7 @@ pub struct BucketCorsSource(BucketCorsSourceKind);
 #[derive(Debug)]
 enum BucketCorsSourceKind {
     BeforeAcquisition,
+    AcquisitionUnknown,
     MissingBucket,
     EvidenceUnavailable,
     FromBucketSnapshot(Option<String>),
@@ -22,6 +23,7 @@ enum BucketCorsSourceKind {
 
 pub enum BucketCorsSelection<'a> {
     BeforeAcquisition,
+    AcquisitionUnknown,
     MissingBucket,
     EvidenceUnavailable,
     FromBucketSnapshot(Option<&'a str>),
@@ -32,9 +34,16 @@ impl BucketCorsSource {
         Self(BucketCorsSourceKind::BeforeAcquisition)
     }
 
+    /// The worker ended without reporting whether it acquired a bucket.
+    /// The response must not consult a potentially different incarnation.
+    pub const fn acquisition_unknown() -> Self {
+        Self(BucketCorsSourceKind::AcquisitionUnknown)
+    }
+
     pub fn selection(&self) -> BucketCorsSelection<'_> {
         match &self.0 {
             BucketCorsSourceKind::BeforeAcquisition => BucketCorsSelection::BeforeAcquisition,
+            BucketCorsSourceKind::AcquisitionUnknown => BucketCorsSelection::AcquisitionUnknown,
             BucketCorsSourceKind::MissingBucket => BucketCorsSelection::MissingBucket,
             BucketCorsSourceKind::EvidenceUnavailable => BucketCorsSelection::EvidenceUnavailable,
             BucketCorsSourceKind::FromBucketSnapshot(xml) => {
@@ -137,6 +146,16 @@ impl<T, E> BucketCorsResult<T, E> {
 
     pub fn map_err<F>(self, map: impl FnOnce(E) -> F) -> BucketCorsResult<T, F> {
         BucketCorsResult::new(self.result.map_err(map), self.source)
+    }
+
+    /// Interpret an observation without changing the bucket evidence that
+    /// accompanied it. This also allows a primary error to survive a failed
+    /// optional observation.
+    pub fn map_outcome<U, F>(
+        self,
+        map: impl FnOnce(Result<T, E>) -> Result<U, F>,
+    ) -> BucketCorsResult<U, F> {
+        BucketCorsResult::new(map(self.result), self.source)
     }
 
     pub fn and_then<U>(self, next: impl FnOnce(T) -> Result<U, E>) -> BucketCorsResult<U, E> {

@@ -54,6 +54,7 @@ type WorkGate = (
 );
 type PutCommitAction = Box<dyn FnOnce(&crate::http::HttpFrontend) + Send>;
 struct Controls {
+    before_region_bucket_observation: Option<PutCommitAction>,
     after_put_owner_precheck: Option<PutCommitAction>,
     before_put_commit: Option<PutCommitAction>,
     observer: Observer,
@@ -71,6 +72,10 @@ struct Controls {
         std::sync::mpsc::Receiver<()>,
     )>,
     cors_finished: Option<tokio::sync::oneshot::Sender<()>>,
+    cors_enrichment_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 fn controls() -> &'static Mutex<BTreeMap<String, Controls>> {
     static CONTROLS: OnceLock<Mutex<BTreeMap<String, Controls>>> = OnceLock::new();
@@ -89,6 +94,7 @@ pub(in crate::http) fn observe_host(
         panic!("test controls already registered for this server host");
     };
     entry.insert(Controls {
+        before_region_bucket_observation: None,
         after_put_owner_precheck: None,
         before_put_commit: None,
         observer: Arc::new(observer),
@@ -103,6 +109,7 @@ pub(in crate::http) fn observe_host(
         record_lifecycle: false,
         cors_gate: None,
         cors_finished: None,
+        cors_enrichment_gate: None,
     });
     ObserverGuard(host_id.to_string())
 }
@@ -113,6 +120,17 @@ pub(super) fn before_put_commit(frontend: &crate::http::HttpFrontend) {
         .unwrap_or_else(|p| p.into_inner())
         .get_mut(frontend.host_id.as_ref())
         .and_then(|controls| controls.before_put_commit.take());
+    if let Some(action) = action {
+        action(frontend);
+    }
+}
+
+pub(in crate::http) fn before_region_bucket_observation(frontend: &crate::http::HttpFrontend) {
+    let action = controls()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(frontend.host_id.as_ref())
+        .and_then(|controls| controls.before_region_bucket_observation.take());
     if let Some(action) = action {
         action(frontend);
     }
@@ -130,6 +148,19 @@ pub(super) fn after_put_owner_precheck(frontend: &crate::http::HttpFrontend) {
 }
 
 impl ObserverGuard {
+    pub(in crate::http) fn on_next_region_bucket_observation(
+        &self,
+        action: impl FnOnce(&crate::http::HttpFrontend) + Send + 'static,
+    ) {
+        let previous = controls()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&self.0)
+            .unwrap()
+            .before_region_bucket_observation
+            .replace(Box::new(action));
+        assert!(previous.is_none());
+    }
     pub(in crate::http) fn on_next_put_owner_precheck(
         &self,
         action: impl FnOnce(&crate::http::HttpFrontend) + Send + 'static,
@@ -220,6 +251,16 @@ impl ObserverGuard {
         assert!(control.cors_gate.is_none() && control.cors_finished.is_none());
         control.cors_gate = Some((entered, release));
         control.cors_finished = Some(finished);
+    }
+    pub(in crate::http) fn pause_next_cors_enrichment(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut controls = controls().lock().unwrap_or_else(|p| p.into_inner());
+        let control = controls.get_mut(&self.0).unwrap();
+        assert!(control.cors_enrichment_gate.is_none());
+        control.cors_enrichment_gate = Some((entered, release));
     }
     pub(in crate::http) fn control_next_outgoing_read(
         &self,
@@ -337,6 +378,18 @@ pub(in crate::http) fn before_cors_lookup(host_id: &str) {
     if let Some((entered, release)) = gate {
         let _ = entered.send(());
         let _ = release.recv();
+    }
+}
+
+pub(in crate::http) async fn before_cors_enrichment(host_id: &str) {
+    let gate = controls()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(host_id)
+        .and_then(|control| control.cors_enrichment_gate.take());
+    if let Some((entered, release)) = gate {
+        let _ = entered.send(());
+        let _ = release.await;
     }
 }
 

@@ -128,6 +128,33 @@ impl CoordinatorStorageContext {
 }
 
 impl Coordinator {
+    /// Observe the region hint and CORS rules through one loaded bucket handle.
+    /// A confirmed absent bucket must not be looked up again for enrichment.
+    pub fn bucket_region_presence_with_cors_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        bucket: &BucketName,
+    ) -> BucketCorsResult<bool, ServerError> {
+        let handle = self.bucket_handle_loader().load_bucket_on_admitted_route(
+            admission,
+            bucket,
+            None,
+            BucketHandleRequest::new().requiring_cors_view(),
+        );
+        match handle {
+            Ok(handle) => match BucketCorsSource::from_handle(&handle) {
+                Ok(source) => BucketCorsResult::new(Ok(true), source),
+                Err(_) => BucketCorsResult::new(Ok(true), BucketCorsSource::evidence_unavailable()),
+            },
+            Err(ServerError::BucketNotFound { .. }) => {
+                BucketCorsResult::new(Ok(false), BucketCorsSource::missing_bucket())
+            }
+            Err(error) => {
+                BucketCorsResult::new(Err(error), BucketCorsSource::acquisition_unknown())
+            }
+        }
+    }
+
     pub(super) fn random_session_id(error_reason: &'static str) -> Result<SessionId, ServerError> {
         const HEX: &[u8; 16] = b"0123456789abcdef";
 

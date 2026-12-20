@@ -226,6 +226,7 @@ async fn scoped_put_object_lock_expiring_during_body_keeps_original_argument_at_
     };
     let prepared = crate::http::StreamingPutRequest::new(selected)
         .prepare(&frontend, false)
+        .into_result()
         .unwrap_or_else(|failure| panic!("prepare: {:?}", failure.error()));
     let ready = super::put_body::single_for_test(prepared, b"hello").unwrap();
     let result = storage::clock::with_time_override(until * 1000, || {

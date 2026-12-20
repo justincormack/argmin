@@ -388,8 +388,12 @@ pub(in crate::http) fn handle(
         &frontend.host_id,
         testing::RequestWorkerPoint::BufferedDispatch,
     );
-    let auth = match frontend.authenticate_for_service(req, Some(bucket.as_str()), ServiceKind::S3)
-    {
+    let authentication = CorsMode::for_request(req).run_scoped(
+        || frontend.authenticate_object_with_cors(req, bucket, true),
+        || frontend.authenticate_object_with_payload_check(req, true, bucket),
+    );
+    let (authentication, auth_source) = authentication.into_parts();
+    let auth = match authentication {
         Ok(auth) => auth,
         Err(error) => {
             let failure = match &selected {
@@ -398,14 +402,31 @@ pub(in crate::http) fn handle(
             };
             let mut response = failure.render();
             if let Some(origin) = req.header("origin") {
-                if let Ok(admission) = frontend.coordinator.admit_storage_route_for_request() {
-                    response.add_cors(frontend.actual_cors_headers(
-                        &admission,
-                        bucket,
-                        origin,
-                        req.method.as_str(),
-                    ));
-                }
+                #[cfg(test)]
+                testing::before_cors_lookup(&frontend.host_id);
+                let cors = match auth_source.selection() {
+                    crate::coordinator::BucketCorsSelection::FromBucketSnapshot(xml) => {
+                        frontend.actual_cors_headers_from_config(xml, origin, req.method.as_str())
+                    }
+                    crate::coordinator::BucketCorsSelection::MissingBucket
+                    | crate::coordinator::BucketCorsSelection::AcquisitionUnknown
+                    | crate::coordinator::BucketCorsSelection::EvidenceUnavailable => {
+                        Default::default()
+                    }
+                    crate::coordinator::BucketCorsSelection::BeforeAcquisition => frontend
+                        .coordinator
+                        .admit_storage_route_for_request()
+                        .map(|admission| {
+                            frontend.actual_cors_headers(
+                                &admission,
+                                bucket,
+                                origin,
+                                req.method.as_str(),
+                            )
+                        })
+                        .unwrap_or_default(),
+                };
+                response.add_cors(cors);
             }
             return response;
         }
@@ -434,6 +455,7 @@ pub(in crate::http) fn handle(
                 frontend.actual_cors_headers_from_config(xml, origin, req.method.as_str())
             }
             crate::coordinator::BucketCorsSelection::MissingBucket
+            | crate::coordinator::BucketCorsSelection::AcquisitionUnknown
             | crate::coordinator::BucketCorsSelection::EvidenceUnavailable => Default::default(),
             crate::coordinator::BucketCorsSelection::BeforeAcquisition => {
                 frontend.actual_cors_headers(&admission, bucket, origin, req.method.as_str())

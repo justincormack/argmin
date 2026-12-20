@@ -1019,15 +1019,27 @@ async fn handle(
             let chunked = match parse_chunked_mode(put.request()) {
                 Ok(mode) => mode,
                 Err(err) => {
+                    let mut resp = super::contracts::validation_error(put.contract(), err);
+                    append_actual_cors_headers(
+                        &state,
+                        &mut resp,
+                        &bucket,
+                        origin.as_deref(),
+                        method,
+                        &request_admission,
+                        None,
+                    )
+                    .await;
                     return Ok(response_to_hyper_with_request_body(
                         &state,
-                        super::contracts::validation_error(put.contract(), err),
+                        resp,
                         body,
                         Some(request_admission),
-                    ))
+                    ));
                 }
             };
-            let mut resp = handle_streaming_put(Arc::clone(&state), put, &mut body, chunked).await;
+            let (mut resp, cors_source) =
+                handle_streaming_put(Arc::clone(&state), put, &mut body, chunked).await;
             append_actual_cors_headers(
                 &state,
                 &mut resp,
@@ -1035,6 +1047,7 @@ async fn handle(
                 origin.as_deref(),
                 method,
                 &request_admission,
+                Some(&cors_source),
             )
             .await;
             return Ok(response_to_hyper_with_request_body(
@@ -1088,6 +1101,7 @@ async fn handle(
                 origin.as_deref(),
                 method,
                 &request_admission,
+                None,
             )
             .await;
             return Ok(response_to_hyper_with_request_body(
@@ -1131,6 +1145,7 @@ async fn handle(
                 origin.as_deref(),
                 &method,
                 &request_admission,
+                None,
             )
             .await;
             return Ok(response_to_hyper_with_request_body(
@@ -1720,10 +1735,28 @@ async fn append_actual_cors_headers(
     origin: Option<&str>,
     method: &str,
     admission: &HttpRequestAdmission,
+    source: Option<&crate::coordinator::BucketCorsSource>,
 ) {
     let Some(origin) = origin else {
         return;
     };
+
+    #[cfg(test)]
+    super::contracts::testing::before_cors_enrichment(&state.host_id).await;
+
+    if let Some(source) = source {
+        match source.selection() {
+            crate::coordinator::BucketCorsSelection::FromBucketSnapshot(xml) => {
+                let frontend = acquire_frontend(state);
+                resp.add_cors(frontend.actual_cors_headers_from_config(xml, origin, method));
+                return;
+            }
+            crate::coordinator::BucketCorsSelection::MissingBucket
+            | crate::coordinator::BucketCorsSelection::AcquisitionUnknown
+            | crate::coordinator::BucketCorsSelection::EvidenceUnavailable => return,
+            crate::coordinator::BucketCorsSelection::BeforeAcquisition => {}
+        }
+    }
 
     let st = Arc::clone(state);
     let bucket = bucket.clone();
@@ -3131,42 +3164,66 @@ async fn handle_streaming_put(
     put: super::StreamingPutRequest,
     body: &mut TrackedIncoming,
     chunked: ChunkedMode,
-) -> DispatchedResponse {
+) -> (DispatchedResponse, crate::coordinator::BucketCorsSource) {
     let idle_timeout = state.config.body_idle_timeout;
     let state2 = Arc::clone(&state);
     let s3req = put.request();
     let uses_aws_chunked_transport = !matches!(chunked, ChunkedMode::None);
     let has_auth_attempt = request_has_auth_attempt(s3req);
     let contract = Arc::clone(put.contract());
-    let prepared = match spawn_blocking_with_trace(contract.trace().clone(), move || {
-        let frontend = acquire_frontend(&state2);
-        put.prepare(&frontend, uses_aws_chunked_transport)
-    })
-    .await
-    {
-        Ok(Ok(ctx)) => ctx,
-        Ok(Err(err)) => {
-            return finish_streaming_prepare_failure(
-                err.render(),
-                err.error(),
-                has_auth_attempt,
-                body,
-                idle_timeout,
-            )
-            .await;
-        }
-        Err(failure) => {
-            let err = internal_error();
-            return finish_streaming_prepare_failure(
-                super::contracts::worker_failed(&contract, failure),
-                &err,
-                has_auth_attempt,
-                body,
-                idle_timeout,
-            )
-            .await;
-        }
-    };
+    let (prepared, cors_source) =
+        match spawn_blocking_with_trace(contract.trace().clone(), move || {
+            let frontend = acquire_frontend(&state2);
+            put.prepare(&frontend, uses_aws_chunked_transport)
+        })
+        .await
+        {
+            Ok(prepared) => {
+                let (result, source) = prepared.into_parts();
+                match result {
+                    Ok(prepared) => (prepared, source),
+                    Err(err) => {
+                        return (
+                            finish_streaming_prepare_failure(
+                                err.render(),
+                                err.error(),
+                                has_auth_attempt,
+                                body,
+                                idle_timeout,
+                            )
+                            .await,
+                            source,
+                        );
+                    }
+                }
+            }
+            Err(failure) => {
+                let err = internal_error();
+                return (
+                    finish_streaming_prepare_failure(
+                        super::contracts::worker_failed(&contract, failure),
+                        &err,
+                        has_auth_attempt,
+                        body,
+                        idle_timeout,
+                    )
+                    .await,
+                    crate::coordinator::BucketCorsSource::acquisition_unknown(),
+                );
+            }
+        };
+    let response =
+        handle_prepared_streaming_put(state, prepared, body, chunked, idle_timeout).await;
+    (response, cors_source)
+}
+
+async fn handle_prepared_streaming_put(
+    state: Arc<ServerState>,
+    prepared: super::contracts::PreparedStream,
+    body: &mut TrackedIncoming,
+    chunked: ChunkedMode,
+    idle_timeout: Duration,
+) -> DispatchedResponse {
     let ctx = Arc::clone(prepared.context());
     let error_response = |err| super::contracts::body_error(&ctx, err);
     if ctx.auth_mode == auth::AuthMode::PresignedSigV4 && chunked != ChunkedMode::None {

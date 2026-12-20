@@ -84,6 +84,14 @@ corresponding error.
 
 ## Behavior notes
 
+### Wrong-region hints depend on the request route
+
+A targeted AWS comparison on 2026-12-20 found that wrong-region requests
+against a missing account-regional bucket return `x-amz-bucket-region` for
+bucket-level GET, but omit it for object GET and PUT. Adding `Origin` does not
+change that result. The [shared regression](../crates/s3-tests/tests/headers.rs)
+checks both paths and both Origin cases.
+
 ### HeadBucket uses ListBucket for general-purpose buckets
 
 The [HeadBucket permission](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html)

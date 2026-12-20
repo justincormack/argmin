@@ -1185,6 +1185,10 @@ type MetadataListingPgCompleteHook = Arc<dyn Fn(u32) + Send + Sync>;
 type ReclaimCoordinationTestHook = Arc<dyn Fn() -> Result<(), ObjectPgActionError> + Send + Sync>;
 
 #[cfg(any(test, feature = "test-hooks"))]
+type BucketReservationReleaseTestHook =
+    Arc<dyn Fn() -> Result<(), BucketSnapshotLoadError> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) type PayloadShardCleanupTestHook =
     Arc<dyn Fn(&ShardKey) -> Result<(), StoreError> + Send + Sync>;
 
@@ -1235,6 +1239,7 @@ struct StorageClusterTestHooks {
     after_reclaim_claim_acquired: Option<ReclaimCoordinationTestHook>,
     before_reclaim_ownership_lookup: Option<ReclaimCoordinationTestHook>,
     before_reclaim_claim_release: Option<ReclaimCoordinationTestHook>,
+    before_bucket_reservation_release: Option<BucketReservationReleaseTestHook>,
     before_placed_payload_shard_write: Option<PayloadShardWriteTestHook>,
     before_placed_payload_shard_read: Option<PayloadShardReadTestHook>,
     before_placed_payload_shard_delete: Option<PayloadShardCleanupTestHook>,
@@ -1354,6 +1359,11 @@ pub(crate) struct ReclaimClaimAcquiredTestHookGuard {
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) struct ReclaimClaimReleaseTestHookGuard {
+    hooks: Arc<Mutex<StorageClusterTestHooks>>,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) struct BucketReservationReleaseTestHookGuard {
     hooks: Arc<Mutex<StorageClusterTestHooks>>,
 }
 
@@ -1573,6 +1583,13 @@ impl Drop for ReclaimClaimAcquiredTestHookGuard {
 impl Drop for ReclaimClaimReleaseTestHookGuard {
     fn drop(&mut self) {
         self.hooks.lock().unwrap().before_reclaim_claim_release = None;
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for BucketReservationReleaseTestHookGuard {
+    fn drop(&mut self) {
+        self.hooks.lock().unwrap().before_bucket_reservation_release = None;
     }
 }
 
