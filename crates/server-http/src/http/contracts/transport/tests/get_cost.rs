@@ -1,7 +1,7 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Run with cargo test --release -p server-http --lib get_transport_cost -- --ignored --nocapture.
+//! Run with ./scripts/bench-get-transport.
 //! The controls deliberately relax GET lifetime guarantees for measurement only.
 
 use super::*;
@@ -212,7 +212,6 @@ impl Results {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "comparative GET transport benchmark"]
 async fn get_transport_cost() {
     let modes = [Mode::Plain, Mode::Observe, Mode::Production];
     for size in [4096, 4 * CHUNK] {

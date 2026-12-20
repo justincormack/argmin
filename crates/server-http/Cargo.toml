@@ -26,6 +26,7 @@ openssl = [
     "storage/openssl",
 ]
 local-debug-endpoints = []
+get-transport-bench = []
 test-history-frontend-exit = []
 deep-tracing = [
     "auth/deep-tracing",

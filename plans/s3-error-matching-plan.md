@@ -573,7 +573,8 @@ over a 16 KiB in-memory connection per request. A 64 KiB read size exercises
 single and multiple frames. These results exclude sockets and TLS. Both test
 controls resume the reader on the next body poll. Plain bypasses tracking.
 Observe retains framing and transport ownership. Production also requires
-the first payload flush before the next read.
+the first payload flush before the next read. The benchmark is opt-in through
+`get-transport-bench` and is absent from the default test inventory.
 
 Each cell gives the median across runs in **Plain / Observe / Production**
 order. Each run rotates the modes over 12 measured rounds of 64 requests per
@@ -594,7 +595,7 @@ with the barrier (2762 / 2817 / 3006 µs). Keep the deterministic lifetime
 tests as the correctness checks. Timing differences are workload dependent.
 
 ```sh
-cargo test --release -p server-http --lib get_transport_cost -- --ignored --nocapture
+./scripts/bench-get-transport
 ```
 
 ### 3. Migrate the next operations by risk

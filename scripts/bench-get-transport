@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+if [[ "$#" -ne 0 ]]; then
+  echo "usage: $0" >&2
+  exit 2
+fi
+
+cargo test --release -p server-http --lib get_transport_cost \
+  --features get-transport-bench -- --nocapture

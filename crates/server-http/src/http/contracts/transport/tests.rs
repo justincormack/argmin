@@ -4,6 +4,7 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(feature = "get-transport-bench")]
 mod get_cost;
 mod lifetime;
 
