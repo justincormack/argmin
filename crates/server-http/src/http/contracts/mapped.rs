@@ -52,6 +52,7 @@ enum Identity {
     PutMetadata(put::metadata::MetadataIdentity),
     PutTags(server_core::error::PutTagError),
     PutChecksum(put::checksums::ChecksumIdentity),
+    StreamingMode(super::super::serve::ChunkedModeIdentity),
     CredentialRegion,
     BucketRegion,
     Auth(AuthIdentity),
@@ -669,6 +670,31 @@ pub(super) fn put_validation_failed(rejection: &PutRejection) -> DispatchedRespo
             S3Response::put_validation_error(rejection),
         ),
         policy_for(rejection.wire_ids()),
+        None,
+        None,
+    )
+}
+
+pub(super) fn streaming_mode_rejected(
+    failure: super::put::StreamingModeFailure,
+) -> DispatchedResponse {
+    let (put, rejection) = failure.into_parts();
+    let contract = put.contract();
+    let authority = contract.authority(Stage::Validation);
+    let (identity, source, wire) = rejection.into_parts();
+    let response = match wire {
+        super::super::serve::ChunkedModeWire::Standard => {
+            S3Response::error_with_ids(&source, &contract.resource, &contract.context.wire_ids)
+        }
+        super::super::serve::ChunkedModeWire::DeclaredTooLarge { proposed, max } => {
+            S3Response::streaming_mode_too_large(proposed, max, &source, &contract.context.wire_ids)
+        }
+    };
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (Identity::StreamingMode(identity), response),
+        policy_for(&contract.context.wire_ids),
         None,
         None,
     )

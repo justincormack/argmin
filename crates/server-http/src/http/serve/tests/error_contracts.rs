@@ -156,6 +156,86 @@ impl ContractWireResponse {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn streaming_put_chunked_mode_rejections_keep_selected_identity() {
+    const HOST: &str = "contract-streaming-mode";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST, move |observation| {
+        tx.send(observation).unwrap();
+    });
+    let (addr, _server) = start_test_server(frontend).await;
+    let too_large = (MAX_OBJECT_SIZE + 1).to_string();
+    for (token, decoded_length, status, fields, identity) in [
+        (
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            None,
+            411,
+            "<Code>MissingContentLength</Code><Message>You must provide the Content-Length HTTP header.</Message>".to_string(),
+            "StreamingMode(MissingDecodedLength)",
+        ),
+        (
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            Some("not-a-number"),
+            411,
+            "<Code>MissingContentLength</Code><Message>You must provide the Content-Length HTTP header.</Message>".to_string(),
+            "StreamingMode(InvalidDecodedLength)",
+        ),
+        (
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            Some("-1"),
+            411,
+            "<Code>MissingContentLength</Code><Message>You must provide the Content-Length HTTP header.</Message>".to_string(),
+            "StreamingMode(InvalidDecodedLength)",
+        ),
+        (
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            Some("9223372036854775808"),
+            411,
+            "<Code>MissingContentLength</Code><Message>You must provide the Content-Length HTTP header.</Message>".to_string(),
+            "StreamingMode(InvalidDecodedLength)",
+        ),
+        (
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            Some(too_large.as_str()),
+            400,
+            format!("<Code>EntityTooLarge</Code><Message>Your proposed upload exceeds the maximum allowed size</Message><ProposedSize>{too_large}</ProposedSize><MaxSizeAllowed>{MAX_OBJECT_SIZE}</MaxSizeAllowed>"),
+            "StreamingMode(ObjectTooLarge)",
+        ),
+        (
+            "STREAMING-UNSIGNED-PAYLOAD",
+            Some("0"),
+            400,
+            "<Code>InvalidArgument</Code><Message>x-amz-content-sha256 must be UNSIGNED-PAYLOAD, STREAMING-UNSIGNED-PAYLOAD-TRAILER, STREAMING-AWS4-HMAC-SHA256-PAYLOAD, STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER or a valid sha256 value.</Message><ArgumentName>x-amz-content-sha256</ArgumentName><ArgumentValue>STREAMING-UNSIGNED-PAYLOAD</ArgumentValue>".to_string(),
+            "StreamingMode(UnsupportedToken)",
+        ),
+    ] {
+        let decoded_header = decoded_length.map_or(String::new(), |value| {
+            format!("x-amz-decoded-content-length: {value}\r\n")
+        });
+        let request = format!(
+            "PUT /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\n\
+             x-amz-content-sha256: {token}\r\nContent-Encoding: aws-chunked\r\n\
+             {decoded_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+        assert_eq!(response.status, status, "{token}: {}", response.body);
+        let id = response.assert_xml_headers(HOST, None);
+        let tail = format!("<RequestId>{id}</RequestId><HostId>{HOST}</HostId>");
+        assert_eq!(
+            response.body,
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>{fields}{tail}</Error>")
+        );
+        let observation = rx.try_recv().expect("streaming mode mapping");
+        assert_eq!(observation.profile, "Put { conditional: false, body: Streaming }");
+        assert_eq!(observation.stage, "Validation");
+        assert_eq!(observation.identity, identity);
+        assert_eq!(observation.channel, "OrdinaryXml");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scoped_get_encryption_headers_keep_standard_read_xml_and_precedence() {
     const HOST: &str = "contract-get-read-encryption";
     let tmp = test_util::tempdir();

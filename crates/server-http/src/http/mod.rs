@@ -4200,7 +4200,7 @@ impl HttpFrontend {
         req: &S3Request,
         auth: &AuthContext,
     ) -> Result<Option<S3Request>, ServerError> {
-        let chunked = serve::parse_chunked_mode(req)?;
+        let chunked = serve::parse_chunked_mode(req).map_err(ServerError::from)?;
         let mut decoder = match serve::make_chunked_decoder(&chunked, auth.streaming.as_ref())? {
             Some(decoder) => decoder,
             None => return Ok(None),

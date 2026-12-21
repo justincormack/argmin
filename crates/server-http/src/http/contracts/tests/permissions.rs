@@ -102,13 +102,10 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         },
         E::InvalidDigest,
     ];
-    let common_headers = [
-        // Buffered GET also calls reject_streaming_fallthrough.
-        E::MissingContentLength,
-        E::UnsupportedStreamingToken {
-            token: String::new(),
-        },
-    ];
+    let missing_length = [E::MissingContentLength];
+    let unsupported_token = [E::UnsupportedStreamingToken {
+        token: String::new(),
+    }];
     let checksums = [
         E::ContentMd5Mismatch,
         E::ChecksumDigestMismatch {
@@ -280,13 +277,14 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             for stage in stages {
                 for (errors, expected) in [
                     (write_headers.as_slice(), false),
-                    (common_headers.as_slice(), stage == Validation),
+                    (missing_length.as_slice(), stage == Validation),
+                    (
+                        unsupported_token.as_slice(),
+                        stage == Validation && !streaming,
+                    ),
                     (checksums.as_slice(), false),
                     (body_errors.as_slice(), streaming && stage == RequestBody),
-                    (
-                        size.as_slice(),
-                        streaming && matches!(stage, Validation | RequestBody),
-                    ),
+                    (size.as_slice(), streaming && stage == RequestBody),
                     (unsupported_encryption.as_slice(), false),
                     (encryption.as_slice(), false),
                     (blocked.as_slice(), false),

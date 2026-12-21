@@ -30,6 +30,28 @@ pub struct StreamingPutRequest {
     put: SelectedPut,
 }
 
+/// A mode rejection retains the streaming PUT selected from the same request.
+/// Serve cannot pair the rejection with another operation's contract.
+pub(in crate::http) struct StreamingModeFailure {
+    put: Box<StreamingPutRequest>,
+    rejection: crate::http::serve::ChunkedModeRejection,
+}
+
+impl StreamingModeFailure {
+    pub(in crate::http) fn render(self) -> DispatchedResponse {
+        mapped::streaming_mode_rejected(self)
+    }
+
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        Box<StreamingPutRequest>,
+        crate::http::serve::ChunkedModeRejection,
+    ) {
+        (self.put, self.rejection)
+    }
+}
+
 impl StreamingPutRequest {
     #[must_use]
     pub fn new(selected: StreamingPut) -> Self {
@@ -48,6 +70,18 @@ impl StreamingPutRequest {
 
     pub(in crate::http) fn contract(&self) -> &Arc<Contract> {
         &self.put.contract
+    }
+
+    pub(in crate::http) fn select_chunked_mode(
+        self,
+    ) -> Result<(Self, crate::http::serve::ChunkedMode), StreamingModeFailure> {
+        match crate::http::serve::parse_chunked_mode(self.request()) {
+            Ok(mode) => Ok((self, mode)),
+            Err(rejection) => Err(StreamingModeFailure {
+                put: Box::new(self),
+                rejection,
+            }),
+        }
     }
 
     pub(in crate::http) fn prepare(

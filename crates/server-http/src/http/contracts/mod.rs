@@ -330,10 +330,18 @@ impl Contract {
                 stage,
                 Stage::Authentication | Stage::Validation | Stage::Execution | Stage::RequestBody
             ),
-            // reject_streaming_fallthrough also runs on buffered GET: these
-            // describe unsupported streaming input, not write metadata.
-            E::MissingContentLength | E::UnsupportedStreamingToken { .. } => {
+            E::MissingContentLength => stage == Stage::Validation,
+            // Buffered fallthrough can still reach this source; selected
+            // streaming PUT uses its private mode rejection instead.
+            E::UnsupportedStreamingToken { .. } => {
                 stage == Stage::Validation
+                    && !matches!(
+                        self.profile,
+                        Profile::Put {
+                            body: BodyMode::Streaming,
+                            ..
+                        }
+                    )
             }
             E::ObjectTooLarge { .. } => {
                 matches!(
@@ -342,7 +350,7 @@ impl Contract {
                         body: BodyMode::Streaming,
                         ..
                     }
-                ) && matches!(stage, Stage::Validation | Stage::RequestBody)
+                ) && stage == Stage::RequestBody
             }
             E::MalformedChunkedBody { .. }
             | E::IncompleteBody
@@ -627,13 +635,6 @@ pub(super) fn body_error(
 ) -> DispatchedResponse {
     ctx.contract
         .authority(Stage::RequestBody)
-        .failure(error)
-        .render()
-}
-
-pub(super) fn validation_error(contract: &Arc<Contract>, error: ServerError) -> DispatchedResponse {
-    contract
-        .authority(Stage::Validation)
         .failure(error)
         .render()
 }

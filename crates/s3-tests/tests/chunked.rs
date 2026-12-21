@@ -440,6 +440,26 @@ fn sign_streaming_request_custom(
     skip_content_encoding: bool,
     skip_decoded_content_length: bool,
 ) -> SignResult {
+    sign_streaming_request_with_declared_length(
+        method,
+        path,
+        content_sha256,
+        &decoded_content_length.to_string(),
+        extra_signed_headers,
+        skip_content_encoding,
+        skip_decoded_content_length,
+    )
+}
+
+fn sign_streaming_request_with_declared_length(
+    method: &str,
+    path: &str,
+    content_sha256: &str,
+    decoded_content_length: &str,
+    extra_signed_headers: &[(&str, &str)],
+    skip_content_encoding: bool,
+    skip_decoded_content_length: bool,
+) -> SignResult {
     let (date_long, date_short) = now_parts();
     let region = CTX.region();
     let access_key = CTX.access_key();
@@ -1616,46 +1636,73 @@ fn test_non_numeric_decoded_content_length() {
         let data = b"bad length header";
         let path = format!("/{}/bad-dcl", bucket);
         let content_sha256 = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
-
-        // Sign with a non-numeric x-amz-decoded-content-length.
-        let sign = sign_streaming_request(
-            "PUT",
-            &path,
-            content_sha256,
-            data.len(),
-            &[("x-amz-trailer", "x-amz-checksum-crc32")],
-        );
         let crc = checksum::crc32::checksum(data);
         use base64::Engine;
         let crc_b64 = base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes());
         let trailer = format!("x-amz-checksum-crc32:{}", crc_b64);
         let wire = build_unsigned_chunked_body_with_trailer(data, &trailer);
-
         let url = format!("{}{}", CTX.endpoint(), path);
-        let resp = agent()
-            .put(&url)
-            .header("Authorization", &sign.authorization)
-            .header("x-amz-date", &sign.amz_date)
-            .header("x-amz-content-sha256", content_sha256)
-            .header("content-encoding", "aws-chunked")
-            // Override the signed numeric value with a non-numeric one.
-            .header("x-amz-decoded-content-length", "not-a-number")
-            .header("content-length", wire.len().to_string())
-            .header("x-amz-trailer", "x-amz-checksum-crc32")
-            .send(&wire[..])
-            .expect("transport error");
-        let status = resp.status().as_u16();
-        // The unsigned header override will cause a 403 (unsigned x-amz- header)
-        // or 400 (invalid decoded content length). Either way, not 200.
-        assert_ne!(
-            status, 200,
-            "should have rejected non-numeric decoded-content-length"
-        );
-        assert!(
-            status == 400 || status == 403,
-            "expected 400 or 403, got {}",
-            status
-        );
+        for (declared, expected_status, expected_body) in [
+            (
+                "not-a-number",
+                411,
+                expected_error::with_host_id(
+                    "MissingContentLength",
+                    "You must provide the Content-Length HTTP header.",
+                ),
+            ),
+            (
+                "-1",
+                411,
+                expected_error::with_host_id(
+                    "MissingContentLength",
+                    "You must provide the Content-Length HTTP header.",
+                ),
+            ),
+            (
+                "9223372036854775808",
+                411,
+                expected_error::with_host_id(
+                    "MissingContentLength",
+                    "You must provide the Content-Length HTTP header.",
+                ),
+            ),
+            (
+                "5368709121",
+                400,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <Error><Code>EntityTooLarge</Code>\
+                 <Message>Your proposed upload exceeds the maximum allowed size</Message>\
+                 <ProposedSize>5368709121</ProposedSize><MaxSizeAllowed>5368709120</MaxSizeAllowed>\
+                 <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+                    .to_string(),
+            ),
+        ] {
+            let sign = sign_streaming_request_with_declared_length(
+                "PUT",
+                &path,
+                content_sha256,
+                declared,
+                &[("x-amz-trailer", "x-amz-checksum-crc32")],
+                false,
+                false,
+            );
+            let mut resp = agent()
+                .put(&url)
+                .header("Authorization", &sign.authorization)
+                .header("x-amz-date", &sign.amz_date)
+                .header("x-amz-content-sha256", content_sha256)
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", declared)
+                .header("content-length", wire.len().to_string())
+                .header("x-amz-trailer", "x-amz-checksum-crc32")
+                .send(&wire[..])
+                .expect("transport error");
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            assert_eq!(status, expected_status, "{declared}: {body}");
+            assert_error_body(&body, expected_body);
+        }
 
         cleanup(&bucket, &[]).await;
     });

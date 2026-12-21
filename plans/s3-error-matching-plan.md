@@ -119,6 +119,24 @@ regressions, including competing failures and cleanup where applicable.
      raw-wire comparison covers both AWS and the local server. The AWS SDK
      signer preserves tabs in its signature, so the signer differential tests
      pin that distinction separately and compare tab-free values.
+   - [x] Streaming PUT mode selection now returns a privately constructed
+     rejection for missing or malformed decoded length, oversized declarations
+     and unsupported streaming tokens. Mode selection consumes the router-bound
+     PUT, and a rejection retains that same PUT through rendering. This avoids
+     granting these validation errors through the generic mapper. Raw
+     ObjectTooLarge and UnsupportedStreamingToken are no longer permitted for
+     streaming PUT validation.
+   Socket tests pin each wire document and selected identity. Decoded length
+   uses signed 64-bit parsing: malformed, negative, and out-of-range values
+   retain distinct internal identity while rendering AWS's 411 document;
+   `+3` and `-0` parse successfully. Oversized valid declarations render the
+   proposed and maximum sizes with HostId and no Resource. UploadPart and
+   legacy paths retain their existing projection from the same parser.
+   Targeted AWS comparisons established these documents and the unsupported
+   token response.
+   - [ ] Correct body-phase incomplete uploads: declaring 5 GiB and sending
+     three bytes yields AWS `IncompleteBody` with expected and provided byte
+     counts, while the current path returns `InvalidRequest`.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation

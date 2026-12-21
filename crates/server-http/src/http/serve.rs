@@ -1031,10 +1031,10 @@ async fn handle(
             let bucket = selected.bucket().clone();
             let put = super::StreamingPutRequest::new(selected);
             let origin = put.request().header("origin").map(str::to_string);
-            let chunked = match parse_chunked_mode(put.request()) {
-                Ok(mode) => mode,
-                Err(err) => {
-                    let mut resp = super::contracts::validation_error(put.contract(), err);
+            let (put, chunked) = match put.select_chunked_mode() {
+                Ok(selected) => selected,
+                Err(failure) => {
+                    let mut resp = failure.render();
                     append_actual_cors_headers(
                         &state,
                         &mut resp,
@@ -1083,6 +1083,7 @@ async fn handle(
             let chunked = match parse_chunked_mode(s3req.request()) {
                 Ok(mode) => mode,
                 Err(err) => {
+                    let err = ServerError::from(err);
                     let mut resp = DispatchedResponse::legacy(
                         error_response(&err, &s3req.context().wire_ids),
                         s3req.context(),
@@ -1880,11 +1881,76 @@ fn buffered_body_limit_for_operation(op: &S3Operation) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChunkedModeIdentity {
+    MissingDecodedLength,
+    InvalidDecodedLength,
+    ObjectTooLarge,
+    UnsupportedToken,
+}
+
+pub(super) enum ChunkedModeWire {
+    Standard,
+    DeclaredTooLarge { proposed: u64, max: u64 },
+}
+
+#[derive(Debug)]
+enum ChunkedModeCause {
+    MissingDecodedLength,
+    InvalidDecodedLength,
+    ObjectTooLarge(u64),
+    UnsupportedToken(String),
+}
+
+/// Only the chunked-mode parser can construct this rejection. The selected
+/// streaming PUT renders it without accepting an arbitrary `ServerError`.
+#[derive(Debug)]
+pub(super) struct ChunkedModeRejection(ChunkedModeCause);
+
+impl ChunkedModeRejection {
+    pub(super) fn into_parts(self) -> (ChunkedModeIdentity, ServerError, ChunkedModeWire) {
+        match self.0 {
+            ChunkedModeCause::MissingDecodedLength => (
+                ChunkedModeIdentity::MissingDecodedLength,
+                ServerError::MissingContentLength,
+                ChunkedModeWire::Standard,
+            ),
+            ChunkedModeCause::InvalidDecodedLength => (
+                ChunkedModeIdentity::InvalidDecodedLength,
+                ServerError::MissingContentLength,
+                ChunkedModeWire::Standard,
+            ),
+            ChunkedModeCause::ObjectTooLarge(size) => (
+                ChunkedModeIdentity::ObjectTooLarge,
+                ServerError::ObjectTooLarge {
+                    size,
+                    max: MAX_OBJECT_SIZE,
+                },
+                ChunkedModeWire::DeclaredTooLarge {
+                    proposed: size,
+                    max: MAX_OBJECT_SIZE,
+                },
+            ),
+            ChunkedModeCause::UnsupportedToken(token) => (
+                ChunkedModeIdentity::UnsupportedToken,
+                ServerError::UnsupportedStreamingToken { token },
+                ChunkedModeWire::Standard,
+            ),
+        }
+    }
+}
+
+impl From<ChunkedModeRejection> for ServerError {
+    fn from(rejection: ChunkedModeRejection) -> Self {
+        rejection.into_parts().1
+    }
+}
+
 /// Parse aws-chunked mode from request headers.
 ///
 /// Returns `ChunkedMode::None` for plain PUT bodies (including missing
 /// `x-amz-content-sha256`, `UNSIGNED-PAYLOAD`, and fixed SHA256 hashes).
-pub(super) fn parse_chunked_mode(req: &S3Request) -> Result<ChunkedMode, ServerError> {
+pub(super) fn parse_chunked_mode(req: &S3Request) -> Result<ChunkedMode, ChunkedModeRejection> {
     let Some(content_sha256) = req.header("x-amz-content-sha256") else {
         return Ok(ChunkedMode::None);
     };
@@ -1897,18 +1963,16 @@ pub(super) fn parse_chunked_mode(req: &S3Request) -> Result<ChunkedMode, ServerE
             // x-amz-decoded-content-length must be present and valid.
             let expected_len_str = req
                 .header("x-amz-decoded-content-length")
-                .ok_or(ServerError::MissingContentLength)?;
-            let expected_len =
-                expected_len_str
-                    .parse::<u64>()
-                    .map_err(|_| ServerError::InvalidRequest {
-                        reason: format!("invalid x-amz-decoded-content-length: {expected_len_str}"),
-                    })?;
+                .ok_or(ChunkedModeRejection(ChunkedModeCause::MissingDecodedLength))?;
+            let expected_len = expected_len_str
+                .parse::<i64>()
+                .ok()
+                .and_then(|value| u64::try_from(value).ok())
+                .ok_or(ChunkedModeRejection(ChunkedModeCause::InvalidDecodedLength))?;
             if expected_len > MAX_OBJECT_SIZE {
-                return Err(ServerError::ObjectTooLarge {
-                    size: expected_len,
-                    max: MAX_OBJECT_SIZE,
-                });
+                return Err(ChunkedModeRejection(ChunkedModeCause::ObjectTooLarge(
+                    expected_len,
+                )));
             }
 
             match content_sha256 {
@@ -1924,9 +1988,9 @@ pub(super) fn parse_chunked_mode(req: &S3Request) -> Result<ChunkedMode, ServerE
         }
         // STREAMING-UNSIGNED-PAYLOAD (without -TRAILER) and unknown streaming
         // tokens are rejected by AWS.
-        v if v.starts_with("STREAMING-") => Err(ServerError::UnsupportedStreamingToken {
-            token: v.to_string(),
-        }),
+        v if v.starts_with("STREAMING-") => Err(ChunkedModeRejection(
+            ChunkedModeCause::UnsupportedToken(v.to_string()),
+        )),
         // Fixed payload hash (hex SHA256): verify incrementally in streaming loop.
         _ => Ok(ChunkedMode::None),
     }

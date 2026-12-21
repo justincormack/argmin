@@ -6307,7 +6307,7 @@ mod tests {
     }
 
     #[test]
-    fn non_numeric_decoded_content_length_returns_400() {
+    fn non_numeric_decoded_content_length_returns_missing_content_length() {
         let tmp = test_util::tempdir();
         let fe = setup_frontend(tmp.path());
 
@@ -6333,10 +6333,10 @@ mod tests {
             b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:AAAA\r\n\r\n".to_vec(),
         );
 
-        match fe.maybe_decode_chunked(&req, &test_auth()) {
-            Err(ServerError::InvalidRequest { .. }) => {} // expected
-            other => panic!("expected InvalidRequest, got {:?}", other.err()),
-        }
+        assert!(matches!(
+            fe.maybe_decode_chunked(&req, &test_auth()),
+            Err(ServerError::MissingContentLength)
+        ));
     }
 
     #[test]

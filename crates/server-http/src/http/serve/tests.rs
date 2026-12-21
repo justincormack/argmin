@@ -3642,7 +3642,7 @@ Connection: close\r\n\r\n",
             "/mybucket/mykey",
             &[("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD")],
         );
-        let err = parse_chunked_mode(&req).unwrap_err();
+        let err = ServerError::from(parse_chunked_mode(&req).unwrap_err());
         assert!(matches!(err, ServerError::UnsupportedStreamingToken { .. }));
     }
 
@@ -3685,7 +3685,7 @@ Connection: close\r\n\r\n",
                 ("content-encoding", "aws-chunked"),
             ],
         );
-        let err = parse_chunked_mode(&req).unwrap_err();
+        let err = ServerError::from(parse_chunked_mode(&req).unwrap_err());
         assert!(matches!(err, ServerError::MissingContentLength));
     }
 
@@ -3701,8 +3701,39 @@ Connection: close\r\n\r\n",
                 ("x-amz-decoded-content-length", too_large.as_str()),
             ],
         );
-        let err = parse_chunked_mode(&req).unwrap_err();
+        let err = ServerError::from(parse_chunked_mode(&req).unwrap_err());
         assert!(matches!(err, ServerError::ObjectTooLarge { .. }));
+    }
+
+    #[test]
+    fn parse_chunked_mode_signed_decimal_decoded_lengths() {
+        for (value, expected_len) in [("+3", 3), ("-0", 0)] {
+            let req = make_s3req(
+                "PUT",
+                "/mybucket/mykey",
+                &[
+                    ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+                    ("x-amz-decoded-content-length", value),
+                ],
+            );
+            assert!(matches!(
+                parse_chunked_mode(&req),
+                Ok(ChunkedMode::UnsignedTrailer { expected_len: actual }) if actual == expected_len
+            ));
+        }
+        for value in ["not-a-number", "-1", "9223372036854775808"] {
+            let req = make_s3req(
+                "PUT",
+                "/mybucket/mykey",
+                &[
+                    ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+                    ("x-amz-decoded-content-length", value),
+                ],
+            );
+            let (identity, source, _) = parse_chunked_mode(&req).unwrap_err().into_parts();
+            assert_eq!(identity, ChunkedModeIdentity::InvalidDecodedLength);
+            assert!(matches!(source, ServerError::MissingContentLength));
+        }
     }
 
     #[test]

@@ -830,6 +830,26 @@ impl S3Response {
         Self::new(400).chunked_xml_body(body)
     }
 
+    pub(super) fn streaming_mode_too_large(
+        proposed: u64,
+        max: u64,
+        source: &ServerError,
+        ids: &WireResponseIds,
+    ) -> Self {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Error><Code>EntityTooLarge</Code>\
+             <Message>Your proposed upload exceeds the maximum allowed size</Message>\
+             <ProposedSize>{proposed}</ProposedSize><MaxSizeAllowed>{max}</MaxSizeAllowed>\
+             <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+            xml::xml_escape(ids.request_id()),
+            xml::xml_escape(ids.host_id()),
+        );
+        Self::new(400)
+            .chunked_xml_body(body)
+            .with_error_diagnostic(source)
+    }
+
     pub(super) fn put_checksum_error(rejection: &super::contracts::ChecksumRejection) -> Self {
         use super::contracts::DigestFields;
         let ids = rejection.ids();
