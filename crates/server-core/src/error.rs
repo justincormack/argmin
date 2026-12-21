@@ -631,11 +631,6 @@ pub enum ServerError {
     #[error("incomplete body")]
     IncompleteBody,
 
-    /// Presigned streaming markers compare the raw body length with
-    /// x-amz-decoded-content-length and report both values in the response.
-    #[error("presigned streaming incomplete body: expected={expected}, provided={provided}")]
-    PresignedStreamingIncompleteBody { expected: u64, provided: u64 },
-
     #[error("missing content length")]
     MissingContentLength,
 
@@ -1002,9 +997,7 @@ impl ServerError {
             }
             Self::MalformedPOSTRequest { .. } => "MalformedPOSTRequest",
             Self::MalformedChunkedBody { .. } => "InvalidRequest",
-            Self::IncompleteBody | Self::PresignedStreamingIncompleteBody { .. } => {
-                "IncompleteBody"
-            }
+            Self::IncompleteBody => "IncompleteBody",
             Self::MissingContentLength => "MissingContentLength",
             Self::UnsupportedStreamingToken { .. } => "InvalidArgument",
             Self::PostObjectHeaderAuthUnsupported => "InvalidArgument",
@@ -1148,7 +1141,6 @@ impl ServerError {
             | Self::MalformedPOSTRequest { .. }
             | Self::MalformedChunkedBody { .. }
             | Self::IncompleteBody
-            | Self::PresignedStreamingIncompleteBody { .. }
             | Self::MalformedTrailerError { .. } => 400,
             Self::MissingContentLength => 411,
             Self::UnsupportedStreamingToken { .. } => 400,

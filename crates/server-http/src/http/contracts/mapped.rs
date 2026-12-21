@@ -53,6 +53,8 @@ enum Identity {
     PutTags(server_core::error::PutTagError),
     PutChecksum(put::checksums::ChecksumIdentity),
     StreamingMode(super::super::serve::ChunkedModeIdentity),
+    DecodedBodyShortfall,
+    PresignedRawIncompleteBody,
     CredentialRegion,
     BucketRegion,
     Auth(AuthIdentity),
@@ -94,7 +96,6 @@ source_identities! {
     ObjectTooLarge => ServerError::ObjectTooLarge { .. },
     MalformedChunkedBody => ServerError::MalformedChunkedBody { .. },
     IncompleteBody => ServerError::IncompleteBody,
-    PresignedStreamingIncompleteBody => ServerError::PresignedStreamingIncompleteBody { .. },
     PresignedStreamingContentSha256Mismatch => ServerError::PresignedStreamingContentSHA256Mismatch { .. },
     MalformedTrailer => ServerError::MalformedTrailerError { .. },
     UnsupportedStreamingToken => ServerError::UnsupportedStreamingToken { .. },
@@ -695,6 +696,48 @@ pub(super) fn streaming_mode_rejected(
         Arc::new(source),
         (Identity::StreamingMode(identity), response),
         policy_for(&contract.context.wire_ids),
+        None,
+        None,
+    )
+}
+
+pub(super) fn decoded_body_shortfall(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::chunked::DecodedShortfall,
+) -> DispatchedResponse {
+    counted_put_body_shortfall(
+        ctx,
+        crate::http::response::CountedBodyEvidence::Decoded(evidence),
+    )
+}
+
+pub(super) fn presigned_raw_incomplete_body(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::serve::PresignedRawBodyCounts,
+) -> DispatchedResponse {
+    counted_put_body_shortfall(
+        ctx,
+        crate::http::response::CountedBodyEvidence::PresignedRaw(evidence),
+    )
+}
+
+fn counted_put_body_shortfall(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::response::CountedBodyEvidence,
+) -> DispatchedResponse {
+    let identity = match &evidence {
+        crate::http::response::CountedBodyEvidence::Decoded(_) => Identity::DecodedBodyShortfall,
+        crate::http::response::CountedBodyEvidence::PresignedRaw(_) => {
+            Identity::PresignedRawIncompleteBody
+        }
+    };
+    let authority = ctx.contract.authority(Stage::RequestBody);
+    let ids = &ctx.contract.context.wire_ids;
+    finish_selected(
+        &authority,
+        Arc::new(ServerError::IncompleteBody),
+        (identity, S3Response::counted_incomplete_body(evidence, ids)),
+        policy_for(ids),
         None,
         None,
     )

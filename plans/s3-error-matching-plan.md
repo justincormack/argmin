@@ -134,9 +134,23 @@ regressions, including competing failures and cleanup where applicable.
    legacy paths retain their existing projection from the same parser.
    Targeted AWS comparisons established these documents and the unsupported
    token response.
-   - [ ] Correct body-phase incomplete uploads: declaring 5 GiB and sending
-     three bytes yields AWS `IncompleteBody` with expected and provided byte
-     counts, while the current path returns `InvalidRequest`.
+   - [x] Correct body-phase incomplete uploads: a valid terminal chunk before
+     the declared decoded length now yields `IncompleteBody` with expected and
+     provided byte counts. Signed and unsigned uploads, including a 5 GiB
+     declaration with three received bytes, match targeted AWS comparisons.
+     Signed mode verifies the terminal signature, trailer signature and
+     framing before selecting the short-body outcome. A signed request with
+     no trailers returns count-free `IncompleteBody` even when the decoded
+     length is exact. Independent AWS and socket regressions cover all six
+     competing cases. The decoder owns decoded-byte shortfall evidence, while
+     the private presigned body reader owns raw wire-byte evidence, which can
+     report more bytes than declared. The generic mapper accepts neither
+     count-bearing cause. A shared XML renderer consumes one of these private
+     evidence types. Socket regressions verify the wire body, mapping identity
+     and publication exclusion.
+   - [ ] Reconcile under-declared aws-chunked payloads. AWS returns
+     `InvalidRequest` with a trailer-chunk message when three decoded bytes
+     exceed a declaration of two; keep this distinct from incomplete bodies.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation

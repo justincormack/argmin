@@ -46,6 +46,12 @@ use storage::test_support::{
     StorageClusterRouteMapTestSupport as _, StorageClusterSchedulingTestSupport as _,
 };
 use storage::{BucketName, SessionId};
+
+mod presigned_body;
+pub(super) use presigned_body::PresignedRawBodyCounts;
+use presigned_body::{
+    presigned_streaming_body_error, PresignedBodyFailure, PresignedStreamingOperation,
+};
 #[cfg(any(test, feature = "local-debug-endpoints"))]
 use storage::{
     MetadataCheckpointDiagnosticOutcome, ObjectKey, ObjectPayloadPlacementDiagnosticOutcome,
@@ -3167,101 +3173,6 @@ async fn handle_streaming_post_object_inner(
     }
 }
 
-#[derive(Clone, Copy)]
-enum PresignedStreamingOperation {
-    PutObject,
-    UploadPart,
-}
-
-async fn presigned_streaming_body_error(
-    body: &mut TrackedIncoming,
-    chunked: &ChunkedMode,
-    operation: PresignedStreamingOperation,
-    idle_timeout: Duration,
-) -> ServerError {
-    let Some(expected) = chunked.expected_len() else {
-        return ServerError::InternalError {
-            reason: "presigned streaming validation called for a plain body".to_string(),
-        };
-    };
-    let client_hash = match chunked {
-        ChunkedMode::Signed { .. } => "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
-        ChunkedMode::SignedTrailer { .. } => "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
-        ChunkedMode::UnsignedTrailer { .. } => "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
-        ChunkedMode::None => unreachable!("plain bodies returned above"),
-    };
-
-    let mut provided = 0u64;
-    let mut hasher = checksum::sha256::Sha256::new();
-    loop {
-        match tokio::time::timeout(idle_timeout, body.frame()).await {
-            Ok(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    let Some(new_total) = provided.checked_add(data.len() as u64) else {
-                        return ServerError::ObjectTooLarge {
-                            size: u64::MAX,
-                            max: MAX_OBJECT_SIZE,
-                        };
-                    };
-                    provided = new_total;
-                    if provided > MAX_OBJECT_SIZE {
-                        return ServerError::ObjectTooLarge {
-                            size: provided,
-                            max: MAX_OBJECT_SIZE,
-                        };
-                    }
-                    hasher.update(data);
-                }
-            }
-            Ok(Some(Err(_))) => {
-                return ServerError::InvalidRequest {
-                    reason: "failed to read request body".to_string(),
-                };
-            }
-            Ok(None) => break,
-            Err(_) => {
-                return ServerError::InvalidRequest {
-                    reason: "request body read timed out".to_string(),
-                };
-            }
-        }
-    }
-
-    if provided < expected {
-        return ServerError::PresignedStreamingIncompleteBody { expected, provided };
-    }
-
-    if provided == expected
-        && !(matches!(operation, PresignedStreamingOperation::UploadPart)
-            && chunked.is_trailer_mode())
-    {
-        return ServerError::PresignedStreamingContentSHA256Mismatch {
-            client_hash: client_hash.to_string(),
-            server_hash: sha256_hex_from_digest(&hasher.finalize()),
-        };
-    }
-
-    match chunked {
-        ChunkedMode::Signed { .. } => {
-            ServerError::PresignedStreamingIncompleteBody { expected, provided }
-        }
-        ChunkedMode::SignedTrailer { .. } | ChunkedMode::UnsignedTrailer { .. } => {
-            ServerError::MalformedTrailerError {
-                reason: match operation {
-                    PresignedStreamingOperation::PutObject => {
-                        "presigned PutObject trailer body exceeds the declared decoded length"
-                    }
-                    PresignedStreamingOperation::UploadPart => {
-                        "presigned UploadPart does not accept this trailer body shape"
-                    }
-                }
-                .to_string(),
-            }
-        }
-        ChunkedMode::None => unreachable!("plain bodies returned above"),
-    }
-}
-
 /// Handle a streaming `PutObject`: read body frame-by-frame, feed chunks to
 /// coordinator append API, finalize atomically.
 ///
@@ -3343,7 +3254,12 @@ async fn handle_prepared_streaming_put(
             idle_timeout,
         )
         .await;
-        return error_response(err);
+        return match err {
+            PresignedBodyFailure::Other(error) => error_response(error),
+            PresignedBodyFailure::Counted(evidence) => {
+                super::contracts::presigned_raw_incomplete_body(&ctx, evidence)
+            }
+        };
     }
     // Build chunked decoder if needed.
     let mut decoder = match make_chunked_decoder(&chunked, ctx.streaming_signing.as_ref()) {
@@ -3375,13 +3291,19 @@ async fn handle_prepared_streaming_put(
                     if let Some(ref mut dec) = decoder {
                         for wire_chunk in wire_data.chunks(CHUNKED_DECODER_FEED_BYTES) {
                             let decode_start = Instant::now();
-                            let payload = dec.feed(wire_chunk);
+                            let payload = dec.feed_scoped(wire_chunk);
                             body_timing.decode_us += elapsed_micros(decode_start);
                             let payload = match payload {
                                 Ok(p) => p,
-                                Err(err) => {
+                                Err(super::chunked::ChunkedDecodeFailure::Other(err)) => {
                                     abort_streaming(&state, &ctx, upload.session().cloned()).await;
                                     return error_response(err);
+                                }
+                                Err(super::chunked::ChunkedDecodeFailure::Shortfall(evidence)) => {
+                                    abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                                    return super::contracts::decoded_body_shortfall(
+                                        &ctx, evidence,
+                                    );
                                 }
                             };
                             if let Err(resp) = upload
@@ -4100,7 +4022,13 @@ async fn handle_streaming_part_inner(
         )
         .await;
         abort_streaming_part_ctx(&state, &ctx).await;
-        return error_response(&err, &wire_ids);
+        return match err {
+            PresignedBodyFailure::Other(error) => error_response(&error, &wire_ids),
+            PresignedBodyFailure::Counted(evidence) => S3Response::counted_incomplete_body(
+                super::response::CountedBodyEvidence::PresignedRaw(evidence),
+                &wire_ids,
+            ),
+        };
     }
     if trailing_hasher.is_none() {
         if let Some(upload_algorithm) = ctx.checksum.upload_checksum_algorithm {
@@ -4149,13 +4077,20 @@ async fn handle_streaming_part_inner(
                     if let Some(ref mut dec) = decoder {
                         for wire_chunk in wire_data.chunks(CHUNKED_DECODER_FEED_BYTES) {
                             let decode_start = Instant::now();
-                            let payload = dec.feed(wire_chunk);
+                            let payload = dec.feed_scoped(wire_chunk);
                             body_timing.decode_us += elapsed_micros(decode_start);
                             let payload = match payload {
                                 Ok(p) => p,
-                                Err(err) => {
+                                Err(super::chunked::ChunkedDecodeFailure::Other(err)) => {
                                     abort_streaming_part_ctx(&state, &ctx).await;
                                     return error_response(&err, &wire_ids);
+                                }
+                                Err(super::chunked::ChunkedDecodeFailure::Shortfall(evidence)) => {
+                                    abort_streaming_part_ctx(&state, &ctx).await;
+                                    return S3Response::counted_incomplete_body(
+                                        super::response::CountedBodyEvidence::Decoded(evidence),
+                                        &wire_ids,
+                                    );
                                 }
                             };
                             let mut ingest = StreamingPartIngestState {

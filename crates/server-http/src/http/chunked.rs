@@ -202,13 +202,8 @@ fn verify_trailer_signature(
         .filter(|(k, _)| k != "x-amz-trailer-signature")
         .collect();
 
-    // If there are no content trailers and no trailer signature, nothing to verify.
-    if content_trailers.is_empty() && claimed_sig.is_none() {
-        return Ok(());
-    }
-
-    // If there are content trailers but no signature, reject.
-    // AWS returns IncompleteBody for a missing trailer signature.
+    // Signed trailer mode requires the signature even when the trailer
+    // section is empty. AWS returns IncompleteBody for its absence.
     let claimed_sig = claimed_sig.ok_or(ServerError::IncompleteBody)?;
 
     // Build canonical trailer string: sorted by key, each line as "key:value\n".
@@ -264,7 +259,8 @@ pub struct IncrementalChunkedDecoder {
     prev_sig: Option<String>,
     chunk_number: usize,
     prev_chunk_size: Option<usize>,
-    expected_decoded_remaining: Option<u64>,
+    decoded_length: Option<DecodedLengthBudget>,
+    completed_shortfall: Option<DecodedShortfall>,
     current_chunk_hash: Option<checksum::sha256::Sha256>,
     buf: Vec<u8>,
     state: ChunkedDecoderState,
@@ -272,6 +268,31 @@ pub struct IncrementalChunkedDecoder {
     trailer_bytes: usize,
     trailer_count: usize,
     done: bool,
+}
+
+struct DecodedLengthBudget {
+    expected: u64,
+    remaining: u64,
+}
+
+/// Byte counts from a decoder that reached a valid end before its declared
+/// decoded length. Callers can inspect but cannot manufacture this evidence.
+#[derive(Debug)]
+pub(crate) struct DecodedShortfall {
+    expected: u64,
+    provided: u64,
+}
+
+impl DecodedShortfall {
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.expected, self.provided)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ChunkedDecodeFailure {
+    Other(ServerError),
+    Shortfall(DecodedShortfall),
 }
 
 #[derive(Debug)]
@@ -313,7 +334,11 @@ impl IncrementalChunkedDecoder {
             prev_sig,
             chunk_number: 0,
             prev_chunk_size: None,
-            expected_decoded_remaining: expected_decoded_len,
+            decoded_length: expected_decoded_len.map(|expected| DecodedLengthBudget {
+                expected,
+                remaining: expected,
+            }),
+            completed_shortfall: None,
             current_chunk_hash: None,
             buf: Vec::new(),
             state: ChunkedDecoderState::ReadingHeader,
@@ -335,17 +360,32 @@ impl IncrementalChunkedDecoder {
     /// Any decoding error is terminal. Later calls return an error without
     /// consuming input or releasing payload.
     pub fn feed(&mut self, wire: &[u8]) -> Result<Vec<u8>, ServerError> {
+        self.feed_scoped(wire).map_err(|failure| match failure {
+            ChunkedDecodeFailure::Other(error) => error,
+            ChunkedDecodeFailure::Shortfall(_) => ServerError::IncompleteBody,
+        })
+    }
+
+    pub(crate) fn feed_scoped(&mut self, wire: &[u8]) -> Result<Vec<u8>, ChunkedDecodeFailure> {
         if matches!(self.state, ChunkedDecoderState::Failed) {
-            return Err(ServerError::MalformedChunkedBody {
-                reason: "chunked decoder previously failed".to_string(),
-            });
+            return Err(ChunkedDecodeFailure::Other(
+                ServerError::MalformedChunkedBody {
+                    reason: "chunked decoder previously failed".to_string(),
+                },
+            ));
         }
         let result = self.feed_inner(wire);
-        if result.is_err() && !self.done {
+        if result.is_err() {
             self.state = ChunkedDecoderState::Failed;
             self.current_chunk_hash = None;
         }
-        result
+        let payload = result.map_err(ChunkedDecodeFailure::Other)?;
+        if let Some(shortfall) = self.completed_shortfall.take() {
+            self.state = ChunkedDecoderState::Failed;
+            self.done = false;
+            return Err(ChunkedDecodeFailure::Shortfall(shortfall));
+        }
+        Ok(payload)
     }
 
     fn feed_inner(&mut self, mut wire: &[u8]) -> Result<Vec<u8>, ServerError> {
@@ -372,13 +412,15 @@ impl IncrementalChunkedDecoder {
                     }
 
                     if chunk_size == 0 {
-                        if let Some(remaining) = self.expected_decoded_remaining {
-                            if remaining != 0 {
-                                return Err(ServerError::MalformedChunkedBody {
-                                    reason: format!(
-                                        "decoded content length mismatch: {remaining} bytes remaining"
-                                    ),
+                        if let Some(budget) = &self.decoded_length {
+                            if budget.remaining != 0 && self.streaming.is_none() {
+                                self.completed_shortfall = Some(DecodedShortfall {
+                                    expected: budget.expected,
+                                    provided: budget.expected - budget.remaining,
                                 });
+                                self.state = ChunkedDecoderState::Done;
+                                self.done = true;
+                                break;
                             }
                         }
                         // Terminal chunk.
@@ -407,16 +449,17 @@ impl IncrementalChunkedDecoder {
                         }
                     }
 
-                    if let Some(remaining) = self.expected_decoded_remaining {
+                    if let Some(budget) = &self.decoded_length {
                         let chunk_size_u64 =
                             u64::try_from(chunk_size).map_err(|_| ServerError::ObjectTooLarge {
                                 size: u64::MAX,
-                                max: remaining,
+                                max: budget.remaining,
                             })?;
-                        if chunk_size_u64 > remaining {
+                        if chunk_size_u64 > budget.remaining {
                             return Err(ServerError::MalformedChunkedBody {
                                 reason: format!(
-                                    "chunk size {chunk_size_u64} exceeds remaining decoded content length {remaining}"
+                                    "chunk size {chunk_size_u64} exceeds remaining decoded content length {}",
+                                    budget.remaining
                                 ),
                             });
                         }
@@ -445,8 +488,8 @@ impl IncrementalChunkedDecoder {
                     if let Some(ref mut ctx) = self.current_chunk_hash {
                         ctx.update(chunk_data);
                     }
-                    if let Some(ref mut decoded_remaining) = self.expected_decoded_remaining {
-                        *decoded_remaining -= u64::try_from(take).expect("usize fits in u64");
+                    if let Some(budget) = &mut self.decoded_length {
+                        budget.remaining -= u64::try_from(take).expect("usize fits in u64");
                     }
                     payload.extend_from_slice(chunk_data);
                     wire = &wire[take..];
@@ -521,6 +564,15 @@ impl IncrementalChunkedDecoder {
                                     // unsigned mode it is undeclared trailer data.
                                     self.trailers
                                         .retain(|(k, _)| k != "x-amz-trailer-signature");
+                                }
+                            }
+
+                            if let Some(budget) = &self.decoded_length {
+                                if budget.remaining != 0 {
+                                    self.completed_shortfall = Some(DecodedShortfall {
+                                        expected: budget.expected,
+                                        provided: budget.expected - budget.remaining,
+                                    });
                                 }
                             }
 
@@ -1120,8 +1172,23 @@ mod tests {
     #[test]
     fn incremental_terminal_before_expected_decoded_length_rejected() {
         let mut dec = IncrementalChunkedDecoder::new_with_expected_len(None, false, Some(5));
-        let err = dec.feed(b"0\r\n\r\n").unwrap_err();
-        assert!(matches!(err, ServerError::MalformedChunkedBody { .. }));
+        let ChunkedDecodeFailure::Shortfall(evidence) = dec.feed_scoped(b"0\r\n\r\n").unwrap_err()
+        else {
+            panic!("expected a decoded shortfall");
+        };
+        assert_eq!(evidence.counts(), (5, 0));
+    }
+
+    #[test]
+    fn incremental_terminal_reports_decoded_bytes_across_feeds() {
+        let mut dec = IncrementalChunkedDecoder::new_with_expected_len(None, false, Some(5));
+        assert_eq!(dec.feed(b"3\r\nab").unwrap(), b"ab");
+        assert_eq!(dec.feed(b"c\r\n").unwrap(), b"c");
+        let ChunkedDecodeFailure::Shortfall(evidence) = dec.feed_scoped(b"0\r\n\r\n").unwrap_err()
+        else {
+            panic!("expected a decoded shortfall");
+        };
+        assert_eq!(evidence.counts(), (5, 3));
     }
 
     #[test]

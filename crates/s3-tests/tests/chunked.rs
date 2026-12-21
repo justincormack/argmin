@@ -57,6 +57,17 @@ fn assert_error_body(body: &str, expected_template: String) {
     );
 }
 
+fn expected_streaming_incomplete_body(expected: usize, provided: usize) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>IncompleteBody</Code>\
+         <Message>You did not provide the number of bytes specified by the Content-Length HTTP header</Message>\
+         <NumberBytesExpected>{expected}</NumberBytesExpected>\
+         <NumberBytesProvided>{provided}</NumberBytesProvided>\
+         <RequestId>{{request_id}}</RequestId><HostId>{{host_id}}</HostId></Error>"
+    )
+}
+
 /// Full SignatureDoesNotMatch body for chunk/trailer/seed mismatches: the
 /// diagnostic echo varies per request so the signing inputs are pinned as
 /// non-empty `{any}`.
@@ -1571,6 +1582,210 @@ fn test_chunked_decoded_content_length_mismatch() {
         assert_eq!(status, 400, "expected 400, got {}", status);
 
         assert_object_not_committed(&bucket, "len-mismatch").await;
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_chunked_decoded_length_incomplete_body_shapes() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let data = b"abc";
+        let crc = checksum::crc32::checksum(data);
+        use base64::Engine;
+        let crc_b64 = base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes());
+        let trailer = format!("x-amz-checksum-crc32:{crc_b64}");
+        let wire = build_unsigned_chunked_body_with_trailer(data, &trailer);
+        for declared in [4usize, 103, 5_368_709_120] {
+            let path = format!("/{bucket}/short-body-{declared}");
+            let sign = sign_streaming_request(
+                "PUT",
+                &path,
+                "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+                declared,
+                &[("x-amz-trailer", "x-amz-checksum-crc32")],
+            );
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let mut resp = agent()
+                .put(&url)
+                .header("Authorization", &sign.authorization)
+                .header("x-amz-date", &sign.amz_date)
+                .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", declared.to_string())
+                .header("content-length", wire.len().to_string())
+                .header("x-amz-trailer", "x-amz-checksum-crc32")
+                .send(&wire[..])
+                .expect("transport error");
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            assert_eq!(status, 400, "{declared}: {body}");
+            assert_error_body(
+                &body,
+                expected_streaming_incomplete_body(declared, data.len()),
+            );
+            assert_object_not_committed(&bucket, &format!("short-body-{declared}")).await;
+        }
+        let declared = 5_368_709_120usize;
+        let path = format!("/{bucket}/short-body-signed");
+        let sign = sign_streaming_request(
+            "PUT",
+            &path,
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+            declared,
+            &[],
+        );
+        let wire = build_signed_chunked_body(&sign, data);
+        let url = format!("{}{}", CTX.endpoint(), path);
+        let mut resp = agent()
+            .put(&url)
+            .header("Authorization", &sign.authorization)
+            .header("x-amz-date", &sign.amz_date)
+            .header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-decoded-content-length", declared.to_string())
+            .header("content-length", wire.len().to_string())
+            .send(&wire[..])
+            .expect("transport error");
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        assert_eq!(status, 400, "signed: {body}");
+        assert_error_body(
+            &body,
+            expected_streaming_incomplete_body(declared, data.len()),
+        );
+        assert_object_not_committed(&bucket, "short-body-signed").await;
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_signed_short_body_signature_and_framing_precedence() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        BadTerminal,
+        BadTrailer,
+        MissingTrailer,
+        ShortFraming,
+        EmptyTrailer,
+    }
+
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let data = b"abc";
+        let bad_signature = "0".repeat(64);
+        let trailer_header = "x-amz-checksum-crc32:NhCmhg==";
+        for (name, token, trailer, declared, case) in [
+            (
+                "bad-terminal",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                false,
+                5,
+                Case::BadTerminal,
+            ),
+            (
+                "bad-trailer",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                true,
+                5,
+                Case::BadTrailer,
+            ),
+            (
+                "missing-trailer",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                true,
+                5,
+                Case::MissingTrailer,
+            ),
+            (
+                "short-framing",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                false,
+                5,
+                Case::ShortFraming,
+            ),
+            (
+                "empty-trailer-short",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                true,
+                5,
+                Case::EmptyTrailer,
+            ),
+            (
+                "empty-trailer-exact",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                true,
+                3,
+                Case::EmptyTrailer,
+            ),
+        ] {
+            let path = format!("/{bucket}/{name}");
+            let extra = if trailer {
+                &[("x-amz-trailer", "x-amz-checksum-crc32")][..]
+            } else {
+                &[][..]
+            };
+            let sign = sign_streaming_request("PUT", &path, token, declared, extra);
+            let wire = match case {
+                Case::BadTerminal => {
+                    build_signed_chunked_body_with_bad_terminal_signature(&sign, data)
+                }
+                Case::BadTrailer => build_signed_chunked_body_with_trailer(
+                    &sign,
+                    data,
+                    trailer_header,
+                    &bad_signature,
+                ),
+                Case::MissingTrailer => {
+                    let wire = build_signed_chunked_body_with_trailer(
+                        &sign,
+                        data,
+                        trailer_header,
+                        &bad_signature,
+                    );
+                    let marker = format!("x-amz-trailer-signature:{bad_signature}\r\n");
+                    String::from_utf8(wire)
+                        .unwrap()
+                        .replace(&marker, "")
+                        .into_bytes()
+                }
+                Case::ShortFraming => {
+                    let mut wire = build_signed_chunked_body(&sign, data);
+                    wire.truncate(wire.len() - 2);
+                    wire
+                }
+                Case::EmptyTrailer => build_signed_chunked_body(&sign, data),
+            };
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let mut request = agent()
+                .put(&url)
+                .header("Authorization", &sign.authorization)
+                .header("x-amz-date", &sign.amz_date)
+                .header("x-amz-content-sha256", token)
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", declared.to_string())
+                .header("content-length", wire.len().to_string());
+            if trailer {
+                request = request.header("x-amz-trailer", "x-amz-checksum-crc32");
+            }
+            let mut response = request.send(&wire[..]).expect("transport error");
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            if matches!(case, Case::BadTerminal | Case::BadTrailer) {
+                assert_eq!(status, 403, "{name}: {body}");
+                assert_signature_mismatch_body(&body);
+            } else {
+                assert_eq!(status, 400, "{name}: {body}");
+                assert_error_body(
+                    &body,
+                    expected_error::with_host_id(
+                        "IncompleteBody",
+                        "The request body terminated unexpectedly",
+                    ),
+                );
+            }
+            assert_object_not_committed(&bucket, name).await;
+        }
         cleanup(&bucket, &[]).await;
     });
 }

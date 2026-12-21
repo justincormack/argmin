@@ -40,6 +40,20 @@ pub struct WireResponseIds {
     host_id: Arc<str>,
 }
 
+pub(super) enum CountedBodyEvidence {
+    Decoded(crate::http::chunked::DecodedShortfall),
+    PresignedRaw(crate::http::serve::PresignedRawBodyCounts),
+}
+
+impl CountedBodyEvidence {
+    fn counts(&self) -> (u64, u64) {
+        match self {
+            Self::Decoded(evidence) => evidence.counts(),
+            Self::PresignedRaw(evidence) => evidence.counts(),
+        }
+    }
+}
+
 impl WireResponseIds {
     #[must_use]
     pub fn new(request_id: impl Into<Arc<str>>, host_id: impl Into<Arc<str>>) -> Self {
@@ -534,10 +548,6 @@ pub(super) fn client_error_message(err: &ServerError) -> String {
                 .to_string()
         }
         ServerError::IncompleteBody => "The request body terminated unexpectedly".to_string(),
-        ServerError::PresignedStreamingIncompleteBody { .. } => {
-            "You did not provide the number of bytes specified by the Content-Length HTTP header"
-                .to_string()
-        }
         ServerError::MissingContentLength => {
             "You must provide the Content-Length HTTP header.".to_string()
         }
@@ -848,6 +858,27 @@ impl S3Response {
         Self::new(400)
             .chunked_xml_body(body)
             .with_error_diagnostic(source)
+    }
+
+    /// Wire shape shared by decoded-byte and presigned raw-byte shortfalls.
+    pub(super) fn counted_incomplete_body(
+        evidence: CountedBodyEvidence,
+        ids: &WireResponseIds,
+    ) -> Self {
+        let (expected, provided) = evidence.counts();
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Error><Code>IncompleteBody</Code>\
+             <Message>You did not provide the number of bytes specified by the Content-Length HTTP header</Message>\
+             <NumberBytesExpected>{expected}</NumberBytesExpected>\
+             <NumberBytesProvided>{provided}</NumberBytesProvided>\
+             <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+            xml::xml_escape(ids.request_id()),
+            xml::xml_escape(ids.host_id()),
+        );
+        Self::new(400)
+            .chunked_xml_body(body)
+            .with_error_diagnostic(&ServerError::IncompleteBody)
     }
 
     pub(super) fn put_checksum_error(rejection: &super::contracts::ChecksumRejection) -> Self {
@@ -1793,23 +1824,6 @@ impl S3Response {
                     host_id,
                 );
                 Self::new(err.http_status()).chunked_xml_body(body)
-            }
-            ServerError::PresignedStreamingIncompleteBody { expected, provided } => {
-                let body = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-                     <Error>\
-                     <Code>IncompleteBody</Code>\
-                     <Message>{}</Message>\
-                     <NumberBytesExpected>{expected}</NumberBytesExpected>\
-                     <NumberBytesProvided>{provided}</NumberBytesProvided>\
-                     <RequestId>{}</RequestId>\
-                     <HostId>{}</HostId>\
-                     </Error>",
-                    xml::xml_escape(&client_error_message(err)),
-                    xml::xml_escape(request_id),
-                    xml::xml_escape(host_id),
-                );
-                Self::new(400).chunked_xml_body(body)
             }
             ServerError::InvalidChunkSize {
                 chunk,
@@ -5720,26 +5734,7 @@ mod tests {
     }
 
     #[test]
-    fn presigned_streaming_errors_have_aws_golden_xml_shapes() {
-        let incomplete = S3Response::error(
-            &ServerError::PresignedStreamingIncompleteBody {
-                expected: 20,
-                provided: 193,
-            },
-            "/bucket/key",
-            TEST_HOST_ID,
-        );
-        assert_eq!(incomplete.status_code, 400);
-        assert_eq!(
-            String::from_utf8(incomplete.into_test_body_bytes().unwrap()).unwrap(),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <Error><Code>IncompleteBody</Code>\
-             <Message>You did not provide the number of bytes specified by the Content-Length HTTP header</Message>\
-             <NumberBytesExpected>20</NumberBytesExpected>\
-             <NumberBytesProvided>193</NumberBytesProvided>\
-             <RequestId>request-id</RequestId><HostId>host-id</HostId></Error>"
-        );
-
+    fn presigned_streaming_hash_mismatch_has_aws_golden_xml_shape() {
         let mismatch = S3Response::error(
             &ServerError::PresignedStreamingContentSHA256Mismatch {
                 client_hash: "STREAMING-AWS4-HMAC-SHA256-PAYLOAD".to_string(),

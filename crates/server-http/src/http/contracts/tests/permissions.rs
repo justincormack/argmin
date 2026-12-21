@@ -117,10 +117,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             reason: String::new(),
         },
         E::IncompleteBody,
-        E::PresignedStreamingIncompleteBody {
-            expected: 1,
-            provided: 0,
-        },
         E::PresignedStreamingContentSHA256Mismatch {
             client_hash: String::new(),
             server_hash: String::new(),

@@ -354,7 +354,6 @@ impl Contract {
             }
             E::MalformedChunkedBody { .. }
             | E::IncompleteBody
-            | E::PresignedStreamingIncompleteBody { .. }
             | E::PresignedStreamingContentSHA256Mismatch { .. }
             | E::MalformedTrailerError { .. } => {
                 stage == Stage::RequestBody
@@ -637,6 +636,20 @@ pub(super) fn body_error(
         .authority(Stage::RequestBody)
         .failure(error)
         .render()
+}
+
+pub(super) fn decoded_body_shortfall(
+    ctx: &super::StreamingPutContext,
+    evidence: super::chunked::DecodedShortfall,
+) -> DispatchedResponse {
+    mapped::decoded_body_shortfall(ctx, evidence)
+}
+
+pub(super) fn presigned_raw_incomplete_body(
+    ctx: &super::StreamingPutContext,
+    evidence: super::serve::PresignedRawBodyCounts,
+) -> DispatchedResponse {
+    mapped::presigned_raw_incomplete_body(ctx, evidence)
 }
 
 pub(super) use buffered::handle as handle_buffered;
