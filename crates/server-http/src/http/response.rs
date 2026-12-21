@@ -42,6 +42,7 @@ pub struct WireResponseIds {
 
 pub(super) enum CountedBodyEvidence {
     Decoded(crate::http::chunked::DecodedShortfall),
+    DecodedOverrun(crate::http::chunked::DecodedOverrun),
     PresignedRaw(crate::http::serve::PresignedRawBodyCounts),
 }
 
@@ -49,6 +50,7 @@ impl CountedBodyEvidence {
     fn counts(&self) -> (u64, u64) {
         match self {
             Self::Decoded(evidence) => evidence.counts(),
+            Self::DecodedOverrun(evidence) => evidence.counts(),
             Self::PresignedRaw(evidence) => evidence.counts(),
         }
     }
@@ -879,6 +881,25 @@ impl S3Response {
         Self::new(400)
             .chunked_xml_body(body)
             .with_error_diagnostic(&ServerError::IncompleteBody)
+    }
+
+    pub(super) fn trailer_chunk_overrun(
+        _evidence: crate::http::chunked::DecodedTrailerOverrun,
+        source: &ServerError,
+        ids: &WireResponseIds,
+    ) -> Self {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Error><Code>InvalidRequest</Code>\
+             <Message>{}</Message>\
+             <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+            crate::http::chunked::TRAILER_CHUNK_OVERRUN_MESSAGE,
+            xml::xml_escape(ids.request_id()),
+            xml::xml_escape(ids.host_id()),
+        );
+        Self::new(400)
+            .chunked_xml_body(body)
+            .with_error_diagnostic(source)
     }
 
     pub(super) fn put_checksum_error(rejection: &super::contracts::ChecksumRejection) -> Self {

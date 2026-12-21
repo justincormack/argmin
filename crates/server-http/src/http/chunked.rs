@@ -24,6 +24,9 @@ const MIN_CHUNK_SIZE: usize = 8192;
 const MAX_CHUNKED_LINE_BYTES: usize = 16 * 1024;
 const MAX_CHUNKED_TRAILER_BYTES: usize = 64 * 1024;
 const MAX_CHUNKED_TRAILER_COUNT: usize = 128;
+const UPLOAD_PART_TRAILER_EXCESS_LIMIT: u64 = 1024;
+pub(crate) const TRAILER_CHUNK_OVERRUN_MESSAGE: &str =
+    "Trailer chunk should not be returned back in raw bytes.";
 
 /// Find \r\n starting from `start` in `data`. Returns index of \r.
 fn find_crlf(data: &[u8], start: usize) -> Option<usize> {
@@ -261,6 +264,10 @@ pub struct IncrementalChunkedDecoder {
     prev_chunk_size: Option<usize>,
     decoded_length: Option<DecodedLengthBudget>,
     completed_shortfall: Option<DecodedShortfall>,
+    completed_overrun: Option<DecodedOverrun>,
+    truncate_trailer_overrun: bool,
+    put_trailer_overrun_inside_chunk: bool,
+    completed_trailer_overrun: bool,
     current_chunk_hash: Option<checksum::sha256::Sha256>,
     buf: Vec<u8>,
     state: ChunkedDecoderState,
@@ -273,6 +280,7 @@ pub struct IncrementalChunkedDecoder {
 struct DecodedLengthBudget {
     expected: u64,
     remaining: u64,
+    provided: u64,
 }
 
 /// Byte counts from a decoder that reached a valid end before its declared
@@ -289,10 +297,31 @@ impl DecodedShortfall {
     }
 }
 
+/// Byte counts from a fully parsed body whose decoded payload
+/// exceeded the declared length. Only the decoder can construct this evidence.
+#[derive(Debug)]
+pub(crate) struct DecodedOverrun {
+    expected: u64,
+    provided: u64,
+}
+
+impl DecodedOverrun {
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.expected, self.provided)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DecodedTrailerOverrun {
+    _private: (),
+}
+
 #[derive(Debug)]
 pub(crate) enum ChunkedDecodeFailure {
     Other(ServerError),
     Shortfall(DecodedShortfall),
+    Overrun(DecodedOverrun),
+    TrailerOverrun(DecodedTrailerOverrun),
 }
 
 #[derive(Debug)]
@@ -337,8 +366,13 @@ impl IncrementalChunkedDecoder {
             decoded_length: expected_decoded_len.map(|expected| DecodedLengthBudget {
                 expected,
                 remaining: expected,
+                provided: 0,
             }),
             completed_shortfall: None,
+            completed_overrun: None,
+            truncate_trailer_overrun: false,
+            put_trailer_overrun_inside_chunk: false,
+            completed_trailer_overrun: false,
             current_chunk_hash: None,
             buf: Vec::new(),
             state: ChunkedDecoderState::ReadingHeader,
@@ -347,6 +381,14 @@ impl IncrementalChunkedDecoder {
             trailer_count: 0,
             done: false,
         }
+    }
+
+    /// UploadPart trailer mode uses the declared decoded length as the part
+    /// boundary. AWS authenticates the whole wire chunk but checksums and
+    /// stores only the declared prefix.
+    pub(crate) fn for_upload_part(mut self) -> Self {
+        self.truncate_trailer_overrun = self.trailer_mode;
+        self
     }
 
     /// Feed wire bytes and extract decoded payload.
@@ -363,6 +405,10 @@ impl IncrementalChunkedDecoder {
         self.feed_scoped(wire).map_err(|failure| match failure {
             ChunkedDecodeFailure::Other(error) => error,
             ChunkedDecodeFailure::Shortfall(_) => ServerError::IncompleteBody,
+            ChunkedDecodeFailure::Overrun(_) => ServerError::IncompleteBody,
+            ChunkedDecodeFailure::TrailerOverrun(_) => ServerError::InvalidRequest {
+                reason: TRAILER_CHUNK_OVERRUN_MESSAGE.to_string(),
+            },
         })
     }
 
@@ -384,6 +430,18 @@ impl IncrementalChunkedDecoder {
             self.state = ChunkedDecoderState::Failed;
             self.done = false;
             return Err(ChunkedDecodeFailure::Shortfall(shortfall));
+        }
+        if self.completed_trailer_overrun {
+            self.state = ChunkedDecoderState::Failed;
+            self.done = false;
+            return Err(ChunkedDecodeFailure::TrailerOverrun(
+                DecodedTrailerOverrun { _private: () },
+            ));
+        }
+        if let Some(overrun) = self.completed_overrun.take() {
+            self.state = ChunkedDecoderState::Failed;
+            self.done = false;
+            return Err(ChunkedDecodeFailure::Overrun(overrun));
         }
         Ok(payload)
     }
@@ -449,19 +507,12 @@ impl IncrementalChunkedDecoder {
                         }
                     }
 
-                    if let Some(budget) = &self.decoded_length {
-                        let chunk_size_u64 =
-                            u64::try_from(chunk_size).map_err(|_| ServerError::ObjectTooLarge {
-                                size: u64::MAX,
-                                max: budget.remaining,
-                            })?;
-                        if chunk_size_u64 > budget.remaining {
-                            return Err(ServerError::MalformedChunkedBody {
-                                reason: format!(
-                                    "chunk size {chunk_size_u64} exceeds remaining decoded content length {}",
-                                    budget.remaining
-                                ),
-                            });
+                    if self.trailer_mode && !self.truncate_trailer_overrun {
+                        if let Some(budget) = &self.decoded_length {
+                            let chunk_size_u64 = u64::try_from(chunk_size).unwrap_or(u64::MAX);
+                            if budget.remaining != 0 && chunk_size_u64 > budget.remaining {
+                                self.put_trailer_overrun_inside_chunk = true;
+                            }
                         }
                     }
 
@@ -485,13 +536,23 @@ impl IncrementalChunkedDecoder {
                     }
                     let take = (*remaining).min(wire.len());
                     let chunk_data = &wire[..take];
+                    let accepted = self.decoded_length.as_ref().map_or(take, |budget| {
+                        take.min(usize::try_from(budget.remaining).unwrap_or(usize::MAX))
+                    });
                     if let Some(ref mut ctx) = self.current_chunk_hash {
                         ctx.update(chunk_data);
                     }
                     if let Some(budget) = &mut self.decoded_length {
-                        budget.remaining -= u64::try_from(take).expect("usize fits in u64");
+                        let take = u64::try_from(take).expect("usize fits in u64");
+                        budget.provided = budget.provided.checked_add(take).ok_or(
+                            ServerError::ObjectTooLarge {
+                                size: u64::MAX,
+                                max: budget.expected,
+                            },
+                        )?;
+                        budget.remaining = budget.remaining.saturating_sub(take);
                     }
-                    payload.extend_from_slice(chunk_data);
+                    payload.extend_from_slice(&chunk_data[..accepted]);
                     wire = &wire[take..];
                     *remaining -= take;
                     if *remaining != 0 {
@@ -514,6 +575,21 @@ impl IncrementalChunkedDecoder {
                             s,
                         )?;
                         self.prev_sig = Some(s.to_string());
+                    }
+
+                    if self.put_trailer_overrun_inside_chunk {
+                        self.completed_trailer_overrun = true;
+                        return Ok(payload);
+                    }
+                    if self.truncate_trailer_overrun
+                        && self.decoded_length.as_ref().is_some_and(|budget| {
+                            budget.provided.saturating_sub(budget.expected)
+                                > UPLOAD_PART_TRAILER_EXCESS_LIMIT
+                        })
+                    {
+                        return Err(ServerError::MalformedTrailerError {
+                            reason: "decoded data exceeds UploadPart trailer allowance".to_string(),
+                        });
                     }
 
                     self.prev_chunk_size = Some(chunk_size);
@@ -568,10 +644,17 @@ impl IncrementalChunkedDecoder {
                             }
 
                             if let Some(budget) = &self.decoded_length {
-                                if budget.remaining != 0 {
+                                if budget.provided < budget.expected {
                                     self.completed_shortfall = Some(DecodedShortfall {
                                         expected: budget.expected,
-                                        provided: budget.expected - budget.remaining,
+                                        provided: budget.provided,
+                                    });
+                                } else if budget.provided > budget.expected
+                                    && !self.truncate_trailer_overrun
+                                {
+                                    self.completed_overrun = Some(DecodedOverrun {
+                                        expected: budget.expected,
+                                        provided: budget.provided,
                                     });
                                 }
                             }
@@ -1116,10 +1199,15 @@ mod tests {
     }
 
     #[test]
-    fn incremental_chunk_larger_than_remaining_decoded_length_rejected() {
+    fn incremental_overrun_waits_for_complete_body() {
         let mut dec = IncrementalChunkedDecoder::new_with_expected_len(None, false, Some(4));
-        let err = dec.feed(b"5\r\n").unwrap_err();
-        assert!(matches!(err, ServerError::MalformedChunkedBody { .. }));
+        assert!(dec.feed_scoped(b"5\r\n").unwrap().is_empty());
+        let err = dec.feed_scoped(b"hello\r\n0\r\n\r\n").unwrap_err();
+        let ChunkedDecodeFailure::Overrun(evidence) = err else {
+            panic!("expected decoder-owned overrun evidence: {err:?}");
+        };
+        assert_eq!(evidence.counts(), (4, 5));
+        assert!(!dec.is_done());
     }
 
     #[test]

@@ -148,9 +148,23 @@ regressions, including competing failures and cleanup where applicable.
      count-bearing cause. A shared XML renderer consumes one of these private
      evidence types. Socket regressions verify the wire body, mapping identity
      and publication exclusion.
-   - [ ] Reconcile under-declared aws-chunked payloads. AWS returns
-     `InvalidRequest` with a trailer-chunk message when three decoded bytes
-     exceed a declaration of two; keep this distinct from incomplete bodies.
+   - [x] Reconcile under-declared aws-chunked payloads. PutObject trailer modes
+     return the trailer-chunk `InvalidRequest` when the declaration ends inside
+     a data chunk, after verifying that chunk's signature but before inspecting
+     its terminal signature or trailers. If the declaration ends exactly at a
+     chunk boundary, including zero, PUT returns counted `IncompleteBody` after
+     verifying the remaining framing and signatures. Signed mode without
+     trailers also returns counted `IncompleteBody`. No decoded bytes beyond
+     the declaration reach PUT storage ingestion, even across decoder feeds or
+     the internal segment boundary. UploadPart trailer modes authenticate the
+     full wire chunk and store and checksum only the declared prefix. They
+     accept at most 1,024 excess decoded bytes; more returns
+     `MalformedTrailerError` without replacing an existing part. A checksum
+     for the full three-byte payload returns `BadDigest` when the declared
+     prefix is two bytes. Signed UploadPart without trailers returns counted
+     `IncompleteBody`. Producer-owned evidence supplies counted documents.
+     Targeted AWS comparisons, local wire regressions and multipart readback
+     pin the boundaries, precedence and publication results.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation

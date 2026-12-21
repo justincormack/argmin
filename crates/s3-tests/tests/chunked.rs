@@ -767,6 +767,39 @@ async fn send_chunked_upload_part(
     .await
 }
 
+fn send_chunked_put(
+    path: &str,
+    content_sha256: &str,
+    decoded_content_length: usize,
+    extra_signed_headers: &[(&str, &str)],
+    build_wire: impl FnOnce(&SignResult) -> Vec<u8>,
+) -> RawResponse {
+    let sign = sign_streaming_request(
+        "PUT",
+        path,
+        content_sha256,
+        decoded_content_length,
+        extra_signed_headers,
+    );
+    let wire = build_wire(&sign);
+    let url = format!("{}{}", CTX.endpoint(), path);
+    let mut request = agent()
+        .put(&url)
+        .header("Authorization", &sign.authorization)
+        .header("x-amz-date", &sign.amz_date)
+        .header("x-amz-content-sha256", content_sha256)
+        .header("content-encoding", "aws-chunked")
+        .header(
+            "x-amz-decoded-content-length",
+            decoded_content_length.to_string(),
+        )
+        .header("content-length", wire.len().to_string());
+    for (name, value) in extra_signed_headers {
+        request = request.header(*name, *value);
+    }
+    capture_raw_response(request.send(&wire).expect("transport error"))
+}
+
 async fn assert_upload_has_no_parts(bucket: &str, key: &str, upload_id: &str, context: &str) {
     let listed = CTX
         .client()
@@ -1582,6 +1615,571 @@ fn test_chunked_decoded_content_length_mismatch() {
         assert_eq!(status, 400, "expected 400, got {}", status);
 
         assert_object_not_committed(&bucket, "len-mismatch").await;
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_chunked_under_declared_body_shapes_and_signature_precedence() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let data = b"abc";
+        for (name, token, trailer) in [
+            ("unsigned", "STREAMING-UNSIGNED-PAYLOAD-TRAILER", true),
+            ("signed", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", false),
+            (
+                "signed-trailer",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                true,
+            ),
+        ] {
+            let path = format!("/{bucket}/overrun-{name}");
+            let extras = if trailer {
+                vec![("x-amz-trailer", "x-amz-checksum-crc32")]
+            } else {
+                vec![]
+            };
+            let sign = sign_streaming_request("PUT", &path, token, 2, &extras);
+            let wire = if name == "unsigned" {
+                build_unsigned_chunked_body_with_trailer(data, "x-amz-checksum-crc32:NSRBwg==")
+            } else if trailer {
+                let terminal = terminal_sig_for_single_chunk(&sign, data);
+                let signature = trailer_signature(
+                    &sign.signing_key,
+                    &sign.timestamp,
+                    &sign.scope,
+                    &terminal,
+                    "x-amz-checksum-crc32:NSRBwg==\n",
+                );
+                build_signed_chunked_body_with_trailer(
+                    &sign,
+                    data,
+                    "x-amz-checksum-crc32:NSRBwg==",
+                    &signature,
+                )
+            } else {
+                build_signed_chunked_body(&sign, data)
+            };
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let mut request = agent()
+                .put(&url)
+                .header("Authorization", &sign.authorization)
+                .header("x-amz-date", &sign.amz_date)
+                .header("x-amz-content-sha256", token)
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", "2")
+                .header("content-length", wire.len().to_string());
+            for (header, value) in &extras {
+                request = request.header(*header, *value);
+            }
+            let mut response = request.send(&wire[..]).expect("transport");
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            assert_eq!(status, 400, "{name}: {body}");
+            if trailer {
+                assert_error_body(
+                    &body,
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                     <Error><Code>InvalidRequest</Code>\
+                     <Message>Trailer chunk should not be returned back in raw bytes.</Message>\
+                     <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+                        .to_string(),
+                );
+            } else {
+                assert_error_body(&body, expected_streaming_incomplete_body(2, 3));
+            }
+            assert_object_not_committed(&bucket, &format!("overrun-{name}")).await;
+            if name != "unsigned" {
+                let bad_path = format!("/{bucket}/overrun-{name}-bad-signature");
+                let bad_sign = sign_streaming_request("PUT", &bad_path, token, 2, &extras);
+                let mut bad_wire = if trailer {
+                    let terminal = terminal_sig_for_single_chunk(&bad_sign, data);
+                    let signature = trailer_signature(
+                        &bad_sign.signing_key,
+                        &bad_sign.timestamp,
+                        &bad_sign.scope,
+                        &terminal,
+                        "x-amz-checksum-crc32:NSRBwg==\n",
+                    );
+                    build_signed_chunked_body_with_trailer(
+                        &bad_sign,
+                        data,
+                        "x-amz-checksum-crc32:NSRBwg==",
+                        &signature,
+                    )
+                } else {
+                    build_signed_chunked_body(&bad_sign, data)
+                };
+                let pos = bad_wire
+                    .windows(b"chunk-signature=".len())
+                    .position(|w| w == b"chunk-signature=")
+                    .unwrap()
+                    + b"chunk-signature=".len();
+                bad_wire[pos..pos + 64].fill(b'0');
+                let bad_url = format!("{}{}", CTX.endpoint(), bad_path);
+                let mut bad_request = agent()
+                    .put(&bad_url)
+                    .header("Authorization", &bad_sign.authorization)
+                    .header("x-amz-date", &bad_sign.amz_date)
+                    .header("x-amz-content-sha256", token)
+                    .header("content-encoding", "aws-chunked")
+                    .header("x-amz-decoded-content-length", "2")
+                    .header("content-length", bad_wire.len().to_string());
+                for (header, value) in &extras {
+                    bad_request = bad_request.header(*header, *value);
+                }
+                let mut bad_response = bad_request.send(&bad_wire[..]).expect("transport");
+                let bad_status = bad_response.status().as_u16();
+                let bad_body = bad_response.body_mut().read_to_string().unwrap_or_default();
+                assert_eq!(bad_status, 403, "{name}: {bad_body}");
+                assert_signature_mismatch_body(&bad_body);
+                assert_object_not_committed(&bucket, &format!("overrun-{name}-bad-signature"))
+                    .await;
+            }
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_put_trailer_overrun_chunk_boundary_precedence() {
+    s3_tests::run(async {
+        use base64::Engine;
+
+        let bucket = setup_bucket().await;
+        for (name, declared, chunk_lengths, invalid_request) in [
+            ("zero", 0usize, vec![3usize], false),
+            ("inside-large", 8192, vec![8195], true),
+            ("between", 8192, vec![8192, 3], false),
+            ("inside-second", 8193, vec![8192, 3], true),
+        ] {
+            let chunks: Vec<Vec<u8>> = chunk_lengths
+                .iter()
+                .map(|length| vec![b'x'; *length])
+                .collect();
+            let chunk_refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+            let data: Vec<u8> = chunks.iter().flatten().copied().collect();
+            let crc = base64::engine::general_purpose::STANDARD
+                .encode(checksum::crc32::checksum(&data).to_be_bytes());
+            let trailer = format!("x-amz-checksum-crc32:{crc}");
+            for (mode, token) in [
+                ("unsigned", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+                ("signed", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"),
+            ] {
+                let key = format!("boundary-{name}-{mode}");
+                let path = format!("/{bucket}/{key}");
+                let response = send_chunked_put(
+                    &path,
+                    token,
+                    declared,
+                    &[("x-amz-trailer", "x-amz-checksum-crc32")],
+                    |sign| {
+                        if mode == "unsigned" {
+                            build_unsigned_chunked_body_multi_with_trailer(&chunk_refs, &trailer)
+                        } else {
+                            let mut previous = sign.seed_signature.clone();
+                            for chunk in &chunk_refs {
+                                previous = chunk_signature(
+                                    &sign.signing_key,
+                                    &sign.timestamp,
+                                    &sign.scope,
+                                    &previous,
+                                    chunk,
+                                );
+                            }
+                            let terminal = chunk_signature(
+                                &sign.signing_key,
+                                &sign.timestamp,
+                                &sign.scope,
+                                &previous,
+                                b"",
+                            );
+                            let signature = trailer_signature(
+                                &sign.signing_key,
+                                &sign.timestamp,
+                                &sign.scope,
+                                &terminal,
+                                &format!("{trailer}\n"),
+                            );
+                            build_signed_chunked_body_multi_with_trailer(
+                                sign,
+                                &chunk_refs,
+                                &trailer,
+                                &signature,
+                            )
+                        }
+                    },
+                );
+                assert_eq!(response.status, 400, "{name} {mode}: {}", response.body);
+                let expected = if invalid_request {
+                    expected_error::with_host_id(
+                        "InvalidRequest",
+                        "Trailer chunk should not be returned back in raw bytes.",
+                    )
+                } else {
+                    expected_streaming_incomplete_body(declared, data.len())
+                };
+                assert_error_body(&response.body, expected);
+                assert_object_not_committed(&bucket, &key).await;
+            }
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_signed_put_trailer_overrun_precedes_later_signature_and_framing_errors() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        for case in ["bad-terminal", "bad-trailer", "missing-trailer", "bad-data"] {
+            let key = format!("overrun-{case}");
+            let path = format!("/{bucket}/{key}");
+            let response = send_chunked_put(
+                &path,
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                2,
+                &[("x-amz-trailer", "x-amz-checksum-crc32")],
+                |sign| {
+                    let terminal = terminal_sig_for_single_chunk(sign, b"abc");
+                    let signature = trailer_signature(
+                        &sign.signing_key,
+                        &sign.timestamp,
+                        &sign.scope,
+                        &terminal,
+                        "x-amz-checksum-crc32:NSRBwg==\n",
+                    );
+                    let mut wire = if case == "missing-trailer" {
+                        build_signed_chunked_body(sign, b"abc")
+                    } else {
+                        build_signed_chunked_body_with_trailer(
+                            sign,
+                            b"abc",
+                            "x-amz-checksum-crc32:NSRBwg==",
+                            &signature,
+                        )
+                    };
+                    if case == "bad-data" || case == "bad-terminal" {
+                        let positions: Vec<usize> = wire
+                            .windows(b"chunk-signature=".len())
+                            .enumerate()
+                            .filter_map(|(index, window)| {
+                                (window == b"chunk-signature=")
+                                    .then_some(index + b"chunk-signature=".len())
+                            })
+                            .collect();
+                        let index = if case == "bad-data" {
+                            positions[0]
+                        } else {
+                            positions[1]
+                        };
+                        wire[index..index + 64].fill(b'0');
+                    } else if case == "bad-trailer" {
+                        let index = wire
+                            .windows(b"x-amz-trailer-signature:".len())
+                            .position(|window| window == b"x-amz-trailer-signature:")
+                            .unwrap()
+                            + b"x-amz-trailer-signature:".len();
+                        wire[index..index + 64].fill(b'0');
+                    }
+                    wire
+                },
+            );
+            if case == "bad-data" {
+                assert_eq!(response.status, 403, "{}", response.body);
+                assert_signature_mismatch_body(&response.body);
+            } else {
+                assert_eq!(response.status, 400, "{case}: {}", response.body);
+                assert_error_body(
+                    &response.body,
+                    expected_error::with_host_id(
+                        "InvalidRequest",
+                        "Trailer chunk should not be returned back in raw bytes.",
+                    ),
+                );
+            }
+            assert_object_not_committed(&bucket, &key).await;
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_upload_part_under_declared_body_shapes() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "under-declared-part";
+        let create = CTX
+            .client()
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .send()
+            .await
+            .unwrap();
+        let upload_id = create.upload_id().unwrap().to_string();
+        for (name, token, trailer) in [
+            ("unsigned", "STREAMING-UNSIGNED-PAYLOAD-TRAILER", true),
+            ("signed", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", false),
+            (
+                "signed-trailer",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                true,
+            ),
+        ] {
+            let target = UploadPartTarget {
+                bucket: &bucket,
+                key,
+                upload_id: &upload_id,
+                part_number: 1,
+            };
+            let extras = if trailer {
+                vec![("x-amz-trailer", "x-amz-checksum-crc32")]
+            } else {
+                vec![]
+            };
+            let response = send_chunked_upload_part(target, token, 2, &extras, |sign| {
+                if name == "unsigned" {
+                    build_unsigned_chunked_body_with_trailer(
+                        b"abc",
+                        "x-amz-checksum-crc32:NSRBwg==",
+                    )
+                } else if trailer {
+                    let terminal = terminal_sig_for_single_chunk(sign, b"abc");
+                    let signature = trailer_signature(
+                        &sign.signing_key,
+                        &sign.timestamp,
+                        &sign.scope,
+                        &terminal,
+                        "x-amz-checksum-crc32:NSRBwg==\n",
+                    );
+                    build_signed_chunked_body_with_trailer(
+                        sign,
+                        b"abc",
+                        "x-amz-checksum-crc32:NSRBwg==",
+                        &signature,
+                    )
+                } else {
+                    build_signed_chunked_body(sign, b"abc")
+                }
+            })
+            .await;
+            assert_eq!(response.status, 400, "{name}: {}", response.body);
+            if trailer {
+                assert_error_body(
+                    &response.body,
+                    expected_error::with_host_id(
+                        "BadDigest",
+                        "The CRC32 you specified did not match the calculated checksum.",
+                    ),
+                );
+            } else {
+                assert_error_body(&response.body, expected_streaming_incomplete_body(2, 3));
+            }
+            assert_upload_has_no_parts(&bucket, key, &upload_id, name).await;
+        }
+        let response = send_chunked_upload_part(
+            UploadPartTarget {
+                bucket: &bucket,
+                key,
+                upload_id: &upload_id,
+                part_number: 1,
+            },
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            2,
+            &[("x-amz-trailer", "x-amz-checksum-crc32")],
+            |_| build_unsigned_chunked_body_with_trailer(b"abc", "x-amz-checksum-crc32:noNIbQ=="),
+        )
+        .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let parts = CTX
+            .client()
+            .list_parts()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(parts.parts().len(), 1);
+        assert_eq!(parts.parts()[0].size(), Some(2));
+        let signed_response = send_chunked_upload_part(
+            UploadPartTarget {
+                bucket: &bucket,
+                key,
+                upload_id: &upload_id,
+                part_number: 1,
+            },
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+            2,
+            &[("x-amz-trailer", "x-amz-checksum-crc32")],
+            |sign| {
+                let terminal = terminal_sig_for_single_chunk(sign, b"abc");
+                let signature = trailer_signature(
+                    &sign.signing_key,
+                    &sign.timestamp,
+                    &sign.scope,
+                    &terminal,
+                    "x-amz-checksum-crc32:noNIbQ==\n",
+                );
+                build_signed_chunked_body_with_trailer(
+                    sign,
+                    b"abc",
+                    "x-amz-checksum-crc32:noNIbQ==",
+                    &signature,
+                )
+            },
+        )
+        .await;
+        assert_eq!(signed_response.status, 200, "{}", signed_response.body);
+        let parts = CTX
+            .client()
+            .list_parts()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(parts.parts().len(), 1);
+        assert_eq!(parts.parts()[0].size(), Some(2));
+        let etag = s3_tests::raw_response_header(&signed_response, "etag")
+            .unwrap()
+            .to_string();
+        CTX.client()
+            .complete_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .parts(CompletedPart::builder().part_number(1).e_tag(etag).build())
+                    .build(),
+            )
+            .send()
+            .await
+            .unwrap();
+        let stored = CTX
+            .client()
+            .get_object()
+            .bucket(&bucket)
+            .key(key)
+            .send()
+            .await
+            .unwrap()
+            .body
+            .collect()
+            .await
+            .unwrap()
+            .into_bytes();
+        assert_eq!(stored.as_ref(), b"ab");
+        cleanup(&bucket, &[key]).await;
+    });
+}
+
+#[test]
+fn test_upload_part_trailer_excess_limit_preserves_existing_part() {
+    s3_tests::run(async {
+        use base64::Engine;
+
+        let bucket = setup_bucket().await;
+        let key = "trailer-excess-part";
+        let create = CTX
+            .client()
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .send()
+            .await
+            .unwrap();
+        let upload_id = create.upload_id().unwrap().to_string();
+        for (part_number, token) in [
+            (1, "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+            (2, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"),
+        ] {
+            let mut accepted_etag = None;
+            for excess in [1024usize, 1025, 131_070] {
+                let prefix = if excess == 1024 { b"ab" } else { b"cd" };
+                let mut data = prefix.to_vec();
+                data.extend(std::iter::repeat_n(b'x', excess));
+                let checksum = base64::engine::general_purpose::STANDARD
+                    .encode(checksum::crc32::checksum(prefix).to_be_bytes());
+                let trailer_header = format!("x-amz-checksum-crc32:{checksum}");
+                let response = send_chunked_upload_part(
+                    UploadPartTarget {
+                        bucket: &bucket,
+                        key,
+                        upload_id: &upload_id,
+                        part_number,
+                    },
+                    token,
+                    2,
+                    &[("x-amz-trailer", "x-amz-checksum-crc32")],
+                    |sign| {
+                        if part_number == 1 {
+                            build_unsigned_chunked_body_with_trailer(&data, &trailer_header)
+                        } else {
+                            let terminal = terminal_sig_for_single_chunk(sign, &data);
+                            let signature = trailer_signature(
+                                &sign.signing_key,
+                                &sign.timestamp,
+                                &sign.scope,
+                                &terminal,
+                                &format!("{trailer_header}\n"),
+                            );
+                            build_signed_chunked_body_with_trailer(
+                                sign,
+                                &data,
+                                &trailer_header,
+                                &signature,
+                            )
+                        }
+                    },
+                )
+                .await;
+                if excess == 1024 {
+                    assert_eq!(response.status, 200, "{token}: {}", response.body);
+                    accepted_etag = Some(
+                        s3_tests::raw_response_header(&response, "etag")
+                            .unwrap()
+                            .to_string(),
+                    );
+                } else {
+                    assert_eq!(
+                        response.status, 400,
+                        "{token} excess {excess}: {}",
+                        response.body
+                    );
+                    assert_error_body(&response.body, expected_error::with_host_id(
+                        "MalformedTrailerError",
+                        "The request contained trailing data that was not well-formed or did not conform to our published schema.",
+                    ));
+                }
+                let listed = CTX
+                    .client()
+                    .list_parts()
+                    .bucket(&bucket)
+                    .key(key)
+                    .upload_id(&upload_id)
+                    .send()
+                    .await
+                    .unwrap();
+                let part = listed
+                    .parts()
+                    .iter()
+                    .find(|part| part.part_number() == Some(part_number))
+                    .unwrap();
+                assert_eq!(part.size(), Some(2));
+                assert_eq!(part.e_tag(), accepted_etag.as_deref());
+            }
+        }
+        CTX.client()
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .send()
+            .await
+            .unwrap();
         cleanup(&bucket, &[]).await;
     });
 }

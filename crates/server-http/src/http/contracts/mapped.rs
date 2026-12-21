@@ -54,6 +54,8 @@ enum Identity {
     PutChecksum(put::checksums::ChecksumIdentity),
     StreamingMode(super::super::serve::ChunkedModeIdentity),
     DecodedBodyShortfall,
+    DecodedBodyOverrun,
+    TrailerChunkOverrun,
     PresignedRawIncompleteBody,
     CredentialRegion,
     BucketRegion,
@@ -705,9 +707,39 @@ pub(super) fn decoded_body_shortfall(
     ctx: &crate::http::StreamingPutContext,
     evidence: crate::http::chunked::DecodedShortfall,
 ) -> DispatchedResponse {
-    counted_put_body_shortfall(
+    counted_put_incomplete_body(
         ctx,
         crate::http::response::CountedBodyEvidence::Decoded(evidence),
+    )
+}
+
+pub(super) fn decoded_body_overrun(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::chunked::DecodedOverrun,
+) -> DispatchedResponse {
+    counted_put_incomplete_body(
+        ctx,
+        crate::http::response::CountedBodyEvidence::DecodedOverrun(evidence),
+    )
+}
+
+pub(super) fn trailer_chunk_overrun(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::chunked::DecodedTrailerOverrun,
+) -> DispatchedResponse {
+    let authority = ctx.contract.authority(Stage::RequestBody);
+    let ids = &ctx.contract.context.wire_ids;
+    let source = ServerError::InvalidRequest {
+        reason: crate::http::chunked::TRAILER_CHUNK_OVERRUN_MESSAGE.to_string(),
+    };
+    let response = S3Response::trailer_chunk_overrun(evidence, &source, ids);
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (Identity::TrailerChunkOverrun, response),
+        policy_for(ids),
+        None,
+        None,
     )
 }
 
@@ -715,18 +747,21 @@ pub(super) fn presigned_raw_incomplete_body(
     ctx: &crate::http::StreamingPutContext,
     evidence: crate::http::serve::PresignedRawBodyCounts,
 ) -> DispatchedResponse {
-    counted_put_body_shortfall(
+    counted_put_incomplete_body(
         ctx,
         crate::http::response::CountedBodyEvidence::PresignedRaw(evidence),
     )
 }
 
-fn counted_put_body_shortfall(
+fn counted_put_incomplete_body(
     ctx: &crate::http::StreamingPutContext,
     evidence: crate::http::response::CountedBodyEvidence,
 ) -> DispatchedResponse {
     let identity = match &evidence {
         crate::http::response::CountedBodyEvidence::Decoded(_) => Identity::DecodedBodyShortfall,
+        crate::http::response::CountedBodyEvidence::DecodedOverrun(_) => {
+            Identity::DecodedBodyOverrun
+        }
         crate::http::response::CountedBodyEvidence::PresignedRaw(_) => {
             Identity::PresignedRawIncompleteBody
         }

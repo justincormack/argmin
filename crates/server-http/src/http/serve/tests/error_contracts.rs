@@ -642,6 +642,110 @@ async fn streaming_put_early_terminal_chunk_reports_decoded_byte_counts_without_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn streaming_put_under_declared_body_uses_mode_specific_document() {
+    const HOST_ID: &str = "contract-under-declared";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
+        let _ = tx.send(observation);
+    });
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = "/contract-bucket/key";
+    for (token, trailer, identity) in [
+        ("STREAMING-UNSIGNED-PAYLOAD-TRAILER", true, "TrailerChunkOverrun"),
+        ("STREAMING-AWS4-HMAC-SHA256-PAYLOAD", false, "DecodedBodyOverrun"),
+        ("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER", true, "TrailerChunkOverrun"),
+    ] {
+        let extras = if trailer { vec![("x-amz-trailer", "x-amz-checksum-crc32")] } else { vec![] };
+        let signed = sign_streaming_headers_with_token("PUT", path, &addr, 2, &extras, token);
+        let body = if token == "STREAMING-UNSIGNED-PAYLOAD-TRAILER" {
+            b"3\r\nabc\r\n0\r\nx-amz-checksum-crc32:NSRBwg==\r\n\r\n".to_vec()
+        } else if trailer {
+            let data_sig = chunk_signature(&signed.signing_key, &signed.amz_date, &signed.scope, &signed.seed_signature, b"abc");
+            let terminal_sig = chunk_signature(&signed.signing_key, &signed.amz_date, &signed.scope, &data_sig, b"");
+            let trailer_hash = sha256_hex(b"x-amz-checksum-crc32:NSRBwg==\n");
+            let string_to_sign = format!("AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}", signed.amz_date, signed.scope, terminal_sig, trailer_hash);
+            let trailer_sig = hex_encode(hmac_sha256(&signed.signing_key, string_to_sign.as_bytes()).as_ref());
+            format!("3;chunk-signature={data_sig}\r\nabc\r\n0;chunk-signature={terminal_sig}\r\nx-amz-checksum-crc32:NSRBwg==\r\nx-amz-trailer-signature:{trailer_sig}\r\n\r\n").into_bytes()
+        } else {
+            build_signed_chunked_body(&signed, b"abc")
+        };
+        let trailer_header = if trailer { "x-amz-trailer: x-amz-checksum-crc32\r\n" } else { "" };
+        let request = format!(
+            "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {token}\r\nContent-Encoding: aws-chunked\r\nx-amz-decoded-content-length: 2\r\n{trailer_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, body.len(),
+        );
+        let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body));
+        assert_eq!(response.status, 400, "{}", response.body);
+        let request_id = response.assert_xml_headers(HOST_ID, None);
+        let expected = if trailer {
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>Trailer chunk should not be returned back in raw bytes.</Message><RequestId>{request_id}</RequestId><HostId>{HOST_ID}</HostId></Error>")
+        } else {
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>IncompleteBody</Code><Message>You did not provide the number of bytes specified by the Content-Length HTTP header</Message><NumberBytesExpected>2</NumberBytesExpected><NumberBytesProvided>3</NumberBytesProvided><RequestId>{request_id}</RequestId><HostId>{HOST_ID}</HostId></Error>")
+        };
+        assert_eq!(response.body, expected);
+        let observation = rx.try_recv().expect("decoder mapping");
+        assert_eq!(observation.profile, "Put { conditional: false, body: Streaming }");
+        assert_eq!(observation.stage, "RequestBody");
+        assert_eq!(observation.identity, identity);
+        assert_eq!(observation.channel, "OrdinaryXml");
+        assert_eq!(storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster).unwrap(), 0);
+    }
+    let signed = sign_headers("GET", path, &addr, b"", &[]);
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nConnection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256);
+    let read = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+    assert_eq!(read.status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_put_overrun_never_appends_excess_to_storage() {
+    use base64::Engine;
+
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    create_test_bucket(&frontend, "contract-bucket");
+    let append_count = Arc::new(AtomicUsize::new(0));
+    let observed_count = Arc::clone(&append_count);
+    let _hook = storage::test_support::StorageClusterSchedulingTestSupport::test_install_before_stream_append_command_id_hook(
+        frontend.test_storage_cluster.as_ref(),
+        Arc::new(move || { observed_count.fetch_add(1, Ordering::SeqCst); }),
+    );
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = "/contract-bucket/oversized-chunk";
+    let signed = sign_streaming_headers_with_token(
+        "PUT", path, &addr, 2,
+        &[("x-amz-trailer", "x-amz-checksum-crc32")],
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+    );
+    // One full decoder feed beyond the segment is needed to expose an append
+    // before the final feed reports the overrun.
+    let mut data =
+        vec![b'x'; crate::coordinator::INTERNAL_SEGMENT_SIZE + CHUNKED_DECODER_FEED_BYTES + 1];
+    data[..2].copy_from_slice(b"ab");
+    let crc = base64::engine::general_purpose::STANDARD
+        .encode(checksum::crc32::checksum(&data).to_be_bytes());
+    let mut body = format!("{:x}\r\n", data.len()).into_bytes();
+    body.extend_from_slice(&data);
+    body.extend_from_slice(format!("\r\n0\r\nx-amz-checksum-crc32:{crc}\r\n\r\n").as_bytes());
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER\r\nContent-Encoding: aws-chunked\r\nx-amz-decoded-content-length: 2\r\nx-amz-trailer: x-amz-checksum-crc32\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization, signed.amz_date, body.len(),
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body));
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("<Code>InvalidRequest</Code>"));
+    assert_eq!(append_count.load(Ordering::SeqCst), 0, "overrun bytes reached storage append");
+    assert_eq!(storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster).unwrap(), 0);
+    let signed = sign_headers("GET", path, &addr, b"", &[]);
+    let get = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nConnection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256);
+    let read = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &get, b""));
+    assert_eq!(read.status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn signed_streaming_shortfall_waits_for_terminal_and_trailer_validation() {
     let tmp = test_util::tempdir();
     let frontend = setup_frontend(tmp.path());

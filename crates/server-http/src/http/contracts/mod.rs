@@ -645,6 +645,20 @@ pub(super) fn decoded_body_shortfall(
     mapped::decoded_body_shortfall(ctx, evidence)
 }
 
+pub(super) fn decoded_body_overrun(
+    ctx: &super::StreamingPutContext,
+    evidence: super::chunked::DecodedOverrun,
+) -> DispatchedResponse {
+    mapped::decoded_body_overrun(ctx, evidence)
+}
+
+pub(super) fn trailer_chunk_overrun(
+    ctx: &super::StreamingPutContext,
+    evidence: super::chunked::DecodedTrailerOverrun,
+) -> DispatchedResponse {
+    mapped::trailer_chunk_overrun(ctx, evidence)
+}
+
 pub(super) fn presigned_raw_incomplete_body(
     ctx: &super::StreamingPutContext,
     evidence: super::serve::PresignedRawBodyCounts,

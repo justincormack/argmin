@@ -3305,6 +3305,16 @@ async fn handle_prepared_streaming_put(
                                         &ctx, evidence,
                                     );
                                 }
+                                Err(super::chunked::ChunkedDecodeFailure::Overrun(evidence)) => {
+                                    abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                                    return super::contracts::decoded_body_overrun(&ctx, evidence);
+                                }
+                                Err(super::chunked::ChunkedDecodeFailure::TrailerOverrun(
+                                    evidence,
+                                )) => {
+                                    abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                                    return super::contracts::trailer_chunk_overrun(&ctx, evidence);
+                                }
                             };
                             if let Err(resp) = upload
                                 .ingest(&state, &payload, &mut body_timing, &abort_guard)
@@ -4040,7 +4050,8 @@ async fn handle_streaming_part_inner(
     let mut decoder = match make_chunked_decoder(&chunked, ctx.streaming_signing.as_ref()) {
         Ok(decoder) => decoder,
         Err(err) => return error_response(&err, &wire_ids),
-    };
+    }
+    .map(super::chunked::IncrementalChunkedDecoder::for_upload_part);
     let mut payload_sha256_hasher = claimed_payload_sha256
         .as_ref()
         .map(|_| checksum::sha256::Sha256::new());
@@ -4090,6 +4101,27 @@ async fn handle_streaming_part_inner(
                                     return S3Response::counted_incomplete_body(
                                         super::response::CountedBodyEvidence::Decoded(evidence),
                                         &wire_ids,
+                                    );
+                                }
+                                Err(super::chunked::ChunkedDecodeFailure::Overrun(evidence)) => {
+                                    abort_streaming_part_ctx(&state, &ctx).await;
+                                    return S3Response::counted_incomplete_body(
+                                        super::response::CountedBodyEvidence::DecodedOverrun(
+                                            evidence,
+                                        ),
+                                        &wire_ids,
+                                    );
+                                }
+                                Err(super::chunked::ChunkedDecodeFailure::TrailerOverrun(
+                                    evidence,
+                                )) => {
+                                    abort_streaming_part_ctx(&state, &ctx).await;
+                                    let source = ServerError::InvalidRequest {
+                                        reason: super::chunked::TRAILER_CHUNK_OVERRUN_MESSAGE
+                                            .to_string(),
+                                    };
+                                    return S3Response::trailer_chunk_overrun(
+                                        evidence, &source, &wire_ids,
                                     );
                                 }
                             };
