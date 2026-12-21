@@ -56,6 +56,7 @@ enum Identity {
     DecodedBodyShortfall,
     DecodedBodyOverrun,
     TrailerChunkOverrun,
+    BodyRead(crate::http::serve::BodyReadFailureKind),
     PresignedRawIncompleteBody,
     CredentialRegion,
     BucketRegion,
@@ -737,6 +738,25 @@ pub(super) fn trailer_chunk_overrun(
         &authority,
         Arc::new(source),
         (Identity::TrailerChunkOverrun, response),
+        policy_for(ids),
+        None,
+        None,
+    )
+}
+
+pub(super) fn body_read_failed(
+    ctx: &crate::http::StreamingPutContext,
+    failure: crate::http::serve::BodyReadFailure,
+) -> DispatchedResponse {
+    let authority = ctx.contract.authority(Stage::RequestBody);
+    let ids = &ctx.contract.context.wire_ids;
+    let identity = Identity::BodyRead(failure.kind());
+    let source = failure.into_source();
+    let response = S3Response::error_with_ids(&source, &ctx.contract.resource, ids);
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (identity, response),
         policy_for(ids),
         None,
         None,

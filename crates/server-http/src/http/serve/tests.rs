@@ -176,17 +176,83 @@ mod tests {
 
         storage::clock::with_time_override(2_000, || {
             assert_eq!(
-                route_bounded_body_frame_timeout(Some(&admission), Duration::from_secs(30))
-                    .unwrap(),
-                Duration::from_secs(3)
+                route_bounded_body_frame_timeout(Some(&admission)).unwrap(),
+                Some(Duration::from_secs(3))
             );
         });
         storage::clock::with_time_override(5_000, || {
             assert!(matches!(
-                route_bounded_body_frame_timeout(Some(&admission), Duration::from_secs(30)),
+                route_bounded_body_frame_timeout(Some(&admission)),
                 Err(error) if error.is_slow_down()
             ));
         });
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn publication_wakeup_keeps_the_original_frame_idle_deadline() {
+        let tmp = test_util::tempdir();
+        let initial = open_dynamic_test_storage_cluster(&tmp.path().join("initial"));
+        let (runtime, route) = test_dynamic_storage_route_handles(Arc::clone(&initial));
+        let admission = route.admit_current_route().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            wait_for_route_bounded_body_frame(
+                Some(&admission),
+                Duration::from_millis(1_500),
+                || started_tx.send(()).unwrap(),
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+        started_rx.await.unwrap();
+        tokio::time::advance(Duration::from_millis(800)).await;
+
+        let candidate = open_dynamic_test_storage_cluster(&tmp.path().join("candidate"));
+        let installed_candidate = Arc::clone(&candidate);
+        let installer = std::thread::spawn(move || runtime.install(installed_candidate).unwrap());
+        route.test_wait_until_route_publication_is_pending();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(699)).await;
+        assert!(!waiter.is_finished(), "publication restarted the idle timer");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(waiter.is_finished(), "idle deadline was extended by publication");
+        assert!(matches!(waiter.await.unwrap(), RouteBoundedBodyWait::TimedOut));
+        installer.join().unwrap();
+        assert!(Arc::ptr_eq(&route.current(), &candidate));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewed_route_deadline_does_not_end_the_frame_idle_wait() {
+        let clock = storage::test_support::test_time_override_guard(1_000);
+        let tmp = test_util::tempdir();
+        let initial = open_dynamic_test_storage_cluster(&tmp.path().join("initial"));
+        let route = test_storage_route_handle(Arc::clone(&initial));
+        initial
+            .test_store_route_map_validity(storage::RouteMapValidity::until_ms(1_700).unwrap());
+        let admission = route.admit_current_route().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            wait_for_route_bounded_body_frame(
+                Some(&admission),
+                Duration::from_millis(1_500),
+                || started_tx.send(()).unwrap(),
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+        started_rx.await.unwrap();
+        tokio::time::advance(Duration::from_millis(500)).await;
+        clock.set(1_500);
+        initial.test_store_route_map_validity(storage::RouteMapValidity::until_ms(100_000).unwrap());
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(!waiter.is_finished(), "renewed route looked like body timeout");
+        tokio::time::advance(Duration::from_millis(799)).await;
+        assert!(!waiter.is_finished(), "renewal restarted the idle timer");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(waiter.is_finished(), "idle deadline was extended by renewal");
+        assert!(matches!(waiter.await.unwrap(), RouteBoundedBodyWait::TimedOut));
     }
 
     #[tokio::test(flavor = "current_thread")]

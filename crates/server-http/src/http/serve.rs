@@ -47,7 +47,10 @@ use storage::test_support::{
 };
 use storage::{BucketName, SessionId};
 
+mod body_read;
 mod presigned_body;
+use body_read::{read_body_frame, BodyFrameWait};
+pub(super) use body_read::{BodyReadFailure, BodyReadFailureKind};
 pub(super) use presigned_body::PresignedRawBodyCounts;
 use presigned_body::{
     presigned_streaming_body_error, PresignedBodyFailure, PresignedStreamingOperation,
@@ -155,6 +158,8 @@ enum RouteBoundedBodyOperation {
 
 #[cfg(test)]
 type RouteBoundedBodyWaitHook = Arc<dyn Fn(RouteBoundedBodyOperation) + Send + Sync + 'static>;
+#[cfg(test)]
+type StreamingPutAbortCompletedHook = Arc<dyn Fn() + Send + Sync + 'static>;
 
 impl ChunkedMode {
     fn is_trailer_mode(&self) -> bool {
@@ -219,6 +224,8 @@ pub struct ServeConfig {
         Option<storage::StorageClusterRuntimeMapRefreshLoopStatusHandle>,
     #[cfg(test)]
     route_bounded_body_wait_hook: Option<RouteBoundedBodyWaitHook>,
+    #[cfg(test)]
+    streaming_put_abort_completed_hook: Option<StreamingPutAbortCompletedHook>,
 }
 
 impl Default for ServeConfig {
@@ -238,6 +245,8 @@ impl Default for ServeConfig {
             frontend_runtime_map_refresh_status: None,
             #[cfg(test)]
             route_bounded_body_wait_hook: None,
+            #[cfg(test)]
+            streaming_put_abort_completed_hook: None,
         }
     }
 }
@@ -2632,15 +2641,13 @@ pub fn fuzz_streaming_request_entrypoints(
 
 fn route_bounded_body_frame_timeout(
     admission: Option<&storage::StorageClusterRouteAdmission>,
-    idle_timeout: Duration,
-) -> Result<Duration, ServerError> {
+) -> Result<Option<Duration>, ServerError> {
     let Some(admission) = admission else {
-        return Ok(idle_timeout);
+        return Ok(None);
     };
-    let remaining = admission
+    admission
         .remaining_validity()
-        .map_err(ServerError::from_storage_failure)?;
-    Ok(remaining.map_or(idle_timeout, |remaining| idle_timeout.min(remaining)))
+        .map_err(ServerError::from_storage_failure)
 }
 
 enum RouteBoundedBodyWait<T> {
@@ -2658,40 +2665,53 @@ async fn wait_for_route_bounded_body_frame<F>(
 where
     F: std::future::Future,
 {
-    let initial_timeout = match route_bounded_body_frame_timeout(admission, idle_timeout) {
+    let mut route_timeout = match route_bounded_body_frame_timeout(admission) {
         Ok(timeout) => timeout,
         Err(error) => return RouteBoundedBodyWait::RouteInvalid(error),
     };
     tokio::pin!(frame);
-    let initial_sleep = tokio::time::sleep(initial_timeout);
-    tokio::pin!(initial_sleep);
-
-    let Some(admission) = admission else {
-        on_wait_started();
-        return tokio::select! {
-            output = &mut frame => RouteBoundedBodyWait::Ready(output),
-            () = &mut initial_sleep => RouteBoundedBodyWait::TimedOut,
-        };
-    };
-    let publication_pending = admission.wait_for_route_publication_pending();
-    tokio::pin!(publication_pending);
-    on_wait_started();
-    tokio::select! {
-        output = &mut frame => RouteBoundedBodyWait::Ready(output),
-        () = &mut initial_sleep => RouteBoundedBodyWait::TimedOut,
-        () = &mut publication_pending => {
-            let shortened_timeout = match route_bounded_body_frame_timeout(
-                Some(admission),
-                idle_timeout,
-            ) {
-                Ok(timeout) => timeout,
-                Err(error) => return RouteBoundedBodyWait::RouteInvalid(error),
-            };
-            tokio::select! {
-                output = &mut frame => RouteBoundedBodyWait::Ready(output),
-                () = tokio::time::sleep(shortened_timeout) => RouteBoundedBodyWait::TimedOut,
-            }
+    // Keep this timer across route renewal and publication wakeups. Every
+    // loop iteration may resample the route lease, but none starts a new
+    // per-frame idle period.
+    let idle_sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_sleep);
+    let publication_pending = async {
+        match admission {
+            Some(admission) => admission.wait_for_route_publication_pending().await,
+            None => std::future::pending::<()>().await,
         }
+    };
+    tokio::pin!(publication_pending);
+    let mut publication_observed = false;
+    on_wait_started();
+    loop {
+        let route_sleep = async move {
+            match route_timeout {
+                Some(timeout) => tokio::time::sleep(timeout.min(idle_timeout)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(route_sleep);
+        tokio::select! {
+            output = &mut frame => return RouteBoundedBodyWait::Ready(output),
+            () = &mut idle_sleep => {
+                // Preserve route failure precedence when both deadlines fire.
+                if let Err(error) = route_bounded_body_frame_timeout(admission) {
+                    return RouteBoundedBodyWait::RouteInvalid(error);
+                }
+                return RouteBoundedBodyWait::TimedOut;
+            }
+            () = &mut route_sleep => {},
+            () = &mut publication_pending, if !publication_observed => {
+                publication_observed = true;
+            },
+        }
+        // A route deadline may have been renewed in the same generation.
+        // Recheck its current authority before deciding that the wait failed.
+        route_timeout = match route_bounded_body_frame_timeout(admission) {
+            Ok(timeout) => timeout,
+            Err(error) => return RouteBoundedBodyWait::RouteInvalid(error),
+        };
     }
 }
 
@@ -2752,15 +2772,11 @@ where
     Ok(result)
 }
 
-fn route_bounded_body_timeout_error(
-    admission: Option<&storage::StorageClusterRouteAdmission>,
-) -> ServerError {
-    if admission.is_some_and(|admission| admission.require_valid_now().is_err()) {
-        ServerError::SlowDown
-    } else {
-        ServerError::InvalidRequest {
-            reason: "request body read timed out".to_string(),
-        }
+fn route_bounded_body_timeout_error() -> ServerError {
+    // The frame wait already checked the route at the idle deadline. Keep
+    // that observed outcome even if cleanup or rendering takes longer.
+    ServerError::InvalidRequest {
+        reason: "request body read timed out".to_string(),
     }
 }
 
@@ -2859,9 +2875,7 @@ async fn handle_streaming_post_object_inner(
             .await
             {
                 RouteBoundedBodyWait::Ready(frame) => Ok(frame),
-                RouteBoundedBodyWait::TimedOut => Err(route_bounded_body_timeout_error(Some(
-                    ctx.storage_route_admission(),
-                ))),
+                RouteBoundedBodyWait::TimedOut => Err(route_bounded_body_timeout_error()),
                 RouteBoundedBodyWait::RouteInvalid(error) => Err(error),
             },
             None => await_pre_auth_body_frame(body.frame(), idle_timeout, pre_auth_deadline).await,
@@ -3251,7 +3265,14 @@ async fn handle_prepared_streaming_put(
             body,
             &chunked,
             PresignedStreamingOperation::PutObject,
+            ctx.storage_route_admission(),
             idle_timeout,
+            || {
+                #[cfg(test)]
+                if let Some(hook) = state.config.route_bounded_body_wait_hook.as_ref() {
+                    hook(RouteBoundedBodyOperation::PutObject);
+                }
+            },
         )
         .await;
         return match err {
@@ -3259,6 +3280,10 @@ async fn handle_prepared_streaming_put(
             PresignedBodyFailure::Counted(evidence) => {
                 super::contracts::presigned_raw_incomplete_body(&ctx, evidence)
             }
+            PresignedBodyFailure::BodyRead(evidence) => {
+                super::contracts::body_read_failed(&ctx, evidence)
+            }
+            PresignedBodyFailure::RouteInvalid(error) => error_response(error),
         };
     }
     // Build chunked decoder if needed.
@@ -3271,21 +3296,16 @@ async fn handle_prepared_streaming_put(
     let mut body_timing = StreamingBodyTiming::default();
     loop {
         let frame_wait_start = Instant::now();
-        let next_frame = wait_for_route_bounded_body_frame(
-            Some(ctx.storage_route_admission()),
-            idle_timeout,
-            || {
-                #[cfg(test)]
-                if let Some(hook) = state.config.route_bounded_body_wait_hook.as_ref() {
-                    hook(RouteBoundedBodyOperation::PutObject);
-                }
-            },
-            body.frame(),
-        )
+        let next_frame = read_body_frame(body, ctx.storage_route_admission(), idle_timeout, || {
+            #[cfg(test)]
+            if let Some(hook) = state.config.route_bounded_body_wait_hook.as_ref() {
+                hook(RouteBoundedBodyOperation::PutObject);
+            }
+        })
         .await;
         body_timing.frame_wait_us += elapsed_micros(frame_wait_start);
         match next_frame {
-            RouteBoundedBodyWait::Ready(Some(Ok(frame))) => {
+            BodyFrameWait::Frame(frame) => {
                 if let Some(wire_data) = frame.data_ref() {
                     body_timing.data_frames += 1;
                     if let Some(ref mut dec) = decoder {
@@ -3333,23 +3353,12 @@ async fn handle_prepared_streaming_put(
                     }
                 }
             }
-            RouteBoundedBodyWait::Ready(Some(Err(_))) => {
+            BodyFrameWait::Failure(evidence) => {
                 abort_streaming(&state, &ctx, upload.session().cloned()).await;
-                return error_response(ServerError::InvalidRequest {
-                    reason: "failed to read request body".to_string(),
-                });
+                return super::contracts::body_read_failed(&ctx, evidence);
             }
-            RouteBoundedBodyWait::Ready(None) => break, // Body complete
-            RouteBoundedBodyWait::TimedOut => {
-                abort_streaming(&state, &ctx, upload.session().cloned()).await;
-                return error_response(match ctx.storage_route_admission().require_valid_now() {
-                    Err(error) => ServerError::from_storage_failure(error),
-                    Ok(()) => ServerError::InvalidRequest {
-                        reason: "request body read timed out".to_string(),
-                    },
-                });
-            }
-            RouteBoundedBodyWait::RouteInvalid(error) => {
+            BodyFrameWait::Complete => break, // Body complete
+            BodyFrameWait::RouteInvalid(error) => {
                 abort_streaming(&state, &ctx, upload.session().cloned()).await;
                 return error_response(error);
             }
@@ -3530,6 +3539,10 @@ async fn abort_streaming(
         frontend.abort_streaming_put(&ctx, &session_id);
     })
     .await;
+    #[cfg(test)]
+    if let Some(hook) = state.config.streaming_put_abort_completed_hook.as_ref() {
+        hook();
+    }
 }
 
 pub(super) mod put_body;
@@ -4028,7 +4041,14 @@ async fn handle_streaming_part_inner(
             body,
             &chunked,
             PresignedStreamingOperation::UploadPart,
+            ctx.storage_route_admission(),
             idle_timeout,
+            || {
+                #[cfg(test)]
+                if let Some(hook) = state.config.route_bounded_body_wait_hook.as_ref() {
+                    hook(RouteBoundedBodyOperation::UploadPart);
+                }
+            },
         )
         .await;
         abort_streaming_part_ctx(&state, &ctx).await;
@@ -4038,6 +4058,10 @@ async fn handle_streaming_part_inner(
                 super::response::CountedBodyEvidence::PresignedRaw(evidence),
                 &wire_ids,
             ),
+            PresignedBodyFailure::BodyRead(evidence) => {
+                error_response(&evidence.into_source(), &wire_ids)
+            }
+            PresignedBodyFailure::RouteInvalid(error) => error_response(&error, &wire_ids),
         };
     }
     if trailing_hasher.is_none() {
@@ -4182,10 +4206,7 @@ async fn handle_streaming_part_inner(
             RouteBoundedBodyWait::Ready(None) => break,
             RouteBoundedBodyWait::TimedOut => {
                 abort_streaming_part_ctx(&state, &ctx).await;
-                return error_response(
-                    &route_bounded_body_timeout_error(Some(ctx.storage_route_admission())),
-                    &wire_ids,
-                );
+                return error_response(&route_bounded_body_timeout_error(), &wire_ids);
             }
             RouteBoundedBodyWait::RouteInvalid(error) => {
                 abort_streaming_part_ctx(&state, &ctx).await;

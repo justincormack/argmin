@@ -746,6 +746,254 @@ async fn streaming_put_overrun_never_appends_excess_to_storage() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn streaming_put_body_read_failures_have_owned_request_body_identities() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HOST_ID: &str = "contract-body-read";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
+        let _ = tx.send(observation);
+    });
+    let config = ServeConfig {
+        body_idle_timeout: Duration::from_millis(100),
+        ..ServeConfig::default()
+    };
+    let (addr, _server) = start_test_server_with_config(Arc::clone(&frontend), config, 4).await;
+
+    for (key, half_close, identity, message) in [
+        ("timed-out", false, "BodyRead(TimedOut)", "request body read timed out"),
+        ("read-failed", true, "BodyRead(ReadFailed)", "failed to read request body"),
+    ] {
+        let path = format!("/contract-bucket/{key}");
+        let signed = sign_streaming_headers("PUT", &path, &addr, 3, &[]);
+        let request = format!(
+            "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Encoding: aws-chunked\r\nx-amz-decoded-content-length: 3\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256,
+        );
+        let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        if half_close {
+            client.shutdown().await.unwrap();
+        }
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut wire))
+            .await
+            .expect("body failure response")
+            .unwrap();
+        let response = ContractWireResponse::from_wire(std::str::from_utf8(&wire).unwrap());
+        assert_eq!(response.status, 400);
+        let request_id = response.assert_xml_headers(HOST_ID, None);
+        assert_eq!(response.body, format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>{message}</Message><Resource>{path}</Resource><RequestId>{request_id}</RequestId></Error>"
+        ));
+        let observation = rx.try_recv().expect("body read mapping");
+        assert_eq!(observation.profile, "Put { conditional: false, body: Streaming }");
+        assert_eq!(observation.stage, "RequestBody");
+        assert_eq!(observation.identity, identity);
+        assert_eq!(observation.channel, "OrdinaryXml");
+        assert_eq!(storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster).unwrap(), 0);
+    }
+
+    for (key, half_close, identity, message) in [
+        ("presigned-timed-out", false, "BodyRead(TimedOut)", "request body read timed out"),
+        ("presigned-read-failed", true, "BodyRead(ReadFailed)", "failed to read request body"),
+    ] {
+        let path = format!("/contract-bucket/{key}");
+        let presigned = presign_streaming_request(
+            "PUT", &path, &addr, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", 3, 100, None,
+        );
+        let mut request = format!("PUT {} HTTP/1.1\r\n", presigned.uri);
+        for (name, value) in presigned.headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("Connection: close\r\n\r\n");
+        let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        if half_close {
+            client.shutdown().await.unwrap();
+        }
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut wire))
+            .await
+            .expect("presigned body failure response")
+            .unwrap();
+        let response = ContractWireResponse::from_wire(std::str::from_utf8(&wire).unwrap());
+        assert_eq!(response.status, 400);
+        let request_id = response.assert_xml_headers(HOST_ID, None);
+        assert_eq!(response.body, format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>{message}</Message><Resource>{path}</Resource><RequestId>{request_id}</RequestId></Error>"
+        ));
+        let observation = rx.try_recv().expect("presigned body read mapping");
+        assert_eq!(observation.profile, "Put { conditional: false, body: Streaming }");
+        assert_eq!(observation.stage, "RequestBody");
+        assert_eq!(observation.identity, identity);
+        assert_eq!(observation.channel, "OrdinaryXml");
+        assert_eq!(storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster).unwrap(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presigned_streaming_body_wait_releases_expired_route_for_put_and_upload_part() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for upload_part in [false, true] {
+        let tmp = test_util::tempdir();
+        let initial = open_dynamic_test_storage_cluster(&tmp.path().join("initial"));
+        let (runtime, route) = test_dynamic_storage_route_handles(Arc::clone(&initial));
+        let frontend = setup_frontend_with_storage_handle(route.clone());
+        let bucket = if upload_part {
+            "presigned-part-route-bucket"
+        } else {
+            "presigned-put-route-bucket"
+        };
+        let upload_id = if upload_part {
+            Some(create_test_bucket_and_upload(&frontend, bucket, "key"))
+        } else {
+            create_test_bucket(&frontend, bucket);
+            None
+        };
+        let path = if let Some(upload_id) = upload_id {
+            format!("/{bucket}/key?partNumber=1&uploadId={upload_id}")
+        } else {
+            format!("/{bucket}/key")
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let operation = if upload_part {
+            RouteBoundedBodyOperation::UploadPart
+        } else {
+            RouteBoundedBodyOperation::PutObject
+        };
+        let hook = Arc::new(move |observed| {
+            if observed == operation {
+                if let Some(sender) = entered_tx.lock().unwrap().take() {
+                    sender.send(()).unwrap();
+                }
+            }
+        });
+        let config = ServeConfig {
+            body_idle_timeout: Duration::from_secs(60),
+            route_bounded_body_wait_hook: Some(hook),
+            ..ServeConfig::default()
+        };
+        let (addr, _server) = start_test_server_with_config(frontend, config, 1).await;
+        let presigned = presign_streaming_request(
+            "PUT", &path, &addr, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", 3, 100, None,
+        );
+        let mut request = format!("PUT {} HTTP/1.1\r\n", presigned.uri);
+        for (name, value) in presigned.headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("Connection: close\r\n\r\n");
+        let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("presigned reader entered the route-bounded wait");
+        })
+        .await
+        .unwrap();
+
+        initial.test_store_route_map_validity(
+            storage::RouteMapValidity::until_ms(storage::clock::current_time_millis()).unwrap(),
+        );
+        let candidate = open_dynamic_test_storage_cluster(&tmp.path().join("replacement"));
+        let installed = Arc::clone(&candidate);
+        let installer = std::thread::spawn(move || runtime.install(installed).unwrap());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || installer.join().unwrap()),
+        )
+        .await
+        .expect("presigned body wait must release the route")
+        .unwrap();
+        assert!(Arc::ptr_eq(&route.current(), &candidate));
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut wire))
+            .await
+            .expect("presigned route expiry response")
+            .unwrap();
+        let response = ContractWireResponse::from_wire(std::str::from_utf8(&wire).unwrap());
+        assert_eq!(response.status, 503);
+        assert!(response.body.contains("<Code>SlowDown</Code>"));
+        assert_eq!(
+            storage::test_support::stream_upload_session_count(&initial).unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promoted_put_timeout_keeps_its_identity_when_route_expires_during_cleanup() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = test_util::tempdir();
+    let initial = open_dynamic_test_storage_cluster(&tmp.path().join("initial"));
+    let frontend = setup_frontend_with_storage_handle(test_storage_route_handle(Arc::clone(
+        &initial,
+    )));
+    create_test_bucket(&frontend, "promoted-timeout-bucket");
+    let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleaned_in_hook = Arc::clone(&cleaned);
+    let cluster_in_hook = Arc::clone(&initial);
+    let config = ServeConfig {
+        body_idle_timeout: Duration::from_secs(1),
+        streaming_put_abort_completed_hook: Some(Arc::new(move || {
+            assert_eq!(
+                storage::test_support::stream_upload_session_count(&cluster_in_hook).unwrap(),
+                0,
+                "the promoted session must be cleaned before route expiry"
+            );
+            cleaned_in_hook.store(true, Ordering::SeqCst);
+            cluster_in_hook.test_store_route_map_validity(
+                storage::RouteMapValidity::until_ms(storage::clock::current_time_millis()).unwrap(),
+            );
+        })),
+        ..ServeConfig::default()
+    };
+    let (addr, _server) = start_test_server_with_config(frontend, config, 1).await;
+    let path = "/promoted-timeout-bucket/key";
+    let payload = vec![b'p'; crate::coordinator::INTERNAL_SEGMENT_SIZE + 1];
+    let signed = sign_headers("PUT", path, &addr, &payload, &[]);
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization,
+        signed.amz_date,
+        signed.amz_content_sha256,
+        payload.len() + 100,
+    );
+    let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    client.write_all(&payload).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while storage::test_support::stream_upload_session_count(&initial).unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the partial PUT must promote a durable stream session");
+    let mut wire = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut wire))
+        .await
+        .expect("promoted PUT timeout response")
+        .unwrap();
+    let response = ContractWireResponse::from_wire(std::str::from_utf8(&wire).unwrap());
+    assert_eq!(response.status, 400);
+    assert!(response.body.contains("<Code>InvalidRequest</Code>"));
+    assert!(response.body.contains("request body read timed out"));
+    assert!(cleaned.load(Ordering::SeqCst));
+    assert_eq!(
+        storage::test_support::stream_upload_session_count(&initial).unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn signed_streaming_shortfall_waits_for_terminal_and_trailer_validation() {
     let tmp = test_util::tempdir();
     let frontend = setup_frontend(tmp.path());

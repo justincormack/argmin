@@ -286,8 +286,7 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
                     (blocked.as_slice(), false),
                     (
                         request.as_slice(),
-                        matches!(stage, Authentication | Validation | Execution)
-                            || (streaming && stage == RequestBody),
+                        matches!(stage, Authentication | Validation | Execution),
                     ),
                     (payload_hash.as_slice(), !put && stage == Authentication),
                     (object_lock_protection.as_slice(), false),

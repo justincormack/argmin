@@ -328,7 +328,7 @@ impl Contract {
             }
             E::InvalidRequest { .. } => matches!(
                 stage,
-                Stage::Authentication | Stage::Validation | Stage::Execution | Stage::RequestBody
+                Stage::Authentication | Stage::Validation | Stage::Execution
             ),
             E::MissingContentLength => stage == Stage::Validation,
             // Buffered fallthrough can still reach this source; selected
@@ -636,6 +636,13 @@ pub(super) fn body_error(
         .authority(Stage::RequestBody)
         .failure(error)
         .render()
+}
+
+pub(super) fn body_read_failed(
+    ctx: &super::StreamingPutContext,
+    failure: super::serve::BodyReadFailure,
+) -> DispatchedResponse {
+    mapped::body_read_failed(ctx, failure)
 }
 
 pub(super) fn decoded_body_shortfall(

@@ -165,6 +165,21 @@ regressions, including competing failures and cleanup where applicable.
      `IncompleteBody`. Producer-owned evidence supplies counted documents.
      Targeted AWS comparisons, local wire regressions and multipart readback
      pin the boundaries, precedence and publication results.
+   - [x] Streaming PUT body read failures carry producer-owned read-failed or
+     timed-out evidence through the mapped response, including presigned
+     streaming requests. The private frame reader classifies failures and
+     checks route validity before cleanup, so cleanup cannot change an
+     observed timeout into storage pressure. Presigned PUT and UploadPart
+     use route-bounded frame waits, allowing route replacement to interrupt
+     idle bodies. Each frame keeps one absolute idle deadline across
+     publication wakeups and same-generation route renewals; a renewed route
+     cannot itself produce a body timeout. The raw `InvalidRequest` mapper no
+     longer admits a request-body failure. Socket regressions half-close
+     requests, leave bodies idle, exercise route replacement, and expire a
+     route after cleaning a promoted PUT session. Paused-clock regressions pin
+     the idle deadline across publication and renewal. UploadPart retains its
+     legacy response path for these transport outcomes until that operation
+     migrates.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation

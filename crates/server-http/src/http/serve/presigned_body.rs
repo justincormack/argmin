@@ -6,8 +6,7 @@
 
 use std::time::Duration;
 
-use http_body_util::BodyExt;
-
+use super::body_read::{read_body_frame, BodyFrameWait, BodyReadFailure};
 use super::{sha256_hex_from_digest, ChunkedMode, TrackedIncoming};
 use crate::coordinator::MAX_OBJECT_SIZE;
 use crate::error::ServerError;
@@ -34,13 +33,17 @@ impl PresignedRawBodyCounts {
 pub(super) enum PresignedBodyFailure {
     Other(ServerError),
     Counted(PresignedRawBodyCounts),
+    BodyRead(BodyReadFailure),
+    RouteInvalid(ServerError),
 }
 
 pub(super) async fn presigned_streaming_body_error(
     body: &mut TrackedIncoming,
     chunked: &ChunkedMode,
     operation: PresignedStreamingOperation,
+    admission: &storage::StorageClusterRouteAdmission,
     idle_timeout: Duration,
+    on_wait_started: impl Fn(),
 ) -> PresignedBodyFailure {
     let Some(expected) = chunked.expected_len() else {
         return PresignedBodyFailure::Other(ServerError::InternalError {
@@ -57,8 +60,8 @@ pub(super) async fn presigned_streaming_body_error(
     let mut provided = 0u64;
     let mut hasher = checksum::sha256::Sha256::new();
     loop {
-        match tokio::time::timeout(idle_timeout, body.frame()).await {
-            Ok(Some(Ok(frame))) => {
+        match read_body_frame(body, admission, idle_timeout, &on_wait_started).await {
+            BodyFrameWait::Frame(frame) => {
                 if let Some(data) = frame.data_ref() {
                     let Some(new_total) = provided.checked_add(data.len() as u64) else {
                         return PresignedBodyFailure::Other(ServerError::ObjectTooLarge {
@@ -76,16 +79,10 @@ pub(super) async fn presigned_streaming_body_error(
                     hasher.update(data);
                 }
             }
-            Ok(Some(Err(_))) => {
-                return PresignedBodyFailure::Other(ServerError::InvalidRequest {
-                    reason: "failed to read request body".to_string(),
-                });
-            }
-            Ok(None) => break,
-            Err(_) => {
-                return PresignedBodyFailure::Other(ServerError::InvalidRequest {
-                    reason: "request body read timed out".to_string(),
-                });
+            BodyFrameWait::Failure(evidence) => return PresignedBodyFailure::BodyRead(evidence),
+            BodyFrameWait::Complete => break,
+            BodyFrameWait::RouteInvalid(error) => {
+                return PresignedBodyFailure::RouteInvalid(error);
             }
         }
     }
