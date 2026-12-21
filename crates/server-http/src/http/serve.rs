@@ -51,10 +51,10 @@ mod body_read;
 mod presigned_body;
 use body_read::{read_body_frame, BodyFrameWait};
 pub(super) use body_read::{BodyReadFailure, BodyReadFailureKind};
-pub(super) use presigned_body::PresignedRawBodyCounts;
 use presigned_body::{
     presigned_streaming_body_error, PresignedBodyFailure, PresignedStreamingOperation,
 };
+pub(super) use presigned_body::{PresignedPayloadHashMismatch, PresignedRawBodyCounts};
 #[cfg(any(test, feature = "local-debug-endpoints"))]
 use storage::{
     MetadataCheckpointDiagnosticOutcome, ObjectKey, ObjectPayloadPlacementDiagnosticOutcome,
@@ -3280,6 +3280,9 @@ async fn handle_prepared_streaming_put(
             PresignedBodyFailure::Counted(evidence) => {
                 super::contracts::presigned_raw_incomplete_body(&ctx, evidence)
             }
+            PresignedBodyFailure::PayloadHashMismatch(evidence) => {
+                super::contracts::presigned_payload_hash_mismatch(&ctx, evidence)
+            }
             PresignedBodyFailure::BodyRead(evidence) => {
                 super::contracts::body_read_failed(&ctx, evidence)
             }
@@ -4064,6 +4067,9 @@ async fn handle_streaming_part_inner(
                 super::response::CountedBodyEvidence::PresignedRaw(evidence),
                 &wire_ids,
             ),
+            PresignedBodyFailure::PayloadHashMismatch(evidence) => {
+                error_response(&evidence.into_source(), &wire_ids)
+            }
             PresignedBodyFailure::BodyRead(evidence) => {
                 error_response(&evidence.into_source(), &wire_ids)
             }

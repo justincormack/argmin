@@ -343,9 +343,9 @@ impl Contract {
                     }
                 ) && stage == Stage::RequestBody
             }
+            E::PresignedStreamingContentSHA256Mismatch { .. } => false,
             E::MalformedChunkedBody { .. }
             | E::IncompleteBody
-            | E::PresignedStreamingContentSHA256Mismatch { .. }
             | E::MalformedTrailerError { .. } => {
                 stage == Stage::RequestBody
                     && matches!(
@@ -669,6 +669,13 @@ pub(super) fn presigned_raw_incomplete_body(
     evidence: super::serve::PresignedRawBodyCounts,
 ) -> DispatchedResponse {
     mapped::presigned_raw_incomplete_body(ctx, evidence)
+}
+
+pub(super) fn presigned_payload_hash_mismatch(
+    ctx: &super::StreamingPutContext,
+    evidence: super::serve::PresignedPayloadHashMismatch,
+) -> DispatchedResponse {
+    mapped::presigned_payload_hash_mismatch(ctx, evidence)
 }
 
 pub(super) use buffered::handle as handle_buffered;

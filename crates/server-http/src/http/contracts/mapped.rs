@@ -59,6 +59,7 @@ enum Identity {
     TrailerChunkOverrun,
     BodyRead(crate::http::serve::BodyReadFailureKind),
     PresignedRawIncompleteBody,
+    PresignedPayloadHashMismatch,
     CredentialRegion,
     BucketRegion,
     Auth(AuthIdentity),
@@ -99,7 +100,6 @@ source_identities! {
     ObjectTooLarge => ServerError::ObjectTooLarge { .. },
     MalformedChunkedBody => ServerError::MalformedChunkedBody { .. },
     IncompleteBody => ServerError::IncompleteBody,
-    PresignedStreamingContentSha256Mismatch => ServerError::PresignedStreamingContentSHA256Mismatch { .. },
     MalformedTrailer => ServerError::MalformedTrailerError { .. },
     UnsupportedStreamingToken => ServerError::UnsupportedStreamingToken { .. },
     StoreInternal => ServerError::Store(_),
@@ -788,6 +788,24 @@ pub(super) fn presigned_raw_incomplete_body(
     counted_put_incomplete_body(
         ctx,
         crate::http::response::CountedBodyEvidence::PresignedRaw(evidence),
+    )
+}
+
+pub(super) fn presigned_payload_hash_mismatch(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::serve::PresignedPayloadHashMismatch,
+) -> DispatchedResponse {
+    let authority = ctx.contract.authority(Stage::RequestBody);
+    let ids = &ctx.contract.context.wire_ids;
+    let source = evidence.into_source();
+    let response = S3Response::error_with_ids(&source, &ctx.contract.resource, ids);
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (Identity::PresignedPayloadHashMismatch, response),
+        policy_for(ids),
+        None,
+        None,
     )
 }
 

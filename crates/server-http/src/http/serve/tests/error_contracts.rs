@@ -933,6 +933,50 @@ async fn streaming_put_body_read_failures_have_owned_request_body_identities() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn presigned_raw_payload_hash_mismatch_has_owned_identity_and_exact_xml() {
+    const HOST_ID: &str = "contract-presigned-payload-hash";
+    const MARKER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
+        let _ = tx.send(observation);
+    });
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let path = "/contract-bucket/presigned-raw";
+    let payload = b"hello";
+    let raw = send_presigned_streaming_request(&addr, path, MARKER, payload.len(), None, payload);
+    let response = ContractWireResponse::from_wire(&raw);
+    assert_eq!(response.status, 400);
+    let request_id = response.assert_xml_headers(HOST_ID, None);
+    assert_eq!(
+        response.body,
+        format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>",
+                "<Code>XAmzContentSHA256Mismatch</Code>",
+                "<Message>The provided 'x-amz-content-sha256' header does not match what was computed.</Message>",
+                "<ClientComputedContentSHA256>{marker}</ClientComputedContentSHA256>",
+                "<S3ComputedContentSHA256>{computed}</S3ComputedContentSHA256>",
+                "<RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+            ),
+            marker = MARKER,
+            computed = sha256_hex(payload),
+            request_id = request_id,
+            host_id = HOST_ID,
+        )
+    );
+    let observation = rx.try_recv().expect("presigned hash mismatch mapping");
+    assert_eq!(observation.profile, "Put { conditional: false, body: Streaming }");
+    assert_eq!(observation.stage, "RequestBody");
+    assert_eq!(observation.identity, "PresignedPayloadHashMismatch");
+    assert_eq!(observation.channel, "OrdinaryXml");
+    assert_signed_head_not_found(&addr, "contract-bucket", "presigned-raw");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn presigned_streaming_body_wait_releases_expired_route_for_put_and_upload_part() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

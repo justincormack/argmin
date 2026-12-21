@@ -4933,6 +4933,27 @@ Connection: close\r\n\r\n",
             "{response}"
         );
 
+        let response = send_presigned_streaming_request(
+            &addr,
+            &format!("/mybucket/mykey?partNumber=1&uploadId={upload_id}"),
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+            5,
+            None,
+            b"hello",
+        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(
+            response.contains("<Code>XAmzContentSHA256Mismatch</Code>"),
+            "{response}"
+        );
+        assert!(
+            response.contains(&format!(
+                "<S3ComputedContentSHA256>{}</S3ComputedContentSHA256>",
+                sha256_hex(b"hello")
+            )),
+            "{response}"
+        );
+
         let signed_trailer_wire = format!(
             "5;chunk-signature={zero_signature}\r\nhello\r\n\
              0;chunk-signature={zero_signature}\r\n\

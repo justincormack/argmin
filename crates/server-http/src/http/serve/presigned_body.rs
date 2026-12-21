@@ -24,6 +24,23 @@ pub(in crate::http) struct PresignedRawBodyCounts {
     provided: u64,
 }
 
+/// The exact raw body bytes matched the declared length, but their hash did
+/// not match the presigned streaming marker. Only this reader can construct
+/// the computed digest evidence.
+pub(in crate::http) struct PresignedPayloadHashMismatch {
+    client_hash: &'static str,
+    server_hash: String,
+}
+
+impl PresignedPayloadHashMismatch {
+    pub(in crate::http) fn into_source(self) -> ServerError {
+        ServerError::PresignedStreamingContentSHA256Mismatch {
+            client_hash: self.client_hash.to_string(),
+            server_hash: self.server_hash,
+        }
+    }
+}
+
 impl PresignedRawBodyCounts {
     pub(in crate::http) fn counts(&self) -> (u64, u64) {
         (self.expected, self.provided)
@@ -33,6 +50,7 @@ impl PresignedRawBodyCounts {
 pub(super) enum PresignedBodyFailure {
     Other(ServerError),
     Counted(PresignedRawBodyCounts),
+    PayloadHashMismatch(PresignedPayloadHashMismatch),
     BodyRead(BodyReadFailure),
     RouteInvalid(ServerError),
 }
@@ -95,8 +113,8 @@ pub(super) async fn presigned_streaming_body_error(
         && !(matches!(operation, PresignedStreamingOperation::UploadPart)
             && chunked.is_trailer_mode())
     {
-        return PresignedBodyFailure::Other(ServerError::PresignedStreamingContentSHA256Mismatch {
-            client_hash: client_hash.to_string(),
+        return PresignedBodyFailure::PayloadHashMismatch(PresignedPayloadHashMismatch {
+            client_hash,
             server_hash: sha256_hex_from_digest(&hasher.finalize()),
         });
     }

@@ -188,6 +188,14 @@ regressions, including competing failures and cleanup where applicable.
      XML and selected identity, including a promoted session whose explicit
      abort must complete before the response. UploadPart still uses its legacy
      response path.
+   - [x] The private presigned body reader owns the computed digest when raw
+     bytes exactly match the declared length but not the streaming payload
+     marker. Streaming PUT renders that evidence as its selected
+     `XAmzContentSHA256Mismatch` response; raw
+     `PresignedStreamingContentSHA256Mismatch` has no generic PUT mapper
+     permission. A socket regression pins the complete XML, request identity,
+     diagnostic identity and publication exclusion. UploadPart keeps its
+     legacy response path until its operation migration.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation
@@ -965,7 +973,7 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | `key_too_long_error_xml`; `delete_objects_key_too_long_error_xml` | Covered: pre-operation PUT key length; pending: DeleteObjects shape | Route scope and per-entry versus whole-request assignments |
 | `metadata_too_large_error_xml` | PUT user and system totals, repeated fields, redirect overflow, exact local max-first plus two accepted AWS orders | Generic metadata overflow and remaining request profiles |
 | `request_header_section_too_large_error_xml`; MaxMessageLengthExceeded inline shape | Pending | Size fields, status/headers, operation/protocol profiles |
-| ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Ordinary PUT declarations and verification covered in both modes, including Content-MD5 and CRC32 wire fields | Finish signature and presigned transport selectors. Check other operations with their own migrations. |
+| ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Ordinary PUT declarations and verification covered in both modes, including Content-MD5 and CRC32 wire fields; presigned streaming PUT raw-body hash mismatch has selected evidence and exact XML | Finish other signature and presigned transport selectors. Check other operations with their own migrations. |
 | `complete_multipart_missing_part_checksum_error_xml`; `complete_multipart_checksum_header_invalid_error_xml` | Covered: scoped missing SHA256 part checksum/malformed header bodies | Exact external envelope/channel still unresolved (oracle accepts 400/200); runtime mapping |
 | `complete_multipart_expected_size_header_invalid_error_xml`; `complete_multipart_if_none_match_not_implemented_error_xml`; CompleteMultipartTooManyParts, CompleteMultipartEmptyIfMatch, DeleteObjectEmptyIfMatch | Pending | Distinct messages/fields/profiles and precedence |
 | `malformed_policy_error_xml`; `invalid_tag_error_xml`; InvalidTaggingHeader | Inline PUT covered | Policy and other tagging operations pending |
