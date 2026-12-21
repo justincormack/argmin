@@ -126,14 +126,14 @@ pub fn canonical_headers(headers: &[(&str, &str)]) -> String {
     result
 }
 
-/// Trim leading/trailing spaces and collapse interior runs of spaces to a
-/// single space, matching AWS SigV4 canonical header normalization.
+/// Trim leading/trailing HTTP whitespace and collapse interior runs to a
+/// single space, matching S3's SigV4 canonical request.
 fn normalize_header_value(value: &str) -> String {
-    let trimmed = value.trim_matches(' ');
+    let trimmed = value.trim_matches([' ', '\t']);
     let mut result = String::with_capacity(trimmed.len());
     let mut prev_was_space = false;
     for ch in trimmed.chars() {
-        if ch == ' ' {
+        if ch == ' ' || ch == '\t' {
             if !prev_was_space {
                 result.push(' ');
                 prev_was_space = true;
@@ -674,16 +674,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_headers_preserves_tabs() {
+    fn canonical_headers_normalizes_tabs() {
         let headers = [
             ("host", "example.com"),
-            ("x-amz-meta-desc", "\thello\tworld\t"),
+            ("x-amz-meta-desc", "\thello\t \tworld\t"),
         ];
         let result = canonical_headers(&headers);
-        assert_eq!(
-            result,
-            "host:example.com\nx-amz-meta-desc:\thello\tworld\t\n"
-        );
+        assert_eq!(result, "host:example.com\nx-amz-meta-desc:hello world\n");
     }
 
     #[test]
@@ -901,11 +898,11 @@ mod tests {
     // ── Property-based tests ────────────────────────────────────────
 
     fn normalize_value_ref(value: &str) -> String {
-        let trimmed = value.trim_matches(' ');
+        let trimmed = value.trim_matches([' ', '\t']);
         let mut result = String::with_capacity(trimmed.len());
         let mut prev_was_space = false;
         for ch in trimmed.chars() {
-            if ch == ' ' {
+            if ch == ' ' || ch == '\t' {
                 if !prev_was_space {
                     result.push(' ');
                     prev_was_space = true;

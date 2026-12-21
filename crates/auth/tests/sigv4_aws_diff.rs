@@ -161,7 +161,9 @@ fn differential_request_strategy() -> impl Strategy<Value = DifferentialRequest>
         0..6,
     );
     let header_name = proptest::string::string_regex(r"[a-z][a-z0-9-]{0,12}").unwrap();
-    let header_value = proptest::string::string_regex(r"[A-Za-z0-9 \t._~:/=-]{0,24}").unwrap();
+    // The SDK signer preserves tabs while S3's verifier normalizes them as
+    // HTTP whitespace. The live S3 comparison exercises that distinction.
+    let header_value = proptest::string::string_regex(r"[A-Za-z0-9 ._~:/=-]{0,24}").unwrap();
     let extra_headers =
         proptest::collection::vec((header_name, header_value), 0..6).prop_map(|headers| {
             headers
@@ -217,7 +219,7 @@ fn aws_sigv4_header_signing_matches_s3_example_request() {
             ),
             (
                 "x-amz-meta-desc".to_string(),
-                "  hello   world\tfrom  argmin ".to_string(),
+                "  hello   world from  argmin ".to_string(),
             ),
         ],
         body_hash: "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072".to_string(),
@@ -232,6 +234,38 @@ fn aws_sigv4_header_signing_matches_s3_example_request() {
     assert_eq!(parsed.credential.date, FIXED_DATE);
     assert_eq!(parsed.credential.region, REGION);
     assert_eq!(parsed.credential.service, SERVICE);
+}
+
+#[test]
+fn aws_sdk_signer_preserves_tabs_that_s3_normalizes() {
+    let req = DifferentialRequest {
+        method: "GET".to_string(),
+        path: "/key".to_string(),
+        query: String::new(),
+        extra_headers: vec![("x-amz-checksum-mode".to_string(), "EN\tABLED".to_string())],
+        body_hash: auth::canonical::sha256_hex(b""),
+    };
+
+    // Independently calculated from this tab-preserving canonical request
+    // with HMAC-SHA256. S3 instead echoes "EN ABLED" in its mismatch document.
+    let canonical_request = format!(
+        "GET\n/key\n\nhost:{HOST}\nx-amz-checksum-mode:EN\tABLED\n\
+         x-amz-content-sha256:{}\nx-amz-date:{FIXED_TIMESTAMP}\n\n\
+         host;x-amz-checksum-mode;x-amz-content-sha256;x-amz-date\n{}",
+        req.body_hash, req.body_hash
+    );
+    assert_eq!(
+        auth::canonical::sha256_hex(canonical_request.as_bytes()),
+        "aab84b803ce4a671c9a8194e9c06f10e5d73d6250c9652fd412ab30de2b2ddb9"
+    );
+    let expected = format!(
+        "AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/{FIXED_DATE}/{REGION}/{SERVICE}/aws4_request, \
+         SignedHeaders=host;x-amz-checksum-mode;x-amz-content-sha256;x-amz-date, \
+         Signature=7b37426e06f69129559c6109c02562cf58d75d8ee83828c6f666e7561d005f90"
+    );
+    let sdk = aws_authorization(&req);
+    assert_eq!(sdk, expected);
+    assert_ne!(sdk, expected_authorization(&req));
 }
 
 proptest! {

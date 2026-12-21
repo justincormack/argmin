@@ -112,8 +112,13 @@ regressions, including competing failures and cleanup where applicable.
      including expected-owner mismatches and same-account denial details.
 5. [ ] Narrow authentication, protocol intake, body transport and worker
    failures across the migrated paths.
-   - [ ] Investigate signed GETs with embedded tabs in checksum-mode values.
-     AWS returned SignatureDoesNotMatch where Argmin reached validation.
+   - [x] Investigate signed GETs with embedded tabs in checksum-mode values.
+     AWS's echoed canonical request trims terminal tabs and collapses interior
+     tabs with spaces. SigV4 canonicalization now uses that rule, so correctly
+     signed requests reach checksum-mode validation or execution; the targeted
+     raw-wire comparison covers both AWS and the local server. The AWS SDK
+     signer preserves tabs in its signature, so the signer differential tests
+     pin that distinction separately and compare tab-free values.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation

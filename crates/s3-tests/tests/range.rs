@@ -519,6 +519,28 @@ fn test_get_selection_checksum_mode_validation_and_precedence() {
 }
 
 #[test]
+fn test_get_signed_checksum_mode_tabs_use_sigv4_whitespace_normalization() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        for (value, status, code) in [
+            ("ENABLED", 404, "NoSuchKey"),
+            ("EN\tABLED", 400, "InvalidRequest"),
+            ("ENABLED\tbad", 400, "InvalidRequest"),
+            ("\tENABLED", 404, "NoSuchKey"),
+            ("ENABLED\t", 404, "NoSuchKey"),
+        ] {
+            let response = selection_get(&bucket, "missing", &[("x-amz-checksum-mode", value)]);
+            assert_eq!(response.status, status, "{value:?}: {response:?}");
+            assert!(
+                response.body.contains(&format!("<Code>{code}</Code>")),
+                "{value:?}: {response:?}"
+            );
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
 fn test_get_selection_error_shape_and_precedence() {
     s3_tests::run(async {
         let bucket = setup_bucket().await;
