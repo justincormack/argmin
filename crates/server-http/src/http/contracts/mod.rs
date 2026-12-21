@@ -281,10 +281,7 @@ impl Contract {
                         | E::PutMultipartUploadMethodNotAllowed
                 ),
                 Stage::RequestParsing => matches!(error, E::InvalidRequest { .. }),
-                Stage::RequestBody => matches!(
-                    error,
-                    E::InvalidRequest { .. } | E::MaxMessageLengthExceeded { .. }
-                ),
+                Stage::RequestBody => false,
                 _ => false,
             };
         }
@@ -605,11 +602,11 @@ pub(super) fn parsing_rejected(
     protocol_rejected(error, "", admission, Stage::RequestParsing, context)
 }
 pub(super) fn body_collection_rejected(
-    error: ServerError,
+    failure: super::serve::BodyCollectionFailure,
     admission: Option<super::HttpRequestAdmission>,
     context: &ResponseTraceMeta,
 ) -> DispatchedResponse {
-    protocol_rejected(error, "", admission, Stage::RequestBody, context)
+    mapped::body_collection_rejected(failure, admission, context)
 }
 
 pub(super) fn worker_failed(

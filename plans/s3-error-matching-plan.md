@@ -196,6 +196,13 @@ regressions, including competing failures and cleanup where applicable.
      permission. A socket regression pins the complete XML, request identity,
      diagnostic identity and publication exclusion. UploadPart keeps its
      legacy response path until its operation migration.
+   - [x] Buffered protocol body collection privately owns size-limit, read,
+     idle-timeout and pre-authentication deadline failures. Scoped GET renders
+     these through selected request-body identities; the protocol mapper no
+     longer permits raw `InvalidRequest` or `MaxMessageLengthExceeded` at that
+     stage. Socket tests pin all four documents, request IDs and diagnostic
+     identities. POST Object's pre-authentication wait and other legacy
+     operations retain their existing source-error paths.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation
@@ -972,7 +979,7 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | `not_modified` | Covered: GET If-None-Match 304 | Dispatcher-owned profile and headers-only channel enforcement |
 | `key_too_long_error_xml`; `delete_objects_key_too_long_error_xml` | Covered: pre-operation PUT key length; pending: DeleteObjects shape | Route scope and per-entry versus whole-request assignments |
 | `metadata_too_large_error_xml` | PUT user and system totals, repeated fields, redirect overflow, exact local max-first plus two accepted AWS orders | Generic metadata overflow and remaining request profiles |
-| `request_header_section_too_large_error_xml`; MaxMessageLengthExceeded inline shape | Pending | Size fields, status/headers, operation/protocol profiles |
+| `request_header_section_too_large_error_xml`; MaxMessageLengthExceeded inline shape | Scoped buffered GET body-limit response covered with private producer evidence and exact XML | Header-section accounting and other operation profiles |
 | ChecksumDigestMismatch, XAmzContentSHA256Mismatch and PresignedStreamingContentSHA256Mismatch inline shapes; DuplicateChecksumHeader | Ordinary PUT declarations and verification covered in both modes, including Content-MD5 and CRC32 wire fields; presigned streaming PUT raw-body hash mismatch has selected evidence and exact XML | Finish other signature and presigned transport selectors. Check other operations with their own migrations. |
 | `complete_multipart_missing_part_checksum_error_xml`; `complete_multipart_checksum_header_invalid_error_xml` | Covered: scoped missing SHA256 part checksum/malformed header bodies | Exact external envelope/channel still unresolved (oracle accepts 400/200); runtime mapping |
 | `complete_multipart_expected_size_header_invalid_error_xml`; `complete_multipart_if_none_match_not_implemented_error_xml`; CompleteMultipartTooManyParts, CompleteMultipartEmptyIfMatch, DeleteObjectEmptyIfMatch | Pending | Distinct messages/fields/profiles and precedence |

@@ -883,7 +883,7 @@ Connection: close\r\n\r\n\
 
     #[test]
     fn pre_auth_body_frame_deadline_preserves_absolute_cap() {
-        let absolute_deadline = TokioInstant::now() + Duration::from_secs(1);
+        let absolute_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         assert_eq!(
             pre_auth_body_frame_deadline(Duration::from_secs(30), absolute_deadline).unwrap(),
             absolute_deadline
@@ -892,7 +892,7 @@ Connection: close\r\n\r\n\
 
     #[tokio::test(start_paused = true)]
     async fn pre_auth_body_frame_expiry_wins_over_a_ready_frame() {
-        let absolute_deadline = TokioInstant::now() + Duration::from_secs(1);
+        let absolute_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let frame_consumed = std::cell::Cell::new(false);
         let frame = async {
             tokio::time::advance(Duration::from_secs(2)).await;

@@ -354,5 +354,17 @@ fn protocol_intake_authority_is_stage_bounded_and_never_operation_authority() {
             reason: "not a protocol-owned producer".to_string()
         }
     ));
+    assert!(!protocol.permits(
+        Stage::RequestBody,
+        &E::InvalidRequest {
+            reason: "body collection owns this failure".to_string()
+        }
+    ));
+    assert!(!protocol.permits(
+        Stage::RequestBody,
+        &E::MaxMessageLengthExceeded {
+            max_message_length_bytes: 1,
+        }
+    ));
     assert!(protocol.permits(Stage::Admission, &E::SlowDown));
 }

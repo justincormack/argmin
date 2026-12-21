@@ -172,7 +172,7 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             let (stage, identity, status) = match case {
                 "put-route" => ("Routing", "Xml(ProtocolKeyTooLong)", 400),
                 "put-header" | "get-header" => ("RequestParsing", "Xml(InvalidRequest)", 400),
-                "get-body" => ("RequestBody", "Xml(ProtocolBodyTooLarge)", 400),
+                "get-body" => ("RequestBody", "BodyCollection(TooLarge)", 400),
                 "dispatcher-route" => ("Routing", "Xml(ProtocolMethodNotAllowed)", 405),
                 "put-uri" => ("Routing", "Xml(ProtocolInvalidUri)", 400),
                 _ => unreachable!(),
@@ -226,5 +226,81 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             assert!(event.source.upgrade().is_none());
             assert_eq!(state.request_semaphore.available_permits(), 1);
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_buffered_get_body_collection_failures_keep_owned_identities() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (case, half_close, idle_timeout, absolute_timeout, identity, message) in [
+        (
+            "read-failed",
+            true,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            "BodyCollection(ReadFailed)",
+            "failed to read request body",
+        ),
+        (
+            "idle-timeout",
+            false,
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            "BodyCollection(IdleTimeout)",
+            "request body read timed out",
+        ),
+        (
+            "auth-deadline",
+            false,
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            "BodyCollection(AuthenticationDeadline)",
+            "request body authentication deadline expired",
+        ),
+    ] {
+        let host_id = format!("contract-body-collection-{case}");
+        let tmp = test_util::tempdir();
+        let mut frontend = setup_frontend(tmp.path());
+        Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host_id.as_str());
+        create_test_bucket(&frontend, "contract-bucket");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _observer = crate::http::contracts::testing::observe_host(&host_id, move |event| {
+            let _ = tx.send(event);
+        });
+        let config = ServeConfig {
+            body_idle_timeout: idle_timeout,
+            pre_auth_body_timeout: absolute_timeout,
+            ..ServeConfig::default()
+        };
+        let (addr, _server) = start_test_server_with_config(frontend, config, 1).await;
+        let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let request = format!(
+            "GET /contract-bucket/key HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        if half_close {
+            client.shutdown().await.unwrap();
+        }
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(4), client.read_to_end(&mut wire))
+            .await
+            .expect("buffered GET body rejection response")
+            .unwrap();
+        let response = ContractWireResponse::from_wire(std::str::from_utf8(&wire).unwrap());
+        assert_eq!(response.status, 400, "{case}");
+        let request_id = response.assert_xml_headers(&host_id, None);
+        assert_eq!(
+            response.body,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>{message}</Message><Resource></Resource><RequestId>{request_id}</RequestId></Error>"
+            ),
+            "{case}"
+        );
+        let event = rx.try_recv().expect("body collection mapping");
+        assert_eq!(event.profile, "Protocol", "{case}");
+        assert_eq!(event.stage, "RequestBody", "{case}");
+        assert_eq!(event.identity, identity, "{case}");
+        assert_eq!(event.channel, "OrdinaryXml", "{case}");
     }
 }

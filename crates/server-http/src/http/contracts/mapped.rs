@@ -58,6 +58,7 @@ enum Identity {
     DecodedBodyOverrun,
     TrailerChunkOverrun,
     BodyRead(crate::http::serve::BodyReadFailureKind),
+    BodyCollection(crate::http::serve::BodyCollectionIdentity),
     PresignedRawIncompleteBody,
     PresignedPayloadHashMismatch,
     CredentialRegion,
@@ -118,7 +119,6 @@ source_identities! {
     ProtocolKeyTooLong => ServerError::KeyTooLongError { .. },
     ProtocolMethodNotAllowed => ServerError::MethodNotAllowed,
     ProtocolMultipartMethodNotAllowed => ServerError::PutMultipartUploadMethodNotAllowed,
-    ProtocolBodyTooLarge => ServerError::MaxMessageLengthExceeded { .. },
 }
 
 // MissingAuth is consumed into the anonymous principal. Header credential
@@ -474,6 +474,26 @@ pub(super) fn worker_failed(
         policy_for(&contract.context.wire_ids),
         None,
         Some(Arc::new(failure)),
+    )
+}
+
+pub(super) fn body_collection_rejected(
+    failure: crate::http::serve::BodyCollectionFailure,
+    admission: Option<crate::http::HttpRequestAdmission>,
+    context: &ResponseTraceMeta,
+) -> DispatchedResponse {
+    let contract = Contract::protocol_context("", admission, context);
+    let authority = contract.authority(Stage::RequestBody);
+    let identity = Identity::BodyCollection(failure.identity());
+    let source = failure.into_source();
+    let response = S3Response::error_with_ids(&source, "", &contract.context.wire_ids);
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (identity, response),
+        policy_for(&contract.context.wire_ids),
+        None,
+        None,
     )
 }
 

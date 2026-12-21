@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use checksum::{ChecksumAlgorithm, RawChecksum};
-use http_body_util::{BodyExt, LengthLimitError, Limited};
+use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -20,7 +20,6 @@ use hyper::Request;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio::time::Instant as TokioInstant;
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(any(test, feature = "local-debug-endpoints"))]
@@ -47,8 +46,13 @@ use storage::test_support::{
 };
 use storage::{BucketName, SessionId};
 
+mod body_collect;
 mod body_read;
 mod presigned_body;
+#[cfg(test)]
+use body_collect::pre_auth_body_frame_deadline;
+use body_collect::{await_pre_auth_body_frame, collect_body_with_limit, pre_auth_body_deadline};
+pub(super) use body_collect::{BodyCollectionFailure, BodyCollectionIdentity};
 use body_read::{read_body_frame, BodyFrameWait};
 pub(super) use body_read::{BodyReadFailure, BodyReadFailureKind};
 use presigned_body::{
@@ -1242,18 +1246,18 @@ async fn handle(
     .await
     {
         Ok(bytes) => bytes,
-        Err(err) => {
+        Err(failure) => {
             return Ok(response_to_hyper_with_request_body(
                 &state,
                 if scoped_get {
                     super::contracts::body_collection_rejected(
-                        err,
+                        failure,
                         Some(request_admission.clone()),
                         &response_trace,
                     )
                 } else {
                     DispatchedResponse::legacy(
-                        S3Response::error_with_ids(&err, "", wire_ids),
+                        S3Response::error_with_ids(&failure.into_source(), "", wire_ids),
                         &response_trace,
                     )
                 },
@@ -2713,63 +2717,6 @@ where
             Err(error) => return RouteBoundedBodyWait::RouteInvalid(error),
         };
     }
-}
-
-fn pre_auth_body_deadline(timeout: Duration) -> TokioInstant {
-    let now = TokioInstant::now();
-    now.checked_add(timeout).unwrap_or(now)
-}
-
-fn pre_auth_body_frame_deadline(
-    idle_timeout: Duration,
-    absolute_deadline: TokioInstant,
-) -> Result<TokioInstant, ServerError> {
-    let now = TokioInstant::now();
-    if now >= absolute_deadline {
-        return Err(ServerError::InvalidRequest {
-            reason: "request body authentication deadline expired".to_string(),
-        });
-    }
-    Ok(now
-        .checked_add(idle_timeout)
-        .unwrap_or(absolute_deadline)
-        .min(absolute_deadline))
-}
-
-fn pre_auth_body_timeout_error(deadline: TokioInstant) -> ServerError {
-    ServerError::InvalidRequest {
-        reason: if TokioInstant::now() >= deadline {
-            "request body authentication deadline expired"
-        } else {
-            "request body read timed out"
-        }
-        .to_string(),
-    }
-}
-
-async fn await_pre_auth_body_frame<F, T>(
-    frame: F,
-    idle_timeout: Duration,
-    absolute_deadline: TokioInstant,
-) -> Result<T, ServerError>
-where
-    F: std::future::Future<Output = T>,
-{
-    let frame_deadline = pre_auth_body_frame_deadline(idle_timeout, absolute_deadline)?;
-    let timer = tokio::time::sleep_until(frame_deadline);
-    tokio::pin!(timer);
-    let result = tokio::select! {
-        biased;
-        _ = &mut timer => return Err(pre_auth_body_timeout_error(absolute_deadline)),
-        result = frame => result,
-    };
-
-    // Also cover scheduler preemption after the timer poll but before the
-    // ready frame is returned to the caller.
-    if TokioInstant::now() >= absolute_deadline {
-        return Err(pre_auth_body_timeout_error(absolute_deadline));
-    }
-    Ok(result)
 }
 
 fn route_bounded_body_timeout_error() -> ServerError {
@@ -5070,47 +5017,6 @@ fn acquire_frontend(state: &ServerState) -> Arc<HttpFrontend> {
     let pool_size = state.pool.len();
     let idx = state.counter.fetch_add(1, Ordering::Relaxed) % pool_size;
     Arc::clone(&state.pool[idx])
-}
-
-/// Collect an unauthenticated request body with size, idle, and absolute limits.
-///
-/// The idle timeout resets on each frame, while the absolute timeout bounds the
-/// complete pre-authentication exchange even when a client keeps sending.
-async fn collect_body_with_limit(
-    body: &mut TrackedIncoming,
-    idle_timeout: Duration,
-    absolute_timeout: Duration,
-    max_size: usize,
-) -> Result<Bytes, ServerError> {
-    let mut limited = Limited::new(body, max_size);
-    let mut data = Vec::new();
-    let deadline = pre_auth_body_deadline(absolute_timeout);
-
-    loop {
-        match await_pre_auth_body_frame(limited.frame(), idle_timeout, deadline).await? {
-            // Got a data/trailers frame
-            Some(Ok(frame)) => {
-                if let Some(chunk) = frame.data_ref() {
-                    data.extend_from_slice(chunk);
-                }
-            }
-            // Body stream error (includes size limit exceeded)
-            Some(Err(e)) => {
-                if e.downcast_ref::<LengthLimitError>().is_some() {
-                    return Err(ServerError::MaxMessageLengthExceeded {
-                        max_message_length_bytes: max_size,
-                    });
-                }
-                return Err(ServerError::InvalidRequest {
-                    reason: "failed to read request body".to_string(),
-                });
-            }
-            // Body complete
-            None => break,
-        }
-    }
-
-    Ok(Bytes::from(data))
 }
 
 fn error_response(err: &ServerError, wire_ids: &WireResponseIds) -> S3Response {
