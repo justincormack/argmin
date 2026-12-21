@@ -3319,6 +3319,12 @@ async fn handle_prepared_streaming_put(
                                     abort_streaming(&state, &ctx, upload.session().cloned()).await;
                                     return error_response(err);
                                 }
+                                Err(super::chunked::ChunkedDecodeFailure::InvalidChunkSize(
+                                    evidence,
+                                )) => {
+                                    abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                                    return super::contracts::invalid_chunk_size(&ctx, evidence);
+                                }
                                 Err(super::chunked::ChunkedDecodeFailure::Shortfall(evidence)) => {
                                     abort_streaming(&state, &ctx, upload.session().cloned()).await;
                                     return super::contracts::decoded_body_shortfall(
@@ -4119,6 +4125,12 @@ async fn handle_streaming_part_inner(
                                 Err(super::chunked::ChunkedDecodeFailure::Other(err)) => {
                                     abort_streaming_part_ctx(&state, &ctx).await;
                                     return error_response(&err, &wire_ids);
+                                }
+                                Err(super::chunked::ChunkedDecodeFailure::InvalidChunkSize(
+                                    evidence,
+                                )) => {
+                                    abort_streaming_part_ctx(&state, &ctx).await;
+                                    return error_response(&evidence.into_source(), &wire_ids);
                                 }
                                 Err(super::chunked::ChunkedDecodeFailure::Shortfall(evidence)) => {
                                     abort_streaming_part_ctx(&state, &ctx).await;

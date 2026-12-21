@@ -150,6 +150,11 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
     ];
     let excluded_raw_errors = [
         // The raw mapper cannot mint typed PUT or GET validation outcomes.
+        E::InvalidChunkSize {
+            chunk: 2,
+            chunk_size: 1,
+            min_size: 8192,
+        },
         E::InvalidArgument {
             reason: String::new(),
         },

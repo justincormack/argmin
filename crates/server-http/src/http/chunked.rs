@@ -316,12 +316,38 @@ pub(crate) struct DecodedTrailerOverrun {
     _private: (),
 }
 
+/// A short non-final chunk observed by this decoder. Only the decoder can
+/// bind the chunk number and size to a parsed wire body.
+#[derive(Debug)]
+pub(crate) struct InvalidChunkSizeEvidence {
+    chunk: usize,
+    chunk_size: usize,
+    min_size: usize,
+}
+
+impl InvalidChunkSizeEvidence {
+    pub(crate) fn into_source(self) -> ServerError {
+        ServerError::InvalidChunkSize {
+            chunk: self.chunk,
+            chunk_size: self.chunk_size,
+            min_size: self.min_size,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ChunkedDecodeFailure {
     Other(ServerError),
+    InvalidChunkSize(InvalidChunkSizeEvidence),
     Shortfall(DecodedShortfall),
     Overrun(DecodedOverrun),
     TrailerOverrun(DecodedTrailerOverrun),
+}
+
+impl From<ServerError> for ChunkedDecodeFailure {
+    fn from(error: ServerError) -> Self {
+        Self::Other(error)
+    }
 }
 
 #[derive(Debug)]
@@ -404,6 +430,7 @@ impl IncrementalChunkedDecoder {
     pub fn feed(&mut self, wire: &[u8]) -> Result<Vec<u8>, ServerError> {
         self.feed_scoped(wire).map_err(|failure| match failure {
             ChunkedDecodeFailure::Other(error) => error,
+            ChunkedDecodeFailure::InvalidChunkSize(evidence) => evidence.into_source(),
             ChunkedDecodeFailure::Shortfall(_) => ServerError::IncompleteBody,
             ChunkedDecodeFailure::Overrun(_) => ServerError::IncompleteBody,
             ChunkedDecodeFailure::TrailerOverrun(_) => ServerError::InvalidRequest {
@@ -425,7 +452,7 @@ impl IncrementalChunkedDecoder {
             self.state = ChunkedDecoderState::Failed;
             self.current_chunk_hash = None;
         }
-        let payload = result.map_err(ChunkedDecodeFailure::Other)?;
+        let payload = result?;
         if let Some(shortfall) = self.completed_shortfall.take() {
             self.state = ChunkedDecoderState::Failed;
             self.done = false;
@@ -446,11 +473,12 @@ impl IncrementalChunkedDecoder {
         Ok(payload)
     }
 
-    fn feed_inner(&mut self, mut wire: &[u8]) -> Result<Vec<u8>, ServerError> {
+    fn feed_inner(&mut self, mut wire: &[u8]) -> Result<Vec<u8>, ChunkedDecodeFailure> {
         if self.done {
             return Err(ServerError::MalformedChunkedBody {
                 reason: "data after chunked body complete".to_string(),
-            });
+            }
+            .into());
         }
         let mut payload = Vec::new();
 
@@ -466,7 +494,8 @@ impl IncrementalChunkedDecoder {
                     if self.streaming.is_some() && chunk_sig.is_none() {
                         return Err(ServerError::MalformedChunkedBody {
                             reason: "missing chunk-signature in signed chunked upload".to_string(),
-                        });
+                        }
+                        .into());
                     }
 
                     if chunk_size == 0 {
@@ -499,11 +528,13 @@ impl IncrementalChunkedDecoder {
                     // Validate minimum chunk size for non-final data chunks.
                     if let Some(prev_size) = self.prev_chunk_size {
                         if prev_size < MIN_CHUNK_SIZE {
-                            return Err(ServerError::InvalidChunkSize {
-                                chunk: self.chunk_number,
-                                chunk_size: prev_size,
-                                min_size: MIN_CHUNK_SIZE,
-                            });
+                            return Err(ChunkedDecodeFailure::InvalidChunkSize(
+                                InvalidChunkSizeEvidence {
+                                    chunk: self.chunk_number,
+                                    chunk_size: prev_size,
+                                    min_size: MIN_CHUNK_SIZE,
+                                },
+                            ));
                         }
                     }
 
@@ -589,7 +620,8 @@ impl IncrementalChunkedDecoder {
                     {
                         return Err(ServerError::MalformedTrailerError {
                             reason: "decoded data exceeds UploadPart trailer allowance".to_string(),
-                        });
+                        }
+                        .into());
                     }
 
                     self.prev_chunk_size = Some(chunk_size);
@@ -605,7 +637,8 @@ impl IncrementalChunkedDecoder {
                         if b != b'\r' {
                             return Err(ServerError::MalformedChunkedBody {
                                 reason: "missing CRLF after chunk data".to_string(),
-                            });
+                            }
+                            .into());
                         }
                         wire = rest;
                         *seen_cr = true;
@@ -616,7 +649,8 @@ impl IncrementalChunkedDecoder {
                     if b != b'\n' {
                         return Err(ServerError::MalformedChunkedBody {
                             reason: "missing CRLF after chunk data".to_string(),
-                        });
+                        }
+                        .into());
                     }
                     wire = rest;
                     self.state = ChunkedDecoderState::ReadingHeader;
@@ -669,7 +703,7 @@ impl IncrementalChunkedDecoder {
                         if self.trailer_count > MAX_CHUNKED_TRAILER_COUNT
                             || self.trailer_bytes > MAX_CHUNKED_TRAILER_BYTES
                         {
-                            return Err(chunked_trailers_too_large());
+                            return Err(chunked_trailers_too_large().into());
                         }
 
                         let line_str = std::str::from_utf8(&line).map_err(|_| {
@@ -682,7 +716,7 @@ impl IncrementalChunkedDecoder {
                             self.trailers
                                 .push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
                         } else {
-                            return Err(ServerError::IncompleteBody);
+                            return Err(ServerError::IncompleteBody.into());
                         }
                     }
                     break;
@@ -771,6 +805,21 @@ mod tests {
         let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let err = decode_chunked_body(wire, None, false).unwrap_err();
         assert!(matches!(err, ServerError::InvalidChunkSize { .. }));
+
+        let mut decoder = IncrementalChunkedDecoder::new(None, false);
+        let ChunkedDecodeFailure::InvalidChunkSize(evidence) =
+            decoder.feed_scoped(wire).unwrap_err()
+        else {
+            panic!("the decoder must return owned chunk-size evidence");
+        };
+        assert!(matches!(
+            evidence.into_source(),
+            ServerError::InvalidChunkSize {
+                chunk: 1,
+                chunk_size: 5,
+                min_size: 8192
+            }
+        ));
     }
 
     #[test]

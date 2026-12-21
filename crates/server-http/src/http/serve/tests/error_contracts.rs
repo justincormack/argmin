@@ -569,7 +569,7 @@ async fn scoped_streaming_nonfinal_small_chunk_keeps_specialized_wire_shape_and_
         "Put { conditional: false, body: Streaming }"
     );
     assert_eq!(observation.stage, "RequestBody");
-    assert_eq!(observation.identity, "Xml(InvalidChunkSize)");
+    assert_eq!(observation.identity, "InvalidChunkSize");
     assert_eq!(observation.channel, "OrdinaryXml");
     assert_eq!(
         storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster).unwrap(),
@@ -588,6 +588,102 @@ async fn scoped_streaming_nonfinal_small_chunk_keeps_specialized_wire_shape_and_
         "invalid framing must not publish an object"
     );
     assert!(response.body.contains("<Code>NoSuchKey</Code>"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_invalid_chunk_size_aborts_a_promoted_put_session() {
+    const HOST_ID: &str = "contract-promoted-small-chunk";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    create_test_bucket(&frontend, "contract-bucket");
+    let cleaned_session_count = Arc::new(AtomicUsize::new(usize::MAX));
+    let cleaned_in_hook = Arc::clone(&cleaned_session_count);
+    let cluster_in_hook = Arc::clone(&frontend.test_storage_cluster);
+    let config = ServeConfig {
+        streaming_put_abort_completed_hook: Some(Arc::new(move || {
+            cleaned_in_hook.store(
+                storage::test_support::stream_upload_session_count(&cluster_in_hook).unwrap(),
+                Ordering::SeqCst,
+            );
+        })),
+        ..ServeConfig::default()
+    };
+    let (addr, _server) = start_test_server_with_config(Arc::clone(&frontend), config, 4).await;
+    let path = "/contract-bucket/promoted-small-chunk";
+    // Leave a full decoder feed beyond the segment boundary before the bad
+    // header. The feed containing the error is discarded without ingestion.
+    let large =
+        vec![b'a'; crate::coordinator::INTERNAL_SEGMENT_SIZE + CHUNKED_DECODER_FEED_BYTES + 1];
+    let signed = sign_streaming_headers("PUT", path, &addr, large.len() + 4, &[]);
+    let first = chunk_signature(
+        &signed.signing_key,
+        &signed.amz_date,
+        &signed.scope,
+        &signed.seed_signature,
+        &large,
+    );
+    let second = chunk_signature(
+        &signed.signing_key,
+        &signed.amz_date,
+        &signed.scope,
+        &first,
+        b"cd",
+    );
+    let third = chunk_signature(
+        &signed.signing_key,
+        &signed.amz_date,
+        &signed.scope,
+        &second,
+        b"ef",
+    );
+    let terminal = chunk_signature(
+        &signed.signing_key,
+        &signed.amz_date,
+        &signed.scope,
+        &third,
+        b"",
+    );
+    let mut body = Vec::with_capacity(large.len() + 512);
+    body.extend_from_slice(format!("{:x};chunk-signature={first}\r\n", large.len()).as_bytes());
+    body.extend_from_slice(&large);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("2;chunk-signature={second}\r\ncd\r\n").as_bytes());
+    body.extend_from_slice(format!("2;chunk-signature={third}\r\nef\r\n").as_bytes());
+    body.extend_from_slice(format!("0;chunk-signature={terminal}\r\n\r\n").as_bytes());
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Encoding: aws-chunked\r\nx-amz-decoded-content-length: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization,
+        signed.amz_date,
+        signed.amz_content_sha256,
+        large.len() + 4,
+        body.len(),
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body));
+    assert_eq!(response.status, 403);
+    let request_id = response.assert_xml_headers(HOST_ID, None);
+    assert_eq!(
+        response.body,
+        format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidChunkSizeError</Code>",
+                "<Message>Only the last chunk is allowed to have a size less than 8192 bytes</Message>",
+                "<Chunk>3</Chunk><BadChunkSize>2</BadChunkSize><RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+            ),
+            request_id = request_id,
+            host_id = HOST_ID,
+        )
+    );
+    assert_eq!(
+        cleaned_session_count.load(Ordering::SeqCst),
+        0,
+        "the promoted session must have reached the explicit abort and been cleaned"
+    );
+    assert_eq!(
+        storage::test_support::stream_upload_session_count(&frontend.test_storage_cluster).unwrap(),
+        0,
+    );
+    assert_signed_head_not_found(&addr, "contract-bucket", "promoted-small-chunk");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -180,6 +180,14 @@ regressions, including competing failures and cleanup where applicable.
      the idle deadline across publication and renewal. UploadPart retains its
      legacy response path for these transport outcomes until that operation
      migrates.
+   - [x] The aws-chunked decoder owns the non-final short-chunk evidence for
+     streaming PUT. Its scoped result carries the parsed chunk number and
+     size to a selected `InvalidChunkSizeError` response. Raw
+     `InvalidChunkSize` no longer has generic PUT mapper permission. A
+     decoder regression checks the evidence. Socket regressions pin the 403
+     XML and selected identity, including a promoted session whose explicit
+     abort must complete before the response. UploadPart still uses its legacy
+     response path.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation
@@ -966,7 +974,7 @@ and PUT conflict tests are listed [above](#existing-regression-tests).
 | InvalidManagedEncryptionReadHeader | GET validation and duplicate headers covered. Multipart completion KMS response pinned independently. | Migrate HEAD, object attributes, part copy and completion with their respective operations. |
 | InvalidVersionId | GET validation, both copy error documents and the version listing marker covered. Bulk deletion retains per-object NoSuchVersion. | Migrate remaining version producers with their operations. |
 | HeaderNotImplemented, QueryParameterNotImplemented | Ordinary PUT covered | Typed validation covers rename source, write offset, renameObject and unsupported conditions. Other operations still need their own evidence. |
-| `invalid_chunk_size_error_xml`; UnsupportedStreamingToken; PresignedStreamingIncompleteBody | Pending | Incoming body failure points, fields and retained preparation context |
+| `invalid_chunk_size_error_xml`; UnsupportedStreamingToken; PresignedStreamingIncompleteBody | Streaming PUT short-chunk evidence and wire XML covered | Other body failure points and operation profiles, including UploadPart |
 | PostPolicyAccessDenied, PostPolicyConditionAccessDenied, PostObjectNoAccessKeyPresented, PostObjectHeaderAuthUnsupported | Pending | REST POST Object protocol contract, policy/auth distinctions and streamed rejection |
 | `cors_bucket_not_found`, `cors_not_enabled`, `cors_request_not_allowed`; `cors_preflight_error_xml` | Covered: three scoped ordinary S3 OPTIONS cases | Other requested methods/headers/paths, missing Origin/method, dispatcher ownership |
 | `forbidden`, `forbidden_with_ids`; `head_delete_marker_method_not_allowed`, `head_bucket_region_redirect` | Pending | Alias ownership, empty/HEAD suppression, region and delete-marker amendments |

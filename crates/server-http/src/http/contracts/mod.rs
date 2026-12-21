@@ -297,16 +297,7 @@ impl Contract {
             E::ConditionalRequestConflict { .. } | E::OperationAborted => false,
             E::SlowDown => self.profile == Profile::Protocol && stage == Stage::Admission,
             E::PreconditionFailed { .. } | E::NotModified { .. } => false,
-            E::InvalidChunkSize { .. } => {
-                stage == Stage::RequestBody
-                    && matches!(
-                        self.profile,
-                        Profile::Put {
-                            body: BodyMode::Streaming,
-                            ..
-                        }
-                    )
-            }
+            E::InvalidChunkSize { .. } => false,
             E::Auth(auth::AuthError::SignatureMismatch { .. }) => {
                 // Both header verification and chunk/trailer verification
                 // retain replay diagnostics. Their actual owners, not the
@@ -650,6 +641,13 @@ pub(super) fn decoded_body_shortfall(
     evidence: super::chunked::DecodedShortfall,
 ) -> DispatchedResponse {
     mapped::decoded_body_shortfall(ctx, evidence)
+}
+
+pub(super) fn invalid_chunk_size(
+    ctx: &super::StreamingPutContext,
+    evidence: super::chunked::InvalidChunkSizeEvidence,
+) -> DispatchedResponse {
+    mapped::invalid_chunk_size(ctx, evidence)
 }
 
 pub(super) fn decoded_body_overrun(

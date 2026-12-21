@@ -53,6 +53,7 @@ enum Identity {
     PutTags(server_core::error::PutTagError),
     PutChecksum(put::checksums::ChecksumIdentity),
     StreamingMode(super::super::serve::ChunkedModeIdentity),
+    InvalidChunkSize,
     DecodedBodyShortfall,
     DecodedBodyOverrun,
     TrailerChunkOverrun,
@@ -89,7 +90,6 @@ macro_rules! source_identities {
 
 source_identities! {
     XmlIdentity, xml_identity, ServerError;
-    InvalidChunkSize => ServerError::InvalidChunkSize { .. },
     AccessDenied => ServerError::AccessDenied,
     ObjectLockProtected => ServerError::ObjectLockProtectedAccessDenied,
     BucketNotFound => ServerError::BucketNotFound { .. },
@@ -711,6 +711,24 @@ pub(super) fn decoded_body_shortfall(
     counted_put_incomplete_body(
         ctx,
         crate::http::response::CountedBodyEvidence::Decoded(evidence),
+    )
+}
+
+pub(super) fn invalid_chunk_size(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::chunked::InvalidChunkSizeEvidence,
+) -> DispatchedResponse {
+    let authority = ctx.contract.authority(Stage::RequestBody);
+    let ids = &ctx.contract.context.wire_ids;
+    let source = evidence.into_source();
+    let response = S3Response::error_with_ids(&source, &ctx.contract.resource, ids);
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (Identity::InvalidChunkSize, response),
+        policy_for(ids),
+        None,
+        None,
     )
 }
 
