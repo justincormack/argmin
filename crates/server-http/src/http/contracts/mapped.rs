@@ -54,6 +54,7 @@ enum Identity {
     PutChecksum(put::checksums::ChecksumIdentity),
     StreamingMode(super::super::serve::ChunkedModeIdentity),
     InvalidChunkSize,
+    MalformedChunkedBody,
     DecodedBodyShortfall,
     DecodedBodyOverrun,
     TrailerChunkOverrun,
@@ -99,7 +100,6 @@ source_identities! {
     MissingContentLength => ServerError::MissingContentLength,
     ContentSha256Mismatch => ServerError::XAmzContentSHA256Mismatch { .. },
     ObjectTooLarge => ServerError::ObjectTooLarge { .. },
-    MalformedChunkedBody => ServerError::MalformedChunkedBody { .. },
     IncompleteBody => ServerError::IncompleteBody,
     MalformedTrailer => ServerError::MalformedTrailerError { .. },
     UnsupportedStreamingToken => ServerError::UnsupportedStreamingToken { .. },
@@ -746,6 +746,24 @@ pub(super) fn invalid_chunk_size(
         &authority,
         Arc::new(source),
         (Identity::InvalidChunkSize, response),
+        policy_for(ids),
+        None,
+        None,
+    )
+}
+
+pub(super) fn malformed_chunked_body(
+    ctx: &crate::http::StreamingPutContext,
+    evidence: crate::http::chunked::MalformedChunkedBodyEvidence,
+) -> DispatchedResponse {
+    let authority = ctx.contract.authority(Stage::RequestBody);
+    let ids = &ctx.contract.context.wire_ids;
+    let source = evidence.into_source();
+    let response = S3Response::malformed_chunked_body(&source, ids);
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (Identity::MalformedChunkedBody, response),
         policy_for(ids),
         None,
         None,

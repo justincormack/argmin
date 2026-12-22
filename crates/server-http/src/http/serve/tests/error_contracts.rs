@@ -687,6 +687,71 @@ async fn scoped_invalid_chunk_size_aborts_a_promoted_put_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn malformed_chunk_header_uses_decoder_evidence_and_aborts_promoted_put() {
+    const HOST_ID: &str = "contract-malformed-chunk";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
+        let _ = tx.send(observation);
+    });
+    let cleaned_session_count = Arc::new(AtomicUsize::new(usize::MAX));
+    let cleaned_in_hook = Arc::clone(&cleaned_session_count);
+    let cluster_in_hook = Arc::clone(&frontend.test_storage_cluster);
+    let config = ServeConfig {
+        streaming_put_abort_completed_hook: Some(Arc::new(move || {
+            cleaned_in_hook.store(
+                storage::test_support::stream_upload_session_count(&cluster_in_hook).unwrap(),
+                Ordering::SeqCst,
+            );
+        })),
+        ..ServeConfig::default()
+    };
+    let (addr, _server) = start_test_server_with_config(Arc::clone(&frontend), config, 4).await;
+    let path = "/contract-bucket/malformed-chunk";
+    let large =
+        vec![b'a'; crate::coordinator::INTERNAL_SEGMENT_SIZE + CHUNKED_DECODER_FEED_BYTES + 1];
+    let signed = sign_streaming_headers("PUT", path, &addr, large.len(), &[]);
+    let first = chunk_signature(
+        &signed.signing_key,
+        &signed.amz_date,
+        &signed.scope,
+        &signed.seed_signature,
+        &large,
+    );
+    let mut body = Vec::with_capacity(large.len() + 256);
+    body.extend_from_slice(format!("{:x};chunk-signature={first}\r\n", large.len()).as_bytes());
+    body.extend_from_slice(&large);
+    body.extend_from_slice(b"\r\nzz\r\n");
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Encoding: aws-chunked\r\nx-amz-decoded-content-length: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        signed.authorization,
+        signed.amz_date,
+        signed.amz_content_sha256,
+        large.len(),
+        body.len(),
+    );
+    let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, &body));
+    assert_eq!(response.status, 400);
+    let request_id = response.assert_xml_headers(HOST_ID, None);
+    assert_eq!(
+        response.body,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>IncompleteBody</Code><Message>The request body terminated unexpectedly</Message><RequestId>{request_id}</RequestId><HostId>{HOST_ID}</HostId></Error>"
+        )
+    );
+    let observation = rx.try_recv().expect("decoder mapping observation");
+    assert_eq!(observation.profile, "Put { conditional: false, body: Streaming }");
+    assert_eq!(observation.stage, "RequestBody");
+    assert_eq!(observation.identity, "MalformedChunkedBody");
+    assert_eq!(observation.channel, "OrdinaryXml");
+    assert_eq!(cleaned_session_count.load(Ordering::SeqCst), 0);
+    assert_signed_head_not_found(&addr, "contract-bucket", "malformed-chunk");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn streaming_put_early_terminal_chunk_reports_decoded_byte_counts_without_publication() {
     const HOST_ID: &str = "contract-incomplete-decoded";
     const EXPECTED: usize = 5_368_709_120;
@@ -794,6 +859,116 @@ async fn streaming_put_under_declared_body_uses_mode_specific_document() {
     let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nConnection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256);
     let read = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
     assert_eq!(read.status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_streaming_terminal_framing_precedes_length_across_socket_feeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HOST_ID: &str = "contract-terminal-length-precedence";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    create_test_bucket(&frontend, "contract-bucket");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(HOST_ID, move |observation| {
+        let _ = tx.send(observation);
+    });
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+
+    for declared in [2, 3, 4] {
+        for split in [false, true] {
+            let key = format!("terminal-{declared}-{split}");
+            let path = format!("/contract-bucket/{key}");
+            let signed = sign_streaming_headers("PUT", &path, &addr, declared, &[]);
+            let mut body = build_signed_chunked_body(&signed, b"abc");
+            body.push(b'x');
+            let request = format!(
+                "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Encoding: aws-chunked\r\nx-amz-decoded-content-length: {declared}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                signed.authorization,
+                signed.amz_date,
+                signed.amz_content_sha256,
+                body.len(),
+            );
+            let raw = if split {
+                let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                client.write_all(request.as_bytes()).await.unwrap();
+                client.write_all(&body[..body.len() - 1]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                client.write_all(&body[body.len() - 1..]).await.unwrap();
+                let mut wire = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut wire))
+                    .await
+                    .expect("signed terminal response")
+                    .unwrap();
+                String::from_utf8(wire).unwrap()
+            } else {
+                send_raw_http_request(&addr, &request, &body)
+            };
+            let response = ContractWireResponse::from_wire(&raw);
+            assert_eq!(response.status, 400, "{declared} {split}: {}", response.body);
+            let request_id = response.assert_xml_headers(HOST_ID, None);
+            assert_eq!(
+                response.body,
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>IncompleteBody</Code><Message>The request body terminated unexpectedly</Message><RequestId>{request_id}</RequestId><HostId>{HOST_ID}</HostId></Error>"),
+                "{declared} {split}"
+            );
+            let observation = rx.try_recv().expect("decoder mapping observation");
+            assert_eq!(observation.identity, "MalformedChunkedBody");
+            assert_signed_head_not_found(&addr, "contract-bucket", &key);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_upload_part_terminal_framing_precedes_length_across_socket_feeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HOST_ID: &str = "contract-part-terminal-length";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(HOST_ID);
+    let upload_id = create_test_bucket_and_upload(&frontend, "contract-bucket", "key");
+    let (addr, _server) = start_test_server(frontend).await;
+    let path = format!("/contract-bucket/key?partNumber=1&uploadId={upload_id}");
+
+    for declared in [2, 3, 4] {
+        for split in [false, true] {
+            let signed = sign_streaming_headers("PUT", &path, &addr, declared, &[]);
+            let mut body = build_signed_chunked_body(&signed, b"def");
+            body.push(b'x');
+            let request = format!(
+                "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Encoding: aws-chunked\r\nx-amz-decoded-content-length: {declared}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                signed.authorization,
+                signed.amz_date,
+                signed.amz_content_sha256,
+                body.len(),
+            );
+            let raw = if split {
+                let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                client.write_all(request.as_bytes()).await.unwrap();
+                client.write_all(&body[..body.len() - 1]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                client.write_all(&body[body.len() - 1..]).await.unwrap();
+                let mut wire = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut wire))
+                    .await
+                    .expect("UploadPart terminal response")
+                    .unwrap();
+                String::from_utf8(wire).unwrap()
+            } else {
+                send_raw_http_request(&addr, &request, &body)
+            };
+            let response = ContractWireResponse::from_wire(&raw);
+            assert_eq!(response.status, 400, "{declared} {split}: {}", response.body);
+            let request_id = response.assert_xml_headers(HOST_ID, None);
+            assert_eq!(
+                response.body,
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>IncompleteBody</Code><Message>The request body terminated unexpectedly</Message><RequestId>{request_id}</RequestId><HostId>{HOST_ID}</HostId></Error>"),
+                "{declared} {split}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

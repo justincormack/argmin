@@ -701,6 +701,7 @@ impl ServerError {
             Self::Execution(error) => error.diagnostic_cause_label(),
             Self::EvaluatedCondition(_) => "evaluated_condition",
             Self::InvalidVersionId { .. } => "invalid_version_id",
+            Self::MalformedChunkedBody { .. } => "malformed_chunked_body",
             Self::GetSelection(kind) => match kind {
                 GetSelectionError::RangeWithPart => "get_range_with_part",
                 GetSelectionError::PartNumber => "get_invalid_part_number",

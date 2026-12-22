@@ -3238,7 +3238,7 @@ async fn handle_prepared_streaming_put(
     }
     // Build chunked decoder if needed.
     let mut decoder = match make_chunked_decoder(&chunked, ctx.streaming_signing.as_ref()) {
-        Ok(decoder) => decoder,
+        Ok(decoder) => decoder.map(super::chunked::IncrementalChunkedDecoder::for_put),
         Err(err) => return error_response(err),
     };
     let abort_guard = StreamingAbortGuard::new(&state);
@@ -3274,6 +3274,12 @@ async fn handle_prepared_streaming_put(
                                 )) => {
                                     abort_streaming(&state, &ctx, upload.session().cloned()).await;
                                     return super::contracts::invalid_chunk_size(&ctx, evidence);
+                                }
+                                Err(super::chunked::ChunkedDecodeFailure::Malformed(evidence)) => {
+                                    abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                                    return super::contracts::malformed_chunked_body(
+                                        &ctx, evidence,
+                                    );
                                 }
                                 Err(super::chunked::ChunkedDecodeFailure::Shortfall(evidence)) => {
                                     abort_streaming(&state, &ctx, upload.session().cloned()).await;
@@ -3343,15 +3349,29 @@ async fn handle_prepared_streaming_put(
     );
 
     let trailers = if let Some(dec) = decoder {
-        if !dec.is_done() {
+        let Some(completed) = dec.into_completed() else {
             abort_streaming(&state, &ctx, upload.session().cloned()).await;
             return error_response(ServerError::IncompleteBody);
-        }
-        let trailers = dec.into_trailers();
-        if let Err(err) = validate_chunked_framing(&chunked, total_size, &trailers) {
+        };
+        if let Err(err) = validate_chunked_trailer_presence(&chunked, completed.trailers()) {
             abort_streaming(&state, &ctx, upload.session().cloned()).await;
             return error_response(err);
         }
+        let trailers = match completed.validate_ingested_size(total_size) {
+            Ok(trailers) => trailers,
+            Err(super::chunked::CompletedChunkedBodyFailure::Malformed(evidence)) => {
+                abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                return super::contracts::malformed_chunked_body(&ctx, evidence);
+            }
+            Err(super::chunked::CompletedChunkedBodyFailure::Shortfall(evidence)) => {
+                abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                return super::contracts::decoded_body_shortfall(&ctx, evidence);
+            }
+            Err(super::chunked::CompletedChunkedBodyFailure::Overrun(evidence)) => {
+                abort_streaming(&state, &ctx, upload.session().cloned()).await;
+                return super::contracts::decoded_body_overrun(&ctx, evidence);
+            }
+        };
         trailers
     } else {
         Vec::new()
@@ -4085,6 +4105,13 @@ async fn handle_streaming_part_inner(
                                     abort_streaming_part_ctx(&state, &ctx).await;
                                     return error_response(&evidence.into_source(), &wire_ids);
                                 }
+                                Err(super::chunked::ChunkedDecodeFailure::Malformed(evidence)) => {
+                                    abort_streaming_part_ctx(&state, &ctx).await;
+                                    return S3Response::malformed_chunked_body(
+                                        &evidence.into_source(),
+                                        &wire_ids,
+                                    );
+                                }
                                 Err(super::chunked::ChunkedDecodeFailure::Shortfall(evidence)) => {
                                     abort_streaming_part_ctx(&state, &ctx).await;
                                     return S3Response::counted_incomplete_body(
@@ -4212,11 +4239,39 @@ async fn handle_streaming_part_inner(
     // Extract checksum trailers from aws-chunked body.
     let mut trailer_checksums: Vec<(String, String)> = Vec::new();
     if let Some(dec) = decoder {
-        if !dec.is_done() {
+        let Some(completed) = dec.into_completed() else {
             abort_streaming_part_ctx(&state, &ctx).await;
             return error_response(&ServerError::IncompleteBody, &wire_ids);
-        }
-        let trailers = dec.into_trailers();
+        };
+        let trailers = if matches!(chunked, ChunkedMode::Signed { .. }) {
+            if let Err(err) = validate_chunked_trailer_presence(&chunked, completed.trailers()) {
+                abort_streaming_part_ctx(&state, &ctx).await;
+                return error_response(&err, &wire_ids);
+            }
+            match completed.validate_ingested_size(total_size) {
+                Ok(trailers) => trailers,
+                Err(super::chunked::CompletedChunkedBodyFailure::Malformed(evidence)) => {
+                    abort_streaming_part_ctx(&state, &ctx).await;
+                    return S3Response::malformed_chunked_body(&evidence.into_source(), &wire_ids);
+                }
+                Err(super::chunked::CompletedChunkedBodyFailure::Shortfall(evidence)) => {
+                    abort_streaming_part_ctx(&state, &ctx).await;
+                    return S3Response::counted_incomplete_body(
+                        super::response::CountedBodyEvidence::Decoded(evidence),
+                        &wire_ids,
+                    );
+                }
+                Err(super::chunked::CompletedChunkedBodyFailure::Overrun(evidence)) => {
+                    abort_streaming_part_ctx(&state, &ctx).await;
+                    return S3Response::counted_incomplete_body(
+                        super::response::CountedBodyEvidence::DecodedOverrun(evidence),
+                        &wire_ids,
+                    );
+                }
+            }
+        } else {
+            completed.into_trailers()
+        };
         if let Err(err) = validate_chunked_post_decode(
             &chunked,
             total_size,
@@ -4829,6 +4884,13 @@ fn validate_chunked_framing(
         }
     }
 
+    validate_chunked_trailer_presence(chunked, trailers)
+}
+
+fn validate_chunked_trailer_presence(
+    chunked: &ChunkedMode,
+    trailers: &[(String, String)],
+) -> Result<(), ServerError> {
     if !chunked.is_trailer_mode() && !trailers.is_empty() {
         return Err(ServerError::IncompleteBody);
     }

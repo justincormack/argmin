@@ -113,9 +113,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         },
     ];
     let body_errors = [
-        E::MalformedChunkedBody {
-            reason: String::new(),
-        },
         E::IncompleteBody,
         E::MalformedTrailerError {
             reason: String::new(),
@@ -150,6 +147,9 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
             chunk: 2,
             chunk_size: 1,
             min_size: 8192,
+        },
+        E::MalformedChunkedBody {
+            reason: String::new(),
         },
         E::PresignedStreamingContentSHA256Mismatch {
             client_hash: String::new(),

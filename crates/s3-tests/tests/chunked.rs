@@ -2077,6 +2077,85 @@ fn test_upload_part_under_declared_body_shapes() {
 }
 
 #[test]
+fn test_signed_upload_part_terminal_extra_bytes_preserve_existing_part() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "terminal-extra-part";
+        let upload = CTX
+            .client()
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .send()
+            .await
+            .unwrap();
+        let upload_id = upload.upload_id().unwrap().to_string();
+        let target = UploadPartTarget {
+            bucket: &bucket,
+            key,
+            upload_id: &upload_id,
+            part_number: 1,
+        };
+        let original = send_chunked_upload_part(
+            target,
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+            3,
+            &[],
+            |sign| build_signed_chunked_body(sign, b"abc"),
+        )
+        .await;
+        assert_eq!(original.status, 200, "{}", original.body);
+        let original_etag = s3_tests::raw_response_header(&original, "etag")
+            .unwrap()
+            .to_string();
+
+        for declared in [2, 3, 4] {
+            let response = send_chunked_upload_part(
+                target,
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                declared,
+                &[],
+                |sign| {
+                    let mut wire = build_signed_chunked_body(sign, b"def");
+                    wire.push(b'x');
+                    wire
+                },
+            )
+            .await;
+            assert_eq!(response.status, 400, "{declared}: {}", response.body);
+            assert_error_body(
+                &response.body,
+                expected_error::with_host_id(
+                    "IncompleteBody",
+                    "The request body terminated unexpectedly",
+                ),
+            );
+            let listed = CTX
+                .client()
+                .list_parts()
+                .bucket(&bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(listed.parts().len(), 1);
+            assert_eq!(listed.parts()[0].size(), Some(3));
+            assert_eq!(listed.parts()[0].e_tag(), Some(original_etag.as_str()));
+        }
+        CTX.client()
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .send()
+            .await
+            .unwrap();
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
 fn test_upload_part_trailer_excess_limit_preserves_existing_part() {
     s3_tests::run(async {
         use base64::Engine;
@@ -2561,6 +2640,13 @@ fn test_signed_streaming_missing_context_rejected() {
         let status = resp.status().as_u16();
         let body_str = resp.body_mut().read_to_string().unwrap_or_default();
         assert_eq!(status, 400, "expected 400, got {}: {}", status, body_str);
+        assert_error_body(
+            &body_str,
+            expected_error::with_host_id(
+                "IncompleteBody",
+                "The request body terminated unexpectedly",
+            ),
+        );
 
         cleanup(&bucket, &[]).await;
     });
@@ -4452,6 +4538,311 @@ fn test_signed_chunked_upload_part_bad_terminal_signature_not_staged() {
 
 // ── Malformed chunked body error path tests ─────────────────────────────
 
+#[test]
+fn test_chunked_terminal_extra_bytes_follow_mode_rules() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let data = b"abc";
+        let trailer = "x-amz-checksum-crc32:NSRBwg==";
+        for (name, token, declared, extra, publishes) in [
+            (
+                "signed-byte",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                3,
+                b"x".as_slice(),
+                false,
+            ),
+            (
+                "signed-under-declared",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                2,
+                b"x".as_slice(),
+                false,
+            ),
+            (
+                "signed-over-declared",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                4,
+                b"x".as_slice(),
+                false,
+            ),
+            (
+                "signed-header",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                3,
+                b"zz\r\n".as_slice(),
+                false,
+            ),
+            (
+                "signed-large",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                3,
+                &[b'x'; 70 * 1024][..],
+                false,
+            ),
+            (
+                "unsigned-trailer-large",
+                "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+                3,
+                &[b'x'; 70 * 1024][..],
+                true,
+            ),
+            (
+                "signed-trailer-header",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+                3,
+                b"zz\r\n".as_slice(),
+                true,
+            ),
+        ] {
+            let path = format!("/{bucket}/{name}");
+            let trailer_mode = token.ends_with("-TRAILER");
+            let extras = if trailer_mode {
+                vec![("x-amz-trailer", "x-amz-checksum-crc32")]
+            } else {
+                Vec::new()
+            };
+            let sign = sign_streaming_request("PUT", &path, token, declared, &extras);
+            let mut wire = match token {
+                "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => {
+                    build_unsigned_chunked_body_with_trailer(data, trailer)
+                }
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => {
+                    let terminal = terminal_sig_for_single_chunk(&sign, data);
+                    let signature = trailer_signature(
+                        &sign.signing_key,
+                        &sign.timestamp,
+                        &sign.scope,
+                        &terminal,
+                        "x-amz-checksum-crc32:NSRBwg==\n",
+                    );
+                    build_signed_chunked_body_with_trailer(&sign, data, trailer, &signature)
+                }
+                _ => build_signed_chunked_body(&sign, data),
+            };
+            wire.extend_from_slice(extra);
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let mut request = agent()
+                .put(&url)
+                .header("Authorization", &sign.authorization)
+                .header("x-amz-date", &sign.amz_date)
+                .header("x-amz-content-sha256", token)
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", declared.to_string())
+                .header("content-length", wire.len().to_string());
+            for (header, value) in extras {
+                request = request.header(header, value);
+            }
+            let mut response = request.send(&wire[..]).expect("transport error");
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            if publishes {
+                assert_eq!(status, 200, "{name}: {body}");
+                let got = CTX
+                    .client()
+                    .get_object()
+                    .bucket(&bucket)
+                    .key(name)
+                    .send()
+                    .await
+                    .unwrap()
+                    .body
+                    .collect()
+                    .await
+                    .unwrap()
+                    .into_bytes();
+                assert_eq!(got.as_ref(), data, "{name}");
+            } else {
+                assert_eq!(status, 400, "{name}: {body}");
+                assert_error_body(
+                    &body,
+                    expected_error::with_host_id(
+                        "IncompleteBody",
+                        "The request body terminated unexpectedly",
+                    ),
+                );
+                assert_object_not_committed(&bucket, name).await;
+            }
+        }
+        cleanup(
+            &bucket,
+            &["unsigned-trailer-large", "signed-trailer-header"],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn test_signed_terminal_line_length_boundary() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let mut keys = Vec::new();
+        // AWS counts the CRLF in its 1 MiB terminal-line limit.
+        for (line_len, accepted) in [
+            (16_384, true),
+            (16_385, true),
+            (1_048_574, true),
+            (1_048_575, false),
+        ] {
+            let key = format!("terminal-line-{line_len}");
+            keys.push(key.clone());
+            let path = format!("/{bucket}/{key}");
+            let sign =
+                sign_streaming_request("PUT", &path, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", 3, &[]);
+            let data_sig = chunk_signature(
+                &sign.signing_key,
+                &sign.timestamp,
+                &sign.scope,
+                &sign.seed_signature,
+                b"abc",
+            );
+            let terminal_sig = terminal_sig_for_single_chunk(&sign, b"abc");
+            let zeros = "0".repeat(line_len - ";chunk-signature=".len() - terminal_sig.len());
+            let wire = format!("3;chunk-signature={data_sig}\r\nabc\r\n{zeros};chunk-signature={terminal_sig}\r\n\r\n");
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let mut response = agent()
+                .put(&url)
+                .header("Authorization", &sign.authorization)
+                .header("x-amz-date", &sign.amz_date)
+                .header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", "3")
+                .header("content-length", wire.len().to_string())
+                .send(wire.as_bytes())
+                .expect("transport error");
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            if accepted {
+                assert_eq!(status, 200, "line {line_len}: {body}");
+                let stored = CTX
+                    .client()
+                    .get_object()
+                    .bucket(&bucket)
+                    .key(&key)
+                    .send()
+                    .await
+                    .unwrap();
+                let bytes = stored.body.collect().await.unwrap().into_bytes();
+                assert_eq!(bytes.as_ref(), b"abc", "line {line_len}");
+            } else {
+                assert_eq!(status, 400, "line {line_len}: {body}");
+                assert_error_body(
+                    &body,
+                    expected_error::with_host_id(
+                        "IncompleteBody",
+                        "The request body terminated unexpectedly",
+                    ),
+                );
+                assert_object_not_committed(&bucket, &key).await;
+            }
+        }
+        let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        cleanup(&bucket, &keys).await;
+    });
+}
+
+#[test]
+fn test_signed_put_undeclared_trailer_precedes_decoded_length() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        for declared in [2, 3, 4] {
+            let key = format!("undeclared-trailer-{declared}");
+            let path = format!("/{bucket}/{key}");
+            let token = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+            let sign = sign_streaming_request("PUT", &path, token, declared, &[]);
+            let mut wire = build_signed_chunked_body(&sign, b"abc");
+            wire.truncate(wire.len() - 2);
+            wire.extend_from_slice(b"foo:bar\r\n\r\n");
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let mut response = agent()
+                .put(&url)
+                .header("Authorization", &sign.authorization)
+                .header("x-amz-date", &sign.amz_date)
+                .header("x-amz-content-sha256", token)
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-decoded-content-length", declared.to_string())
+                .header("content-length", wire.len().to_string())
+                .send(&wire[..])
+                .expect("transport error");
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            assert_eq!(status, 400, "{declared}: {body}");
+            assert_error_body(
+                &body,
+                expected_error::with_host_id(
+                    "IncompleteBody",
+                    "The request body terminated unexpectedly",
+                ),
+            );
+            assert_object_not_committed(&bucket, &key).await;
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_unsigned_checksum_trailer_with_invalid_octet_is_invalid_request() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let path = format!("/{bucket}/invalid-trailer-octet");
+        let token = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+        let sign = sign_streaming_request(
+            "PUT",
+            &path,
+            token,
+            3,
+            &[("x-amz-trailer", "x-amz-checksum-crc32")],
+        );
+        let wire = b"3\r\nabc\r\n0\r\nx-amz-checksum-crc32:\xff\r\n\r\n";
+        let url = format!("{}{}", CTX.endpoint(), path);
+        let mut response = agent()
+            .put(&url)
+            .header("Authorization", &sign.authorization)
+            .header("x-amz-date", &sign.amz_date)
+            .header("x-amz-content-sha256", token)
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-decoded-content-length", "3")
+            .header("x-amz-trailer", "x-amz-checksum-crc32")
+            .header("content-length", wire.len().to_string())
+            .send(&wire[..])
+            .expect("transport error");
+        let status = response.status().as_u16();
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        assert_eq!(status, 400, "{body}");
+        assert_error_body(
+            &body,
+            expected_error::with_host_id(
+                "InvalidRequest",
+                "Value for x-amz-checksum-crc32 trailing header is invalid.",
+            ),
+        );
+        let spaced_wire = b"3\r\nabc\r\n0\r\nx-amz-checksum-crc32: \xff\r\n\r\n";
+        let mut spaced = agent()
+            .put(&url)
+            .header("Authorization", &sign.authorization)
+            .header("x-amz-date", &sign.amz_date)
+            .header("x-amz-content-sha256", token)
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-decoded-content-length", "3")
+            .header("x-amz-trailer", "x-amz-checksum-crc32")
+            .header("content-length", spaced_wire.len().to_string())
+            .send(&spaced_wire[..])
+            .expect("transport error");
+        let spaced_status = spaced.status().as_u16();
+        let spaced_body = spaced.body_mut().read_to_string().unwrap_or_default();
+        assert_eq!(spaced_status, 400, "{spaced_body}");
+        assert_error_body(
+            &spaced_body,
+            expected_error::with_host_id(
+                "InvalidRequest",
+                "Value for x-amz-checksum-crc32 trailing header is invalid.",
+            ),
+        );
+        assert_object_not_committed(&bucket, "invalid-trailer-octet").await;
+        cleanup(&bucket, &[]).await;
+    });
+}
+
 /// Send a PUT with a manually crafted malformed chunked body (invalid hex chunk size).
 /// This exercises the `parse_chunk_header` invalid-hex error closure.
 #[test]
@@ -4486,8 +4877,14 @@ fn test_chunked_malformed_invalid_hex_chunk_size() {
             .expect("transport error");
         let status = resp.status().as_u16();
         let body_str = resp.body_mut().read_to_string().unwrap_or_default();
-        // Server should reject with 400 for malformed chunk header.
         assert_eq!(status, 400, "expected 400, got {}: {}", status, body_str);
+        assert_error_body(
+            &body_str,
+            expected_error::with_host_id(
+                "IncompleteBody",
+                "The request body terminated unexpectedly",
+            ),
+        );
 
         cleanup(&bucket, &[]).await;
     });
@@ -4530,7 +4927,55 @@ fn test_chunked_malformed_non_utf8_chunk_header() {
         let status = resp.status().as_u16();
         let body_str = resp.body_mut().read_to_string().unwrap_or_default();
         assert_eq!(status, 400, "expected 400, got {}: {}", status, body_str);
+        assert_error_body(
+            &body_str,
+            expected_error::with_host_id(
+                "IncompleteBody",
+                "The request body terminated unexpectedly",
+            ),
+        );
 
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_chunked_missing_data_crlf_has_count_free_incomplete_body() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let path = format!("/{bucket}/missing-data-crlf");
+        let content_sha256 = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+        let sign = sign_streaming_request(
+            "PUT",
+            &path,
+            content_sha256,
+            1,
+            &[("x-amz-trailer", "x-amz-checksum-crc32")],
+        );
+        let wire = b"1\r\nx!0\r\n\r\n";
+        let url = format!("{}{}", CTX.endpoint(), path);
+        let mut resp = agent()
+            .put(&url)
+            .header("Authorization", &sign.authorization)
+            .header("x-amz-date", &sign.amz_date)
+            .header("x-amz-content-sha256", content_sha256)
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-decoded-content-length", "1")
+            .header("x-amz-trailer", "x-amz-checksum-crc32")
+            .header("content-length", wire.len().to_string())
+            .send(&wire[..])
+            .expect("transport error");
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        assert_eq!(status, 400, "{body}");
+        assert_error_body(
+            &body,
+            expected_error::with_host_id(
+                "IncompleteBody",
+                "The request body terminated unexpectedly",
+            ),
+        );
+        assert_object_not_committed(&bucket, "missing-data-crlf").await;
         cleanup(&bucket, &[]).await;
     });
 }

@@ -203,6 +203,38 @@ regressions, including competing failures and cleanup where applicable.
      stage. Socket tests pin all four documents, request IDs and diagnostic
      identities. POST Object's pre-authentication wait and other legacy
      operations retain their existing source-error paths.
+   - [x] The aws-chunked decoder owns malformed framing and completed decoded
+     length evidence for streaming PUT. Its scoped result renders AWS's
+     count-free `IncompleteBody` document while retaining the specific internal
+     cause, without generic `MalformedChunkedBody` mapper permission. Evidence
+     cannot be constructed from a raw error or an incomplete decoder. Decoder,
+     socket and targeted AWS regressions pin the XML, diagnostic identity,
+     publication exclusion and cleanup of a promoted session. UploadPart
+     retains its legacy response path.
+   - [x] Terminal aws-chunked handling is independent of decoder feed size:
+     signed non-trailer PUT rejects trailing bytes before publication, while
+     trailer modes ignore bytes after complete terminal framing. Completion
+     comes from decoder state, so a later failed feed cannot yield completed
+     evidence. Invalid octets in unsigned checksum trailer values reach
+     checksum verification and produce its specific `InvalidRequest` response.
+     The count-free wire code and redacted decoder cause agree in diagnostics.
+     Local and targeted AWS regressions cover these boundaries.
+   - [x] AWS permits aws-chunked terminal lines up to 1 MiB including CRLF.
+     The decoder counts a split CRLF as the delimiter, with unit and AWS wire
+     regressions at the 16 KiB former limit and the 1 MiB boundary. Fragmented
+     lines scan only new wire bytes, avoiding repeated scans of the accumulated
+     prefix.
+   - [x] For signed non-trailer PUT, a decoded-length mismatch remains pending
+     until the HTTP body ends. Trailing bytes after terminal framing select
+     count-free `IncompleteBody` ahead of either counted shortfall or overrun,
+     regardless of feed boundaries; a clean terminal body still selects its
+     counted outcome. Decoder and split-socket regressions cover both orders.
+   - [x] Signed non-trailer UploadPart uses the same terminal-before-length
+     precedence. Its legacy HTTP path renders malformed framing with the
+     count-free `IncompleteBody` document, and rejected replacements preserve
+     the previously staged part. For both PUT and UploadPart, forbidden body
+     trailers are checked before pending counted length outcomes. Targeted AWS,
+     local socket and part-preservation regressions cover these cases.
    - [x] Buffered GET and PUT actual-response CORS enrichment takes rules from
      a bucket snapshot and carries its evidence in the operation result. The
      request-shared mutable capture has been removed. Deletion and recreation

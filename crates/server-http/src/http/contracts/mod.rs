@@ -341,9 +341,8 @@ impl Contract {
                 ) && stage == Stage::RequestBody
             }
             E::PresignedStreamingContentSHA256Mismatch { .. } => false,
-            E::MalformedChunkedBody { .. }
-            | E::IncompleteBody
-            | E::MalformedTrailerError { .. } => {
+            E::MalformedChunkedBody { .. } => false,
+            E::IncompleteBody | E::MalformedTrailerError { .. } => {
                 stage == Stage::RequestBody
                     && matches!(
                         self.profile,
@@ -645,6 +644,13 @@ pub(super) fn invalid_chunk_size(
     evidence: super::chunked::InvalidChunkSizeEvidence,
 ) -> DispatchedResponse {
     mapped::invalid_chunk_size(ctx, evidence)
+}
+
+pub(super) fn malformed_chunked_body(
+    ctx: &super::StreamingPutContext,
+    evidence: super::chunked::MalformedChunkedBodyEvidence,
+) -> DispatchedResponse {
+    mapped::malformed_chunked_body(ctx, evidence)
 }
 
 pub(super) fn decoded_body_overrun(

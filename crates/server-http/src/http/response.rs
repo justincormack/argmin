@@ -883,6 +883,20 @@ impl S3Response {
             .with_error_diagnostic(&ServerError::IncompleteBody)
     }
 
+    /// AWS reports malformed aws-chunked framing as a count-free body
+    /// termination while diagnostics retain the decoder's specific cause.
+    pub(super) fn malformed_chunked_body(source: &ServerError, ids: &WireResponseIds) -> Self {
+        let body = xml::error_xml_with_host_id(
+            "IncompleteBody",
+            "The request body terminated unexpectedly",
+            ids.request_id(),
+            ids.host_id(),
+        );
+        Self::new(400)
+            .chunked_xml_body(body)
+            .with_error_code_and_cause("IncompleteBody", source)
+    }
+
     pub(super) fn trailer_chunk_overrun(
         _evidence: crate::http::chunked::DecodedTrailerOverrun,
         source: &ServerError,
@@ -3748,6 +3762,22 @@ mod tests {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn malformed_chunked_body_diagnostic_uses_wire_code_and_decoder_cause() {
+        let ids = WireResponseIds::new("2VG1X5NNMZ52HKC0", TEST_HOST_ID);
+        let source = ServerError::MalformedChunkedBody {
+            reason: "invalid chunk size: zz".to_string(),
+        };
+        let response = S3Response::malformed_chunked_body(&source, &ids);
+        let diagnostic = response.error_diagnostic.unwrap();
+        assert_eq!(diagnostic.error_code, "IncompleteBody");
+        assert_eq!(diagnostic.cause_label, "malformed_chunked_body");
+        assert_eq!(
+            diagnostic.cause_chain,
+            "server_error>malformed_chunked_body"
+        );
     }
 
     // ── format_http_date ──────────────────────────────────────────────

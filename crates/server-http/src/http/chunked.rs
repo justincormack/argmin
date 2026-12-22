@@ -21,7 +21,9 @@ use crate::error::ServerError;
 
 /// Minimum chunk size for non-final chunks (matches AWS S3 behavior).
 const MIN_CHUNK_SIZE: usize = 8192;
-const MAX_CHUNKED_LINE_BYTES: usize = 16 * 1024;
+// AWS accepts a chunk header through a 1 MiB CRLF-terminated line, including
+// the delimiter. Count the delimiter separately so split CRLF behaves alike.
+const MAX_CHUNKED_LINE_BYTES: usize = 1024 * 1024 - 2;
 const MAX_CHUNKED_TRAILER_BYTES: usize = 64 * 1024;
 const MAX_CHUNKED_TRAILER_COUNT: usize = 128;
 const UPLOAD_PART_TRAILER_EXCESS_LIMIT: u64 = 1024;
@@ -40,23 +42,24 @@ fn find_crlf(data: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn chunked_line_too_long() -> ServerError {
-    ServerError::MalformedChunkedBody {
-        reason: format!("chunked line exceeds {MAX_CHUNKED_LINE_BYTES} bytes"),
-    }
+fn chunked_line_too_long() -> MalformedChunkedBodyEvidence {
+    MalformedChunkedBodyEvidence::new(format!(
+        "chunked line exceeds {MAX_CHUNKED_LINE_BYTES} bytes"
+    ))
 }
 
-fn chunked_trailers_too_large() -> ServerError {
-    ServerError::MalformedChunkedBody {
-        reason: "chunked trailer section exceeds limit".to_string(),
-    }
+fn chunked_trailers_too_large() -> MalformedChunkedBodyEvidence {
+    MalformedChunkedBodyEvidence::new("chunked trailer section exceeds limit".to_string())
 }
 
 /// Read one CRLF-terminated line from `pending` plus `wire`.
 ///
 /// Returns `None` when more wire bytes are needed. `pending` is only for
 /// header/trailer line fragments; chunk payload bytes are not stored there.
-fn read_crlf_line(pending: &mut Vec<u8>, wire: &mut &[u8]) -> Result<Option<Vec<u8>>, ServerError> {
+fn read_crlf_line(
+    pending: &mut Vec<u8>,
+    wire: &mut &[u8],
+) -> Result<Option<Vec<u8>>, MalformedChunkedBodyEvidence> {
     if pending.is_empty() {
         if let Some(crlf_pos) = find_crlf(wire, 0) {
             if crlf_pos > MAX_CHUNKED_LINE_BYTES {
@@ -66,7 +69,7 @@ fn read_crlf_line(pending: &mut Vec<u8>, wire: &mut &[u8]) -> Result<Option<Vec<
             *wire = &wire[crlf_pos + 2..];
             return Ok(Some(line));
         }
-        if wire.len() > MAX_CHUNKED_LINE_BYTES {
+        if wire.len() - usize::from(wire.last() == Some(&b'\r')) > MAX_CHUNKED_LINE_BYTES {
             return Err(chunked_line_too_long());
         }
         pending.extend_from_slice(wire);
@@ -75,11 +78,11 @@ fn read_crlf_line(pending: &mut Vec<u8>, wire: &mut &[u8]) -> Result<Option<Vec<
     }
 
     if pending.last() == Some(&b'\r') && wire.first() == Some(&b'\n') {
-        let line = pending[..pending.len() - 1].to_vec();
-        if line.len() > MAX_CHUNKED_LINE_BYTES {
+        if pending.len() - 1 > MAX_CHUNKED_LINE_BYTES {
             return Err(chunked_line_too_long());
         }
-        pending.clear();
+        pending.pop();
+        let line = std::mem::take(pending);
         *wire = &wire[1..];
         return Ok(Some(line));
     }
@@ -88,30 +91,26 @@ fn read_crlf_line(pending: &mut Vec<u8>, wire: &mut &[u8]) -> Result<Option<Vec<
         if pending.len() + crlf_pos > MAX_CHUNKED_LINE_BYTES {
             return Err(chunked_line_too_long());
         }
-        pending.extend_from_slice(&wire[..crlf_pos + 2]);
+        pending.extend_from_slice(&wire[..crlf_pos]);
         *wire = &wire[crlf_pos + 2..];
-    } else {
-        if pending.len() + wire.len() > MAX_CHUNKED_LINE_BYTES {
-            return Err(chunked_line_too_long());
-        }
-        pending.extend_from_slice(wire);
-        *wire = &[];
+        return Ok(Some(std::mem::take(pending)));
     }
 
-    if let Some(crlf_pos) = find_crlf(pending, 0) {
-        let line = pending[..crlf_pos].to_vec();
-        pending.drain(..crlf_pos + 2);
-        Ok(Some(line))
-    } else {
-        Ok(None)
+    let ends_with_cr = wire.last().or_else(|| pending.last()) == Some(&b'\r');
+    if pending.len() + wire.len() - usize::from(ends_with_cr) > MAX_CHUNKED_LINE_BYTES {
+        return Err(chunked_line_too_long());
     }
+    pending.extend_from_slice(wire);
+    *wire = &[];
+    Ok(None)
 }
 
 /// Parse a chunk header line into (size, optional signature hex).
-fn parse_chunk_header(line: &[u8]) -> Result<(usize, Option<String>), ServerError> {
-    let line_str = std::str::from_utf8(line).map_err(|_| ServerError::MalformedChunkedBody {
-        reason: "non-UTF8 chunk header".to_string(),
-    })?;
+fn parse_chunk_header(
+    line: &[u8],
+) -> Result<(usize, Option<String>), MalformedChunkedBodyEvidence> {
+    let line_str = std::str::from_utf8(line)
+        .map_err(|_| MalformedChunkedBodyEvidence::new("non-UTF8 chunk header".to_string()))?;
 
     let (size_part, rest) = match line_str.split_once(';') {
         Some((s, r)) => (s, Some(r)),
@@ -119,9 +118,7 @@ fn parse_chunk_header(line: &[u8]) -> Result<(usize, Option<String>), ServerErro
     };
 
     let size = usize::from_str_radix(size_part.trim(), 16).map_err(|_| {
-        ServerError::MalformedChunkedBody {
-            reason: format!("invalid chunk size: {size_part}"),
-        }
+        MalformedChunkedBodyEvidence::new(format!("invalid chunk size: {size_part}"))
     })?;
 
     let sig = rest.and_then(|ext| {
@@ -265,6 +262,7 @@ pub struct IncrementalChunkedDecoder {
     decoded_length: Option<DecodedLengthBudget>,
     completed_shortfall: Option<DecodedShortfall>,
     completed_overrun: Option<DecodedOverrun>,
+    defer_signed_length_until_body_complete: bool,
     truncate_trailer_overrun: bool,
     put_trailer_overrun_inside_chunk: bool,
     completed_trailer_overrun: bool,
@@ -274,7 +272,6 @@ pub struct IncrementalChunkedDecoder {
     trailers: Vec<(String, String)>,
     trailer_bytes: usize,
     trailer_count: usize,
-    done: bool,
 }
 
 struct DecodedLengthBudget {
@@ -325,6 +322,32 @@ pub(crate) struct InvalidChunkSizeEvidence {
     min_size: usize,
 }
 
+#[derive(Debug)]
+pub(crate) struct MalformedChunkedBodyEvidence {
+    reason: String,
+}
+
+impl MalformedChunkedBodyEvidence {
+    fn new(reason: String) -> Self {
+        Self { reason }
+    }
+
+    pub(crate) fn into_source(self) -> ServerError {
+        ServerError::MalformedChunkedBody {
+            reason: self.reason,
+        }
+    }
+}
+
+fn validate_decoded_length(expected: u64, actual: u64) -> Result<(), MalformedChunkedBodyEvidence> {
+    if expected == actual {
+        return Ok(());
+    }
+    Err(MalformedChunkedBodyEvidence::new(format!(
+        "decoded content length mismatch: expected {expected}, got {actual}"
+    )))
+}
+
 impl InvalidChunkSizeEvidence {
     pub(crate) fn into_source(self) -> ServerError {
         ServerError::InvalidChunkSize {
@@ -339,15 +362,10 @@ impl InvalidChunkSizeEvidence {
 pub(crate) enum ChunkedDecodeFailure {
     Other(ServerError),
     InvalidChunkSize(InvalidChunkSizeEvidence),
+    Malformed(MalformedChunkedBodyEvidence),
     Shortfall(DecodedShortfall),
     Overrun(DecodedOverrun),
     TrailerOverrun(DecodedTrailerOverrun),
-}
-
-impl From<ServerError> for ChunkedDecodeFailure {
-    fn from(error: ServerError) -> Self {
-        Self::Other(error)
-    }
 }
 
 #[derive(Debug)]
@@ -368,6 +386,48 @@ enum ChunkedDecoderState {
     Failed,
     /// Decoding complete.
     Done,
+}
+
+/// A decoder that reached terminal framing. Only this value can compare the
+/// declared length with bytes accepted by the write.
+pub(crate) struct CompletedChunkedBody {
+    expected_decoded_len: Option<u64>,
+    trailers: Vec<(String, String)>,
+    shortfall: Option<DecodedShortfall>,
+    overrun: Option<DecodedOverrun>,
+}
+
+pub(crate) enum CompletedChunkedBodyFailure {
+    Malformed(MalformedChunkedBodyEvidence),
+    Shortfall(DecodedShortfall),
+    Overrun(DecodedOverrun),
+}
+
+impl CompletedChunkedBody {
+    pub(crate) fn trailers(&self) -> &[(String, String)] {
+        &self.trailers
+    }
+
+    pub(crate) fn into_trailers(self) -> Vec<(String, String)> {
+        self.trailers
+    }
+
+    pub(crate) fn validate_ingested_size(
+        self,
+        actual: u64,
+    ) -> Result<Vec<(String, String)>, CompletedChunkedBodyFailure> {
+        if let Some(shortfall) = self.shortfall {
+            return Err(CompletedChunkedBodyFailure::Shortfall(shortfall));
+        }
+        if let Some(overrun) = self.overrun {
+            return Err(CompletedChunkedBodyFailure::Overrun(overrun));
+        }
+        if let Some(expected) = self.expected_decoded_len {
+            validate_decoded_length(expected, actual)
+                .map_err(CompletedChunkedBodyFailure::Malformed)?;
+        }
+        Ok(self.trailers)
+    }
 }
 
 impl IncrementalChunkedDecoder {
@@ -396,6 +456,7 @@ impl IncrementalChunkedDecoder {
             }),
             completed_shortfall: None,
             completed_overrun: None,
+            defer_signed_length_until_body_complete: false,
             truncate_trailer_overrun: false,
             put_trailer_overrun_inside_chunk: false,
             completed_trailer_overrun: false,
@@ -405,7 +466,6 @@ impl IncrementalChunkedDecoder {
             trailers: Vec::new(),
             trailer_bytes: 0,
             trailer_count: 0,
-            done: false,
         }
     }
 
@@ -414,6 +474,16 @@ impl IncrementalChunkedDecoder {
     /// stores only the declared prefix.
     pub(crate) fn for_upload_part(mut self) -> Self {
         self.truncate_trailer_overrun = self.trailer_mode;
+        self.defer_signed_length_until_body_complete =
+            self.streaming.is_some() && !self.trailer_mode;
+        self
+    }
+
+    /// PUT must consume all HTTP body bytes before deciding a signed
+    /// non-trailer decoded-length error; later framing bytes take precedence.
+    pub(crate) fn for_put(mut self) -> Self {
+        self.defer_signed_length_until_body_complete =
+            self.streaming.is_some() && !self.trailer_mode;
         self
     }
 
@@ -431,6 +501,7 @@ impl IncrementalChunkedDecoder {
         self.feed_scoped(wire).map_err(|failure| match failure {
             ChunkedDecodeFailure::Other(error) => error,
             ChunkedDecodeFailure::InvalidChunkSize(evidence) => evidence.into_source(),
+            ChunkedDecodeFailure::Malformed(evidence) => evidence.into_source(),
             ChunkedDecodeFailure::Shortfall(_) => ServerError::IncompleteBody,
             ChunkedDecodeFailure::Overrun(_) => ServerError::IncompleteBody,
             ChunkedDecodeFailure::TrailerOverrun(_) => ServerError::InvalidRequest {
@@ -441,10 +512,8 @@ impl IncrementalChunkedDecoder {
 
     pub(crate) fn feed_scoped(&mut self, wire: &[u8]) -> Result<Vec<u8>, ChunkedDecodeFailure> {
         if matches!(self.state, ChunkedDecoderState::Failed) {
-            return Err(ChunkedDecodeFailure::Other(
-                ServerError::MalformedChunkedBody {
-                    reason: "chunked decoder previously failed".to_string(),
-                },
+            return Err(ChunkedDecodeFailure::Malformed(
+                MalformedChunkedBodyEvidence::new("chunked decoder previously failed".to_string()),
             ));
         }
         let result = self.feed_inner(wire);
@@ -453,49 +522,59 @@ impl IncrementalChunkedDecoder {
             self.current_chunk_hash = None;
         }
         let payload = result?;
-        if let Some(shortfall) = self.completed_shortfall.take() {
-            self.state = ChunkedDecoderState::Failed;
-            self.done = false;
-            return Err(ChunkedDecodeFailure::Shortfall(shortfall));
+        if !self.defer_signed_length_until_body_complete {
+            if let Some(shortfall) = self.completed_shortfall.take() {
+                self.state = ChunkedDecoderState::Failed;
+                return Err(ChunkedDecodeFailure::Shortfall(shortfall));
+            }
         }
         if self.completed_trailer_overrun {
             self.state = ChunkedDecoderState::Failed;
-            self.done = false;
             return Err(ChunkedDecodeFailure::TrailerOverrun(
                 DecodedTrailerOverrun { _private: () },
             ));
         }
-        if let Some(overrun) = self.completed_overrun.take() {
-            self.state = ChunkedDecoderState::Failed;
-            self.done = false;
-            return Err(ChunkedDecodeFailure::Overrun(overrun));
+        if !self.defer_signed_length_until_body_complete {
+            if let Some(overrun) = self.completed_overrun.take() {
+                self.state = ChunkedDecoderState::Failed;
+                return Err(ChunkedDecodeFailure::Overrun(overrun));
+            }
         }
         Ok(payload)
     }
 
     fn feed_inner(&mut self, mut wire: &[u8]) -> Result<Vec<u8>, ChunkedDecodeFailure> {
-        if self.done {
-            return Err(ServerError::MalformedChunkedBody {
-                reason: "data after chunked body complete".to_string(),
-            }
-            .into());
+        if matches!(self.state, ChunkedDecoderState::Done) {
+            return if wire.is_empty() || self.trailer_mode {
+                Ok(Vec::new())
+            } else {
+                Err(ChunkedDecodeFailure::Malformed(
+                    MalformedChunkedBodyEvidence::new(
+                        "data after chunked body complete".to_string(),
+                    ),
+                ))
+            };
         }
         let mut payload = Vec::new();
 
         loop {
             match self.state {
                 ChunkedDecoderState::ReadingHeader => {
-                    let Some(line) = read_crlf_line(&mut self.buf, &mut wire)? else {
+                    let Some(line) = read_crlf_line(&mut self.buf, &mut wire)
+                        .map_err(ChunkedDecodeFailure::Malformed)?
+                    else {
                         break;
                     };
-                    let (chunk_size, chunk_sig) = parse_chunk_header(&line)?;
+                    let (chunk_size, chunk_sig) =
+                        parse_chunk_header(&line).map_err(ChunkedDecodeFailure::Malformed)?;
 
                     // Signed mode requires chunk-signature on every chunk.
                     if self.streaming.is_some() && chunk_sig.is_none() {
-                        return Err(ServerError::MalformedChunkedBody {
-                            reason: "missing chunk-signature in signed chunked upload".to_string(),
-                        }
-                        .into());
+                        return Err(ChunkedDecodeFailure::Malformed(
+                            MalformedChunkedBodyEvidence::new(
+                                "missing chunk-signature in signed chunked upload".to_string(),
+                            ),
+                        ));
                     }
 
                     if chunk_size == 0 {
@@ -506,7 +585,6 @@ impl IncrementalChunkedDecoder {
                                     provided: budget.expected - budget.remaining,
                                 });
                                 self.state = ChunkedDecoderState::Done;
-                                self.done = true;
                                 break;
                             }
                         }
@@ -518,7 +596,8 @@ impl IncrementalChunkedDecoder {
                                 self.prev_sig.as_deref().unwrap(),
                                 b"",
                                 sig,
-                            )?;
+                            )
+                            .map_err(ChunkedDecodeFailure::Other)?;
                             self.prev_sig = Some(sig.to_string());
                         }
                         self.state = ChunkedDecoderState::ReadingTrailers;
@@ -575,12 +654,14 @@ impl IncrementalChunkedDecoder {
                     }
                     if let Some(budget) = &mut self.decoded_length {
                         let take = u64::try_from(take).expect("usize fits in u64");
-                        budget.provided = budget.provided.checked_add(take).ok_or(
-                            ServerError::ObjectTooLarge {
+                        budget.provided = budget
+                            .provided
+                            .checked_add(take)
+                            .ok_or(ServerError::ObjectTooLarge {
                                 size: u64::MAX,
                                 max: budget.expected,
-                            },
-                        )?;
+                            })
+                            .map_err(ChunkedDecodeFailure::Other)?;
                         budget.remaining = budget.remaining.saturating_sub(take);
                     }
                     payload.extend_from_slice(&chunk_data[..accepted]);
@@ -604,7 +685,8 @@ impl IncrementalChunkedDecoder {
                             self.prev_sig.as_deref().unwrap(),
                             &chunk_hash_hex,
                             s,
-                        )?;
+                        )
+                        .map_err(ChunkedDecodeFailure::Other)?;
                         self.prev_sig = Some(s.to_string());
                     }
 
@@ -618,10 +700,12 @@ impl IncrementalChunkedDecoder {
                                 > UPLOAD_PART_TRAILER_EXCESS_LIMIT
                         })
                     {
-                        return Err(ServerError::MalformedTrailerError {
-                            reason: "decoded data exceeds UploadPart trailer allowance".to_string(),
-                        }
-                        .into());
+                        return Err(ChunkedDecodeFailure::Other(
+                            ServerError::MalformedTrailerError {
+                                reason: "decoded data exceeds UploadPart trailer allowance"
+                                    .to_string(),
+                            },
+                        ));
                     }
 
                     self.prev_chunk_size = Some(chunk_size);
@@ -635,10 +719,11 @@ impl IncrementalChunkedDecoder {
                             break;
                         };
                         if b != b'\r' {
-                            return Err(ServerError::MalformedChunkedBody {
-                                reason: "missing CRLF after chunk data".to_string(),
-                            }
-                            .into());
+                            return Err(ChunkedDecodeFailure::Malformed(
+                                MalformedChunkedBodyEvidence::new(
+                                    "missing CRLF after chunk data".to_string(),
+                                ),
+                            ));
                         }
                         wire = rest;
                         *seen_cr = true;
@@ -647,10 +732,11 @@ impl IncrementalChunkedDecoder {
                         break;
                     };
                     if b != b'\n' {
-                        return Err(ServerError::MalformedChunkedBody {
-                            reason: "missing CRLF after chunk data".to_string(),
-                        }
-                        .into());
+                        return Err(ChunkedDecodeFailure::Malformed(
+                            MalformedChunkedBodyEvidence::new(
+                                "missing CRLF after chunk data".to_string(),
+                            ),
+                        ));
                     }
                     wire = rest;
                     self.state = ChunkedDecoderState::ReadingHeader;
@@ -658,7 +744,9 @@ impl IncrementalChunkedDecoder {
                 ChunkedDecoderState::ReadingTrailers => {
                     // Try to parse trailer lines until empty line.
                     loop {
-                        let Some(line) = read_crlf_line(&mut self.buf, &mut wire)? else {
+                        let Some(line) = read_crlf_line(&mut self.buf, &mut wire)
+                            .map_err(ChunkedDecodeFailure::Malformed)?
+                        else {
                             return Ok(payload); // Need more data
                         };
                         if line.is_empty() {
@@ -669,7 +757,8 @@ impl IncrementalChunkedDecoder {
                                         ctx,
                                         self.prev_sig.as_deref().unwrap(),
                                         &self.trailers,
-                                    )?;
+                                    )
+                                    .map_err(ChunkedDecodeFailure::Other)?;
                                     // Only signed mode consumes the signature. In
                                     // unsigned mode it is undeclared trailer data.
                                     self.trailers
@@ -694,7 +783,6 @@ impl IncrementalChunkedDecoder {
                             }
 
                             self.state = ChunkedDecoderState::Done;
-                            self.done = true;
                             break;
                         }
 
@@ -703,20 +791,45 @@ impl IncrementalChunkedDecoder {
                         if self.trailer_count > MAX_CHUNKED_TRAILER_COUNT
                             || self.trailer_bytes > MAX_CHUNKED_TRAILER_BYTES
                         {
-                            return Err(chunked_trailers_too_large().into());
+                            return Err(ChunkedDecodeFailure::Malformed(
+                                chunked_trailers_too_large(),
+                            ));
                         }
 
-                        let line_str = std::str::from_utf8(&line).map_err(|_| {
-                            ServerError::MalformedChunkedBody {
-                                reason: "non-UTF8 trailer".to_string(),
+                        let line_str = match std::str::from_utf8(&line) {
+                            Ok(text) => std::borrow::Cow::Borrowed(text),
+                            Err(_) => {
+                                // An unsigned checksum trailer with invalid value
+                                // bytes is a checksum rejection, not broken framing.
+                                // Keep it for the selected checksum verifier.
+                                let checksum_value = self.trailer_mode
+                                    && self.streaming.is_none()
+                                    && line.iter().position(|&byte| byte == b':').is_some_and(
+                                        |colon| {
+                                            std::str::from_utf8(&line[..colon])
+                                                .ok()
+                                                .and_then(
+                                                    checksum::ChecksumAlgorithm::from_header_name,
+                                                )
+                                                .is_some()
+                                        },
+                                    );
+                                if !checksum_value {
+                                    return Err(ChunkedDecodeFailure::Malformed(
+                                        MalformedChunkedBodyEvidence::new(
+                                            "non-UTF8 trailer".to_string(),
+                                        ),
+                                    ));
+                                }
+                                String::from_utf8_lossy(&line)
                             }
-                        })?;
+                        };
 
                         if let Some((key, value)) = line_str.split_once(':') {
                             self.trailers
                                 .push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
                         } else {
-                            return Err(ServerError::IncompleteBody.into());
+                            return Err(ChunkedDecodeFailure::Other(ServerError::IncompleteBody));
                         }
                     }
                     break;
@@ -728,13 +841,34 @@ impl IncrementalChunkedDecoder {
             }
         }
 
+        if matches!(self.state, ChunkedDecoderState::Done)
+            && !wire.is_empty()
+            && !self.trailer_mode
+            && (self.streaming.is_some() || self.completed_shortfall.is_none())
+        {
+            return Err(ChunkedDecodeFailure::Malformed(
+                MalformedChunkedBodyEvidence::new("data after chunked body complete".to_string()),
+            ));
+        }
         Ok(payload)
     }
 
     /// Check if decoding is complete (terminal chunk + trailers processed).
     #[must_use]
     pub fn is_done(&self) -> bool {
-        self.done
+        matches!(self.state, ChunkedDecoderState::Done)
+    }
+
+    pub(crate) fn into_completed(self) -> Option<CompletedChunkedBody> {
+        if !self.is_done() {
+            return None;
+        }
+        Some(CompletedChunkedBody {
+            expected_decoded_len: self.decoded_length.as_ref().map(|budget| budget.expected),
+            trailers: self.trailers,
+            shortfall: self.completed_shortfall,
+            overrun: self.completed_overrun,
+        })
     }
 
     /// Consume the decoder and return trailers. Panics if not done.
@@ -833,6 +967,20 @@ mod tests {
     }
 
     #[test]
+    fn terminal_trailer_mode_ignores_extra_bytes_across_feeds() {
+        for split in [false, true] {
+            let mut dec = IncrementalChunkedDecoder::new(None, true);
+            if split {
+                dec.feed_scoped(b"0\r\n\r\n").unwrap();
+                dec.feed_scoped(b"extra").unwrap();
+            } else {
+                dec.feed_scoped(b"0\r\n\r\nextra").unwrap();
+            }
+            assert!(dec.into_completed().is_some());
+        }
+    }
+
+    #[test]
     fn decode_unsigned_empty_body() {
         let wire = b"0\r\n\r\n";
         let result = decode_chunked_body(wire, None, false).unwrap();
@@ -850,6 +998,25 @@ mod tests {
     fn decode_malformed_bad_hex() {
         let wire = b"zz\r\n\r\n";
         assert!(decode_chunked_body(wire, None, false).is_err());
+    }
+
+    #[test]
+    fn incremental_malformed_header_has_decoder_owned_evidence() {
+        for (wire, expected_reason) in [
+            (b"zz\r\n".as_slice(), "invalid chunk size: zz"),
+            (&b"\xff\r\n"[..], "non-UTF8 chunk header"),
+            (&b"1\r\nx!"[..], "missing CRLF after chunk data"),
+        ] {
+            let mut dec = IncrementalChunkedDecoder::new(None, false);
+            let ChunkedDecodeFailure::Malformed(evidence) = dec.feed_scoped(wire).unwrap_err()
+            else {
+                panic!("expected malformed decoder evidence for {wire:?}");
+            };
+            assert!(matches!(
+                evidence.into_source(),
+                ServerError::MalformedChunkedBody { reason } if reason == expected_reason
+            ));
+        }
     }
 
     #[test]
@@ -908,6 +1075,106 @@ mod tests {
 
         let result = decode_chunked_body(wire.as_bytes(), Some(&ctx), false).unwrap();
         assert_eq!(result.data, b"Hello");
+
+        for split in [false, true] {
+            let mut dec = IncrementalChunkedDecoder::new(Some(ctx.clone()), false);
+            if split {
+                dec.feed_scoped(wire.as_bytes()).unwrap();
+                assert!(dec.is_done());
+                assert!(matches!(
+                    dec.feed_scoped(b"x"),
+                    Err(ChunkedDecodeFailure::Malformed(_))
+                ));
+            } else {
+                let mut with_extra = wire.as_bytes().to_vec();
+                with_extra.push(b'x');
+                assert!(matches!(
+                    dec.feed_scoped(&with_extra),
+                    Err(ChunkedDecodeFailure::Malformed(_))
+                ));
+            }
+            assert!(dec.into_completed().is_none());
+        }
+    }
+
+    #[test]
+    fn put_signed_length_waits_for_complete_body_before_reporting_counts() {
+        let data = b"abc";
+        let (ctx, data_sig, terminal_sig) = signed_chunk_fixture(data);
+        let wire = format!(
+            "3;chunk-signature={data_sig}\r\nabc\r\n0;chunk-signature={terminal_sig}\r\n\r\n"
+        );
+        for expected in [2, 4] {
+            for split in [false, true] {
+                let mut dec = IncrementalChunkedDecoder::new_with_expected_len(
+                    Some(ctx.clone()),
+                    false,
+                    Some(expected),
+                )
+                .for_put();
+                if split {
+                    dec.feed_scoped(wire.as_bytes()).unwrap();
+                    assert!(dec.is_done());
+                    assert!(matches!(
+                        dec.feed_scoped(b"x"),
+                        Err(ChunkedDecodeFailure::Malformed(_))
+                    ));
+                } else {
+                    let mut with_extra = wire.as_bytes().to_vec();
+                    with_extra.push(b'x');
+                    assert!(matches!(
+                        dec.feed_scoped(&with_extra),
+                        Err(ChunkedDecodeFailure::Malformed(_))
+                    ));
+                }
+                assert!(dec.into_completed().is_none());
+            }
+
+            let mut clean = IncrementalChunkedDecoder::new_with_expected_len(
+                Some(ctx.clone()),
+                false,
+                Some(expected),
+            )
+            .for_put();
+            clean.feed_scoped(wire.as_bytes()).unwrap();
+            let completed = clean.into_completed().unwrap();
+            let failure = completed
+                .validate_ingested_size(expected.min(3))
+                .unwrap_err();
+            assert!(matches!(
+                (expected, failure),
+                (2, CompletedChunkedBodyFailure::Overrun(_))
+                    | (4, CompletedChunkedBodyFailure::Shortfall(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn upload_part_signed_length_waits_for_trailing_wire_bytes() {
+        let data = b"abc";
+        let (ctx, data_sig, terminal_sig) = signed_chunk_fixture(data);
+        let wire = format!(
+            "3;chunk-signature={data_sig}\r\nabc\r\n0;chunk-signature={terminal_sig}\r\n\r\n"
+        );
+        for expected in [2, 3, 4] {
+            for split in [false, true] {
+                let mut dec = IncrementalChunkedDecoder::new_with_expected_len(
+                    Some(ctx.clone()),
+                    false,
+                    Some(expected),
+                )
+                .for_upload_part();
+                if split {
+                    dec.feed_scoped(wire.as_bytes()).unwrap();
+                    dec.feed_scoped(b"x").unwrap_err();
+                } else {
+                    let mut with_extra = wire.as_bytes().to_vec();
+                    with_extra.push(b'x');
+                    dec.feed_scoped(&with_extra).unwrap_err();
+                }
+                assert!(dec.into_completed().is_none(), "{expected} {split}");
+            }
+        }
     }
 
     #[test]
@@ -950,8 +1217,15 @@ mod tests {
 
         // No chunk-signature on data chunk.
         let wire = b"5\r\nHello\r\n0\r\n\r\n";
-        let err = decode_chunked_body(wire, Some(&ctx), false).unwrap_err();
-        assert!(matches!(err, ServerError::MalformedChunkedBody { .. }));
+        let mut dec = IncrementalChunkedDecoder::new(Some(ctx), false);
+        let ChunkedDecodeFailure::Malformed(evidence) = dec.feed_scoped(wire).unwrap_err() else {
+            panic!("missing signed chunk signature must have decoder evidence");
+        };
+        assert!(matches!(
+            evidence.into_source(),
+            ServerError::MalformedChunkedBody { reason }
+                if reason == "missing chunk-signature in signed chunked upload"
+        ));
     }
 
     #[test]
@@ -1268,6 +1542,71 @@ mod tests {
     }
 
     #[test]
+    fn crlf_line_limit_is_independent_of_feed_boundaries() {
+        for length in [16_384, 16_385, MAX_CHUNKED_LINE_BYTES] {
+            let mut complete = vec![b'0'; length];
+            complete.extend_from_slice(b"\r\n");
+            let mut pending = Vec::new();
+            let mut wire = complete.as_slice();
+            assert_eq!(
+                read_crlf_line(&mut pending, &mut wire).unwrap(),
+                Some(vec![b'0'; length])
+            );
+            assert!(wire.is_empty());
+
+            let mut pending = Vec::new();
+            let mut line = &complete[..length];
+            assert_eq!(read_crlf_line(&mut pending, &mut line).unwrap(), None);
+            let mut cr = b"\r".as_slice();
+            assert_eq!(read_crlf_line(&mut pending, &mut cr).unwrap(), None);
+            let mut empty = b"".as_slice();
+            assert_eq!(read_crlf_line(&mut pending, &mut empty).unwrap(), None);
+            let mut lf = b"\n".as_slice();
+            assert_eq!(
+                read_crlf_line(&mut pending, &mut lf).unwrap(),
+                Some(vec![b'0'; length])
+            );
+            assert!(lf.is_empty());
+        }
+
+        for split_crlf in [false, true] {
+            let mut pending = Vec::new();
+            let mut too_long = vec![b'0'; MAX_CHUNKED_LINE_BYTES + 1];
+            if !split_crlf {
+                too_long.extend_from_slice(b"\r\n");
+            }
+            let mut wire = too_long.as_slice();
+            assert!(read_crlf_line(&mut pending, &mut wire).is_err());
+        }
+    }
+
+    #[test]
+    fn crlf_line_accumulates_small_feeds_without_losing_following_wire() {
+        let content = vec![b'0'; MAX_CHUNKED_LINE_BYTES];
+        let mut pending = Vec::new();
+        for fragment in content.chunks(1024) {
+            let mut wire = fragment;
+            assert_eq!(read_crlf_line(&mut pending, &mut wire).unwrap(), None);
+            assert!(wire.is_empty());
+        }
+        let mut wire = b"\r\nnext".as_slice();
+        assert_eq!(
+            read_crlf_line(&mut pending, &mut wire).unwrap(),
+            Some(content)
+        );
+        assert_eq!(wire, b"next");
+        assert!(pending.is_empty());
+
+        let mut pending = b"first\r".to_vec();
+        let mut wire = b"x\r\nsecond".as_slice();
+        assert_eq!(
+            read_crlf_line(&mut pending, &mut wire).unwrap(),
+            Some(b"first\rx".to_vec())
+        );
+        assert_eq!(wire, b"second");
+    }
+
+    #[test]
     fn incremental_trailer_line_too_long_rejected() {
         let mut dec = IncrementalChunkedDecoder::new(None, true);
         assert!(dec.feed(b"0\r\n").unwrap().is_empty());
@@ -1349,6 +1688,25 @@ mod tests {
         let payload = dec.feed(wire.as_bytes()).unwrap();
         assert_eq!(payload, b"Hello");
         assert!(dec.is_done());
+    }
+
+    #[test]
+    fn incremental_signed_terminal_header_accepts_split_crlf_at_limit() {
+        for length in [16_384, 16_385, MAX_CHUNKED_LINE_BYTES] {
+            let (ctx, chunk_sig, terminal_sig) = signed_chunk_fixture(b"abc");
+            let mut dec = IncrementalChunkedDecoder::new(Some(ctx), false);
+            let data = format!("3;chunk-signature={chunk_sig}\r\nabc\r\n");
+            assert_eq!(dec.feed(data.as_bytes()).unwrap(), b"abc");
+
+            let suffix = format!(";chunk-signature={terminal_sig}");
+            let mut terminal = vec![b'0'; length - suffix.len()];
+            terminal.extend_from_slice(suffix.as_bytes());
+            assert!(dec.feed(&terminal).unwrap().is_empty());
+            assert!(dec.feed(b"\r").unwrap().is_empty());
+            assert!(dec.feed(b"").unwrap().is_empty());
+            assert!(dec.feed(b"\n\r\n").unwrap().is_empty());
+            assert!(dec.is_done(), "line length {length}");
+        }
     }
 
     #[test]
