@@ -25,7 +25,6 @@ fn contract_buffered_put_headers(path: &str, payload: &[u8], extra: &[(&str, &st
         TransportSecurity::Tls,
         0,
     )
-    .unwrap()
 }
 
 async fn contract_collect_buffered_put(response: DispatchedResponse) -> ContractWireResponse {

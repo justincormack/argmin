@@ -161,7 +161,6 @@ async fn source_and_admission_outlive_hyper_body(cancel: bool) {
                     crate::http::TransportSecurity::InsecureHttp,
                     0,
                 )
-                .unwrap()
                 .with_http_admission(admission.clone());
                 let response = frontend.handle_s3_request(request);
                 let response = crate::http::s3_response_to_hyper(

@@ -459,11 +459,11 @@ fn validate_write_request_header_section_size(req: &S3Request) -> Result<(), Wri
         .path_and_query()
         .map_or(1, |target| target.as_str().len());
     let mut total = S3_REQUEST_OVERHEAD.saturating_add(target_len);
-    for (name, value) in req.header_iter() {
+    for (name, value) in req.raw_headers() {
         total = total
-            .saturating_add(name.len())
+            .saturating_add(name.as_str().len())
             .saturating_add(b": ".len())
-            .saturating_add(value.len())
+            .saturating_add(value.as_bytes().len())
             .saturating_add(b"\r\n".len());
     }
     if total > MAX_WRITE_REQUEST_HEADER_SECTION_SIZE {
@@ -472,8 +472,8 @@ fn validate_write_request_header_section_size(req: &S3Request) -> Result<(), Wri
     Ok(())
 }
 
-fn validate_metadata_size(
-    headers: &[(&str, &str)],
+fn validate_metadata_size<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     system_header: fn(&str) -> bool,
 ) -> Result<(), WriteSizeError> {
     let (mut user, mut system) = (0usize, 0usize);
@@ -482,7 +482,7 @@ fn validate_metadata_size(
         if let Some(key) = lower.strip_prefix("x-amz-meta-") {
             user = user
                 .saturating_add(key.len())
-                .saturating_add(crate::metadata_blob::user_metadata_value_size(value));
+                .saturating_add(crate::metadata_blob::user_metadata_value_size_bytes(value));
         } else if system_header(&lower) {
             system = system
                 .saturating_add(name.len())
@@ -513,8 +513,13 @@ where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
     let headers: Vec<(&str, &str)> = headers.into_iter().collect();
-    validate_metadata_size(&headers, is_system_metadata_header_name)
-        .map_err(WriteSizeError::diagnostic)?;
+    validate_metadata_size(
+        headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_bytes())),
+        is_system_metadata_header_name,
+    )
+    .map_err(WriteSizeError::diagnostic)?;
     for (name, value) in &headers {
         if name.eq_ignore_ascii_case(WEBSITE_REDIRECT_LOCATION_HEADER_NAME) {
             parse_website_redirect_location(value)?;
@@ -530,13 +535,35 @@ fn parse_request_metadata_without_checksum_headers<'a, I>(
     headers: I,
 ) -> Result<(MetadataBlob, SystemMetadata), ServerError>
 where
-    I: IntoIterator<Item = (&'a str, &'a str)>,
+    I: IntoIterator<Item = (&'a str, &'a [u8])>,
 {
-    parse_request_metadata(headers.into_iter().filter(|(name, _)| {
-        !is_checksum_algorithm_header_name(name)
-            && !name.eq_ignore_ascii_case("x-amz-checksum-type")
-            && !is_checksum_value_header_name(name)
-    }))
+    let headers = headers
+        .into_iter()
+        .filter(|(name, _)| {
+            !is_checksum_algorithm_header_name(name)
+                && !name.eq_ignore_ascii_case("x-amz-checksum-type")
+                && !is_checksum_value_header_name(name)
+        })
+        .collect::<Vec<_>>();
+    validate_metadata_size(headers.iter().copied(), is_system_metadata_header_name)
+        .map_err(WriteSizeError::diagnostic)?;
+    for (name, value) in &headers {
+        if name.eq_ignore_ascii_case(WEBSITE_REDIRECT_LOCATION_HEADER_NAME) {
+            parse_website_redirect_location(&request::latin1_header_text(value))?;
+        }
+    }
+    let metadata =
+        MetadataBlob::from_wire_header_iter(headers.iter().copied()).map_err(|error| {
+            ServerError::InvalidRequest {
+                reason: error.to_string(),
+            }
+        })?;
+    let system = SystemMetadata::from_wire_content_headers(headers).map_err(|error| {
+        ServerError::InvalidRequest {
+            reason: error.to_string(),
+        }
+    })?;
+    Ok((metadata, system))
 }
 
 fn parse_version_id(req: &S3Request) -> Result<Option<VersionId>, request::InvalidVersionId> {
@@ -1594,7 +1621,7 @@ impl HttpFrontend {
         }
 
         // CORS response headers on actual (non-preflight) requests.
-        if let Some(origin) = s3req.header("origin") {
+        if let Some(origin) = s3req.cors_origin() {
             if let Some(bucket) = actual_cors_bucket {
                 if storage_route_admission.is_none() {
                     // CORS is optional enrichment of the response selected
@@ -1617,7 +1644,7 @@ impl HttpFrontend {
                         admission,
                         &mut resp,
                         &bucket,
-                        origin,
+                        &origin,
                         s3req.method.as_str(),
                     );
                 }
@@ -1646,7 +1673,7 @@ impl HttpFrontend {
         bucket: &BucketName,
         wire_ids: &WireResponseIds,
     ) -> S3Response {
-        let origin = match req.header("origin") {
+        let origin = match req.cors_origin() {
             Some(o) => o,
             None => {
                 return S3Response::error_with_ids(
@@ -1665,11 +1692,6 @@ impl HttpFrontend {
             None => return S3Response::forbidden_with_ids(wire_ids),
         };
 
-        let request_headers_str = req.header("access-control-request-headers");
-        let request_headers: Vec<&str> = request_headers_str
-            .map(|h| h.split(',').map(str::trim).collect())
-            .unwrap_or_default();
-
         // Load CORS config
         let cors_config_xml = match self
             .coordinator
@@ -1687,18 +1709,41 @@ impl HttpFrontend {
             Err(_) => return S3Response::forbidden_with_ids(wire_ids),
         };
 
-        match crate::cors::find_matching_rule(&config, origin, request_method, &request_headers) {
+        let request_headers_raw = req
+            .raw_header_values("access-control-request-headers")
+            .next();
+        let parsed_headers = match request_headers_raw
+            .map(crate::cors::PreflightRequestedHeaders::parse)
+            .transpose()
+        {
+            Ok(Some(headers)) => headers,
+            Ok(None) => crate::cors::PreflightRequestedHeaders::default(),
+            Err(offending) => {
+                return S3Response::cors_invalid_requested_headers(
+                    &request::latin1_header_text(offending),
+                    wire_ids,
+                );
+            }
+        };
+        let request_headers: Vec<&str> = parsed_headers.names().collect();
+
+        match crate::cors::find_matching_rule(
+            &config,
+            origin.text(),
+            request_method,
+            &request_headers,
+        ) {
             Some(m) => {
                 let headers = crate::cors::preflight_response_headers(
                     m.rule,
-                    origin,
+                    &origin,
                     m.matched_origin,
-                    request_headers_str,
+                    &parsed_headers,
                 );
                 let mut resp = S3Response::cors_preflight();
-                for (k, v) in headers {
-                    resp.headers.push((k, v));
-                }
+                let (text, wire) = headers.into_parts();
+                resp.headers.extend(text);
+                resp.wire_headers.extend(wire);
                 resp
             }
             None => S3Response::cors_request_not_allowed(request_method, wire_ids),
@@ -1711,7 +1756,7 @@ impl HttpFrontend {
         &self,
         storage_route_admission: &storage::StorageClusterRouteAdmission,
         bucket: &BucketName,
-        origin: &str,
+        origin: &request::CorsOrigin,
         method: &str,
     ) -> crate::cors::ActualCorsHeaders {
         #[cfg(test)]
@@ -1730,7 +1775,7 @@ impl HttpFrontend {
     pub(crate) fn actual_cors_headers_from_config(
         &self,
         cors_config_xml: Option<&str>,
-        origin: &str,
+        origin: &request::CorsOrigin,
         method: &str,
     ) -> crate::cors::ActualCorsHeaders {
         let Some(cors_config_xml) = cors_config_xml else {
@@ -1741,7 +1786,7 @@ impl HttpFrontend {
             Err(_) => return crate::cors::ActualCorsHeaders::default(),
         };
 
-        if let Some(m) = crate::cors::find_matching_rule(&config, origin, method, &[]) {
+        if let Some(m) = crate::cors::find_matching_rule(&config, origin.text(), method, &[]) {
             crate::cors::actual_response_headers(m.rule, origin, m.matched_origin)
         } else {
             crate::cors::ActualCorsHeaders::default()
@@ -1759,15 +1804,14 @@ impl HttpFrontend {
         storage_route_admission: &storage::StorageClusterRouteAdmission,
         resp: &mut S3Response,
         bucket: &BucketName,
-        origin: &str,
+        origin: &request::CorsOrigin,
         method: &str,
     ) {
-        for (k, v) in self
+        let (text, wire) = self
             .actual_cors_headers(storage_route_admission, bucket, origin, method)
-            .into_headers()
-        {
-            resp.headers.push((k, v));
-        }
+            .into_parts();
+        resp.headers.extend(text);
+        resp.wire_headers.extend(wire);
     }
 
     fn authenticated_account(
@@ -2418,11 +2462,13 @@ impl HttpFrontend {
                 let acl = parse_put_object_write_acl(req)?;
                 let src_cond = copy_source_condition_from_headers(req);
                 let dst_cond = write_condition_from_headers(req)?;
-                let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
                 validate_write_request_header_section_size(req)
                     .map_err(WriteSizeError::diagnostic)?;
                 let website_redirect_location = req
-                    .header(WEBSITE_REDIRECT_LOCATION_HEADER_NAME)
+                    .raw_header_values(WEBSITE_REDIRECT_LOCATION_HEADER_NAME)
+                    .next()
+                    .map(request::latin1_header_text)
+                    .as_deref()
                     .map(parse_website_redirect_location)
                     .transpose()?;
                 // Parse metadata and checksum algorithm at the HTTP boundary
@@ -2434,7 +2480,9 @@ impl HttpFrontend {
                     Some(d) if d.eq_ignore_ascii_case("REPLACE") => {
                         let (blob, system_metadata) =
                             parse_request_metadata_without_checksum_headers(
-                                request_headers.iter().copied(),
+                                req.raw_headers()
+                                    .iter()
+                                    .map(|(name, value)| (name.as_str(), value.as_bytes())),
                             )?;
                         replace_metadata = blob;
                         replace_system_metadata = system_metadata;
@@ -2619,15 +2667,7 @@ impl HttpFrontend {
                 // Parse x-amz-object-attributes header (required, comma-separated).
                 // The AWS Rust SDK may send one header per list element; accept both
                 // repeated headers and comma-delimited header values.
-                let attr_values: Vec<&str> = req
-                    .headers
-                    .get_all("x-amz-object-attributes")
-                    .iter()
-                    .map(|value| {
-                        std::str::from_utf8(value.as_bytes())
-                            .expect("S3Request stores only validated UTF-8")
-                    })
-                    .collect();
+                let attr_values: Vec<&str> = req.header_values("x-amz-object-attributes").collect();
                 if attr_values.is_empty() {
                     return Err(ServerError::InvalidArgument {
                         reason: "missing required header: x-amz-object-attributes".to_string(),
@@ -3195,12 +3235,7 @@ impl HttpFrontend {
                         reason: "invalid UTF-8 in bucket policy JSON body".to_string(),
                     })?;
                 let confirm_remove_self_bucket_access = parse_confirm_remove_self_bucket_access(
-                    req.headers
-                        .get("x-amz-confirm-remove-self-bucket-access")
-                        .map(|value| {
-                            std::str::from_utf8(value.as_bytes())
-                                .expect("S3Request stores only validated UTF-8")
-                        }),
+                    req.header("x-amz-confirm-remove-self-bucket-access"),
                 )?;
                 let requester = self.requester_from_auth(auth, req)?;
                 self.coordinator.put_bucket_policy_on_admitted_route(
@@ -3319,11 +3354,12 @@ impl HttpFrontend {
                 let sse_customer_headers = sse_customer
                     .as_ref()
                     .map(SseCustomerRequest::response_headers);
-                let request_headers: Vec<(&str, &str)> = req.header_iter().collect();
                 validate_write_request_header_section_size(req)
                     .map_err(WriteSizeError::diagnostic)?;
                 let (metadata, system_metadata) = parse_request_metadata_without_checksum_headers(
-                    request_headers.iter().copied(),
+                    req.raw_headers()
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_bytes())),
                 )?;
 
                 // Parse optional checksum algorithm/type headers.
@@ -4661,17 +4697,21 @@ impl HttpFrontend {
         req: S3Request,
     ) -> Result<router::StreamingRoute, ServerError> {
         let (mut parts, ()) = http::Request::new(()).into_parts();
-        parts.method = req.method;
-        parts.uri = req.uri;
-        parts.headers = req.headers;
+        parts.method = req.method.clone();
+        parts.uri = req.uri.clone();
+        let transport_security = req.transport_security;
+        let tls_version = req.tls_version;
+        let source_ip = req.source_ip;
+        let request_epoch_seconds = req.request_epoch_seconds;
+        parts.headers = req.into_raw_headers();
         let intake = request::RequestIntake::new(
             parts,
             self.host_id.clone(),
             EndpointKind::S3Only,
-            req.transport_security,
-            req.tls_version,
-            req.source_ip,
-            req.request_epoch_seconds,
+            transport_security,
+            tls_version,
+            source_ip,
+            request_epoch_seconds,
         );
         let permit = Arc::new(tokio::sync::Semaphore::new(1))
             .try_acquire_owned()
@@ -5934,10 +5974,8 @@ fn header_count(req: &S3Request, name: &str) -> usize {
     req.header_count(name)
 }
 
-fn first_duplicate_header_value<'a>(req: &'a S3Request, name: &str) -> Option<&'a str> {
-    req.headers.get_all(name).iter().nth(1).map(|value| {
-        std::str::from_utf8(value.as_bytes()).expect("S3Request stores only validated UTF-8")
-    })
+fn first_duplicate_header_value<'a>(req: &'a S3Request, name: &'a str) -> Option<&'a str> {
+    req.header_values(name).nth(1)
 }
 
 enum InlineHeaderError {
@@ -6133,7 +6171,7 @@ fn parse_acl_grants_headers_with_options(
 
     let mut grants = Vec::new();
     for (header_name, permission) in ACL_GRANT_HEADERS {
-        for raw_value in req.headers.get_all(header_name).iter() {
+        for raw_value in req.raw_headers().get_all(header_name).iter() {
             let value = std::str::from_utf8(raw_value.as_bytes()).map_err(|_| {
                 ServerError::InvalidArgument {
                     reason: format!("invalid UTF-8 in ACL grant header {header_name}"),

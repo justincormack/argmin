@@ -211,6 +211,11 @@ impl ResponseSlot {
 pub(in crate::http) struct CommitRegistry(Mutex<Framing>);
 
 impl CommitRegistry {
+    fn has_service_response(&self) -> bool {
+        let framing = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        framing.active.is_some() || !framing.responses.is_empty()
+    }
+
     pub(in crate::http) fn begin_request(&self, head: bool) -> Arc<ResponseSlot> {
         let slot = Arc::new(ResponseSlot {
             head,
@@ -287,6 +292,181 @@ impl CommitRegistry {
         for slot in cancelled {
             slot.cancel();
         }
+    }
+}
+
+/// Add an S3 request ID to Hyper's own pre-dispatch 400 response. The
+/// registry distinguishes it from an S3 response without parsing request
+/// bytes or changing the response path owned by a service request.
+pub(in crate::http) struct HyperIntakeIdIo<T> {
+    inner: T,
+    registry: Arc<CommitRegistry>,
+    state: IntakeWriteState,
+}
+
+enum IntakeWriteState {
+    Idle,
+    Classifying(Vec<u8>),
+    Pending { bytes: Vec<u8>, offset: usize },
+}
+
+impl<T> HyperIntakeIdIo<T> {
+    pub(in crate::http) fn new(inner: T, registry: Arc<CommitRegistry>) -> Self {
+        Self {
+            inner,
+            registry,
+            state: IntakeWriteState::Idle,
+        }
+    }
+
+    fn classify(&mut self, input: &[u8]) {
+        const STATUS: &[u8] = b"HTTP/1.1 400";
+        const MAX_HEADER: usize = 64 * 1024;
+        let IntakeWriteState::Classifying(bytes) = &mut self.state else {
+            unreachable!()
+        };
+        bytes.extend_from_slice(input);
+        let is_prefix = STATUS.starts_with(bytes.as_slice());
+        if !is_prefix && !bytes.starts_with(STATUS) {
+            self.queue_classified(None);
+            return;
+        }
+        if bytes.starts_with(STATUS) {
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                self.queue_classified(Some(end));
+            } else if bytes.len() > MAX_HEADER {
+                self.queue_classified(None);
+            }
+        }
+    }
+
+    fn queue_classified(&mut self, header_end: Option<usize>) {
+        let IntakeWriteState::Classifying(mut bytes) =
+            std::mem::replace(&mut self.state, IntakeWriteState::Idle)
+        else {
+            unreachable!()
+        };
+        if let Some(end) = header_end {
+            let has_id = bytes[..end].split(|byte| *byte == b'\n').any(|line| {
+                line.get(..17)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"x-amz-request-id:"))
+            });
+            if !has_id {
+                let request_id = crate::http::new_request_trace_context()
+                    .request_id()
+                    .to_owned();
+                let mut with_id = Vec::with_capacity(bytes.len() + request_id.len() + 20);
+                with_id.extend_from_slice(&bytes[..end + 2]);
+                with_id.extend_from_slice(b"x-amz-request-id: ");
+                with_id.extend_from_slice(request_id.as_bytes());
+                with_id.extend_from_slice(b"\r\n");
+                with_id.extend_from_slice(&bytes[end + 2..]);
+                bytes = with_id;
+            }
+        }
+        self.state = IntakeWriteState::Pending { bytes, offset: 0 };
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for HyperIntakeIdIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> HyperIntakeIdIo<T> {
+    fn drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let IntakeWriteState::Pending { bytes, offset } = &mut self.state else {
+                return Poll::Ready(Ok(()));
+            };
+            if *offset == bytes.len() {
+                self.state = IntakeWriteState::Idle;
+                continue;
+            }
+            match Pin::new(&mut self.inner).poll_write(cx, &bytes[*offset..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(count)) => {
+                    *offset += count;
+                    if *offset == bytes.len() {
+                        self.state = IntakeWriteState::Idle;
+                    }
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    fn prepare_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.state, IntakeWriteState::Classifying(_)) {
+            self.queue_classified(None);
+        }
+        self.drain_pending(cx)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for HyperIntakeIdIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match this.drain_pending(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if !matches!(this.state, IntakeWriteState::Classifying(_)) {
+            let status = b"HTTP/1.1 400";
+            let possible_400 = status.starts_with(input) || input.starts_with(status);
+            if !possible_400 || this.registry.has_service_response() {
+                return Pin::new(&mut this.inner).poll_write(cx, input);
+            }
+            this.state = IntakeWriteState::Classifying(Vec::new());
+        }
+        this.classify(input);
+        Poll::Ready(Ok(input.len()))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let Some(first) = bufs.iter().find(|buf| !buf.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        let status = b"HTTP/1.1 400";
+        let possible_400 = status.starts_with(first) || first.starts_with(status);
+        if matches!(this.state, IntakeWriteState::Idle)
+            && (!possible_400 || this.registry.has_service_response())
+        {
+            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        }
+        Pin::new(this).poll_write(cx, first)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(this.prepare_flush(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        std::task::ready!(this.prepare_flush(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 

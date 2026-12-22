@@ -321,10 +321,9 @@ pub(in crate::http) fn s3_response_to_hyper(
     }
 
     let trace_meta = dispatched.owner.meta();
-    dispatched
-        .raw
-        .headers
-        .extend(std::mem::take(&mut dispatched.cors).into_headers());
+    let (cors_text, cors_wire) = std::mem::take(&mut dispatched.cors).into_parts();
+    dispatched.raw.headers.extend(cors_text);
+    dispatched.raw.wire_headers.extend(cors_wire);
     if dispatched.close {
         dispatched.raw.close_connection();
     }
@@ -413,7 +412,8 @@ pub(in crate::http) fn s3_response_to_hyper(
     let mut has_request_id_header = false;
     let mut has_host_id_header = false;
     let mut has_server_header = false;
-    let mut validated_headers = Vec::with_capacity(resp.headers.len() + 2);
+    let mut validated_headers =
+        Vec::with_capacity(resp.headers.len() + resp.wire_headers.len() + 2);
     for (name, value) in &resp.headers {
         let parsed_name = match http::header::HeaderName::from_bytes(name.as_bytes()) {
             Ok(name) => name,
@@ -452,6 +452,37 @@ pub(in crate::http) fn s3_response_to_hyper(
         if parsed_name == http::header::SERVER {
             has_server_header = true;
         }
+        validated_headers.push((parsed_name, parsed_value));
+    }
+    for (name, value) in &resp.wire_headers {
+        let parsed_name = match http::header::HeaderName::from_bytes(name.as_bytes()) {
+            Ok(name) => name,
+            Err(err) => {
+                return internal_error_response(
+                    contracts::ConversionFailure::HeaderName {
+                        _name: name.clone(),
+                        source: err,
+                    },
+                    admission,
+                    failure_diagnostics,
+                    dispatched,
+                )
+            }
+        };
+        let parsed_value = match http::header::HeaderValue::from_bytes(value) {
+            Ok(value) => value,
+            Err(err) => {
+                return internal_error_response(
+                    contracts::ConversionFailure::HeaderValue {
+                        _name: name.clone(),
+                        source: err,
+                    },
+                    admission,
+                    failure_diagnostics,
+                    dispatched,
+                )
+            }
+        };
         validated_headers.push((parsed_name, parsed_value));
     }
     if resp.include_wire_ids && !has_request_id_header {

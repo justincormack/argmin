@@ -226,8 +226,12 @@ pub(super) fn select<'a>(
             Some("log-delivery-write") => PutObjectAcl::LogDeliveryWrite,
             other => parse_put_object_acl(other),
         };
-        if let PutObjectAcl::Invalid(value) = acl {
-            return Err(Error::InvalidCanned(latin1_header_text(value).into_owned()).reject(put));
+        if let PutObjectAcl::Invalid(_) = acl {
+            let raw = req
+                .raw_header_values("x-amz-acl")
+                .next()
+                .unwrap_or_default();
+            return Err(Error::InvalidCanned(latin1_header_text(raw)).reject(put));
         }
         return Ok((acl.into(), PutObjectGrantHeaders::default()));
     }
@@ -239,7 +243,7 @@ pub(super) fn select<'a>(
     // field per permission to bucket policy evaluation.
     let mut grants = Vec::new();
     for (name, permission) in GRANTS {
-        for raw in req.header_values(name) {
+        for raw in req.raw_header_values(name) {
             parse_field(
                 name,
                 &latin1_header_text(raw),

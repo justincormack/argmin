@@ -57,8 +57,7 @@ async fn scoped_put_evaluated_conditions_preserve_412_and_missing_if_match_404_i
                     bytes::Bytes::copy_from_slice(&payload),
                     TransportSecurity::Tls,
                     0,
-                )
-                .unwrap();
+                );
                 let response = frontend.handle_s3_request(request);
                 let response = crate::http::s3_response_to_hyper(
                     response,

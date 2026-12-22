@@ -11,6 +11,77 @@ fn scoped_buffered_get_intake_never_enters_s3_router_for_sts() {
     assert!(!is_scoped_buffered_get(EndpointKind::S3Only, &sts));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn unrelated_non_utf8_header_does_not_preempt_authentication_or_publication() {
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    create_test_bucket(&frontend, "raw-header-bucket");
+    let (addr, _server_guard) = start_test_server(frontend).await;
+    let path = "/raw-header-bucket/key";
+    let original = b"signed-payload";
+    let replacement = b"anonymous-payload";
+
+    let send = |method: &str, body: &[u8], signed: bool| {
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nx-bad: ").into_bytes();
+        head.push(0xff);
+        head.extend_from_slice(b"\r\n");
+        if signed {
+            let signature = sign_headers(method, path, &addr, body, &[]);
+            head.extend_from_slice(
+                format!(
+                    "Authorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\n",
+                    signature.authorization, signature.amz_date, signature.amz_content_sha256
+                )
+                .as_bytes(),
+            );
+        }
+        head.extend_from_slice(format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+        let mut stream = StdTcpStream::connect(&addr).unwrap();
+        stream.write_all(&head).unwrap();
+        stream.write_all(body).unwrap();
+        read_http_response(&mut stream, Duration::from_secs(5))
+    };
+
+    let put = send("PUT", original, true);
+    assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+    let get = send("GET", b"", true);
+    assert!(get.starts_with("HTTP/1.1 200"), "{get}");
+    assert!(get.contains("signed-payload"), "{get}");
+
+    for (method, body) in [("PUT", replacement.as_slice()), ("GET", b"".as_slice())] {
+        let denied = send(method, body, false);
+        assert!(denied.starts_with("HTTP/1.1 403"), "{method}: {denied}");
+        assert!(denied.contains("<Code>AccessDenied</Code>"), "{method}: {denied}");
+    }
+    let get = send("GET", b"", true);
+    assert!(get.contains("signed-payload"), "{get}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_content_length_is_rejected_before_request_intake() {
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    let (addr, _server_guard) = start_test_server(frontend).await;
+    for method in ["GET", "PUT"] {
+        for value in ["-1", "not-a-number"] {
+            let mut stream = StdTcpStream::connect(&addr).unwrap();
+            stream
+                .write_all(
+                    format!("{method} /bucket/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: {value}\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .unwrap();
+            let response = read_http_response(&mut stream, Duration::from_secs(5));
+            assert!(response.starts_with("HTTP/1.1 400"), "{method} {value}: {response}");
+            let request_id = response
+                .lines()
+                .find_map(|line| line.strip_prefix("x-amz-request-id: "))
+                .expect("Hyper intake error should carry a request ID");
+            assert_eq!(request_id.trim_end_matches('\r').len(), 16, "{response}");
+            assert!(response.ends_with("\r\n\r\n"), "{response}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct ProtocolFlushState {
     bytes: Vec<u8>,
@@ -80,9 +151,7 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
     // path. No error, selected-operation receipt or mapped tuple is injected.
     for case in [
         "put-route",
-        "put-header",
         "get-body",
-        "get-header",
         "dispatcher-route",
         "put-uri",
     ] {
@@ -142,19 +211,17 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             });
             let mut raw = match case {
                 "put-route" => format!("PUT /contract-bucket/{} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 256\r\n\r\n", "x".repeat(1025)).into_bytes(),
-                "put-header" => b"PUT /contract-bucket/key HTTP/1.1\r\nHost: localhost\r\nx-bad: \xff\r\nContent-Length: 256\r\n\r\n".to_vec(),
                 "get-body" => {
                     let mut raw = format!("GET /contract-bucket/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", MAX_BUFFERED_CONTROL_BODY_SIZE + 256).into_bytes();
                     raw.resize(raw.len() + MAX_BUFFERED_CONTROL_BODY_SIZE + 1, b'x'); raw
                 },
-                "get-header" => b"GET /contract-bucket/key HTTP/1.1\r\nHost: localhost\r\nx-bad: \xff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                 "dispatcher-route" => b"POST /contract-bucket/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                 "put-uri" => b"PUT /contract-bucket/bad%80key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                 _ => unreachable!(),
             };
             // Leave PUT and oversized GET bodies incomplete, with additional
             // HTTP-looking bytes that must never become a second request.
-            if matches!(case, "put-route" | "put-header" | "get-body") {
+            if matches!(case, "put-route" | "get-body") {
                 raw.extend_from_slice(
                     b"GET /contract-bucket/key HTTP/1.1\r\nHost: localhost\r\n\r\n",
                 );
@@ -171,7 +238,6 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             assert!(!event.evaluation_matches);
             let (stage, identity, status) = match case {
                 "put-route" => ("Routing", "Xml(ProtocolKeyTooLong)", 400),
-                "put-header" | "get-header" => ("RequestParsing", "Xml(InvalidRequest)", 400),
                 "get-body" => ("RequestBody", "BodyCollection(TooLarge)", 400),
                 "dispatcher-route" => ("Routing", "Xml(ProtocolMethodNotAllowed)", 405),
                 "put-uri" => ("Routing", "Xml(ProtocolInvalidUri)", 400),
@@ -189,7 +255,6 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             let request_id = response.assert_xml_headers(&host, None);
             let expected = match case {
                 "put-route" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>KeyTooLongError</Code><Message>Your key is too long</Message><Size>1025</Size><MaxSizeAllowed>1024</MaxSizeAllowed><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
-                "put-header" | "get-header" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidRequest</Code><Message>invalid UTF-8 in header value for x-bad</Message><Resource></Resource><RequestId>{request_id}</RequestId></Error>"),
                 "get-body" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MaxMessageLengthExceeded</Code><Message>Your request was too big.</Message><MaxMessageLengthBytes>2621440</MaxMessageLengthBytes><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
                 "dispatcher-route" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MethodNotAllowed</Code><Message>method not allowed</Message><Resource>/contract-bucket/key</Resource><RequestId>{request_id}</RequestId></Error>"),
                 "put-uri" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidURI</Code><Message>Couldn't parse the specified URI.</Message><Resource>/contract-bucket/bad%80key</Resource><RequestId>{request_id}</RequestId></Error>"),

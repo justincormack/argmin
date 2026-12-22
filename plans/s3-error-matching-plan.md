@@ -203,6 +203,21 @@ regressions, including competing failures and cleanup where applicable.
      stage. Socket tests pin all four documents, request IDs and diagnostic
      identities. POST Object's pre-authentication wait and other legacy
      operations retain their existing source-error paths.
+   - [x] HTTP request construction after Hyper intake is infallible. Hyper
+     rejects malformed Content-Length framing before dispatch; there is no
+     request-parsing error identity to grant. Intake retains raw header octets
+     and builds a textual view only for requests containing non-UTF-8 values.
+     Unrelated obs-text cannot preempt authentication or publication, while
+     SigV4 canonicalization uses the original signed octets and operation
+     validators can inspect original bytes. Socket regressions cover signed
+     and anonymous GET and PUT with raw obs-text and malformed framing. Targeted
+     AWS comparisons also pin authentication of signed raw header octets.
+     System content headers retain their original octets through storage and
+     GET/HEAD conversion. User metadata interpretation, metadata limits,
+     request-section limits and ACL XML use the original bytes. Targeted AWS
+     comparisons cover readback, the raw-byte size boundaries and ACL errors.
+     Hyper's pre-dispatch 400 carries a generated request ID at the transport
+     boundary without inventing a request-parsing contract identity.
    - [x] The aws-chunked decoder owns malformed framing and completed decoded
      length evidence for streaming PUT. Its scoped result renders AWS's
      count-free `IncompleteBody` document while retaining the specific internal
@@ -288,6 +303,19 @@ regressions, including competing failures and cleanup where applicable.
      successful responses and rejected bodies. Targeted AWS tests pin actual
      CORS headers and exact error codes for UploadPart with a missing upload
      or bucket.
+     Actual-response CORS reflection now carries the original Origin octets
+     through HTTP conversion. Targeted local and AWS PUT/GET regressions pin
+     successful publication, raw reflected bytes, and ordinary readback when
+     the Origin contains non-UTF-8 octets.
+     Preflight uses the same byte-preserving reflection. Targeted local and
+     AWS OPTIONS regressions cover raw and UTF-8 non-ASCII Origin values and
+     reject invalid requested header names with the AWS BadRequest document.
+     Requested header names use S3's observed ASCII graphic grammar (except
+     colon), which accepts punctuation rejected by HTTP token parsers. The
+     rejection quotes only the untrimmed offending list entry. Successful
+     echoes lowercase and trim entries, join them with comma-space, and discard
+     only raw empty trailing entries. Retained empty or whitespace-only entries
+     require an allowed-header pattern match like every other entry.
    - [ ] Migrate other operation families to request-owned bucket snapshots.
      Their actual-response CORS worker still reopens the bucket after dispatch.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection

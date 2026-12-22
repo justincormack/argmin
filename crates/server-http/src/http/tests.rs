@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn legacy_metadata_without_checksums_ignores_invalid_checksum_type() {
         let (metadata, system_metadata) =
-            parse_request_metadata_without_checksum_headers([("x-amz-checksum-type", "BOGUS")]).unwrap();
+            parse_request_metadata_without_checksum_headers([("x-amz-checksum-type", b"BOGUS".as_slice())]).unwrap();
 
         assert_eq!(metadata, MetadataBlob::new());
         assert_eq!(system_metadata, SystemMetadata::EMPTY);
@@ -722,8 +722,8 @@ mod tests {
     #[test]
     fn legacy_metadata_without_checksums_excludes_unverified_values() {
         let (metadata, system_metadata) = parse_request_metadata_without_checksum_headers([
-            ("x-amz-checksum-type", "COMPOSITE"),
-            ("x-amz-checksum-crc32", "AAAAAA=="),
+            ("x-amz-checksum-type", b"COMPOSITE".as_slice()),
+            ("x-amz-checksum-crc32", b"AAAAAA==".as_slice()),
         ])
         .unwrap();
 
@@ -1180,7 +1180,8 @@ mod tests {
             body: Vec::new(),
             stream: None,
             error_diagnostic: None,
-            include_wire_ids: true,
+            wire_headers: Vec::new(),
+                include_wire_ids: true,
         };
         resp.headers.push((
             "Content-Type".to_string(),
@@ -1232,6 +1233,7 @@ mod tests {
                 body: b"ok".to_vec(),
                 stream: None,
                 error_diagnostic: None,
+                wire_headers: Vec::new(),
                 include_wire_ids: true,
             },
             Some(admission),
@@ -1263,7 +1265,8 @@ mod tests {
             body: Vec::new(),
             stream: None,
             error_diagnostic: None,
-            include_wire_ids: true,
+            wire_headers: Vec::new(),
+                include_wire_ids: true,
         };
         resp.headers.push((
             "Content-Type".to_string(),
@@ -1352,7 +1355,8 @@ mod tests {
             body: b"<Error><Code>InternalError</Code></Error>".to_vec(),
             stream: None,
             error_diagnostic: None,
-            include_wire_ids: true,
+            wire_headers: Vec::new(),
+                include_wire_ids: true,
         };
 
         let result = {
@@ -1395,7 +1399,8 @@ mod tests {
             body: b"hello".to_vec(),
             stream: None,
             error_diagnostic: None,
-            include_wire_ids: true,
+            wire_headers: Vec::new(),
+                include_wire_ids: true,
         };
 
         let hyper_resp = raw_response_to_hyper(
@@ -1457,7 +1462,8 @@ mod tests {
             body: Vec::new(),
             stream: None,
             error_diagnostic: None,
-            include_wire_ids: true,
+            wire_headers: Vec::new(),
+                include_wire_ids: true,
         };
 
         let hyper_resp = raw_response_to_hyper(

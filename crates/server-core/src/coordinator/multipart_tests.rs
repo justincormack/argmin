@@ -10308,3 +10308,107 @@ fn multipart_completion_checks_user_metadata_version_before_publication() {
         }
     }
 }
+
+#[test]
+fn multipart_completion_rejects_noncanonical_v2_system_metadata_before_publication() {
+    let tmp = test_util::tempdir();
+    let coord = setup_coordinator(tmp.path());
+    coord
+        .create_bucket_for_owner("default-owner", "bucket", false)
+        .unwrap();
+    let bucket = trusted_bucket_name("bucket");
+    let key = trusted_object_key("key");
+    let upload_id = {
+        let admission = coord.admit_storage_route_for_request().unwrap();
+        let route = admission
+            .active_multipart_object_route(&bucket, &key)
+            .unwrap();
+        let input = storage::CreateMultipartUploadInput {
+            tags: None,
+            metadata_blob: storage::SerializedMetadataBlob::new(
+                crate::metadata_blob::MetadataBlob::new()
+                    .serialize()
+                    .unwrap(),
+            ),
+            // V2 Content-Type contains U+20AC, outside the Latin-1 octet view.
+            system_metadata_blob: storage::SerializedSystemMetadataBlob::from(vec![
+                2, 1, 0, 3, 0, 0xe2, 0x82, 0xac,
+            ]),
+            initiator: storage::OwnerIdentity::from_principal("default-owner"),
+            owner: storage::OwnerIdentity::from_principal("default-owner"),
+            acl_grants: AclGrants::default(),
+            public_read: false,
+            object_lock: ObjectLockState::default(),
+            checksum: None,
+            encryption: coord
+                .prepare_managed_write_context()
+                .unwrap()
+                .encryption()
+                .clone(),
+        };
+        route
+            .create_multipart_upload_with_ordered_id(
+                storage::BucketSnapshotRequest::default(),
+                |_, _| Ok::<_, ()>(((), input.clone())),
+            )
+            .unwrap()
+            .unwrap()
+            .upload_id
+    };
+    let upload = || {
+        multipart_object_request_with_expected_owner(
+            "bucket",
+            "key",
+            &upload_id,
+            test_requester(),
+            None,
+        )
+    };
+    let part = test_helpers::upload_part(
+        &coord,
+        &UploadPartRequest {
+            upload: upload(),
+            part_number: 1,
+            data: b"payload",
+            claimed_checksum: None,
+            sse_customer: None,
+        },
+    )
+    .unwrap();
+    let result = coord.complete_multipart_upload(&CompleteMultipartUploadRequest {
+        upload: upload(),
+        parts: &[CompletePart {
+            part_number: 1,
+            etag: part.etag,
+            checksum: None,
+        }],
+        claimed_checksum: None,
+        expected_object_size: None,
+        cond: &WriteCondition::default(),
+        sse_customer: None,
+    });
+    assert!(matches!(
+        result,
+        Err(ServerError::MetadataBlobError { reason })
+            if reason == "non-Latin-1 system metadata content-type"
+    ));
+    let read = coord.get_object(&GetObjectRequest {
+        object: object_version_request_with_expected_owner(
+            "bucket",
+            "key",
+            None,
+            test_requester(),
+            None,
+        ),
+        cond: &ReadCondition::default(),
+        sse_customer: None,
+    });
+    assert!(matches!(read, Err(ServerError::ObjectNotFound { .. })));
+    assert!(storage::test_support::multipart_upload_exists(
+        &coord.storage_node(),
+        &bucket,
+        &key,
+        &upload_id
+    )
+    .unwrap());
+}

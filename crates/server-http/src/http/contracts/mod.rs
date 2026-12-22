@@ -125,7 +125,6 @@ enum Stage {
     Authentication,
     Admission,
     Routing,
-    RequestParsing,
     Validation,
     Execution,
     RequestBody,
@@ -280,7 +279,6 @@ impl Contract {
                         | E::MethodNotAllowed
                         | E::PutMultipartUploadMethodNotAllowed
                 ),
-                Stage::RequestParsing => matches!(error, E::InvalidRequest { .. }),
                 Stage::RequestBody => false,
                 _ => false,
             };
@@ -592,13 +590,6 @@ pub(super) fn routing_rejected(
     context: &ResponseTraceMeta,
 ) -> DispatchedResponse {
     protocol_rejected(error, resource, admission, Stage::Routing, context)
-}
-pub(super) fn parsing_rejected(
-    error: ServerError,
-    admission: Option<super::HttpRequestAdmission>,
-    context: &ResponseTraceMeta,
-) -> DispatchedResponse {
-    protocol_rejected(error, "", admission, Stage::RequestParsing, context)
 }
 pub(super) fn body_collection_rejected(
     failure: super::serve::BodyCollectionFailure,

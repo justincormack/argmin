@@ -127,6 +127,7 @@ fn success_action_redirect_location(
 pub struct S3Response {
     pub status_code: u16,
     pub headers: Vec<(String, String)>,
+    pub(crate) wire_headers: Vec<(String, Vec<u8>)>,
     pub body: Vec<u8>,
     pub stream: Option<ReadHandle>,
     pub(crate) error_diagnostic: Option<ErrorDiagnostic>,
@@ -2166,6 +2167,7 @@ impl S3Response {
         Self {
             status_code,
             headers: Vec::new(),
+            wire_headers: Vec::new(),
             body: Vec::new(),
             stream: None,
             error_diagnostic: None,
@@ -2189,6 +2191,20 @@ impl S3Response {
 
     fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    fn wire_header(mut self, name: &str, value: &str) -> Self {
+        if value.is_ascii() {
+            return self.header(name, value);
+        }
+        let bytes = value
+            .chars()
+            .map(|character| {
+                u8::try_from(character).expect("system metadata content field is Latin-1")
+            })
+            .collect();
+        self.wire_headers.push((name.to_string(), bytes));
         self
     }
 
@@ -2276,27 +2292,27 @@ impl S3Response {
 
     fn apply_system_metadata_headers(mut self, metadata: &SystemMetadata) -> Self {
         if let Some(content_type) = metadata.content_type() {
-            self = self.header("Content-Type", content_type.as_str());
+            self = self.wire_header("Content-Type", content_type.as_str());
         } else {
             self = self.header("Content-Type", "binary/octet-stream");
         }
         if let Some(content_encoding) = metadata.content_encoding() {
-            self = self.header("Content-Encoding", content_encoding.as_str());
+            self = self.wire_header("Content-Encoding", content_encoding.as_str());
         }
         if let Some(cache_control) = metadata.cache_control() {
-            self = self.header("Cache-Control", cache_control.as_str());
+            self = self.wire_header("Cache-Control", cache_control.as_str());
         }
         if let Some(content_disposition) = metadata.content_disposition() {
-            self = self.header("Content-Disposition", content_disposition.as_str());
+            self = self.wire_header("Content-Disposition", content_disposition.as_str());
         }
         if let Some(content_language) = metadata.content_language() {
-            self = self.header("Content-Language", content_language.as_str());
+            self = self.wire_header("Content-Language", content_language.as_str());
         }
         if let Some(expires) = metadata.expires() {
-            self = self.header("Expires", expires.as_str());
+            self = self.wire_header("Expires", expires.as_str());
         }
         if let Some(redirect) = metadata.website_redirect_location() {
-            self = self.header("x-amz-website-redirect-location", redirect.as_str());
+            self = self.wire_header("x-amz-website-redirect-location", redirect.as_str());
         }
         self
     }
@@ -3523,6 +3539,21 @@ impl S3Response {
     #[must_use]
     pub fn cors_preflight() -> Self {
         Self::new(200)
+    }
+
+    #[must_use]
+    pub fn cors_invalid_requested_headers(value: &str, wire_ids: &WireResponseIds) -> Self {
+        let reason =
+            format!("Access-Control-Request-Headers \"{value}\" contains invalid character.");
+        let body = xml::error_xml_with_host_id(
+            "BadRequest",
+            &reason,
+            wire_ids.request_id(),
+            wire_ids.host_id(),
+        );
+        Self::new(400)
+            .chunked_xml_body(body)
+            .with_error_diagnostic(&ServerError::BadRequest { reason })
     }
 
     fn cors_preflight_error(message: &str, method: &str, wire_ids: &WireResponseIds) -> Self {

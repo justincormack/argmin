@@ -15,6 +15,39 @@ fn signal() -> (Arc<CommitSignal>, mpsc::Receiver<()>) {
     (CommitSignal::new(contract, tx), rx)
 }
 
+#[tokio::test]
+async fn hyper_intake_id_is_added_across_split_writes_and_after_keepalive() {
+    let (writer, mut reader) = tokio::io::duplex(1024);
+    let registry = Arc::new(CommitRegistry::default());
+    let mut io = HyperIntakeIdIo::new(
+        TrackedIo::new(writer, Arc::clone(&registry)),
+        Arc::clone(&registry),
+    );
+
+    registry.begin_request(false);
+    io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    io.flush().await.unwrap();
+    assert!(!registry.has_service_response());
+
+    io.write_all(b"HTTP/1.1 4").await.unwrap();
+    io.write_all(b"00 Bad Request\r\ncontent-length: 0\r\n")
+        .await
+        .unwrap();
+    io.write_all(b"\r\n").await.unwrap();
+    io.shutdown().await.unwrap();
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).await.unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n"), "{text}");
+    let id = text
+        .lines()
+        .find_map(|line| line.strip_prefix("x-amz-request-id: "))
+        .unwrap();
+    assert_eq!(id.trim_end_matches('\r').len(), 16, "{text}");
+}
+
 #[test]
 fn informational_response_survives_every_split_across_registration() {
     const INFO: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";

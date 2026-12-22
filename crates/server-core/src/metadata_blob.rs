@@ -25,11 +25,15 @@ mod encoded_word;
 
 /// S3 first maps each HTTP octet to its Latin-1 code point. The limit
 /// applies to the UTF-8 size of that text before RFC 2047 decoding.
-fn metadata_text(value: &str) -> impl Iterator<Item = char> + '_ {
-    value.bytes().map(char::from)
+fn metadata_text(value: &[u8]) -> impl Iterator<Item = char> + '_ {
+    value.iter().copied().map(char::from)
 }
 
 pub fn user_metadata_value_size(value: &str) -> usize {
+    user_metadata_value_size_bytes(value.as_bytes())
+}
+
+pub fn user_metadata_value_size_bytes(value: &[u8]) -> usize {
     metadata_text(value).map(char::len_utf8).sum()
 }
 
@@ -117,8 +121,8 @@ pub struct MetadataBlob {
 /// Check if a string contains bytes invalid in HTTP headers:
 /// ASCII control characters (0x00-0x1F) and DEL (0x7F). Non-ASCII
 /// printable bytes (>= 0x80) are allowed (AWS accepts unicode metadata).
-fn has_invalid_header_bytes(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+fn has_invalid_header_bytes(s: &[u8]) -> bool {
+    s.iter().any(|b| *b < 0x20 || *b == 0x7f)
 }
 
 fn is_header_name_token_byte(byte: u8) -> bool {
@@ -181,6 +185,17 @@ impl MetadataBlob {
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
+        Self::from_wire_header_iter(
+            headers
+                .into_iter()
+                .map(|(name, value)| (name, value.as_bytes())),
+        )
+    }
+
+    pub fn from_wire_header_iter<'a, I>(headers: I) -> Result<Self, UserMetadataError>
+    where
+        I: IntoIterator<Item = (&'a str, &'a [u8])>,
+    {
         let mut entries = Vec::<MetadataEntry>::new();
         let mut positions = HashMap::<String, usize>::new();
         for (name, value) in headers {
@@ -198,7 +213,7 @@ impl MetadataBlob {
                 |error| match error {
                     encoded_word::Error::Unsupported => UserMetadataError::InvalidEncoding {
                         name: lower.clone(),
-                        value: RejectedWord(value.to_owned()),
+                        value: RejectedWord(metadata_text(value).collect()),
                     },
                     encoded_word::Error::EmptyDecodedWord => UserMetadataError::EmptyDecodedWord,
                 },
@@ -666,6 +681,16 @@ mod tests {
         let data = blob.serialize().unwrap();
         let decoded = MetadataBlob::deserialize(&data).unwrap();
         assert_eq!(decoded.entries[0].value.len(), u16::MAX as usize);
+    }
+
+    #[test]
+    fn raw_metadata_octets_are_interpreted_and_measured_once() {
+        assert_eq!(user_metadata_value_size_bytes(&vec![0xff; 512]), 1024);
+        let metadata =
+            MetadataBlob::from_wire_header_iter([("x-amz-meta-raw", b"\xff".as_slice())]).unwrap();
+        let entry = metadata.iter().next().unwrap();
+        assert_eq!(entry.response_value(MetadataRead::Get), "=?UTF-8?B?w78=?=");
+        assert_eq!(entry.response_value(MetadataRead::Head), "=?UTF-8?B?w78=?=");
     }
 
     #[test]

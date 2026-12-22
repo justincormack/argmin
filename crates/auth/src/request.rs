@@ -5,9 +5,11 @@
 use std::borrow::Cow;
 
 use crate::canonical::{
-    amz_date_matches_date_stamp, canonical_headers, canonical_query_string, canonical_request,
-    parse_amz_date, sha256_hex, string_to_sign,
+    amz_date_matches_date_stamp, canonical_headers_bytes, canonical_query_string,
+    canonical_request_bytes, parse_amz_date, sha256_hex, string_to_sign,
 };
+#[cfg(test)]
+use crate::canonical::{canonical_headers, canonical_request};
 use crate::credential::parse_credential_scope_ref;
 use crate::encoding::{hex_encode_lower, percent_decode_lossy};
 use crate::error::AuthError;
@@ -252,6 +254,14 @@ pub trait HeaderSource {
     fn visit<'a, F>(&'a self, f: F)
     where
         F: FnMut(&'a str, &'a str);
+
+    fn visit_raw<'a, F>(&'a self, f: F)
+    where
+        F: FnMut(&'a str, &'a [u8]),
+    {
+        let mut f = f;
+        self.visit(|name, value| f(name, value.as_bytes()));
+    }
 }
 
 impl<'h> HeaderSource for [(&'h str, &'h str)] {
@@ -804,19 +814,19 @@ fn authenticate_presigned<H: HeaderSource + ?Sized>(
         now_epoch_secs,
     )?;
 
-    let signed_header_pairs = collect_signed_headers(&signed_headers, headers);
+    let signed_header_pairs = collect_signed_header_bytes(&signed_headers, headers);
     let signed_header_pair_refs = signed_header_pairs
         .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
         .collect::<Vec<_>>();
-    let canonical_hdrs = canonical_headers(&signed_header_pair_refs);
+    let canonical_hdrs = canonical_headers_bytes(&signed_header_pair_refs);
     let signed_headers_joined = signed_headers.join(";");
     let canonical_qs = canonical_query_string(&query_without_signature(query_string));
     // S3 and S3 Control permit their AWS-pinned presigned UNSIGNED-PAYLOAD
     // modes. STS binds the canonical request to the received body, whether or
     // not x-amz-content-sha256 was supplied.
     let body_hash = expected_service.presigned_payload_hash(headers, body);
-    let canonical_req = canonical_request(
+    let canonical_req = canonical_request_bytes(
         method,
         path,
         &canonical_qs,
@@ -824,7 +834,8 @@ fn authenticate_presigned<H: HeaderSource + ?Sized>(
         &signed_headers_joined,
         body_hash.as_ref(),
     );
-    let canonical_hash = sha256_hex(canonical_req.as_bytes());
+    let canonical_hash = sha256_hex(&canonical_req);
+    let canonical_req = String::from_utf8_lossy(&canonical_req).into_owned();
     let scope = format!(
         "{}/{}/{}/aws4_request",
         credential.date, credential.region, credential.service
@@ -937,6 +948,7 @@ where
     unsigned_required_headers(signed_headers, headers)
 }
 
+#[cfg(test)]
 fn collect_signed_headers<H, S>(signed_headers: &[S], headers: &H) -> Vec<(String, String)>
 where
     H: HeaderSource + ?Sized,
@@ -954,6 +966,28 @@ where
         });
         if !found {
             out.push((signed_name.to_owned(), String::new()));
+        }
+    }
+    out
+}
+
+fn collect_signed_header_bytes<H, S>(signed_headers: &[S], headers: &H) -> Vec<(String, Vec<u8>)>
+where
+    H: HeaderSource + ?Sized,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for signed_name in signed_headers {
+        let signed_name = signed_name.as_ref();
+        let mut found = false;
+        headers.visit_raw(|name, value| {
+            if name == signed_name {
+                out.push((name.to_string(), value.to_vec()));
+                found = true;
+            }
+        });
+        if !found {
+            out.push((signed_name.to_owned(), Vec::new()));
         }
     }
     out

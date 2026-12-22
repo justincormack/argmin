@@ -57,7 +57,7 @@ pub struct RequestBuilder {
     agent: Agent,
     method: Method,
     uri: String,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
     auto_content_length: bool,
     allow_response_body_error: bool,
 }
@@ -143,7 +143,7 @@ impl Agent {
         &self,
         method: Method,
         uri: String,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String, Vec<u8>)>,
         body: Vec<u8>,
         options: RequestOptions,
     ) -> Result<Response, Error> {
@@ -162,8 +162,16 @@ impl Agent {
 
 impl RequestBuilder {
     pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        self.headers.push((
+            name.as_ref().to_string(),
+            value.as_ref().as_bytes().to_vec(),
+        ));
+        self
+    }
+
+    pub fn header_bytes(mut self, name: impl AsRef<str>, value: impl AsRef<[u8]>) -> Self {
         self.headers
-            .push((name.as_ref().to_string(), value.as_ref().to_string()));
+            .push((name.as_ref().to_string(), value.as_ref().to_vec()));
         self
     }
 
@@ -684,7 +692,7 @@ async fn execute_request(
     timeout: Duration,
     method: Method,
     uri: String,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     options: RequestOptions,
 ) -> Result<Response, Error> {
@@ -713,7 +721,7 @@ async fn execute_request(
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|err| Error::new(format!("invalid header name: {err}")))?;
             // Preserve the signed octets, including non-ASCII field values.
-            let value = HeaderValue::from_bytes(value.as_bytes())
+            let value = HeaderValue::from_bytes(&value)
                 .map_err(|err| Error::new(format!("invalid header value: {err}")))?;
             request.headers_mut().append(name, value);
         }

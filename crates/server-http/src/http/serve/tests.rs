@@ -486,7 +486,6 @@ Connection: close\r\n\r\n",
 
     fn make_s3req(method: &str, uri: &str, headers: &[(&str, &str)]) -> S3Request {
         S3Request::from_hyper_headers(make_parts(method, uri, headers), TransportSecurity::Tls, 0)
-            .unwrap()
     }
 
     fn setup_frontend(dir: &std::path::Path) -> Arc<HttpFrontend> {

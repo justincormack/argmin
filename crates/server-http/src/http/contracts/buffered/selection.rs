@@ -74,10 +74,14 @@ impl GetChecksumMode {
         };
         // Duplicates precede value validation. A comma in a single field
         // is part of its value and does not make it a repeated field.
-        if let Some(second) = values.next() {
-            return Err(ChecksumModeError::Duplicate(
-                request::latin1_header_text(second).into_owned(),
-            ));
+        if values.next().is_some() {
+            let raw = req
+                .raw_header_values("x-amz-checksum-mode")
+                .nth(1)
+                .unwrap_or_default();
+            return Err(ChecksumModeError::Duplicate(request::latin1_header_text(
+                raw,
+            )));
         }
         if first.eq_ignore_ascii_case("ENABLED") {
             Ok(Self::Enabled)

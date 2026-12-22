@@ -75,9 +75,6 @@ pub fn match_rule<'a>(
     // Every requested header must match at least one allowed header pattern
     for rh in request_headers {
         let rh_lower = rh.trim().to_ascii_lowercase();
-        if rh_lower.is_empty() {
-            continue;
-        }
         let matched = rule
             .allowed_headers
             .iter()
@@ -117,24 +114,58 @@ pub fn find_matching_rule<'a>(
     None
 }
 
+/// The validated preflight list and its AWS-normalized response spelling.
+#[derive(Debug, Default)]
+pub(crate) struct PreflightRequestedHeaders(Vec<String>);
+
+impl PreflightRequestedHeaders {
+    /// A failed entry is returned untrimmed for the error XML.
+    pub(crate) fn parse(raw: &[u8]) -> Result<Self, &[u8]> {
+        let mut entries: Vec<&[u8]> = raw.split(|byte| *byte == b',').collect();
+        while entries.last().is_some_and(|entry| entry.is_empty()) {
+            entries.pop();
+        }
+        let mut names = Vec::new();
+        for entry in entries {
+            let name = entry.trim_ascii();
+            if name
+                .iter()
+                .any(|byte| !byte.is_ascii_graphic() || *byte == b':')
+            {
+                return Err(entry);
+            }
+            names.push(
+                String::from_utf8(name.to_ascii_lowercase())
+                    .expect("validated preflight header names are ASCII"),
+            );
+        }
+        Ok(Self(names))
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    fn echo(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| self.0.join(", "))
+    }
+}
+
 /// Build CORS response headers for a preflight (OPTIONS) request.
 ///
 /// `matched_origin` is the origin pattern from the rule that matched the request.
 #[must_use]
-pub fn preflight_response_headers(
+pub(crate) fn preflight_response_headers(
     rule: &CorsRule,
-    origin: &str,
+    origin: &crate::http::request::CorsOrigin,
     matched_origin: &str,
-    request_headers: Option<&str>,
-) -> Vec<(String, String)> {
+    request_headers: &PreflightRequestedHeaders,
+) -> ActualCorsHeaders {
     let mut headers = Vec::new();
+    let mut wire_headers = Vec::new();
 
     // Access-Control-Allow-Origin
-    if matched_origin == "*" {
-        headers.push(("Access-Control-Allow-Origin".into(), "*".into()));
-    } else {
-        headers.push(("Access-Control-Allow-Origin".into(), origin.to_string()));
-    }
+    reflect_origin(&mut headers, &mut wire_headers, origin, matched_origin);
 
     // Access-Control-Allow-Methods
     headers.push((
@@ -143,10 +174,8 @@ pub fn preflight_response_headers(
     ));
 
     // Access-Control-Allow-Headers (echo back the requested headers if they all matched)
-    if let Some(rh) = request_headers {
-        if !rh.is_empty() {
-            headers.push(("Access-Control-Allow-Headers".into(), rh.to_string()));
-        }
+    if let Some(echo) = request_headers.echo() {
+        headers.push(("Access-Control-Allow-Headers".into(), echo));
     }
 
     // Access-Control-Max-Age
@@ -165,17 +194,51 @@ pub fn preflight_response_headers(
         "Origin, Access-Control-Request-Headers, Access-Control-Request-Method".into(),
     ));
 
-    headers
+    ActualCorsHeaders {
+        text: headers,
+        wire: wire_headers,
+    }
 }
 
 /// Headers produced by an admitted actual-request CORS lookup.
+type TextCorsHeaders = Vec<(String, String)>;
+type WireCorsHeaders = Vec<(String, Vec<u8>)>;
+
 #[derive(Default)]
-pub struct ActualCorsHeaders(Vec<(String, String)>);
+pub struct ActualCorsHeaders {
+    text: TextCorsHeaders,
+    wire: WireCorsHeaders,
+}
 
 impl ActualCorsHeaders {
     #[must_use]
+    pub fn into_parts(self) -> (TextCorsHeaders, WireCorsHeaders) {
+        (self.text, self.wire)
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub fn into_headers(self) -> Vec<(String, String)> {
-        self.0
+        assert!(self.wire.is_empty(), "test expects textual CORS headers");
+        self.text
+    }
+}
+
+fn reflect_origin(
+    headers: &mut TextCorsHeaders,
+    wire_headers: &mut WireCorsHeaders,
+    origin: &crate::http::request::CorsOrigin,
+    matched_origin: &str,
+) {
+    if matched_origin == "*" {
+        headers.push(("Access-Control-Allow-Origin".into(), "*".into()));
+    } else if origin.wire().is_ascii() {
+        headers.push((
+            "Access-Control-Allow-Origin".into(),
+            origin.text().to_string(),
+        ));
+    } else {
+        wire_headers.push(("Access-Control-Allow-Origin".into(), origin.wire().to_vec()));
     }
 }
 
@@ -183,19 +246,16 @@ impl ActualCorsHeaders {
 ///
 /// `matched_origin` is the origin pattern from the rule that matched the request.
 #[must_use]
-pub fn actual_response_headers(
+pub(crate) fn actual_response_headers(
     rule: &CorsRule,
-    origin: &str,
+    origin: &crate::http::request::CorsOrigin,
     matched_origin: &str,
 ) -> ActualCorsHeaders {
     let mut headers = Vec::new();
+    let mut wire_headers = Vec::new();
 
     // Access-Control-Allow-Origin
-    if matched_origin == "*" {
-        headers.push(("Access-Control-Allow-Origin".into(), "*".into()));
-    } else {
-        headers.push(("Access-Control-Allow-Origin".into(), origin.to_string()));
-    }
+    reflect_origin(&mut headers, &mut wire_headers, origin, matched_origin);
 
     // Access-Control-Allow-Methods
     headers.push((
@@ -222,12 +282,21 @@ pub fn actual_response_headers(
         "Origin, Access-Control-Request-Headers, Access-Control-Request-Method".into(),
     ));
 
-    ActualCorsHeaders(headers)
+    ActualCorsHeaders {
+        text: headers,
+        wire: wire_headers,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_origin(value: &[u8]) -> crate::http::request::CorsOrigin {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("origin", http::HeaderValue::from_bytes(value).unwrap());
+        crate::http::request::CorsOrigin::from_headers(&headers).unwrap()
+    }
 
     // ── wildcard_match ──────────────────────────────────────────────
 
@@ -327,6 +396,21 @@ mod tests {
     }
 
     #[test]
+    fn match_rule_requires_explicit_permission_for_empty_list_entry() {
+        let rule = CorsRule {
+            allowed_origins: vec!["http://example.com".into()],
+            allowed_methods: vec!["GET".into()],
+            allowed_headers: vec!["x-a".into(), "x-b".into()],
+            expose_headers: vec![],
+            max_age_seconds: None,
+        };
+        assert!(match_rule(&rule, "http://example.com", "GET", &["x-a", "x-b"]).is_some());
+        assert!(match_rule(&rule, "http://example.com", "GET", &["", "x-a"]).is_none());
+        assert!(match_rule(&rule, "http://example.com", "GET", &["x-a", "", "x-b"]).is_none());
+        assert!(match_rule(&rule, "http://example.com", "GET", &["x-a", ""]).is_none());
+    }
+
+    #[test]
     fn match_rule_wildcard_headers() {
         let rule = CorsRule {
             allowed_origins: vec!["*".into()],
@@ -407,10 +491,43 @@ mod tests {
     // ── preflight_response_headers ──────────────────────────────────
 
     #[test]
+    fn preflight_header_parser_keeps_offending_entry_and_normalizes_echo() {
+        assert_eq!(
+            PreflightRequestedHeaders::parse(b"x/a,X-@x,,").unwrap().0,
+            ["x/a", "x-@x"]
+        );
+        assert_eq!(
+            PreflightRequestedHeaders::parse(b"x-a,,Y-b").unwrap().0,
+            ["x-a", "", "y-b"]
+        );
+        assert_eq!(
+            PreflightRequestedHeaders::parse(b"x-a,,").unwrap().0,
+            ["x-a"]
+        );
+        assert_eq!(
+            PreflightRequestedHeaders::parse(b"x-a, ,").unwrap().0,
+            ["x-a", ""]
+        );
+        assert_eq!(
+            PreflightRequestedHeaders::parse(b"x-a, x-\xff").unwrap_err(),
+            b" x-\xff"
+        );
+        assert_eq!(
+            PreflightRequestedHeaders::parse(b"x:a").unwrap_err(),
+            b"x:a"
+        );
+    }
+
+    #[test]
     fn preflight_headers_basic() {
         let rule = test_rule();
-        let headers =
-            preflight_response_headers(&rule, "http://example.com", "http://example.com", None);
+        let headers = preflight_response_headers(
+            &rule,
+            &test_origin(b"http://example.com"),
+            "http://example.com",
+            &PreflightRequestedHeaders::default(),
+        )
+        .into_headers();
         let h: std::collections::HashMap<&str, &str> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -434,7 +551,13 @@ mod tests {
             expose_headers: vec![],
             max_age_seconds: None,
         };
-        let headers = preflight_response_headers(&rule, "http://any.com", "*", None);
+        let headers = preflight_response_headers(
+            &rule,
+            &test_origin(b"http://any.com"),
+            "*",
+            &PreflightRequestedHeaders::default(),
+        )
+        .into_headers();
         let h: std::collections::HashMap<&str, &str> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -448,10 +571,11 @@ mod tests {
         let rule = test_rule();
         let headers = preflight_response_headers(
             &rule,
+            &test_origin(b"http://example.com"),
             "http://example.com",
-            "http://example.com",
-            Some("x-custom-header"),
-        );
+            &PreflightRequestedHeaders::parse(b"x-custom-header").unwrap(),
+        )
+        .into_headers();
         let h: std::collections::HashMap<&str, &str> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -467,8 +591,12 @@ mod tests {
     #[test]
     fn actual_headers_basic() {
         let rule = test_rule();
-        let headers = actual_response_headers(&rule, "http://example.com", "http://example.com")
-            .into_headers();
+        let headers = actual_response_headers(
+            &rule,
+            &test_origin(b"http://example.com"),
+            "http://example.com",
+        )
+        .into_headers();
         let h: std::collections::HashMap<&str, &str> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -495,12 +623,34 @@ mod tests {
             expose_headers: vec![],
             max_age_seconds: None,
         };
-        let headers = actual_response_headers(&rule, "http://example.com", "http://example.com")
-            .into_headers();
+        let headers = actual_response_headers(
+            &rule,
+            &test_origin(b"http://example.com"),
+            "http://example.com",
+        )
+        .into_headers();
         let h: std::collections::HashMap<&str, &str> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         assert!(!h.contains_key("Access-Control-Expose-Headers"));
+    }
+
+    #[test]
+    fn actual_headers_reflect_original_non_utf8_origin() {
+        let rule = test_rule();
+        let origin = test_origin(b"https://\xff.example.org");
+        let (text, wire) =
+            actual_response_headers(&rule, &origin, "https://*.example.org").into_parts();
+        assert!(!text
+            .iter()
+            .any(|(name, _)| name == "Access-Control-Allow-Origin"));
+        assert_eq!(
+            wire,
+            [(
+                "Access-Control-Allow-Origin".to_string(),
+                b"https://\xff.example.org".to_vec()
+            )]
+        );
     }
 }

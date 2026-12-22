@@ -80,8 +80,7 @@ async fn actual_dispatch_worker_join_source_survives_body_drop_until_flush_or_ca
                                     None,
                                     0,
                                 )
-                                .parse(bytes, admission.clone())
-                                .unwrap();
+                                .parse(bytes, admission.clone());
                                 let receipt = request.track_dispatch();
                                 let response = tokio::task::spawn_blocking(move || {
                                     frontend.handle_service_request(request)

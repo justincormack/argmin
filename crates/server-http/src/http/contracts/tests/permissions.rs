@@ -232,7 +232,6 @@ fn validation_permissions_are_operation_and_producer_stage_specific() {
         Authentication,
         Admission,
         Routing,
-        RequestParsing,
         Validation,
         Execution,
         RequestBody,
@@ -331,16 +330,8 @@ fn protocol_intake_authority_is_stage_bounded_and_never_operation_authority() {
             max_size_allowed: 1024
         }
     ));
-    assert!(!protocol.permits(
-        Stage::RequestParsing,
-        &E::KeyTooLongError {
-            size: 1025,
-            max_size_allowed: 1024
-        }
-    ));
     for stage in [
         Stage::Routing,
-        Stage::RequestParsing,
         Stage::RequestBody,
         Stage::Execution,
         Stage::OutgoingPreflight,

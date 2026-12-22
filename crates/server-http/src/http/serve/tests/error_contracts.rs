@@ -377,8 +377,7 @@ async fn scoped_buffered_credential_region_keeps_authentication_owner_and_source
             bytes::Bytes::copy_from_slice(payload),
             TransportSecurity::Tls,
             0,
-        )
-        .unwrap();
+        );
         let response = frontend.handle_s3_request(request);
         let observation = response
             .owner()

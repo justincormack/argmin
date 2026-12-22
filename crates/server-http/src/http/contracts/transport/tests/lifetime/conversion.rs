@@ -45,7 +45,7 @@ async fn conversion_owners_survive_transport(cancel: bool, trace_path: &std::pat
                     b"private successful object bytes",
                 );
                 let mut raw = format!("GET {} HTTP/1.1\r\n", signed.uri);
-                for (name, value) in &signed.headers {
+                for (name, value) in signed.raw_headers() {
                     raw.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
                 }
                 raw.push_str("Connection: close\r\n\r\n");
@@ -106,7 +106,7 @@ async fn conversion_owners_survive_transport(cancel: bool, trace_path: &std::pat
                         );
                         let trace = intake.context().context.clone();
                         intake_tx.send(trace.clone()).unwrap();
-                        let request = intake.parse(bytes, admission.clone()).unwrap();
+                        let request = intake.parse(bytes, admission.clone());
                         let mut response = frontend.handle_service_request(request);
                         assert_eq!(response.status_code(), if prior_error { 404 } else { 200 });
                         if !matches!(fault, Fault::Unprimed) {
@@ -323,7 +323,7 @@ async fn dispatch_and_close_preserve_each_intake_identity_and_missing_bucket_doc
         );
         let trace = intake.context().context.clone();
         let admission = HttpRequestAdmission::new(slots.clone().acquire_owned().await.unwrap());
-        let request = intake.parse(bytes::Bytes::new(), admission).unwrap();
+        let request = intake.parse(bytes::Bytes::new(), admission);
         requests.push((bucket, trace, request));
     }
     assert_ne!(requests[0].1.request_id(), requests[1].1.request_id());

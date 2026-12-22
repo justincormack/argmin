@@ -58,7 +58,7 @@ impl Fixture {
         let payload = vec![42; size];
         let signed = crate::http::tests::setup_scoped_worker_object(&frontend, &payload);
         let mut request = format!("GET {} HTTP/1.1\r\n", signed.uri);
-        for (name, value) in &signed.headers {
+        for (name, value) in signed.raw_headers() {
             request.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
         }
         request.push_str("Connection: close\r\n\r\n");
@@ -91,7 +91,6 @@ impl Fixture {
                     TransportSecurity::InsecureHttp,
                     self.epoch,
                 )
-                .unwrap()
                 .with_http_admission(admission.clone());
                 async move {
                     let response = tokio::task::spawn_blocking(move || {

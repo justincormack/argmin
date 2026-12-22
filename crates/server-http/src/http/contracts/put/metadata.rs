@@ -10,7 +10,6 @@ use server_core::system_metadata::{is_content_header_name, ContentHeaderError};
 
 pub(super) struct Headers<'a> {
     route: &'a PutRoute<'a>,
-    fields: Vec<(&'a str, &'a str)>,
 }
 
 pub(super) struct Validated<'a> {
@@ -25,10 +24,15 @@ impl<'a> Headers<'a> {
         let (put, request, ..) = route.parts();
         validate_write_request_header_section_size(request)
             .map_err(|size| Error::Size(size).reject(put))?;
-        let fields: Vec<_> = request.header_iter().collect();
-        validate_metadata_size(&fields, is_content_header_name)
-            .map_err(|size| Error::Size(size).reject(put))?;
-        Ok(Self { route, fields })
+        validate_metadata_size(
+            request
+                .raw_headers()
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_bytes())),
+            is_content_header_name,
+        )
+        .map_err(|size| Error::Size(size).reject(put))?;
+        Ok(Self { route })
     }
 
     pub(super) fn validate(self) -> Result<Validated<'a>, Failure> {
@@ -50,10 +54,18 @@ impl<'a> Headers<'a> {
         // The trailer declaration precedes metadata values, while inline
         // checksum and Content-MD5 failures follow them.
         let declaration = Checksums::declaration(self.route)?;
-        let metadata = MetadataBlob::from_header_iter(self.fields.iter().copied())
-            .map_err(|error| reject(Error::User(error)))?;
-        let mut system_metadata = SystemMetadata::from_content_headers(self.fields)
-            .map_err(|error| reject(Error::Content(error)))?;
+        let metadata = MetadataBlob::from_wire_header_iter(
+            req.raw_headers()
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_bytes())),
+        )
+        .map_err(|error| reject(Error::User(error)))?;
+        let mut system_metadata = SystemMetadata::from_wire_content_headers(
+            req.raw_headers()
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_bytes())),
+        )
+        .map_err(|error| reject(Error::Content(error)))?;
         check_storage_class(req).map_err(reject)?;
         if matches!(self.route, PutRoute::Streaming { chunked: true, .. }) {
             system_metadata

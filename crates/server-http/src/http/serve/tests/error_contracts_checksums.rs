@@ -308,8 +308,7 @@ async fn scoped_put_checksum_payload_hash_mismatch_has_identical_xml_in_both_mod
                 bytes::Bytes::from_static(actual),
                 TransportSecurity::Tls,
                 0,
-            )
-            .unwrap();
+            );
             contract_collect_buffered_put(frontend.handle_s3_request(req)).await
         };
         assert_eq!(response.status, 400, "{}", response.body);

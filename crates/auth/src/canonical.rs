@@ -97,6 +97,64 @@ pub fn canonical_request(
     )
 }
 
+/// Canonical request bytes for HTTP header values that are not UTF-8.
+pub fn canonical_request_bytes(
+    method: &str,
+    uri: &str,
+    query: &str,
+    headers: &[u8],
+    signed_headers: &str,
+    body_hash: &str,
+) -> Vec<u8> {
+    let mut result = format!("{}\n{}\n{}\n", method, uri_encode_path(uri), query).into_bytes();
+    result.extend_from_slice(headers);
+    result.extend_from_slice(format!("\n{signed_headers}\n{body_hash}").as_bytes());
+    result
+}
+
+/// Canonicalize signed header values as wire octets. SigV4 whitespace is ASCII.
+pub fn canonical_headers_bytes(headers: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut sorted = headers.to_vec();
+    sorted.sort_by_key(|(name, _)| *name);
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let name = sorted[i].0;
+        result.extend_from_slice(name.as_bytes());
+        result.push(b':');
+        loop {
+            let value = sorted[i].1;
+            let start = value
+                .iter()
+                .position(|byte| *byte != b' ' && *byte != b'\t')
+                .unwrap_or(value.len());
+            let end = value
+                .iter()
+                .rposition(|byte| *byte != b' ' && *byte != b'\t')
+                .map_or(start, |last| last + 1);
+            let mut previous_space = false;
+            for &byte in &value[start..end] {
+                if byte == b' ' || byte == b'\t' {
+                    if !previous_space {
+                        result.push(b' ');
+                    }
+                    previous_space = true;
+                } else {
+                    result.push(byte);
+                    previous_space = false;
+                }
+            }
+            i += 1;
+            if i == sorted.len() || sorted[i].0 != name {
+                break;
+            }
+            result.push(b',');
+        }
+        result.push(b'\n');
+    }
+    result
+}
+
 /// Build the canonical headers string from a list of (name, value) pairs.
 /// Sorts by header name, combines duplicate headers with comma-separated values,
 /// and collapses interior whitespace per the SigV4 spec.
@@ -636,6 +694,29 @@ mod tests {
         assert_eq!(
             result,
             "content-type:text/plain\nhost:example.com\nx-amz-date:20130524T000000Z\n"
+        );
+    }
+
+    #[test]
+    fn canonical_header_octets_preserve_non_utf8_signed_values() {
+        let headers = [
+            ("x-bad", b" \xff\t a  b \t".as_slice()),
+            ("host", b"example.com".as_slice()),
+            ("x-bad", b"\xff".as_slice()),
+        ];
+        assert_eq!(
+            canonical_headers_bytes(&headers),
+            b"host:example.com\nx-bad:\xff a b,\xff\n"
+        );
+
+        let valid = [("x-bad", "  \u{e9}\t a  b  "), ("host", "example.com")];
+        let as_bytes = valid
+            .iter()
+            .map(|(name, value)| (*name, value.as_bytes()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            canonical_headers_bytes(&as_bytes),
+            canonical_headers(&valid).as_bytes()
         );
     }
 

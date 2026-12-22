@@ -28,21 +28,28 @@ pub(crate) const MAX_BUFFERED_CONTROL_BODY_SIZE: usize = 2_621_440;
 
 /// Interpret field octets as Latin-1 where S3 uses that representation
 /// for validation or error XML. Keep the original bytes for signing.
-pub(super) fn latin1_header_text(raw: &str) -> Cow<'_, str> {
-    if raw.is_ascii() {
-        Cow::Borrowed(raw)
-    } else {
-        Cow::Owned(raw.bytes().map(char::from).collect())
-    }
+pub(super) fn latin1_header_text(raw: &[u8]) -> String {
+    raw.iter().copied().map(char::from).collect()
 }
 
-/// Validate a Content-Length header value. Rejects negative and non-numeric values.
-fn validate_content_length(value: &str) -> Result<u64, ServerError> {
-    value
-        .parse::<u64>()
-        .map_err(|_| ServerError::InvalidRequest {
-            reason: format!("invalid Content-Length: {value}"),
-        })
+/// Build a textual view only when a field contains non-UTF-8 octets. The raw
+/// HeaderMap remains available for byte-sensitive validators.
+fn non_utf8_header_text(headers: &http::HeaderMap) -> Option<http::HeaderMap<String>> {
+    if headers
+        .iter()
+        .all(|(_, value)| std::str::from_utf8(value.as_bytes()).is_ok())
+    {
+        return None;
+    }
+    let mut text = http::HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let value = match std::str::from_utf8(value.as_bytes()) {
+            Ok(value) => value.to_owned(),
+            Err(_) => value.as_bytes().iter().copied().map(char::from).collect(),
+        };
+        text.append(name.clone(), value);
+    }
+    Some(text)
 }
 
 /// Parsed S3 request data extracted from an HTTP request.
@@ -78,7 +85,10 @@ impl TlsProtocolVersion {
 pub struct S3Request {
     pub method: http::Method,
     pub uri: http::Uri,
-    pub headers: http::HeaderMap,
+    headers: http::HeaderMap,
+    // Present only for requests containing non-UTF-8 header octets. The raw
+    // header map remains the source of truth for byte-sensitive checks.
+    header_text: Option<http::HeaderMap<String>>,
     pub body: Vec<u8>,
     pub transport_security: TransportSecurity,
     pub tls_version: Option<TlsProtocolVersion>,
@@ -89,23 +99,75 @@ pub struct S3Request {
     pub(super) http_admission: Option<super::HttpRequestAdmission>,
 }
 
-pub(crate) struct RequestHeaderSource<'a>(&'a http::HeaderMap);
+/// The first Origin field as received. Matching uses its textual view, while
+/// reflection uses the exact field octets.
+#[derive(Clone, Debug)]
+pub(crate) struct CorsOrigin {
+    text: String,
+    wire: Vec<u8>,
+}
+
+impl CorsOrigin {
+    pub(crate) fn from_headers(headers: &http::HeaderMap) -> Option<Self> {
+        let wire = headers.get("origin")?.as_bytes().to_vec();
+        let text = match std::str::from_utf8(&wire) {
+            Ok(value) => value.to_owned(),
+            Err(_) => latin1_header_text(&wire),
+        };
+        Some(Self { text, wire })
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn wire(&self) -> &[u8] {
+        &self.wire
+    }
+}
+
+pub(crate) struct RequestHeaderSource<'a> {
+    raw: &'a http::HeaderMap,
+    text: Option<&'a http::HeaderMap<String>>,
+}
 
 impl HeaderSource for RequestHeaderSource<'_> {
     fn first_value<'a>(&'a self, name: &str) -> Option<&'a str> {
-        self.0.get(name).map(|value| {
-            std::str::from_utf8(value.as_bytes()).expect("S3Request stores only validated UTF-8")
-        })
+        match self.text {
+            Some(text) => text.get(name).map(String::as_str),
+            None => self.raw.get(name).map(|value| {
+                std::str::from_utf8(value.as_bytes())
+                    .expect("raw-only view has UTF-8 header values")
+            }),
+        }
     }
 
     fn visit<'a, F>(&'a self, mut f: F)
     where
         F: FnMut(&'a str, &'a str),
     {
-        for (name, value) in self.0 {
-            let value = std::str::from_utf8(value.as_bytes())
-                .expect("S3Request stores only validated UTF-8");
-            f(name.as_str(), value);
+        match self.text {
+            Some(text) => {
+                for (name, value) in text {
+                    f(name.as_str(), value);
+                }
+            }
+            None => {
+                for (name, value) in self.raw {
+                    let value = std::str::from_utf8(value.as_bytes())
+                        .expect("raw-only view has UTF-8 header values");
+                    f(name.as_str(), value);
+                }
+            }
+        }
+    }
+
+    fn visit_raw<'a, F>(&'a self, mut f: F)
+    where
+        F: FnMut(&'a str, &'a [u8]),
+    {
+        for (name, value) in self.raw {
+            f(name.as_str(), value.as_bytes());
         }
     }
 }
@@ -172,7 +234,7 @@ impl S3Request {
         body: bytes::Bytes,
         transport_security: TransportSecurity,
         request_epoch_seconds: u64,
-    ) -> Result<Self, ServerError> {
+    ) -> Self {
         Self::from_hyper_with_source_ip(
             parts,
             body,
@@ -188,40 +250,27 @@ impl S3Request {
         transport_security: TransportSecurity,
         source_ip: Option<IpAddr>,
         request_epoch_seconds: u64,
-    ) -> Result<Self, ServerError> {
+    ) -> Self {
         let method = parts.method;
         let uri = parts.uri;
 
-        // Validate that all header values are UTF-8. We keep the original
-        // HeaderMap so later stages can borrow from it directly without first
-        // materializing String pairs.
-        for (name, value) in &parts.headers {
-            std::str::from_utf8(value.as_bytes()).map_err(|_| ServerError::InvalidRequest {
-                reason: format!("invalid UTF-8 in header value for {name}"),
-            })?;
-        }
         let headers = parts.headers;
-
-        // Validate Content-Length header if present (reject negative/non-numeric)
-        if let Some(cl_value) = headers.get("content-length").map(|value| {
-            std::str::from_utf8(value.as_bytes()).expect("S3Request stores only validated UTF-8")
-        }) {
-            validate_content_length(cl_value)?;
-        }
+        let header_text = non_utf8_header_text(&headers);
 
         let body = body.to_vec();
 
-        Ok(S3Request {
+        S3Request {
             method,
             uri,
             headers,
+            header_text,
             body,
             transport_security,
             tls_version: None,
             source_ip,
             request_epoch_seconds,
             http_admission: None,
-        })
+        }
     }
 
     /// Parse hyper request parts into an `S3Request` with an empty body.
@@ -233,7 +282,7 @@ impl S3Request {
         parts: http::request::Parts,
         transport_security: TransportSecurity,
         request_epoch_seconds: u64,
-    ) -> Result<Self, ServerError> {
+    ) -> Self {
         Self::from_hyper(
             parts,
             bytes::Bytes::new(),
@@ -247,7 +296,7 @@ impl S3Request {
         transport_security: TransportSecurity,
         source_ip: Option<IpAddr>,
         request_epoch_seconds: u64,
-    ) -> Result<Self, ServerError> {
+    ) -> Self {
         Self::from_hyper_with_source_ip(
             parts,
             bytes::Bytes::new(),
@@ -271,20 +320,60 @@ impl S3Request {
     /// Get a header value by lowercase name.
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).map(|value| {
-            std::str::from_utf8(value.as_bytes()).expect("S3Request stores only validated UTF-8")
-        })
+        match &self.header_text {
+            Some(text) => text.get(name).map(String::as_str),
+            None => self.headers.get(name).map(|value| {
+                std::str::from_utf8(value.as_bytes())
+                    .expect("raw-only view has UTF-8 header values")
+            }),
+        }
     }
 
-    pub fn header_values(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.headers.get_all(name).iter().map(|value| {
-            std::str::from_utf8(value.as_bytes()).expect("S3Request stores only validated UTF-8")
-        })
+    pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.header_text
+            .iter()
+            .flat_map(move |text| text.get_all(name).iter().map(String::as_str))
+            .chain(
+                self.header_text
+                    .is_none()
+                    .then_some(&self.headers)
+                    .into_iter()
+                    .flat_map(move |headers| {
+                        headers.get_all(name).iter().map(|value| {
+                            std::str::from_utf8(value.as_bytes())
+                                .expect("raw-only view has UTF-8 header values")
+                        })
+                    }),
+            )
     }
 
     #[must_use]
     pub fn header_count(&self, name: &str) -> usize {
         self.headers.get_all(name).iter().count()
+    }
+
+    pub(in crate::http) fn cors_origin(&self) -> Option<CorsOrigin> {
+        CorsOrigin::from_headers(&self.headers)
+    }
+
+    pub(in crate::http) fn raw_header_values<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.as_bytes())
+    }
+
+    #[must_use]
+    pub(in crate::http) fn raw_headers(&self) -> &http::HeaderMap {
+        &self.headers
+    }
+
+    #[cfg(test)]
+    pub(in crate::http) fn into_raw_headers(self) -> http::HeaderMap {
+        self.headers
     }
 
     #[must_use]
@@ -308,17 +397,35 @@ impl S3Request {
     }
 
     pub(crate) fn header_source(&self) -> RequestHeaderSource<'_> {
-        RequestHeaderSource(&self.headers)
+        RequestHeaderSource {
+            raw: &self.headers,
+            text: self.header_text.as_ref(),
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn header_iter(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.headers.iter().map(|(name, value)| {
-            (
-                name.as_str(),
-                std::str::from_utf8(value.as_bytes())
-                    .expect("S3Request stores only validated UTF-8"),
+        self.header_text
+            .iter()
+            .flat_map(|text| {
+                text.iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+            })
+            .chain(
+                self.header_text
+                    .is_none()
+                    .then_some(&self.headers)
+                    .into_iter()
+                    .flat_map(|headers| {
+                        headers.iter().map(|(name, value)| {
+                            (
+                                name.as_str(),
+                                std::str::from_utf8(value.as_bytes())
+                                    .expect("raw-only view has UTF-8 header values"),
+                            )
+                        })
+                    }),
             )
-        })
     }
 
     /// Create a new `S3Request` with a decoded body and trailer headers,
@@ -362,11 +469,13 @@ impl S3Request {
                 http::HeaderValue::from_str(&tv).expect("decoder only yields valid trailer values"),
             );
         }
+        let header_text = non_utf8_header_text(&headers);
 
         S3Request {
             method: self.method.clone(),
             uri: self.uri.clone(),
             headers,
+            header_text,
             body,
             transport_security: self.transport_security,
             tls_version: self.tls_version,
@@ -436,10 +545,12 @@ impl S3Request {
         } else {
             format!("{path}?{query_string}")
         };
+        let header_text = non_utf8_header_text(&headers);
         Self {
             method,
             uri: uri.parse().expect("test URI should be valid"),
             headers,
+            header_text,
             body,
             transport_security,
             tls_version: None,
@@ -893,26 +1004,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_content_length_valid() {
-        assert_eq!(validate_content_length("0").unwrap(), 0);
-        assert_eq!(validate_content_length("42").unwrap(), 42);
-        assert_eq!(validate_content_length("1000000").unwrap(), 1000000);
-    }
-
-    #[test]
-    fn validate_content_length_negative() {
-        assert!(validate_content_length("-1").is_err());
-        assert!(validate_content_length("-100").is_err());
-    }
-
-    #[test]
-    fn validate_content_length_non_numeric() {
-        assert!(validate_content_length("abc").is_err());
-        assert!(validate_content_length("12.5").is_err());
-        assert!(validate_content_length("").is_err());
-    }
-
-    #[test]
     fn header_returns_none_for_missing() {
         let req = S3Request::new_for_test(
             http::Method::GET,
@@ -1069,17 +1160,14 @@ mod tests {
             .unwrap()
             .into_parts();
         parts.headers = headers;
-        let req =
-            S3Request::from_hyper(parts, bytes::Bytes::new(), TransportSecurity::Tls, 0).unwrap();
+        let req = S3Request::from_hyper(parts, bytes::Bytes::new(), TransportSecurity::Tls, 0);
         assert_eq!(req.header("x-amz-meta-tag"), Some("caf\u{e9}"));
     }
 
     #[test]
-    fn from_hyper_rejects_non_utf8_obs_text() {
-        // Raw 0x80 is valid obs-text but not valid UTF-8.
-        // Rejected because SigV4 canonicalization operates on Strings;
-        // supporting raw obs-text would require a byte-level header
-        // representation through the auth layer.
+    fn from_hyper_preserves_non_utf8_obs_text() {
+        // Raw obs-text remains available to validators while string-based
+        // consumers receive its Latin-1 text representation.
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "x-amz-meta-raw",
@@ -1093,14 +1181,15 @@ mod tests {
             .unwrap()
             .into_parts();
         parts.headers = headers;
-        match S3Request::from_hyper(parts, bytes::Bytes::new(), TransportSecurity::Tls, 0) {
-            Err(ServerError::InvalidRequest { reason }) => {
-                assert!(
-                    reason.contains("invalid UTF-8") && reason.contains("x-amz-meta-raw"),
-                    "unexpected reason: {reason}"
-                );
-            }
-            other => panic!("expected InvalidRequest, got {:?}", other.err()),
-        }
+        let req = S3Request::from_hyper(parts, bytes::Bytes::new(), TransportSecurity::Tls, 0);
+        assert_eq!(req.raw_headers()["x-amz-meta-raw"].as_bytes(), b"val\x80");
+        assert_eq!(req.header("x-amz-meta-raw"), Some("val\u{80}"));
+        assert!(req
+            .header_iter()
+            .any(|(name, value)| { name == "x-amz-meta-raw" && value == "val\u{80}" }));
+        assert_eq!(
+            req.header_source().first_value("x-amz-meta-raw"),
+            Some("val\u{80}")
+        );
     }
 }

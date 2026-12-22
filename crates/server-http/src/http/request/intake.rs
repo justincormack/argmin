@@ -4,14 +4,13 @@
 use std::{net::IpAddr, sync::Arc};
 
 use super::{S3Request, TlsProtocolVersion, TransportSecurity};
-use crate::error::ServerError;
 use crate::http::{
     contracts::DispatchReceipt, new_request_trace_context, router::EndpointKind,
     HttpRequestAdmission, ResponseTraceMeta,
 };
 
-/// Own the HTTP head from intake through parsing. Even a failed parse belongs
-/// to the trace created here, before admission or body collection.
+/// Own the HTTP head from intake through request construction. Hyper has
+/// already validated HTTP framing when this value is created.
 pub(in crate::http) struct RequestIntake {
     parts: http::request::Parts,
     context: ResponseTraceMeta,
@@ -66,22 +65,22 @@ impl RequestIntake {
         self,
         body: bytes::Bytes,
         admission: HttpRequestAdmission,
-    ) -> Result<ServiceRequest, ServerError> {
+    ) -> ServiceRequest {
         let request = S3Request::from_hyper_with_source_ip(
             self.parts,
             body,
             self.transport_security,
             self.source_ip,
             self.epoch,
-        )?
+        )
         .with_tls_version(self.tls_version)
         .with_http_admission(admission);
-        Ok(ServiceRequest {
+        ServiceRequest {
             request,
             context: self.context,
             endpoint: self.endpoint,
             receipt: None,
-        })
+        }
     }
 }
 

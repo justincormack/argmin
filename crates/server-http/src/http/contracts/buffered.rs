@@ -401,12 +401,12 @@ pub(in crate::http) fn handle(
                 Selected::Get(_) => contract.authority(Stage::Authentication).failure(error),
             };
             let mut response = failure.render();
-            if let Some(origin) = req.header("origin") {
+            if let Some(origin) = req.cors_origin() {
                 #[cfg(test)]
                 testing::before_cors_lookup(&frontend.host_id);
                 let cors = match auth_source.selection() {
                     crate::coordinator::BucketCorsSelection::FromBucketSnapshot(xml) => {
-                        frontend.actual_cors_headers_from_config(xml, origin, req.method.as_str())
+                        frontend.actual_cors_headers_from_config(xml, &origin, req.method.as_str())
                     }
                     crate::coordinator::BucketCorsSelection::MissingBucket
                     | crate::coordinator::BucketCorsSelection::AcquisitionUnknown
@@ -420,7 +420,7 @@ pub(in crate::http) fn handle(
                             frontend.actual_cors_headers(
                                 &admission,
                                 bucket,
-                                origin,
+                                &origin,
                                 req.method.as_str(),
                             )
                         })
@@ -447,18 +447,18 @@ pub(in crate::http) fn handle(
         Err(error) => CorsDispatch::before_acquisition(error.render()),
         Ok(()) => selected.dispatch(frontend, &auth, &admission),
     };
-    if let Some(origin) = req.header("origin") {
+    if let Some(origin) = req.cors_origin() {
         #[cfg(test)]
         testing::before_cors_lookup(&frontend.host_id);
         let cors = match dispatch.source.selection() {
             crate::coordinator::BucketCorsSelection::FromBucketSnapshot(xml) => {
-                frontend.actual_cors_headers_from_config(xml, origin, req.method.as_str())
+                frontend.actual_cors_headers_from_config(xml, &origin, req.method.as_str())
             }
             crate::coordinator::BucketCorsSelection::MissingBucket
             | crate::coordinator::BucketCorsSelection::AcquisitionUnknown
             | crate::coordinator::BucketCorsSelection::EvidenceUnavailable => Default::default(),
             crate::coordinator::BucketCorsSelection::BeforeAcquisition => {
-                frontend.actual_cors_headers(&admission, bucket, origin, req.method.as_str())
+                frontend.actual_cors_headers(&admission, bucket, &origin, req.method.as_str())
             }
         };
         dispatch.response.add_cors(cors);
@@ -495,14 +495,17 @@ struct GetInput {
 
 impl ParsedRead {
     fn validate(self, req: &S3Request, mode: AuthMode) -> Result<GetInput, GetValidationError> {
-        if let Some(owner) = expected_bucket_owner(req).filter(|value| {
+        if expected_bucket_owner(req).is_some_and(|value| {
             value.len() != s3_types::AWS_ACCOUNT_ID_LEN
                 || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
         }) {
-            return Err(GetSelectionRejection::ExpectedOwner(
-                request::latin1_header_text(owner).into_owned(),
-            )
-            .into());
+            let raw = req
+                .raw_header_values("x-amz-expected-bucket-owner")
+                .next()
+                .unwrap_or_default();
+            return Err(
+                GetSelectionRejection::ExpectedOwner(request::latin1_header_text(raw)).into(),
+            );
         }
         reject_managed_read_headers(req).map_err(GetValidationError::Encryption)?;
         let sse_customer = encryption::customer(req).map_err(GetValidationError::Customer)?;

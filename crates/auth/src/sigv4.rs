@@ -5,8 +5,8 @@
 use argmin_crypto::hmac;
 
 use crate::canonical::{
-    amz_date_matches_date_stamp, canonical_headers, canonical_query_string, canonical_request,
-    sha256_hex, string_to_sign,
+    amz_date_matches_date_stamp, canonical_headers_bytes, canonical_query_string,
+    canonical_request_bytes, sha256_hex, string_to_sign,
 };
 use crate::credential::{parse_credential_scope_ref, CredentialScope, SecretKey};
 use crate::encoding::hex_encode_lower;
@@ -195,10 +195,10 @@ pub(crate) fn verify_request_credential<H: HeaderSource + ?Sized>(
 
     // Extract signed headers — collect all values for each header name
     // to handle duplicate headers (values combined by canonical_headers).
-    let mut signed_header_pairs: Vec<(&str, &str)> = Vec::new();
+    let mut signed_header_pairs: Vec<(&str, &[u8])> = Vec::new();
     for signed_name in &auth.signed_headers {
         let mut found = false;
-        headers.visit(|name, value| {
+        headers.visit_raw(|name, value| {
             if name == signed_name.as_str() {
                 signed_header_pairs.push((signed_name.as_str(), value));
                 found = true;
@@ -222,11 +222,11 @@ pub(crate) fn verify_request_credential<H: HeaderSource + ?Sized>(
         });
     }
 
-    let canonical_hdrs = canonical_headers(&signed_header_pairs);
+    let canonical_hdrs = canonical_headers_bytes(&signed_header_pairs);
     let signed_headers_str = auth.signed_headers.join(";");
     let canonical_qs = canonical_query_string(query_string);
 
-    let creq = canonical_request(
+    let creq = canonical_request_bytes(
         method,
         uri,
         &canonical_qs,
@@ -234,7 +234,8 @@ pub(crate) fn verify_request_credential<H: HeaderSource + ?Sized>(
         &signed_headers_str,
         body_hash,
     );
-    let creq_hash = sha256_hex(creq.as_bytes());
+    let creq_hash = sha256_hex(&creq);
+    let creq = String::from_utf8_lossy(&creq).into_owned();
 
     let timestamp = timestamp.ok_or(AuthError::MissingSignedHeader {
         header: "x-amz-date".to_string(),

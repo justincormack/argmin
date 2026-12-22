@@ -9,7 +9,7 @@ use s3_types::{
 
 use crate::error::ServerError;
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 const CONTENT_TYPE_BIT: u16 = 1 << 0;
 const CONTENT_ENCODING_BIT: u16 = 1 << 1;
@@ -86,6 +86,12 @@ fn has_invalid_header_bytes(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+// Content fields are opaque HTTP octets. Store their Latin-1 view so the
+// existing UTF-8 metadata blob can carry every possible field byte unchanged.
+fn wire_content_value(value: &[u8]) -> String {
+    value.iter().copied().map(char::from).collect()
+}
+
 fn checksum_algorithm_from_header_name(name: &str) -> Option<ChecksumAlgorithm> {
     ChecksumAlgorithm::from_header_name(name)
 }
@@ -156,9 +162,22 @@ impl SystemMetadata {
     pub fn from_content_headers<'a>(
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, ContentHeaderError> {
+        Self::from_wire_content_headers(
+            headers
+                .into_iter()
+                .map(|(name, value)| (name, value.as_bytes())),
+        )
+    }
+
+    pub fn from_wire_content_headers<'a>(
+        headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<Self, ContentHeaderError> {
         let mut out = Self::new();
         for (name, value) in headers {
-            out.apply_content_header(&name.to_ascii_lowercase(), value)?;
+            let lower = name.to_ascii_lowercase();
+            if is_content_header_name(&lower) {
+                out.apply_content_header(&lower, &wire_content_value(value))?;
+            }
         }
         Ok(out.finish_content_headers())
     }
@@ -257,11 +276,12 @@ impl SystemMetadata {
                         }
                     }
                 }
-                _ => out.apply_content_header(&lower, value).map_err(|error| {
-                    ServerError::InvalidRequest {
+                _ if is_content_header_name(&lower) => out
+                    .apply_content_header(&lower, &wire_content_value(value.as_bytes()))
+                    .map_err(|error| ServerError::InvalidRequest {
                         reason: error.to_string(),
-                    }
-                })?,
+                    })?,
+                _ => {}
             }
         }
 
@@ -501,6 +521,11 @@ impl SystemMetadata {
         .into_iter()
         .flatten()
         {
+            if value.chars().any(|character| u32::from(character) > 0xff) {
+                return Err(ServerError::MetadataBlobError {
+                    reason: "non-Latin-1 system metadata content field".to_string(),
+                });
+            }
             let len = u16::try_from(value.len()).map_err(|_| ServerError::MetadataBlobError {
                 reason: "system metadata value too long".to_string(),
             })?;
@@ -570,9 +595,23 @@ impl SystemMetadata {
             Ok(value)
         }
 
+        fn read_content_string(
+            data: &[u8],
+            pos: &mut usize,
+            field: &str,
+        ) -> Result<String, ServerError> {
+            let value = read_system_string(data, pos, field)?;
+            if value.chars().any(|character| u32::from(character) > 0xff) {
+                return Err(ServerError::MetadataBlobError {
+                    reason: format!("non-Latin-1 system metadata {field}"),
+                });
+            }
+            Ok(value)
+        }
+
         let content_type = if flags & CONTENT_TYPE_BIT != 0 {
             Some(
-                ContentType::new(read_system_string(data, &mut pos, "content-type")?).map_err(
+                ContentType::new(read_content_string(data, &mut pos, "content-type")?).map_err(
                     |err| ServerError::MetadataBlobError {
                         reason: format!("invalid content-type metadata: {err}"),
                     },
@@ -583,7 +622,7 @@ impl SystemMetadata {
         };
         let content_encoding = if flags & CONTENT_ENCODING_BIT != 0 {
             Some(
-                ContentEncoding::new(read_system_string(data, &mut pos, "content-encoding")?)
+                ContentEncoding::new(read_content_string(data, &mut pos, "content-encoding")?)
                     .map_err(|err| ServerError::MetadataBlobError {
                         reason: format!("invalid content-encoding metadata: {err}"),
                     })?,
@@ -593,7 +632,7 @@ impl SystemMetadata {
         };
         let cache_control = if flags & CACHE_CONTROL_BIT != 0 {
             Some(
-                CacheControl::new(read_system_string(data, &mut pos, "cache-control")?).map_err(
+                CacheControl::new(read_content_string(data, &mut pos, "cache-control")?).map_err(
                     |err| ServerError::MetadataBlobError {
                         reason: format!("invalid cache-control metadata: {err}"),
                     },
@@ -604,17 +643,21 @@ impl SystemMetadata {
         };
         let content_disposition = if flags & CONTENT_DISPOSITION_BIT != 0 {
             Some(
-                ContentDisposition::new(read_system_string(data, &mut pos, "content-disposition")?)
-                    .map_err(|err| ServerError::MetadataBlobError {
-                        reason: format!("invalid content-disposition metadata: {err}"),
-                    })?,
+                ContentDisposition::new(read_content_string(
+                    data,
+                    &mut pos,
+                    "content-disposition",
+                )?)
+                .map_err(|err| ServerError::MetadataBlobError {
+                    reason: format!("invalid content-disposition metadata: {err}"),
+                })?,
             )
         } else {
             None
         };
         let content_language = if flags & CONTENT_LANGUAGE_BIT != 0 {
             Some(
-                ContentLanguage::new(read_system_string(data, &mut pos, "content-language")?)
+                ContentLanguage::new(read_content_string(data, &mut pos, "content-language")?)
                     .map_err(|err| ServerError::MetadataBlobError {
                         reason: format!("invalid content-language metadata: {err}"),
                     })?,
@@ -624,7 +667,7 @@ impl SystemMetadata {
         };
         let expires = if flags & EXPIRES_BIT != 0 {
             Some(
-                Expires::new(read_system_string(data, &mut pos, "expires")?).map_err(|err| {
+                Expires::new(read_content_string(data, &mut pos, "expires")?).map_err(|err| {
                     ServerError::MetadataBlobError {
                         reason: format!("invalid expires metadata: {err}"),
                     }
@@ -635,7 +678,7 @@ impl SystemMetadata {
         };
         let website_redirect_location = if flags & WEBSITE_REDIRECT_LOCATION_BIT != 0 {
             Some(
-                WebsiteRedirectLocation::new(read_system_string(
+                WebsiteRedirectLocation::new(read_content_string(
                     data,
                     &mut pos,
                     "x-amz-website-redirect-location",
@@ -701,6 +744,64 @@ fn parse_system_metadata_value<T: TryFrom<String>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_content_type_octets_survive_storage_round_trip() {
+        let metadata = SystemMetadata::from_wire_content_headers([
+            ("content-type", b"\xff".as_slice()),
+            ("cache-control", b"caf\xc3\xa9".as_slice()),
+        ])
+        .unwrap();
+        let stored = SystemMetadata::deserialize(&metadata.serialize().unwrap()).unwrap();
+        assert_eq!(stored.content_type().unwrap().as_str(), "ÿ");
+        assert_eq!(stored.cache_control().unwrap().as_str(), "cafÃ©");
+        // V1 used the same payload bytes for logical UTF-8 "é"; the version
+        // boundary prevents the V2 reader from interpreting them as raw 0xe9.
+        const V1_UTF8_E_ACUTE: &[u8] = &[1, CONTENT_TYPE_BIT as u8, 0, 2, 0, 0xc3, 0xa9];
+        let raw_e9 =
+            SystemMetadata::from_wire_content_headers([("content-type", b"\xe9".as_slice())])
+                .unwrap();
+        assert_eq!(
+            raw_e9.serialize().unwrap(),
+            [2, CONTENT_TYPE_BIT as u8, 0, 2, 0, 0xc3, 0xa9]
+        );
+        assert!(SystemMetadata::deserialize(V1_UTF8_E_ACUTE).is_err());
+    }
+
+    #[test]
+    fn v2_rejects_non_latin1_content_fields() {
+        for (field, flag) in [
+            ("content-type", CONTENT_TYPE_BIT),
+            ("content-encoding", CONTENT_ENCODING_BIT),
+            ("cache-control", CACHE_CONTROL_BIT),
+            ("content-disposition", CONTENT_DISPOSITION_BIT),
+            ("content-language", CONTENT_LANGUAGE_BIT),
+            ("expires", EXPIRES_BIT),
+            (
+                "x-amz-website-redirect-location",
+                WEBSITE_REDIRECT_LOCATION_BIT,
+            ),
+        ] {
+            let mut encoded = vec![FORMAT_VERSION];
+            encoded.extend_from_slice(&flag.to_le_bytes());
+            encoded.extend_from_slice(&3_u16.to_le_bytes());
+            encoded.extend_from_slice("€".as_bytes());
+            assert!(
+                matches!(
+                    SystemMetadata::deserialize(&encoded),
+                    Err(ServerError::MetadataBlobError { reason })
+                        if reason == format!("non-Latin-1 system metadata {field}")
+                ),
+                "{field}"
+            );
+        }
+        let mut metadata = SystemMetadata::new();
+        metadata.content_type = Some(ContentType::new("€").unwrap());
+        assert!(matches!(
+            metadata.serialize(),
+            Err(ServerError::MetadataBlobError { .. })
+        ));
+    }
 
     #[test]
     fn content_headers_exclude_unverified_checksums() {
@@ -850,8 +951,9 @@ mod tests {
     #[test]
     fn encoding_matches_golden_baseline() {
         let empty = SystemMetadata::new();
-        assert_eq!(empty.serialize().unwrap(), [1, 0, 0]);
-        assert_eq!(SystemMetadata::deserialize(&[1, 0, 0]).unwrap(), empty);
+        assert_eq!(empty.serialize().unwrap(), [2, 0, 0]);
+        assert_eq!(SystemMetadata::deserialize(&[2, 0, 0]).unwrap(), empty);
+        assert!(SystemMetadata::deserialize(&[1, 0, 0]).is_err());
 
         let mut metadata = SystemMetadata {
             content_type: Some(ContentType::new("a").unwrap()),
@@ -868,12 +970,17 @@ mod tests {
             Some(ChecksumType::FullObject),
             "h",
         );
-        let expected = [
+        let previous_v1 = [
             1, 0xff, 0, 1, 0, b'a', 1, 0, b'b', 1, 0, b'c', 1, 0, b'd', 1, 0, b'e', 1, 0, b'f', 2,
+            0, b'/', b'g', 0, 1, 1, 0, b'h',
+        ];
+        let expected = [
+            2, 0xff, 0, 1, 0, b'a', 1, 0, b'b', 1, 0, b'c', 1, 0, b'd', 1, 0, b'e', 1, 0, b'f', 2,
             0, b'/', b'g', 0, 1, 1, 0, b'h',
         ];
         assert_eq!(metadata.serialize().unwrap(), expected);
         assert_eq!(SystemMetadata::deserialize(&expected).unwrap(), metadata);
+        assert!(SystemMetadata::deserialize(&previous_v1).is_err());
     }
 
     #[test]
@@ -897,7 +1004,7 @@ mod tests {
         for (algorithm, tag) in algorithms {
             let mut metadata = SystemMetadata::new();
             metadata.set_checksum(algorithm, None, "v");
-            let expected = [1, CHECKSUM_BIT as u8, 0, tag, u8::MAX, 1, 0, b'v'];
+            let expected = [2, CHECKSUM_BIT as u8, 0, tag, u8::MAX, 1, 0, b'v'];
             assert_eq!(metadata.serialize().unwrap(), expected);
             let decoded = SystemMetadata::deserialize(&expected).unwrap();
             let checksum = decoded.checksum().unwrap();
@@ -912,7 +1019,7 @@ mod tests {
         ] {
             let mut metadata = SystemMetadata::new();
             metadata.set_checksum(ChecksumAlgorithm::Crc32, checksum_type, "v");
-            let expected = [1, CHECKSUM_BIT as u8, 0, 0, tag, 1, 0, b'v'];
+            let expected = [2, CHECKSUM_BIT as u8, 0, 0, tag, 1, 0, b'v'];
             assert_eq!(metadata.serialize().unwrap(), expected);
             let decoded = SystemMetadata::deserialize(&expected).unwrap();
             assert_eq!(decoded.checksum().unwrap().checksum_type(), checksum_type);
@@ -921,7 +1028,7 @@ mod tests {
 
     #[test]
     fn deserialize_rejects_non_current_or_incomplete_representations() {
-        for version in [0, FORMAT_VERSION + 1] {
+        for version in [0, 1, FORMAT_VERSION + 1] {
             let error = SystemMetadata::deserialize(&[version, 0, 0]).unwrap_err();
             assert!(matches!(
                 error,
@@ -931,12 +1038,12 @@ mod tests {
         }
         for malformed in [
             &[][..],
-            &[1][..],
-            &[1, 0][..],
-            &[1, 0, 1][..],
-            &[1, 0, 0, 0][..],
-            &[1, CHECKSUM_BIT as u8, 0, 10, u8::MAX, 0, 0][..],
-            &[1, CHECKSUM_BIT as u8, 0, 0, 2, 0, 0][..],
+            &[2][..],
+            &[2, 0][..],
+            &[2, 0, 1][..],
+            &[2, 0, 0, 0][..],
+            &[2, CHECKSUM_BIT as u8, 0, 10, u8::MAX, 0, 0][..],
+            &[2, CHECKSUM_BIT as u8, 0, 0, 2, 0, 0][..],
         ] {
             assert!(
                 SystemMetadata::deserialize(malformed).is_err(),

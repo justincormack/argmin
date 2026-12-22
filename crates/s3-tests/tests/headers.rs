@@ -351,6 +351,59 @@ impl Signer {
     }
 }
 
+fn sign_raw_header(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    name: &str,
+    value: &[u8],
+) -> SignedHeaders {
+    let mut signature = Signer::new(method, path)
+        .body_hash(&sha256_hex(body))
+        .header(name, "�")
+        .sign();
+    let signed_headers = signature
+        .authorization
+        .split_once("SignedHeaders=")
+        .unwrap()
+        .1
+        .split_once(", Signature=")
+        .unwrap()
+        .0;
+    let mut fields = vec![
+        ("host", host().as_bytes().to_vec()),
+        ("x-amz-date", signature.amz_date.as_bytes().to_vec()),
+        (
+            "x-amz-content-sha256",
+            signature.amz_content_sha256.as_bytes().to_vec(),
+        ),
+        (name, value.to_vec()),
+    ];
+    fields.sort_by_key(|(name, _)| *name);
+    let mut canonical = format!("{method}\n{path}\n\n").into_bytes();
+    for (name, value) in fields {
+        canonical.extend_from_slice(name.as_bytes());
+        canonical.push(b':');
+        canonical.extend_from_slice(&value);
+        canonical.push(b'\n');
+    }
+    canonical.extend_from_slice(
+        format!("\n{signed_headers}\n{}", signature.amz_content_sha256).as_bytes(),
+    );
+    let date = &signature.amz_date[..8];
+    let scope = format!("{date}/{}/s3/aws4_request", CTX.region());
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
+        signature.amz_date,
+        sha256_hex(&canonical)
+    );
+    let key = derive_signing_key(CTX.secret_key(), date, CTX.region(), "s3");
+    let hex = hex_encode(hmac_sha256(key.as_ref(), string_to_sign.as_bytes()).as_ref());
+    let (prefix, _) = signature.authorization.rsplit_once("Signature=").unwrap();
+    signature.authorization = format!("{prefix}Signature={hex}");
+    signature
+}
+
 fn authorization_with_bad_signature(authorization: &str) -> String {
     let prefix = authorization
         .split_once("Signature=")
@@ -2506,6 +2559,153 @@ fn test_put_duplicate_authorization() {
 // ── System metadata raw round-trip shapes ───────────────────────────
 
 #[test]
+fn test_unrelated_non_utf8_header_does_not_preempt_authentication() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let key = "raw-obs-text";
+        let path = format!("/{bucket}/{key}");
+        let url = format!("{}{}", CTX.endpoint(), path);
+        let original = b"signed-payload";
+        let replacement = b"anonymous-payload";
+
+        let send = |method: &str, body: &[u8], signed: bool| {
+            let mut request = agent().request(method, &url).header_bytes("x-bad", b"\xff");
+            if signed {
+                let signature = Signer::new(method, &path)
+                    .body_hash(&sha256_hex(body))
+                    .sign();
+                request = request
+                    .header("Authorization", &signature.authorization)
+                    .header("x-amz-date", &signature.amz_date)
+                    .header("x-amz-content-sha256", &signature.amz_content_sha256);
+            }
+            request.send(body).expect("transport error")
+        };
+
+        let mut put = send("PUT", original, true);
+        assert_eq!(
+            put.status().as_u16(),
+            200,
+            "{:?}",
+            put.body_mut().read_to_string()
+        );
+        let mut get = send("GET", b"", true);
+        assert_eq!(get.status().as_u16(), 200);
+        assert_eq!(get.body_mut().read_to_vec().unwrap(), original);
+
+        for (method, body) in [("PUT", replacement.as_slice()), ("GET", b"".as_slice())] {
+            let mut denied = send(method, body, false);
+            assert_eq!(denied.status().as_u16(), 403, "{method}");
+            let xml = denied.body_mut().read_to_string().unwrap();
+            assert!(xml.contains("<Code>AccessDenied</Code>"), "{method}: {xml}");
+        }
+        let mut get = send("GET", b"", true);
+        assert_eq!(get.status().as_u16(), 200);
+        assert_eq!(get.body_mut().read_to_vec().unwrap(), original);
+        cleanup(&bucket, &[key]).await;
+    });
+}
+
+#[test]
+fn test_signed_non_utf8_header_octets_are_authenticated() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        for (index, name) in ["x-bad", "x-amz-meta-raw", "content-type"]
+            .iter()
+            .enumerate()
+        {
+            let key = format!("signed-raw-{index}");
+            let path = format!("/{bucket}/{key}");
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let signature = sign_raw_header("PUT", &path, b"signed", name, b"\xff");
+            let response = agent()
+                .put(&url)
+                .header("Authorization", &signature.authorization)
+                .header("x-amz-date", &signature.amz_date)
+                .header("x-amz-content-sha256", &signature.amz_content_sha256)
+                .header_bytes(name, b"\xff")
+                .send(b"signed")
+                .expect("transport error");
+            assert_eq!(response.status().as_u16(), 200, "{name}");
+            for method in ["GET", "HEAD"] {
+                let signed = Signer::new(method, &path).sign();
+                let mut read = agent()
+                    .request(method, &url)
+                    .header("Authorization", &signed.authorization)
+                    .header("x-amz-date", &signed.amz_date)
+                    .header("x-amz-content-sha256", &signed.amz_content_sha256)
+                    .call()
+                    .expect("transport error");
+                assert_eq!(read.status().as_u16(), 200, "{name} {method}");
+                if *name == "content-type" {
+                    assert_eq!(read.headers()["content-type"].as_bytes(), b"\xff");
+                }
+                if *name == "x-amz-meta-raw" {
+                    assert_eq!(
+                        read.headers()["x-amz-meta-raw"].as_bytes(),
+                        b"=?UTF-8?B?w78=?=",
+                        "{method}"
+                    );
+                }
+                if method == "GET" {
+                    assert_eq!(read.body_mut().read_to_vec().unwrap(), b"signed");
+                }
+            }
+        }
+        cleanup(&bucket, &["signed-raw-0", "signed-raw-1", "signed-raw-2"]).await;
+    });
+}
+
+#[test]
+fn test_raw_header_octet_sizes_and_acl_error() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        for (key, name, value) in [
+            ("raw-user-size", "x-amz-meta-raw", vec![0xff; 512]),
+            ("raw-section-size", "x-bad", vec![0xff; 4096]),
+        ] {
+            let path = format!("/{bucket}/{key}");
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let signature = sign_raw_header("PUT", &path, b"original", name, &value);
+            let response = agent()
+                .put(&url)
+                .header("Authorization", &signature.authorization)
+                .header("x-amz-date", &signature.amz_date)
+                .header("x-amz-content-sha256", &signature.amz_content_sha256)
+                .header_bytes(name, &value)
+                .send(b"original")
+                .expect("transport error");
+            assert_eq!(response.status().as_u16(), 200, "{name}");
+            let (status, body) = raw_signed_request("GET", &path, b"");
+            assert_eq!(status, 200, "{name}");
+            assert_eq!(body, "original", "{name}");
+        }
+
+        let key = "raw-acl-error";
+        let path = format!("/{bucket}/{key}");
+        let url = format!("{}{}", CTX.endpoint(), path);
+        assert_eq!(signed_put(&bucket, key, b"original").0, 200);
+        let signature = sign_raw_header("PUT", &path, b"replacement", "x-amz-acl", b"\xff");
+        let mut response = agent()
+            .put(&url)
+            .header("Authorization", &signature.authorization)
+            .header("x-amz-date", &signature.amz_date)
+            .header("x-amz-content-sha256", &signature.amz_content_sha256)
+            .header_bytes("x-amz-acl", b"\xff")
+            .send(b"replacement")
+            .expect("transport error");
+        assert_eq!(response.status().as_u16(), 400);
+        let xml = response.body_mut().read_to_string().unwrap();
+        assert!(xml.contains("<Code>InvalidArgument</Code>"), "{xml}");
+        assert!(xml.contains("<ArgumentValue>ÿ</ArgumentValue>"), "{xml}");
+        let (status, body) = raw_signed_request("GET", &path, b"");
+        assert_eq!(status, 200);
+        assert_eq!(body, "original");
+        cleanup(&bucket, &["raw-user-size", "raw-section-size", key]).await;
+    });
+}
+
+#[test]
 fn test_system_metadata_headers_round_trip_raw_values_shape() {
     s3_tests::run(async {
         let bucket = setup_bucket().await;
@@ -2563,5 +2763,78 @@ fn test_system_metadata_headers_round_trip_raw_values_shape() {
                 .await;
         }
         cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_copy_object_preserves_redirect_header_octets() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let source = "redirect-source";
+        let redirect = "/caf\u{e9}";
+        let expected = b"/caf\xc3\xa9";
+        let send = |key: &str, source_key: Option<&str>, replace: bool| {
+            let path = format!("/{bucket}/{key}");
+            let url = format!("{}{}", CTX.endpoint(), path);
+            let body: &[u8] = if source_key.is_some() { b"" } else { b"source" };
+            let mut signer = Signer::new("PUT", &path)
+                .body_hash(&sha256_hex(body))
+                .header("x-amz-website-redirect-location", redirect);
+            let copy_source = source_key.map(|source_key| format!("/{bucket}/{source_key}"));
+            if let Some(copy_source) = &copy_source {
+                signer = signer.header("x-amz-copy-source", copy_source);
+            }
+            if replace {
+                signer = signer.header("x-amz-metadata-directive", "REPLACE");
+            }
+            let signed = signer.sign();
+            let mut request = agent()
+                .put(&url)
+                .header("Authorization", &signed.authorization)
+                .header("x-amz-date", &signed.amz_date)
+                .header("x-amz-content-sha256", &signed.amz_content_sha256)
+                .header("x-amz-website-redirect-location", redirect);
+            if let Some(copy_source) = &copy_source {
+                request = request.header("x-amz-copy-source", copy_source);
+            }
+            if replace {
+                request = request.header("x-amz-metadata-directive", "REPLACE");
+            }
+            let mut response = request.send(body).expect("transport error");
+            assert_eq!(
+                response.status().as_u16(),
+                200,
+                "{:?}",
+                response.body_mut().read_to_string()
+            );
+        };
+        send(source, None, false);
+        send("redirect-copy", Some(source), false);
+        send("redirect-replace", Some(source), true);
+
+        for key in [source, "redirect-copy", "redirect-replace"] {
+            let path = format!("/{bucket}/{key}");
+            let url = format!("{}{}", CTX.endpoint(), path);
+            for method in ["GET", "HEAD"] {
+                let signed = Signer::new(method, &path).sign();
+                let mut response = agent()
+                    .request(method, &url)
+                    .header("Authorization", &signed.authorization)
+                    .header("x-amz-date", &signed.amz_date)
+                    .header("x-amz-content-sha256", &signed.amz_content_sha256)
+                    .call()
+                    .expect("transport error");
+                assert_eq!(response.status().as_u16(), 200, "{key} {method}");
+                assert_eq!(
+                    response.headers()["x-amz-website-redirect-location"].as_bytes(),
+                    expected,
+                    "{key} {method}"
+                );
+                if method == "GET" {
+                    assert_eq!(response.body_mut().read_to_vec().unwrap(), b"source");
+                }
+            }
+        }
+        cleanup(&bucket, &[source, "redirect-copy", "redirect-replace"]).await;
     });
 }

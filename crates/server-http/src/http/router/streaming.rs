@@ -5,7 +5,9 @@ use super::{
     route_service, CopySourceHeader, EndpointKind, S3Operation, ServiceOperation, ServiceRouteError,
 };
 use crate::error::ServerError;
-use crate::http::request::{parse_upload_part_query_raw, RequestIntake, ServiceRequest};
+use crate::http::request::{
+    parse_upload_part_query_raw, CorsOrigin, RequestIntake, ServiceRequest,
+};
 use crate::http::HttpRequestAdmission;
 use storage::BucketName;
 
@@ -73,16 +75,10 @@ pub(in crate::http) fn route_streaming(
     let Some(op) = select(intake.endpoint(), intake.parts())? else {
         return Ok(StreamingRoute::Buffered(intake));
     };
-    let origin = intake
-        .parts()
-        .headers
-        .get("origin")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
     let parse = || intake.parse(bytes::Bytes::new(), admission.clone());
     Ok(match op {
         StreamingWriteOp::PutObject { bucket, key } => StreamingRoute::PutObject(StreamingPut {
-            request: parse().map_err(StreamingEntryFailure::Parsing)?,
+            request: parse(),
             bucket,
             key,
         }),
@@ -92,11 +88,7 @@ pub(in crate::http) fn route_streaming(
             upload_id,
             part_number,
         } => StreamingRoute::UploadPart {
-            request: parse().map_err(|error| {
-                StreamingEntryFailure::UploadPartBeforeAcquisition(Box::new(
-                    SelectedUploadPartRejection::new(error, bucket.clone(), origin),
-                ))
-            })?,
+            request: parse(),
             bucket,
             key,
             upload_id,
@@ -105,10 +97,8 @@ pub(in crate::http) fn route_streaming(
     })
 }
 
-/// Preserve the rejection stage for ordinary PUT. UploadPart failures still
-/// use the legacy renderer.
+/// UploadPart query-shape failures retain their selected bucket for CORS.
 pub(in crate::http) enum StreamingEntryFailure {
-    Parsing(ServerError),
     Protocol(ServerError),
     UploadPartBeforeAcquisition(Box<SelectedUploadPartRejection>),
 }
@@ -117,11 +107,11 @@ pub(in crate::http) enum StreamingEntryFailure {
 pub(in crate::http) struct SelectedUploadPartRejection {
     error: ServerError,
     bucket: BucketName,
-    origin: Option<String>,
+    origin: Option<CorsOrigin>,
 }
 
 impl SelectedUploadPartRejection {
-    fn new(error: ServerError, bucket: BucketName, origin: Option<String>) -> Self {
+    fn new(error: ServerError, bucket: BucketName, origin: Option<CorsOrigin>) -> Self {
         Self {
             error,
             bucket,
@@ -129,7 +119,7 @@ impl SelectedUploadPartRejection {
         }
     }
 
-    pub(in crate::http) fn into_parts(self) -> (ServerError, BucketName, Option<String>) {
+    pub(in crate::http) fn into_parts(self) -> (ServerError, BucketName, Option<CorsOrigin>) {
         (self.error, self.bucket, self.origin)
     }
 }
@@ -137,7 +127,7 @@ impl SelectedUploadPartRejection {
 impl StreamingEntryFailure {
     pub(in crate::http) fn into_error(self) -> ServerError {
         match self {
-            Self::Protocol(error) | Self::Parsing(error) => error,
+            Self::Protocol(error) => error,
             Self::UploadPartBeforeAcquisition(rejection) => rejection.error,
         }
     }
@@ -211,11 +201,7 @@ fn select(
                             SelectedUploadPartRejection::new(
                                 error,
                                 bucket.clone(),
-                                parts
-                                    .headers
-                                    .get("origin")
-                                    .and_then(|value| value.to_str().ok())
-                                    .map(str::to_owned),
+                                CorsOrigin::from_headers(&parts.headers),
                             ),
                         ))
                     })?;

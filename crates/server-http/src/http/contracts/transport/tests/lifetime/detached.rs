@@ -15,7 +15,7 @@ async fn real_get_cancel_retains_admission_until_detached_synchronous_reader_exi
     let signed = crate::http::tests::setup_scoped_worker_object(&frontend, payload);
     let epoch = signed.request_epoch_seconds;
     let mut raw_request = format!("GET {} HTTP/1.1\r\n", signed.uri);
-    for (name, value) in &signed.headers {
+    for (name, value) in signed.raw_headers() {
         raw_request.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
     }
     raw_request.push_str("Connection: close\r\n\r\n");
@@ -74,7 +74,6 @@ async fn real_get_cancel_retains_admission_until_detached_synchronous_reader_exi
                     crate::http::TransportSecurity::InsecureHttp,
                     epoch,
                 )
-                .unwrap()
                 .with_http_admission(admission.clone());
                 let response = frontend.handle_s3_request(request);
                 assert_eq!(response.status_code, 200);

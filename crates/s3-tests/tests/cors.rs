@@ -7,8 +7,8 @@ use s3_tests::{
     content_md5_header, create_account_regional_bucket_with_credentials, raw_alt_credentials,
     raw_bucket, send_signed_request,
     shape::{assert_shape, error_response_headers, id_headers, shape, ShapeSpec},
-    unique_alt_account_regional_bucket, unique_bucket, RawResponse, SendRetryingOperationAborted,
-    CTX,
+    sign_request_headers_with_credentials, unique_alt_account_regional_bucket, unique_bucket,
+    RawResponse, SendRetryingOperationAborted, SignedRequestCredentials, CTX,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -282,6 +282,261 @@ async fn cleanup(bucket: &str, keys: &[&str]) {
         let _ = s3_tests::delete_object_retrying_operation_aborted(client, bucket, key).await;
     }
     s3_tests::delete_bucket_retrying_operation_aborted(client, bucket).await;
+}
+
+#[test]
+fn test_actual_cors_reflects_raw_origin_after_put_publication() {
+    s3_tests::run(async {
+        let bucket =
+            setup_cors_bucket(vec![simple_rule("https://*.example.org", &["PUT", "GET"])]).await;
+        let key = "raw-origin";
+        let url = format!("{}/{bucket}/{key}", CTX.endpoint());
+        let origin = b"https://\xff.example.org";
+        CTX.client()
+            .put_object()
+            .bucket(&bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"original"))
+            .send()
+            .await
+            .unwrap();
+
+        let signed = |method: &str, body: &[u8], with_origin: bool| {
+            let credentials = SignedRequestCredentials {
+                access_key: CTX.access_key(),
+                secret_key: CTX.secret_key(),
+                region: CTX.region(),
+                tls_ca_pem: CTX.tls_ca_pem(),
+            };
+            let signature = sign_request_headers_with_credentials(
+                method,
+                &url,
+                body,
+                std::iter::empty::<(&str, &str)>(),
+                credentials,
+            );
+            let mut request = agent().request(method, &url);
+            for (name, value) in signature.headers() {
+                request = request.header(name, value);
+            }
+            if with_origin {
+                request = request.header_bytes("Origin", origin);
+            }
+            request.send(body).expect("transport error")
+        };
+
+        let mut put = signed("PUT", b"replacement", true);
+        assert_eq!(
+            put.status().as_u16(),
+            200,
+            "{:?}",
+            put.body_mut().read_to_string()
+        );
+        assert_eq!(
+            put.headers()["access-control-allow-origin"].as_bytes(),
+            origin
+        );
+
+        let mut get = signed("GET", b"", true);
+        assert_eq!(get.status().as_u16(), 200);
+        assert_eq!(
+            get.headers()["access-control-allow-origin"].as_bytes(),
+            origin
+        );
+        assert_eq!(get.body_mut().read_to_vec().unwrap(), b"replacement");
+
+        let mut plain_get = signed("GET", b"", false);
+        assert_eq!(plain_get.status().as_u16(), 200);
+        assert_eq!(plain_get.body_mut().read_to_vec().unwrap(), b"replacement");
+        cleanup(&bucket, &[key]).await;
+    });
+}
+
+#[test]
+fn test_preflight_reflects_original_non_ascii_origin_octets() {
+    s3_tests::run(async {
+        let bucket = setup_cors_bucket(vec![simple_rule("https://*.example.org", &["GET"])]).await;
+        let url = format!("{}/{bucket}", CTX.endpoint());
+        preflight_status_eventually(
+            &url,
+            Some("https://ascii.example.org"),
+            Some("GET"),
+            None,
+            200,
+            "raw-origin preflight setup",
+        )
+        .await;
+        for origin in [
+            b"https://\xff.example.org".as_slice(),
+            "https://ÿ.example.org".as_bytes(),
+        ] {
+            let mut response = agent()
+                .options(&url)
+                .header_bytes("Origin", origin)
+                .header("Access-Control-Request-Method", "GET")
+                .call()
+                .expect("transport error");
+            assert_eq!(
+                response.status().as_u16(),
+                200,
+                "{:?}",
+                response.body_mut().read_to_string()
+            );
+            assert_eq!(
+                response.headers()["access-control-allow-origin"].as_bytes(),
+                origin
+            );
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_preflight_rejects_invalid_requested_header_name() {
+    s3_tests::run(async {
+        let rule = CorsRule::builder()
+            .allowed_origins("https://example.org")
+            .allowed_methods("GET")
+            .allowed_headers("*")
+            .build()
+            .unwrap();
+        let bucket = setup_cors_bucket(vec![rule]).await;
+        let url = format!("{}/{bucket}", CTX.endpoint());
+        preflight_status_eventually(
+            &url,
+            Some("https://example.org"),
+            Some("GET"),
+            Some("x-valid"),
+            200,
+            "invalid-header preflight setup",
+        )
+        .await;
+        for (value, offending) in [
+            (b"x-\xff".as_slice(), "x-ÿ"),
+            (b"x-a, x-\xff".as_slice(), " x-ÿ"),
+            (b"x:a".as_slice(), "x:a"),
+            (b"x a".as_slice(), "x a"),
+        ] {
+            let mut response = agent()
+                .options(&url)
+                .header("Origin", "https://example.org")
+                .header("Access-Control-Request-Method", "GET")
+                .header_bytes("Access-Control-Request-Headers", value)
+                .call()
+                .expect("transport error");
+            assert_eq!(response.status().as_u16(), 400, "{value:?}");
+            let body = response.body_mut().read_to_string().unwrap();
+            assert!(body.contains("<Code>BadRequest</Code>"), "{body}");
+            assert!(
+                body.contains(&format!(
+                    "Access-Control-Request-Headers \"{offending}\" contains invalid character."
+                )),
+                "{body}"
+            );
+            assert!(body.contains("<HostId>"), "{body}");
+            assert!(!body.contains("<Resource>"), "{body}");
+            assert!(!body.contains("&quot;"), "{body}");
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_preflight_header_name_punctuation_and_echo_normalization() {
+    s3_tests::run(async {
+        let rule = CorsRule::builder()
+            .allowed_origins("https://example.org")
+            .allowed_methods("GET")
+            .allowed_headers("*")
+            .build()
+            .unwrap();
+        let bucket = setup_cors_bucket(vec![rule]).await;
+        let url = format!("{}/{bucket}", CTX.endpoint());
+        preflight_status_eventually(
+            &url,
+            Some("https://example.org"),
+            Some("GET"),
+            Some("x-ok"),
+            200,
+            "preflight header setup",
+        )
+        .await;
+        for (value, echoed) in [
+            ("x/a", "x/a"),
+            ("x-(x)", "x-(x)"),
+            ("x-@x", "x-@x"),
+            ("x-a,Y-b", "x-a, y-b"),
+            ("x-a,Y-b,,", "x-a, y-b"),
+            ("x-a,,Y-b", "x-a, , y-b"),
+            ("x-a, ,", "x-a,"),
+        ] {
+            let mut response = agent()
+                .options(&url)
+                .header("Origin", "https://example.org")
+                .header("Access-Control-Request-Method", "GET")
+                .header("Access-Control-Request-Headers", value)
+                .call()
+                .expect("transport error");
+            assert_eq!(response.status().as_u16(), 200, "{value}");
+            assert_eq!(
+                response.headers()["access-control-allow-headers"].as_bytes(),
+                echoed.as_bytes(),
+                "{value}"
+            );
+            assert_eq!(response.body_mut().read_to_vec().unwrap(), b"");
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_preflight_empty_entries_require_explicit_header_permission() {
+    s3_tests::run(async {
+        let rule = CorsRule::builder()
+            .allowed_origins("https://example.org")
+            .allowed_methods("GET")
+            .allowed_headers("x-a")
+            .allowed_headers("x-b")
+            .build()
+            .unwrap();
+        let bucket = setup_cors_bucket(vec![rule]).await;
+        let url = format!("{}/{bucket}", CTX.endpoint());
+        preflight_status_eventually(
+            &url,
+            Some("https://example.org"),
+            Some("GET"),
+            Some("x-a"),
+            200,
+            "explicit-header preflight setup",
+        )
+        .await;
+        for (value, expected_status) in [
+            ("x-a,x-b", 200),
+            ("x-a,,", 200),
+            (",x-a", 403),
+            ("x-a,,x-b", 403),
+            ("x-a, ,", 403),
+        ] {
+            let mut response = agent()
+                .options(&url)
+                .header("Origin", "https://example.org")
+                .header("Access-Control-Request-Method", "GET")
+                .header("Access-Control-Request-Headers", value)
+                .call()
+                .expect("transport error");
+            assert_eq!(response.status().as_u16(), expected_status, "{value}");
+            if expected_status == 403 {
+                let body = response.body_mut().read_to_string().unwrap();
+                assert!(
+                    body.contains("<Code>AccessForbidden</Code>"),
+                    "{value}: {body}"
+                );
+            } else {
+                assert_eq!(response.body_mut().read_to_vec().unwrap(), b"");
+            }
+        }
+        cleanup(&bucket, &[]).await;
+    });
 }
 
 // ── PUT/GET/DELETE CORS configuration ───────────────────────────────────
