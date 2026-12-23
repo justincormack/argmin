@@ -665,10 +665,13 @@ pub(crate) fn percent_decode_bytes(s: &str) -> Vec<u8> {
 
 /// Percent-decode a string (RFC 3986) into UTF-8, rejecting invalid sequences.
 pub(crate) fn percent_decode_strict(s: &str) -> Result<String, ServerError> {
-    let bytes = percent_decode_bytes(s);
-    String::from_utf8(bytes).map_err(|_| ServerError::InvalidURI {
+    percent_decode_strict_utf8(s).map_err(|_| ServerError::InvalidURI {
         reason: "Couldn't parse the specified URI.".to_string(),
     })
+}
+
+pub(crate) fn percent_decode_strict_utf8(s: &str) -> Result<String, std::string::FromUtf8Error> {
+    String::from_utf8(percent_decode_bytes(s))
 }
 
 /// Query components interpret a literal plus as a space. Do this before

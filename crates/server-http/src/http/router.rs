@@ -4,7 +4,7 @@
 /// S3 operation routing from HTTP method + path + query.
 use crate::error::ServerError;
 use crate::http::request::{query_has_key, query_has_param, S3Request, ServiceRequest};
-use storage::{BucketName, ObjectKey};
+use storage::{BucketLookupName, BucketName, ObjectKey};
 
 mod streaming;
 pub use streaming::StreamingPut;
@@ -17,6 +17,12 @@ pub(super) use streaming::{
 pub(super) enum BufferedRoute<'a> {
     Object(ObjectMethod<'a>),
     Legacy(LegacyRoute<'a>),
+}
+
+#[derive(Debug)]
+pub(super) enum BufferedRouteError {
+    S3(S3RouteFailure),
+    S3Control(S3ControlRouteError),
 }
 
 /// The router binds ordinary PUT and GET to their originating request.
@@ -305,9 +311,291 @@ pub(crate) enum S3ControlRouteError {
 
 /// Routing failures retain the endpoint service family needed for rendering.
 #[derive(Debug)]
-pub(crate) enum ServiceRouteError {
-    S3(ServerError),
+pub(in crate::http) enum ServiceRouteError {
+    S3(S3RouteRejection),
     S3Control(S3ControlRouteError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::http) enum S3RouteIdentity {
+    InvalidBucket,
+    MissingBucket,
+    InvalidUri,
+    KeyTooLong,
+    BucketObservationFailed,
+    InvalidKey,
+    NullTarget,
+    BadMethod,
+    MethodNotAllowed,
+    ObjectMethodNotAllowed,
+    MultipartMethodNotAllowed,
+}
+
+#[derive(Debug)]
+enum S3RouteError {
+    InvalidBucket { name: String, reason: String },
+    MissingBucket(String),
+    InvalidUri,
+    KeyTooLong { size: usize, bucket: BucketName },
+    ObservedKeyTooLong(usize),
+    BucketObservationFailed(ServerError),
+    InvalidKey(String),
+    NullTarget,
+    BadMethod,
+    MethodNotAllowed,
+    ObjectMethodNotAllowed,
+    MultipartMethodNotAllowed,
+}
+
+/// Only S3 routing constructs this rejection. The mapper consumes its fixed
+/// identity together with the original cause.
+///
+/// ```compile_fail,E0603
+/// use server_http::http::router::S3RouteRejection;
+/// let _forged: Option<S3RouteRejection> = None;
+/// ```
+#[derive(Debug)]
+pub(in crate::http) struct S3RouteRejection(S3RouteError);
+
+/// Routing owns the cause and the request identity used to render it.
+/// Private construction prevents another request's context from being supplied
+/// at the response boundary.
+///
+/// ```compile_fail,E0603
+/// use server_http::http::router::S3RouteFailure;
+/// fn substitute(_first: S3RouteFailure, _second: S3RouteFailure) {}
+/// ```
+pub(in crate::http) struct S3RouteFailure {
+    rejection: S3RouteRejection,
+    context: crate::http::ResponseTraceMeta,
+    admission: Option<crate::http::HttpRequestAdmission>,
+    origin: Option<Box<crate::http::request::CorsOrigin>>,
+}
+
+/// The only routing failure accepted by the wire mapper. Its constructor is
+/// private to the router; oversized-key failures enter this state only after
+/// the bucket observation has selected the final error.
+///
+/// ```compile_fail,E0603
+/// use server_http::http::router::ResolvedS3RouteFailure;
+/// let _forged: Option<ResolvedS3RouteFailure> = None;
+/// ```
+pub(in crate::http) struct ResolvedS3RouteFailure(S3RouteFailure);
+
+impl std::fmt::Debug for S3RouteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3RouteFailure")
+            .field("rejection", &self.rejection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl S3RouteFailure {
+    fn buffered(request: &ServiceRequest, rejection: S3RouteRejection) -> Self {
+        Self {
+            rejection,
+            context: request.context().clone(),
+            admission: request.request().http_admission.clone(),
+            origin: request.request().cors_origin().map(Box::new),
+        }
+    }
+
+    fn streaming(
+        intake: &crate::http::request::RequestIntake,
+        admission: &crate::http::HttpRequestAdmission,
+        rejection: S3RouteRejection,
+    ) -> Self {
+        Self {
+            rejection,
+            context: intake.context().clone(),
+            admission: Some(admission.clone()),
+            origin: crate::http::request::CorsOrigin::from_headers(&intake.parts().headers)
+                .map(Box::new),
+        }
+    }
+
+    pub(in crate::http) fn into_ready(self) -> Result<ResolvedS3RouteFailure, Self> {
+        if matches!(&self.rejection.0, S3RouteError::KeyTooLong { .. }) {
+            Err(self)
+        } else {
+            Ok(ResolvedS3RouteFailure(self))
+        }
+    }
+
+    fn origin(&self) -> Option<&crate::http::request::CorsOrigin> {
+        self.origin.as_deref()
+    }
+
+    fn context_method(&self) -> &str {
+        &self.context.method
+    }
+
+    fn invalid_bucket_name(&self) -> Option<&str> {
+        match &self.rejection.0 {
+            S3RouteError::InvalidBucket { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Resolve key-length precedence through one bucket handle. The same
+    /// observation supplies CORS, so a bucket recreation cannot change the
+    /// selected error's provenance during response construction.
+    fn observe_bucket(
+        self,
+        coordinator: &crate::coordinator::Coordinator,
+    ) -> (
+        ResolvedS3RouteFailure,
+        Option<crate::coordinator::BucketCorsSource>,
+    ) {
+        let mut pending = match self.into_ready() {
+            Ok(ready) => return (ready, None),
+            Err(pending) => pending,
+        };
+        let S3RouteError::KeyTooLong { ref bucket, .. } = pending.rejection.0 else {
+            unreachable!("only an oversized key remains pending")
+        };
+        let bucket = bucket.clone();
+        let observation = coordinator.admit_storage_route_for_request().map_or_else(
+            |error| crate::coordinator::BucketCorsResult::before_acquisition(Err(error)),
+            |admission| {
+                coordinator.bucket_region_presence_with_cors_on_admitted_route(&admission, &bucket)
+            },
+        );
+        let (result, source) = observation.into_parts();
+        pending.rejection.0 = match result {
+            Ok(true) => match pending.rejection.0 {
+                S3RouteError::KeyTooLong { size, .. } => S3RouteError::ObservedKeyTooLong(size),
+                _ => unreachable!("only an oversized key remains pending"),
+            },
+            Ok(false) => S3RouteError::MissingBucket(bucket.as_str().to_string()),
+            Err(error) => S3RouteError::BucketObservationFailed(error),
+        };
+        (ResolvedS3RouteFailure(pending), Some(source))
+    }
+
+    #[cfg(test)]
+    pub(in crate::http) fn into_error(self) -> ServerError {
+        self.rejection.into_error()
+    }
+}
+
+impl ResolvedS3RouteFailure {
+    fn origin(&self) -> Option<&crate::http::request::CorsOrigin> {
+        self.0.origin()
+    }
+
+    fn context_method(&self) -> &str {
+        self.0.context_method()
+    }
+
+    pub(in crate::http) fn invalid_bucket_name(&self) -> Option<&str> {
+        self.0.invalid_bucket_name()
+    }
+
+    pub(in crate::http) fn into_parts(
+        self,
+    ) -> (
+        S3RouteRejection,
+        crate::http::ResponseTraceMeta,
+        Option<crate::http::HttpRequestAdmission>,
+    ) {
+        (self.0.rejection, self.0.context, self.0.admission)
+    }
+}
+
+impl crate::http::HttpFrontend {
+    pub(in crate::http) fn routing_rejected(
+        &self,
+        failure: S3RouteFailure,
+    ) -> crate::http::DispatchedResponse {
+        let (failure, source) = failure.observe_bucket(&self.coordinator);
+        let origin = failure.origin().cloned();
+        let method = failure.context_method().to_string();
+        let mut response = crate::http::contracts::routing_rejected(failure);
+        if let (Some(origin), Some(source)) = (origin, source) {
+            if let crate::coordinator::BucketCorsSelection::FromBucketSnapshot(xml) =
+                source.selection()
+            {
+                response.add_cors(self.actual_cors_headers_from_config(xml, &origin, &method));
+            }
+        }
+        response
+    }
+}
+
+impl S3RouteRejection {
+    pub(in crate::http) fn reject_before_body_collection(&self) -> bool {
+        matches!(
+            &self.0,
+            S3RouteError::InvalidBucket { .. }
+                | S3RouteError::MissingBucket(_)
+                | S3RouteError::InvalidUri
+                | S3RouteError::KeyTooLong { .. }
+                | S3RouteError::InvalidKey(_)
+                | S3RouteError::NullTarget
+                | S3RouteError::MultipartMethodNotAllowed
+        )
+    }
+
+    pub(in crate::http) fn into_parts(self) -> (S3RouteIdentity, ServerError) {
+        use S3RouteError as E;
+        match self.0 {
+            E::InvalidBucket { reason, .. } => (
+                S3RouteIdentity::InvalidBucket,
+                ServerError::InvalidBucketName { reason },
+            ),
+            E::MissingBucket(name) => (
+                S3RouteIdentity::MissingBucket,
+                ServerError::BucketNotFound { name },
+            ),
+            E::InvalidUri => (
+                S3RouteIdentity::InvalidUri,
+                ServerError::InvalidURI {
+                    reason: "Couldn't parse the specified URI.".to_string(),
+                },
+            ),
+            E::KeyTooLong { size, .. } | E::ObservedKeyTooLong(size) => (
+                S3RouteIdentity::KeyTooLong,
+                ServerError::KeyTooLongError {
+                    size,
+                    max_size_allowed: 1024,
+                },
+            ),
+            E::BucketObservationFailed(error) => (S3RouteIdentity::BucketObservationFailed, error),
+            E::InvalidKey(reason) => (
+                S3RouteIdentity::InvalidKey,
+                ServerError::InvalidRequest { reason },
+            ),
+            E::NullTarget => (
+                S3RouteIdentity::NullTarget,
+                ServerError::InvalidRequest {
+                    reason: "request target contains a null byte".to_string(),
+                },
+            ),
+            E::BadMethod => (
+                S3RouteIdentity::BadMethod,
+                ServerError::BadRequest {
+                    reason: "An error occurred when parsing the HTTP request.".to_string(),
+                },
+            ),
+            E::MethodNotAllowed => (
+                S3RouteIdentity::MethodNotAllowed,
+                ServerError::MethodNotAllowed,
+            ),
+            E::ObjectMethodNotAllowed => (
+                S3RouteIdentity::ObjectMethodNotAllowed,
+                ServerError::MethodNotAllowed,
+            ),
+            E::MultipartMethodNotAllowed => (
+                S3RouteIdentity::MultipartMethodNotAllowed,
+                ServerError::PutMultipartUploadMethodNotAllowed,
+            ),
+        }
+    }
+
+    pub(in crate::http) fn into_error(self) -> ServerError {
+        self.into_parts().1
+    }
 }
 
 /// Service-level operation selected before authentication.
@@ -451,14 +739,20 @@ fn route_s3_control(method: &str, path: &str) -> Result<S3ControlOperation, S3Co
 
 pub(super) fn route_buffered(
     request: &ServiceRequest,
-) -> Result<BufferedRoute<'_>, ServiceRouteError> {
+) -> Result<BufferedRoute<'_>, BufferedRouteError> {
     let req = request.request();
     let operation = route_service(
         request.endpoint(),
         req.method.as_str(),
         req.path(),
         req.query_string(),
-    )?;
+    )
+    .map_err(|error| match error {
+        ServiceRouteError::S3(rejection) => {
+            BufferedRouteError::S3(S3RouteFailure::buffered(request, rejection))
+        }
+        ServiceRouteError::S3Control(rejection) => BufferedRouteError::S3Control(rejection),
+    })?;
     Ok(match operation {
         ServiceOperation::S3(s3) => s3.into_buffered(request),
         ServiceOperation::S3Control(control) => BufferedRoute::Legacy(LegacyRoute {
@@ -470,7 +764,7 @@ pub(super) fn route_buffered(
 
 /// Route a request using only trusted listener configuration and its request
 /// target. Request authority text is deliberately absent from this API.
-pub(crate) fn route_service(
+pub(in crate::http) fn route_service(
     endpoint: EndpointKind,
     method: &str,
     path: &str,
@@ -482,7 +776,7 @@ pub(crate) fn route_service(
                 .map(ServiceOperation::S3Control)
                 .map_err(ServiceRouteError::S3Control)
         }
-        EndpointKind::S3Only | EndpointKind::SharedRegional => route(method, path, query)
+        EndpointKind::S3Only | EndpointKind::SharedRegional => route_typed(method, path, query)
             .map(ServiceOperation::S3)
             .map_err(ServiceRouteError::S3),
         EndpointKind::StsOnly => {
@@ -501,26 +795,30 @@ pub(crate) fn route_service(
 /// - No dot-dash (`.-`) or dash-dot (`-.`)
 /// - Not formatted as an IP address
 /// - Must not start with `xn--` (reserved for IDN/Punycode)
-fn parse_bucket_name(name: &str) -> Result<BucketName, ServerError> {
-    BucketName::try_from(name).map_err(|error| ServerError::InvalidBucketName {
-        reason: error.to_string(),
+fn parse_bucket_name(name: &str) -> Result<BucketName, S3RouteRejection> {
+    BucketName::try_from(name).map_err(|error| {
+        S3RouteRejection(S3RouteError::InvalidBucket {
+            name: name.to_string(),
+            reason: error.to_string(),
+        })
     })
 }
 
 /// Validate an S3 object key.
 /// 1-1024 bytes, no null bytes.
-pub(crate) fn validate_object_key(key: &str) -> Result<(), ServerError> {
+fn validate_object_key(key: &str, bucket: &BucketName) -> Result<(), S3RouteRejection> {
     ObjectKey::try_from(key).map(|_| ()).map_err(|error| {
         if let storage::ObjectKeyError::InvalidLength { length } = error {
             if length > 1024 {
-                return ServerError::KeyTooLongError {
+                return S3RouteRejection(S3RouteError::KeyTooLong {
                     size: length,
-                    max_size_allowed: 1024,
-                };
+                    bucket: bucket.clone(),
+                });
             }
         }
-        ServerError::InvalidRequest {
-            reason: error.to_string(),
+        match error {
+            storage::ObjectKeyError::ContainsNullByte => S3RouteRejection(S3RouteError::NullTarget),
+            _ => S3RouteRejection(S3RouteError::InvalidKey(error.to_string())),
         }
     })
 }
@@ -529,14 +827,30 @@ pub(crate) fn validate_object_key(key: &str) -> Result<(), ServerError> {
 ///
 /// Path-style addressing only: `/<bucket>` or `/<bucket>/<key...>`.
 pub fn route(method: &str, path: &str, query: &str) -> Result<S3Operation, ServerError> {
-    // Split path into segments
-    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    route_typed(method, path, query).map_err(S3RouteRejection::into_error)
+}
+
+fn route_typed(method: &str, path: &str, query: &str) -> Result<S3Operation, S3RouteRejection> {
+    if !matches!(
+        method,
+        "GET" | "PUT" | "POST" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH"
+    ) {
+        return Err(S3RouteRejection(S3RouteError::BadMethod));
+    }
+    // S3 treats exactly two leading slashes as one path separator. Three
+    // retain an empty bucket component. The object key's own slashes remain
+    // untouched, including `/bucket//key`.
+    let trimmed = path
+        .strip_prefix("//")
+        .filter(|rest| !rest.starts_with('/'))
+        .or_else(|| path.strip_prefix('/'))
+        .unwrap_or(path);
 
     if trimmed.is_empty() {
         // Root path: GET / = ListBuckets
         return match method {
             "GET" => Ok(S3Operation::ListBuckets),
-            _ => Err(ServerError::MethodNotAllowed),
+            _ => Err(S3RouteRejection(S3RouteError::MethodNotAllowed)),
         };
     }
 
@@ -550,13 +864,37 @@ pub fn route(method: &str, path: &str, query: &str) -> Result<S3Operation, Serve
         None => (trimmed, None),
     };
 
-    let bucket = parse_bucket_name(bucket)?;
-
-    let decoded_key = key
-        .map(crate::http::request::percent_decode_strict)
-        .transpose()?;
+    let bucket_bytes = crate::http::request::percent_decode_bytes(bucket);
+    let key_bytes = key.map(crate::http::request::percent_decode_bytes);
+    if bucket_bytes.contains(&0) || key_bytes.as_ref().is_some_and(|bytes| bytes.contains(&0)) {
+        return Err(S3RouteRejection(S3RouteError::NullTarget));
+    }
+    // S3 validates the object-key UTF-8 before the bucket name. A decoded NUL
+    // anywhere in the target takes precedence over both checks.
+    let decoded_key = key_bytes
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| S3RouteRejection(S3RouteError::InvalidUri))?;
+    let bucket =
+        String::from_utf8(bucket_bytes).map_err(|_| S3RouteRejection(S3RouteError::InvalidUri))?;
+    let bucket = if is_create_bucket_target(method, key, query) {
+        parse_bucket_name(&bucket)?
+    } else {
+        match BucketName::classify_lookup(&bucket) {
+            BucketLookupName::Current(bucket) => bucket,
+            BucketLookupName::Historical => {
+                return Err(S3RouteRejection(S3RouteError::MissingBucket(bucket)));
+            }
+            BucketLookupName::Invalid(error) => {
+                return Err(S3RouteRejection(S3RouteError::InvalidBucket {
+                    name: bucket,
+                    reason: error.to_string(),
+                }));
+            }
+        }
+    };
     if let Some(ref k) = decoded_key {
-        validate_object_key(k)?;
+        validate_object_key(k, &bucket)?;
     }
 
     match (method, decoded_key) {
@@ -838,7 +1176,7 @@ pub fn route(method: &str, path: &str, query: &str) -> Result<S3Operation, Serve
         ("PUT", Some(_))
             if query_has_key(query, "uploadId") && !query_has_key(query, "partNumber") =>
         {
-            Err(ServerError::PutMultipartUploadMethodNotAllowed)
+            Err(S3RouteRejection(S3RouteError::MultipartMethodNotAllowed))
         }
         ("PUT", Some(key)) if query_has_key(query, "partNumber") => Ok(S3Operation::UploadPart {
             bucket: bucket.clone(),
@@ -873,16 +1211,175 @@ pub fn route(method: &str, path: &str, query: &str) -> Result<S3Operation, Serve
             key,
         }),
 
-        _ => Err(ServerError::MethodNotAllowed),
+        (_, Some(_)) => Err(S3RouteRejection(S3RouteError::ObjectMethodNotAllowed)),
+        _ => Err(S3RouteRejection(S3RouteError::MethodNotAllowed)),
     }
+}
+
+fn is_create_bucket_target(method: &str, key: Option<&str>, query: &str) -> bool {
+    method == "PUT"
+        && key.is_none()
+        && ![
+            "versioning",
+            "object-lock",
+            "encryption",
+            "cors",
+            "tagging",
+            "abac",
+            "lifecycle",
+            "publicAccessBlock",
+            "acl",
+            "ownershipControls",
+            "policy",
+        ]
+        .into_iter()
+        .any(|name| query_has_key(query, name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const _: fn(ResolvedS3RouteFailure) -> crate::http::DispatchedResponse =
+        crate::http::contracts::routing_rejected;
+
     fn bucket_name(name: &str) -> BucketName {
         parse_bucket_name(name).unwrap()
+    }
+
+    #[test]
+    fn s3_route_failures_carry_only_router_selected_identities() {
+        let long_path = format!("/bucket/{}", "x".repeat(1025));
+        for (method, path, query, expected) in [
+            ("GET", "/ab/key", "", S3RouteIdentity::InvalidBucket),
+            (
+                "GET",
+                "/bucket_name/key",
+                "",
+                S3RouteIdentity::MissingBucket,
+            ),
+            ("GET", "/bucket/%80", "", S3RouteIdentity::InvalidUri),
+            ("PUT", long_path.as_str(), "", S3RouteIdentity::KeyTooLong),
+            ("GET", "/bucket/%00", "", S3RouteIdentity::NullTarget),
+            ("GET", "/bucket%00/key", "", S3RouteIdentity::NullTarget),
+            ("FOO", "/bucket/key", "", S3RouteIdentity::BadMethod),
+            ("GET", "/ab/bad%80", "", S3RouteIdentity::InvalidUri),
+            ("GET", "/ab/bad%00%80", "", S3RouteIdentity::NullTarget),
+            ("GET", "/AB/key", "", S3RouteIdentity::InvalidBucket),
+            ("GET", "/a_/key", "", S3RouteIdentity::InvalidBucket),
+            ("GET", "/ab_@/key", "", S3RouteIdentity::InvalidBucket),
+            ("GET", "/ab..cd/key", "", S3RouteIdentity::MissingBucket),
+            ("GET", "/abc-/key", "", S3RouteIdentity::MissingBucket),
+            ("POST", "/", "", S3RouteIdentity::MethodNotAllowed),
+            (
+                "POST",
+                "/bucket/key",
+                "",
+                S3RouteIdentity::ObjectMethodNotAllowed,
+            ),
+            (
+                "PUT",
+                "/bucket/key",
+                "uploadId=upload",
+                S3RouteIdentity::MultipartMethodNotAllowed,
+            ),
+        ] {
+            let Err(ServiceRouteError::S3(rejection)) =
+                route_service(EndpointKind::S3Only, method, path, query)
+            else {
+                panic!("expected an S3 routing rejection for {method} {path}?{query}");
+            };
+            let (identity, source) = rejection.into_parts();
+            assert_eq!(identity, expected);
+            assert!(
+                matches!(
+                    (identity, source),
+                    (
+                        S3RouteIdentity::InvalidBucket,
+                        ServerError::InvalidBucketName { .. }
+                    ) | (
+                        S3RouteIdentity::MissingBucket,
+                        ServerError::BucketNotFound { .. }
+                    ) | (S3RouteIdentity::InvalidUri, ServerError::InvalidURI { .. })
+                        | (
+                            S3RouteIdentity::KeyTooLong,
+                            ServerError::KeyTooLongError { .. }
+                        )
+                        | (
+                            S3RouteIdentity::InvalidKey,
+                            ServerError::InvalidRequest { .. }
+                        )
+                        | (
+                            S3RouteIdentity::NullTarget,
+                            ServerError::InvalidRequest { .. }
+                        )
+                        | (S3RouteIdentity::BadMethod, ServerError::BadRequest { .. })
+                        | (
+                            S3RouteIdentity::MethodNotAllowed,
+                            ServerError::MethodNotAllowed
+                        )
+                        | (
+                            S3RouteIdentity::ObjectMethodNotAllowed,
+                            ServerError::MethodNotAllowed
+                        )
+                        | (
+                            S3RouteIdentity::MultipartMethodNotAllowed,
+                            ServerError::PutMultipartUploadMethodNotAllowed
+                        )
+                ),
+                "router identity and source must describe the same rejection"
+            );
+        }
+    }
+
+    #[test]
+    fn buffered_route_failure_retains_its_selected_request_context() {
+        let request = |path| {
+            ServiceRequest::direct(
+                S3Request::new_for_test(
+                    http::Method::GET,
+                    path,
+                    "",
+                    http::HeaderMap::new(),
+                    Vec::new(),
+                    0,
+                ),
+                std::sync::Arc::from("host"),
+            )
+        };
+        let first = request("/ab/key");
+        let second = request("/cd/key");
+        let Err(BufferedRouteError::S3(failure)) = route_buffered(&first) else {
+            panic!("expected a route failure for the first request");
+        };
+        let ready = failure
+            .into_ready()
+            .expect("invalid bucket needs no observation");
+        let (rejection, context, admission) = ready.into_parts();
+        assert_eq!(rejection.into_parts().0, S3RouteIdentity::InvalidBucket);
+        assert_eq!(context.wire_ids, first.context().wire_ids);
+        assert_ne!(context.wire_ids, second.context().wire_ids);
+        assert_eq!(context.path, first.request().path());
+        assert!(admission.is_none());
+    }
+
+    #[test]
+    fn oversized_route_cannot_enter_the_mapper_before_bucket_observation() {
+        let request = ServiceRequest::direct(
+            S3Request::new_for_test(
+                http::Method::GET,
+                &format!("/bucket/{}", "x".repeat(1025)),
+                "",
+                http::HeaderMap::new(),
+                Vec::new(),
+                0,
+            ),
+            std::sync::Arc::from("host"),
+        );
+        let Err(BufferedRouteError::S3(failure)) = route_buffered(&request) else {
+            panic!("expected an oversized-key route failure");
+        };
+        assert!(failure.into_ready().is_err());
     }
 
     #[test]
@@ -1160,6 +1657,23 @@ mod tests {
     }
 
     #[test]
+    fn leading_slashes_keep_bucket_and_object_key_distinct() {
+        assert_eq!(
+            route("GET", "//bucket/key", "").unwrap(),
+            route("GET", "/bucket/key", "").unwrap()
+        );
+        assert_eq!(
+            route("GET", "/bucket//key", "").unwrap(),
+            S3Operation::GetObject {
+                bucket: bucket_name("bucket"),
+                key: "/key".into(),
+            }
+        );
+        let error = route("GET", "///bucket/key", "").unwrap_err();
+        assert!(matches!(error, ServerError::InvalidBucketName { .. }));
+    }
+
+    #[test]
     fn object_key_allows_control_chars_except_nul() {
         assert!(route("GET", "/bucket/\u{008A}-", "").is_ok());
         assert!(route("GET", "/bucket/\u{0001}-", "").is_ok());
@@ -1170,7 +1684,7 @@ mod tests {
         let err = route("GET", "/bucket/\0", "").unwrap_err();
         match err {
             ServerError::InvalidRequest { reason } => {
-                assert_eq!(reason, "object key must not contain null bytes");
+                assert_eq!(reason, "request target contains a null byte");
             }
             _ => panic!("expected InvalidRequest, got {err:?}"),
         }

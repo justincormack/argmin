@@ -75,8 +75,8 @@ use conditional::{
 use request::{S3Request, ServiceRequest, TransportSecurity};
 use response::{ErrorDiagnostic, S3Response, WireResponseIds};
 use router::{
-    route_buffered, BufferedRoute, EndpointKind, LegacyOperation, LegacyRoute, S3ControlOperation,
-    S3ControlRouteError, ServiceKind, ServiceOperation, ServiceRouteError,
+    route_buffered, BufferedRoute, BufferedRouteError, EndpointKind, LegacyOperation, LegacyRoute,
+    S3ControlOperation, S3ControlRouteError, ServiceKind, ServiceOperation,
 };
 use s3_types::{
     parse_account_regional_bucket_name, requires_sigv4, BucketLifecycleConfiguration,
@@ -1379,27 +1379,22 @@ impl HttpFrontend {
             );
             match route_buffered(&request) {
                 Ok(op) => op,
-                Err(ServiceRouteError::S3(err)) => {
-                    return contracts::routing_rejected(
-                        err,
-                        s3req.path(),
-                        s3req.http_admission.clone(),
-                        context,
-                    );
+                Err(BufferedRouteError::S3(failure)) => {
+                    return self.routing_rejected(failure);
                 }
-                Err(ServiceRouteError::S3Control(S3ControlRouteError::InvalidUri { uri })) => {
+                Err(BufferedRouteError::S3Control(S3ControlRouteError::InvalidUri { uri })) => {
                     return DispatchedResponse::legacy(
                         S3Response::s3_control_invalid_uri(&uri, wire_ids),
                         context,
                     );
                 }
-                Err(ServiceRouteError::S3Control(S3ControlRouteError::EmptyBadRequest)) => {
+                Err(BufferedRouteError::S3Control(S3ControlRouteError::EmptyBadRequest)) => {
                     return DispatchedResponse::legacy(
                         S3Response::outer_empty_bad_request(),
                         context,
                     );
                 }
-                Err(ServiceRouteError::S3Control(S3ControlRouteError::FrontendBadRequest)) => {
+                Err(BufferedRouteError::S3Control(S3ControlRouteError::FrontendBadRequest)) => {
                     return DispatchedResponse::legacy(
                         S3Response::s3_control_frontend_bad_request(wire_ids),
                         context,

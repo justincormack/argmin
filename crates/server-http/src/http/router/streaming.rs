@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    route_service, CopySourceHeader, EndpointKind, S3Operation, ServiceOperation, ServiceRouteError,
+    route_service, CopySourceHeader, EndpointKind, S3Operation, S3RouteFailure, S3RouteRejection,
+    ServiceOperation, ServiceRouteError,
 };
 use crate::error::ServerError;
 use crate::http::request::{
@@ -72,7 +73,15 @@ pub(in crate::http) fn route_streaming(
     intake: RequestIntake,
     admission: &HttpRequestAdmission,
 ) -> Result<StreamingRoute, StreamingEntryFailure> {
-    let Some(op) = select(intake.endpoint(), intake.parts())? else {
+    let op = select(intake.endpoint(), intake.parts()).map_err(|error| match error {
+        StreamingSelectionFailure::Protocol(rejection) => StreamingEntryFailure::Protocol(
+            S3RouteFailure::streaming(&intake, admission, rejection),
+        ),
+        StreamingSelectionFailure::UploadPartBeforeAcquisition(rejection) => {
+            StreamingEntryFailure::UploadPartBeforeAcquisition(rejection)
+        }
+    })?;
+    let Some(op) = op else {
         return Ok(StreamingRoute::Buffered(intake));
     };
     let parse = || intake.parse(bytes::Bytes::new(), admission.clone());
@@ -99,7 +108,22 @@ pub(in crate::http) fn route_streaming(
 
 /// UploadPart query-shape failures retain their selected bucket for CORS.
 pub(in crate::http) enum StreamingEntryFailure {
-    Protocol(ServerError),
+    Protocol(S3RouteFailure),
+    UploadPartBeforeAcquisition(Box<SelectedUploadPartRejection>),
+}
+
+#[cfg(test)]
+impl StreamingEntryFailure {
+    pub(in crate::http) fn into_error(self) -> ServerError {
+        match self {
+            Self::Protocol(failure) => failure.into_error(),
+            Self::UploadPartBeforeAcquisition(rejection) => rejection.error,
+        }
+    }
+}
+
+enum StreamingSelectionFailure {
+    Protocol(S3RouteRejection),
     UploadPartBeforeAcquisition(Box<SelectedUploadPartRejection>),
 }
 
@@ -124,15 +148,6 @@ impl SelectedUploadPartRejection {
     }
 }
 
-impl StreamingEntryFailure {
-    pub(in crate::http) fn into_error(self) -> ServerError {
-        match self {
-            Self::Protocol(error) => error,
-            Self::UploadPartBeforeAcquisition(rejection) => rejection.error,
-        }
-    }
-}
-
 /// Identifies which streaming write operation a request maps to.
 #[derive(Debug, PartialEq)]
 pub(in crate::http) enum StreamingWriteOp {
@@ -152,13 +167,16 @@ pub(in crate::http) enum StreamingWriteOp {
 pub(in crate::http) fn is_streaming_write(
     parts: &http::request::Parts,
 ) -> Result<Option<StreamingWriteOp>, ServerError> {
-    select(EndpointKind::S3Only, parts).map_err(StreamingEntryFailure::into_error)
+    select(EndpointKind::S3Only, parts).map_err(|error| match error {
+        StreamingSelectionFailure::Protocol(rejection) => rejection.into_error(),
+        StreamingSelectionFailure::UploadPartBeforeAcquisition(rejection) => rejection.error,
+    })
 }
 
 fn select(
     endpoint_kind: EndpointKind,
     parts: &http::request::Parts,
-) -> Result<Option<StreamingWriteOp>, StreamingEntryFailure> {
+) -> Result<Option<StreamingWriteOp>, StreamingSelectionFailure> {
     if endpoint_kind == EndpointKind::StsOnly || parts.method != http::Method::PUT {
         return Ok(None);
     }
@@ -174,11 +192,8 @@ fn select(
         Ok(ServiceOperation::S3Control(_)) | Err(ServiceRouteError::S3Control(_)) => {
             return Ok(None);
         }
-        Err(ServiceRouteError::S3(
-            err @ (ServerError::PutMultipartUploadMethodNotAllowed
-            | ServerError::KeyTooLongError { .. }),
-        )) => {
-            return Err(StreamingEntryFailure::Protocol(err));
+        Err(ServiceRouteError::S3(err)) if err.reject_before_body_collection() => {
+            return Err(StreamingSelectionFailure::Protocol(err));
         }
         Err(ServiceRouteError::S3(_)) => return Ok(None),
     };
@@ -197,7 +212,7 @@ fn select(
             let (upload_id, part_number) =
                 parse_upload_part_query_raw(query, ServerError::UploadPartMissingUploadId)
                     .map_err(|error| {
-                        StreamingEntryFailure::UploadPartBeforeAcquisition(Box::new(
+                        StreamingSelectionFailure::UploadPartBeforeAcquisition(Box::new(
                             SelectedUploadPartRejection::new(
                                 error,
                                 bucket.clone(),

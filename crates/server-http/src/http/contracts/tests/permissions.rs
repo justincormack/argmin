@@ -323,7 +323,7 @@ fn protocol_intake_authority_is_stage_bounded_and_never_operation_authority() {
         "/",
         "",
     ));
-    assert!(protocol.permits(
+    assert!(!protocol.permits(
         Stage::Routing,
         &E::KeyTooLongError {
             size: 1025,

@@ -20,6 +20,7 @@ pub(in crate::http) use handoff::{prime, s3_response_to_hyper, ResponseOwner, Re
 enum Channel {
     OrdinaryXml,
     EmptyNotModified,
+    EmptyRouting,
     AbortStream,
 }
 
@@ -69,6 +70,7 @@ enum Identity {
     WriteSubjectMissing,
     NotModified,
     Xml(XmlIdentity),
+    Routing(crate::http::router::S3RouteIdentity),
     InvariantInternal,
     CommittedReadFailure,
     CommittedWorkerFailure,
@@ -114,11 +116,23 @@ source_identities! {
     Integrity => ServerError::IntegrityError { .. },
     IdentityProvider => ServerError::IdentityProvider(_),
     ProtocolAdmissionPressure => ServerError::SlowDown,
-    ProtocolInvalidBucket => ServerError::InvalidBucketName { .. },
-    ProtocolInvalidUri => ServerError::InvalidURI { .. },
-    ProtocolKeyTooLong => ServerError::KeyTooLongError { .. },
-    ProtocolMethodNotAllowed => ServerError::MethodNotAllowed,
-    ProtocolMultipartMethodNotAllowed => ServerError::PutMultipartUploadMethodNotAllowed,
+}
+
+pub(super) fn routing_rejected(
+    failure: crate::http::router::ResolvedS3RouteFailure,
+) -> DispatchedResponse {
+    let (identity, source, context, admission, response) =
+        S3Response::routing_rejected(failure).into_parts();
+    let contract = Contract::protocol_context(&context.path, admission, &context);
+    let authority = contract.authority(Stage::Routing);
+    finish_selected(
+        &authority,
+        Arc::new(source),
+        (Identity::Routing(identity), response),
+        policy_for(&context.wire_ids),
+        None,
+        None,
+    )
 }
 
 // MissingAuth is consumed into the anonymous principal. Header credential
@@ -1031,6 +1045,8 @@ fn finish_selected(
         identity,
         channel: if identity == Identity::NotModified {
             Channel::EmptyNotModified
+        } else if identity == Identity::Routing(crate::http::router::S3RouteIdentity::NullTarget) {
+            Channel::EmptyRouting
         } else {
             Channel::OrdinaryXml
         },

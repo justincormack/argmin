@@ -8,7 +8,7 @@ use aws_lc_rs::{digest, hmac};
 use aws_sdk_s3::primitives::ByteStream;
 use base64::Engine;
 use s3_tests::{
-    assert_s3_err_code,
+    assert_s3_err_code, send_signed_request,
     shape::{assert_shape, error_response_headers, expected_error, shape},
     unique_account_regional_bucket, unique_bucket, SignedRequestCredentials, CTX,
 };
@@ -2464,6 +2464,407 @@ fn test_header_sigv4_error_precedence_cross_product() {
 }
 
 // ── Group: request.rs error paths ──────────────────────────────────────
+
+#[test]
+fn test_routing_bucket_rejection_shapes() {
+    let unique = unique_bucket();
+    let underscored = unique.replacen('-', "_", 1);
+    let uppercase = unique.to_ascii_uppercase();
+    let trailing_hyphen = format!("{unique}-");
+    let long_lookup = "a".repeat(255);
+    let overlong = "a".repeat(256);
+    for (method, path, status, code, detail) in [
+        (
+            "GET",
+            "/ab/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>ab</BucketName>".to_string(),
+        ),
+        (
+            "PUT",
+            "/ab/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>ab</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            format!("/{underscored}/key"),
+            404,
+            "NoSuchBucket",
+            format!("<BucketName>{underscored}</BucketName>"),
+        ),
+        (
+            "GET",
+            format!("/{uppercase}/key"),
+            404,
+            "NoSuchBucket",
+            format!("<BucketName>{uppercase}</BucketName>"),
+        ),
+        (
+            "PUT",
+            format!("/{underscored}"),
+            400,
+            "InvalidBucketName",
+            format!("<BucketName>{underscored}</BucketName>"),
+        ),
+        (
+            "GET",
+            "/abc%40def/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>abc@def</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            "/AB/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>AB</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            "/a_/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>a_</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            "/ab_@/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>ab_@</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            "/ab..cd/key".to_string(),
+            404,
+            "NoSuchBucket",
+            "<BucketName>ab..cd</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            format!("/{trailing_hyphen}/key"),
+            404,
+            "NoSuchBucket",
+            format!("<BucketName>{trailing_hyphen}</BucketName>"),
+        ),
+        (
+            "GET",
+            format!("/{long_lookup}/key"),
+            404,
+            "NoSuchBucket",
+            format!("<BucketName>{long_lookup}</BucketName>"),
+        ),
+        (
+            "GET",
+            format!("/{overlong}/key"),
+            400,
+            "InvalidBucketName",
+            format!("<BucketName>{overlong}</BucketName>"),
+        ),
+        (
+            "GET",
+            "/abc%22def/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>abc\"def</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            "/abc%01def/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>abc&#1;def</BucketName>".to_string(),
+        ),
+        (
+            "GET",
+            "/abc%1Fdef/key".to_string(),
+            400,
+            "InvalidBucketName",
+            "<BucketName>abc&#31;def</BucketName>".to_string(),
+        ),
+    ] {
+        let (actual, body) = raw_signed_request(method, &path, b"");
+        assert_eq!(actual, status, "{method} {path}: {body}");
+        assert!(
+            body.contains(&format!("<Code>{code}</Code>")),
+            "{method} {path}: {body}"
+        );
+        assert!(body.contains(&detail), "{method} {path}: {body}");
+        assert!(body.contains("<HostId>"), "{method} {path}: {body}");
+        assert!(!body.contains("<Resource>"), "{method} {path}: {body}");
+    }
+}
+
+#[test]
+fn test_routing_historical_lookup_name_classification() {
+    let unique = unique_bucket();
+    for (name, code) in [
+        (unique.to_ascii_uppercase(), "NoSuchBucket"),
+        (unique.replacen('-', "_", 1), "NoSuchBucket"),
+        ("a".repeat(255), "NoSuchBucket"),
+        ("AB".to_string(), "InvalidBucketName"),
+    ] {
+        let path = format!("/{name}/key");
+        let (status, body) = raw_signed_request("GET", &path, b"");
+        assert_eq!(
+            status,
+            if code == "NoSuchBucket" { 404 } else { 400 },
+            "{path}: {body}"
+        );
+        assert!(
+            body.contains(&format!("<Code>{code}</Code>")),
+            "{path}: {body}"
+        );
+    }
+}
+
+#[test]
+fn test_routing_key_length_and_leading_slashes() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let missing_bucket = unique_bucket();
+        let key = "x".repeat(1025);
+        for method in ["GET", "PUT"] {
+            for (target, status, code) in [
+                (bucket.as_str(), 400, "KeyTooLongError"),
+                (missing_bucket.as_str(), 404, "NoSuchBucket"),
+            ] {
+                let path = format!("/{target}/{key}");
+                let (actual, body) = raw_signed_request(method, &path, b"");
+                assert_eq!(actual, status, "{method} {path}: {body}");
+                assert!(
+                    body.contains(&format!("<Code>{code}</Code>")),
+                    "{method} {path}: {body}"
+                );
+            }
+        }
+
+        let path = format!("/{bucket}/key");
+        let (put_status, put_body) = raw_signed_request("PUT", &path, b"slash-object");
+        assert_eq!(put_status, 200, "{put_body}");
+        let (double_status, double_body) =
+            raw_signed_request("GET", &format!("//{bucket}/key"), b"");
+        assert_eq!(double_status, 200, "{double_body}");
+        assert_eq!(double_body, "slash-object");
+        let (triple_status, triple_body) =
+            raw_signed_request("GET", &format!("///{bucket}/key"), b"");
+        assert_eq!(triple_status, 400, "{triple_body}");
+        assert!(
+            triple_body.contains("<Code>InvalidBucketName</Code>"),
+            "{triple_body}"
+        );
+        assert!(
+            triple_body.contains("<BucketName></BucketName>"),
+            "{triple_body}"
+        );
+        let (key_slash_status, key_slash_body) =
+            raw_signed_request("GET", &format!("/{bucket}//key"), b"");
+        assert_eq!(key_slash_status, 404, "{key_slash_body}");
+        assert!(
+            key_slash_body.contains("<Code>NoSuchKey</Code>"),
+            "{key_slash_body}"
+        );
+        cleanup(&bucket, &["key"]).await;
+    });
+}
+
+#[test]
+fn test_routing_oversized_key_connection_closure() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        let missing = unique_bucket();
+        let key = "x".repeat(1025);
+        for method in ["GET", "PUT", "HEAD"] {
+            for origin in [None, Some("https://example.com")] {
+                let headers = origin.into_iter().map(|value| ("Origin", value));
+                for (name, status, close) in
+                    [(bucket.as_str(), 400, true), (missing.as_str(), 404, false)]
+                {
+                    let response = send_signed_request(
+                        method,
+                        &format!("{}/{name}/{key}", CTX.endpoint()),
+                        b"",
+                        headers.clone(),
+                    );
+                    assert_eq!(
+                        response.status, status,
+                        "{method} {name} {origin:?}: {}",
+                        response.body
+                    );
+                    assert_eq!(
+                        s3_tests::raw_response_header(&response, "connection") == Some("close"),
+                        close,
+                        "{method} {name} {origin:?}: {response:?}"
+                    );
+                }
+            }
+        }
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_routing_object_rejection_shapes() {
+    s3_tests::run(async {
+        let bucket = setup_bucket().await;
+        for method in ["GET", "PUT"] {
+            let path = format!("/{bucket}/bad%80key");
+            let (status, body) = raw_signed_request(method, &path, b"");
+            assert_eq!(status, 400, "{method}: {body}");
+            assert!(body.contains("<Code>InvalidURI</Code>"), "{method}: {body}");
+            assert!(
+                body.contains(&format!("<URI>{path}</URI>")),
+                "{method}: {body}"
+            );
+            assert!(body.contains("<HostId>"), "{method}: {body}");
+            assert!(!body.contains("<Resource>"), "{method}: {body}");
+
+            let response = send_signed_request(
+                method,
+                &format!("{}/{bucket}/bad%00key", CTX.endpoint()),
+                b"",
+                std::iter::empty::<(&str, &str)>(),
+            );
+            assert_eq!(response.status, 400, "{method}: {}", response.body);
+            assert!(response.body.is_empty(), "{method}: {}", response.body);
+            for (name, value) in [("content-length", "0"), ("connection", "close")] {
+                assert!(
+                    response
+                        .headers
+                        .iter()
+                        .any(
+                            |(actual_name, actual_value)| actual_name.eq_ignore_ascii_case(name)
+                                && actual_value == value
+                        ),
+                    "{method}: missing {name}: {response:?}"
+                );
+            }
+            for name in ["x-amz-request-id", "x-amz-id-2"] {
+                assert!(
+                    response
+                        .headers
+                        .iter()
+                        .any(
+                            |(actual_name, value)| actual_name.eq_ignore_ascii_case(name)
+                                && !value.is_empty()
+                        ),
+                    "{method}: missing {name}: {response:?}"
+                );
+            }
+        }
+        let response = send_signed_request(
+            "POST",
+            &format!("{}/{bucket}/key", CTX.endpoint()),
+            b"",
+            std::iter::empty::<(&str, &str)>(),
+        );
+        assert_eq!(response.status, 405, "{}", response.body);
+        assert!(
+            response
+                .body
+                .contains("<Method>POST</Method><ResourceType>OBJECT</ResourceType>"),
+            "{}",
+            response.body
+        );
+        assert!(response.body.contains("<HostId>"), "{}", response.body);
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("allow")
+                    && value == "HEAD, DELETE, GET, PUT"),
+            "{:?}",
+            response.headers
+        );
+        cleanup(&bucket, &[]).await;
+    });
+}
+
+#[test]
+fn test_routing_precedence_and_connection_closure() {
+    let endpoint = CTX.endpoint();
+    let invalid_bucket = send_signed_request(
+        "GET",
+        &format!("{endpoint}/ab/key"),
+        b"",
+        std::iter::empty::<(&str, &str)>(),
+    );
+    assert_eq!(invalid_bucket.status, 400, "{invalid_bucket:?}");
+    assert!(invalid_bucket
+        .body
+        .contains("<Code>InvalidBucketName</Code>"));
+    assert!(invalid_bucket
+        .headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("connection") && value == "close"));
+
+    let invalid_uri = send_signed_request(
+        "GET",
+        &format!("{endpoint}/bucket/bad%80key"),
+        b"",
+        std::iter::empty::<(&str, &str)>(),
+    );
+    assert_eq!(invalid_uri.status, 400, "{invalid_uri:?}");
+    assert!(invalid_uri.body.contains("<Code>InvalidURI</Code>"));
+    assert!(invalid_uri
+        .headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("connection") && value == "close"));
+
+    let (_, key_before_bucket) = raw_signed_request("GET", "/ab/bad%80", b"");
+    assert!(
+        key_before_bucket.contains("<Code>InvalidURI</Code>"),
+        "{key_before_bucket}"
+    );
+    for path in [
+        "/ab/bad%00%80".to_string(),
+        "/ab%00/bad%80".to_string(),
+        format!("/ab/{}%00", "x".repeat(1025)),
+    ] {
+        let response = send_signed_request(
+            "GET",
+            &format!("{endpoint}{path}"),
+            b"",
+            std::iter::empty::<(&str, &str)>(),
+        );
+        assert_eq!(response.status, 400, "{path}: {response:?}");
+        assert!(response.body.is_empty(), "{path}: {response:?}");
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("content-length") && value == "0"),
+            "{path}: {response:?}"
+        );
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("connection") && value == "close"),
+            "{path}: {response:?}"
+        );
+    }
+
+    let unknown_method = send_signed_request(
+        "FOO",
+        &format!("{endpoint}/abc/key"),
+        b"",
+        std::iter::empty::<(&str, &str)>(),
+    );
+    assert_eq!(unknown_method.status, 400, "{unknown_method:?}");
+    assert!(unknown_method.body.contains("<Code>BadRequest</Code><Message>An error occurred when parsing the HTTP request.</Message>"), "{unknown_method:?}");
+    assert!(
+        unknown_method
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("connection") && value == "close"),
+        "{unknown_method:?}"
+    );
+}
 
 /// PUT with invalid percent-encoded UTF-8 in the object key should fail.
 /// e.g. `%80` is not valid UTF-8 (it's a continuation byte without a leader).

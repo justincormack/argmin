@@ -1009,12 +1009,28 @@ async fn handle(
             // alive until Hyper has delivered the response body; dropping it
             // first can close the connection after only the response headers.
             let resp = match failure {
-                StreamingEntryFailure::Protocol(err) => super::contracts::routing_rejected(
-                    err,
-                    "",
-                    Some(request_admission.clone()),
-                    &response_trace,
-                ),
+                StreamingEntryFailure::Protocol(failure) => match failure.into_ready() {
+                    Ok(ready) => super::contracts::routing_rejected(ready),
+                    Err(pending) => {
+                        let state_ref = Arc::clone(&state);
+                        spawn_blocking_with_trace(response_trace.context.clone(), move || {
+                                #[cfg(test)]
+                                super::contracts::testing::before_request_worker(
+                                    &state_ref.host_id,
+                                    super::contracts::testing::RequestWorkerPoint::RoutingBucketObservation,
+                                );
+                                acquire_frontend(&state_ref).routing_rejected(pending)
+                            })
+                            .await
+                            .unwrap_or_else(|failure| {
+                                super::contracts::protocol_worker_failed(
+                                    &response_trace,
+                                    Some(request_admission.clone()),
+                                    failure,
+                                )
+                            })
+                    }
+                },
                 StreamingEntryFailure::UploadPartBeforeAcquisition(rejection) => {
                     let (error, bucket, origin) = rejection.into_parts();
                     let mut resp = DispatchedResponse::legacy(

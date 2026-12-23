@@ -154,12 +154,24 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
         "get-body",
         "dispatcher-route",
         "put-uri",
+        "get-uri",
+        "get-short-bucket",
+        "put-short-bucket",
+        "get-underscore-bucket",
+        "get-quoted-bucket",
+        "get-control-bucket",
+        "get-key-utf8-before-bucket",
+        "unknown-method",
+        "key-observation-worker",
     ] {
         for cancel in [false, true] {
             let tmp = test_util::tempdir();
             let mut frontend = setup_frontend(tmp.path());
             let host = format!("protocol-{case}-{cancel}");
             Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host.as_str());
+            if matches!(case, "put-route" | "key-observation-worker") {
+                create_test_bucket(&frontend, "contract-bucket");
+            }
             let state = Arc::new(ServerState {
                 pool: vec![frontend],
                 host_id: Arc::from(host.as_str()),
@@ -176,6 +188,12 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             let observer = testing::observe_host(&host, move |event| {
                 let _ = tx.send(event);
             });
+            if case == "key-observation-worker" {
+                observer.panic_next_request_worker(
+                    testing::RequestWorkerPoint::RoutingBucketObservation,
+                    Box::new("bucket observation worker panic"),
+                );
+            }
             let released = observer.next_mapped_release();
             let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
             let drop_tx = Mutex::new(Some(drop_tx));
@@ -216,7 +234,16 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
                     raw.resize(raw.len() + MAX_BUFFERED_CONTROL_BODY_SIZE + 1, b'x'); raw
                 },
                 "dispatcher-route" => b"POST /contract-bucket/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                "put-uri" => b"PUT /contract-bucket/bad%80key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                "put-uri" => b"PUT /contract-bucket/bad%80key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                "get-uri" => b"GET /contract-bucket/bad%80key HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+                "get-short-bucket" => b"GET /ab/key HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+                "put-short-bucket" => b"PUT /ab/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                "get-underscore-bucket" => b"GET /contract_bucket/key HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_vec(),
+                "get-quoted-bucket" => b"GET /abc%22def/key HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+                "get-control-bucket" => b"GET /abc%1Fdef/key HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+                "get-key-utf8-before-bucket" => b"GET /ab/bad%80key HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+                "unknown-method" => b"FOO /contract-bucket/key HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+                "key-observation-worker" => format!("PUT /contract-bucket/{} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "x".repeat(1025)).into_bytes(),
                 _ => unreachable!(),
             };
             // Leave PUT and oversized GET bodies incomplete, with additional
@@ -237,30 +264,60 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             assert_eq!(event.channel, "OrdinaryXml");
             assert!(!event.evaluation_matches);
             let (stage, identity, status) = match case {
-                "put-route" => ("Routing", "Xml(ProtocolKeyTooLong)", 400),
+                "put-route" => ("Routing", "Routing(KeyTooLong)", 400),
                 "get-body" => ("RequestBody", "BodyCollection(TooLarge)", 400),
-                "dispatcher-route" => ("Routing", "Xml(ProtocolMethodNotAllowed)", 405),
-                "put-uri" => ("Routing", "Xml(ProtocolInvalidUri)", 400),
+                "dispatcher-route" => ("Routing", "Routing(ObjectMethodNotAllowed)", 405),
+                "put-uri" | "get-uri" | "get-key-utf8-before-bucket" => ("Routing", "Routing(InvalidUri)", 400),
+                "get-short-bucket" | "put-short-bucket" | "get-quoted-bucket" | "get-control-bucket" => {
+                    ("Routing", "Routing(InvalidBucket)", 400)
+                }
+                "get-underscore-bucket" => ("Routing", "Routing(MissingBucket)", 404),
+                "unknown-method" => ("Routing", "Routing(BadMethod)", 400),
+                "key-observation-worker" => ("Worker", "Xml(Internal)", 500),
                 _ => unreachable!(),
             };
             assert_eq!(event.stage, stage);
             assert_eq!(event.identity, identity);
             assert_eq!(event.wire_status, status);
             assert!(event.source.upgrade().is_some());
+            if case == "key-observation-worker" {
+                assert!(event.request_worker.as_ref().unwrap().upgrade().unwrap().is_panic());
+            }
             assert_eq!(state.request_semaphore.available_permits(), 0);
             let wire = String::from_utf8(gate.lock().unwrap().bytes.clone()).unwrap();
             assert_eq!(wire.matches("HTTP/1.1 ").count(), 1);
             let response = ContractWireResponse::from_wire(&wire);
             assert_eq!(response.status, status);
-            let request_id = response.assert_xml_headers(&host, None);
+            let request_id = if case == "dispatcher-route" {
+                assert_eq!(response.headers.get("content-type").map(String::as_str), Some("application/xml"));
+                assert_eq!(response.headers.get("server").map(String::as_str), Some("AmazonS3"));
+                assert_eq!(response.headers.get("x-amz-id-2").map(String::as_str), Some(host.as_str()));
+                assert_eq!(response.headers.get("x-amz-bucket-region"), None);
+                response.headers.get("x-amz-request-id").unwrap().as_str()
+            } else {
+                response.assert_xml_headers(&host, None)
+            };
             let expected = match case {
                 "put-route" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>KeyTooLongError</Code><Message>Your key is too long</Message><Size>1025</Size><MaxSizeAllowed>1024</MaxSizeAllowed><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
                 "get-body" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MaxMessageLengthExceeded</Code><Message>Your request was too big.</Message><MaxMessageLengthBytes>2621440</MaxMessageLengthBytes><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
-                "dispatcher-route" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MethodNotAllowed</Code><Message>method not allowed</Message><Resource>/contract-bucket/key</Resource><RequestId>{request_id}</RequestId></Error>"),
-                "put-uri" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidURI</Code><Message>Couldn't parse the specified URI.</Message><Resource>/contract-bucket/bad%80key</Resource><RequestId>{request_id}</RequestId></Error>"),
+                "dispatcher-route" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MethodNotAllowed</Code><Message>The specified method is not allowed against this resource.</Message><Method>POST</Method><ResourceType>OBJECT</ResourceType><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "put-uri" | "get-uri" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidURI</Code><Message>Couldn't parse the specified URI.</Message><URI>/contract-bucket/bad%80key</URI><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "get-key-utf8-before-bucket" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidURI</Code><Message>Couldn't parse the specified URI.</Message><URI>/ab/bad%80key</URI><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "get-short-bucket" | "put-short-bucket" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidBucketName</Code><Message>The specified bucket is not valid.</Message><BucketName>ab</BucketName><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "get-quoted-bucket" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidBucketName</Code><Message>The specified bucket is not valid.</Message><BucketName>abc\"def</BucketName><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "get-control-bucket" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidBucketName</Code><Message>The specified bucket is not valid.</Message><BucketName>abc&#31;def</BucketName><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "get-underscore-bucket" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message><BucketName>contract_bucket</BucketName><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "unknown-method" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>BadRequest</Code><Message>An error occurred when parsing the HTTP request.</Message><RequestId>{request_id}</RequestId><HostId>{host}</HostId></Error>"),
+                "key-observation-worker" => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message><Resource>/contract-bucket/{}</Resource><RequestId>{request_id}</RequestId></Error>", "x".repeat(1025)),
                 _ => unreachable!(),
             };
             assert_eq!(response.body, expected);
+            if case == "dispatcher-route" {
+                assert_eq!(
+                    response.headers.get("allow").map(String::as_str),
+                    Some("HEAD, DELETE, GET, PUT")
+                );
+            }
             assert_eq!(
                 response.headers.get("connection").map(String::as_str),
                 Some("close")
@@ -289,9 +346,175 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
             }
             released.await.unwrap();
             assert!(event.source.upgrade().is_none());
+            if case == "key-observation-worker" {
+                assert!(event.request_worker.as_ref().unwrap().upgrade().is_none());
+            }
             assert_eq!(state.request_semaphore.available_permits(), 1);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nul_object_keys_receive_empty_routing_rejection_and_close_connection() {
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    let host = "empty-routing-protocol";
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _observer = crate::http::contracts::testing::observe_host(host, move |event| {
+        let _ = tx.send(event);
+    });
+    let (addr, _server_guard) = start_test_server(frontend).await;
+    for method in ["GET", "PUT"] {
+        for target in ["/bucket/bad%00key", "/buck%00et/key", "/ab/bad%80%00key"] {
+            let mut stream = StdTcpStream::connect(&addr).unwrap();
+            stream
+                .write_all(
+                    format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+            let wire = read_http_response(&mut stream, Duration::from_secs(5));
+            let response = ContractWireResponse::from_wire(&wire);
+            assert_eq!(response.status, 400, "{method} {target}: {wire}");
+            assert!(response.body.is_empty(), "{method} {target}: {wire}");
+            assert_eq!(response.headers.get("content-length").map(String::as_str), Some("0"));
+            assert_eq!(response.headers.get("connection").map(String::as_str), Some("close"));
+            assert!(response.headers.contains_key("x-amz-request-id"));
+            assert_eq!(response.headers.get("x-amz-id-2").map(String::as_str), Some(host));
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event.identity, "Routing(NullTarget)");
+            assert_eq!(event.channel, "EmptyRouting");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).unwrap(), 0, "{method} {target}: connection not closed");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_put_targets_precede_large_body_collection() {
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    let (addr, _server_guard) = start_test_server(frontend).await;
+    for (target, code) in [
+        ("/bucket/bad%00key", None),
+        ("/bucket/bad%80key", Some("InvalidURI")),
+        ("/ab/key", Some("InvalidBucketName")),
+    ] {
+        let mut stream = StdTcpStream::connect(&addr).unwrap();
+        let body = vec![b'x'; 3 * 1024 * 1024];
+        stream.write_all(format!("PUT {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        writer.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let send = std::thread::spawn(move || {
+            // Early rejection can close the connection while the body is in flight.
+            let _ = writer.write_all(&body);
+        });
+        let wire = read_http_response(&mut stream, Duration::from_secs(5));
+        send.join().unwrap();
+        let response = ContractWireResponse::from_wire(&wire);
+        assert_eq!(response.status, 400, "{target}: {wire}");
+        match code {
+            Some(code) => assert!(response.body.contains(&format!("<Code>{code}</Code>")), "{target}: {wire}"),
+            None => assert!(response.body.is_empty(), "{target}: {wire}"),
+        }
+        assert!(!response.body.contains("MaxMessageLengthExceeded"), "{target}: {wire}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_key_uses_one_bucket_observation_for_error_and_cors() {
+    fn read_head(stream: &mut StdTcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut byte = [0];
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    create_test_bucket(&frontend, "route-exists-bucket");
+    frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+        bucket: bucket_request("route-exists-bucket"),
+        config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>HEAD</AllowedMethod></CORSRule></CORSConfiguration>",
+    }).unwrap();
+    let (addr, _server_guard) = start_test_server(Arc::clone(&frontend)).await;
+    let long_key = "x".repeat(1025);
+    for method in ["GET", "PUT", "HEAD"] {
+        for origin in [None, Some("https://example.com")] {
+            for (bucket, status, code) in [
+                ("route-exists-bucket", 400, "KeyTooLongError"),
+                ("route-absent-bucket", 404, "NoSuchBucket"),
+            ] {
+                let mut stream = StdTcpStream::connect(&addr).unwrap();
+                let origin_header = origin.map_or(String::new(), |value| format!("Origin: {value}\r\n"));
+                let request = format!("{method} /{bucket}/{long_key} HTTP/1.1\r\nHost: {addr}\r\n{origin_header}Content-Length: 0\r\n\r\n");
+                stream.write_all(request.as_bytes()).unwrap();
+                let wire = if method == "HEAD" { read_head(&mut stream) } else { read_http_response(&mut stream, Duration::from_secs(5)) };
+                let response = if method == "HEAD" {
+                    ContractWireResponse::from_head_wire(&wire)
+                } else {
+                    ContractWireResponse::from_wire(&wire)
+                };
+                assert_eq!(response.status, status, "{method} {bucket} {origin:?}: {wire}");
+                if method == "HEAD" {
+                    assert!(response.body.is_empty(), "{method} {bucket}: {wire}");
+                } else {
+                    assert!(response.body.contains(&format!("<Code>{code}</Code>")), "{method} {bucket}: {wire}");
+                }
+                let cors = if status == 400 { origin } else { None };
+                assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), cors, "{method} {bucket}: {wire}");
+                if status == 400 {
+                    assert_eq!(response.headers.get("connection").map(String::as_str), Some("close"), "{method} {bucket}: {wire}");
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut byte = [0];
+                    assert_eq!(stream.read(&mut byte).unwrap(), 0, "{method} {bucket}: connection not closed");
+                } else {
+                    assert_ne!(response.headers.get("connection").map(String::as_str), Some("close"), "{method} {bucket}: {wire}");
+                    stream.write_all(request.as_bytes()).unwrap();
+                    let second = if method == "HEAD" { read_head(&mut stream) } else { read_http_response(&mut stream, Duration::from_secs(5)) };
+                    let second = if method == "HEAD" {
+                        ContractWireResponse::from_head_wire(&second)
+                    } else {
+                        ContractWireResponse::from_wire(&second)
+                    };
+                    assert_eq!(second.status, 404, "{method} {bucket}: connection was not reusable");
+                }
+            }
+        }
+    }
+    assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leading_slashes_select_the_bucket_without_changing_key_slashes() {
+    let tmp = test_util::tempdir();
+    let frontend = setup_frontend(tmp.path());
+    create_test_bucket(&frontend, "route-slash-bucket");
+    let (addr, _server_guard) = start_test_server(frontend).await;
+    let send = |method: &str, path: &str, body: &[u8]| {
+        let signed = sign_headers(method, path, &addr, body, &[]);
+        let mut stream = StdTcpStream::connect(&addr).unwrap();
+        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()).as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        ContractWireResponse::from_wire(&read_http_response(&mut stream, Duration::from_secs(5)))
+    };
+    let put = send("PUT", "/route-slash-bucket/key", b"slash-payload");
+    assert_eq!(put.status, 200, "{}", put.body);
+    let double = send("GET", "//route-slash-bucket/key", b"");
+    assert_eq!(double.status, 200, "{}", double.body);
+    assert_eq!(double.body, "slash-payload");
+    let key_slash = send("GET", "/route-slash-bucket//key", b"");
+    assert_eq!(key_slash.status, 404, "{}", key_slash.body);
+    assert!(key_slash.body.contains("<Code>NoSuchKey</Code>"), "{}", key_slash.body);
+    let triple = send("GET", "///route-slash-bucket/key", b"");
+    assert_eq!(triple.status, 400, "{}", triple.body);
+    assert!(triple.body.contains("<BucketName></BucketName>"), "{}", triple.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]

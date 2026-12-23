@@ -316,6 +316,41 @@ regressions, including competing failures and cleanup where applicable.
      echoes lowercase and trim entries, join them with comma-space, and discard
      only raw empty trailing entries. Retained empty or whitespace-only entries
      require an allowed-header pattern match like every other entry.
+   - [x] S3 routing now binds its selected rejection to the originating
+     request context before buffered dispatch or streaming entry returns.
+     Rendering consumes that bound value, so neither the contract boundary nor
+     the wire renderer accepts independently supplied IDs, resource or
+     admission. Raw routing errors have no generic `Contract::permits`
+     permission or `source_identities!` branch. Router, socket and targeted AWS
+     regressions pin identity, lifetime and wire output. NUL keys use an empty
+     400 response with a distinct empty-routing diagnostic; malformed UTF-8
+     keys, invalid bucket names, unknown methods and unsupported object methods
+     use their respective AWS documents. NUL bytes in either target component
+     take precedence over UTF-8, bucket and key-length failures; malformed key
+     UTF-8 precedes bucket validation. Lookup classification uses the shared
+     storage `BucketName` rules: valid current names retain their typed handle,
+     historical 3–255-byte names with ASCII letters, digits, periods, hyphens
+     or underscores select NoSuchBucket, and remaining names are invalid.
+     Creation still uses the current bucket-name rules. Invalid bucket and URI
+     responses close the connection, as does an unknown HTTP method. Routing
+     rejects malformed PUT targets before large-body collection. Exactly two
+     leading slashes address the normal bucket and key; three select an empty
+     bucket, while a slash within the key remains part of the key. The router
+     carries its selected decoded bucket name into error rendering. Invalid
+     bucket XML uses decimal references for prohibited control characters.
+     For a key over 1,024 bytes, one coordinator bucket handle supplies both
+     existence and CORS evidence: a missing bucket produces NoSuchBucket and
+     an existing bucket produces KeyTooLongError. The mapper accepts only a
+     privately constructed resolved routing failure, so a pending key-length
+     rejection cannot skip that observation. KeyTooLongError closes the
+     connection. NoSuchBucket permits reuse when the request body is empty or
+     consumed; an early rejection of a nonempty PUT body closes it. The
+     observation worker's JoinError follows the mapped protocol worker path
+     through flush or cancellation. Targeted AWS and local tests cover GET,
+     PUT and HEAD with and without Origin. Historical lookup-name syntax
+     remains observable as AWS's NoSuchBucket versus InvalidBucketName
+     selection in both us-east-1 and us-west-2, even though these tests cannot
+     establish the existence of a pre-2018 bucket.
    - [ ] Migrate other operation families to request-owned bucket snapshots.
      Their actual-response CORS worker still reopens the bucket after dispatch.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection

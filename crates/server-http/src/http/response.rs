@@ -40,6 +40,34 @@ pub struct WireResponseIds {
     host_id: Arc<str>,
 }
 
+pub(super) struct RenderedRoutingFailure {
+    identity: crate::http::router::S3RouteIdentity,
+    source: ServerError,
+    context: crate::http::ResponseTraceMeta,
+    admission: Option<crate::http::HttpRequestAdmission>,
+    response: S3Response,
+}
+
+impl RenderedRoutingFailure {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        crate::http::router::S3RouteIdentity,
+        ServerError,
+        crate::http::ResponseTraceMeta,
+        Option<crate::http::HttpRequestAdmission>,
+        S3Response,
+    ) {
+        (
+            self.identity,
+            self.source,
+            self.context,
+            self.admission,
+            self.response,
+        )
+    }
+}
+
 pub(super) enum CountedBodyEvidence {
     Decoded(crate::http::chunked::DecodedShortfall),
     DecodedOverrun(crate::http::chunked::DecodedOverrun),
@@ -3050,6 +3078,60 @@ impl S3Response {
             &format!("<URI>{}</URI>", xml::xml_escape(uri)),
             wire_ids,
         )
+    }
+
+    pub(super) fn routing_rejected(
+        failure: crate::http::router::ResolvedS3RouteFailure,
+    ) -> RenderedRoutingFailure {
+        use crate::http::router::S3RouteIdentity as I;
+        let invalid_bucket = failure.invalid_bucket_name().map(str::to_string);
+        let (rejection, context, admission) = failure.into_parts();
+        let (identity, source) = rejection.into_parts();
+        let path = context.path.as_str();
+        let method = context.method.as_str();
+        let ids = &context.wire_ids;
+        let request_id = ids.request_id();
+        let host_id = ids.host_id();
+        let response = match identity {
+            I::InvalidBucket => {
+                let bucket = invalid_bucket.expect("router selected invalid bucket name");
+                Self::new(400)
+                    .header("Connection", "close")
+                    .chunked_xml_body(xml::routing_invalid_bucket_xml(
+                        &bucket, request_id, host_id,
+                    ))
+                    .with_error_diagnostic(&source)
+            }
+            I::InvalidUri => Self::new(400)
+                .header("Connection", "close")
+                .chunked_xml_body(xml::routing_invalid_uri_xml(path, request_id, host_id))
+                .with_error_diagnostic(&source),
+            I::NullTarget => Self::new(400)
+                .header("Content-Length", "0")
+                .header("Connection", "close")
+                .with_error_diagnostic(&source),
+            I::BadMethod => Self::new(400)
+                .header("Connection", "close")
+                .chunked_xml_body(xml::routing_bad_method_xml(request_id, host_id))
+                .with_error_diagnostic(&source),
+            I::ObjectMethodNotAllowed => Self::new(405)
+                .header("Allow", "HEAD, DELETE, GET, PUT")
+                .chunked_xml_body(xml::routing_object_method_xml(method, request_id, host_id))
+                .with_error_diagnostic(&source),
+            I::KeyTooLong => Self::error_with_ids(&source, path, ids).header("Connection", "close"),
+            I::MissingBucket
+            | I::BucketObservationFailed
+            | I::InvalidKey
+            | I::MethodNotAllowed
+            | I::MultipartMethodNotAllowed => Self::error_with_ids(&source, path, ids),
+        };
+        RenderedRoutingFailure {
+            identity,
+            source,
+            context,
+            admission,
+            response,
+        }
     }
 
     /// Build S3 Control's bodyless HEAD method rejection.

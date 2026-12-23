@@ -12,6 +12,14 @@ struct ContractWireResponse {
 
 impl ContractWireResponse {
     fn from_wire(raw: &str) -> Self {
+        Self::parse(raw, false)
+    }
+
+    fn from_head_wire(raw: &str) -> Self {
+        Self::parse(raw, true)
+    }
+
+    fn parse(raw: &str, head_request: bool) -> Self {
         let (head, wire_body) = raw
             .split_once("\r\n\r\n")
             .expect("complete response headers");
@@ -34,7 +42,7 @@ impl ContractWireResponse {
                 "duplicate response header {name}"
             );
         }
-        let body = if matches!(status, 204 | 304) {
+        let body = if head_request || matches!(status, 204 | 304) {
             assert!(wire_body.is_empty(), "bodyless status carried data");
             String::new()
         } else if headers

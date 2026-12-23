@@ -41,6 +41,7 @@ pub(in crate::http) enum OutgoingAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::http) enum RequestWorkerPoint {
     BufferedDispatch,
+    RoutingBucketObservation,
     Preparation,
     SinglePut,
     SessionStart,

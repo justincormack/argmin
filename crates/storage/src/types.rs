@@ -884,6 +884,66 @@ validated_string_newtype!(
     validate_bucket_name
 );
 
+/// A request target can name a pre-2018 bucket even when it cannot name a new
+/// bucket. Those names cannot exist in local storage, so routing reports a
+/// missing bucket without constructing a `BucketName` from invalid input.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BucketLookupName {
+    Current(BucketName),
+    Historical,
+    Invalid(BucketNameError),
+}
+
+impl BucketName {
+    /// Apply the current bucket-name validator, then the historical lookup
+    /// syntax accepted by S3 for buckets created before the current rules.
+    /// Creation always uses `BucketName::try_from` alone.
+    #[must_use]
+    pub fn classify_lookup(name: &str) -> BucketLookupName {
+        match Self::try_from(name.to_string()) {
+            Ok(bucket) => BucketLookupName::Current(bucket),
+            Err(_)
+                if (3..=255).contains(&name.len())
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+                    }) =>
+            {
+                BucketLookupName::Historical
+            }
+            Err(error) => BucketLookupName::Invalid(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod bucket_lookup_name_tests {
+    use super::{BucketLookupName, BucketName};
+
+    #[test]
+    fn lookup_accepts_historical_names_without_weakening_creation() {
+        for name in ["ABc", "a_b", "ab..cd", "abc-", &"a".repeat(255)] {
+            assert!(BucketName::try_from(name.to_string()).is_err(), "{name}");
+            assert_eq!(
+                BucketName::classify_lookup(name),
+                BucketLookupName::Historical
+            );
+        }
+        for name in ["ab", "a_", "ab_@", &"a".repeat(256)] {
+            assert!(
+                matches!(
+                    BucketName::classify_lookup(name),
+                    BucketLookupName::Invalid(_)
+                ),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            BucketName::classify_lookup("valid-bucket"),
+            BucketLookupName::Current(_)
+        ));
+    }
+}
+
 validated_string_newtype!(
     /// S3 object key.
     ObjectKey,

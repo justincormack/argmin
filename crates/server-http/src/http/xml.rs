@@ -96,6 +96,51 @@ pub fn error_xml_with_host_id(
     )
 }
 
+pub(super) fn routing_invalid_bucket_xml(bucket: &str, request_id: &str, host_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>InvalidBucketName</Code><Message>The specified bucket is not valid.</Message>\
+         <BucketName>{}</BucketName><RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        escape_error_text(bucket),
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
+pub(super) fn routing_invalid_uri_xml(uri: &str, request_id: &str, host_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>InvalidURI</Code><Message>Couldn't parse the specified URI.</Message>\
+         <URI>{}</URI><RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        xml_escape(uri),
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
+pub(super) fn routing_object_method_xml(method: &str, request_id: &str, host_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Error><Code>MethodNotAllowed</Code>\
+         <Message>The specified method is not allowed against this resource.</Message>\
+         <Method>{}</Method><ResourceType>OBJECT</ResourceType>\
+         <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        xml_escape(method),
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
+pub(super) fn routing_bad_method_xml(request_id: &str, host_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>BadRequest</Code>\
+         <Message>An error occurred when parsing the HTTP request.</Message>\
+         <RequestId>{}</RequestId><HostId>{}</HostId></Error>",
+        xml_escape(request_id),
+        xml_escape(host_id),
+    )
+}
+
 /// Format an S3 CORS preflight error response.
 #[must_use]
 pub fn cors_preflight_error_xml(

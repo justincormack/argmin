@@ -270,15 +270,6 @@ impl Contract {
             return match stage {
                 Stage::Admission => matches!(error, E::SlowDown),
                 Stage::Worker => matches!(error, E::InternalError { .. }),
-                Stage::Routing => matches!(
-                    error,
-                    E::InvalidBucketName { .. }
-                        | E::InvalidURI { .. }
-                        | E::KeyTooLongError { .. }
-                        | E::InvalidRequest { .. }
-                        | E::MethodNotAllowed
-                        | E::PutMultipartUploadMethodNotAllowed
-                ),
                 Stage::RequestBody => false,
                 _ => false,
             };
@@ -571,25 +562,10 @@ pub(super) fn execute<T>(
     action().map_err(|error| ctx.contract.authority(Stage::Execution).failure(error))
 }
 
-fn protocol_rejected(
-    error: ServerError,
-    resource: &str,
-    admission: Option<super::HttpRequestAdmission>,
-    stage: Stage,
-    context: &ResponseTraceMeta,
-) -> DispatchedResponse {
-    Contract::protocol_context(resource, admission, context)
-        .authority(stage)
-        .failure(error)
-        .render()
-}
 pub(super) fn routing_rejected(
-    error: ServerError,
-    resource: &str,
-    admission: Option<super::HttpRequestAdmission>,
-    context: &ResponseTraceMeta,
+    failure: super::router::ResolvedS3RouteFailure,
 ) -> DispatchedResponse {
-    protocol_rejected(error, resource, admission, Stage::Routing, context)
+    mapped::routing_rejected(failure)
 }
 pub(super) fn body_collection_rejected(
     failure: super::serve::BodyCollectionFailure,
@@ -604,6 +580,15 @@ pub(super) fn worker_failed(
     failure: tokio::task::JoinError,
 ) -> DispatchedResponse {
     mapped::worker_failed(contract, failure)
+}
+
+pub(super) fn protocol_worker_failed(
+    context: &ResponseTraceMeta,
+    admission: Option<super::HttpRequestAdmission>,
+    failure: tokio::task::JoinError,
+) -> DispatchedResponse {
+    let contract = Contract::protocol_context(&context.path, admission, context);
+    worker_failed(&contract, failure)
 }
 
 pub(super) fn body_error(

@@ -1023,7 +1023,7 @@ mod tests {
             ClassifierFingerprint {
                 status: "HTTP/1.1 405 Method Not Allowed",
                 code: Some("MethodNotAllowed"),
-                message: Some("method not allowed"),
+                message: Some("The specified method is not allowed against this resource."),
                 s3_error_root: true,
                 s3_control_error_root: false,
                 semantic_body_empty: false,
