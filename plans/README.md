@@ -2,6 +2,7 @@
 
 Last reviewed: 2026-12-14.
 S3 error matching revised 2026-12-15.
+Permanent node replacement added 2026-12-24.
 
 This file is the authoritative entry point for repository plans. It records
 which work is current, what should happen next, and why other proposals are
@@ -41,6 +42,8 @@ documents.
 2. Refresh and finish the [multihost production release gate](multihost-followup-plan.md):
    outage/replacement/rejoin, historical payload backfill, failure containment,
    terminal convergence, operational diagnostics, and recovery controls.
+   [Permanent node replacement](permanent-node-replacement-plan.md) covers
+   lost durable state, certified membership changes and retirement of old identities.
 3. Use [bounded model checking](bounded-model-checking-plan.md) alongside the
    remaining multihost and durability work. Model expansion supports the
    production fixes; it does not replace them.
@@ -87,6 +90,7 @@ documents.
 | Active | [Background worker throttling](background-worker-throttling-plan.md) | Bound node/prefix/file work within one PG and expose worker metrics. | Required input to capacity policy. |
 | Active | [Distributed correctness testing](distributed-correctness-testing-plan.md) | Exercise repeated outage and return on the same disks and track accumulated recovery work. | The [process harness](../crates/s3-history/README.md#transfer-authority-during-storage-recovery) covers frontend exit, intact-disk return and spare activation with stable or transferred authority. Historical backfill can stall when the original payload primary is down. |
 | Active | [S3 error matching](s3-error-matching-plan.md) | Enforce error contracts through Rust types, ownership and module privacy. | Ordinary PUT, GET and selected protocol paths are integrated. The typed HTTP handoff has replaced response fingerprints. Buffered dispatch is consolidated. GET validation, conditional evaluations and ordinary PUT conflicts use typed results. Local and remote PUT pressure have wire tests. GET transport costs have been measured. Ordinary PUT conditions, directory features, checksums, Object Lock and PUT/GET encryption use typed failures. Narrow PUT tags, metadata and the remaining ACL errors next, then finish the [slice 2 checklist](s3-error-matching-plan.md#slice-2-completion-checklist). |
+| Next | [Permanent node replacement](permanent-node-replacement-plan.md) | Model irreversible fencing and inventory recovery obligations on permanently lost disks. | Multihost Phase 3. Requires the Phase 0 fault model before mutation. |
 | Next | [Endpoint routing compatibility](endpoint-routing-compat-plan.md) | Refresh current-state claims and isolate virtual-hosted-style routing. | Trusted endpoint families and S3 Control routing already exist. |
 | Next | [Persistent accounts and credentials](persistent-account-and-credential-management.md) | Replace the introductory sketch with the durable account, credential, rotation, and administration model. | Precedes broad STS/account-policy expansion. |
 | Next | [AWS auth compatibility](aws-auth-compat-plan.md) | Remove completed/stale scope and define account-level BPA and missing policy-context slices. | Some work depends on the persistent account model. |

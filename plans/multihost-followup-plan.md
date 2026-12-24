@@ -11,6 +11,7 @@ Started: 2026-08-05
 Related documents:
 
 - [completed multihost transition plan](completed/multihost-transition-plan.md)
+- [permanent node replacement plan](permanent-node-replacement-plan.md)
 - [static cluster configuration plan](completed/static-cluster-configuration-plan.md)
 - [distributed correctness review, July 2026](completed/distributed-correctness-review-2026-07.md)
 - [distributed correctness confidence review, July 2026](completed/distributed-correctness-confidence-review-2026-07.md)
@@ -759,6 +760,20 @@ worker test also covers independent rows for the same segment on two
 nodes. The two-fault trial retains its history and on-disk checks.
 
 ### 3.4 Node Replacement Ceremony
+
+The [permanent node replacement plan](permanent-node-replacement-plan.md)
+owns the implementation sequence for sections 3.1, 3.2, 3.4 and the
+replacement operations in 3.6. Start with the fault model and inventory of
+obligations on disks that never return. The intact-disk trials in 3.3 remain
+controls. Require the [permanent-loss evidence](permanent-node-replacement-plan.md#definition-of-done)
+for the Phase 3 and Phase 6 gates.
+
+The current M4 primary and witness protocol needs a
+[publication proof for every permitted loss set](permanent-node-replacement-plan.md#metadata-publication-under-domain-loss)
+before claiming the configured tolerance. For storage recovery, distinguish
+[unpublished staging](permanent-node-replacement-plan.md#decide-publication-before-reconstructing-staging)
+from required content and prove that live references resolve to the
+replacement [after another domain fails](permanent-node-replacement-plan.md#required-sequential-loss-regression).
 
 Loss of established durable state is replacement, not initialization or path
 relocation.
