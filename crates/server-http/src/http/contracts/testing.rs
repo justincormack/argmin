@@ -73,6 +73,10 @@ struct Controls {
         std::sync::mpsc::Receiver<()>,
     )>,
     cors_finished: Option<tokio::sync::oneshot::Sender<()>>,
+    legacy_cors_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     cors_enrichment_gate: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -110,6 +114,7 @@ pub(in crate::http) fn observe_host(
         record_lifecycle: false,
         cors_gate: None,
         cors_finished: None,
+        legacy_cors_gate: None,
         cors_enrichment_gate: None,
     });
     ObserverGuard(host_id.to_string())
@@ -253,6 +258,16 @@ impl ObserverGuard {
         control.cors_gate = Some((entered, release));
         control.cors_finished = Some(finished);
     }
+    pub(in crate::http) fn pause_next_legacy_cors_enrichment(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        let mut controls = controls().lock().unwrap_or_else(|p| p.into_inner());
+        let control = controls.get_mut(&self.0).unwrap();
+        assert!(control.legacy_cors_gate.is_none());
+        control.legacy_cors_gate = Some((entered, release));
+    }
     pub(in crate::http) fn pause_next_cors_enrichment(
         &self,
         entered: tokio::sync::oneshot::Sender<()>,
@@ -376,6 +391,18 @@ pub(in crate::http) fn before_cors_lookup(host_id: &str) {
         .unwrap_or_else(|p| p.into_inner())
         .get_mut(host_id)
         .and_then(|control| control.cors_gate.take());
+    if let Some((entered, release)) = gate {
+        let _ = entered.send(());
+        let _ = release.recv();
+    }
+}
+
+pub(in crate::http) fn before_legacy_cors_enrichment(host_id: &str) {
+    let gate = controls()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(host_id)
+        .and_then(|control| control.legacy_cors_gate.take());
     if let Some((entered, release)) = gate {
         let _ = entered.send(());
         let _ = release.recv();

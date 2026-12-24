@@ -48,6 +48,7 @@ pub(super) struct AuthorizedDeleteBucketCors {
 #[derive(Debug)]
 pub(super) struct AuthorizedPutBucketTagging {
     pub(super) bucket: BucketName,
+    pub(super) incarnation: storage::BucketIncarnationReadSubject,
     pub(super) tags: s3_types::TagSet,
 }
 
@@ -59,6 +60,7 @@ pub(super) struct AuthorizedGetBucketTagging {
 #[derive(Debug)]
 pub(super) struct AuthorizedDeleteBucketTagging {
     pub(super) bucket: BucketName,
+    pub(super) incarnation: storage::BucketIncarnationReadSubject,
 }
 
 #[derive(Debug)]

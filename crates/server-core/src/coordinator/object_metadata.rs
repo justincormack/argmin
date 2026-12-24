@@ -10,9 +10,10 @@ use storage::{
 };
 
 use super::authz::BucketPolicyAccess;
+use super::bucket_handles::BucketHandleRequest;
 use super::{
-    BucketSummary, Coordinator, GetObjectAclResult, ObjectVersionRequest, PutObjectAclInput,
-    PutObjectAclRequest, PutObjectLegalHoldRequest, PutObjectRetentionRequest,
+    BucketCorsResult, BucketSummary, Coordinator, GetObjectAclResult, ObjectVersionRequest,
+    PutObjectAclInput, PutObjectAclRequest, PutObjectLegalHoldRequest, PutObjectRetentionRequest,
     PutObjectTagsRequest, TRACE_TARGET,
 };
 use crate::error::ServerError;
@@ -21,6 +22,11 @@ struct ObjectMetadataPolicyContext {
     bucket_info: BucketSummary,
     bucket_policy: Option<std::sync::Arc<auth::BucketPolicy>>,
     bucket_tags: Option<Vec<(String, String)>>,
+}
+
+struct ObjectTaggingContext {
+    policy: ObjectMetadataPolicyContext,
+    incarnation: storage::BucketIncarnationReadSubject,
 }
 
 impl Coordinator {
@@ -36,6 +42,14 @@ impl Coordinator {
             bucket,
             expected_bucket_owner,
         )?;
+        self.object_metadata_policy_context_from_handle(bucket, loaded_bucket)
+    }
+
+    fn object_metadata_policy_context_from_handle(
+        &self,
+        _bucket: &BucketName,
+        loaded_bucket: super::bucket_handles::LoadedBucketHandle,
+    ) -> Result<ObjectMetadataPolicyContext, ServerError> {
         let bucket_info = loaded_bucket.bucket().clone();
         let bucket_policy = self.cached_bucket_policy_for_loaded_handle(&loaded_bucket)?;
         let bucket_tags = if bucket_policy.is_some() {
@@ -49,8 +63,57 @@ impl Coordinator {
             bucket_tags,
         };
         #[cfg(test)]
-        self.maybe_run_object_metadata_policy_context_hook(bucket.as_str());
+        self.maybe_run_object_metadata_policy_context_hook(_bucket.as_str());
         Ok(context)
+    }
+
+    fn object_tagging_handle_request() -> BucketHandleRequest {
+        BucketHandleRequest::new()
+            .requiring_policy_view()
+            .requiring_bucket_tags_if_abac_enabled()
+    }
+
+    fn object_tagging_context_from_handle(
+        &self,
+        bucket: &BucketName,
+        handle: super::bucket_handles::LoadedBucketHandle,
+    ) -> Result<ObjectTaggingContext, ServerError> {
+        let incarnation = handle.bucket_incarnation_read_subject().clone();
+        let policy = self.object_metadata_policy_context_from_handle(bucket, handle)?;
+        Ok(ObjectTaggingContext {
+            policy,
+            incarnation,
+        })
+    }
+
+    fn load_object_tagging_context_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected_bucket_owner: Option<&str>,
+    ) -> Result<ObjectTaggingContext, ServerError> {
+        self.require_storage_route_admission(admission)?;
+        let handle = self.load_bucket_handle_for_object_policy_read_on_admitted_route(
+            admission,
+            bucket,
+            expected_bucket_owner,
+        )?;
+        self.object_tagging_context_from_handle(bucket, handle)
+    }
+
+    fn load_object_tagging_context_with_cors_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected_bucket_owner: Option<&str>,
+    ) -> BucketCorsResult<ObjectTaggingContext, ServerError> {
+        self.load_bucket_handle_with_cors_on_admitted_route(
+            admission,
+            bucket,
+            expected_bucket_owner,
+            Self::object_tagging_handle_request(),
+        )
+        .and_then(|handle| self.object_tagging_context_from_handle(bucket, handle))
     }
 
     fn map_object_metadata_access_error(
@@ -398,6 +461,33 @@ impl Coordinator {
         admission: &StorageClusterRouteAdmission,
         req: &PutObjectTagsRequest<'_>,
     ) -> Result<(), ServerError> {
+        let context = self.load_object_tagging_context_on_admitted_route(
+            admission,
+            req.object.bucket_name_typed(),
+            req.object.expected_bucket_owner(),
+        )?;
+        self.put_object_tags_with_context(admission, req, context)
+    }
+
+    pub fn put_object_tags_with_cors_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        req: &PutObjectTagsRequest<'_>,
+    ) -> BucketCorsResult<(), ServerError> {
+        self.load_object_tagging_context_with_cors_on_admitted_route(
+            admission,
+            req.object.bucket_name_typed(),
+            req.object.expected_bucket_owner(),
+        )
+        .and_then(|context| self.put_object_tags_with_context(admission, req, context))
+    }
+
+    fn put_object_tags_with_context(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        req: &PutObjectTagsRequest<'_>,
+        context: ObjectTaggingContext,
+    ) -> Result<(), ServerError> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::put_object_tags",
@@ -409,19 +499,19 @@ impl Coordinator {
         let bucket = req.object.bucket_name_typed();
         let key = req.object.key_typed();
         self.require_storage_route_admission(admission)?;
-        let ObjectMetadataPolicyContext {
-            bucket_info,
-            bucket_policy,
-            bucket_tags,
-        } = self.load_object_metadata_policy_context_on_admitted_route(
-            admission,
-            bucket,
-            req.object.expected_bucket_owner(),
-        )?;
+        let ObjectTaggingContext {
+            policy:
+                ObjectMetadataPolicyContext {
+                    bucket_info,
+                    bucket_policy,
+                    bucket_tags,
+                },
+            incarnation,
+        } = context;
         let can_discover_missing =
             Self::requester_can_bucket_owner_account_admin(req.object.requester(), &bucket_info);
         let route = admission
-            .active_object_metadata_mutation_route(bucket, key, req.object.version_id)
+            .active_object_tagging_mutation_route(bucket, key, req.object.version_id, &incarnation)
             .map_err(super::map_store_failure)?;
         #[cfg(test)]
         self.probe_object_metadata_mutation_on_admitted_route(
@@ -789,6 +879,33 @@ impl Coordinator {
         admission: &StorageClusterRouteAdmission,
         req: &ObjectVersionRequest<'_>,
     ) -> Result<Option<s3_types::TagSet>, ServerError> {
+        let context = self.load_object_tagging_context_on_admitted_route(
+            admission,
+            req.object.bucket_name_typed(),
+            req.object.expected_bucket_owner(),
+        )?;
+        self.get_object_tags_with_context(admission, req, context)
+    }
+
+    pub fn get_object_tags_with_cors_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        req: &ObjectVersionRequest<'_>,
+    ) -> BucketCorsResult<Option<s3_types::TagSet>, ServerError> {
+        self.load_object_tagging_context_with_cors_on_admitted_route(
+            admission,
+            req.object.bucket_name_typed(),
+            req.object.expected_bucket_owner(),
+        )
+        .and_then(|context| self.get_object_tags_with_context(admission, req, context))
+    }
+
+    fn get_object_tags_with_context(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        req: &ObjectVersionRequest<'_>,
+        context: ObjectTaggingContext,
+    ) -> Result<Option<s3_types::TagSet>, ServerError> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::get_object_tags",
@@ -799,24 +916,19 @@ impl Coordinator {
         let bucket = req.object.bucket_name_typed();
         let key = req.object.key_typed();
         self.require_storage_route_admission(admission)?;
-        let ObjectMetadataPolicyContext {
-            bucket_info,
-            bucket_policy,
-            bucket_tags,
-        } = self.load_object_metadata_policy_context_on_admitted_route(
-            admission,
-            bucket,
-            req.expected_bucket_owner(),
-        )?;
+        let ObjectTaggingContext {
+            policy:
+                ObjectMetadataPolicyContext {
+                    bucket_info,
+                    bucket_policy,
+                    bucket_tags,
+                },
+            incarnation,
+        } = context;
         let can_discover_missing =
             Self::requester_can_bucket_owner_account_admin(req.object.requester(), &bucket_info);
         let route = admission
-            .active_object_read_route(
-                bucket,
-                key,
-                req.version_id,
-                ObjectReadSnapshotMode::MetadataOnly,
-            )
+            .active_object_tagging_read_route(bucket, key, req.version_id, &incarnation)
             .map_err(super::map_store_failure)?;
         #[cfg(test)]
         self.probe_object_metadata_access_on_admitted_route(
@@ -868,6 +980,33 @@ impl Coordinator {
         admission: &StorageClusterRouteAdmission,
         req: &ObjectVersionRequest<'_>,
     ) -> Result<(), ServerError> {
+        let context = self.load_object_tagging_context_on_admitted_route(
+            admission,
+            req.object.bucket_name_typed(),
+            req.object.expected_bucket_owner(),
+        )?;
+        self.delete_object_tags_with_context(admission, req, context)
+    }
+
+    pub fn delete_object_tags_with_cors_on_admitted_route(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        req: &ObjectVersionRequest<'_>,
+    ) -> BucketCorsResult<(), ServerError> {
+        self.load_object_tagging_context_with_cors_on_admitted_route(
+            admission,
+            req.object.bucket_name_typed(),
+            req.object.expected_bucket_owner(),
+        )
+        .and_then(|context| self.delete_object_tags_with_context(admission, req, context))
+    }
+
+    fn delete_object_tags_with_context(
+        &self,
+        admission: &StorageClusterRouteAdmission,
+        req: &ObjectVersionRequest<'_>,
+        context: ObjectTaggingContext,
+    ) -> Result<(), ServerError> {
         observability::trace_scope!(
             TRACE_TARGET,
             "Coordinator::delete_object_tags",
@@ -878,19 +1017,19 @@ impl Coordinator {
         let bucket = req.object.bucket_name_typed();
         let key = req.object.key_typed();
         self.require_storage_route_admission(admission)?;
-        let ObjectMetadataPolicyContext {
-            bucket_info,
-            bucket_policy,
-            bucket_tags,
-        } = self.load_object_metadata_policy_context_on_admitted_route(
-            admission,
-            bucket,
-            req.expected_bucket_owner(),
-        )?;
+        let ObjectTaggingContext {
+            policy:
+                ObjectMetadataPolicyContext {
+                    bucket_info,
+                    bucket_policy,
+                    bucket_tags,
+                },
+            incarnation,
+        } = context;
         let can_discover_missing =
             Self::requester_can_bucket_owner_account_admin(req.object.requester(), &bucket_info);
         admission
-            .active_object_metadata_mutation_route(bucket, key, req.version_id)
+            .active_object_tagging_mutation_route(bucket, key, req.version_id, &incarnation)
             .map_err(super::map_store_failure)?
             .delete_tags_if(|stored| {
                 if !self.requester_can_manage_object_tags_with_bucket_policy(

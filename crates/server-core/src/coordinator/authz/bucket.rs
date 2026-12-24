@@ -314,6 +314,19 @@ impl Coordinator {
         self.authorize_get_bucket_tagging_with_loaded_handle(req, bucket)
     }
 
+    pub(in crate::coordinator) fn authorize_get_bucket_tagging_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &BucketRequest<'_>,
+    ) -> BucketCorsResult<AuthorizedGetBucketTagging, ServerError> {
+        self.load_bucket_handle_for_bucket_read_with_cors_on_admitted_route(
+            admission,
+            req,
+            BucketHandleRequest::new().requiring_bucket_tags(),
+        )
+        .and_then(|bucket| self.authorize_get_bucket_tagging_with_loaded_handle(req, bucket))
+    }
+
     fn authorize_get_bucket_tagging_with_loaded_handle(
         &self,
         req: &BucketRequest<'_>,
@@ -378,17 +391,10 @@ impl Coordinator {
         })
     }
 
-    pub(in crate::coordinator) fn authorize_put_bucket_tagging_on_admitted_route(
-        &self,
-        admission: &storage::StorageClusterRouteAdmission,
+    pub(in crate::coordinator) fn finish_put_bucket_tagging_authorization(
         req: &PutBucketTagsRequest<'_>,
+        bucket: LoadedBucketHandle,
     ) -> Result<AuthorizedPutBucketTagging, ServerError> {
-        let bucket = self.authorize_loaded_bucket_write_action_on_admitted_route(
-            admission,
-            &req.bucket,
-            auth::PolicyAction::PutBucketTagging,
-            Self::requester_can_bucket_owner_account_admin,
-        )?;
         if bucket.bucket().bucket_abac_enabled {
             return Err(ServerError::BadRequest {
                 reason: "This S3 general purpose bucket has attribute-based access control (ABAC) enabled. To add tags to this bucket, initiate a TagResource request. To delete tags from this bucket, initiate an UntagResource request.".to_string(),
@@ -396,21 +402,15 @@ impl Coordinator {
         }
         Ok(AuthorizedPutBucketTagging {
             bucket: req.bucket.name_typed().clone(),
+            incarnation: bucket.bucket_incarnation_read_subject().clone(),
             tags: req.tags.clone(),
         })
     }
 
-    pub(in crate::coordinator) fn authorize_delete_bucket_tagging_on_admitted_route(
-        &self,
-        admission: &storage::StorageClusterRouteAdmission,
+    pub(in crate::coordinator) fn finish_delete_bucket_tagging_authorization(
         req: &BucketRequest<'_>,
+        bucket: LoadedBucketHandle,
     ) -> Result<AuthorizedDeleteBucketTagging, ServerError> {
-        let bucket = self.authorize_loaded_bucket_write_action_on_admitted_route(
-            admission,
-            req,
-            auth::PolicyAction::PutBucketTagging,
-            Self::requester_can_bucket_owner_account_admin,
-        )?;
         if bucket.bucket().bucket_abac_enabled {
             return Err(ServerError::BadRequest {
                 reason: "This S3 general purpose bucket has attribute-based access control (ABAC) enabled. To delete tags from this bucket, initiate an UntagResource request.".to_string(),
@@ -418,6 +418,7 @@ impl Coordinator {
         }
         Ok(AuthorizedDeleteBucketTagging {
             bucket: req.name_typed().clone(),
+            incarnation: bucket.bucket_incarnation_read_subject().clone(),
         })
     }
 

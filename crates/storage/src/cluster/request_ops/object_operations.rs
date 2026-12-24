@@ -307,6 +307,7 @@ impl super::StorageCluster {
             bucket,
             key,
             requested_version_id,
+            bucket_incarnation_generation,
             effect_fence,
         } = route;
         let pg_id = object_pg_id.pg_id();
@@ -338,6 +339,18 @@ impl super::StorageCluster {
             if let Some(command) = pending_command {
                 if let MetadataCommandPayload::PutObjectMetadata(update) = command.payload() {
                     if update.object.bucket == *bucket && update.object.key == *key {
+                        if bucket_incarnation_generation.is_some_and(|expected| {
+                            update.bucket_write_reservation.bucket_incarnation_generation != expected
+                        }) {
+                            return Err(ObjectPgActionError::Metadata(
+                                MetadataError::StaleBucketMetadataCommand {
+                                    name: bucket.clone(),
+                                    bucket_execution_generation: update
+                                        .bucket_write_reservation
+                                        .bucket_execution_generation,
+                                },
+                            ));
+                        }
                         let snapshot_version_id = match requested_version_id {
                             Some(version_id) => {
                                 if version_id != update.object.version_id {
@@ -442,6 +455,21 @@ impl super::StorageCluster {
                     self.release_durable_bucket_write_reservation(reservation)
                         .map_err(super::bucket_snapshot_error_to_object_pg_action_error)
                 }};
+            }
+
+            // Later command application is also fenced by this proof and the
+            // exact object-generation preimage captured below.
+            if bucket_incarnation_generation.is_some_and(|expected| {
+                bucket_write_reservation.bucket_incarnation_generation != expected
+            }) {
+                release_bucket_write_proof!()?;
+                return Err(ObjectPgActionError::Metadata(
+                    MetadataError::StaleBucketMetadataCommand {
+                        name: bucket.clone(),
+                        bucket_execution_generation: bucket_write_reservation
+                            .bucket_execution_generation,
+                    },
+                ));
             }
 
             if snapshot_retry_phase.pending_drain_allowed()
@@ -609,6 +637,7 @@ impl super::StorageCluster {
                 bucket,
                 key,
                 requested_version_id,
+                bucket_incarnation_generation: None,
                 effect_fence: AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
             },
             || Ok(()),
@@ -1976,6 +2005,7 @@ impl super::StorageCluster {
             key,
             requested_version_id,
             effect_fence,
+            ..
         } = route;
         let Some(version_id) = requested_version_id else {
             return Err(ObjectPgActionError::InvalidRequest {
@@ -2266,6 +2296,7 @@ impl super::StorageCluster {
                 bucket,
                 key,
                 requested_version_id: Some(version_id),
+                bucket_incarnation_generation: None,
                 effect_fence: AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
             },
             || Ok(()),
@@ -2286,6 +2317,7 @@ impl super::StorageCluster {
             key,
             requested_version_id,
             effect_fence,
+            ..
         } = route;
         if requested_version_id.is_some() {
             return Err(ObjectPgActionError::InvalidRequest {
@@ -2583,6 +2615,7 @@ impl super::StorageCluster {
             key,
             requested_version_id,
             effect_fence,
+            ..
         } = route;
         if requested_version_id.is_some() {
             return Err(ObjectPgActionError::InvalidRequest {
@@ -2949,6 +2982,7 @@ impl super::StorageCluster {
                 bucket,
                 key,
                 requested_version_id: None,
+                bucket_incarnation_generation: None,
                 effect_fence: AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
             },
             || Ok(()),
@@ -2971,6 +3005,7 @@ impl super::StorageCluster {
                 bucket,
                 key,
                 requested_version_id: None,
+                bucket_incarnation_generation: None,
                 effect_fence: AdmittedRouteEffectFence::unbounded(self.operation_epoch()),
             },
             || Ok(()),

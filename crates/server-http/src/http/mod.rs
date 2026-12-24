@@ -713,6 +713,7 @@ pub struct HttpFrontend {
 enum RegionHintScope<'a> {
     Bucket(Option<&'a str>),
     Object(&'a str),
+    None,
 }
 
 impl Clone for HttpFrontend {
@@ -1455,13 +1456,24 @@ impl HttpFrontend {
         let is_s3_control = matches!(&operation, ServiceOperation::S3Control(_));
         let s3_operation = operation.s3();
         let actual_cors_bucket = s3_operation.and_then(LegacyOperation::bucket_name).cloned();
+        let is_tagging_operation = matches!(
+            s3_operation,
+            Some(
+                LegacyOperation::PutBucketTagging { .. }
+                    | LegacyOperation::GetBucketTagging { .. }
+                    | LegacyOperation::DeleteBucketTagging { .. }
+                    | LegacyOperation::PutObjectTagging { .. }
+                    | LegacyOperation::GetObjectTagging { .. }
+                    | LegacyOperation::DeleteObjectTagging { .. }
+            )
+        );
         // AWS reveals the bucket region on the pinned header/presigned
         // credential errors for bucket-scoped requests to existing buckets.
         // A valid account-regional suffix also supplies the region hint for a
         // header-auth region error even when the bucket is missing. Object-
         // scoped requests and POST/streaming writes omit the header.
-        let auth_error_bucket_region_bucket = if s3_operation
-            .is_some_and(|operation| operation.object_key().is_none())
+        let auth_error_bucket_region_bucket = if !is_tagging_operation
+            && s3_operation.is_some_and(|operation| operation.object_key().is_none())
             && !matches!(s3_operation, Some(LegacyOperation::PostObject { .. }))
         {
             actual_cors_bucket.clone()
@@ -1482,7 +1494,7 @@ impl HttpFrontend {
             .and_then(LegacyOperation::bucket_name)
             .map(BucketName::as_str);
         let service_kind = operation.service_kind();
-        let auth = {
+        let (auth, authentication_cors_source) = {
             observability::trace_scope!(
                 TRACE_TARGET,
                 "HttpFrontend::authenticate",
@@ -1490,9 +1502,73 @@ impl HttpFrontend {
                 s3req.method.as_str(),
                 s3req.path()
             );
-            self.authenticate_for_service(s3req, auth_bucket, service_kind)
+            if s3req.cors_origin().is_some() && is_tagging_operation {
+                let tagging = s3_operation.expect("tagging operation selected");
+                let bucket = tagging.bucket_name().expect("tagging operation has bucket");
+                let scoped = if tagging.object_key().is_some() {
+                    self.authenticate_object_with_cors(s3req, bucket, true)
+                } else {
+                    self.authenticate_bucket_with_cors(s3req, bucket)
+                };
+                let (result, source) = scoped.into_parts();
+                match result {
+                    Err(error)
+                        if matches!(
+                            source.selection(),
+                            crate::coordinator::BucketCorsSelection::BeforeAcquisition
+                        ) =>
+                    {
+                        let observation =
+                            self.coordinator.admit_storage_route_for_request().ok().map(
+                                |admission| {
+                                    self.coordinator
+                                        .bucket_region_presence_with_cors_on_admitted_route(
+                                            &admission, bucket,
+                                        )
+                                },
+                            );
+                        if let Some(observation) = observation {
+                            let (_, source) = observation.into_parts();
+                            (Err(error), Some(source))
+                        } else {
+                            (Err(error), Some(source))
+                        }
+                    }
+                    other => (other, Some(source)),
+                }
+            } else if is_tagging_operation {
+                (
+                    self.authenticate_with_region_presence(
+                        s3req,
+                        true,
+                        RegionHintScope::None,
+                        auth::SigningService::S3,
+                        s3req.path(),
+                        |_| crate::coordinator::BucketCorsResult::before_acquisition(Ok(false)),
+                    )
+                    .into_result(),
+                    None,
+                )
+            } else {
+                (
+                    self.authenticate_for_service(s3req, auth_bucket, service_kind),
+                    None,
+                )
+            }
         };
-        let (result, mut storage_route_admission) = match auth {
+        let auth = auth.map_err(|error| match error {
+            ServerError::WrongRegion {
+                provided_region,
+                expected_region,
+                ..
+            } if is_tagging_operation => ServerError::WrongRegion {
+                provided_region,
+                expected_region,
+                bucket_region_header: false,
+            },
+            error => error,
+        });
+        let (result, mut storage_route_admission, dispatch_cors_source) = match auth {
             Ok(auth) => match self.coordinator.admit_storage_route_for_request() {
                 Ok(admission) => {
                     let pre_dispatch = s3_operation
@@ -1505,23 +1581,25 @@ impl HttpFrontend {
                         Ok(()) => self.dispatch_service_with_owned_admission(
                             s3req, &auth, admission, operation,
                         ),
-                        Err(error) => (Err(error), Some(admission)),
+                        Err(error) => (Err(error), Some(admission), None),
                     }
                 }
-                Err(err) => (Err(err), None),
+                Err(err) => (Err(err), None, None),
             },
-            Err(err) => (Err(err), None),
+            Err(err) => (Err(err), None, None),
         };
-        let auth_error_needs_bucket_region_lookup = matches!(
-            &result,
-            Err(ServerError::Auth(
-                auth::AuthError::UnexpectedSecurityToken { .. }
-                    | auth::AuthError::UnknownAccessKey { .. }
-                    | auth::AuthError::InvalidHeaderCredentialService { .. }
-                    | auth::AuthError::InvalidQueryCredentialRegion { .. }
-                    | auth::AuthError::InvalidQueryCredentialService { .. }
-            ))
-        );
+        let cors_source = dispatch_cors_source.or(authentication_cors_source);
+        let auth_error_needs_bucket_region_lookup = !is_tagging_operation
+            && matches!(
+                &result,
+                Err(ServerError::Auth(
+                    auth::AuthError::UnexpectedSecurityToken { .. }
+                        | auth::AuthError::UnknownAccessKey { .. }
+                        | auth::AuthError::InvalidHeaderCredentialService { .. }
+                        | auth::AuthError::InvalidQueryCredentialRegion { .. }
+                        | auth::AuthError::InvalidQueryCredentialService { .. }
+                ))
+            );
         if auth_error_needs_bucket_region_lookup && storage_route_admission.is_none() {
             // The region header is optional enrichment of an already selected
             // authentication error. Route expiry must suppress that lookup,
@@ -1618,6 +1696,30 @@ impl HttpFrontend {
         // CORS response headers on actual (non-preflight) requests.
         if let Some(origin) = s3req.cors_origin() {
             if let Some(bucket) = actual_cors_bucket {
+                #[cfg(test)]
+                crate::http::contracts::testing::before_legacy_cors_enrichment(&self.host_id);
+                if let Some(source) = cors_source.as_ref() {
+                    match source.selection() {
+                        crate::coordinator::BucketCorsSelection::FromBucketSnapshot(xml) => {
+                            let (text, wire) = self
+                                .actual_cors_headers_from_config(
+                                    xml,
+                                    &origin,
+                                    s3req.method.as_str(),
+                                )
+                                .into_parts();
+                            resp.headers.extend(text);
+                            resp.wire_headers.extend(wire);
+                            return resp;
+                        }
+                        crate::coordinator::BucketCorsSelection::MissingBucket
+                        | crate::coordinator::BucketCorsSelection::EvidenceUnavailable
+                        | crate::coordinator::BucketCorsSelection::AcquisitionUnknown => {
+                            return resp;
+                        }
+                        crate::coordinator::BucketCorsSelection::BeforeAcquisition => {}
+                    }
+                }
                 if storage_route_admission.is_none() {
                     // CORS is optional enrichment of the response selected
                     // above. In particular, route expiry must not replace an
@@ -2001,25 +2103,26 @@ impl HttpFrontend {
     ) -> (
         Result<S3Response, ServerError>,
         Option<storage::StorageClusterRouteAdmission>,
+        Option<crate::coordinator::BucketCorsSource>,
     ) {
         match operation {
             ServiceOperation::S3(LegacyOperation::DeleteObjects { bucket }) => {
                 drop(storage_route_admission);
-                (self.dispatch_delete_objects(req, auth, &bucket), None)
+                (self.dispatch_delete_objects(req, auth, &bucket), None, None)
             }
             ServiceOperation::S3(operation) => {
-                let result = self.dispatch_routed_on_admitted_route(
+                let (result, source) = self.dispatch_routed_on_admitted_route(
                     req,
                     auth,
                     &storage_route_admission,
                     operation,
                 );
-                (result, Some(storage_route_admission))
+                (result, Some(storage_route_admission), source)
             }
             ServiceOperation::S3Control(operation) => {
                 let result =
                     self.dispatch_s3_control(req, auth, &storage_route_admission, operation);
-                (result, Some(storage_route_admission))
+                (result, Some(storage_route_admission), None)
             }
         }
     }
@@ -2247,6 +2350,28 @@ impl HttpFrontend {
         auth: &AuthContext,
         storage_route_admission: &storage::StorageClusterRouteAdmission,
         operation: LegacyOperation<'_>,
+    ) -> (
+        Result<S3Response, ServerError>,
+        Option<crate::coordinator::BucketCorsSource>,
+    ) {
+        let mut cors_source = None;
+        let result = self.dispatch_routed_result_on_admitted_route(
+            req,
+            auth,
+            storage_route_admission,
+            operation,
+            &mut cors_source,
+        );
+        (result, cors_source)
+    }
+
+    fn dispatch_routed_result_on_admitted_route(
+        &self,
+        req: &S3Request,
+        auth: &AuthContext,
+        storage_route_admission: &storage::StorageClusterRouteAdmission,
+        operation: LegacyOperation<'_>,
+        cors_source: &mut Option<crate::coordinator::BucketCorsSource>,
     ) -> Result<S3Response, ServerError> {
         observability::trace_scope!(
             TRACE_TARGET,
@@ -2866,21 +2991,44 @@ impl HttpFrontend {
                 )?;
                 let tags = xml::TagSet::parse_tagging_xml(&req.body, s3_types::MAX_BUCKET_TAGS)?;
                 let requester = self.requester_from_auth(auth, req)?;
-                self.coordinator.put_bucket_tags_on_admitted_route(
-                    storage_route_admission,
-                    &crate::coordinator::PutBucketTagsRequest {
-                        bucket: bucket_request(&bucket, requester, expected_bucket_owner)?,
-                        tags: tags.as_aws_tag_set().clone(),
-                    },
-                )?;
+                let request = crate::coordinator::PutBucketTagsRequest {
+                    bucket: bucket_request(&bucket, requester, expected_bucket_owner)?,
+                    tags: tags.as_aws_tag_set().clone(),
+                };
+                if req.cors_origin().is_some() {
+                    let (result, source) = self
+                        .coordinator
+                        .put_bucket_tags_with_cors_on_admitted_route(
+                            storage_route_admission,
+                            &request,
+                        )
+                        .into_parts();
+                    *cors_source = Some(source);
+                    result?;
+                } else {
+                    self.coordinator
+                        .put_bucket_tags_on_admitted_route(storage_route_admission, &request)?;
+                }
                 Ok(S3Response::put_bucket_tagging())
             }
             LegacyOperation::GetBucketTagging { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
-                match self.coordinator.get_bucket_tags_on_admitted_route(
-                    storage_route_admission,
-                    &bucket_request(&bucket, requester, expected_bucket_owner)?,
-                )? {
+                let request = bucket_request(&bucket, requester, expected_bucket_owner)?;
+                let tags = if req.cors_origin().is_some() {
+                    let (result, source) = self
+                        .coordinator
+                        .get_bucket_tags_with_cors_on_admitted_route(
+                            storage_route_admission,
+                            &request,
+                        )
+                        .into_parts();
+                    *cors_source = Some(source);
+                    result?
+                } else {
+                    self.coordinator
+                        .get_bucket_tags_on_admitted_route(storage_route_admission, &request)?
+                };
+                match tags {
                     Some(tags) => Ok(S3Response::get_bucket_tagging(&tags.to_xml())),
                     None => Err(ServerError::NoSuchTagSet {
                         resource: bucket.to_string(),
@@ -2889,10 +3037,21 @@ impl HttpFrontend {
             }
             LegacyOperation::DeleteBucketTagging { bucket } => {
                 let requester = self.requester_from_auth(auth, req)?;
-                self.coordinator.delete_bucket_tags_on_admitted_route(
-                    storage_route_admission,
-                    &bucket_request(&bucket, requester, expected_bucket_owner)?,
-                )?;
+                let request = bucket_request(&bucket, requester, expected_bucket_owner)?;
+                if req.cors_origin().is_some() {
+                    let (result, source) = self
+                        .coordinator
+                        .delete_bucket_tags_with_cors_on_admitted_route(
+                            storage_route_admission,
+                            &request,
+                        )
+                        .into_parts();
+                    *cors_source = Some(source);
+                    result?;
+                } else {
+                    self.coordinator
+                        .delete_bucket_tags_on_admitted_route(storage_route_admission, &request)?;
+                }
                 Ok(S3Response::delete_bucket_tagging())
             }
             LegacyOperation::PutBucketAbac { bucket } => {
@@ -3033,37 +3192,72 @@ impl HttpFrontend {
                 let vid = parse_version_id(req)?;
                 let tags = xml::TagSet::parse_object_tagging_xml(&req.body)?;
                 let requester = self.requester_from_auth(auth, req)?;
-                self.coordinator.put_object_tags_on_admitted_route(
-                    storage_route_admission,
-                    &crate::coordinator::PutObjectTagsRequest {
-                        object: object_version_request(
-                            &bucket,
-                            &key,
-                            vid,
-                            requester,
-                            expected_bucket_owner,
-                        )?,
-                        tags: tags.as_aws_tag_set(),
-                    },
-                )?;
+                let request = crate::coordinator::PutObjectTagsRequest {
+                    object: object_version_request(
+                        &bucket,
+                        &key,
+                        vid,
+                        requester,
+                        expected_bucket_owner,
+                    )?,
+                    tags: tags.as_aws_tag_set(),
+                };
+                if req.cors_origin().is_some() {
+                    let (result, source) = self
+                        .coordinator
+                        .put_object_tags_with_cors_on_admitted_route(
+                            storage_route_admission,
+                            &request,
+                        )
+                        .into_parts();
+                    *cors_source = Some(source);
+                    result?;
+                } else {
+                    self.coordinator
+                        .put_object_tags_on_admitted_route(storage_route_admission, &request)?;
+                }
                 Ok(S3Response::put_object_tagging())
             }
             LegacyOperation::GetObjectTagging { bucket, key } => {
                 let vid = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
-                let tags = self.coordinator.get_object_tags_on_admitted_route(
-                    storage_route_admission,
-                    &object_version_request(&bucket, &key, vid, requester, expected_bucket_owner)?,
-                )?;
+                let request =
+                    object_version_request(&bucket, &key, vid, requester, expected_bucket_owner)?;
+                let tags = if req.cors_origin().is_some() {
+                    let (result, source) = self
+                        .coordinator
+                        .get_object_tags_with_cors_on_admitted_route(
+                            storage_route_admission,
+                            &request,
+                        )
+                        .into_parts();
+                    *cors_source = Some(source);
+                    result?
+                } else {
+                    self.coordinator
+                        .get_object_tags_on_admitted_route(storage_route_admission, &request)?
+                };
                 Ok(S3Response::get_object_tagging(tags.as_ref()))
             }
             LegacyOperation::DeleteObjectTagging { bucket, key } => {
                 let vid = parse_version_id(req)?;
                 let requester = self.requester_from_auth(auth, req)?;
-                self.coordinator.delete_object_tags_on_admitted_route(
-                    storage_route_admission,
-                    &object_version_request(&bucket, &key, vid, requester, expected_bucket_owner)?,
-                )?;
+                let request =
+                    object_version_request(&bucket, &key, vid, requester, expected_bucket_owner)?;
+                if req.cors_origin().is_some() {
+                    let (result, source) = self
+                        .coordinator
+                        .delete_object_tags_with_cors_on_admitted_route(
+                            storage_route_admission,
+                            &request,
+                        )
+                        .into_parts();
+                    *cors_source = Some(source);
+                    result?;
+                } else {
+                    self.coordinator
+                        .delete_object_tags_on_admitted_route(storage_route_admission, &request)?;
+                }
                 Ok(S3Response::delete_object_tagging())
             }
             LegacyOperation::GetObjectAcl { bucket, key } => {
@@ -3883,6 +4077,29 @@ impl HttpFrontend {
         self.authenticate_object_with_cors_raw(req, bucket.as_str(), verify_payload_hash)
     }
 
+    fn authenticate_bucket_with_cors(
+        &self,
+        req: &S3Request,
+        bucket: &BucketName,
+    ) -> crate::coordinator::BucketCorsResult<AuthContext, ServerError> {
+        self.authenticate_with_region_presence(
+            req,
+            true,
+            RegionHintScope::Bucket(Some(bucket.as_str())),
+            auth::SigningService::S3,
+            req.path(),
+            |bucket| {
+                let Ok(admission) = self.coordinator.admit_storage_route_for_request() else {
+                    return crate::coordinator::BucketCorsResult::before_acquisition(Ok(false));
+                };
+                #[cfg(test)]
+                contracts::testing::before_region_bucket_observation(self);
+                self.coordinator
+                    .bucket_region_presence_with_cors_on_admitted_route(&admission, bucket)
+            },
+        )
+    }
+
     fn authenticate_object_with_cors_raw(
         &self,
         req: &S3Request,
@@ -4029,6 +4246,7 @@ impl HttpFrontend {
                 let bucket = match scope {
                     RegionHintScope::Bucket(bucket) => bucket.map(|name| (name, true)),
                     RegionHintScope::Object(bucket) => Some((bucket, false)),
+                    RegionHintScope::None => None,
                 };
                 let (presence, name_has_region_hint) = if let Some((bucket, allow_name_hint)) =
                     bucket

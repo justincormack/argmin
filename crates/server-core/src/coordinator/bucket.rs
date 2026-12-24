@@ -11,11 +11,12 @@ use storage::{
     PublicAccessBlockConfig,
 };
 
+use super::bucket_handles::BucketHandleRequest;
 #[cfg(test)]
 use super::trusted_bucket_name;
 use super::{
     AuthorizedDeleteBucket, AuthorizedHeadBucket, AuthorizedListBuckets, AuthorizedPutBucketAcl,
-    BucketCreateOutcome, BucketRequest, BucketSummary, BucketTagControlAction,
+    BucketCorsResult, BucketCreateOutcome, BucketRequest, BucketSummary, BucketTagControlAction,
     BucketTagControlRequest, Coordinator, CreateBucketAcl, CreateBucketRequest, GetBucketAclResult,
     ListBucketsRequest, PutBucketAbacRequest, PutBucketAclInput, PutBucketAclRequest,
     PutBucketConfigRequest, PutBucketEncryptionRequest, PutBucketObjectLockConfigurationRequest,
@@ -1026,20 +1027,72 @@ impl Coordinator {
             req.bucket.name,
             req.tags.len()
         );
-        self.require_storage_route_admission(admission)?;
-        let authorized = self.authorize_put_bucket_tagging_on_admitted_route(admission, req)?;
+        let authorized = self.with_bucket_write_handle_on_admitted_route(
+            admission,
+            &req.bucket,
+            Self::bucket_tagging_handle_request(),
+            |bucket| self.authorize_put_bucket_tags_for_loaded_handle(req, bucket),
+        )?;
+        self.put_authorized_bucket_tags(admission, authorized)
+    }
+
+    pub fn put_bucket_tags_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &PutBucketTagsRequest<'_>,
+    ) -> BucketCorsResult<(), ServerError> {
+        self.with_bucket_write_handle_with_cors_on_admitted_route(
+            admission,
+            &req.bucket,
+            Self::bucket_tagging_handle_request(),
+            |bucket| self.authorize_put_bucket_tags_for_loaded_handle(req, bucket),
+        )
+        .and_then(|authorized| self.put_authorized_bucket_tags(admission, authorized))
+    }
+
+    fn bucket_tagging_handle_request() -> BucketHandleRequest {
+        BucketHandleRequest::new()
+            .requiring_policy_view()
+            .requiring_bucket_tags_if_abac_enabled()
+    }
+
+    fn authorize_put_bucket_tags_for_loaded_handle(
+        &self,
+        req: &PutBucketTagsRequest<'_>,
+        bucket: super::bucket_handles::LoadedBucketHandle,
+    ) -> Result<super::AuthorizedPutBucketTagging, ServerError> {
+        let bucket = self.authorize_loaded_bucket_write_action_for_handle(
+            &req.bucket,
+            bucket,
+            auth::PolicyAction::PutBucketTagging,
+            Self::requester_can_bucket_owner_account_admin,
+        )?;
+        Self::finish_put_bucket_tagging_authorization(req, bucket)
+    }
+
+    fn put_authorized_bucket_tags(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        authorized: super::AuthorizedPutBucketTagging,
+    ) -> Result<(), ServerError> {
+        #[cfg(test)]
+        self.maybe_run_bucket_tagging_authorization_hook(authorized.bucket.as_str());
         let stored_tags =
             storage::SerializedBucketTagSet::from_tag_set(authorized.tags).map_err(|error| {
                 ServerError::InternalError {
                     reason: format!("authorized bucket tags exceed the stored limit: {error}"),
                 }
             })?;
-        let info = self.store_bucket_subresource_with_metadata_contention_on_admitted_route(
-            admission,
-            &authorized.bucket,
-            storage::PutBucketSubresource::tagging(&stored_tags),
-            super::MetadataContentionResponse::OperationAborted,
-        )?;
+        let info = admission
+            .active_bucket_route(&authorized.bucket)
+            .map_err(super::map_store_failure)?
+            .put_bucket_tags_for_incarnation(&stored_tags, &authorized.incarnation)
+            .map_err(|error| {
+                Self::map_bucket_snapshot_load_error_with_metadata_contention(
+                    error,
+                    super::MetadataContentionResponse::OperationAborted,
+                )
+            })?;
         self.clear_bucket_fast_path(&info);
         Ok(())
     }
@@ -1065,6 +1118,15 @@ impl Coordinator {
         Ok(authorized.tags)
     }
 
+    pub fn get_bucket_tags_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &BucketRequest<'_>,
+    ) -> BucketCorsResult<Option<s3_types::TagSet>, ServerError> {
+        self.authorize_get_bucket_tagging_with_cors_on_admitted_route(admission, req)
+            .and_then(|authorized| Ok(authorized.tags))
+    }
+
     #[cfg(test)]
     pub fn get_bucket_tags(
         &self,
@@ -1085,12 +1147,54 @@ impl Coordinator {
             "bucket={:?}",
             req.name
         );
-        self.require_storage_route_admission(admission)?;
-        let authorized = self.authorize_delete_bucket_tagging_on_admitted_route(admission, req)?;
+        let authorized = self.with_bucket_write_handle_on_admitted_route(
+            admission,
+            req,
+            Self::bucket_tagging_handle_request(),
+            |bucket| self.authorize_delete_bucket_tags_for_loaded_handle(req, bucket),
+        )?;
+        self.delete_authorized_bucket_tags(admission, authorized)
+    }
+
+    pub fn delete_bucket_tags_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &BucketRequest<'_>,
+    ) -> BucketCorsResult<(), ServerError> {
+        self.with_bucket_write_handle_with_cors_on_admitted_route(
+            admission,
+            req,
+            Self::bucket_tagging_handle_request(),
+            |bucket| self.authorize_delete_bucket_tags_for_loaded_handle(req, bucket),
+        )
+        .and_then(|authorized| self.delete_authorized_bucket_tags(admission, authorized))
+    }
+
+    fn authorize_delete_bucket_tags_for_loaded_handle(
+        &self,
+        req: &BucketRequest<'_>,
+        bucket: super::bucket_handles::LoadedBucketHandle,
+    ) -> Result<super::AuthorizedDeleteBucketTagging, ServerError> {
+        let bucket = self.authorize_loaded_bucket_write_action_for_handle(
+            req,
+            bucket,
+            auth::PolicyAction::PutBucketTagging,
+            Self::requester_can_bucket_owner_account_admin,
+        )?;
+        Self::finish_delete_bucket_tagging_authorization(req, bucket)
+    }
+
+    fn delete_authorized_bucket_tags(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        authorized: super::AuthorizedDeleteBucketTagging,
+    ) -> Result<(), ServerError> {
+        #[cfg(test)]
+        self.maybe_run_bucket_tagging_authorization_hook(authorized.bucket.as_str());
         let info = admission
             .active_bucket_route(&authorized.bucket)
             .map_err(super::map_store_failure)?
-            .delete_bucket_tags()
+            .delete_bucket_tags_for_incarnation(&authorized.incarnation)
             .map_err(Self::map_bucket_snapshot_load_error)?;
         self.clear_bucket_fast_path(&info);
         Ok(())

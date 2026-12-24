@@ -172,6 +172,7 @@ pub struct ActiveObjectMetadataMutationRoute<'admission> {
     bucket: BucketName,
     key: ObjectKey,
     version_id: Option<VersionId>,
+    bucket_incarnation_generation: Option<u64>,
     pg_id: ObjectMetadataPgId,
 }
 
@@ -782,6 +783,7 @@ struct ObjectMetadataMutationEffectRoute<'a> {
     bucket: &'a BucketName,
     key: &'a ObjectKey,
     requested_version_id: Option<VersionId>,
+    bucket_incarnation_generation: Option<u64>,
     effect_fence: AdmittedRouteEffectFence,
 }
 
@@ -886,6 +888,7 @@ impl ActiveObjectMetadataMutationRoute<'_> {
             bucket: &self.bucket,
             key: &self.key,
             requested_version_id: self.version_id,
+            bucket_incarnation_generation: self.bucket_incarnation_generation,
             effect_fence: self.admission.effect_fence(),
         }
     }
@@ -3420,6 +3423,37 @@ impl ActiveBucketRoute<'_> {
                 self.mutation_effect_route(),
                 || self.admission.require_valid_now_raw(),
                 BucketSubresourceKind::Tagging,
+            )
+            .map_err(crate::BucketSnapshotLoadFailure::from)
+    }
+
+    pub fn put_bucket_tags_for_incarnation(
+        &self,
+        tags: &crate::SerializedBucketTagSet,
+        subject: &crate::BucketIncarnationReadSubject,
+    ) -> Result<BucketMutationReceipt, crate::BucketSnapshotLoadFailure> {
+        self.admission
+            .cluster
+            .put_bucket_subresource_for_subject_with_route_validation(
+                self.mutation_effect_route(),
+                || self.admission.require_valid_now_raw(),
+                PutBucketSubresource::tagging(tags),
+                Some(subject),
+            )
+            .map_err(crate::BucketSnapshotLoadFailure::from)
+    }
+
+    pub fn delete_bucket_tags_for_incarnation(
+        &self,
+        subject: &crate::BucketIncarnationReadSubject,
+    ) -> Result<BucketMutationReceipt, crate::BucketSnapshotLoadFailure> {
+        self.admission
+            .cluster
+            .delete_bucket_subresource_for_subject_with_route_validation(
+                self.mutation_effect_route(),
+                || self.admission.require_valid_now_raw(),
+                BucketSubresourceKind::Tagging,
+                Some(subject),
             )
             .map_err(crate::BucketSnapshotLoadFailure::from)
     }

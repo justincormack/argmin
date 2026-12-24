@@ -2185,6 +2185,67 @@ impl Coordinator {
         )
     }
 
+    fn load_bucket_handle_for_bucket_read_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        req: &BucketRequest<'_>,
+        request: BucketHandleRequest,
+    ) -> BucketCorsResult<LoadedBucketHandle, ServerError> {
+        let request = BucketHandleRequest::new()
+            .requiring_policy_view()
+            .requiring_bucket_tags_if_abac_enabled()
+            .merge(request);
+        self.load_bucket_handle_with_cors_on_admitted_route(
+            admission,
+            req.name_typed(),
+            req.expected_bucket_owner(),
+            request,
+        )
+    }
+
+    pub(super) fn load_bucket_handle_with_cors_on_admitted_route(
+        &self,
+        admission: &storage::StorageClusterRouteAdmission,
+        bucket: &BucketName,
+        expected_bucket_owner: Option<&str>,
+        request: BucketHandleRequest,
+    ) -> BucketCorsResult<LoadedBucketHandle, ServerError> {
+        let request = request.requiring_cors_view();
+        if let Err(error) = self.require_storage_route_admission(admission) {
+            return BucketCorsResult::before_acquisition(Err(error));
+        }
+        let snapshot = admission
+            .active_bucket_route(bucket)
+            .map_err(super::map_store_failure)
+            .and_then(|route| {
+                route
+                    .load_bucket_snapshot(request.resolve_to_storage_request())
+                    .map_err(BucketHandleLoader::map_bucket_snapshot_error)
+            });
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let source = if matches!(error, ServerError::BucketNotFound { .. }) {
+                    BucketCorsSource::missing_bucket()
+                } else {
+                    BucketCorsSource::acquisition_unknown()
+                };
+                return BucketCorsResult::new(Err(error), source);
+            }
+        };
+        let source = match BucketCorsSource::from_snapshot(&snapshot) {
+            Ok(source) => source,
+            Err(error) => {
+                return BucketCorsResult::new(Err(error), BucketCorsSource::evidence_unavailable());
+            }
+        };
+        let result = self
+            .bucket_handle_loader()
+            .load_bucket_handle_from_snapshot(snapshot, expected_bucket_owner, request)
+            .map_err(ServerError::from);
+        BucketCorsResult::new(result, source)
+    }
+
     fn loaded_bucket_subresource_body(
         value: &LoadedBucketValue<String>,
     ) -> Result<Option<String>, ServerError> {
@@ -2260,23 +2321,40 @@ impl Coordinator {
                 .requiring_policy_view()
                 .requiring_bucket_tags_if_abac_enabled(),
             |bucket| {
-                let default_allowed = default_allowed(req.requester(), bucket.bucket());
-                let bucket_policy = self.cached_bucket_policy_for_loaded_handle(&bucket)?;
-                let allowed = self
-                    .requester_can_bucket_action_with_preloaded_tags_with_bucket_policy(
-                        req.requester(),
-                        bucket.bucket(),
-                        Self::loaded_bucket_tags_for_policy(&bucket)?.as_deref(),
-                        action,
-                        bucket_policy.as_deref(),
-                        default_allowed,
-                    )?;
-                if !allowed {
-                    return Err(ServerError::AccessDenied);
-                }
-                Ok(bucket)
+                self.authorize_loaded_bucket_write_action_for_handle(
+                    req,
+                    bucket,
+                    action,
+                    default_allowed,
+                )
             },
         )
+    }
+
+    pub(super) fn authorize_loaded_bucket_write_action_for_handle<R>(
+        &self,
+        req: &R,
+        bucket: LoadedBucketHandle,
+        action: auth::PolicyAction,
+        default_allowed: impl FnOnce(&Requester, &BucketSummary) -> bool,
+    ) -> Result<LoadedBucketHandle, ServerError>
+    where
+        R: BucketScopedAuthorizationRequest + ?Sized,
+    {
+        let default_allowed = default_allowed(req.requester(), bucket.bucket());
+        let bucket_policy = self.cached_bucket_policy_for_loaded_handle(&bucket)?;
+        let allowed = self.requester_can_bucket_action_with_preloaded_tags_with_bucket_policy(
+            req.requester(),
+            bucket.bucket(),
+            Self::loaded_bucket_tags_for_policy(&bucket)?.as_deref(),
+            action,
+            bucket_policy.as_deref(),
+            default_allowed,
+        )?;
+        if !allowed {
+            return Err(ServerError::AccessDenied);
+        }
+        Ok(bucket)
     }
 
     fn authorize_loaded_bucket_write_policy_action_on_admitted_route<R>(

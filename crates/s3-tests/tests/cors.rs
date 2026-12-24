@@ -1185,6 +1185,68 @@ fn test_cors_actual_signed_put() {
 }
 
 #[test]
+fn test_cors_actual_tagging_operations() {
+    s3_tests::run(async {
+        let bucket = setup_cors_bucket(vec![simple_rule(
+            "https://example.com",
+            &["GET", "PUT", "DELETE"],
+        )])
+        .await;
+        CTX.client()
+            .put_object()
+            .bucket(&bucket)
+            .key("tagged")
+            .body(ByteStream::from_static(b"payload"))
+            .send()
+            .await
+            .unwrap();
+        let tags = b"<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>";
+        for (method, path, body, status) in [
+            ("GET", format!("/{bucket}?tagging"), b"".as_slice(), 404),
+            ("PUT", format!("/{bucket}?tagging"), tags.as_slice(), 204),
+            ("GET", format!("/{bucket}?tagging"), b"".as_slice(), 200),
+            ("DELETE", format!("/{bucket}?tagging"), b"".as_slice(), 204),
+            (
+                "GET",
+                format!("/{bucket}/tagged?tagging"),
+                b"".as_slice(),
+                200,
+            ),
+            (
+                "PUT",
+                format!("/{bucket}/tagged?tagging"),
+                tags.as_slice(),
+                200,
+            ),
+            (
+                "DELETE",
+                format!("/{bucket}/tagged?tagging"),
+                b"".as_slice(),
+                204,
+            ),
+        ] {
+            let mut headers = vec![("Origin".to_string(), "https://example.com".to_string())];
+            if method == "PUT" {
+                headers.push(content_md5_header(body));
+            }
+            let response =
+                send_signed_request(method, &format!("{}{path}", CTX.endpoint()), body, headers);
+            assert_eq!(
+                response.status, status,
+                "{method} {path}: {}",
+                response.body
+            );
+            assert_eq!(
+                s3_tests::raw_response_header(&response, "access-control-allow-origin"),
+                Some("https://example.com"),
+                "{method} {path}: {response:?}"
+            );
+        }
+        cleanup(&bucket, &["tagged"]).await;
+    });
+}
+
+#[test]
 fn test_cors_actual_upload_part() {
     s3_tests::run(async {
         let bucket = setup_cors_bucket(vec![simple_rule("https://example.com", &["PUT"])]).await;

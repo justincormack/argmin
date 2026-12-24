@@ -736,6 +736,21 @@ impl super::StorageCluster {
         require_valid_route: impl FnMut() -> Result<(), StoreError>,
         req: PutBucketSubresource<'_>,
     ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
+        self.put_bucket_subresource_for_subject_with_route_validation(
+            route,
+            require_valid_route,
+            req,
+            None,
+        )
+    }
+
+    pub(super) fn put_bucket_subresource_for_subject_with_route_validation(
+        &self,
+        route: super::BucketMetadataMutationEffectRoute<'_>,
+        require_valid_route: impl FnMut() -> Result<(), StoreError>,
+        req: PutBucketSubresource<'_>,
+        subject: Option<&crate::BucketIncarnationReadSubject>,
+    ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
         let mutation = BucketSubresourceMutation::from_put_request(req).map_err(|error| {
             MetadataError::InvariantViolation {
                 context: "put bucket subresource",
@@ -746,6 +761,7 @@ impl super::StorageCluster {
             route,
             require_valid_route,
             mutation,
+            subject,
         )
     }
 
@@ -809,10 +825,26 @@ impl super::StorageCluster {
         require_valid_route: impl FnMut() -> Result<(), StoreError>,
         kind: BucketSubresourceKind,
     ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
+        self.delete_bucket_subresource_for_subject_with_route_validation(
+            route,
+            require_valid_route,
+            kind,
+            None,
+        )
+    }
+
+    pub(super) fn delete_bucket_subresource_for_subject_with_route_validation(
+        &self,
+        route: super::BucketMetadataMutationEffectRoute<'_>,
+        require_valid_route: impl FnMut() -> Result<(), StoreError>,
+        kind: BucketSubresourceKind,
+        subject: Option<&crate::BucketIncarnationReadSubject>,
+    ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
         self.put_bucket_subresource_command_with_route_validation(
             route,
             require_valid_route,
             BucketSubresourceMutation::Delete { kind },
+            subject,
         )
     }
 
@@ -821,6 +853,7 @@ impl super::StorageCluster {
         route: super::BucketMetadataMutationEffectRoute<'_>,
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
         mutation: BucketSubresourceMutation,
+        subject: Option<&crate::BucketIncarnationReadSubject>,
     ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
         let publisher = crate::metadata_command::metadata_command_publisher!(PutBucketSubresource);
         let super::BucketMetadataMutationEffectRoute {
@@ -829,13 +862,19 @@ impl super::StorageCluster {
             effect_fence,
         } = route;
         let pg_id = bucket_pg_id.pg_id();
+        if subject.is_some_and(|subject| !subject.matches_bucket(bucket)) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "bucket tagging mutation from bucket incarnation",
+            }
+            .into());
+        }
         let primary_store = self
             .local_map
             .metadata_pg_primary_node(self.operation_epoch(), pg_id)?;
         let metadata_route = primary_store
             .bucket_metadata_client()
             .open_bucket_metadata_route(self.operation_epoch(), bucket_pg_id, bucket)?;
-        {
+        if subject.is_none() {
             require_valid_route()?;
             metadata_route.head_bucket_raw()?;
         }
@@ -851,6 +890,18 @@ impl super::StorageCluster {
             let (command, clear_pending_on_zero_apply) = if let Some(command) =
                 self.pending_metadata_command_for_bucket(pg_id, bucket)?
             {
+                if let Some(subject) = subject {
+                    let current = metadata_route.head_bucket_raw()?;
+                    if current.bucket_incarnation_generation
+                        != subject.bucket_incarnation_generation()
+                    {
+                        return Err(MetadataError::StaleBucketMetadataCommand {
+                            name: bucket.clone(),
+                            bucket_execution_generation: current.bucket_execution_generation,
+                        }
+                        .into());
+                    }
+                }
                 if self.drain_unrelated_pending_metadata_command_for_bucket_with_work_budget(
                     pg_id,
                     bucket,
@@ -895,6 +946,21 @@ impl super::StorageCluster {
                 };
                 let command =
                     metadata_route.build_put_bucket_subresource_command(command_id, &mutation)?;
+                if let Some(subject) = subject {
+                    // The command's execution generation fences a replacement
+                    // after this check; the incarnation check rejects a
+                    // replacement that happened before command construction.
+                    let current = metadata_route.head_bucket_raw()?;
+                    if current.bucket_incarnation_generation
+                        != subject.bucket_incarnation_generation()
+                    {
+                        return Err(MetadataError::StaleBucketMetadataCommand {
+                            name: bucket.clone(),
+                            bucket_execution_generation: current.bucket_execution_generation,
+                        }
+                        .into());
+                    }
+                }
                 require_valid_route()?;
                 match self.install_snapshot_sensitive_bucket_control_command_or_drain(
                     publisher,
@@ -1882,7 +1948,30 @@ impl super::StorageCluster {
             route.key,
             read_node.authorization(),
         )?;
-        let subject = object_read_route.load_object_read_auth_subject(route.version_id)?;
+        let lookup = object_read_route.load_object_read_auth_subject(route.version_id);
+        if let Some(expected_incarnation) = route.bucket_incarnation_generation {
+            require_valid_route()?;
+            let bucket_pg_id = self.bucket_metadata_pg(route.bucket);
+            let bucket_read_node = self
+                .local_map
+                .metadata_pg_read_node(self.operation_epoch(), bucket_pg_id.pg_id())?;
+            let bucket_read_route = bucket_read_node
+                .bucket_metadata_client()
+                .open_bucket_metadata_read_route(
+                    self.operation_epoch(),
+                    bucket_pg_id,
+                    route.bucket,
+                    bucket_read_node.authorization(),
+                )
+                .map_err(super::bucket_snapshot_error_to_object_pg_action_error)?;
+            let current = bucket_read_route
+                .head_bucket_info()
+                .map_err(super::bucket_snapshot_error_to_object_pg_action_error)?;
+            if current.bucket_incarnation_generation != expected_incarnation {
+                return Err(ObjectPgActionError::StaleObjectReadSubject);
+            }
+        }
+        let subject = lookup?;
         Ok(action(&subject.stored))
     }
 

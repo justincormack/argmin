@@ -5895,8 +5895,8 @@ pub struct BucketFastPathIdentity {
     pub bucket_incarnation_generation: u64,
 }
 
-/// Opaque bucket-incarnation identity used when minting payload-read
-/// encryption subjects.
+/// Opaque bucket-incarnation identity carried from an authorized bucket
+/// snapshot into object reads, tagging mutations, and payload encryption.
 ///
 /// The value is derived from an authoritative bucket snapshot or validated
 /// fast-path entry. Callers can carry it into an admitted object-read route,

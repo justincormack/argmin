@@ -351,6 +351,27 @@ regressions, including competing failures and cleanup where applicable.
      remains observable as AWS's NoSuchBucket versus InvalidBucketName
      selection in both us-east-1 and us-west-2, even though these tests cannot
      establish the existence of a pre-2018 bucket.
+   - [x] Bucket and object tagging GET, PUT and DELETE carry actual-response
+     CORS evidence from the same bucket handle used for authorization. A
+     scoped coordinator result retains that evidence on denial and after a
+     storage mutation fails; a confirmed missing bucket suppresses a later
+     lookup. Requests without Origin do not load the CORS view.
+     Bucket tagging mutations and object tagging operations carry the loaded
+     bucket incarnation into storage. Mutations reject a different incarnation
+     before publication; object tag reads recheck the incarnation after loading
+     either an object or an absence result, using the admitted certified bucket
+     read route so the check remains valid during PG peering. This also avoids
+     nested write reservations and their expiry race. Uncontended bucket tagging mutations
+     use at most two bucket metadata reads, including authorization.
+     Deterministic tests replace the bucket after authorization and
+     verify that all five operations reject the replacement promptly without
+     changing its tags. Tagging authentication retains one bucket observation
+     for CORS on failure, and requests without Origin skip the region
+     observation. It omits the region header on wrong-region and unknown-key
+     responses. Socket regressions delete and recreate the bucket after dispatch and check
+     original CORS rules on success and failure, as well as absent CORS for a
+     missing bucket later created. Targeted AWS tests pin actual CORS headers
+     on the six tagging methods.
    - [ ] Migrate other operation families to request-owned bucket snapshots.
      Their actual-response CORS worker still reopens the bucket after dispatch.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection

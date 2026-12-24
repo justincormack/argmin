@@ -16715,6 +16715,245 @@ fn delete_bucket_waits_for_bucket_write_handle_action() {
 }
 
 #[test]
+fn tagging_rejects_replacement_bucket_after_authorization() {
+    for action in [
+        "put-bucket",
+        "delete-bucket",
+        "get-object",
+        "get-object-missing",
+        "get-object-version-missing",
+        "put-object",
+        "delete-object",
+    ] {
+        let tmp = test_util::tempdir();
+        let bucket = "tagging-incarnation-bucket";
+        let coord = Arc::new(setup_coordinator_with_pg_count(tmp.path(), 1));
+        coord
+            .create_bucket_for_owner("default-owner", bucket, false)
+            .unwrap();
+
+        let _write_serial = BUCKET_WRITE_HANDLE_TEST_SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let (authorized_tx, authorized_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (deleted_tx, deleted_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let gate_entered = AtomicBool::new(false);
+        let gate = Arc::new(move || {
+            if !gate_entered.swap(true, Ordering::SeqCst) {
+                authorized_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+        });
+        let is_object = action.contains("object");
+        let _write_hooks =
+            coord.install_bucket_write_handle_test_hooks(BucketWriteHandleTestHooks {
+                bucket: Some(bucket.to_string()),
+                after_object_metadata_policy_context: is_object
+                    .then(|| Arc::clone(&gate) as Arc<dyn Fn() + Send + Sync>),
+                after_bucket_tagging_authorization: (!is_object)
+                    .then(|| Arc::clone(&gate) as Arc<dyn Fn() + Send + Sync>),
+                ..BucketWriteHandleTestHooks::default()
+            });
+        let action_coord = Arc::clone(&coord);
+        let action_thread = thread::spawn(move || match action {
+            "put-bucket" => action_coord.put_bucket_tags(&PutBucketTagsRequest {
+                bucket: bucket_request_with_expected_owner(bucket, test_requester(), None),
+                tags: bucket_tag_set(
+                    "<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>",
+                ),
+            }),
+            "delete-bucket" => action_coord.delete_bucket_tags(
+                &bucket_request_with_expected_owner(bucket, test_requester(), None),
+            ),
+            "get-object" | "get-object-missing" | "get-object-version-missing" => action_coord
+                .get_object_tags(&object_version_request_with_expected_owner(
+                    bucket,
+                    "key",
+                    (action == "get-object-version-missing").then(|| VersionId::from_u64(7)),
+                    test_requester(),
+                    None,
+                ))
+                .map(|_| ()),
+            "put-object" => put_object_tags_test(
+                &action_coord,
+                bucket,
+                "key",
+                None,
+                "<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>",
+                test_requester(),
+                None,
+            ),
+            "delete-object" => {
+                action_coord.delete_object_tags(&object_version_request_with_expected_owner(
+                    bucket,
+                    "key",
+                    None,
+                    test_requester(),
+                    None,
+                ))
+            }
+            _ => unreachable!(),
+        });
+
+        authorized_rx
+            .recv_timeout(TEST_EVENT_TIMEOUT)
+            .expect("tagging reached the authorization boundary");
+        let delete_coord = Arc::clone(&coord);
+        let delete_thread = thread::spawn(move || {
+            deleted_tx
+                .send(delete_bucket_test(&delete_coord, bucket))
+                .unwrap();
+        });
+        let deletion = deleted_rx.recv_timeout(Duration::from_secs(5));
+        if deletion.is_err() {
+            release_tx.send(()).unwrap();
+            let _ = action_thread.join().unwrap();
+            delete_thread.join().unwrap();
+            panic!("{action}: bucket deletion waited for the tagging operation");
+        }
+        deletion.unwrap().unwrap();
+        delete_thread.join().unwrap();
+        let mut recreated = false;
+        for _ in 0..100 {
+            if coord
+                .create_bucket_for_owner("default-owner", bucket, false)
+                .is_ok()
+            {
+                recreated = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(recreated, "{action}: replacement bucket was not created");
+        let replacement_tags = bucket_tag_set(
+            "<Tagging><TagSet><Tag><Key>source</Key><Value>replacement</Value></Tag></TagSet></Tagging>",
+        );
+        if is_object {
+            if action != "get-object-missing" {
+                let replacement_object_tags = object_tag_set(
+                "<Tagging><TagSet><Tag><Key>source</Key><Value>replacement</Value></Tag></TagSet></Tagging>",
+            );
+                test_helpers::put_object(
+                    &coord,
+                    &PutObjectRequest {
+                        encryption: WriteEncryptionRequest::none(),
+                        policy_context: PutObjectPolicyContext::default(),
+                        object_lock: ObjectLockState::default(),
+                        object: object_request_with_expected_owner(
+                            bucket,
+                            "key",
+                            test_requester(),
+                            None,
+                        ),
+                        data: b"replacement",
+                        metadata: &MetadataBlob::new(),
+                        system_metadata: &SystemMetadata::EMPTY,
+                        tags: Some(&replacement_object_tags),
+                        cond: NO_WRITE,
+                        acl: NO_PUT_OBJECT_ACL.into(),
+                    },
+                )
+                .unwrap();
+            }
+        } else {
+            coord
+                .put_bucket_tags(&PutBucketTagsRequest {
+                    bucket: bucket_request_with_expected_owner(bucket, test_requester(), None),
+                    tags: replacement_tags.clone(),
+                })
+                .unwrap();
+        }
+        release_tx.send(()).unwrap();
+        let result = action_thread.join().unwrap();
+        assert!(result.is_err(), "{action}: stale authorization succeeded");
+        if action.starts_with("get-object") {
+            assert!(
+                matches!(
+                    &result,
+                    Err(ServerError::ObjectRead(failure))
+                        if failure.diagnostic_cause_label() == "stale_object_read_subject"
+                ),
+                "{action}: expected stale incarnation, got {result:?}"
+            );
+        }
+        if is_object {
+            if action != "get-object-missing" {
+                let tags =
+                    get_object_tags_test(&coord, bucket, "key", None, test_requester(), None)
+                        .unwrap()
+                        .unwrap();
+                assert!(
+                    tags.contains("<Value>replacement</Value>"),
+                    "{action}: {tags}"
+                );
+            }
+        } else {
+            assert_eq!(
+                coord
+                    .get_bucket_tags(&bucket_request_with_expected_owner(
+                        bucket,
+                        test_requester(),
+                        None,
+                    ))
+                    .unwrap(),
+                Some(replacement_tags),
+                "{action}: replacement bucket tags changed"
+            );
+        }
+    }
+}
+
+#[test]
+fn bucket_tagging_mutations_reuse_the_command_incarnation_read() {
+    let tmp = test_util::tempdir();
+    let bucket = "tagging-incarnation-read-count";
+    let coord = setup_coordinator_with_pg_count(tmp.path(), 1);
+    coord
+        .create_bucket_for_owner("default-owner", bucket, false)
+        .unwrap();
+    let _serial = STORAGE_TEST_HOOK_SERIAL
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read_count = Arc::clone(&reads);
+    let _hook = install_bucket_scoped_test_hooks(BucketScopedTestHooks {
+        target: Some(trusted_bucket_name(bucket)),
+        before_bucket_metadata_read: Some(Arc::new(move || {
+            read_count.fetch_add(1, Ordering::SeqCst);
+        })),
+        ..BucketScopedTestHooks::default()
+    });
+    coord
+        .put_bucket_tags(&PutBucketTagsRequest {
+            bucket: bucket_request_with_expected_owner(bucket, test_requester(), None),
+            tags: bucket_tag_set(
+                "<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>",
+            ),
+        })
+        .unwrap();
+    assert!(
+        (1..=2).contains(&reads.load(Ordering::SeqCst)),
+        "PUT repeated bucket reads"
+    );
+    reads.store(0, Ordering::SeqCst);
+    coord
+        .delete_bucket_tags(&bucket_request_with_expected_owner(
+            bucket,
+            test_requester(),
+            None,
+        ))
+        .unwrap();
+    assert!(
+        (1..=2).contains(&reads.load(Ordering::SeqCst)),
+        "DELETE repeated bucket reads"
+    );
+}
+
+#[test]
 fn delete_bucket_authorizes_idempotent_retry_while_deleting() {
     let tmp = test_util::tempdir();
     let bucket = "bucket-delete-idempotent-auth";

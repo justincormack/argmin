@@ -506,8 +506,9 @@ impl StorageClusterRouteAdmission {
     /// during request authorization.
     ///
     /// Storage uses the incarnation only to mint opaque payload-encryption
-    /// subjects after the exact object snapshot has been loaded. Metadata-only
-    /// callers should continue to use [`Self::active_object_read_route`].
+    /// subjects after the exact object snapshot has been loaded. Ordinary
+    /// metadata-only callers use [`Self::active_object_read_route`]; tagging
+    /// uses the incarnation-bound route below.
     pub fn active_object_payload_read_route<'admission>(
         &'admission self,
         bucket: &BucketName,
@@ -537,6 +538,25 @@ impl StorageClusterRouteAdmission {
         })
     }
 
+    /// Object tagging reads must not expose an object from a bucket created
+    /// after the authorization snapshot. The route carries the opaque bucket
+    /// incarnation through the object read and its final storage check.
+    pub fn active_object_tagging_read_route<'admission>(
+        &'admission self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version_id: Option<VersionId>,
+        subject: &BucketIncarnationReadSubject,
+    ) -> Result<ActiveObjectReadRoute<'admission>, crate::StoreFailure> {
+        self.active_object_payload_read_route(
+            bucket,
+            key,
+            version_id,
+            ObjectReadSnapshotMode::MetadataOnly,
+            subject,
+        )
+    }
+
     /// Derive active object-metadata mutation authority for one object from
     /// this request's admitted runtime-map generation.
     pub fn active_object_metadata_mutation_route<'admission>(
@@ -552,6 +572,32 @@ impl StorageClusterRouteAdmission {
             bucket: bucket.clone(),
             key: key.clone(),
             version_id,
+            bucket_incarnation_generation: None,
+            pg_id: self.cluster.object_metadata_pg(bucket, key),
+        })
+    }
+
+    pub fn active_object_tagging_mutation_route<'admission>(
+        &'admission self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version_id: Option<VersionId>,
+        subject: &BucketIncarnationReadSubject,
+    ) -> Result<ActiveObjectMetadataMutationRoute<'admission>, crate::StoreFailure> {
+        self.require_valid_now_raw()
+            .map_err(crate::StoreFailure::from)?;
+        if !subject.matches_bucket(bucket) {
+            return Err(StoreError::RouteCapabilitySubjectMismatch {
+                operation: "derive object tagging mutation route from bucket incarnation",
+            }
+            .into());
+        }
+        Ok(ActiveObjectMetadataMutationRoute {
+            admission: self,
+            bucket: bucket.clone(),
+            key: key.clone(),
+            version_id,
+            bucket_incarnation_generation: Some(subject.bucket_incarnation_generation()),
             pg_id: self.cluster.object_metadata_pg(bucket, key),
         })
     }

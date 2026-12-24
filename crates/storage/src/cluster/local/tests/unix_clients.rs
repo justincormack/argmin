@@ -1001,6 +1001,35 @@ fn unix_peering_metadata_certificate_preserves_get_and_list_without_write_author
     let handle =
         crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&peering_cluster));
     let admission = handle.admit_current_route().unwrap();
+    let bucket_subject = admission
+        .active_bucket_route(&bucket)
+        .unwrap()
+        .load_bucket_snapshot(crate::BucketSnapshotRequest::default())
+        .unwrap()
+        .bucket_incarnation_read_subject();
+    let tagging_route = admission
+        .active_object_tagging_read_route(&bucket, &key, None, &bucket_subject)
+        .unwrap();
+    let tagged_object = tagging_route
+        .load_object_if(|stored| Ok::<_, ()>(stored.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(tagged_object, crate::StoredObject::Live(_)));
+    let missing_version_route = admission
+        .active_object_tagging_read_route(
+            &bucket,
+            &key,
+            Some(crate::VersionId::from_u64(9_000_000)),
+            &bucket_subject,
+        )
+        .unwrap();
+    let missing_version = missing_version_route
+        .load_object_if(|stored| Ok::<_, ()>(stored.clone()))
+        .unwrap_err();
+    assert_eq!(
+        missing_version.kind(),
+        crate::ObjectReadFailureKind::ObjectNotFound
+    );
     let multipart_route = admission
         .active_multipart_object_route(&bucket, &multipart_key)
         .unwrap();

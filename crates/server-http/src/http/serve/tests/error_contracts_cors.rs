@@ -87,6 +87,329 @@ fn recreate_contract_bucket(frontend: &HttpFrontend, bucket: &str, principal: &s
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn bucket_tagging_cors_uses_authorization_snapshot_after_bucket_recreation() {
+    const BUCKET: &str = "contract-bucket";
+    const ORIGINAL: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>DELETE</AllowedMethod></CORSRule></CORSConfiguration>";
+    const REPLACEMENT: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://other.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>DELETE</AllowedMethod></CORSRule></CORSConfiguration>";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from("bucket-tagging-cors-snapshot");
+    create_test_bucket(&frontend, BUCKET);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let observer = crate::http::contracts::testing::observe_host(
+        frontend.host_id.as_ref(),
+        |_| {},
+    );
+    for (method, body, owner_mismatch, status) in [
+        ("GET", b"".as_slice(), false, 404),
+        ("PUT", b"<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>".as_slice(), false, 204),
+        ("DELETE", b"".as_slice(), false, 204),
+        ("GET", b"".as_slice(), true, 403),
+    ] {
+        frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+            bucket: bucket_request(BUCKET),
+            config: ORIGINAL,
+        }).unwrap();
+        let path = format!("/{BUCKET}?tagging");
+        // Content-MD5 for the fixed PUT tagging XML fixture above.
+        let md5 = "jqzPL3CP1xqTN8blcrX3gg==";
+        let mut extra = vec![("origin", "https://example.com")];
+        if method == "PUT" {
+            extra.push(("content-md5", md5));
+        }
+        if owner_mismatch {
+            extra.push(("x-amz-expected-bucket-owner", "999999999999"));
+        }
+        let signed = sign_headers(method, &path, &addr, body, &extra);
+        let owner_header = if owner_mismatch {
+            "x-amz-expected-bucket-owner: 999999999999\r\n"
+        } else {
+            ""
+        };
+        let md5_header = if method == "PUT" {
+            format!("Content-MD5: {md5}\r\n")
+        } else {
+            String::new()
+        };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\n{owner_header}{md5_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        observer.pause_next_legacy_cors_enrichment(entered_tx, release_rx);
+        let wire = tokio::task::spawn_blocking({
+            let addr = addr.clone();
+            let body = body.to_vec();
+            move || send_raw_http_request(&addr, &request, &body)
+        });
+        entered_rx.await.expect("tagging response reached CORS enrichment");
+        recreate_contract_bucket(&frontend, BUCKET, TEST_ACCESS_KEY, REPLACEMENT);
+        release_tx.send(()).unwrap();
+        let response = ContractWireResponse::from_wire(&wire.await.unwrap());
+        assert_eq!(response.status, status, "{method} owner_mismatch={owner_mismatch}: {}", response.body);
+        assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"), "{method} owner_mismatch={owner_mismatch}: {}", response.body);
+        assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn object_tagging_cors_uses_authorization_snapshot_after_bucket_recreation() {
+    const BUCKET: &str = "contract-bucket";
+    const ORIGINAL: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>DELETE</AllowedMethod></CORSRule></CORSConfiguration>";
+    const REPLACEMENT: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://other.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>DELETE</AllowedMethod></CORSRule></CORSConfiguration>";
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from("object-tagging-cors-snapshot");
+    create_test_bucket(&frontend, BUCKET);
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let observer = crate::http::contracts::testing::observe_host(frontend.host_id.as_ref(), |_| {});
+    for (method, body, owner_mismatch, key, status) in [
+        ("GET", b"".as_slice(), false, "tagged", 200),
+        ("PUT", b"<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>".as_slice(), false, "tagged", 200),
+        ("DELETE", b"".as_slice(), false, "tagged", 204),
+        ("GET", b"".as_slice(), true, "tagged", 403),
+        ("GET", b"".as_slice(), false, "absent", 404),
+    ] {
+        if key == "tagged" {
+            put_test_object(&frontend, BUCKET, key, b"payload");
+        }
+        frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+            bucket: bucket_request(BUCKET),
+            config: ORIGINAL,
+        }).unwrap();
+        let path = format!("/{BUCKET}/{key}?tagging");
+        let mut extra = vec![("origin", "https://example.com")];
+        if owner_mismatch {
+            extra.push(("x-amz-expected-bucket-owner", "999999999999"));
+        }
+        let signed = sign_headers(method, &path, &addr, body, &extra);
+        let owner_header = if owner_mismatch {
+            "x-amz-expected-bucket-owner: 999999999999\r\n"
+        } else {
+            ""
+        };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\n{owner_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256, body.len()
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        observer.pause_next_legacy_cors_enrichment(entered_tx, release_rx);
+        let wire = tokio::task::spawn_blocking({
+            let addr = addr.clone();
+            let body = body.to_vec();
+            move || send_raw_http_request(&addr, &request, &body)
+        });
+        entered_rx.await.expect("object tagging response reached CORS enrichment");
+        if key == "tagged" {
+            frontend.coordinator.delete_object(&crate::coordinator::DeleteObjectRequest {
+                object: crate::coordinator::ObjectVersionRequest::from_object(
+                    object_request(BUCKET, key),
+                    None,
+                ),
+                bypass_governance: false,
+                cond: &server_core::conditional::DeleteCondition::None,
+            }).unwrap();
+        }
+        recreate_contract_bucket(&frontend, BUCKET, TEST_ACCESS_KEY, REPLACEMENT);
+        release_tx.send(()).unwrap();
+        let response = ContractWireResponse::from_wire(&wire.await.unwrap());
+        assert_eq!(response.status, status, "{method} owner_mismatch={owner_mismatch}: {}", response.body);
+        assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), Some("https://example.com"), "{method} owner_mismatch={owner_mismatch}: {}", response.body);
+        assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tagging_missing_bucket_does_not_acquire_new_bucket_cors() {
+    let tmp = test_util::tempdir();
+    let mut frontend = setup_frontend(tmp.path());
+    Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from("tagging-missing-bucket-cors");
+    let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+    let observer = crate::http::contracts::testing::observe_host(frontend.host_id.as_ref(), |_| {});
+    for (bucket, key) in [("absent-bucket-tags", ""), ("absent-object-tags", "/key")] {
+        let path = format!("/{bucket}{key}?tagging");
+        let signed = sign_headers("GET", &path, &addr, b"", &[("origin", "https://example.com")]);
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            signed.authorization, signed.amz_date, signed.amz_content_sha256
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        observer.pause_next_legacy_cors_enrichment(entered_tx, release_rx);
+        let wire = tokio::task::spawn_blocking({
+            let addr = addr.clone();
+            move || send_raw_http_request(&addr, &request, b"")
+        });
+        entered_rx.await.expect("missing-bucket tagging response reached CORS enrichment");
+        create_test_bucket(&frontend, bucket);
+        frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+            bucket: bucket_request(bucket),
+            config: "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>",
+        }).unwrap();
+        release_tx.send(()).unwrap();
+        let response = ContractWireResponse::from_wire(&wire.await.unwrap());
+        assert_eq!(response.status, 404, "{path}: {}", response.body);
+        assert!(response.body.contains("<Code>NoSuchBucket</Code>"), "{path}: {}", response.body);
+        assert!(!response.headers.contains_key("access-control-allow-origin"), "{path}: {}", response.body);
+        assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tagging_wrong_region_authentication_keeps_bucket_cors_observation() {
+    const ORIGINAL: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
+    const REPLACEMENT: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://other.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
+    for (scope, suffix) in [("bucket", ""), ("object", "/key")] {
+        for exists in [false, true] {
+            let tmp = test_util::tempdir();
+            let mut frontend = setup_frontend_in_region(tmp.path(), "us-west-2");
+            let host = format!("tagging-wrong-region-{scope}-{exists}");
+            Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host.as_str());
+            let bucket = format!("tagging-region-{scope}-{exists}");
+            if exists {
+                create_test_bucket(&frontend, &bucket);
+                frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+                    bucket: bucket_request(&bucket),
+                    config: ORIGINAL,
+                }).unwrap();
+            }
+            let observer = crate::http::contracts::testing::observe_host(&host, |_| {});
+            let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+            let path = format!("/{bucket}{suffix}?tagging");
+            let signed = sign_headers("GET", &path, &addr, b"", &[("origin", "https://example.com")]);
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                signed.authorization, signed.amz_date, signed.amz_content_sha256
+            );
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            observer.pause_next_legacy_cors_enrichment(entered_tx, release_rx);
+            let wire = tokio::task::spawn_blocking({
+                let addr = addr.clone();
+                move || send_raw_http_request(&addr, &request, b"")
+            });
+            entered_rx.await.expect("tagging authentication reached CORS enrichment");
+            if exists {
+                recreate_contract_bucket(&frontend, &bucket, TEST_ACCESS_KEY, REPLACEMENT);
+            } else {
+                create_test_bucket(&frontend, &bucket);
+                frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+                    bucket: bucket_request(&bucket),
+                    config: ORIGINAL,
+                }).unwrap();
+            }
+            release_tx.send(()).unwrap();
+            let response = ContractWireResponse::from_wire(&wire.await.unwrap());
+            assert_eq!(response.status, 400, "{scope} {exists}: {}", response.body);
+            assert!(response.body.contains("<Code>AuthorizationHeaderMalformed</Code>"));
+            assert_eq!(
+                response.headers.get("access-control-allow-origin").map(String::as_str),
+                exists.then_some("https://example.com"),
+                "{scope} {exists}"
+            );
+            assert!(!response.headers.contains_key("x-amz-bucket-region"), "{scope} {exists}");
+            assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tagging_unknown_key_authentication_uses_one_bucket_cors_observation() {
+    const ORIGINAL: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
+    const REPLACEMENT: &str = "<CORSConfiguration><CORSRule><AllowedOrigin>https://other.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
+    for (scope, suffix) in [("bucket", ""), ("object", "/key")] {
+        for exists in [false, true] {
+            let tmp = test_util::tempdir();
+            let mut frontend = setup_frontend(tmp.path());
+            let host = format!("tagging-unknown-key-{scope}-{exists}");
+            Arc::get_mut(&mut frontend).unwrap().host_id = Arc::from(host.as_str());
+            let bucket = format!("tagging-unknown-key-{scope}-{exists}");
+            if exists {
+                create_test_bucket(&frontend, &bucket);
+                frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+                    bucket: bucket_request(&bucket),
+                    config: ORIGINAL,
+                }).unwrap();
+            }
+            let observer = crate::http::contracts::testing::observe_host(&host, |_| {});
+            let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+            let path = format!("/{bucket}{suffix}?tagging");
+            let signed = sign_headers("GET", &path, &addr, b"", &[("origin", "https://example.com")]);
+            let unknown_authorization = signed.authorization.replacen(TEST_ACCESS_KEY, "UNKNOWN", 1);
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {unknown_authorization}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nOrigin: https://example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                signed.amz_date, signed.amz_content_sha256
+            );
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            observer.pause_next_legacy_cors_enrichment(entered_tx, release_rx);
+            let wire = tokio::task::spawn_blocking({
+                let addr = addr.clone();
+                move || send_raw_http_request(&addr, &request, b"")
+            });
+            entered_rx.await.expect("unknown-key tagging response reached CORS enrichment");
+            if exists {
+                recreate_contract_bucket(&frontend, &bucket, TEST_ACCESS_KEY, REPLACEMENT);
+            } else {
+                create_test_bucket(&frontend, &bucket);
+                frontend.coordinator.put_bucket_cors(&crate::coordinator::PutBucketConfigRequest {
+                    bucket: bucket_request(&bucket),
+                    config: ORIGINAL,
+                }).unwrap();
+            }
+            release_tx.send(()).unwrap();
+            let response = ContractWireResponse::from_wire(&wire.await.unwrap());
+            assert_eq!(response.status, 403, "{scope} {exists}: {}", response.body);
+            assert!(response.body.contains("<Code>InvalidAccessKeyId</Code>"), "{scope} {exists}: {}", response.body);
+            assert_eq!(response.headers.get("access-control-allow-origin").map(String::as_str), exists.then_some("https://example.com"), "{scope} {exists}");
+            assert!(!response.headers.contains_key("x-amz-bucket-region"), "{scope} {exists}");
+            assert_eq!(frontend.test_actual_cors_metadata_lookup_count(), 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tagging_authentication_omits_region_header_without_origin() {
+    for (scope, suffix) in [("bucket", ""), ("object", "/key")] {
+        for (bucket, exists) in [
+            ("tagging-no-origin-existing", true),
+            ("tagging-no-origin-111122223333-us-west-2-an", false),
+        ] {
+            let tmp = test_util::tempdir();
+            let frontend = setup_frontend_in_region(tmp.path(), "us-west-2");
+            if exists {
+                create_test_bucket(&frontend, bucket);
+            }
+            let (addr, _server) = start_test_server(Arc::clone(&frontend)).await;
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let read_count = Arc::clone(&reads);
+            let _read_hook = storage::test_support::install_bucket_scoped_test_hooks(
+                storage::test_support::BucketScopedTestHooks {
+                    target: Some(storage::BucketName::try_from(bucket.to_string()).unwrap()),
+                    before_bucket_metadata_read: Some(Arc::new(move || {
+                        read_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    })),
+                    ..Default::default()
+                },
+            );
+            let path = format!("/{bucket}{suffix}?tagging");
+            let signed = sign_headers("GET", &path, &addr, b"", &[]);
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nConnection: close\r\n\r\n",
+                signed.authorization, signed.amz_date, signed.amz_content_sha256
+            );
+            let response = ContractWireResponse::from_wire(&send_raw_http_request(&addr, &request, b""));
+            assert_eq!(response.status, 400, "{scope} {bucket}: {}", response.body);
+            assert!(response.body.contains("<Code>AuthorizationHeaderMalformed</Code>"));
+            assert!(!response.headers.contains_key("x-amz-bucket-region"), "{scope} {bucket}");
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "{scope} {bucket}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scoped_active_admission_signature_failure_keeps_cors_and_complete_diagnostics() {
     const HOST_ID: &str = "contract-cors-signature";
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
