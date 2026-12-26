@@ -10,6 +10,169 @@ pub(super) enum NewObjectMetadataCommandApplyOutcome {
     Abandoned(ObjectPgActionError),
 }
 
+#[cfg(test)]
+mod exact_command_retry_publication_tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_exact_retry_retains_unresolved_publication_from_storage_error() {
+        let tmp = test_util::tempdir();
+        let node = NodeId::new(0);
+        let cluster = super::StorageCluster::from_static_local_map(Arc::new(
+            LocalClusterMap::open(tmp.path(), &[node], &[0], EcShape { k: 1, m: 0 }).unwrap(),
+        ))
+        .unwrap();
+        let pg_id = PgId::new(0);
+        let bucket = BucketName::try_from("exact-retry-publication".to_string()).unwrap();
+        let command = MetadataCommandEnvelope::new(
+            MetadataCommandId::new(
+                ClusterEpoch::INITIAL,
+                pg_id,
+                crate::metadata_command::MetadataCommandLogIndex::new(1).unwrap(),
+            ),
+            MetadataCommandPayload::ReserveObjectGeneration(
+                crate::metadata_command::ReserveObjectGenerationCommand::new(
+                    bucket,
+                    ObjectKey::try_from("key".to_string()).unwrap(),
+                    SessionId::try_from("ab".repeat(16)).unwrap(),
+                    GenerationId::MIN,
+                    crate::clock::current_time_millis(),
+                ),
+            ),
+        );
+        let id = command.id();
+        for (source, expected) in [
+            (
+                StoreError::MetadataCommandOutcomeUnconfirmed {
+                    pg_id: pg_id.get(),
+                    cluster_epoch: ClusterEpoch::INITIAL,
+                    log_index: id.log_index().get(),
+                },
+                PutPublicationKnowledge::OutcomeUnconfirmed,
+            ),
+            (
+                StoreError::MetadataCommandIrrevocableConvergencePending {
+                    pg_id: pg_id.get(),
+                    cluster_epoch: ClusterEpoch::INITIAL,
+                    log_index: id.log_index().get(),
+                },
+                PutPublicationKnowledge::RecoveryOwned,
+            ),
+            (
+                StoreError::MetadataCommandContention {
+                    context: "ordinary contention control",
+                },
+                PutPublicationKnowledge::Unspecified,
+            ),
+        ] {
+            let mut budget = RequestWorkBudget::new(Duration::ZERO, None);
+            let error = cluster
+                .retry_exact_snapshot_sensitive_metadata_command_after_error(
+                    pg_id,
+                    &command,
+                    ObjectPgActionError::Store(source),
+                    &mut budget,
+                )
+                .expect_err("expired retry budget must return the failed command's evidence");
+            assert!(matches!(
+                &error,
+                ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+                    publication,
+                    observation: Some(_),
+                    ..
+                }) if *publication == expected
+            ));
+            let failure = ObjectMetadataMutationFailure::from_object_pg_action(error);
+            assert_eq!(
+                failure.kind(),
+                ObjectMetadataMutationFailureKind::MetadataCommandContention
+            );
+            assert_eq!(failure.publication_knowledge(), expected);
+        }
+    }
+
+    #[test]
+    fn transferred_recovery_wait_exhaustion_retains_pending_command_publication() {
+        let tmp = test_util::tempdir();
+        let node = NodeId::new(0);
+        let map = Arc::new(
+            LocalClusterMap::open(tmp.path(), &[node], &[0], EcShape { k: 1, m: 0 }).unwrap(),
+        );
+        let cluster = super::StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+        let pg_id = PgId::new(0);
+        let bucket = BucketName::try_from("transferred-recovery-publication".to_string()).unwrap();
+        let command = MetadataCommandEnvelope::new(
+            MetadataCommandId::new(
+                ClusterEpoch::INITIAL,
+                pg_id,
+                map.test_next_metadata_command_log_index(pg_id),
+            ),
+            MetadataCommandPayload::ReserveObjectGeneration(
+                crate::metadata_command::ReserveObjectGenerationCommand::new(
+                    bucket.clone(),
+                    ObjectKey::try_from("key".to_string()).unwrap(),
+                    SessionId::try_from("cd".repeat(16)).unwrap(),
+                    GenerationId::MIN,
+                    crate::clock::current_time_millis(),
+                ),
+            ),
+        );
+        let primary = map
+            .metadata_pg_primary_node(ClusterEpoch::INITIAL, pg_id)
+            .unwrap();
+        let pg = primary.test_node().get_pg(pg_id.get()).unwrap();
+        pg.try_insert_pending_metadata_command_slot(
+            primary.node_id().as_u32(),
+            &command,
+            Some(&bucket),
+        )
+        .unwrap();
+        let crate::cluster::MetadataCommandRecoveryAdmission::Leader(owner) = map
+            .runtime_state()
+            .join_metadata_command_recovery(pg_id, &command)
+        else {
+            panic!("test must own the command's recovery flight");
+        };
+        owner.mark_irreversible_handoff(
+            crate::cluster::MetadataCommandRecoveryResolution::IrrevocableConvergencePending,
+        );
+        owner.relinquish_for_authorized_recovery();
+        assert!(cluster.test_metadata_command_recovery_awaiting_authorized(pg_id, &command));
+
+        // Recovery retains the pending slot when the wait budget expires.
+        let mut budget = RequestWorkBudget::new(Duration::ZERO, None);
+        let error = cluster
+            .retry_exact_snapshot_sensitive_metadata_command_after_error(
+                pg_id,
+                &command,
+                ObjectPgActionError::MetadataCommandRecoveryTransferred,
+                &mut budget,
+            )
+            .expect_err("authorized recovery remains pending through the wait budget");
+        assert!(matches!(
+            &error,
+            ObjectPgActionError::Store(StoreError::MetadataCommandRetryWorkExhausted {
+                context: "transferred metadata command recovery wait budget exhausted",
+                publication: PutPublicationKnowledge::RecoveryOwned,
+                observation: Some(_),
+                ..
+            })
+        ));
+        assert_eq!(
+            pg.pending_metadata_command_slot(primary.node_id().as_u32(), ClusterEpoch::INITIAL)
+                .unwrap()
+                .map(|slot| slot.id),
+            Some(command.id()),
+        );
+        assert!(cluster.test_metadata_command_recovery_awaiting_authorized(pg_id, &command));
+        let failure = ObjectMetadataMutationFailure::from_object_pg_action(error);
+        assert_eq!(
+            failure.publication_knowledge(),
+            PutPublicationKnowledge::RecoveryOwned
+        );
+    }
+}
+
 impl NewObjectMetadataCommandApplyOutcome {
     pub(super) fn pending_metadata_command_outcome(&self) -> Option<PendingMetadataCommandOutcome> {
         match self {
@@ -3080,8 +3243,8 @@ impl super::StorageCluster {
         work_budget: &mut super::RequestWorkBudget,
     ) -> Result<(), ObjectPgActionError> {
         match error {
-            ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery
-            | ObjectPgActionError::MetadataCommandRecoveryTransferred => {
+            error @ (ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery
+            | ObjectPgActionError::MetadataCommandRecoveryTransferred) => {
                 #[cfg(test)]
                 maybe_run_pending_object_metadata_command_recovery_transferred_hook(
                     self.metadata_command_apply_test_hook_scope_id(),
@@ -3092,12 +3255,46 @@ impl super::StorageCluster {
                     command,
                     work_budget,
                 )
+                .map_err(|mut wait_error| {
+                    if let ObjectPgActionError::Store(
+                        StoreError::MetadataCommandRetryWorkExhausted {
+                            publication,
+                            observation,
+                            ..
+                        },
+                    ) = &mut wait_error
+                    {
+                        *publication = PutPublicationKnowledge::RecoveryOwned;
+                        *observation = Some(Box::new(
+                            crate::error::MetadataRetryObservation::new(error),
+                        ));
+                    }
+                    wait_error
+                })
             }
-            error if object_pg_action_error_is_retryable_pending_drain(&error) => work_budget
-                .sleep_after_contention(
+            error if object_pg_action_error_is_retryable_pending_drain(&error) => {
+                let publication = error.publication_knowledge();
+                match work_budget.sleep_after_contention(
                     "exact snapshot-sensitive metadata command retry budget exhausted",
-                )
-                .map_err(ObjectPgActionError::Store),
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(mut budget_error) => {
+                        let StoreError::MetadataCommandRetryWorkExhausted {
+                            publication: budget_publication,
+                            observation,
+                            ..
+                        } = &mut budget_error
+                        else {
+                            unreachable!("contention sleep returns only its budget exhaustion")
+                        };
+                        *budget_publication = publication;
+                        *observation = Some(Box::new(crate::error::MetadataRetryObservation::new(
+                            error,
+                        )));
+                        Err(ObjectPgActionError::Store(budget_error))
+                    }
+                }
+            }
             error => Err(error),
         }
     }

@@ -115,11 +115,18 @@ impl Coordinator {
         );
     }
 
-    fn map_bucket_snapshot_load_error_with_metadata_contention(
+    pub(super) fn map_bucket_snapshot_load_error_with_metadata_contention(
         err: storage::BucketSnapshotLoadFailure,
         metadata_contention: super::MetadataContentionResponse,
     ) -> ServerError {
         Self::trace_bucket_snapshot_load_error(&err);
+        if matches!(
+            err.publication_knowledge(),
+            storage::PutPublicationKnowledge::OutcomeUnconfirmed
+                | storage::PutPublicationKnowledge::RecoveryOwned
+        ) {
+            return ServerError::BucketSnapshotLoad(err);
+        }
         match err.kind() {
             storage::BucketSnapshotLoadFailureKind::SlowDown => {
                 ServerError::retained_storage_failure(ServerError::BucketSnapshotLoad(err))

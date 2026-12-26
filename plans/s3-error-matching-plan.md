@@ -372,6 +372,15 @@ regressions, including competing failures and cleanup where applicable.
      original CORS rules on success and failure, as well as absent CORS for a
      missing bucket later created. Targeted AWS tests pin actual CORS headers
      on the six tagging methods.
+     Storage-owned object metadata mutation failures now retain publication
+     knowledge and semantic cause. For bucket and object tagging mutations,
+     unresolved publication selects opaque InternalError ahead of retry or
+     conflict mapping. The exact-command retry producer carries unresolved
+     publication knowledge and the original failure through retry-budget
+     exhaustion, including a transferred-recovery wait that exhausts its
+     budget while the command remains pending. Storage-boundary regressions
+     cover both handoffs. Operation-specific proof for the remaining
+     OperationAborted versus SlowDown decisions is still part of slice 3.
    - [ ] Migrate other operation families to request-owned bucket snapshots.
      Their actual-response CORS worker still reopens the bucket after dispatch.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection

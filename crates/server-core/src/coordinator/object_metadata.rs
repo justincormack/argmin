@@ -133,6 +133,13 @@ impl Coordinator {
         can_discover_missing: bool,
         error: storage::ObjectMetadataMutationFailure,
     ) -> ServerError {
+        if matches!(
+            error.publication_knowledge(),
+            storage::PutPublicationKnowledge::OutcomeUnconfirmed
+                | storage::PutPublicationKnowledge::RecoveryOwned
+        ) {
+            return ServerError::ObjectMetadataMutation(error);
+        }
         match error.kind() {
             storage::ObjectMetadataMutationFailureKind::ObjectNotFound => {
                 if !can_discover_missing {
@@ -158,6 +165,32 @@ impl Coordinator {
             storage::ObjectMetadataMutationFailureKind::InternalError => {
                 ServerError::ObjectMetadataMutation(error)
             }
+        }
+    }
+
+    pub(super) fn map_put_object_tagging_mutation_failure(
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version_id: Option<VersionId>,
+        can_discover_missing: bool,
+        error: storage::ObjectMetadataMutationFailure,
+    ) -> ServerError {
+        if error.kind() == storage::ObjectMetadataMutationFailureKind::MetadataCommandContention
+            && !matches!(
+                error.publication_knowledge(),
+                storage::PutPublicationKnowledge::OutcomeUnconfirmed
+                    | storage::PutPublicationKnowledge::RecoveryOwned
+            )
+        {
+            ServerError::OperationAborted
+        } else {
+            Self::map_object_metadata_mutation_access_error(
+                bucket,
+                key,
+                version_id,
+                can_discover_missing,
+                error,
+            )
         }
     }
 
@@ -543,19 +576,13 @@ impl Coordinator {
                 Ok(stored.version_id())
             })
             .map_err(|error| {
-                if error.kind()
-                    == storage::ObjectMetadataMutationFailureKind::MetadataCommandContention
-                {
-                    ServerError::OperationAborted
-                } else {
-                    Self::map_object_metadata_mutation_access_error(
-                        bucket,
-                        key,
-                        req.object.version_id,
-                        can_discover_missing,
-                        error,
-                    )
-                }
+                Self::map_put_object_tagging_mutation_failure(
+                    bucket,
+                    key,
+                    req.object.version_id,
+                    can_discover_missing,
+                    error,
+                )
             })??;
         Ok(())
     }

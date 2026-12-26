@@ -11688,6 +11688,63 @@ fn object_metadata_mutation_failure_kinds_map_exhaustively_to_s3_outcomes() {
 }
 
 #[test]
+fn tagging_mutation_publication_knowledge_precedes_conflict_and_pressure() {
+    let bucket = trusted_bucket_name("tagging-publication-bucket");
+    let key = trusted_object_key("key");
+    for publication in [
+        storage::PutPublicationKnowledge::OutcomeUnconfirmed,
+        storage::PutPublicationKnowledge::RecoveryOwned,
+    ] {
+        let (bucket_failure, object_failure) =
+            storage::test_support::metadata_mutation_publication_failures(publication);
+        assert_eq!(bucket_failure.publication_knowledge(), publication);
+        assert_eq!(object_failure.publication_knowledge(), publication);
+        let bucket_error = Coordinator::map_bucket_snapshot_load_error_with_metadata_contention(
+            bucket_failure,
+            super::MetadataContentionResponse::OperationAborted,
+        );
+        assert_eq!(bucket_error.http_status(), 500);
+        assert_eq!(bucket_error.s3_error_code(), "InternalError");
+        assert!(matches!(bucket_error, ServerError::BucketSnapshotLoad(_)));
+
+        let object_error = Coordinator::map_put_object_tagging_mutation_failure(
+            &bucket,
+            &key,
+            None,
+            true,
+            object_failure,
+        );
+        assert_eq!(object_error.http_status(), 500);
+        assert_eq!(object_error.s3_error_code(), "InternalError");
+        assert!(matches!(
+            object_error,
+            ServerError::ObjectMetadataMutation(_)
+        ));
+
+        let (bucket_failure, object_failure) =
+            storage::test_support::metadata_mutation_publication_failures(publication);
+        let bucket_delete_error = Coordinator::map_bucket_snapshot_load_error(bucket_failure);
+        assert_eq!(bucket_delete_error.http_status(), 500);
+        assert!(matches!(
+            bucket_delete_error,
+            ServerError::BucketSnapshotLoad(_)
+        ));
+        let object_delete_error = Coordinator::map_object_metadata_mutation_access_error(
+            &bucket,
+            &key,
+            None,
+            true,
+            object_failure,
+        );
+        assert_eq!(object_delete_error.http_status(), 500);
+        assert!(matches!(
+            object_delete_error,
+            ServerError::ObjectMetadataMutation(_)
+        ));
+    }
+}
+
+#[test]
 fn direct_put_failure_kinds_map_exhaustively_to_s3_outcomes() {
     let map = |kind| {
         Coordinator::map_direct_put_failure(storage::test_support::direct_put_failure_for_kind(

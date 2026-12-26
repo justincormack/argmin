@@ -2528,6 +2528,11 @@ pub(crate) enum ObjectPgActionError {
 
 impl ObjectPgActionError {
     #[must_use]
+    pub(crate) fn publication_knowledge(&self) -> PutPublicationKnowledge {
+        put_publication_knowledge(self)
+    }
+
+    #[must_use]
     pub(crate) fn is_operation_deadline_exhaustion(&self) -> bool {
         matches!(self, Self::Store(error) if error.is_operation_deadline_exhaustion())
     }
@@ -3344,9 +3349,21 @@ pub enum ObjectMetadataMutationFailureKind {
 pub struct ObjectMetadataMutationFailure {
     kind: ObjectMetadataMutationFailureKind,
     diagnostic_category: ObjectOperationFailureDiagnosticCategory,
+    cause: StorageExecutionCause,
+    publication: PutPublicationKnowledge,
 }
 
 impl ObjectMetadataMutationFailure {
+    #[must_use]
+    pub const fn execution_cause(&self) -> StorageExecutionCause {
+        self.cause
+    }
+
+    #[must_use]
+    pub const fn publication_knowledge(&self) -> PutPublicationKnowledge {
+        self.publication
+    }
+
     #[must_use]
     pub const fn kind(&self) -> ObjectMetadataMutationFailureKind {
         self.kind
@@ -3358,6 +3375,8 @@ impl ObjectMetadataMutationFailure {
     }
 
     pub(crate) fn from_object_pg_action(error: ObjectPgActionError) -> Self {
+        let cause = semantic::object_cause(&error);
+        let publication = put_publication_knowledge(&error);
         let (operation_kind, diagnostic_category) = classify_object_pg_action(error);
         let kind = match operation_kind {
             ObjectOperationFailureKind::ObjectNotFound => {
@@ -3379,6 +3398,8 @@ impl ObjectMetadataMutationFailure {
         Self {
             kind,
             diagnostic_category,
+            cause,
+            publication,
         }
     }
 
@@ -3405,6 +3426,8 @@ impl ObjectMetadataMutationFailure {
         Self {
             kind,
             diagnostic_category: read_failure.diagnostic_category,
+            cause: StorageExecutionCause::Unclassified,
+            publication: PutPublicationKnowledge::Unspecified,
         }
     }
 }

@@ -2269,6 +2269,26 @@ pub mod test_support {
         BucketSnapshotLoadFailure::for_test(kind)
     }
 
+    /// Build both mutation failures from a storage-owned exhausted command
+    /// budget, retaining its publication observation for cross-crate mapping tests.
+    #[must_use]
+    pub fn metadata_mutation_publication_failures(
+        publication: PutPublicationKnowledge,
+    ) -> (BucketSnapshotLoadFailure, ObjectMetadataMutationFailure) {
+        let source = || StoreError::MetadataCommandRetryWorkExhausted {
+            context: "tagging publication test",
+            publication,
+            observed_put_mutation: false,
+            observation: None,
+        };
+        (
+            BucketSnapshotLoadFailure::from(BucketSnapshotLoadError::Store(source())),
+            ObjectMetadataMutationFailure::from_object_pg_action(ObjectPgActionError::Store(
+                source(),
+            )),
+        )
+    }
+
     /// Construct an opaque bucket-listing failure from its logical outcome.
     #[must_use]
     pub fn bucket_listing_failure_for_kind(kind: BucketListingFailureKind) -> BucketListingFailure {
