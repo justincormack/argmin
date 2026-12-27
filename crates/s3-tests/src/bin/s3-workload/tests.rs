@@ -81,7 +81,14 @@ fn reject_unbounded_or_empty_work() {
 fn histogram_merges_success_and_error_samples() {
     let mut left = stats::Stats::default();
     let mut right = stats::Stats::default();
-    left.record(Duration::from_nanos(1), Ok((42, true)));
+    left.record(
+        Duration::from_nanos(1),
+        Ok(stats::Success {
+            bytes: 42,
+            verified: true,
+            ..Default::default()
+        }),
+    );
     right.record(Duration::from_micros(17), Err("Timeout".into()));
     left.merge(right);
     assert_eq!(

@@ -199,6 +199,14 @@ the immediate S3 response path. It already has durable roots/claims for crash
 recovery, so throttling should focus on queue pressure, worker concurrency, and
 physical delete pacing.
 
+The [paired reclaim replay](production-workload-plan.md#reclaim-diagnostic-replay)
+found durable work remaining after admitted work reached zero. Track the
+number and oldest age of eligible durable roots separately from queue and
+outstanding counts. Distinguish retryable metadata contention from other
+errors. Measure whether a PG that hits its cap should request another bounded
+scan when capacity returns, including fairness and scan cost under sustained
+overload.
+
 Useful controls:
 
 - concurrent reclaim workers

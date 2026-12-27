@@ -16,7 +16,7 @@ pub use schedule::{scheduled, Schedule};
 use crate::{
     dataset::{Manifest, Stream},
     failure,
-    stats::Stats,
+    stats::{Stats, Success},
     Result, TIMEOUT,
 };
 
@@ -224,11 +224,13 @@ async fn request(
     op: Op,
     key: &str,
     payload: Option<Vec<u8>>,
-) -> Result<(usize, bool)> {
+) -> Result<Success> {
     let d = &m.dataset;
     let bucket = &d.bucket;
     match op {
         Op::Get => {
+            let start = Instant::now();
+            let mut first_byte = None;
             let mut response = c
                 .get_object()
                 .bucket(bucket)
@@ -239,6 +241,9 @@ async fn request(
             let mut offset = 0;
             while let Some(chunk) = response.body.next().await {
                 let chunk = chunk.map_err(|_| "BodyRead")?;
+                if !chunk.is_empty() && first_byte.is_none() {
+                    first_byte = Some(start.elapsed());
+                }
                 let end = offset + chunk.len();
                 if end > d.object_bytes
                     || payload
@@ -252,7 +257,11 @@ async fn request(
             if offset != d.object_bytes {
                 return Err("LengthMismatch".into());
             }
-            return Ok((offset, payload.is_some()));
+            return Ok(Success {
+                bytes: offset,
+                verified: payload.is_some(),
+                first_byte,
+            });
         }
         Op::Head => {
             let result = c
@@ -274,7 +283,10 @@ async fn request(
                 .send()
                 .await
                 .map_err(failure)?;
-            return Ok((d.object_bytes, false));
+            return Ok(Success {
+                bytes: d.object_bytes,
+                ..Default::default()
+            });
         }
         Op::Delete => {
             c.delete_object()
@@ -294,7 +306,7 @@ async fn request(
                 .map_err(failure)?;
         }
     }
-    Ok((0, false))
+    Ok(Success::default())
 }
 
 pub async fn measure<'a>(c: &Client, m: &'a Manifest, config: &'a Config) -> Result<Report<'a>> {

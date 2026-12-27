@@ -1,0 +1,14 @@
+{
+  "concurrency": 12,
+  "verify_every": 1,
+  "max_seconds": 20,
+  "sample_ms": 250,
+  "phases": [
+    {
+      "name": "overwrite",
+      "duration_ms": 7600,
+      "arrivals": 608,
+      "workload": "put-get"
+    }
+  ]
+}

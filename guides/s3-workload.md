@@ -222,3 +222,136 @@ can coexist with many unserved arrivals. Client scheduling delay and the
 payload limit can constrain the offered load independently of the server.
 Use the phase duration to compute offered rate. The completion counts group
 actions by scheduled phase and do not measure instantaneous drain rate.
+
+## Collecting a local timeline
+
+Set `sample_ms` on a scheduled run to enable the client timeline. Choose
+50 to 60000 ms and at most 10000 intervals over `max_seconds`. Shorter bins
+cost memory and produce larger JSON files. Fixed-concurrency runs retain
+their summary format. Both modes include `first_byte_us` for successful GETs,
+measured to the first nonempty body chunk delivered by the SDK.
+
+Each bin spans a half-open interval of monotonic time starting at measurement
+start. The last interval can be partial. Count scheduled and missed actions
+at their due times, dispatches at the first SDK call, individual operations
+when their responses finish and completed actions when the whole workflow
+ends. For example, a PUT-GET can have a PUT in one interval and a GET in the
+next. Counts balance across the run. They need not balance within one bin.
+
+[collect-workload](../scripts/collect-workload) runs the client, samples the
+loopback server and Linux host twice per client interval, and writes a joined
+report. It needs Python 3.11 or newer, procfs and permission to read the
+server process statistics. Use a disposable local deployment. Compile the
+server with `cargo build -p argmin-s3 --features local-debug-endpoints` and
+enable `ARGMIN_LOCAL_DEBUG_ENDPOINT=1` on its loopback listener. The debug
+endpoint is for local experiments only. Keep the server PID file current
+across restarts. The collector uses the manifest's endpoint and verifies
+HTTPS with the same CA as the workload client.
+
+### Paired reclaim experiment
+
+Use the credentials and dedicated unversioned bucket described above.
+Build the client with `cargo build -p s3-tests --bin s3-workload` or supply
+`--client` explicitly. Set `SERVER_PID_FILE` to a file containing the server
+PID and `DATA_DIR` to the server data directory. Use the earlier dataset
+example with 32 objects of 8192 bytes each for the small smoke run.
+Prepare two fresh prefixes on the same server. Preserve their manifests.
+
+```bash
+tool=target/debug/s3-workload
+profiles=scripts/fixtures/workload
+"$tool" prepare dataset.json foreground-manifest.json
+"$tool" prepare dataset.json writer-manifest.json
+
+"$tool" reset foreground-manifest.json
+"$tool" reset writer-manifest.json
+sleep 1
+scripts/collect-workload foreground-manifest.json "$profiles/foreground.json" control \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --revision "$(git rev-parse HEAD)"
+
+"$tool" reset foreground-manifest.json
+"$tool" reset writer-manifest.json
+sleep 1
+scripts/collect-workload foreground-manifest.json "$profiles/foreground.json" reclaim \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --revision "$(git rev-parse HEAD)" \
+    --interference writer-manifest.json "$profiles/overwrite.json"
+```
+
+Check each result before proceeding. Use new output directories. Save the
+actual revision used to build the binaries, including any local changes.
+Confirm comparable starting queue depths in the samples. The one-second
+pause alone cannot guarantee a clean baseline. Both clients launch together
+and preflight independently. Their measured start offsets appear in the
+report. Disjoint measurement windows, including windows that only touch
+at an endpoint, produce a `missing_interference_overlap` issue and a nonzero
+collector exit. For partially overlapping windows, check which phases actually
+overlapped the extra traffic. The second client overwrites its own keys to create reclaim work.
+Its foreground traffic also consumes resources. This comparison measures
+the combined interference and cannot isolate the cost of reclaim alone.
+
+The [foreground schedule](../scripts/fixtures/workload/foreground.json)
+offers 5, 15, 30, 100 and 5 mixed actions per second. The
+[overwrite schedule](../scripts/fixtures/workload/overwrite.json) offers
+80 PUT-GET workflows per second for 7.6 seconds, finishing just before
+the four-second recovery phase. These are smoke settings. Calibrate the
+rates and extend the steps on the target hardware for a capacity study.
+
+The collector exits nonzero for client errors, missed actions or collection
+issues. Retain the artifacts even on overload. Check `failed` separately from
+`missed`. Resolve uncertain mutations before resetting or cleaning up. After
+reviewing both trials, clean up each manifest with the original client.
+
+```bash
+"$tool" cleanup foreground-manifest.json
+"$tool" cleanup writer-manifest.json
+```
+
+### Reading the evidence
+
+- `summary.txt` pairs action counts and p99 latency with peak and last
+  observed outstanding reclaim work per phase. `NA` means no observation.
+  Check the number of samples before interpreting tail latency.
+- `foreground.json` and optional `interference.json` hold the original client
+  reports. `raw.jsonl` preserves each sample as it arrives. `timeline.json`
+  includes the joined intervals, samples, client exit codes, binary hashes,
+  host description, histogram summaries and quality flags. Interference bin
+  indices identify overlaps in the second report. Never sum overlapping
+  bins twice or split their histogram counts proportionally.
+- Start and end Unix timestamps bridge processes on the same host. Bracketing
+  gives clock uncertainty in microseconds. Samples use the midpoint of the
+  collection interval. Clock drift or a wall clock step above 5 ms flags
+  unreliable alignment. A sample can straddle a phase boundary.
+- `metrics` retains selected server gauges, worker admissions by class and
+  reclaim events summed over PGs. `delta` contains differences for counters
+  present at both adjacent samples. Changes in PID or process start time,
+  decreasing counters, missed scrapes, long gaps and slow samples interrupt
+  comparisons. Missing series remain absent. A short trailing bin can end
+  before another sample is due. Consult `issues` before using the result.
+- `host` records available memory, free space, system CPU ticks, combined
+  network bytes across interfaces and block device counters when available.
+  `host_delta` includes process CPU tick differences for stable identities.
+  Divide by ticks per second and elapsed seconds for cores used. Disk
+  service times are cumulative milliseconds and sectors are 512-byte units.
+  Host network and disk activity includes unrelated processes. Sampling
+  also consumes resources. Keep its cadence fixed across trials.
+- `observed_completion_delta`, `observed_reclaim_error_delta` and
+  `observed_pg_capacity_deferred_delta` sum comparable increases in reclaim
+  counters. Both adjacent samples must fall in the foreground window, including
+  its start and excluding its end. Missing series or no usable pair produce
+  `null`. Events before the first observation of a counter are unmeasured.
+  Errors count attempts and can include retryable metadata conflicts.
+  Capacity deferrals count enqueue attempts. Several can refer to the same
+  durable root.
+- `final_outstanding` uses the last foreground-window
+  sample no more than one bin old. A later zero from an interference client
+  that ran longer cannot erase remaining work. Check outstanding depth
+  after traffic falls. A sampled zero does not prove that every durable
+  record has drained. A root deferred at the PG cap can remain in metadata
+  until a later durable scan. See the [diagnostic replay](../plans/production-workload-plan.md#reclaim-diagnostic-replay).
+  The collector lists unavailable measurements including
+  connection pool waits and oldest eligible reclaim age. See the
+  [feedback guide](feedback-loops.md) for gauge scope and freshness.
+
+Run `python3 -B scripts/_workload_test.py` to check the offline analysis.

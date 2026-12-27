@@ -19,7 +19,7 @@ impl Endpoint for Delayed {
         op: Op,
         key: &str,
         payload: Option<Vec<u8>>,
-    ) -> Result<(usize, bool)> {
+    ) -> Result<Success> {
         self.calls
             .lock()
             .unwrap()
@@ -30,14 +30,15 @@ impl Endpoint for Delayed {
         if self.fail == Some(op) {
             return Err("SlowDown".into());
         }
-        Ok((
-            if op == Op::Head {
+        Ok(Success {
+            bytes: if op == Op::Head {
                 0
             } else {
                 m.dataset.object_bytes
             },
-            op == Op::Get && payload.is_some(),
-        ))
+            verified: op == Op::Get && payload.is_some(),
+            first_byte: None,
+        })
     }
 }
 
@@ -58,6 +59,7 @@ fn config() -> Schedule {
         concurrency: 1,
         max_seconds: 2,
         verify_every: 3,
+        sample_ms: None,
         max_payload_bytes_per_second: None,
         phases: vec![Phase {
             name: "steady".into(),
@@ -292,4 +294,63 @@ async fn mixed_phases_preserve_action_counts_and_individual_request_totals() {
         );
     }
     assert_eq!(report.phases[1].operations[&Op::Get].verified, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_separates_due_dispatch_and_response_including_drain() {
+    let m = dataset();
+    let mut cfg = config();
+    cfg.sample_ms = Some(100);
+    let endpoint = Delayed {
+        latency_ms: 120,
+        ..Default::default()
+    };
+    let report = drive(&endpoint, &m, &cfg, sleep_until).await.unwrap();
+    let value = serde_json::to_value(&report).unwrap();
+    let bins = value["timeline"]["bins"].as_array().unwrap();
+    assert_eq!(bins.len(), 12);
+    assert_eq!(bins[0]["dispatched"], 1);
+    assert_eq!(bins[0]["completed"], 0);
+    assert_eq!(bins[1]["missed"], 1);
+    assert_eq!(bins[1]["operations"]["PUT"]["completed"], 1);
+    assert_eq!(bins[2]["operations"]["GET"]["completed"], 1);
+    assert_eq!(bins[11]["scheduled"], 0);
+    assert_eq!(bins[11]["completed"], 1);
+    for (k, total) in [
+        ("scheduled", 10),
+        ("missed", 6),
+        ("completed", 4),
+        ("dispatched", 4),
+    ] {
+        assert_eq!(
+            bins.iter().map(|b| b[k].as_u64().unwrap()).sum::<u64>(),
+            total
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_fractional_intervals_and_phase_boundary_share_one_bin() {
+    let m = dataset();
+    let mut cfg = config();
+    cfg.sample_ms = Some(600);
+    cfg.phases[0].arrivals = 3;
+    cfg.phases.push(Phase {
+        name: "step".into(),
+        duration_ms: 1000,
+        arrivals: 4,
+        workload: Workload::HeadGet,
+    });
+    let report = drive(&Delayed::default(), &m, &cfg, sleep_until)
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&report).unwrap();
+    let bins = value["timeline"]["bins"].as_array().unwrap();
+    assert_eq!(bins.len(), 4);
+    for (b, n) in bins.iter().zip([2, 2, 3, 0]) {
+        assert_eq!(b["scheduled"], n);
+        assert_eq!(b["missed"], 0);
+    }
+    cfg.sample_ms = Some(0);
+    assert!(cfg.validate(&m).is_err());
 }

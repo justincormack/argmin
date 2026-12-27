@@ -15,12 +15,14 @@ use tokio::{
     time::{sleep_until, timeout_at, Instant},
 };
 
-use super::{request, Metrics, Op, Profile, Slot, Worker};
+mod timeline;
+use super::{request, Metrics, Op, Profile, Slot, Success, Worker};
 use crate::{
     dataset::{Manifest, Stream},
     stats::record_time,
     Result, TIMEOUT,
 };
+use timeline::Timeline;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +30,8 @@ pub struct Schedule {
     concurrency: usize,
     verify_every: u64,
     max_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample_ms: Option<u64>,
     max_payload_bytes_per_second: Option<u64>,
     phases: Vec<Phase>,
 }
@@ -64,6 +68,13 @@ impl Schedule {
         }
         if !(1..=1024).contains(&self.phases.len()) {
             return Err("expected 1..1024 phases".into());
+        }
+        if let Some(ms) = self.sample_ms {
+            if !(50..=60000).contains(&ms) || (self.max_seconds * 1000).div_ceil(ms) > 10000 {
+                return Err(
+                    "expected sample_ms from 50 to 60000 and at most 10000 intervals".into(),
+                );
+            }
         }
         let mut duration = 0;
         let mut count = 0;
@@ -126,6 +137,8 @@ pub struct Report<'a> {
     peak_in_flight: usize,
     deleted_slots: usize,
     retired_workers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeline: Option<Timeline>,
     phases: Vec<PhaseReport>,
 }
 
@@ -144,7 +157,7 @@ trait Endpoint: Clone + Send + Sync + 'static {
         op: Op,
         key: &str,
         payload: Option<Vec<u8>>,
-    ) -> impl Future<Output = Result<(usize, bool)>> + Send;
+    ) -> impl Future<Output = Result<Success>> + Send;
 }
 
 impl Endpoint for Client {
@@ -154,7 +167,7 @@ impl Endpoint for Client {
         op: Op,
         key: &str,
         payload: Option<Vec<u8>>,
-    ) -> Result<(usize, bool)> {
+    ) -> Result<Success> {
         request(self, m, op, key, payload).await
     }
 }
@@ -169,13 +182,20 @@ struct Arrival {
     verify_every: u64,
 }
 
+struct RequestSample {
+    op: Op,
+    started: Instant,
+    finished: Instant,
+    outcome: Result<Success>,
+}
+
 struct Completion {
     worker: Worker,
     phase: usize,
     due: Instant,
     dispatched: Option<Instant>,
     finished: Instant,
-    operations: Metrics,
+    requests: Vec<RequestSample>,
     failed: bool,
     retire: bool,
 }
@@ -193,7 +213,7 @@ impl Arrival {
             due: self.due,
             dispatched: None,
             finished: self.due,
-            operations: Metrics::new(),
+            requests: Vec::with_capacity(if self.follow_get { 2 } else { 1 }),
             failed: false,
             retire: false,
         };
@@ -220,11 +240,12 @@ impl Arrival {
             .unwrap_or_else(|_| Err("Timeout".into()));
             result.finished = Instant::now();
             result.failed = outcome.is_err();
-            result
-                .operations
-                .entry(op)
-                .or_default()
-                .record(result.finished - now, outcome);
+            result.requests.push(RequestSample {
+                op,
+                started: now,
+                finished: result.finished,
+                outcome,
+            });
             if result.failed {
                 result.retire = matches!(op, Op::Put | Op::Delete);
                 break;
@@ -261,8 +282,15 @@ impl Pool {
                 done.finished - done.due,
             );
             record_time(&mut phase.dispatch_to_completion_us, done.finished - sent);
-            for (op, stats) in done.operations {
-                phase.operations.entry(op).or_default().merge(stats);
+            if let Some(t) = report.timeline.as_mut() {
+                t.observe(&done, sent);
+            }
+            for req in done.requests {
+                phase
+                    .operations
+                    .entry(req.op)
+                    .or_default()
+                    .record(req.finished - req.started, req.outcome);
             }
         } else {
             phase.missed_late += 1;
@@ -319,10 +347,14 @@ async fn drive<'a, F: Future<Output = ()>>(
         peak_in_flight: 0,
         deleted_slots: 0,
         retired_workers: 0,
+        timeline: None,
         phases: Vec::new(),
     };
     let manifest = Arc::new(m.clone());
     let start = Instant::now();
+    if let Some(ms) = config.sample_ms {
+        report.timeline = Some(Timeline::new(start, ms)?);
+    }
     let deadline = start + Duration::from_secs(config.max_seconds);
     let mut phase_start = start;
     let mut payload_ready = start;
@@ -405,7 +437,11 @@ async fn drive<'a, F: Future<Output = ()>>(
         pool.finish(&mut report, done)?;
     }
     report.deleted_slots += pool.idle.iter().map(|w| w.vacant.len()).sum::<usize>();
-    report.elapsed_us = start.elapsed().as_micros();
+    let end = Instant::now();
+    report.elapsed_us = (end - start).as_micros();
+    if let Some(t) = report.timeline.as_mut() {
+        t.finish(config, end)?;
+    }
     Ok(report)
 }
 

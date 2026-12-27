@@ -1,8 +1,8 @@
 # Production workload and performance testing plan
 
 > **Active** as of 2026-12-27. The [workload client](../guides/s3-workload.md)
-> implements slices 1 and 2. Next correlate phased results with
-> [worker instrumentation](background-worker-throttling-plan.md).
+> includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
+> Next extend the interference scenarios alongside [worker instrumentation](background-worker-throttling-plan.md).
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -19,10 +19,64 @@ PUT-GET and HEAD-GET workflows, churn and metadata-heavy profiles and
 per-phase action and request results. Ramps and periodic demand use explicit
 steps. A controlled-clock endpoint exercises stalls, saturation and recovery.
 The grey2 TLS smoke exercised a step into saturation and recovery. It used
-the same machine for both processes. Slice 3 should add time-binned samples,
-client resource usage, connection pool waits and clock correlation. Broader
+the same machine for both processes. Broader
 backup and analytics workflows, variable sizes, multipart and versioned
 datasets remain future workload coverage.
+
+Slice 3 joins scheduled client intervals with Linux host, process and loopback
+server metrics. The [paired reclaim smoke](../guides/s3-workload.md#paired-reclaim-experiment)
+compares the same foreground schedule with and without a concurrent overwrite
+client. On grey2 the second pair showed 2 versus 12 peak outstanding roots,
+56 versus 378 observed reclaim completions and zero final outstanding in both
+runs. The control recorded no increase in reclaim errors or PG capacity
+deferrals. The overwrite run recorded 10 errors and 238 deferrals. The
+aggregate samples cannot establish which roots these affected or when those
+roots finished. All 320 foreground actions completed in the control. With the writer,
+240 completed and 80 missed admission at the generator. These short debug
+runs validate collection only. They mix foreground writes and reclaim costs.
+The HTTP connector does not expose separate connection pool waits. Oldest
+eligible age and authoritative durable backlog also need additional signals.
+Keep those gaps explicit in capacity studies.
+
+## Reclaim diagnostic replay
+
+Two additional grey2 runs used temporary per-root tracing and read-only
+checks of all 16 metadata databases. These explain mechanisms that reproduce
+the original signals. The trace identifies roots across attempts within
+each replay only. Trace totals cover the whole command, including periods
+outside adjacent metric samples.
+
+- The first replay logged 13 retryable errors. All 13 roots later completed.
+  The second logged 16 errors on 15 roots. Every error came from
+  [draining another pending command](../crates/storage/src/cluster/request_ops/object_operations.rs)
+  before publishing the reclaim deletion. The returned error was
+  `MetadataCommandAwaitingAuthorizedRecovery`. The [worker](../crates/storage/src/maintenance/reclaim.rs)
+  retains this work and applies a 100 ms PG cooldown. All 15 completed
+  before the second run ended.
+- A full [per-PG admission queue](../crates/storage/src/cluster/local.rs)
+  defers new roots at two outstanding objects per PG. Deferred roots have
+  durable records but no outstanding entry. The first replay logged 272
+  deferrals on 136 roots. The second logged 244 on 122 roots. In the latter,
+  [metadata apply](../crates/storage/src/cluster/payload_operations.rs)
+  and the [operation routes](../crates/storage/src/cluster/operation_routes.rs)
+  each attempted to enqueue those stale generations. This ratio is specific
+  to these runs.
+- Immediately after the second run, the outstanding gauge was zero but
+  `object_segments_reclaims` still held 122 rows. The [durable scan](../crates/storage/src/maintenance/reclaim.rs)
+  waits 60 seconds after a clean pass, selects at most one payload root per
+  PG per pass and follows up after one second when it finds work. The
+  first replay's final completion was logged about 54 seconds after the
+  client finished. All 136 capacity-deferred roots then had completion
+  events and the durable tables were empty. In the second replay, 44 of
+  the 122 remaining rows were in one PG. The first observed decrease was
+  28 seconds after the run and all 122 had completed by the first empty
+  database observation at 75 seconds.
+
+Treat foreground recovery, queue drain and durable drain as separate results.
+Until authoritative backlog and age metrics exist, extend local observations
+through the scan cycle and verify the durable state independently. The
+[worker plan](background-worker-throttling-plan.md#reclaim-worker) tracks the
+instrumentation and scheduling question.
 
 ## Decision this work supports
 

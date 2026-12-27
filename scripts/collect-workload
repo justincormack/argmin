@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+# Copyright The Argmin Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""Collect a scheduled workload and local Argmin metrics on one Linux host."""
+
+import argparse
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+sys.dont_write_bytecode = True
+
+from _workload import join, parse_metrics, phase_summary
+
+
+def process(pid):
+    if not pid:
+        return None
+    try:
+        # The command in parentheses can contain spaces.
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return {"identity": f"{pid}:{fields[19]}", "cpu_ticks": int(fields[11]) + int(fields[12]),
+                "rss_bytes": int(fields[21]) * os.sysconf("SC_PAGE_SIZE")}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def server_process(path):
+    try:
+        return process(int(path.read_text().strip()))
+    except (OSError, ValueError):
+        return None
+
+
+def host(data_dir):
+    cpu = Path("/proc/stat").read_text().splitlines()[0].split()[1:9]
+    memory = Path("/proc/meminfo").read_text().splitlines()
+    available = next((int(line.split()[1]) * 1024 for line in memory if line.startswith("MemAvailable:")), None)
+    network = [line.split(":", 1)[1].split() for line in Path("/proc/net/dev").read_text().splitlines()[2:]]
+    device = data_dir.stat().st_dev
+    disk = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat")
+    fields = ("reads", "reads_merged", "read_sectors", "read_ms", "writes",
+              "writes_merged", "write_sectors", "write_ms", "in_flight", "io_ms", "weighted_ms")
+    return {"cpu_ticks": list(map(int, cpu)), "available_bytes": available,
+            "free_bytes": shutil.disk_usage(data_dir).free,
+            "rx_bytes": sum(int(n[0]) for n in network), "tx_bytes": sum(int(n[8]) for n in network),
+            "disk": dict(zip(fields, map(int, disk.read_text().split()))) if disk.exists() else None}
+
+
+def scrape(endpoint, context):
+    if endpoint.scheme == "https":
+        conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=1, context=context)
+    else:
+        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=1)
+    try:
+        conn.request("GET", "/__argmin/debug/metrics")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        body = response.read(8_388_609)
+        if len(body) > 8_388_608:
+            raise ValueError("metrics too large")
+        return parse_metrics(body.decode())
+    finally:
+        conn.close()
+
+
+def sample(args, endpoint, context, clients):
+    before = time.monotonic_ns()
+    wall = time.time_ns()
+    server = server_process(args.server_pid_file)
+    error = None
+    try:
+        metrics = scrape(endpoint, context)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        error = str(exc)
+        metrics = {}
+    after_server = server_process(args.server_pid_file)
+    if server and (not after_server or server["identity"] != after_server["identity"]):
+        error = "server changed during sample"
+        metrics = {}
+    state = None
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        state = host(args.data_dir)
+    client_state = {name: process(p.pid) for name, p in clients.items() if p.poll() is None}
+    span = time.monotonic_ns() - before
+    return {"mono_us": (before + span // 2) // 1000, "unix_us": (wall + span // 2) // 1000,
+            "uncertainty_us": span // 2000 + 1, "metrics": metrics, "scrape_error": error,
+            "host": state, "server": server, "clients": client_state}
+
+
+def collect(args, endpoint, schedules):
+    context = ssl.create_default_context(cafile=os.getenv("ARGMIN_WORKLOAD_CA"))
+    clients = {}
+    samples = []
+    period_ns = args.interval_ms * 1_000_000 // 2
+    with (args.output / "raw.jsonl").open("x") as raw:
+        def observe():
+            row = sample(args, endpoint, context, clients)
+            samples.append(row)
+            print(json.dumps(row), file=raw, flush=True)
+
+        observe()
+        if not samples[0]["server"] or not samples[0]["metrics"]:
+            raise SystemExit("missing server PID or metrics at preflight, see raw.jsonl")
+        try:
+            for name, (manifest, schedule) in schedules.items():
+                with (args.output / (name + ".json")).open("x") as report:
+                    clients[name] = subprocess.Popen([args.client, "run", manifest, schedule], stdout=report)
+            start = time.monotonic_ns()
+            while any(p.poll() is None for p in clients.values()):
+                observe()
+                now = time.monotonic_ns()
+                tick = (now - start) // period_ns + 1
+                time.sleep(max(0, (start + tick * period_ns - time.monotonic_ns()) / 1e9))
+            observe()
+        finally:
+            for p in clients.values():
+                if p.poll() is None:
+                    p.terminate()
+                p.wait()
+    return samples, {name: p.returncode for name, p in clients.items()}
+
+
+def run():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("schedule", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--client", type=Path, default=Path("target/debug/s3-workload"))
+    parser.add_argument("--server-pid-file", type=Path, required=True)
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--revision", help="build revision or description")
+    parser.add_argument("--interference", nargs=2, metavar=("MANIFEST", "SCHEDULE"), type=Path)
+    args = parser.parse_args()
+    schedules = {"foreground": (args.manifest, args.schedule)}
+    if args.interference:
+        schedules["interference"] = args.interference
+    primary = json.loads(args.manifest.read_text())
+    endpoint = urlsplit(primary["dataset"]["endpoint"])
+    if endpoint.scheme not in ("http", "https") or endpoint.hostname not in ("127.0.0.1", "::1", "localhost"):
+        parser.error("use a loopback Argmin debug endpoint")
+    args.interval_ms = json.loads(args.schedule.read_text()).get("sample_ms")
+    if type(args.interval_ms) is not int or not 50 <= args.interval_ms <= 60000:
+        parser.error("set sample_ms in the foreground schedule (50..60000)")
+    for name, (manifest, schedule) in schedules.items():
+        data = json.loads(manifest.read_text())
+        if data["dataset"]["endpoint"] != primary["dataset"]["endpoint"]:
+            parser.error("both clients must use the same endpoint")
+        if name != "foreground" and data["namespace"] == primary["namespace"]:
+            parser.error("use separate prepared prefixes")
+        if json.loads(schedule.read_text()).get("sample_ms") != args.interval_ms:
+            parser.error("use the same sample_ms in both schedules")
+    if not args.data_dir.is_dir():
+        parser.error("data directory is unavailable")
+    args.output.mkdir(mode=0o700)
+    build = {"revision": args.revision}
+    with args.client.open("rb") as binary:
+        build["client_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+    process_id = server_process(args.server_pid_file)
+    if process_id:
+        pid = process_id["identity"].split(":")[0]
+        with contextlib.suppress(OSError):
+            with Path(f"/proc/{pid}/exe").open("rb") as binary:
+                build["server_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+    samples, exits = collect(args, endpoint, schedules)
+    reports = {}
+    for name in schedules:
+        path = args.output / (name + ".json")
+        if not path.stat().st_size:
+            raise SystemExit(f"{name} emitted no report, retained raw samples in {args.output}")
+        reports[name] = json.loads(path.read_text())
+    report = reports["foreground"]
+    result = join(report, samples, reports.get("interference"))
+    result["client_exits"] = exits
+    result["host"] = {"node": platform.node(), "kernel": platform.release(),
+                      "arch": platform.machine(), "cpus": os.cpu_count(), "ticks_per_second": os.sysconf("SC_CLK_TCK")}
+    result["sample_period_us"] = args.interval_ms * 500
+    result["unavailable"] = ["client_connection_pool_wait", "per_process_network_bytes",
+                              "reclaim_oldest_eligible_age", "durable_reclaim_backlog"]
+    if not any(s["host"] and s["host"]["disk"] for s in samples):
+        result["unavailable"].append("disk")
+    result["build"] = build
+    result["start_offsets_us"] = {name: r["timeline"]["start_unix_us"] - report["timeline"]["start_unix_us"]
+                                  for name, r in reports.items()}
+    (args.output / "timeline.json").write_text(json.dumps(result) + "\n")
+    summary = phase_summary(report, result)
+    for field in ("peak_outstanding", "final_outstanding", "observed_completion_delta",
+                  "observed_reclaim_error_delta", "observed_pg_capacity_deferred_delta",
+                  "issues", "client_exits"):
+        summary.append(f"{field} {result[field]}")
+    text = "\n".join(summary)
+    (args.output / "summary.txt").write_text(text + "\n")
+    print(text)
+    return int(any(exits.values()) or bool(result["issues"]))
+
+
+if __name__ == "__main__":
+    sys.exit(run())
