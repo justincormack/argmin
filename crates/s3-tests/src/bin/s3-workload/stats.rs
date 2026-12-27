@@ -20,11 +20,15 @@ fn upper(us: u64) -> u64 {
     us.div_ceil(step) * step
 }
 
+pub fn record_time(histogram: &mut BTreeMap<u64, u64>, elapsed: Duration) {
+    let us = elapsed.as_nanos().div_ceil(1000) as u64;
+    *histogram.entry(upper(us)).or_default() += 1;
+}
+
 impl Stats {
     pub fn record(&mut self, elapsed: Duration, outcome: crate::Result<(usize, bool)>) {
         self.completed += 1;
-        let us = elapsed.as_nanos().div_ceil(1000) as u64;
-        *self.latency_us.entry(upper(us)).or_default() += 1;
+        record_time(&mut self.latency_us, elapsed);
         match outcome {
             Ok((bytes, verified)) => {
                 self.succeeded += 1;

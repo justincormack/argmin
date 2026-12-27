@@ -1,17 +1,28 @@
 # Production workload and performance testing plan
 
-> **Active** as of 2026-12-27. The [fixed-concurrency client](../guides/s3-workload.md)
-> implements slice 1. Next add independent arrival scheduling alongside
+> **Active** as of 2026-12-27. The [workload client](../guides/s3-workload.md)
+> implements slices 1 and 2. Next correlate phased results with
 > [worker instrumentation](background-worker-throttling-plan.md).
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
 prefix, and disjoint per-worker slots. The three initial profiles use seeded
 uniform selection and bounded overwrites. Later slices add locality, append
-workflows, distributed clients and open-loop scheduling. The first TLS smoke
+workflows and distributed clients. The first TLS smoke
 on grey2 used separate client and server processes, 32 objects of 8192 bytes,
 four workers and 200 operations per profile. It verified the command workflow
 only. The multihost capacity gate remains open.
+
+Slice 2 adds [independent arrivals](../guides/s3-workload.md#phased-schedules),
+a bounded worker pool with no waiting queue, application payload pacing,
+PUT-GET and HEAD-GET workflows, churn and metadata-heavy profiles and
+per-phase action and request results. Ramps and periodic demand use explicit
+steps. A controlled-clock endpoint exercises stalls, saturation and recovery.
+The grey2 TLS smoke exercised a step into saturation and recovery. It used
+the same machine for both processes. Slice 3 should add time-binned samples,
+client resource usage, connection pool waits and clock correlation. Broader
+backup and analytics workflows, variable sizes, multipart and versioned
+datasets remain future workload coverage.
 
 ## Decision this work supports
 

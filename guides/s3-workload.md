@@ -1,13 +1,15 @@
 <!-- Copyright The Argmin Authors. -->
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 
-# Fixed-concurrency S3 workloads
+# S3 workloads
 
 `s3-workload` drives an existing S3 endpoint through the SDK. Use it to replay
 a seeded mix of requests against Argmin and compare operation counts, payload
-bytes and latency distributions. This is [slice 1 of the workload plan](../plans/production-workload-plan.md).
-The client offers less traffic when responses slow down. Use these results for
-functional checks and fixed-concurrency comparisons, not capacity limits.
+bytes and latency distributions. This covers the first two slices of the
+[workload plan](../plans/production-workload-plan.md). Choose fixed concurrency
+to model a bounded client pool or a [phased schedule](#phased-schedules)
+to offer arrivals independently of how fast requests complete. Capacity
+decisions also require server measurements and representative hardware.
 
 ## One run
 
@@ -78,13 +80,15 @@ while the marker exists. If the marker is absent or differs, inspect the
 namespace and manifest before further action. The tool refuses to infer
 ownership from a prefix listing.
 
-## Profiles and limits
+## Fixed concurrency and profiles
 
 | Profile | GET | HEAD | PUT | DELETE | LIST |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | mixed | 50% | 15% | 20% | 5% | 10% |
 | read-heavy | 80% | 10% | 5% | 2% | 3% |
 | write-heavy | 10% | 5% | 70% | 10% | 5% |
+| churn | 30% | 10% | 30% | 25% | 5% |
+| metadata-heavy | 10% | 40% | 5% | 5% | 40% |
 
 These are selection probabilities. Each worker owns a disjoint set of slots,
 chooses live keys uniformly and issues one request at a time. PUT fills a
@@ -103,7 +107,7 @@ Operations are split evenly across workers, up to one billion total.
 Preparation, reset and cleanup each issue one mutation per slot plus control
 requests. Budget these separately.
 
-## Reading the report
+## Reading the fixed-concurrency report
 
 A run emits one JSON document on stdout. A nonzero exit means a preflight
 failure, incomplete measurement or operation error. Preserve any report even
@@ -129,3 +133,92 @@ a 30-second cap and share the remaining run deadline.
 
 Archive the report with the build revision, topology, client environment and
 server metrics. Compare runs with equal starting conditions and sample counts.
+
+## Phased schedules
+
+Use the same `prepare`, `run`, `reset` and `cleanup` commands. Replace the
+contents of `run.json` with a schedule. Omit the fixed-mode `operations` and
+`profile` fields. For example, offer ten mixed actions per second, step up to
+twenty write workflows per second, pause for half a second and check reads.
+
+```json
+{
+  "concurrency": 4,
+  "verify_every": 5,
+  "max_seconds": 15,
+  "phases": [
+    {"name":"base", "duration_ms":2000, "arrivals":20, "workload":{"mix":"mixed"}},
+    {"name":"writes", "duration_ms":2000, "arrivals":40, "workload":"put-get"},
+    {"name":"drain", "duration_ms":500, "arrivals":0, "workload":"head-get"},
+    {"name":"readback", "duration_ms":2000, "arrivals":20, "workload":"head-get"}
+  ]
+}
+```
+
+Each phase specifies an evenly spaced number of **logical actions**. For a
+phase of duration D with N arrivals, action i is due at phase start + iD/N,
+starting at i = 0. A zero count keeps the phase idle. Repeat phases for
+periodic demand or increase counts in successive steps for a staircase ramp.
+The schedule allows 1 to 1024 phases, positive integer durations in
+milliseconds and 1 to a billion total actions. Set `max_seconds` at least as
+long as the sum of the phases, up to 86400 seconds. Leave time for final
+in-flight requests to finish. No phase waits for the previous one to drain.
+
+| Workload | Requests per action |
+| --- | --- |
+| `{"mix":"mixed"}` | One request drawn from the named profile. All five profiles above work. |
+| `"put-get"` | PUT a slot, then GET the same key and verify the entire body if the PUT succeeded. |
+| `"head-get"` | HEAD a live key, then GET and verify it if HEAD succeeded and the length matched. |
+
+Each workflow keeps its worker until completion, even across a phase boundary.
+A failed write retires that worker for the run. No automatic retries or
+compensating requests are issued. Seed and arrival number determine the
+requested mix. Worker availability, live slots and completion order affect
+actual keys, refills and which actions can start. Scheduled requests use the
+same bucket, payload sizes, timeouts and concurrency limits as fixed runs.
+
+Optionally set `max_payload_bytes_per_second` to a positive integer at the
+top level. The client reserves payload time for the entire action when
+admitting it. A PUT-GET reserves two object bodies. A HEAD-GET reserves one.
+Headers and listings have no charge. A new payload action arriving before
+that interval ends is counted as missed. Reservations carry across phases
+and idle time creates no credit. This limits average application payload
+admission with up to one action of burst. Actual network traffic can differ
+because requests overlap, fail or complete later.
+
+### Reading a schedule report
+
+The client emits a JSON document even when arrivals are missed and returns
+a nonzero status for missed or failed actions. Keep stdout in overload tests.
+The top level records the manifest, resolved schedule, elapsed time, peak
+in-flight actions, retired workers, known deleted slots and phase results.
+Each phase has its start offset in milliseconds. Attribute results to the
+phase that scheduled the action, including responses completed later.
+
+```text
+scheduled = dispatched + missed_late + missed_busy + missed_bandwidth + missed_no_live_key
+dispatched = completed
+successful actions = completed - failed
+```
+
+- `missed_late` counts expired arrival slots. A slot expires at the next
+  arrival or the phase end. This includes client wake-up delays and payload
+  preparation that took too long. Expired slots are skipped without replay.
+- `missed_busy` counts arrivals with no idle worker. The generator keeps no
+  waiting queue. Retired workers reduce available concurrency.
+- `missed_bandwidth` counts actions denied by the payload budget.
+- `missed_no_live_key` counts HEAD-GET actions with no live key among idle
+  workers. A subsequent write can refill a vacant slot.
+- `completed` includes failed and timed-out actions. `operations` records
+  individual SDK requests and errors in the fixed-mode format. A workflow
+  can fail after its first request when the run deadline prevents the second.
+- `dispatch_delay_us`, `dispatch_to_completion_us` and
+  `scheduled_to_completion_us` are action histograms with one sample per
+  dispatched action. They measure start delay, service time including any
+  follow-up request and total elapsed time from the planned arrival.
+
+Compare all three distributions alongside missed counts. Low service times
+can coexist with many unserved arrivals. Client scheduling delay and the
+payload limit can constrain the offered load independently of the server.
+Use the phase duration to compute offered rate. The completion counts group
+actions by scheduled phase and do not measure instantaneous drain rate.

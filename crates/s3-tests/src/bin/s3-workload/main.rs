@@ -47,6 +47,21 @@ fn read<T: DeserializeOwned>(path: &str) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Run {
+    Fixed(run::Config),
+    Scheduled(run::Schedule),
+}
+
+fn print_report(report: &impl serde::Serialize) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string(report).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 const USAGE: &str = "s3-workload prepare DATASET.json MANIFEST.json
 s3-workload run MANIFEST.json RUN.json
 s3-workload reset MANIFEST.json
@@ -88,15 +103,25 @@ async fn execute(args: &[String]) -> Result<()> {
         "prepare" | "reset" => manifest.populate(&client).await,
         "cleanup" => manifest.cleanup(&client).await,
         "run" => {
-            let config: run::Config = read(&args[2])?;
-            config.validate(&manifest)?;
+            let config: Run = read(&args[2])?;
+            match &config {
+                Run::Fixed(c) => c.validate(&manifest)?,
+                Run::Scheduled(c) => c.validate(&manifest)?,
+            }
             manifest.check_ready(&client).await?;
-            let report = run::measure(&client, &manifest, &config).await?;
-            println!(
-                "{}",
-                serde_json::to_string(&report).map_err(|e| e.to_string())?
-            );
-            if !report.success() {
+            let success = match &config {
+                Run::Fixed(c) => {
+                    let report = run::measure(&client, &manifest, c).await?;
+                    print_report(&report)?;
+                    report.success()
+                }
+                Run::Scheduled(c) => {
+                    let report = run::scheduled(&client, &manifest, c).await?;
+                    print_report(&report)?;
+                    report.success()
+                }
+            };
+            if !success {
                 return Err(
                     "incomplete or failed run, inspect report and reset before reuse".into(),
                 );

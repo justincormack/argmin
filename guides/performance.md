@@ -3,7 +3,7 @@
 
 # Performance Guide
 
-For end-to-end S3 traffic see the [fixed-concurrency workload guide](s3-workload.md).
+For end-to-end S3 traffic see the [S3 workload guide](s3-workload.md).
 The [feedback guide](feedback-loops.md) covers admission and background scheduling.
 
 While some performance work has taken place, this has not been a high priority.

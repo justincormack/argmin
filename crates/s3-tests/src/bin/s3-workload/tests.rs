@@ -231,3 +231,25 @@ fn versioning_prevents_dataset_mutation() {
         }
     });
 }
+
+#[test]
+fn run_file_selects_exactly_one_mode() {
+    let fixed = serde_json::to_value(config(Profile::Mixed)).unwrap();
+    assert!(matches!(
+        serde_json::from_value::<Run>(fixed).unwrap(),
+        Run::Fixed(_)
+    ));
+    let mut schedule = serde_json::json!({
+        "concurrency": 2, "verify_every": 2, "max_seconds": 10,
+        "phases":[
+            {"name":"read","arrivals":2,"duration_ms":1000,"workload":{"mix":"read-heavy"}},
+            {"name":"write","arrivals":5,"duration_ms":1000,"workload":"put-get"}
+        ]
+    });
+    assert!(matches!(
+        serde_json::from_value::<Run>(schedule.clone()).unwrap(),
+        Run::Scheduled(_)
+    ));
+    schedule["operations"] = 10.into();
+    assert!(serde_json::from_value::<Run>(schedule).is_err());
+}

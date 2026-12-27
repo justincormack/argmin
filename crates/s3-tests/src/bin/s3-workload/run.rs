@@ -1,14 +1,17 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use aws_sdk_s3::Client;
 use serde::{Deserialize, Serialize};
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{
+    task::JoinSet,
+    time::{timeout, Instant},
+};
+
+mod schedule;
+pub use schedule::{scheduled, Schedule};
 
 use crate::{
     dataset::{Manifest, Stream},
@@ -23,6 +26,8 @@ pub enum Profile {
     Mixed,
     ReadHeavy,
     WriteHeavy,
+    Churn,
+    MetadataHeavy,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -68,6 +73,8 @@ impl Profile {
             Self::Mixed => [50, 65, 85, 90],
             Self::ReadHeavy => [80, 90, 95, 97],
             Self::WriteHeavy => [10, 15, 85, 95],
+            Self::Churn => [30, 40, 70, 95],
+            Self::MetadataHeavy => [10, 50, 55, 60],
         };
         match roll {
             x if x < get => Op::Get,
@@ -107,12 +114,54 @@ struct Worker {
     gets: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Slot {
+    op: Op,
+    index: usize,
+    pos: usize,
+    fill: bool,
+}
+
 impl Worker {
-    fn new(m: &Manifest, config: Config, id: usize) -> Self {
+    fn select(&mut self, choice: Op) -> Slot {
+        let op = if self.live.is_empty() {
+            Op::Put
+        } else {
+            choice
+        };
+        let pos = self.rng.word() as usize % self.live.len().max(1);
+        let fill = op == Op::Put && !self.vacant.is_empty();
+        let index = if fill {
+            *self.vacant.last().unwrap()
+        } else {
+            self.live[pos]
+        };
+        Slot {
+            op,
+            index,
+            pos,
+            fill,
+        }
+    }
+
+    fn sample(&mut self, op: Op, every: u64) -> bool {
+        let verify = op == Op::Get && self.gets.is_multiple_of(every);
+        self.gets += u64::from(op == Op::Get);
+        verify
+    }
+
+    fn commit(&mut self, slot: Slot) {
+        if slot.op == Op::Delete {
+            self.vacant.push(self.live.swap_remove(slot.pos));
+        }
+        if slot.fill {
+            self.live.push(self.vacant.pop().unwrap());
+        }
+    }
+
+    fn new(m: &Manifest, concurrency: usize, id: usize) -> Self {
         Self {
-            live: (id..m.dataset.objects)
-                .step_by(config.concurrency)
-                .collect(),
+            live: (id..m.dataset.objects).step_by(concurrency).collect(),
             vacant: vec![],
             rng: Stream(m.dataset.seed ^ (id as u64).wrapping_mul(0xd1342543de82ef95)),
             gets: 0,
@@ -133,20 +182,10 @@ impl Worker {
                 break;
             }
             let choice = config.profile.choose(self.rng.word() % 100);
-            let op = if self.live.is_empty() {
-                Op::Put
-            } else {
-                choice
-            };
-            let pos = self.rng.word() as usize % self.live.len().max(1);
-            let fill = op == Op::Put && !self.vacant.is_empty();
-            let index = if fill {
-                *self.vacant.last().unwrap()
-            } else {
-                self.live[pos]
-            };
-            let verify = op == Op::Get && self.gets.is_multiple_of(config.verify_every);
-            self.gets += u64::from(op == Op::Get);
+            let slot = self.select(choice);
+            let op = slot.op;
+            let index = slot.index;
+            let verify = self.sample(op, config.verify_every);
             let payload = (op == Op::Put || verify).then(|| m.payload(index));
             let key = m.key(index);
             // Preparing a large payload can consume the remaining run budget.
@@ -173,12 +212,7 @@ impl Worker {
                 }
                 continue;
             }
-            if op == Op::Delete {
-                self.vacant.push(self.live.swap_remove(pos));
-            }
-            if fill {
-                self.live.push(self.vacant.pop().unwrap());
-            }
+            self.commit(slot);
         }
         (stats, self.vacant.len())
     }
@@ -271,7 +305,7 @@ pub async fn measure<'a>(c: &Client, m: &'a Manifest, config: &'a Config) -> Res
     let n = config.concurrency as u64;
     for id in 0..config.concurrency {
         let count = config.operations / n + u64::from((id as u64) < config.operations % n);
-        tasks.spawn(Worker::new(m, *config, id).run(
+        tasks.spawn(Worker::new(m, config.concurrency, id).run(
             c.clone(),
             m.clone(),
             *config,
@@ -308,6 +342,8 @@ mod tests {
             (Profile::Mixed, [50, 15, 20, 5, 10]),
             (Profile::ReadHeavy, [80, 10, 5, 2, 3]),
             (Profile::WriteHeavy, [10, 5, 70, 10, 5]),
+            (Profile::Churn, [30, 10, 30, 25, 5]),
+            (Profile::MetadataHeavy, [10, 40, 5, 5, 40]),
         ] {
             let counts = [Op::Get, Op::Head, Op::Put, Op::Delete, Op::List]
                 .map(|op| (0..100).filter(|&roll| profile.choose(roll) == op).count());

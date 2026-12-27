@@ -97,3 +97,6 @@ aws-lc-rs = "1.20.0"
 quick-xml = "0.42"
 url = "2.5.8"
 xmlparser = "0.13"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

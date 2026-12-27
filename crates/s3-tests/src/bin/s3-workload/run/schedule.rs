@@ -1,0 +1,413 @@
+// Copyright The Argmin Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
+
+use aws_sdk_s3::Client;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    task::JoinSet,
+    time::{sleep_until, timeout_at, Instant},
+};
+
+use super::{request, Metrics, Op, Profile, Slot, Worker};
+use crate::{
+    dataset::{Manifest, Stream},
+    stats::record_time,
+    Result, TIMEOUT,
+};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    concurrency: usize,
+    verify_every: u64,
+    max_seconds: u64,
+    max_payload_bytes_per_second: Option<u64>,
+    phases: Vec<Phase>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Phase {
+    name: String,
+    duration_ms: u64,
+    arrivals: u64,
+    workload: Workload,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Workload {
+    Mix(Profile),
+    PutGet,
+    HeadGet,
+}
+
+impl Schedule {
+    pub fn validate(&self, m: &Manifest) -> Result<()> {
+        if !(1..=256).contains(&self.concurrency)
+            || self.concurrency > m.dataset.objects
+            || self.concurrency * m.dataset.object_bytes > 256 * 1024 * 1024
+            || self.verify_every == 0
+            || !(1..=86400).contains(&self.max_seconds)
+            || self.max_payload_bytes_per_second == Some(0)
+        {
+            return Err(
+                "invalid schedule concurrency, payload budget, sample interval or deadline".into(),
+            );
+        }
+        if !(1..=1024).contains(&self.phases.len()) {
+            return Err("expected 1..1024 phases".into());
+        }
+        let mut duration = 0;
+        let mut count = 0;
+        for phase in &self.phases {
+            if phase.name.is_empty()
+                || !(1..=86_400_000).contains(&phase.duration_ms)
+                || phase.arrivals > 1_000_000_000
+            {
+                return Err("invalid phase name, duration or arrival count".into());
+            }
+            duration += phase.duration_ms;
+            count += phase.arrivals;
+        }
+        if duration > self.max_seconds * 1000 || !(1..=1_000_000_000).contains(&count) {
+            return Err("invalid total arrivals or phases exceed max_seconds".into());
+        }
+        Ok(())
+    }
+}
+
+// The ith arrival owns [ceil(i*duration/count), ceil((i+1)*duration/count)).
+// Invert that expression to skip an arbitrary scheduler stall in constant time.
+impl Phase {
+    fn offset(&self, i: u64) -> Duration {
+        let nanos = (u128::from(self.duration_ms) * 1_000_000 * u128::from(i))
+            .div_ceil(u128::from(self.arrivals));
+        Duration::from_nanos(nanos as u64)
+    }
+
+    fn due(&self, elapsed: Duration) -> u64 {
+        (elapsed.as_nanos() * u128::from(self.arrivals)
+            / (u128::from(self.duration_ms) * 1_000_000))
+            .min(u128::from(self.arrivals)) as u64
+    }
+}
+
+#[derive(Default, Serialize)]
+struct PhaseReport {
+    name: String,
+    offset_ms: u64,
+    scheduled: u64,
+    missed_late: u64,
+    missed_busy: u64,
+    missed_bandwidth: u64,
+    missed_no_live_key: u64,
+    dispatched: u64,
+    completed: u64,
+    failed: u64,
+    dispatch_delay_us: BTreeMap<u64, u64>,
+    scheduled_to_completion_us: BTreeMap<u64, u64>,
+    dispatch_to_completion_us: BTreeMap<u64, u64>,
+    operations: Metrics,
+}
+
+#[derive(Serialize)]
+pub struct Report<'a> {
+    manifest: &'a Manifest,
+    config: &'a Schedule,
+    elapsed_us: u128,
+    peak_in_flight: usize,
+    deleted_slots: usize,
+    retired_workers: usize,
+    phases: Vec<PhaseReport>,
+}
+
+impl Report<'_> {
+    pub fn success(&self) -> bool {
+        self.phases
+            .iter()
+            .all(|p| p.scheduled == p.completed && p.failed == 0)
+    }
+}
+
+trait Endpoint: Clone + Send + Sync + 'static {
+    fn send(
+        &self,
+        m: &Manifest,
+        op: Op,
+        key: &str,
+        payload: Option<Vec<u8>>,
+    ) -> impl Future<Output = Result<(usize, bool)>> + Send;
+}
+
+impl Endpoint for Client {
+    async fn send(
+        &self,
+        m: &Manifest,
+        op: Op,
+        key: &str,
+        payload: Option<Vec<u8>>,
+    ) -> Result<(usize, bool)> {
+        request(self, m, op, key, payload).await
+    }
+}
+
+struct Arrival {
+    phase: usize,
+    due: Instant,
+    expires: Instant,
+    deadline: Instant,
+    slot: Slot,
+    follow_get: bool,
+    verify_every: u64,
+}
+
+struct Completion {
+    worker: Worker,
+    phase: usize,
+    due: Instant,
+    dispatched: Option<Instant>,
+    finished: Instant,
+    operations: Metrics,
+    failed: bool,
+    retire: bool,
+}
+
+impl Arrival {
+    async fn execute(
+        self,
+        worker: Worker,
+        endpoint: impl Endpoint,
+        m: Arc<Manifest>,
+    ) -> Completion {
+        let mut result = Completion {
+            worker,
+            phase: self.phase,
+            due: self.due,
+            dispatched: None,
+            finished: self.due,
+            operations: Metrics::new(),
+            failed: false,
+            retire: false,
+        };
+        let key = m.key(self.slot.index);
+        let first = self.slot.op;
+        for op in std::iter::once(first).chain(self.follow_get.then_some(Op::Get)) {
+            let verify =
+                op == Op::Get && (self.follow_get || result.worker.sample(op, self.verify_every));
+            let payload = (op == Op::Put || verify).then(|| m.payload(self.slot.index));
+            let now = Instant::now();
+            if result.dispatched.is_none() && now >= self.expires {
+                break;
+            }
+            if now >= self.deadline {
+                result.failed = true;
+                break;
+            }
+            result.dispatched.get_or_insert(now);
+            let outcome = timeout_at(
+                self.deadline.min(now + TIMEOUT),
+                endpoint.send(&m, op, &key, payload),
+            )
+            .await
+            .unwrap_or_else(|_| Err("Timeout".into()));
+            result.finished = Instant::now();
+            result.failed = outcome.is_err();
+            result
+                .operations
+                .entry(op)
+                .or_default()
+                .record(result.finished - now, outcome);
+            if result.failed {
+                result.retire = matches!(op, Op::Put | Op::Delete);
+                break;
+            }
+            if op == first {
+                result.worker.commit(self.slot);
+            }
+        }
+        result.finished = Instant::now();
+        result
+    }
+}
+
+struct Pool {
+    idle: VecDeque<Worker>,
+    tasks: JoinSet<Completion>,
+}
+
+impl Pool {
+    fn finish(
+        &mut self,
+        report: &mut Report<'_>,
+        done: std::result::Result<Completion, tokio::task::JoinError>,
+    ) -> Result<()> {
+        let done = done.map_err(|_| "workload task failed")?;
+        let phase = &mut report.phases[done.phase];
+        if let Some(sent) = done.dispatched {
+            phase.dispatched += 1;
+            phase.completed += 1;
+            phase.failed += u64::from(done.failed);
+            record_time(&mut phase.dispatch_delay_us, sent - done.due);
+            record_time(
+                &mut phase.scheduled_to_completion_us,
+                done.finished - done.due,
+            );
+            record_time(&mut phase.dispatch_to_completion_us, done.finished - sent);
+            for (op, stats) in done.operations {
+                phase.operations.entry(op).or_default().merge(stats);
+            }
+        } else {
+            phase.missed_late += 1;
+        }
+        if done.retire {
+            report.retired_workers += 1;
+            report.deleted_slots += done.worker.vacant.len();
+        } else {
+            self.idle.push_back(done.worker);
+        }
+        Ok(())
+    }
+}
+
+pub async fn scheduled<'a>(
+    c: &Client,
+    m: &'a Manifest,
+    config: &'a Schedule,
+) -> Result<Report<'a>> {
+    drive(c, m, config, wait_for_arrival).await
+}
+
+// Tokio timers have millisecond granularity. Use the blocking region only
+// for the final short wait on the coordinator. S3 tasks run on the pool.
+async fn wait_for_arrival(due: Instant) {
+    const MARGIN: Duration = Duration::from_millis(2);
+    if due.saturating_duration_since(Instant::now()) > MARGIN {
+        sleep_until(due - MARGIN).await;
+    }
+    if Instant::now() < due {
+        tokio::task::block_in_place(|| {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()))
+        });
+    }
+}
+
+async fn drive<'a, F: Future<Output = ()>>(
+    endpoint: &impl Endpoint,
+    m: &'a Manifest,
+    config: &'a Schedule,
+    wait: impl Fn(Instant) -> F,
+) -> Result<Report<'a>> {
+    config.validate(m)?;
+    let mut pool = Pool {
+        idle: (0..config.concurrency)
+            .map(|i| Worker::new(m, config.concurrency, i))
+            .collect(),
+        tasks: JoinSet::new(),
+    };
+    let mut report = Report {
+        manifest: m,
+        config,
+        elapsed_us: 0,
+        peak_in_flight: 0,
+        deleted_slots: 0,
+        retired_workers: 0,
+        phases: Vec::new(),
+    };
+    let manifest = Arc::new(m.clone());
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(config.max_seconds);
+    let mut phase_start = start;
+    let mut payload_ready = start;
+    let mut phase_base = 0;
+    for (phase, spec) in config.phases.iter().enumerate() {
+        report.phases.push(PhaseReport {
+            name: spec.name.clone(),
+            offset_ms: (phase_start - start).as_millis() as u64,
+            scheduled: spec.arrivals,
+            ..Default::default()
+        });
+        let mut next = 0;
+        while next < spec.arrivals {
+            wait(phase_start + spec.offset(next)).await;
+            while let Some(done) = pool.tasks.try_join_next() {
+                pool.finish(&mut report, done)?;
+            }
+            let now = Instant::now();
+            let index = spec.due(now - phase_start);
+            let stats = &mut report.phases[phase];
+            stats.missed_late += index - next;
+            if index == spec.arrivals {
+                break;
+            }
+            next = index + 1;
+            if pool.idle.is_empty() {
+                stats.missed_busy += 1;
+                continue;
+            }
+            // Bind the operation to the arrival number. Slow responses and
+            // dropped arrivals must not shift the rest of the offered mix.
+            let op = match spec.workload {
+                Workload::Mix(profile) => {
+                    profile.choose(Stream(m.dataset.seed ^ (phase_base + index)).word() % 100)
+                }
+                Workload::PutGet => Op::Put,
+                Workload::HeadGet => Op::Head,
+            };
+            let Some(position) = pool
+                .idle
+                .iter()
+                .position(|w| !w.live.is_empty() || !matches!(spec.workload, Workload::HeadGet))
+            else {
+                stats.missed_no_live_key += 1;
+                continue;
+            };
+            let mut worker = pool.idle.remove(position).expect("idle position");
+            let slot = worker.select(op);
+            let follow_get = !matches!(spec.workload, Workload::Mix(_));
+            // Reserve application payload when admitting the whole workflow.
+            // Idle time never accumulates credits for a later burst.
+            let bodies = u64::from(matches!(slot.op, Op::Get | Op::Put)) + u64::from(follow_get);
+            if let Some(rate) = config.max_payload_bytes_per_second.filter(|_| bodies > 0) {
+                if now < payload_ready {
+                    stats.missed_bandwidth += 1;
+                    pool.idle.push_back(worker);
+                    continue;
+                }
+                let nanos = (bodies * m.dataset.object_bytes as u64 * 1_000_000_000).div_ceil(rate);
+                payload_ready = now + Duration::from_nanos(nanos);
+            }
+            let arrival = Arrival {
+                phase,
+                due: phase_start + spec.offset(index),
+                expires: phase_start + spec.offset(next),
+                deadline,
+                slot,
+                follow_get,
+                verify_every: config.verify_every,
+            };
+            pool.tasks
+                .spawn(arrival.execute(worker, endpoint.clone(), manifest.clone()));
+            report.peak_in_flight = report.peak_in_flight.max(pool.tasks.len());
+        }
+        phase_base += spec.arrivals;
+        phase_start += Duration::from_millis(spec.duration_ms);
+    }
+    wait(phase_start).await;
+    while let Some(done) = pool.tasks.join_next().await {
+        pool.finish(&mut report, done)?;
+    }
+    report.deleted_slots += pool.idle.iter().map(|w| w.vacant.len()).sum::<usize>();
+    report.elapsed_us = start.elapsed().as_micros();
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests;
