@@ -4,6 +4,11 @@
 > within one PG and adds worker resource metrics; see
 > [`plans/README.md`](README.md#active-plan-inventory).
 
+Use the [production workload experiments](production-workload-plan.md#first-controlled-experiment)
+to measure worker progress, interference and drain time. This plan owns the
+worker instrumentation and step bounds. The [backpressure plan](production-backpressure-plan.md)
+uses that evidence to evaluate capacity policy.
+
 ## Context
 
 The shard scavenger is now audit-only and no longer scans shard files while

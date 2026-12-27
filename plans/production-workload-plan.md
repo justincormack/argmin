@@ -1,0 +1,176 @@
+# Production workload and performance testing plan
+
+> **Next** as of 2026-12-27. Start with a single remote S3 client and a
+> reproducible dataset. Build alongside [worker instrumentation](background-worker-throttling-plan.md).
+> See the [roadmap](README.md#active-plan-inventory).
+
+## Decision this work supports
+
+For a given topology, dataset and workload, how much traffic can the cluster
+sustain while meeting foreground latency and error targets **and** keeping up
+with background work? A short throughput peak can hide hours of reclaim debt.
+Measure the highest tested sustainable rate, the first failing rate and the
+reason for failure. Leave the boundary open if the test never crosses it.
+
+This plan owns the generator, experiments and evidence. The
+[production backpressure plan](production-backpressure-plan.md) owns admission
+policy. Keep the existing [feedback loops](../guides/feedback-loops.md) enabled
+and their configuration fixed for baseline runs. Record any overrides.
+
+Keep [correctness soak](../scripts/uat-correctness-soak) for transitions and
+[forced overload](../scripts/uat-forced-overload) for failure shapes. Neither
+establishes production capacity. Use the [performance guide](../guides/performance.md)
+for component benchmarks when investigating a bottleneck.
+
+## Workload model
+
+Version the scenario and save its fully resolved configuration. Separate the
+application's behaviour from the arrival schedule and the cluster experiment.
+This lets us replay a read-heavy workload at several rates or during repair.
+
+Start with these illustrative percentages of logical actions. A multipart
+upload is one upload action. Report each constituent request and retry
+separately. The table gives starting hypotheses for successful operations on
+a populated dataset. It makes no claim about typical S3 traffic.
+
+| Profile | GET | HEAD | Upload | Delete | List | Access pattern |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Mixed | 50 | 15 | 20 | 5 | 10 | Several buckets, recent reads and occasional overwrites |
+| Read heavy | 80 | 10 | 5 | 2 | 3 | Popular subset plus a long tail, include range reads |
+| Write heavy | 10 | 5 | 70 | 10 | 5 | Append new keys in bursts and read recent writes |
+| Small object churn | 30 | 10 | 30 | 25 | 5 | Bounded live set with repeated overwrites and deletes |
+| Metadata heavy | 10 | 40 | 5 | 5 | 40 | Dense prefixes, pagination and version listing |
+
+Also model workflows whose actions depend on earlier results. For backup,
+seed a full snapshot, upload incremental changes, restore selected objects
+and expire old generations. For analytics, discover partitions, read ranges
+of large objects and publish results. Include direct and streaming PUT,
+multipart completion and abort, CopyObject, UploadPartCopy and occasional
+bucket configuration operations. Measure action mix, request mix and byte mix
+independently. Compare these and access locality with available deployment
+measurements before labelling a profile representative.
+
+Record the following inputs for each scenario.
+
+- Object count, live bytes, working set relative to cache, weighted size
+  distributions by action, multipart thresholds and part sizes.
+- Tenant and bucket skew, uniform or Zipfian keys, hot prefixes, recency,
+  overwrite frequency, object lifetime and deliberate misses. Include paired
+  hot and cold placement groups (PGs) where placement can be verified.
+- Versioning, lifecycle, encryption and retention settings. Track versions,
+  delete markers and incomplete uploads separately from visible keys.
+- Client count, connection reuse, deadlines, retry policy, bandwidth and
+  network delay. Run with retries disabled for diagnosis and with realistic
+  SDK retries to measure amplification.
+- Seed, phase durations, arrival model, resource ceilings, target percentiles,
+  error budgets, maximum eligible work age and drain deadline.
+
+Choose reads and deletes from known live keys unless misses are intentional.
+Keep separate key ownership per writer by default. Use dedicated contention
+scenarios for shared keys. Record ambiguous writes and reconcile before using
+them as known state. Sample deterministic payloads for verification. Refer
+concurrent history checks to [distributed correctness testing](distributed-correctness-testing-plan.md).
+
+## Execution and safety
+
+Build a standalone Rust workspace tool using the existing S3 SDK conventions.
+Keep the request path independent of server internals. A coordinator assigns
+deterministic key ranges, seeds and rate shares to remote clients. A separate
+cluster driver handles provisioning, placement checks and fault injection.
+A collector joins results by run, phase, host and time.
+
+Prepare, verify, warm up, measure, drain and clean up as distinct phases.
+Persist a manifest for reuse, including dataset generation and initial state.
+Restore equivalent state before comparisons. Record cold and warm cache runs
+separately. Reusing a mutable dataset without accounting for accumulated
+versions and pending cleanup invalidates comparisons.
+
+Require an explicit endpoint, dedicated namespace and limits on requests,
+bytes, duration and concurrency. Refuse cleanup outside manifest ownership.
+Allow interrupted cleanup to resume, including version and multipart removal.
+Report retained data. Exclude credentials and signed URLs from artifacts.
+Keep administrative faults restricted to disposable test clusters. Any AWS
+comparison is a separate explicitly authorized, cost-bounded experiment using
+the repository's AWS test conventions.
+
+## Load scheduling
+
+- Fixed concurrency models bounded client pools. Record the drop in offered
+  rate as service slows.
+- Open-loop scheduling assigns arrivals independently of completion. Use
+  monotonic deadlines and bounded pending work. Count missed arrivals and
+  scheduling delay. Never silently drop samples or replay a missed interval
+  as a burst. Measure latency from scheduled arrival and from actual dispatch
+  through response body completion to expose coordinated omission.
+- Support constant rates, bandwidth caps, ramps, steps, bursts, periodic
+  demand and long steady phases. Track client CPU, network, pool waits and
+  dispatch lag. Repeat with more generators to distinguish client saturation
+  from cluster saturation.
+
+## First controlled experiment
+
+1. Populate a mixed dataset. With fixed settings, ramp offered load to locate
+   the first latency, error or backlog violation. Repeat near that point at
+   constant rates. Record the initial backlog and time to steady state.
+2. Replay a low, medium, near-limit, overload and low sequence. Hold each
+   step across multiple worker cycles. Run a matched control without extra
+   background work, then repeat with a known reclaim backlog. Record the
+   actual backlog at each transition and confirm the worker did run.
+3. Keep low traffic flowing during recovery. Measure response delay,
+   overshoot, repeated admission changes, longest gap in useful progress and
+   time to return to the baseline backlog range. Stop at the declared drain
+   deadline and report remaining work.
+4. Repeat with one source of interference at a time. Use expiring objects,
+   abandoned multipart uploads, empty bucket deletion after object cleanup,
+   audit of a large physical PG, metadata checkpoint pressure, known damage
+   repair, backfill, migration and Raft restart or route changes. Then combine
+   the expensive cases. Include a slow peer and separate frontend processes.
+
+For long-running work, arrange eligibility before measurement or extend the
+run through the real cadence. Label accelerated timers separately. A quiet
+worker with no eligible work tells us nothing about starvation.
+
+## Evidence for capacity decisions
+
+Collect time series alongside phase summaries. Record clock offsets and
+uncertainty across hosts, process restarts, missing samples and fault events.
+Use bounded metric labels and merge histogram counts before computing
+percentiles. Keep per-run results and sample counts, including sparse tails.
+
+| Source | Required observations |
+| --- | --- |
+| Clients | Scheduled, dispatched, missed, completed and successful actions and bytes, attempts, p50/p95/p99/p99.9 by operation and size, first byte and full body, timeouts, EOF, HTTP 500, SlowDown and OperationAborted |
+| Frontend and storage | HTTP and RPC admission waits and denials by class, active sessions, bytes in flight, per-PG pressure and completion rates |
+| Workers | Eligible arrivals, useful completions, queue and outstanding depth, oldest eligible age, denial duration, last progress, step time and bytes processed |
+| Hosts and Raft | CPU, memory, disk throughput and latency, IO queue depth, free space, network, commit and apply latency, replication lag and checkpoint duration |
+
+Save machine-readable configuration, dataset manifest, build revisions,
+topology, hardware, raw samples, histograms and a human-readable comparison.
+Record unavailable signals explicitly. A missing gauge cannot establish zero
+backlog. For each class compare arrivals and completions in consistent units,
+check backlog and age trends, and distinguish delayed eligibility from ready
+work. Track scan cursor progress even when there is no queue.
+
+Predeclare tolerances, observation windows and repeat count. Report spread
+across matched trials. A sustainable point meets the latency and error budgets,
+delivers the requested load within tolerance, shows no persistent growth in
+eligible debt and drains induced backlog within budget. A finite repair must
+show progress and meet its completion target. Treat insufficient observations,
+client saturation and missing critical metrics as inconclusive. Surface any
+correctness failure independently of performance.
+
+## Delivery and acceptance
+
+| Slice | Acceptance test |
+| --- | --- |
+| 1. Single client | Prepare a seeded dataset, run mixed, read-heavy and write-heavy profiles at fixed concurrency, verify sampled reads and export histograms. Test seed replay, accounting, interruption and cleanup isolation. |
+| 2. Scheduling | With a controlled clock and a delayed endpoint, prove arrivals stay independent of completions, pending work stays bounded and missed arrivals remain visible. Add workflows and phased schedules. |
+| 3. Collection | Join client, worker and host timelines. Test histogram merging, restarts and missing samples. Reproduce the reclaim experiment locally. |
+| 4. Interference | Verify each background scenario creates the intended eligible work and records its progress and drain outcome. |
+| 5. Multihost | Partition a fixed aggregate rate across remote generators. Check for duplicate keys, clock skew and lost clients. Run separate frontends and storage nodes on independent disks or IO scheduling domains over real transport. |
+| 6. Regression evidence | Compare matched release builds across repeated trials and sustained soaks. Publish per-profile sustainable ranges, bottlenecks and recovery results with replay instructions. |
+
+Small local runs validate the harness. Use dedicated multihost runs for
+capacity decisions and longer soaks to detect drift. Hand the backpressure
+plan a reproducible baseline for each proposed policy change, including the
+failing case, unaffected control classes and evidence of generator headroom.
