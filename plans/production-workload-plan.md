@@ -1,8 +1,17 @@
 # Production workload and performance testing plan
 
-> **Next** as of 2026-12-27. Start with a single remote S3 client and a
-> reproducible dataset. Build alongside [worker instrumentation](background-worker-throttling-plan.md).
+> **Active** as of 2026-12-27. The [fixed-concurrency client](../guides/s3-workload.md)
+> implements slice 1. Next add independent arrival scheduling alongside
+> [worker instrumentation](background-worker-throttling-plan.md).
 > See the [roadmap](README.md#active-plan-inventory).
+
+Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
+prefix, and disjoint per-worker slots. The three initial profiles use seeded
+uniform selection and bounded overwrites. Later slices add locality, append
+workflows, distributed clients and open-loop scheduling. The first TLS smoke
+on grey2 used separate client and server processes, 32 objects of 8192 bytes,
+four workers and 200 operations per profile. It verified the command workflow
+only. The multihost capacity gate remains open.
 
 ## Decision this work supports
 

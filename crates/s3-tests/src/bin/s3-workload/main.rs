@@ -1,0 +1,126 @@
+// Copyright The Argmin Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+mod dataset;
+mod run;
+mod stats;
+
+use std::{env, fs, path::Path, time::Duration};
+
+use aws_sdk_s3::{
+    config::retry::RetryConfig,
+    error::{ProvideErrorMetadata, SdkError},
+    Client,
+};
+use dataset::{Dataset, Manifest};
+use serde::de::DeserializeOwned;
+
+type Result<T> = std::result::Result<T, String>;
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn failure<E: ProvideErrorMetadata>(err: SdkError<E>) -> String {
+    if let Some(code) = err.as_service_error().and_then(|e| e.code()) {
+        return code.to_owned();
+    }
+    match err {
+        SdkError::TimeoutError(_) => "Timeout",
+        SdkError::DispatchFailure(_) => "Transport",
+        SdkError::ConstructionFailure(_) => "Construction",
+        _ => "Response",
+    }
+    .into()
+}
+
+fn client(dataset: &Dataset, access: &str, secret: &str, ca: Option<&[u8]>) -> Client {
+    let base =
+        s3_tests::build_client_with_ca(&dataset.endpoint, access, secret, &dataset.region, ca);
+    Client::from_conf(
+        base.config()
+            .to_builder()
+            .retry_config(RetryConfig::disabled())
+            .build(),
+    )
+}
+
+fn read<T: DeserializeOwned>(path: &str) -> Result<T> {
+    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+const USAGE: &str = "s3-workload prepare DATASET.json MANIFEST.json
+s3-workload run MANIFEST.json RUN.json
+s3-workload reset MANIFEST.json
+s3-workload cleanup MANIFEST.json
+Set ARGMIN_WORKLOAD_ACCESS_KEY, ARGMIN_WORKLOAD_SECRET_KEY and optionally ARGMIN_WORKLOAD_CA.
+See guides/s3-workload.md. Use only a dedicated unversioned test bucket.";
+
+async fn execute(args: &[String]) -> Result<()> {
+    let (manifest, path) = match args {
+        [cmd, config, path] if cmd == "prepare" => (Manifest::new(read(config)?)?, path),
+        [cmd, path, _] if cmd == "run" => (read(path)?, path),
+        [cmd, path] if cmd == "cleanup" || cmd == "reset" => (read(path)?, path),
+        _ => return Err(USAGE.into()),
+    };
+    manifest.validate()?;
+    let credential = |name| {
+        env::var(name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    let ca = env::var_os("ARGMIN_WORKLOAD_CA")
+        .map(fs::read)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let client = client(
+        &manifest.dataset,
+        &credential("ARGMIN_WORKLOAD_ACCESS_KEY")?,
+        &credential("ARGMIN_WORKLOAD_SECRET_KEY")?,
+        ca.as_deref(),
+    );
+    manifest.check_bucket(&client).await?;
+    if args[0] == "prepare" {
+        manifest.save(Path::new(path))?;
+        manifest.claim(&client).await?;
+    }
+    manifest.check_owner(&client).await?;
+    match args[0].as_str() {
+        "prepare" | "reset" => manifest.populate(&client).await,
+        "cleanup" => manifest.cleanup(&client).await,
+        "run" => {
+            let config: run::Config = read(&args[2])?;
+            config.validate(&manifest)?;
+            manifest.check_ready(&client).await?;
+            let report = run::measure(&client, &manifest, &config).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&report).map_err(|e| e.to_string())?
+            );
+            if !report.success() {
+                return Err(
+                    "incomplete or failed run, inspect report and reset before reuse".into(),
+                );
+            }
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return std::process::ExitCode::SUCCESS;
+    }
+    match s3_tests::RT.block_on(execute(&args)) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("s3-workload: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

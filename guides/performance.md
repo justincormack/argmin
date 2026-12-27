@@ -3,6 +3,9 @@
 
 # Performance Guide
 
+For end-to-end S3 traffic see the [fixed-concurrency workload guide](s3-workload.md).
+The [feedback guide](feedback-loops.md) covers admission and background scheduling.
+
 While some performance work has taken place, this has not been a high priority.
 Much of the performance however is due to necessary work, such as writing disks,
 fsync, and the erasure coding, encryption and checksum paths documented below.
