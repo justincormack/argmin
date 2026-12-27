@@ -133,6 +133,9 @@ in the [performance guide](guides/performance.md). The guide covers comparable
 benchmark environments, AWS-LC and OpenSSL builds, backend-selection checks, and
 architecture-specific notes for amd64, arm64, and riscv64.
 
+The [workload feedback and backpressure guide](guides/feedback-loops.md) maps
+request admission, queue limits and background scheduling to their load signals.
+
 ## Testing
 
 ```bash
