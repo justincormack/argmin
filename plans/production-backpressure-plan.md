@@ -1,6 +1,6 @@
 # Production Backpressure Plan
 
-> **Blocked** as of 2026-12-27 pending the [multihost release gate](multihost-followup-plan.md),
+> **Blocked** as of 2026-12-28 pending the [multihost release gate](multihost-followup-plan.md),
 > [bounded worker steps and metrics](background-worker-throttling-plan.md)
 > and [representative workload evidence](production-workload-plan.md).
 > See the [roadmap](README.md#active-plan-inventory).
@@ -53,6 +53,18 @@ independently of the capacity study.
    resource limit, expected effect, protected classes and rollback criteria
    before changing policy. Compare one change at a time with the same
    dataset, topology, arrival schedule and retry policy.
+
+## Workload evidence from 2026-12-28
+
+The [matched release trials](production-workload-plan.md#slice-6-release-comparison)
+give a reproducible write-heavy pressure case at 60 actions/s. Use the same
+20/s write-heavy schedule and 60/s read-heavy schedule as controls. All
+three use 8 KiB objects, 12 workers, three frontends and independent
+host-local devices. The generator shares each host with services. Busy
+workers, PG contention and elevated device use coexist. Isolate these costs
+before selecting an admission policy. Measure recovery through the durable
+safety scan, including the starting debt. Resolve the three baseline direct
+PUT HTTP 500s separately from rate tuning. The production gate remains open.
 
 ## Work Items
 

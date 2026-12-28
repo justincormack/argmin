@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+# Copyright The Argmin Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""Run repeated load steps and soaks on a prepared multihost plan, or compare saved runs."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+from _workload_regression import compare, read, remaining, series, trial_result, trials
+
+
+def save(path, value):
+    with path.open("x") as out:
+        print(json.dumps(value, indent=2), file=out)
+
+
+def run(args):
+    recipe = read(args.recipe)
+    planned = list(trials(recipe))
+    experiment = dict(recipe=recipe, revision=args.revision)
+    if args.resume:
+        if read(args.output / "experiment.json") != experiment:
+            raise ValueError("changed recipe or server revision")
+        planned = remaining(args.output, recipe, read(args.plan))
+    else:
+        args.output.mkdir(mode=0o700)
+        save(args.output / "experiment.json", experiment)
+    driver = [Path(__file__).with_name("multihost-workload"), "--record", args.record,
+              "--client", args.client]
+    for name, schedule in planned:
+        print(name, flush=True)
+        config = args.output / (name + ".json")
+        save(config, schedule)
+        subprocess.run([*driver, "reset", args.plan], check=True)
+        path = args.output / name
+        result = subprocess.run([*driver, "run", args.plan, config, path, "--observe"])
+        summary = read(path / "summary.json")
+        trial_result(path, recipe, schedule)
+        # Saturation is an observation. Collection failures invalidate the series.
+        errors = {error for phase in summary.get("phases", []) for error in phase["errors"]}
+        if errors - {"SlowDown"}:
+            raise ValueError(f"{name} unexpected S3 failures {sorted(errors)}")
+        if summary["issues"] == ["missed or failed foreground actions"] and result.returncode == 1:
+            continue
+        result.check_returncode()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    collect = commands.add_parser("run")
+    for arg in ("record", "client", "plan", "recipe", "output"):
+        collect.add_argument("--" + arg, type=Path, required=True)
+    collect.add_argument("--revision", required=True)
+    collect.add_argument("--resume", action="store_true",
+                         help="after reviewing an unexpected error, run only unstarted trials")
+    report = commands.add_parser("compare")
+    report.add_argument("baseline", type=Path)
+    report.add_argument("candidate", type=Path)
+    report.add_argument("output", type=Path)
+    args = parser.parse_args()
+    if args.command == "run":
+        run(args)
+        return
+    result = compare(series(args.baseline), series(args.candidate))
+    save(args.output, result)
+    for label in ("baseline", "candidate"):
+        print(label, "verified GETs", result[label]["verified_gets"], "errors", result[label]["errors"])
+    for profile in result["comparisons"]:
+        for label in ("baseline", "candidate"):
+            data = profile[label]
+            print(profile["profile"], label, "soak at", data["soak_rate"], data["soak_confirmed"],
+                  "passing steps", data["passing_steps"], "recovery and drain", data["recovered_and_drained"])
+    if any(set(result[k]["errors"]) - {"SlowDown"} for k in ("baseline", "candidate")):
+        raise SystemExit("unexpected S3 errors in saved comparison")
+
+
+if __name__ == "__main__":
+    main()

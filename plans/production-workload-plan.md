@@ -4,7 +4,8 @@
 > includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
 > [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
 > [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
-> Next compare release builds in repeated trials and continue [worker instrumentation](background-worker-throttling-plan.md).
+> [Release trials](#slice-6-release-comparison) found repeatable write pressure and three baseline PUT 500s.
+> Investigate direct PUT recovery and continue [worker instrumentation](background-worker-throttling-plan.md).
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -132,6 +133,132 @@ a 5.864 ms bound.
 These checks validate the harness only. For slice 6 isolate generator costs,
 capture worker and device timelines, repeat steady controls and interference
 on release builds and measure recovery across the fault transition.
+
+## Slice 6 release comparison
+
+On 2026-12-28 we ran release servers from `7d93f43c` (current) then
+`0ba7374c` (baseline) with Rust 1.99.1 on x86-64 Linux. The server changes
+between these revisions add shard scavenger counters. The same release
+client from `7d93f43c` ran on each host. We used fresh deployments on
+grey1–3 with the slice 5 topology and dataset, matching keys, 12 total
+workers, no SDK retries and full GET verification. Follow the
+[release replay](../guides/s3-workload.md#comparing-release-builds) with
+the baseline directory first in the comparison.
+
+**Both builds sustained 20 actions/s for two minutes in all three profiles**
+under this fixture's budgets. Every 20/s soak completed 2,400 actions without
+misses or errors. Each host ended with two consecutive empty reclaim scans
+within the 12-second idle window. The table shows scheduled-to-completion
+p99 histogram upper bounds rounded to milliseconds. The short steps lasted
+ten seconds and each had to pass twice. Rates are aggregate actions/s.
+
+| Profile | Baseline 20/s p99 | Current 20/s p99 | Short steps passing on both | First higher pressure tested |
+| --- | ---: | ---: | --- | --- |
+| Read-heavy | 74 ms | 66 ms | 20, 60, 120 | At 360/s the baseline missed 7 and 14 of 1,800. Current missed 23 and 37. |
+| Mixed | 74 ms | 74 ms | 20, 60, 120 | At 360/s the baseline missed 718–817 and current missed 488–524 of 1,800. |
+| Write-heavy | 115 ms | 66 ms | 20 | At 60/s the baseline missed 25–110 and current missed 18–51 of 600. |
+
+The read-heavy stress results straddle the 1% missed-arrival budget.
+Two five-second bursts per build give insufficient evidence to attribute the
+difference to the revision. Across the main series the baseline recorded
+13,717 verified GETs, five SlowDown and three InternalError responses.
+Current recorded 13,979 verified GETs and four SlowDown responses.
+Every recorded miss was a busy worker. A failed mutation retires its worker
+for the rest of that run, reducing available concurrency.
+
+### Sustained checks at the higher rate
+
+We repeated the two-minute soaks at 120/s on fresh deployments for the
+profiles that passed both short steps. Each had 14,400 scheduled actions.
+The baseline ran first in this additional pair.
+
+| Profile and build | Missed | SlowDown | p99 | Reclaim drain | Within budgets |
+| --- | ---: | ---: | ---: | --- | --- |
+| Read-heavy baseline | 12 | 0 | 61 ms | Clear | Yes |
+| Read-heavy current | 46 | 3 GET | 61 ms | Clear | No |
+| Mixed baseline | 104 | 1 GET | 90 ms | 6, 3 and 7 rows left | No |
+| Mixed current | 264 | 2 PUT | 98 ms | Clear | No |
+
+All five current SlowDown responses had the trace cause
+`store_metadata_command_contention`. The three grey2 GET failures clustered
+within 75 ms and each lasted about 502 ms. The mixed workload completed the
+first 30 seconds without misses, then missed 105, 52 and 107 arrivals in
+successive 30-second windows. Both profiles met the latency budget despite the errors.
+Storage trace coverage was incomplete for four baseline grey3 and one
+current grey2 phase windows. The request traces and replica scans are separate.
+
+For current, the highest sustained point verified here is 20/s in each
+profile. We saw failures at 120/s for read-heavy and mixed, and already
+at the short 60/s step for write-heavy. The intermediate 60/s read-heavy
+and mixed points have only ten-second evidence. These observations leave
+the boundaries open. The baseline passed the 120/s read-heavy soak once.
+Repeat across independent deployments before attributing any difference to a
+build. These runs do not establish production capacity or generator headroom.
+
+### Pressure and recovery
+
+Write-heavy traffic is the first case to investigate. On current, from
+20 to 60 actions/s, the two trials went from 50–54 to 612–635 recorded PG
+metadata session waits across storage nodes. Frontend PG-capacity deferral
+events rose from zero to 21–33. The busiest device's peak one-second busy
+time rose from 41–45% to about 87%, reaching about 97% at 120/s. At 60/s
+dispatch delay p99 stayed below 0.4 ms while action p99 reached 524–590 ms.
+These signals show concurrent device pressure and metadata serialization.
+They cannot apportion the delay. Trace event counts include background
+work and repeated attempts. Thirteen baseline grey2 storage windows lacked
+full trace coverage. Missing counts remain null.
+
+At 20/s after stress, latency could recover before debt cleared. For example,
+the first current write-heavy repeat completed 198 of 200 recovery actions
+with 82 ms p99. The final idle scans still counted 58, 37 and 55 reclaim
+rows on the three hosts. Across the stepped trials, three of six baseline
+and five of six current trials missed the 12-second drain deadline. Neither
+build passed both recovery and drain on both repeats of any profile.
+Some trials started with debt from reset or prior load. The largest initial
+warmup sample was 59 rows on one host. These results describe an ordered
+series. The scans do not distinguish eligibility, age or logical duplicates
+across replicas.
+
+In a separate current write-heavy run, doubling concurrency to 24 still
+left 20 of 600 arrivals unserved at 60/s, one SlowDown and 786 ms p99.
+At 120/s, 645 of 1,200 missed. All hosts confirmed zero by 3.05 seconds
+into a 75-second idle observation. This single follow-up cannot explain the
+different drain times. Grey3's storage trace did not span the final
+two active follow-up windows. The [safety scan](../crates/storage/src/maintenance/reclaim.rs)
+can wait 60 seconds after a clean pass. Record scan position and per-root
+age to test whether the scan phase accounts for the variation.
+
+### Direct PUT failures requiring investigation
+
+Three PUTs returned HTTP 500 InternalError on the baseline. The harness
+stopped after each affected trial. We inspected the request traces and
+resumed with the next unstarted trial. All failures remain in the comparison.
+These pauses gave background work additional time, so compare initial
+reclaim counts before drawing conclusions about build differences.
+
+| Write trial and offered rate | Frontend | PG, epoch, log index | Duration | Trace ID |
+| --- | --- | --- | ---: | --- |
+| First, 60/s | grey2 | 9, 11, 636 | 10.028 s | `62a3b7d1720e52474023a4920f71b461` |
+| First, 120/s | grey1 | 2, 11, 408 | 681 ms | `4836ad4b87a2d17b5d413ed595425920` |
+| Second, 120/s | grey3 | 11, 11, 1607 | 10.057 s | `fe344358a23bb7169c0d07154a38b3eb` |
+
+The two longer requests each recorded ten timed-out recovery admissions
+and exhausted the ten-second authorized recovery handoff budget. Both
+mapped to `store_metadata_consistency_failure`. The shorter request recorded
+`published_pending_recovery`, then
+`metadata_command_awaiting_authorized_recovery`.
+Another frontend logged an applied direct PUT at each matching PG, epoch and
+index. These records lack a full command identity. An overwrite uses the same
+bytes as its predecessor, so even a matching GET cannot resolve which request
+published the generation.
+
+Investigate the [direct PUT recovery path](../crates/storage/src/cluster/payload_operations.rs)
+with competing frontends and an unrelated pending drain. Correlate the
+exact envelope and successor lineage, the authorized recovery owner,
+terminal evidence and the request's final generation. Include a lost
+notification and a timeout after another frontend has applied the command.
+The production recovery code is unchanged between these revisions.
+Do not relabel these 500s as rate limiting or infer a fix from a clean run.
 
 ## Reclaim diagnostic replay
 

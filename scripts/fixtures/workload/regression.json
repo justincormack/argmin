@@ -1,0 +1,18 @@
+{
+  "profiles": ["read-heavy", "mixed", "write-heavy"],
+  "repeats": 2,
+  "concurrency": 12,
+  "verify_every": 1,
+  "warmup_seconds": 5,
+  "step_seconds": 10,
+  "rates": [20, 60, 120],
+  "stress_rate": 360,
+  "stress_seconds": 5,
+  "recovery_seconds": 10,
+  "soak_seconds": 120,
+  "drain_seconds": 12,
+  "p99_us": 200000,
+  "max_missed_percent": 1,
+  "min_samples": 100,
+  "max_root_growth_per_host": 2
+}

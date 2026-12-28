@@ -17,7 +17,7 @@ import tomllib
 sys.dont_write_bytecode = True
 
 from _workload_distributed import (aggregate, assign, check_clocks, clock_sample,
-                                   partition, validate_plan, validate_report)
+                                   host_samples, partition, sample_digest, validate_plan, validate_report)
 
 
 def save(path, value):
@@ -115,6 +115,13 @@ async def execute(args, state):
         if not 1 <= n <= len(hosts):
             raise ValueError("expected one client per selected cluster host")
         plan = dict(cluster_id=meta["cluster_id"], dataset=data, members=assign(data, meta["endpoints"][:n]))
+        if args.match_plan:
+            other = json.loads(args.match_plan.read_text())
+            if other["cluster_id"] == plan["cluster_id"] or other["dataset"] != data:
+                raise ValueError("match requires a different cluster and identical dataset")
+            for member, old in zip(plan["members"], other["members"], strict=True):
+                member["namespace"] = old["namespace"]
+            validate_plan(plan, meta["cluster_id"], meta["endpoints"])
         save(args.plan, plan)
     else:
         plan = json.loads(args.plan.read_text())
@@ -130,6 +137,32 @@ async def execute(args, state):
         state["hosts"] = await parallel([c.open(args.client, init) for c in agents], 120)
         if len({h["machine"] for h in state["hosts"]}) != len(agents):
             raise ValueError("multiple generators on the same machine")
+        if args.op == "traces":
+            windows = []
+            for path in args.results.glob("*/summary.json"):
+                trial = json.loads(path.read_text())
+                if trial["plan"] != plan or trial["cluster_sha256"] != meta["cluster_sha256"]:
+                    raise ValueError("trace deployment mismatch")
+                start = trial["start_unix_us"]
+                margin = trial["tolerance_us"]
+                for phase in trial["schedule"]["phases"]:
+                    end = start + phase["duration_ms"] * 1000
+                    if phase["arrivals"]:
+                        windows.append(dict(trial=path.parent.name, phase=phase["name"],
+                                            begin=start + margin, end=end - margin))
+                    start = end
+            windows.sort(key=lambda w: w["begin"])
+            if not windows or any(a["end"] > b["begin"] for a, b in zip(windows, windows[1:])):
+                raise ValueError("missing or overlapping trace windows")
+            traces = await parallel([c.call("traces", number=i+1, windows=windows)
+                                     for i, c in enumerate(agents)], 180)
+            save(args.results / "traces.json", dict(windows=windows, hosts=traces))
+            for i, host in enumerate(traces):
+                for role, rows in host.items():
+                    if None in rows:
+                        print(f"host {i} {role} trace unavailable in {rows.count(None)} windows")
+            state["client_exits"] = [0] * len(agents)
+            return
         if args.op != "run":
             command = "claim" if args.op == "prepare" else args.op
             replies = await parallel([c.call(command, member=m, timeout=3600)
@@ -145,7 +178,11 @@ async def execute(args, state):
             return await parallel([c.call("roles", number=i+1) for i, c in enumerate(agents)], 15)
 
         state["roles_before"] = await snapshot()
-        state["before"] = await parallel([c.clock() for c in clients], 10)
+        if args.observe:
+            await parallel([c.call("observe", number=i+1, pg_count=meta["storage"]["pg_count"])
+                            for i, c in enumerate(agents)], 10)
+        clocks = agents if args.observe else clients
+        state["before"] = await parallel([c.clock() for c in clocks], 10)
         check_clocks(state["before"], tolerance)
         mono = time.monotonic_ns()
         wall = time.time_ns() // 1000
@@ -166,7 +203,18 @@ async def execute(args, state):
             return result["status"]
 
         state["client_exits"] = await parallel([measure(i, c) for i, c in enumerate(clients)], timeout+15)
-        state["after"] = await parallel([c.clock() for c in clients], 10)
+        if args.observe:
+            observations = await parallel([c.call("finish", start_unix_us=start) for c in agents], 15)
+            state["sample_sha256"] = {}
+            for i, evidence in enumerate(observations):
+                save(args.output / f"host-{i}.json", evidence)
+                try:
+                    rows = host_samples(evidence, state, i)
+                except ValueError as exc:
+                    state["issues"].append(str(exc))
+                    continue
+                state["sample_sha256"][evidence["machine"]] = sample_digest(rows)
+        state["after"] = await parallel([c.clock() for c in clocks], 10)
         state["clock_spread_us"] = check_clocks(state["before"] + state["after"], tolerance)
         if abs(time.time_ns()//1000 - wall - (time.monotonic_ns()-mono)//1000) > tolerance:
             raise ValueError("coordinator clock stepped during measurement")
@@ -186,15 +234,20 @@ def main():
     parser.add_argument("--record", type=Path, required=True, help="private cluster lifecycle .record")
     parser.add_argument("--client", type=Path, default=Path("target/debug/s3-workload"))
     commands = parser.add_subparsers(dest="op", required=True)
-    for op in ("prepare", "reset", "run", "cleanup"):
+    for op in ("prepare", "reset", "run", "cleanup", "traces"):
         sub = commands.add_parser(op)
         sub.add_argument("plan", type=Path)
+        if op == "traces":
+            sub.add_argument("results", type=Path)
         if op == "prepare":
             sub.add_argument("dataset", type=Path)
             sub.add_argument("--clients", type=int)
+            sub.add_argument("--match-plan", type=Path, help="reuse keys on a fresh cluster")
         if op == "run":
             sub.add_argument("schedule", type=Path)
             sub.add_argument("output", type=Path)
+            sub.add_argument("--observe", action="store_true",
+                             help="sample dedicated storage databases and host counters every second")
             sub.add_argument("--skew-ms", type=int, default=10)
             sub.add_argument("--lead-seconds", type=int, default=5)
     args = parser.parse_args()

@@ -3,6 +3,8 @@
 """Planning and offline checks for a distributed S3 workload."""
 
 from collections import Counter
+import hashlib
+import json
 import re
 import secrets
 
@@ -85,6 +87,23 @@ def check_clocks(probes, tolerance):
     if hi - lo > tolerance:
         raise ValueError(f"clock spread including uncertainty {hi-lo} us exceeds {tolerance} us")
     return hi - lo
+
+
+def host_samples(evidence, summary, index):
+    """Check the remote observer's identity before attributing any replica counts."""
+    machine = summary["hosts"][index]["machine"]
+    if (not isinstance(evidence, dict) or evidence.get("machine") != machine
+            or evidence.get("cluster_sha256") != summary["cluster_sha256"]
+            or evidence.get("start_unix_us") != summary["start_unix_us"]):
+        raise ValueError(f"wrong or missing observer identity for host {index}")
+    rows = evidence.get("samples")
+    if not isinstance(rows, list) or not rows or any("error" in row for row in rows):
+        raise ValueError(f"incomplete host samples on host {index}")
+    return rows
+
+
+def sample_digest(rows):
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
 
 
 def validate_report(report, member, config, tolerance):

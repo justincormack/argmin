@@ -597,3 +597,163 @@ scripts/uat-multihost-raft --lifecycle-root "$work/registry" --shutdown-cluster 
 
 Clean up every plan before deleting the bucket. Always shut down the cluster,
 including after a failed experiment.
+
+## Comparing release builds
+
+Use `scripts/workload-regression` with two fresh, dedicated
+[multihost deployments](#multihost-schedules). Keep the host order, addresses,
+mounts, PG count, EC shape, bucket, worker budget and client binary fixed.
+Build each server from a clean checkout using the same toolchain and
+`cargo build --locked --release -p argmin-s3 --bin argmin-s3`. Build the
+release workload client **once**. Keep the server and client binaries and
+their Git revisions with the evidence. The revision supplied to the runner
+is an operator label. The deployment and workload tools record binary hashes.
+
+The [default recipe](../scripts/fixtures/workload/regression.json) takes about
+16 minutes per deployment. Choose thresholds and durations before looking at
+results. Each round rotates the first profile. A trial resets the same keys,
+warms up for five seconds, offers 20, 60 and 120 actions/s for ten seconds
+each, then 360/s for five seconds and 20/s for ten seconds. It ends with
+12 seconds of zero arrivals. After two rounds, each profile gets a separate
+120-second soak at 20/s with the same warmup and drain. The generator checks
+every GET. Resets rewrite objects and can create reclaim work. These trials
+model repeated load on a warm cluster. Check the first sample of every phase
+for residual debt before interpreting a change as an effect of this phase.
+
+Run the next block from the repository root with the first deployment active
+and the bucket created. Use the `record`, `workload`, `fixtures` and
+`bucket_request` variables and function from the multihost example. Keep
+`evidence` outside the lifecycle root. Set `revision` to the deployed server's
+full Git commit ID and `client` to the same executable used in `workload`.
+
+```bash
+evidence=$(mktemp -d)
+client=$PWD/target/release/s3-workload
+side=first
+mkdir "$evidence/$side"
+"${workload[@]}" prepare "$evidence/$side/plan.json" "$fixtures/multihost-dataset.json"
+```
+
+For **both** deployments, run the series and collect the trace counters
+before cleanup. Keep SSH access available for the duration.
+
+```bash
+plan=$evidence/$side/plan.json
+results=$evidence/$side/results
+scripts/workload-regression run --revision "$revision" --record "$record" \
+  --client "$client" --plan "$plan" --recipe "$fixtures/regression.json" --output "$results"
+"${workload[@]}" traces "$plan" "$results"
+```
+
+Inspect the results even when the series exits successfully. The underlying
+coordinator returns nonzero on missed or failed actions. The series continues
+through observed saturation and S3 SlowDown responses. It stops on collection
+errors or unexpected request errors. Keep partial directories for diagnosis.
+After reviewing a completed trial with unexpected request errors, use the
+same run command with `--resume` to start only the remaining trials. Record
+the pause when interpreting starting debt. The runner validates existing
+reports and refuses incomplete or out-of-order directories. The comparison
+retains the errors and exits nonzero after writing the report. Use a fresh
+output directory for a rerun. Delete the dataset and bucket and shut down
+the first deployment as above. Start the second with a different
+server binary. Refresh `record`, `id`, `workload` and `revision`, and create
+the bucket. Keep the original `evidence` directory.
+
+```bash
+side=second
+mkdir "$evidence/$side"
+"${workload[@]}" prepare "$evidence/$side/plan.json" "$fixtures/multihost-dataset.json" \
+  --match-plan "$evidence/first/plan.json"
+```
+
+This reuses the exact namespaces on a different cluster. Each prefix still
+requires a successful conditional owner claim. Repeat the series and trace
+collection block and clean up the second deployment. Run the comparison
+offline, placing the baseline directory first, regardless of execution order.
+
+```bash
+scripts/workload-regression compare "$evidence/first/results" "$evidence/second/results" \
+  "$evidence/comparison.json"
+```
+
+### Interpreting release trials
+
+The comparison replays the schedule and checks the trial order, cluster,
+hardware description, client and server identities, plans, clock bounds,
+raw client reports and aggregate counts. Distinct deployments can have
+different cluster IDs and server hashes. Keep the role layout and runtime
+configuration identical. The comparison cannot detect every environmental
+difference such as unrelated disk traffic or a change to a systemd quota.
+
+- A short step passes with at least 100 completed actions, scheduled-to-finish
+  p99 at most 200 ms, no failed actions, at most 1% missed arrivals and
+  median reclaim growth at most two roots per host. Growth compares the
+  last and first five complete samples, or equal shorter halves. This is a
+  screening threshold. It does not measure age or prove eligibility.
+- `passing_steps` stops at the first rate that fails any repeat. Inspect
+  `steps` for the full range of per-trial observations, including isolated
+  higher passes. `soak_confirmed` additionally requires the low-rate soak,
+  its warmup and final drain to pass. Thirty-second windows show drift by
+  response completion time, with misses charged to their due bins.
+- `recovered_and_drained` requires both the recovery step and drain in every
+  stepped trial. The last two complete scans on every host must have zero
+  rows after the last completion bin and before the deadline. `clear_by_us`
+  bounds the second clear observation in the final run of zeros, measured
+  from the start of idle time. A missing confirmation leaves the drain open.
+- `--observe` samples CPU ticks, block device counters, free space, network
+  bytes and all durable object reclaim rows once per second. It opens every
+  PG database read-only and releases each SQLite snapshot after one count.
+  Use only a static, dedicated deployment with all PGs on each host.
+  Each `host-N.json` records the observer's hashed machine ID, deployment
+  hash, trial start and samples. The reader checks the expected host and
+  trial and verifies the sample digest stored per machine in `summary.json`.
+  Keep these files together. Older bare arrays lack this evidence and are
+  rejected. Counts can overlap across replicas.
+  Never sum them to estimate logical work. A one-second sample can miss
+  short peaks. Device busy time refers to the filesystem's block device.
+- `traces.json` contains selected event counts from each role's local trace,
+  excluding the configured clock tolerance at both phase boundaries.
+  Session waits record successful acquisition after waiting. Blocked-wait
+  messages may repeat for one waiter. Trace events can include background
+  requests. An RPC contention event need not cause a client-visible failure.
+  If a role's first or last timestamp does not cover a window, its counts
+  are null. A missing trace file fails trace collection.
+
+These budgets belong to the fixture. A short pass at a higher rate gives
+no sustained guarantee there. Treat an unverified payload, incomplete
+sample coverage, resource saturation at the generator or unmeasured critical
+worker debt as a reason to withhold a production capacity claim.
+
+### Confirming a higher step
+
+Use a separate experiment directory and fresh deployments. Prepare each one
+with `--match-plan` pointing at the original plan. This example selects the
+two profiles that passed the 120/s step in the December trials.
+
+```bash
+jq '.profiles = ["read-heavy","mixed"] | .soak_only_rate = 120' \
+  "$fixtures/regression.json" > "$evidence/upper.json"
+```
+
+Use the same run and compare commands with `--recipe "$evidence/upper.json"`
+on each run. This mode skips stepped trials, retains the low-rate warmup,
+holds the requested step for the full soak and checks the same drain budget.
+A null recovery result means no overload-to-recovery transition was tested.
+
+To investigate generator concurrency independently, the December follow-up
+used this command on the current deployment after the main series and before
+cleanup. The longer idle period affects only drain observation.
+
+```bash
+mkdir "$evidence/followup"
+jq '.concurrency = 24 | .phases[-1].duration_ms = 75000 | .max_seconds += 63' \
+  "$results/write-heavy-step-1.json" > "$evidence/followup/extended.json"
+"${workload[@]}" reset "$plan"
+"${workload[@]}" run "$plan" "$evidence/followup/extended.json" \
+  "$evidence/followup/extended" --observe
+"${workload[@]}" traces "$plan" "$evidence/followup"
+```
+
+Expect a nonzero workload exit under saturation. Keep the new raw reports
+separate from the matched series. Changing the worker count also changes
+how keys are split among workers.
