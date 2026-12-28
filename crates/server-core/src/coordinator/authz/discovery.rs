@@ -63,6 +63,7 @@ impl ReadBucketFailure {
             }
             SlowDown
             | MetadataCommandContention
+            | ConflictingPendingTagging
             | BucketNotEmpty
             | NoSuchUpload { .. }
             | InvalidVersioningTransition { .. }

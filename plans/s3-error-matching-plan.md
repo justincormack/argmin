@@ -379,8 +379,13 @@ regressions, including competing failures and cleanup where applicable.
      publication knowledge and the original failure through retry-budget
      exhaustion, including a transferred-recovery wait that exhausts its
      budget while the command remains pending. Storage-boundary regressions
-     cover both handoffs. Operation-specific proof for the remaining
-     OperationAborted versus SlowDown decisions is still part of slice 3.
+     cover both handoffs. Storage now produces a distinct, publication-excluded
+     conflict only when a pending mutation for the same target differs solely
+     in its tagging post-image. Tagging maps that evidence to OperationAborted;
+     retry-budget pressure maps to SlowDown, and unclassified contention stays
+     opaque. Producer and coordinator regressions cover these distinctions.
+     Independent wire and AWS precedence regressions are still needed before
+     closing the tagging migration.
    - [ ] Migrate other operation families to request-owned bucket snapshots.
      Their actual-response CORS worker still reopens the bucket after dispatch.
 6. [ ] Remove `Contract::permits` and generic `source_identities!` selection

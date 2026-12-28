@@ -218,8 +218,8 @@ use SlowDown or conditional-specific conflict, not OperationAborted.
 
 | Current path | What currently selects OperationAborted | Timeout versus other inputs |
 | --- | --- | --- |
-| PutBucketTagging | `put_bucket_tags_on_admitted_route` selects `MetadataContentionResponse::OperationAborted` for subresource mutation failures | Broad metadata-contention class; includes command conflicts and can include budget/lock exhaustion. Not a proven immediate-only resource conflict. |
-| PutObjectTagging | `put_object_tags_on_admitted_route` overrides `ObjectMetadataMutationFailureKind::MetadataCommandContention` to OperationAborted | Same conflation; the operation name does not distinguish congestion from resource conflict. |
+| PutBucketTagging | `map_bucket_tagging_mutation_failure` accepts storage-owned `ConflictingPendingTagging` evidence when a different pending tag mutation targets the same bucket execution generation | The conflict excludes this request's publication. Retry-budget pressure selects SlowDown; command-log contention without target proof stays opaque. |
+| PutObjectTagging | `map_object_tagging_mutation_failure` accepts storage-owned `ConflictingPendingTagging` evidence when the pending command and checked request differ only in their tag post-image | The conflict excludes this request's publication. Retry-budget pressure selects SlowDown; unclassified contention stays opaque. |
 | Bucket deletion/write drain | `BucketWriteDrainFailure::from` maps store metadata contention and `MetadataError::is_command_contention()` to its OperationAborted kind; coordinator preserves it | Can originate from non-timeout reservation/stale-command rejection as well as exhausted contention budgets. |
 | CompleteMultipartUpload | Commit stale-snapshot/metadata-contention failures trigger bounded reauthorization; terminal reauthorization returns OperationAborted if the upload is still in progress, or if reauthorization itself returns SlowDown | The final in-progress check can succeed without timing out, but is reached after the stale-snapshot retry budget is exhausted. Not evidence of an immediate non-timeout 409 policy. |
 | Multipart completion fallback mapper | `map_multipart_completion_failure` maps `StaleSnapshot` to OperationAborted | A non-timeout input to the mapper; the normal completion loop intercepts it and retries first. The mapping alone does not prove an immediate client-visible exit. |
@@ -228,15 +228,17 @@ Source anchors:
 
 - [Bucket coordinator](../crates/server-core/src/coordinator/bucket.rs):
   `map_bucket_write_drain_failure`,
-  `map_bucket_snapshot_load_error_with_metadata_contention`,
+  `map_bucket_tagging_mutation_failure`,
   `put_bucket_tags_on_admitted_route`.
 - [Object metadata coordinator](../crates/server-core/src/coordinator/object_metadata.rs):
-  `put_object_tags_on_admitted_route`.
+  `map_object_tagging_mutation_failure`, `put_object_tags_on_admitted_route`.
 - [Multipart coordinator](../crates/server-core/src/coordinator/multipart.rs):
   `map_multipart_completion_failure`, `complete_multipart_upload_on_admitted_route`.
 - [Storage errors](../crates/storage/src/error.rs):
   `StoreError::operation_failure_class`, `MetadataError::is_command_contention`,
-  `BucketWriteDrainFailure::from`, `MultipartCompletionFailure::from_object_pg_action`.
+  `BucketWriteDrainFailure::from`, `BucketSnapshotLoadFailure::from_action_failure`,
+  `ObjectMetadataMutationFailure::from_action_failure`,
+  `MultipartCompletionFailure::from_object_pg_action`.
 - [Work budgets](../crates/storage/src/cluster/core.rs): `RequestWorkBudget::check`
   and `sleep_after_contention`; [storage-node admission](../crates/storage/src/storage_node_server/admission.rs):
   `acquire_with_deadline`.
@@ -244,18 +246,25 @@ Source anchors:
 There are real **non-timeout inputs** to these classifications: conflicting
 already-applied log positions, occupied pending-command slots, conflicting/missing
 reservations, stale write commands, and changed multipart completion snapshots.
-However, these are internal concurrency mechanisms; many are retried or
-reauthorized before returning. They do not, by themselves, establish an
-AWS-visible OperationAborted case. Some missing-reservation cases may need to be
-classified as invariants rather than resource conflicts; inspect their owners.
+However, broad command-log and reservation failures are internal concurrency
+mechanisms; many are retried or reauthorized before returning. They do not, by
+themselves, establish an AWS-visible OperationAborted case. The tagging paths
+require the narrower pending tag conflict proof described above. Some
+missing-reservation cases may need to be classified as invariants rather than
+resource conflicts; inspect their owners.
 
 The [coordinator regressions](../crates/server-core/src/coordinator/core_tests.rs)
-include `put_bucket_tagging_command_log_conflict_maps_to_operation_aborted`,
-`put_object_tagging_command_log_conflict_maps_to_operation_aborted`,
+include `put_bucket_tagging_command_log_conflict_without_target_proof_stays_opaque`,
+`put_object_tagging_command_log_conflict_budget_exhaustion_maps_to_slow_down`,
+`tagging_mutation_conflict_requires_producer_owned_evidence`,
 `delete_bucket_begin_request_maps_command_log_conflict_to_operation_aborted`, and
 multipart command-log/version-reservation conflict tests. They inject local
-conflicts and pin current outcomes; they do not establish AWS behavior or prove
-that the entire request avoided budget exhaustion.
+conflicts and pin current outcomes. The
+[bucket producer regression](../crates/storage/src/cluster/local/tests/bucket_commands.rs)
+and [object producer regression](../crates/storage/src/cluster/local/tests/object_commands.rs)
+separately prove the pending tag conflicts and their publication exclusion.
+Independent wire and AWS precedence regressions for tagging remain open in the
+matching plan.
 
 ## Follow-Up Work, Not Implemented By This Guide
 
@@ -264,8 +273,9 @@ that the entire request avoided budget exhaustion.
 - Separate timeout/pressure, resource conflict, stale snapshot requiring
   reinspection, conditional mutation conflict, and publication uncertainty before
   any conversion discards that provenance.
-- Remove timeout-to-409 operation-name overrides in a separately reviewed runtime
-  change, preserving operation-specific successful/terminal outcomes and recovery.
+- Remove any remaining timeout-to-409 operation-name overrides in separately
+  reviewed runtime changes, preserving operation-specific successful/terminal
+  outcomes and recovery.
 - Decide which remaining non-timeout conflicts warrant 409, which should retry
   internally, and which are invariants. No blanket non-timeout-to-409 rule is
   approved by this audit. Keep tagging OperationAborted available as documented

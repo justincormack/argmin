@@ -1826,11 +1826,11 @@ fn non_current_epoch_object_metadata_update_fails_closed_without_mutation() {
     assert!(
         matches!(
             err,
-            crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
+            crate::error::ObjectMetadataActionFailure::Source(crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
                 pg_id,
                 operation_epoch,
                 current_epoch: observed_current_epoch,
-            }) if pg_id == object_pg
+            })) if pg_id == object_pg
                 && operation_epoch == stale_epoch
                 && observed_current_epoch == current_epoch
         ),
@@ -2009,11 +2009,11 @@ fn control_plane_peering_object_metadata_update_old_primary_fails_closed_without
     assert!(
         matches!(
             err,
-            crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
+            crate::error::ObjectMetadataActionFailure::Source(crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
                 pg_id,
                 operation_epoch,
                 current_epoch: observed_current_epoch,
-            }) if pg_id == object_pg
+            })) if pg_id == object_pg
                 && operation_epoch == source_epoch
                 && observed_current_epoch == current_epoch
         ),
@@ -2347,9 +2347,11 @@ fn object_metadata_retry_rejects_same_mutation_with_mismatched_post_image() {
     assert!(
         matches!(
             err,
-            crate::ObjectPgActionError::Store(StoreError::MetadataCommandContention {
-                context: "conflicting pending command for object metadata update",
-            })
+            crate::error::ObjectMetadataActionFailure::Source(crate::ObjectPgActionError::Store(
+                StoreError::MetadataCommandContention {
+                    context: "conflicting pending command for object metadata update",
+                }
+            ))
         ),
         "expected conflicting post-image error, got {err:?}"
     );
@@ -2358,6 +2360,90 @@ fn object_metadata_retry_rejects_same_mutation_with_mismatched_post_image() {
     assert_eq!(stored.as_live().unwrap().tags, None);
     drop(pg);
     assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_some());
+}
+
+#[test]
+fn pending_tag_post_image_produces_tagging_conflict_without_publication() {
+    let tmp = test_util::tempdir();
+    let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
+    let mut map =
+        LocalClusterMap::open(tmp.path(), &node_ids, &[0, 1, 2, 3], EcShape { k: 2, m: 1 })
+            .unwrap();
+    let (bucket, key, object_pg, data_pg) = {
+        let topology = map
+            .node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology();
+        bucket_key_with_distinct_object_and_data_pg(topology)
+    };
+    set_route_primary(&mut map, object_pg, NodeId::new(1));
+    set_route_primary(&mut map, data_pg, NodeId::new(2));
+    let map = Arc::new(map);
+    let cluster = crate::StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    write_committed_direct_segment_for(&cluster, &bucket, &key, b"tag conflict payload");
+    let requested_tags =
+        "<Tagging><TagSet><Tag><Key>phase</Key><Value>requested</Value></Tag></TagSet></Tagging>";
+    let pending_tags =
+        "<Tagging><TagSet><Tag><Key>phase</Key><Value>pending</Value></Tag></TagSet></Tagging>";
+    let primary = map.node(NodeId::new(1)).unwrap().storage_node();
+    let pg = primary.get_pg(object_pg).unwrap();
+    let stored = crate::PgMetadataStore::get_object_meta(&*pg, &bucket, &key)
+        .unwrap()
+        .into_live()
+        .unwrap();
+    drop(pg);
+    let proof = acquire_test_bucket_write_proof(
+        &cluster,
+        &bucket,
+        crate::metadata_command::PUT_OBJECT_METADATA_BUCKET_WRITE_OPERATION_KIND,
+        Some(key.as_str()),
+    );
+    let pg_id = PgId::new(object_pg);
+    let command = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(
+            ClusterEpoch::INITIAL,
+            pg_id,
+            map.test_next_metadata_command_log_index(pg_id),
+        ),
+        MetadataCommandPayload::PutObjectMetadata(Box::new(
+            PutObjectMetadataCommand::from_live_object_and_mutation(
+                stored,
+                crate::metadata_command::PutObjectMetadataMutation::PutTags(
+                    crate::tests::object_tags(pending_tags),
+                ),
+                proof,
+            ),
+        )),
+    );
+    insert_pending_metadata_command_for_test(&map, pg_id, &bucket, &command);
+
+    let error = cluster
+        .put_object_tags_if(&bucket, &key, None, requested_tags, |stored| {
+            Ok::<_, ()>(stored.version_id())
+        })
+        .expect_err("different pending tags must prevent this mutation");
+    assert!(matches!(
+        &error,
+        crate::error::ObjectMetadataActionFailure::ConflictingPendingTagging(_)
+    ));
+    let failure = crate::ObjectMetadataMutationFailure::from_action_failure(error);
+    assert_eq!(
+        failure.kind(),
+        crate::ObjectMetadataMutationFailureKind::ConflictingPendingTagging
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        crate::PutPublicationKnowledge::PublicationExcluded
+    );
+    let pg = primary.get_pg(object_pg).unwrap();
+    let stored = crate::PgMetadataStore::get_object_meta(&*pg, &bucket, &key).unwrap();
+    assert_eq!(stored.as_live().unwrap().tags, None);
+    drop(pg);
+    assert_eq!(
+        pending_metadata_command_for_test(&map, pg_id, &bucket).as_ref(),
+        Some(&command)
+    );
 }
 
 #[test]

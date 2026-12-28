@@ -81,23 +81,6 @@ fn lock_mutex_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum MetadataContentionResponse {
-    /// The default for exhausted internal contention and convergence work.
-    SlowDown,
-    /// Reserved for operations where AWS defines this exact conflict response.
-    OperationAborted,
-}
-
-impl MetadataContentionResponse {
-    fn into_server_error(self) -> ServerError {
-        match self {
-            Self::SlowDown => ServerError::SlowDown,
-            Self::OperationAborted => ServerError::OperationAborted,
-        }
-    }
-}
-
 pub(super) fn map_store_failure(error: storage::StoreFailure) -> ServerError {
     match error.class() {
         storage::StoreOperationFailureClass::ResourceExhausted

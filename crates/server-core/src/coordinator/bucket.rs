@@ -100,25 +100,6 @@ impl Coordinator {
     pub(super) fn map_bucket_snapshot_load_error(
         err: storage::BucketSnapshotLoadFailure,
     ) -> ServerError {
-        Self::map_bucket_snapshot_load_error_with_metadata_contention(
-            err,
-            super::MetadataContentionResponse::SlowDown,
-        )
-    }
-
-    pub(super) fn trace_bucket_snapshot_load_error(err: &storage::BucketSnapshotLoadFailure) {
-        let diagnostic_label = err.diagnostic_cause_label();
-        let _ = observability::event(
-            TRACE_TARGET,
-            "bucket_snapshot_load_error",
-            Some(format_args!("cause_label={diagnostic_label}")),
-        );
-    }
-
-    pub(super) fn map_bucket_snapshot_load_error_with_metadata_contention(
-        err: storage::BucketSnapshotLoadFailure,
-        metadata_contention: super::MetadataContentionResponse,
-    ) -> ServerError {
         Self::trace_bucket_snapshot_load_error(&err);
         if matches!(
             err.publication_knowledge(),
@@ -132,14 +113,10 @@ impl Coordinator {
                 ServerError::retained_storage_failure(ServerError::BucketSnapshotLoad(err))
             }
             storage::BucketSnapshotLoadFailureKind::MetadataCommandContention => {
-                match metadata_contention {
-                    super::MetadataContentionResponse::SlowDown => {
-                        ServerError::retained_storage_failure(ServerError::BucketSnapshotLoad(err))
-                    }
-                    super::MetadataContentionResponse::OperationAborted => {
-                        metadata_contention.into_server_error()
-                    }
-                }
+                ServerError::retained_storage_failure(ServerError::BucketSnapshotLoad(err))
+            }
+            storage::BucketSnapshotLoadFailureKind::ConflictingPendingTagging => {
+                ServerError::BucketSnapshotLoad(err)
             }
             storage::BucketSnapshotLoadFailureKind::BucketNotEmpty => ServerError::BucketNotEmpty,
             storage::BucketSnapshotLoadFailureKind::BucketNotFound { name } => {
@@ -161,6 +138,38 @@ impl Coordinator {
                 ServerError::BucketSnapshotLoad(err)
             }
         }
+    }
+
+    pub(super) fn map_bucket_tagging_mutation_failure(
+        err: storage::BucketSnapshotLoadFailure,
+    ) -> ServerError {
+        if matches!(
+            err.kind(),
+            storage::BucketSnapshotLoadFailureKind::ConflictingPendingTagging
+        ) {
+            Self::trace_bucket_snapshot_load_error(&err);
+            return ServerError::OperationAborted;
+        }
+        if matches!(
+            err.kind(),
+            storage::BucketSnapshotLoadFailureKind::MetadataCommandContention
+        ) && !matches!(
+            err.execution_cause(),
+            storage::StorageExecutionCause::Pressure(_)
+        ) {
+            Self::trace_bucket_snapshot_load_error(&err);
+            return ServerError::BucketSnapshotLoad(err);
+        }
+        Self::map_bucket_snapshot_load_error(err)
+    }
+
+    pub(super) fn trace_bucket_snapshot_load_error(err: &storage::BucketSnapshotLoadFailure) {
+        let diagnostic_label = err.diagnostic_cause_label();
+        let _ = observability::event(
+            TRACE_TARGET,
+            "bucket_snapshot_load_error",
+            Some(format_args!("cause_label={diagnostic_label}")),
+        );
     }
 
     fn clear_bucket_fast_path(&self, mutation: &impl BucketFastPathMutation) {
@@ -1094,12 +1103,7 @@ impl Coordinator {
             .active_bucket_route(&authorized.bucket)
             .map_err(super::map_store_failure)?
             .put_bucket_tags_for_incarnation(&stored_tags, &authorized.incarnation)
-            .map_err(|error| {
-                Self::map_bucket_snapshot_load_error_with_metadata_contention(
-                    error,
-                    super::MetadataContentionResponse::OperationAborted,
-                )
-            })?;
+            .map_err(Self::map_bucket_tagging_mutation_failure)?;
         self.clear_bucket_fast_path(&info);
         Ok(())
     }
@@ -1202,7 +1206,7 @@ impl Coordinator {
             .active_bucket_route(&authorized.bucket)
             .map_err(super::map_store_failure)?
             .delete_bucket_tags_for_incarnation(&authorized.incarnation)
-            .map_err(Self::map_bucket_snapshot_load_error)?;
+            .map_err(Self::map_bucket_tagging_mutation_failure)?;
         self.clear_bucket_fast_path(&info);
         Ok(())
     }
@@ -1915,31 +1919,11 @@ impl Coordinator {
         name: &BucketName,
         req: storage::PutBucketSubresource<'_>,
     ) -> Result<storage::BucketMutationReceipt, ServerError> {
-        self.store_bucket_subresource_with_metadata_contention_on_admitted_route(
-            admission,
-            name,
-            req,
-            super::MetadataContentionResponse::SlowDown,
-        )
-    }
-
-    fn store_bucket_subresource_with_metadata_contention_on_admitted_route(
-        &self,
-        admission: &storage::StorageClusterRouteAdmission,
-        name: &BucketName,
-        req: storage::PutBucketSubresource<'_>,
-        metadata_contention: super::MetadataContentionResponse,
-    ) -> Result<storage::BucketMutationReceipt, ServerError> {
         self.require_storage_route_admission(admission)?;
         admission
             .active_bucket_route(name)
             .map_err(super::map_store_failure)?
             .put_bucket_subresource(req)
-            .map_err(|error| {
-                Self::map_bucket_snapshot_load_error_with_metadata_contention(
-                    error,
-                    metadata_contention,
-                )
-            })
+            .map_err(Self::map_bucket_snapshot_load_error)
     }
 }

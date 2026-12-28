@@ -1462,6 +1462,18 @@ pub(crate) struct PutBucketSubresourceCommand {
     pub(crate) bucket_execution_generation: u64,
 }
 
+/// Proof that the pending command and requested mutation compete on tags for
+/// the same live bucket generation. Only command comparison can construct it.
+#[derive(Debug)]
+pub(crate) struct BucketTagConflictProof(());
+
+impl BucketTagConflictProof {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
 impl PutBucketSubresourceCommand {
     pub(crate) fn new(
         name: BucketName,
@@ -1481,6 +1493,29 @@ impl PutBucketSubresourceCommand {
         mutation: &BucketSubresourceMutation,
     ) -> bool {
         self.name == *bucket && self.mutation == *mutation
+    }
+
+    pub(crate) fn conflicting_tags_with(
+        &self,
+        bucket: &BucketName,
+        mutation: &BucketSubresourceMutation,
+        current_execution_generation: u64,
+    ) -> Option<BucketTagConflictProof> {
+        if self.name == *bucket
+            && self.bucket_execution_generation == current_execution_generation
+            && matches!(
+                (mutation, &self.mutation),
+                (
+                    BucketSubresourceMutation::PutTagging(_),
+                    BucketSubresourceMutation::PutTagging(_)
+                )
+            )
+            && self.mutation != *mutation
+        {
+            Some(BucketTagConflictProof(()))
+        } else {
+            None
+        }
     }
 }
 
@@ -1987,6 +2022,31 @@ impl PutObjectMetadataCommand {
 
     pub(crate) fn matches_object(&self, object: &LiveObjectRecord) -> bool {
         self.object == *object
+    }
+
+    /// The checked request and a pending command differ solely in their tag
+    /// post-image. Other mismatches cannot prove a tagging conflict.
+    pub(crate) fn conflicting_tags_with(&self, other: &Self) -> Option<ObjectTagConflictProof> {
+        if self.bucket_write_reservation != other.bucket_write_reservation
+            || self.object.tags == other.object.tags
+        {
+            return None;
+        }
+        let mut without_tag_difference = self.object.clone();
+        without_tag_difference.tags = other.object.tags.clone();
+        (without_tag_difference == other.object).then_some(ObjectTagConflictProof(()))
+    }
+}
+
+/// Proof that a pending object command and the checked request differ only in
+/// their tag post-image. Its constructor stays with command comparison.
+#[derive(Debug)]
+pub(crate) struct ObjectTagConflictProof(());
+
+impl ObjectTagConflictProof {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn for_test() -> Self {
+        Self(())
     }
 }
 

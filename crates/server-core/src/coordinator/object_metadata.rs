@@ -162,36 +162,49 @@ impl Coordinator {
             | storage::ObjectMetadataMutationFailureKind::RetryableConvergence => {
                 ServerError::SlowDown
             }
+            storage::ObjectMetadataMutationFailureKind::ConflictingPendingTagging => {
+                ServerError::ObjectMetadataMutation(error)
+            }
             storage::ObjectMetadataMutationFailureKind::InternalError => {
                 ServerError::ObjectMetadataMutation(error)
             }
         }
     }
 
-    pub(super) fn map_put_object_tagging_mutation_failure(
+    pub(super) fn map_object_tagging_mutation_failure(
         bucket: &BucketName,
         key: &ObjectKey,
         version_id: Option<VersionId>,
         can_discover_missing: bool,
         error: storage::ObjectMetadataMutationFailure,
     ) -> ServerError {
+        let _ = observability::emit_flight_event(
+            TRACE_TARGET,
+            "object_tagging_mutation_error",
+            format!(
+                "kind={:?} cause_label={}",
+                error.kind(),
+                error.diagnostic_cause_label()
+            ),
+        );
+        if error.kind() == storage::ObjectMetadataMutationFailureKind::ConflictingPendingTagging {
+            return ServerError::OperationAborted;
+        }
         if error.kind() == storage::ObjectMetadataMutationFailureKind::MetadataCommandContention
             && !matches!(
-                error.publication_knowledge(),
-                storage::PutPublicationKnowledge::OutcomeUnconfirmed
-                    | storage::PutPublicationKnowledge::RecoveryOwned
+                error.execution_cause(),
+                storage::StorageExecutionCause::Pressure(_)
             )
         {
-            ServerError::OperationAborted
-        } else {
-            Self::map_object_metadata_mutation_access_error(
-                bucket,
-                key,
-                version_id,
-                can_discover_missing,
-                error,
-            )
+            return ServerError::ObjectMetadataMutation(error);
         }
+        Self::map_object_metadata_mutation_access_error(
+            bucket,
+            key,
+            version_id,
+            can_discover_missing,
+            error,
+        )
     }
 
     #[cfg(test)]
@@ -576,7 +589,7 @@ impl Coordinator {
                 Ok(stored.version_id())
             })
             .map_err(|error| {
-                Self::map_put_object_tagging_mutation_failure(
+                Self::map_object_tagging_mutation_failure(
                     bucket,
                     key,
                     req.object.version_id,
@@ -1078,7 +1091,7 @@ impl Coordinator {
                 Ok(stored.version_id())
             })
             .map_err(|error| {
-                Self::map_object_metadata_mutation_access_error(
+                Self::map_object_tagging_mutation_failure(
                     bucket,
                     key,
                     req.version_id,

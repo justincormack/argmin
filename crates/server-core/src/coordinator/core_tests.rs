@@ -11699,15 +11699,12 @@ fn tagging_mutation_publication_knowledge_precedes_conflict_and_pressure() {
             storage::test_support::metadata_mutation_publication_failures(publication);
         assert_eq!(bucket_failure.publication_knowledge(), publication);
         assert_eq!(object_failure.publication_knowledge(), publication);
-        let bucket_error = Coordinator::map_bucket_snapshot_load_error_with_metadata_contention(
-            bucket_failure,
-            super::MetadataContentionResponse::OperationAborted,
-        );
+        let bucket_error = Coordinator::map_bucket_tagging_mutation_failure(bucket_failure);
         assert_eq!(bucket_error.http_status(), 500);
         assert_eq!(bucket_error.s3_error_code(), "InternalError");
         assert!(matches!(bucket_error, ServerError::BucketSnapshotLoad(_)));
 
-        let object_error = Coordinator::map_put_object_tagging_mutation_failure(
+        let object_error = Coordinator::map_object_tagging_mutation_failure(
             &bucket,
             &key,
             None,
@@ -11723,13 +11720,13 @@ fn tagging_mutation_publication_knowledge_precedes_conflict_and_pressure() {
 
         let (bucket_failure, object_failure) =
             storage::test_support::metadata_mutation_publication_failures(publication);
-        let bucket_delete_error = Coordinator::map_bucket_snapshot_load_error(bucket_failure);
+        let bucket_delete_error = Coordinator::map_bucket_tagging_mutation_failure(bucket_failure);
         assert_eq!(bucket_delete_error.http_status(), 500);
         assert!(matches!(
             bucket_delete_error,
             ServerError::BucketSnapshotLoad(_)
         ));
-        let object_delete_error = Coordinator::map_object_metadata_mutation_access_error(
+        let object_delete_error = Coordinator::map_object_tagging_mutation_failure(
             &bucket,
             &key,
             None,
@@ -11741,6 +11738,76 @@ fn tagging_mutation_publication_knowledge_precedes_conflict_and_pressure() {
             object_delete_error,
             ServerError::ObjectMetadataMutation(_)
         ));
+    }
+}
+
+#[test]
+fn tagging_mutation_requires_pressure_evidence_before_returning_slow_down() {
+    let bucket = trusted_bucket_name("tagging-pressure-bucket");
+    let key = trusted_object_key("key");
+    let (bucket_failure, object_failure) =
+        storage::test_support::metadata_mutation_publication_failures(
+            storage::PutPublicationKnowledge::Unspecified,
+        );
+    assert_eq!(
+        bucket_failure.execution_cause(),
+        storage::StorageExecutionCause::Pressure(storage::StoragePressureCause::RetryWorkExhausted)
+    );
+    assert_eq!(
+        object_failure.execution_cause(),
+        storage::StorageExecutionCause::Pressure(storage::StoragePressureCause::RetryWorkExhausted)
+    );
+    let bucket_error = Coordinator::map_bucket_tagging_mutation_failure(bucket_failure);
+    let object_error =
+        Coordinator::map_object_tagging_mutation_failure(&bucket, &key, None, true, object_failure);
+    for error in [bucket_error, object_error] {
+        assert_eq!(error.http_status(), 503);
+        assert_eq!(error.s3_error_code(), "SlowDown");
+    }
+
+    let bucket_failure = storage::test_support::bucket_snapshot_load_failure_for_kind(
+        storage::BucketSnapshotLoadFailureKind::MetadataCommandContention,
+    );
+    let object_failure = storage::test_support::object_metadata_mutation_failure_for_kind(
+        storage::ObjectMetadataMutationFailureKind::MetadataCommandContention,
+    );
+    let bucket_error = Coordinator::map_bucket_tagging_mutation_failure(bucket_failure);
+    let object_error =
+        Coordinator::map_object_tagging_mutation_failure(&bucket, &key, None, true, object_failure);
+    for error in [bucket_error, object_error] {
+        assert_eq!(error.http_status(), 500);
+        assert_eq!(error.s3_error_code(), "InternalError");
+    }
+}
+
+#[test]
+fn tagging_mutation_conflict_requires_producer_owned_evidence() {
+    let bucket = trusted_bucket_name("tagging-conflict-bucket");
+    let key = trusted_object_key("key");
+    let (bucket_failure, object_failure) =
+        storage::test_support::tagging_mutation_conflict_failures();
+    assert_eq!(
+        bucket_failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::PublicationExcluded
+    );
+    assert_eq!(
+        object_failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::PublicationExcluded
+    );
+    assert_eq!(
+        bucket_failure.diagnostic_cause_label(),
+        "conflicting_pending_bucket_tagging"
+    );
+    assert_eq!(
+        object_failure.diagnostic_cause_label(),
+        "conflicting_pending_object_tagging"
+    );
+    let bucket_error = Coordinator::map_bucket_tagging_mutation_failure(bucket_failure);
+    let object_error =
+        Coordinator::map_object_tagging_mutation_failure(&bucket, &key, None, true, object_failure);
+    for error in [bucket_error, object_error] {
+        assert_eq!(error.http_status(), 409);
+        assert_eq!(error.s3_error_code(), "OperationAborted");
     }
 }
 
@@ -14077,7 +14144,7 @@ fn put_bucket_subresource_request_maps_command_log_conflict_to_slow_down() {
 }
 
 #[test]
-fn put_bucket_tagging_command_log_conflict_maps_to_operation_aborted() {
+fn put_bucket_tagging_command_log_conflict_without_target_proof_stays_opaque() {
     let tmp = test_util::tempdir();
     let storage_cluster = open_test_storage_cluster(tmp.path(), &[0]);
     let coord = setup_direct_coordinator_with_storage_cluster(Arc::clone(&storage_cluster));
@@ -14104,15 +14171,28 @@ fn put_bucket_tagging_command_log_conflict_maps_to_operation_aborted() {
             ),
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ServerError::OperationAborted),
-        "expected PutBucketTagging command conflict to map to OperationAborted, got {err:?}"
+    assert_eq!(err.http_status(), 500);
+    assert_eq!(err.s3_error_code(), "InternalError");
+    let ServerError::BucketSnapshotLoad(failure) = err else {
+        panic!("expected retained bucket command-log evidence, got {err:?}");
+    };
+    assert_eq!(
+        failure.execution_cause(),
+        storage::StorageExecutionCause::OptimisticInvalidation
+    );
+    assert_eq!(
+        failure.publication_knowledge(),
+        storage::PutPublicationKnowledge::Unspecified
+    );
+    assert_eq!(
+        failure.diagnostic_cause_label(),
+        "store_metadata_command_contention"
     );
     drop(hook_guard);
 }
 
 #[test]
-fn put_object_tagging_command_log_conflict_maps_to_operation_aborted() {
+fn put_object_tagging_command_log_conflict_budget_exhaustion_maps_to_slow_down() {
     let tmp = test_util::tempdir();
     let storage_cluster = open_test_storage_cluster(tmp.path(), &[0]);
     let coord = setup_direct_coordinator_with_storage_cluster(Arc::clone(&storage_cluster));
@@ -14162,8 +14242,8 @@ fn put_object_tagging_command_log_conflict_maps_to_operation_aborted() {
     )
     .unwrap_err();
     assert!(
-        matches!(err, ServerError::OperationAborted),
-        "expected PutObjectTagging command conflict to map to OperationAborted, got {err:?}"
+        matches!(err, ServerError::SlowDown),
+        "expected retry-budget pressure to map to SlowDown, got {err:?}"
     );
     drop(hook_guard);
 }

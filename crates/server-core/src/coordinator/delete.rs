@@ -39,6 +39,7 @@ impl Coordinator {
                 ServerError::SlowDown
             }
             storage::ObjectMetadataMutationFailureKind::ObjectNotFound
+            | storage::ObjectMetadataMutationFailureKind::ConflictingPendingTagging
             | storage::ObjectMetadataMutationFailureKind::InternalError => {
                 ServerError::ObjectMetadataMutation(error)
             }

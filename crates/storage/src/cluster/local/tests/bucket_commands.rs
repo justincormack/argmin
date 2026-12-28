@@ -6,6 +6,85 @@ use crate::{BucketAclSummary, StorageClusterRouteHandle};
 use s3_types::{AclGrant, AclGrantee, AclPermission};
 
 #[test]
+fn different_pending_bucket_tags_produce_conflict_without_mutation() {
+    let tmp = test_util::tempdir();
+    let node = NodeId::new(0);
+    let map = Arc::new(
+        LocalClusterMap::open(tmp.path(), &[node], &[0, 1, 2, 3], EcShape { k: 1, m: 0 }).unwrap(),
+    );
+    let topology = map.node(node).unwrap().storage_node().pg_topology();
+    let bucket = bucket_for_pg(topology, 1, "pending-bucket-tags-");
+    let cluster = crate::StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    create_test_bucket(&cluster, &bucket);
+    let info = cluster.head_bucket_info_internal(&bucket).unwrap();
+    let tags = |value: &str| {
+        crate::SerializedBucketTagSet::from_tag_set(
+            s3_types::TagSet::from_pairs(
+                vec![("phase".to_owned(), value.to_owned())],
+                s3_types::MAX_BUCKET_TAGS,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let pending_tags = tags("pending");
+    let requested_tags = tags("requested");
+    let pg_id = PgId::new(1);
+    let command = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(
+            ClusterEpoch::INITIAL,
+            pg_id,
+            map.test_next_metadata_command_log_index(pg_id),
+        ),
+        MetadataCommandPayload::PutBucketSubresource(
+            crate::metadata_command::PutBucketSubresourceCommand::new(
+                bucket.clone(),
+                BucketSubresourceMutation::PutTagging(pending_tags),
+                info.bucket_execution_generation,
+            ),
+        ),
+    );
+    insert_pending_metadata_command_for_test(&map, pg_id, &bucket, &command);
+
+    let handle = StorageClusterRouteHandle::from_static_cluster(cluster).unwrap();
+    let admission = handle.admit_current_route().unwrap();
+    let route = admission.active_bucket_route(&bucket).unwrap();
+    let failure = route
+        .put_bucket_subresource(crate::PutBucketSubresource::tagging(&requested_tags))
+        .expect_err("different pending tags must prevent this bucket mutation");
+    assert!(matches!(
+        failure.kind(),
+        crate::BucketSnapshotLoadFailureKind::ConflictingPendingTagging
+    ));
+    assert_eq!(
+        failure.publication_knowledge(),
+        crate::PutPublicationKnowledge::PublicationExcluded
+    );
+    assert_eq!(
+        failure.diagnostic_cause_label(),
+        "conflicting_pending_bucket_tagging"
+    );
+    let pg = map
+        .node(node)
+        .unwrap()
+        .storage_node()
+        .get_pg(pg_id.get())
+        .unwrap();
+    assert!(crate::PgMetadataStore::get_bucket_subresource(
+        &*pg,
+        &bucket,
+        crate::BucketSubresourceKind::Tagging,
+    )
+    .unwrap()
+    .is_none());
+    drop(pg);
+    assert_eq!(
+        pending_metadata_command_for_test(&map, pg_id, &bucket).as_ref(),
+        Some(&command)
+    );
+}
+
+#[test]
 fn composite_object_listings_fan_out_to_routed_pg_primaries() {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];

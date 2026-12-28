@@ -726,7 +726,8 @@ impl super::StorageCluster {
             },
             || Ok(()),
             req,
-        )?;
+        )
+        .map_err(crate::error::BucketSubresourceActionFailure::into_legacy_source_for_test)?;
         self.head_bucket_info_internal(bucket)
     }
 
@@ -735,7 +736,7 @@ impl super::StorageCluster {
         route: super::BucketMetadataMutationEffectRoute<'_>,
         require_valid_route: impl FnMut() -> Result<(), StoreError>,
         req: PutBucketSubresource<'_>,
-    ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
+    ) -> Result<BucketMutationReceipt, crate::error::BucketSubresourceActionFailure> {
         self.put_bucket_subresource_for_subject_with_route_validation(
             route,
             require_valid_route,
@@ -750,7 +751,7 @@ impl super::StorageCluster {
         require_valid_route: impl FnMut() -> Result<(), StoreError>,
         req: PutBucketSubresource<'_>,
         subject: Option<&crate::BucketIncarnationReadSubject>,
-    ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
+    ) -> Result<BucketMutationReceipt, crate::error::BucketSubresourceActionFailure> {
         let mutation = BucketSubresourceMutation::from_put_request(req).map_err(|error| {
             MetadataError::InvariantViolation {
                 context: "put bucket subresource",
@@ -789,7 +790,8 @@ impl super::StorageCluster {
             },
             || Ok(()),
             kind.stored_kind(),
-        )?;
+        )
+        .map_err(crate::error::BucketSubresourceActionFailure::into_legacy_source_for_test)?;
         self.head_bucket_info_internal(bucket)
     }
 
@@ -815,7 +817,8 @@ impl super::StorageCluster {
             },
             || Ok(()),
             BucketSubresourceKind::Tagging,
-        )?;
+        )
+        .map_err(crate::error::BucketSubresourceActionFailure::into_legacy_source_for_test)?;
         self.head_bucket_info_internal(bucket)
     }
 
@@ -824,7 +827,7 @@ impl super::StorageCluster {
         route: super::BucketMetadataMutationEffectRoute<'_>,
         require_valid_route: impl FnMut() -> Result<(), StoreError>,
         kind: BucketSubresourceKind,
-    ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
+    ) -> Result<BucketMutationReceipt, crate::error::BucketSubresourceActionFailure> {
         self.delete_bucket_subresource_for_subject_with_route_validation(
             route,
             require_valid_route,
@@ -839,7 +842,7 @@ impl super::StorageCluster {
         require_valid_route: impl FnMut() -> Result<(), StoreError>,
         kind: BucketSubresourceKind,
         subject: Option<&crate::BucketIncarnationReadSubject>,
-    ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
+    ) -> Result<BucketMutationReceipt, crate::error::BucketSubresourceActionFailure> {
         self.put_bucket_subresource_command_with_route_validation(
             route,
             require_valid_route,
@@ -854,7 +857,7 @@ impl super::StorageCluster {
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
         mutation: BucketSubresourceMutation,
         subject: Option<&crate::BucketIncarnationReadSubject>,
-    ) -> Result<BucketMutationReceipt, BucketSnapshotLoadError> {
+    ) -> Result<BucketMutationReceipt, crate::error::BucketSubresourceActionFailure> {
         let publisher = crate::metadata_command::metadata_command_publisher!(PutBucketSubresource);
         let super::BucketMetadataMutationEffectRoute {
             pg_id: bucket_pg_id,
@@ -915,6 +918,34 @@ impl super::StorageCluster {
                         if subresource.matches_mutation(bucket, &mutation) =>
                     {
                         (command, false)
+                    }
+                    MetadataCommandPayload::PutBucketSubresource(subresource)
+                        if subresource.name == *bucket
+                            && matches!(
+                                (&mutation, &subresource.mutation),
+                                (
+                                    BucketSubresourceMutation::PutTagging(_),
+                                    BucketSubresourceMutation::PutTagging(_)
+                                )
+                            ) =>
+                    {
+                        let current = metadata_route.head_bucket_raw()?;
+                        if let Some(proof) = subresource.conflicting_tags_with(
+                            bucket,
+                            &mutation,
+                            current.bucket_execution_generation,
+                        ) {
+                            return Err(
+                                crate::error::BucketSubresourceActionFailure::ConflictingPendingTagging(proof),
+                            );
+                        }
+                        self.drain_pending_metadata_command_pg_slot_with_work_budget(
+                            pg_id,
+                            bucket,
+                            &command,
+                            &mut work_budget,
+                        )?;
+                        continue;
                     }
                     MetadataCommandPayload::AdvanceMultipartCompletionBarrier(_) => {
                         self.drain_pending_multipart_completion_barrier_command_with_work_budget(

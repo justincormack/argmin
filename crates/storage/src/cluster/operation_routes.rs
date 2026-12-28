@@ -912,7 +912,7 @@ impl ActiveObjectMetadataMutationRoute<'_> {
                     ))
                 },
             )
-            .map_err(ObjectMetadataMutationFailure::from_object_pg_action)
+            .map_err(ObjectMetadataMutationFailure::from_action_failure)
     }
 
     pub fn delete_tags_if<E>(
@@ -929,7 +929,7 @@ impl ActiveObjectMetadataMutationRoute<'_> {
                     Ok(((), version_id, PutObjectMetadataMutation::DeleteTags))
                 },
             )
-            .map_err(ObjectMetadataMutationFailure::from_object_pg_action)
+            .map_err(ObjectMetadataMutationFailure::from_action_failure)
     }
 
     /// Returns the version id the retention was applied to.
@@ -952,7 +952,7 @@ impl ActiveObjectMetadataMutationRoute<'_> {
                     ))
                 },
             )
-            .map_err(ObjectMetadataMutationFailure::from_object_pg_action)
+            .map_err(ObjectMetadataMutationFailure::from_action_failure)
     }
 
     /// Returns the version id the legal hold was applied to.
@@ -975,7 +975,7 @@ impl ActiveObjectMetadataMutationRoute<'_> {
                     ))
                 },
             )
-            .map_err(ObjectMetadataMutationFailure::from_object_pg_action)
+            .map_err(ObjectMetadataMutationFailure::from_action_failure)
     }
 
     pub fn put_acl_if<E>(
@@ -999,7 +999,7 @@ impl ActiveObjectMetadataMutationRoute<'_> {
                     ))
                 },
             )
-            .map_err(ObjectMetadataMutationFailure::from_object_pg_action)
+            .map_err(ObjectMetadataMutationFailure::from_action_failure)
     }
 
     pub fn delete_current_object_if<T, E>(
@@ -3397,7 +3397,7 @@ impl ActiveBucketRoute<'_> {
                 || self.admission.require_valid_now_raw(),
                 req,
             )
-            .map_err(crate::BucketSnapshotLoadFailure::from)
+            .map_err(crate::BucketSnapshotLoadFailure::from_action_failure)
     }
 
     pub fn delete_bucket_subresource(
@@ -3411,7 +3411,7 @@ impl ActiveBucketRoute<'_> {
                 || self.admission.require_valid_now_raw(),
                 kind.stored_kind(),
             )
-            .map_err(crate::BucketSnapshotLoadFailure::from)
+            .map_err(crate::BucketSnapshotLoadFailure::from_action_failure)
     }
 
     pub fn delete_bucket_tags(
@@ -3424,7 +3424,7 @@ impl ActiveBucketRoute<'_> {
                 || self.admission.require_valid_now_raw(),
                 BucketSubresourceKind::Tagging,
             )
-            .map_err(crate::BucketSnapshotLoadFailure::from)
+            .map_err(crate::BucketSnapshotLoadFailure::from_action_failure)
     }
 
     pub fn put_bucket_tags_for_incarnation(
@@ -3440,7 +3440,7 @@ impl ActiveBucketRoute<'_> {
                 PutBucketSubresource::tagging(tags),
                 Some(subject),
             )
-            .map_err(crate::BucketSnapshotLoadFailure::from)
+            .map_err(crate::BucketSnapshotLoadFailure::from_action_failure)
     }
 
     pub fn delete_bucket_tags_for_incarnation(
@@ -3455,7 +3455,7 @@ impl ActiveBucketRoute<'_> {
                 BucketSubresourceKind::Tagging,
                 Some(subject),
             )
-            .map_err(crate::BucketSnapshotLoadFailure::from)
+            .map_err(crate::BucketSnapshotLoadFailure::from_action_failure)
     }
 
     #[cfg(feature = "test-hooks")]

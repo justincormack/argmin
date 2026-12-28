@@ -1928,6 +1928,44 @@ pub(crate) enum BucketSnapshotLoadError {
     Metadata(MetadataError),
 }
 
+/// Failure of a bucket subresource command. The tagging conflict is produced
+/// only after storage compares two pending mutations for the same bucket.
+pub(crate) enum BucketSubresourceActionFailure {
+    Source(BucketSnapshotLoadError),
+    ConflictingPendingTagging(crate::metadata_command::BucketTagConflictProof),
+}
+
+impl From<BucketSnapshotLoadError> for BucketSubresourceActionFailure {
+    fn from(source: BucketSnapshotLoadError) -> Self {
+        Self::Source(source)
+    }
+}
+
+impl From<StoreError> for BucketSubresourceActionFailure {
+    fn from(source: StoreError) -> Self {
+        Self::Source(source.into())
+    }
+}
+
+impl From<MetadataError> for BucketSubresourceActionFailure {
+    fn from(source: MetadataError) -> Self {
+        Self::Source(source.into())
+    }
+}
+
+impl BucketSubresourceActionFailure {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn into_legacy_source_for_test(self) -> BucketSnapshotLoadError {
+        match self {
+            Self::Source(source) => source,
+            Self::ConflictingPendingTagging(_) => StoreError::MetadataCommandContention {
+                context: "conflicting pending bucket tagging mutation",
+            }
+            .into(),
+        }
+    }
+}
+
 impl BucketSnapshotLoadError {
     /// Return a bounded storage-owned label for operator diagnostics.
     #[must_use]
@@ -2161,6 +2199,7 @@ impl MetadataFailureDiagnosticCategory {
 enum OperationFailureDiagnosticCategory {
     Store(StoreFailureDiagnosticCategory),
     Metadata(MetadataFailureDiagnosticCategory),
+    ConflictingPendingBucketTagging,
 }
 
 impl OperationFailureDiagnosticCategory {
@@ -2176,6 +2215,7 @@ impl OperationFailureDiagnosticCategory {
         match self {
             Self::Store(category) => category.cause_label(),
             Self::Metadata(category) => category.cause_label(),
+            Self::ConflictingPendingBucketTagging => "conflicting_pending_bucket_tagging",
         }
     }
 }
@@ -2240,6 +2280,7 @@ impl std::error::Error for BucketWriteDrainError {}
 pub enum BucketSnapshotLoadFailureKind {
     SlowDown,
     MetadataCommandContention,
+    ConflictingPendingTagging,
     BucketNotEmpty,
     BucketNotFound {
         name: BucketName,
@@ -2267,6 +2308,19 @@ pub struct BucketSnapshotLoadFailure {
 }
 
 impl BucketSnapshotLoadFailure {
+    pub(crate) fn from_action_failure(error: BucketSubresourceActionFailure) -> Self {
+        match error {
+            BucketSubresourceActionFailure::Source(source) => source.into(),
+            BucketSubresourceActionFailure::ConflictingPendingTagging(_) => Self {
+                kind: BucketSnapshotLoadFailureKind::ConflictingPendingTagging,
+                diagnostic_category:
+                    OperationFailureDiagnosticCategory::ConflictingPendingBucketTagging,
+                cause: StorageExecutionCause::Unclassified,
+                publication: PutPublicationKnowledge::PublicationExcluded,
+            },
+        }
+    }
+
     #[must_use]
     pub const fn execution_cause(&self) -> StorageExecutionCause {
         self.cause
@@ -2616,6 +2670,33 @@ impl std::fmt::Display for ObjectPgActionError {
 
 impl std::error::Error for ObjectPgActionError {}
 
+/// Failure of one snapshot-sensitive object metadata action. Only the tagging
+/// producer can establish the pending tag conflict; ordinary storage failures
+/// retain their original cause and publication knowledge.
+#[derive(Debug)]
+pub(crate) enum ObjectMetadataActionFailure {
+    Source(ObjectPgActionError),
+    ConflictingPendingTagging(crate::metadata_command::ObjectTagConflictProof),
+}
+
+impl From<ObjectPgActionError> for ObjectMetadataActionFailure {
+    fn from(source: ObjectPgActionError) -> Self {
+        Self::Source(source)
+    }
+}
+
+impl From<StoreError> for ObjectMetadataActionFailure {
+    fn from(source: StoreError) -> Self {
+        Self::Source(source.into())
+    }
+}
+
+impl From<MetadataError> for ObjectMetadataActionFailure {
+    fn from(source: MetadataError) -> Self {
+        Self::Source(source.into())
+    }
+}
+
 /// Exhaustive logical outcome of an object-read storage operation.
 ///
 /// This deliberately omits PG, node, route, database, and command-log
@@ -2633,6 +2714,7 @@ pub enum ObjectReadFailureKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ObjectOperationFailureDiagnosticCategory {
     Operation(OperationFailureDiagnosticCategory),
+    ConflictingPendingTagging,
     InvalidRequest,
     StaleObjectReadSubject,
     StaleMultipartCompletionSnapshot,
@@ -2649,6 +2731,7 @@ impl ObjectOperationFailureDiagnosticCategory {
     const fn cause_label(self) -> &'static str {
         match self {
             Self::Operation(category) => category.cause_label(),
+            Self::ConflictingPendingTagging => "conflicting_pending_object_tagging",
             Self::InvalidRequest => "invalid_request",
             Self::StaleObjectReadSubject => "stale_object_read_subject",
             Self::StaleMultipartCompletionSnapshot => "stale_multipart_completion_snapshot",
@@ -3336,6 +3419,7 @@ pub enum ObjectMetadataMutationFailureKind {
     ObjectNotFound,
     ResourceExhausted,
     MetadataCommandContention,
+    ConflictingPendingTagging,
     RetryableConvergence,
     InternalError,
 }
@@ -3354,6 +3438,19 @@ pub struct ObjectMetadataMutationFailure {
 }
 
 impl ObjectMetadataMutationFailure {
+    pub(crate) fn from_action_failure(error: ObjectMetadataActionFailure) -> Self {
+        match error {
+            ObjectMetadataActionFailure::Source(source) => Self::from_object_pg_action(source),
+            ObjectMetadataActionFailure::ConflictingPendingTagging(_) => Self {
+                kind: ObjectMetadataMutationFailureKind::ConflictingPendingTagging,
+                diagnostic_category:
+                    ObjectOperationFailureDiagnosticCategory::ConflictingPendingTagging,
+                cause: StorageExecutionCause::Unclassified,
+                publication: PutPublicationKnowledge::PublicationExcluded,
+            },
+        }
+    }
+
     #[must_use]
     pub const fn execution_cause(&self) -> StorageExecutionCause {
         self.cause
@@ -3414,6 +3511,9 @@ impl ObjectMetadataMutationFailure {
             }
             ObjectMetadataMutationFailureKind::MetadataCommandContention => {
                 ObjectReadFailureKind::MetadataCommandContention
+            }
+            ObjectMetadataMutationFailureKind::ConflictingPendingTagging => {
+                ObjectReadFailureKind::InternalError
             }
             ObjectMetadataMutationFailureKind::RetryableConvergence => {
                 ObjectReadFailureKind::RetryableConvergence

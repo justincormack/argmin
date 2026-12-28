@@ -8355,11 +8355,11 @@ fn control_plane_peering_unix_object_metadata_old_primary_fails_closed_without_r
     assert!(
         matches!(
             err,
-            crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
+            crate::error::ObjectMetadataActionFailure::Source(crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
                 pg_id,
                 operation_epoch,
                 current_epoch: observed_current_epoch,
-            }) if pg_id == object_pg
+            })) if pg_id == object_pg
                 && operation_epoch == source_epoch
                 && observed_current_epoch == current_epoch
         ),
@@ -12073,11 +12073,11 @@ fn non_current_epoch_unix_object_metadata_update_fails_closed_without_remote_mut
     assert!(
         matches!(
             err,
-            crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
+            crate::error::ObjectMetadataActionFailure::Source(crate::ObjectPgActionError::Store(StoreError::StaleMetadataOperation {
                 pg_id,
                 operation_epoch,
                 current_epoch: observed_current_epoch,
-            }) if pg_id == object_pg
+            })) if pg_id == object_pg
                 && operation_epoch == stale_epoch
                 && observed_current_epoch == current_epoch
         ),

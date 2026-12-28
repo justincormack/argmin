@@ -2289,6 +2289,24 @@ pub mod test_support {
         )
     }
 
+    /// Build the two tagging conflicts from their producer-only action results.
+    #[must_use]
+    pub fn tagging_mutation_conflict_failures(
+    ) -> (BucketSnapshotLoadFailure, ObjectMetadataMutationFailure) {
+        (
+            BucketSnapshotLoadFailure::from_action_failure(
+                crate::error::BucketSubresourceActionFailure::ConflictingPendingTagging(
+                    crate::metadata_command::BucketTagConflictProof::for_test(),
+                ),
+            ),
+            ObjectMetadataMutationFailure::from_action_failure(
+                crate::error::ObjectMetadataActionFailure::ConflictingPendingTagging(
+                    crate::metadata_command::ObjectTagConflictProof::for_test(),
+                ),
+            ),
+        )
+    }
+
     /// Construct an opaque bucket-listing failure from its logical outcome.
     #[must_use]
     pub fn bucket_listing_failure_for_kind(kind: BucketListingFailureKind) -> BucketListingFailure {

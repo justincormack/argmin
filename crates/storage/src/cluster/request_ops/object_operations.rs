@@ -463,7 +463,7 @@ impl super::StorageCluster {
         route: super::ObjectMetadataMutationEffectRoute<'_>,
         mut require_valid_route: impl FnMut() -> Result<(), StoreError>,
         mut action: impl FnMut(&StoredObject) -> Result<(T, VersionId, PutObjectMetadataMutation), E>,
-    ) -> Result<Result<T, E>, ObjectPgActionError> {
+    ) -> Result<Result<T, E>, crate::error::ObjectMetadataActionFailure> {
         let publisher = crate::metadata_command::metadata_command_publisher!(PutObjectMetadataIf);
         let super::ObjectMetadataMutationEffectRoute {
             pg_id: object_pg_id,
@@ -512,7 +512,7 @@ impl super::StorageCluster {
                                         .bucket_write_reservation
                                         .bucket_execution_generation,
                                 },
-                            ));
+                            ).into());
                         }
                         let snapshot_version_id = match requested_version_id {
                             Some(version_id) => {
@@ -544,6 +544,8 @@ impl super::StorageCluster {
                             Ok(command) => command,
                             Err(error) => return Ok(Err(error)),
                         };
+                        let is_put_tagging =
+                            matches!(&mutation, PutObjectMetadataMutation::PutTags(_));
                         let expected = Self::put_object_metadata_command_from_stored(
                             &stored,
                             version_id,
@@ -551,9 +553,17 @@ impl super::StorageCluster {
                             update.bucket_write_reservation.clone(),
                         )?;
                         if update.as_ref() != &expected {
+                            if is_put_tagging {
+                                if let Some(proof) = update.conflicting_tags_with(&expected) {
+                                    return Err(
+                                        crate::error::ObjectMetadataActionFailure::ConflictingPendingTagging(proof),
+                                    );
+                                }
+                            }
                             return Err(super::conflicting_pending_object_metadata_command(
                                 "conflicting pending command for object metadata update",
-                            ));
+                            )
+                            .into());
                         }
                         require_valid_route().map_err(ObjectPgActionError::Store)?;
                         loop {
@@ -607,9 +617,9 @@ impl super::StorageCluster {
                     continue;
                 }
                 Err(error) => {
-                    return Err(super::bucket_snapshot_error_to_object_pg_action_error(
-                        error,
-                    ));
+                    return Err(
+                        super::bucket_snapshot_error_to_object_pg_action_error(error).into(),
+                    );
                 }
             };
             let bucket_write_reservation = BucketWriteReservationProof::from(&reservation.record);
@@ -632,7 +642,7 @@ impl super::StorageCluster {
                         bucket_execution_generation: bucket_write_reservation
                             .bucket_execution_generation,
                     },
-                ));
+                ).into());
             }
 
             if snapshot_retry_phase.pending_drain_allowed()
@@ -646,7 +656,7 @@ impl super::StorageCluster {
 
             if let Err(error) = require_valid_route() {
                 release_bucket_write_proof!()?;
-                return Err(ObjectPgActionError::Store(error));
+                return Err(ObjectPgActionError::Store(error).into());
             }
             let stored = match put_object_metadata_route
                 .load_put_object_metadata_snapshot(requested_version_id)
@@ -654,7 +664,7 @@ impl super::StorageCluster {
                 Ok(stored) => stored,
                 Err(error) => {
                     release_bucket_write_proof!()?;
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
             let (value, version_id, mutation) = match action(&stored) {
@@ -667,7 +677,7 @@ impl super::StorageCluster {
             let mut evaluated_attempt = snapshot_retry_phase.snapshot_evaluated();
             if let Err(error) = require_valid_route() {
                 release_bucket_write_proof!()?;
-                return Err(ObjectPgActionError::Store(error));
+                return Err(ObjectPgActionError::Store(error).into());
             }
             let command = match put_object_metadata_route.build_put_object_metadata_command(
                 BuildPutObjectMetadataCommandReq {
@@ -713,7 +723,7 @@ impl super::StorageCluster {
             };
             if let Err(error) = require_valid_route() {
                 release_bucket_write_proof!()?;
-                return Err(ObjectPgActionError::Store(error));
+                return Err(ObjectPgActionError::Store(error).into());
             }
             let mut install_may_have_applied = false;
             let install = match self
@@ -772,7 +782,7 @@ impl super::StorageCluster {
                     ) => return Ok(Ok(value)),
                     Ok(NewObjectMetadataCommandApplyOutcome::Reinspect(_)) => continue 'request,
                     Ok(NewObjectMetadataCommandApplyOutcome::Abandoned(error)) => {
-                        return Err(error);
+                        return Err(error.into());
                     }
                     Err(error) => self
                         .retry_exact_snapshot_sensitive_metadata_command_after_error(
@@ -793,7 +803,7 @@ impl super::StorageCluster {
         key: &ObjectKey,
         requested_version_id: Option<VersionId>,
         action: impl FnMut(&StoredObject) -> Result<(T, VersionId, PutObjectMetadataMutation), E>,
-    ) -> Result<Result<T, E>, ObjectPgActionError> {
+    ) -> Result<Result<T, E>, crate::error::ObjectMetadataActionFailure> {
         self.put_object_metadata_if_with_route_validation(
             super::ObjectMetadataMutationEffectRoute {
                 pg_id: self.object_metadata_pg(bucket, key),
@@ -816,7 +826,7 @@ impl super::StorageCluster {
         version_id: Option<VersionId>,
         tags: &str,
         mut action: impl FnMut(&StoredObject) -> Result<VersionId, E>,
-    ) -> Result<Result<VersionId, E>, ObjectPgActionError> {
+    ) -> Result<Result<VersionId, E>, crate::error::ObjectMetadataActionFailure> {
         self.put_object_metadata_if(bucket, key, version_id, |stored| {
             let version_id = action(stored)?;
             Ok((
@@ -834,7 +844,7 @@ impl super::StorageCluster {
         key: &ObjectKey,
         version_id: Option<VersionId>,
         mut action: impl FnMut(&StoredObject) -> Result<VersionId, E>,
-    ) -> Result<Result<(), E>, ObjectPgActionError> {
+    ) -> Result<Result<(), E>, crate::error::ObjectMetadataActionFailure> {
         self.put_object_metadata_if(bucket, key, version_id, |stored| {
             let version_id = action(stored)?;
             Ok(((), version_id, PutObjectMetadataMutation::DeleteTags))
@@ -850,7 +860,7 @@ impl super::StorageCluster {
         version_id: Option<VersionId>,
         retention: ObjectRetention,
         mut action: impl FnMut(&StoredObject) -> Result<VersionId, E>,
-    ) -> Result<Result<VersionId, E>, ObjectPgActionError> {
+    ) -> Result<Result<VersionId, E>, crate::error::ObjectMetadataActionFailure> {
         self.put_object_metadata_if(bucket, key, version_id, |stored| {
             let version_id = action(stored)?;
             Ok((
@@ -870,7 +880,7 @@ impl super::StorageCluster {
         version_id: Option<VersionId>,
         legal_hold: StoredLegalHoldStatus,
         mut action: impl FnMut(&StoredObject) -> Result<VersionId, E>,
-    ) -> Result<Result<VersionId, E>, ObjectPgActionError> {
+    ) -> Result<Result<VersionId, E>, crate::error::ObjectMetadataActionFailure> {
         self.put_object_metadata_if(bucket, key, version_id, |stored| {
             let version_id = action(stored)?;
             Ok((
@@ -888,7 +898,7 @@ impl super::StorageCluster {
         key: &ObjectKey,
         version_id: Option<VersionId>,
         mut action: impl FnMut(&StoredObject) -> Result<(VersionId, AclGrants, bool), E>,
-    ) -> Result<Result<VersionId, E>, ObjectPgActionError> {
+    ) -> Result<Result<VersionId, E>, crate::error::ObjectMetadataActionFailure> {
         self.put_object_metadata_if(bucket, key, version_id, |stored| {
             let (version_id, acl_grants, public_read) = action(stored)?;
             Ok((
