@@ -122,6 +122,9 @@ static STORAGE_RPC_PENDING_ENVELOPE_COMPLETED_TOTAL: AtomicU64 = AtomicU64::new(
 static STORAGE_RPC_PENDING_ENVELOPE_LONG_RUNNING_TOTAL: AtomicU64 = AtomicU64::new(0);
 static STORAGE_RPC_PENDING_ENVELOPE_LONG_RUNNING_US_MAX: AtomicU64 = AtomicU64::new(0);
 static STORAGE_RPC_PENDING_ENVELOPE_ACTIVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static SHARD_SCAVENGER_PHYSICAL_PG_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SHARD_SCAVENGER_FILES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SHARD_SCAVENGER_PASS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SHARD_SCAVENGER_OBSERVATION_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SHARD_SCAVENGER_SCAN_INCOMPLETE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static METADATA_COMMAND_CONFLICT_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -2807,6 +2810,9 @@ pub struct MetricsSnapshot {
     pub storage_rpc_pending_envelope_oldest_active_us: u64,
     pub storage_rpc_pending_envelope_oldest_active_node_id: u64,
     pub storage_rpc_pending_envelope_oldest_active_request_id: u64,
+    pub shard_scavenger_physical_pg_total: u64,
+    pub shard_scavenger_files_total: u64,
+    pub shard_scavenger_pass_total: u64,
     pub shard_scavenger_observation_total: u64,
     pub shard_scavenger_scan_incomplete_total: u64,
     pub metadata_command_conflict_total: u64,
@@ -3002,6 +3008,18 @@ impl MetricsSnapshot {
             (
                 "storage_rpc_pending_envelope_oldest_active_request_id",
                 self.storage_rpc_pending_envelope_oldest_active_request_id,
+            ),
+            (
+                "shard_scavenger_physical_pg_total",
+                self.shard_scavenger_physical_pg_total,
+            ),
+            (
+                "shard_scavenger_files_total",
+                self.shard_scavenger_files_total,
+            ),
+            (
+                "shard_scavenger_pass_total",
+                self.shard_scavenger_pass_total,
             ),
             (
                 "shard_scavenger_observation_total",
@@ -3597,6 +3615,10 @@ pub fn metrics_snapshot() -> MetricsSnapshot {
         storage_rpc_pending_envelope_oldest_active_us: pending_envelope_oldest_active.0,
         storage_rpc_pending_envelope_oldest_active_node_id: pending_envelope_oldest_active.1,
         storage_rpc_pending_envelope_oldest_active_request_id: pending_envelope_oldest_active.2,
+        shard_scavenger_physical_pg_total: SHARD_SCAVENGER_PHYSICAL_PG_TOTAL
+            .load(Ordering::Relaxed),
+        shard_scavenger_files_total: SHARD_SCAVENGER_FILES_TOTAL.load(Ordering::Relaxed),
+        shard_scavenger_pass_total: SHARD_SCAVENGER_PASS_TOTAL.load(Ordering::Relaxed),
         shard_scavenger_observation_total: SHARD_SCAVENGER_OBSERVATION_TOTAL
             .load(Ordering::Relaxed),
         shard_scavenger_scan_incomplete_total: SHARD_SCAVENGER_SCAN_INCOMPLETE_TOTAL
@@ -5070,6 +5092,17 @@ pub fn emit_storage_rpc_admission_timeout(
             summary.node_id, summary.rpc_kind, admission_class, summary.wait_us, summary.timeout_us
         )),
     )
+}
+
+/// Count only successfully audited physical PGs, including healthy ones.
+pub fn record_shard_scavenger_pg(files: usize) {
+    SHARD_SCAVENGER_FILES_TOTAL.fetch_add(files as u64, Ordering::Relaxed);
+    SHARD_SCAVENGER_PHYSICAL_PG_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The cursor finished a traversal. Check scan-incomplete events separately.
+pub fn record_shard_scavenger_pass() {
+    SHARD_SCAVENGER_PASS_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn emit_shard_scavenger_observation(

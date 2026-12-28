@@ -3,7 +3,8 @@
 
 import unittest
 
-from _workload import DEPTH, annotate, join, merge, parse_metrics
+from _workload_debt import Probe, evaluate, quiet
+from _workload import DEPTH, audit_progress, annotate, join, merge, parse_metrics
 
 
 def sample(tick, completed, identity="1:40"):
@@ -116,6 +117,88 @@ object_payload_reclaim_outstanding_depth 0
         self.assertEqual(result["issues"]["missing_interval"], 1)
         self.assertIn("clock_unreliable", result["issues"])
         self.assertIsNone(result["final_outstanding"])
+
+
+class Interference(unittest.TestCase):
+    report = {"timeline": {"start_unix_us": 25000}, "elapsed_us": 75000}
+
+    @staticmethod
+    def observation(tick, roots, applied=65, checkpoint=65):
+        row = sample(tick, 0)
+        row["metrics"][DEPTH] = 0
+        row["issues"] = []
+        row["pgs"] = [dict(roots=roots, epoch=1, applied=applied, checkpoint=checkpoint)]
+        return row
+
+    def test_drain_requires_both_durable_signals_and_two_post_exit_observations(self):
+        rows = [self.observation(0, 0, 1, 1), self.observation(1, 12, 65, 1),
+                self.observation(2, 7), self.observation(3, 0), self.observation(4, 0)]
+        self.assertFalse(quiet(rows[2]))
+        result = evaluate(rows, self.report, self.report, 95000, 1)
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["confirmed_clear_us_after_exit"], 105100)
+        self.assertEqual(result["progress"], {"net_root_decreases": 12, "due_pgs_checkpointed": 1})
+        result = evaluate(rows[:-1], self.report, self.report, 95000, 1)
+        self.assertIn("drain_unconfirmed", result["issues"])
+
+    def test_late_clear_does_not_override_residual(self):
+        rows = [self.observation(0, 0, 1, 1), self.observation(1, 4, 65, 1),
+                self.observation(3, 3), self.observation(22, 0), self.observation(23, 0)]
+        result = evaluate(rows, self.report, self.report, 95000, 1)
+        self.assertEqual(result["remaining"], {"roots": 3, "due_pgs": 0})
+        self.assertIsNone(result["confirmed_clear_us_after_exit"])
+
+    def test_outside_overlap_missing_and_restart_fail_closed(self):
+        rows = [self.observation(0, 0, 1, 1), self.observation(1, 0, 64, 1),
+                self.observation(2, 7, 65, 1), self.observation(3, 0), self.observation(4, 0)]
+        rows[3]["issues"] = ["restart"]
+        rows[4]["pgs"] = None
+        result = evaluate(rows, self.report, self.report, 95000, 1)
+        self.assertCountEqual(result["issues"], ["no_checkpoint_pressure", "no_reclaim_pressure",
+                                                 "incomplete_debt_samples", "drain_unconfirmed"])
+        self.assertIsNone(result["remaining"])
+
+    def test_audit_needs_a_complete_traversal_and_physical_work(self):
+        rows = [self.observation(1, 0), self.observation(2, 0)]
+        for i, row in enumerate(rows):
+            row["metrics"].update(shard_scavenger_pass_total=i, shard_scavenger_files_total=32*i,
+                                  shard_scavenger_physical_pg_total=4*i, shard_scavenger_scan_incomplete_total=0)
+        report = dict(self.report, elapsed_us=100000)
+        self.assertEqual(audit_progress(report, rows, 8)["issue"], "unconfirmed_audit_pass")
+        rows[1]["metrics"]["shard_scavenger_pass_total"] = 2
+        self.assertNotIn("issue", audit_progress(report, rows, 8))
+        self.assertEqual(audit_progress(report, rows, 9)["issue"], "insufficient_audit_files")
+        rows[1]["metrics"]["shard_scavenger_scan_incomplete_total"] = 1
+        self.assertEqual(audit_progress(report, rows, 8)["issue"], "incomplete_audit_scan")
+
+    @unittest.skipUnless(__import__("sys").platform == "linux", "requires process file descriptors")
+    def test_read_only_probe_matches_server_and_writer(self):
+        import contextlib
+        import os
+        from pathlib import Path
+        import sqlite3
+        import tempfile
+        with tempfile.TemporaryDirectory() as root, contextlib.ExitStack() as stack:
+            path = Path(root) / "node-0000/pg-0000/metadata.db"
+            path.parent.mkdir(parents=True)
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(path)))
+            db.executescript("""
+                CREATE TABLE metadata_command_replica_state(singleton, cluster_epoch, applied_log_index);
+                INSERT INTO metadata_command_replica_state VALUES (0, 2, 66);
+                CREATE TABLE metadata_command_checkpoints(cluster_epoch, pg_id, applied_log_index);
+                INSERT INTO metadata_command_checkpoints VALUES (1,0,55), (2,0,2);
+                CREATE TABLE object_segments_reclaims(bucket, key);
+                INSERT INTO object_segments_reclaims VALUES ('a','w/objects/01'), ('b','w/objects/01'),
+                    ('a','w/owner'), ('a','w/objects-other/01'), ('a','x/objects/01');
+            """)
+            writer = dict(namespace="w", dataset=dict(bucket="a"))
+            probe = Probe(stack, Path(root), os.getpid(), writer)
+            self.assertEqual(probe.read(), [dict(roots=1, epoch=2, applied=66, checkpoint=2)])
+            with self.assertRaises(sqlite3.OperationalError):
+                probe.connections[0].execute("DELETE FROM object_segments_reclaims")
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                probe.read()
 
 
 if __name__ == "__main__":

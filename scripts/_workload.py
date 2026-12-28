@@ -13,6 +13,9 @@ GAUGES = {
     "shard_backfill_queue_depth",
 }
 COUNTERS = {
+    "shard_scavenger_pass_total", "shard_scavenger_physical_pg_total",
+    "shard_scavenger_files_total", "shard_scavenger_scan_incomplete_total",
+    "metadata_command_checkpoint_record_recorded_total", "metadata_command_checkpoint_record_failed_total",
     "request_admission_wait_total", "request_admission_wait_us_total",
     "request_admission_timeout_total", "storage_rpc_admission_wait_total",
     "storage_rpc_admission_timeout_total", "storage_rpc_admission_wait_us_total",
@@ -221,3 +224,26 @@ def phase_summary(report, result):
                   peak, depths[-1] if depths else None]
         lines.append(" ".join("NA" if f is None else str(f) for f in fields))
     return lines
+
+
+def audit_progress(report, samples, minimum):
+    """Bracket one whole traversal, even if the first sample caught a partial pass."""
+    start = report["timeline"]["start_unix_us"]
+    stop = start + report["elapsed_us"]
+    keys = ("shard_scavenger_pass_total", "shard_scavenger_physical_pg_total",
+            "shard_scavenger_files_total", "shard_scavenger_scan_incomplete_total")
+    rows = [s for s in samples if start <= s["unix_us"] - s["uncertainty_us"]
+            and s["unix_us"] + s["uncertainty_us"] < stop]
+    result = {"min_files_per_pg": minimum}
+    if not rows or any(s["issues"] or not all(k in s["metrics"] for k in keys) for s in rows):
+        result["issue"] = "incomplete_audit_samples"
+        return result
+    passes, pgs, files, errors = (rows[-1]["metrics"][k] - rows[0]["metrics"][k] for k in keys)
+    result.update(passes=passes, physical_pgs=pgs, files=files, incomplete_scans=errors)
+    if errors:
+        result["issue"] = "incomplete_audit_scan"
+    elif passes < 2:
+        result["issue"] = "unconfirmed_audit_pass"
+    elif not pgs or files < minimum * pgs:
+        result["issue"] = "insufficient_audit_files"
+    return result

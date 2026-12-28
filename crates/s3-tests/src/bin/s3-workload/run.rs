@@ -11,7 +11,7 @@ use tokio::{
 };
 
 mod schedule;
-pub use schedule::{scheduled, Schedule};
+pub use schedule::{scheduled, scheduled_with_cleanup, Schedule};
 
 use crate::{
     dataset::{Manifest, Stream},

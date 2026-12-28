@@ -709,6 +709,7 @@ impl StorageCluster {
 
             observations.extend(observation_route.list_shard_scavenger_observations()?);
 
+        observability::record_shard_scavenger_pg(file_locations.len());
         pass.current_unreferenced.extend(current_unreferenced);
         pass.referenced_scans.remove(&data_pg_id);
         pass.next_pg_index += 1;

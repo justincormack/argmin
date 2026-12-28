@@ -354,3 +354,81 @@ async fn timeline_fractional_intervals_and_phase_boundary_share_one_bin() {
     cfg.sample_ms = Some(0);
     assert!(cfg.validate(&m).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dense_arrivals_leave_cleanup_free_to_run() {
+    let mut cfg = config();
+    cfg.phases[0].arrivals = 1000;
+    cfg.phases[0].workload = Workload::HeadGet;
+    let endpoint = Delayed {
+        latency_ms: 5,
+        ..Default::default()
+    };
+    let m = dataset();
+    let (report, cleanup) = scheduled_with_cleanup(
+        &endpoint,
+        &m,
+        &cfg,
+        Instant::now() + Duration::from_millis(100),
+        async { tokio::time::sleep(Duration::from_millis(300)).await },
+    )
+    .await
+    .unwrap();
+
+    // A single worker is deliberately saturated. Only issued requests count.
+    check_counts(&report.phases[0]);
+    assert!(cleanup.overlapping_requests > 0);
+    assert!(endpoint
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(at, _, _)| *at >= cleanup.finished));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_in_idle_phase_has_no_foreground_overlap() {
+    let mut cfg = config();
+    cfg.phases[0].arrivals = 1;
+    cfg.phases[0].workload = Workload::HeadGet;
+    cfg.phases.insert(
+        0,
+        Phase {
+            name: "idle".into(),
+            duration_ms: 500,
+            arrivals: 0,
+            workload: Workload::HeadGet,
+        },
+    );
+    let m = dataset();
+    let endpoint = Delayed::default();
+    let (report, cleanup) = scheduled_with_cleanup(
+        &endpoint,
+        &m,
+        &cfg,
+        Instant::now() + Duration::from_millis(100),
+        async { tokio::time::sleep(Duration::from_millis(10)).await },
+    )
+    .await
+    .unwrap();
+
+    assert!(report.success());
+    assert!(endpoint.calls.lock().unwrap()[0].0 >= cleanup.finished);
+    assert_eq!(cleanup.overlapping_requests, 0);
+}
+
+#[test]
+fn cleanup_window_intersects_only_active_request_time() {
+    let start = Instant::now();
+    let before = start - Duration::from_millis(1);
+    let end = start + Duration::from_millis(1);
+    let after = end + Duration::from_millis(1);
+    let window = Window {
+        start: Some(start),
+        end: Some(end),
+    };
+    assert!(!window.overlaps(before, start));
+    assert!(!window.overlaps(end, after));
+    assert!(window.overlaps(before, after));
+    assert!(window.overlaps(start, end));
+}

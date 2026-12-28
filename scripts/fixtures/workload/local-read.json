@@ -1,0 +1,9 @@
+{
+  "concurrency": 4,
+  "verify_every": 1,
+  "max_seconds": 10,
+  "sample_ms": 250,
+  "phases": [
+    {"name": "read", "duration_ms": 3000, "arrivals": 60, "workload": "head-get"}
+  ]
+}

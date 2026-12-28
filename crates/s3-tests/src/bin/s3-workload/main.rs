@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod dataset;
+mod local;
 mod run;
 mod stats;
 
@@ -21,6 +22,10 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 fn failure<E: ProvideErrorMetadata>(err: SdkError<E>) -> String {
     if let Some(code) = err.as_service_error().and_then(|e| e.code()) {
         return code.to_owned();
+    }
+    // HEAD errors often have an empty body and no modeled S3 error code.
+    if let Some(response) = err.raw_response() {
+        return format!("HTTP{}", response.status().as_u16());
     }
     match err {
         SdkError::TimeoutError(_) => "Timeout",
@@ -66,11 +71,28 @@ const USAGE: &str = "s3-workload prepare DATASET.json MANIFEST.json
 s3-workload run MANIFEST.json RUN.json
 s3-workload reset MANIFEST.json
 s3-workload cleanup MANIFEST.json
+s3-workload local-scenario expire|abort|delete COUNT RUN.json (disposable local server)
 Set ARGMIN_WORKLOAD_ACCESS_KEY, ARGMIN_WORKLOAD_SECRET_KEY and optionally ARGMIN_WORKLOAD_CA.
 See guides/s3-workload.md. Use only a dedicated unversioned test bucket.";
 
 async fn execute(args: &[String]) -> Result<()> {
+    if let [cmd, kind, count, schedule] = args {
+        if cmd == "local-scenario" {
+            return local::execute(kind, count, read(schedule)?).await;
+        }
+    }
     let (manifest, path) = match args {
+        [cmd, path] if cmd == "uat-prepare" => (
+            Manifest::for_uat(
+                env::var("S3_TEST_ENDPOINT").map_err(|_| "missing UAT endpoint")?,
+                env::var("ARGMIN_REGION").map_err(|_| "missing UAT region")?,
+                env::var("ARGMIN_PG_COUNT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("missing UAT PG count")?,
+            )?,
+            path,
+        ),
         [cmd, config, path] if cmd == "prepare" => (Manifest::new(read(config)?)?, path),
         [cmd, path, _] if cmd == "run" => (read(path)?, path),
         [cmd, path] if cmd == "cleanup" || cmd == "reset" => (read(path)?, path),
@@ -93,14 +115,22 @@ async fn execute(args: &[String]) -> Result<()> {
         &credential("ARGMIN_WORKLOAD_SECRET_KEY")?,
         ca.as_deref(),
     );
+    if args[0] == "uat-prepare" {
+        client
+            .create_bucket()
+            .bucket(&manifest.dataset.bucket)
+            .send()
+            .await
+            .map_err(failure)?;
+    }
     manifest.check_bucket(&client).await?;
-    if args[0] == "prepare" {
+    if matches!(args[0].as_str(), "prepare" | "uat-prepare") {
         manifest.save(Path::new(path))?;
         manifest.claim(&client).await?;
     }
     manifest.check_owner(&client).await?;
     match args[0].as_str() {
-        "prepare" | "reset" => manifest.populate(&client).await,
+        "prepare" | "uat-prepare" | "reset" => manifest.populate(&client).await,
         "cleanup" => manifest.cleanup(&client).await,
         "run" => {
             let config: Run = read(&args[2])?;

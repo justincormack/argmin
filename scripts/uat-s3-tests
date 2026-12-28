@@ -35,6 +35,7 @@ Options:
                          route-change-full-restart, pg-backfill-migration,
                          metadata-pg-migration, metadata-pg-migration-failover,
                          cleanup-versioned-stress
+  --workload-dir PATH    Pair a focused repair, movement or restart smoke with scheduled reads
   --binary PATH          Run an already-built argmin-s3-compatible binary
                          (local debug endpoint defaults off unless explicitly enabled)
   --release              Use a release argmin-s3 binary
@@ -67,10 +68,18 @@ cleanup=0
 keep_temp_data_dir=0
 keep_failed_temp_data_dir=0
 server_binary=""
+workload_dir=""
+workload_created=0
+workload_pid=""
 cargo_args=()
 
 while (($#)); do
     case "$1" in
+        --workload-dir)
+            [[ -n "${2:-}" ]] || die "--workload-dir requires a new output path"
+            workload_dir="$2"
+            shift 2
+            ;;
         --listen)
             [[ $# -ge 2 ]] || die "--listen requires a value"
             listen_addr="$2"
@@ -140,6 +149,20 @@ while (($#)); do
 done
 
 cd "$ROOT"
+
+if [[ -n "$workload_dir" ]]; then
+    case "$smoke" in
+        shard-repair|pg-backfill-migration|metadata-pg-migration|route-change|route-change-control-plane-restart) ;;
+        *) die "--workload-dir requires a supported repair, migration or route-change smoke" ;;
+    esac
+    [[ "$repeat_count" == 1 && -z "$data_dir" ]] || die "use a single iteration and temporary data for --workload-dir"
+fi
+
+workload_event() {
+    if [[ -n "$workload_dir" ]]; then
+        printf '%s\t%s\n' "${EPOCHREALTIME/./}" "$1" >>"$workload_dir/events.tsv"
+    fi
+}
 
 if [[ -n "$server_binary" && "$release" -eq 1 ]]; then
     die "--binary cannot be combined with --release"
@@ -2328,6 +2351,10 @@ cleanup_server() {
     # disarmed first. A second pass can block on diagnostics after the server
     # processes have already stopped.
     trap - EXIT INT TERM
+    if [[ -n "$workload_pid" ]]; then
+        kill "$workload_pid" 2>/dev/null || true
+        wait "$workload_pid" 2>/dev/null || true
+    fi
     if [[ -n "${metrics_sampler_pid:-}" ]] && kill -0 "$metrics_sampler_pid" 2>/dev/null; then
         kill "$metrics_sampler_pid" 2>/dev/null || true
         wait "$metrics_sampler_pid" 2>/dev/null || true
@@ -2336,6 +2363,12 @@ cleanup_server() {
         echo "== argmin-s3 UAT frontend flight recorder dump request ==" >&2
         if ! curl -k -sS -X POST "$endpoint/__argmin/debug/flight-recorder/dump" >/dev/null 2>&1; then
             echo "frontend flight recorder dump request failed" >&2
+        fi
+    fi
+    if ((workload_created)); then
+        printf '%s\n' "$status" >"$workload_dir/uat-exit" || true
+        if [[ -f "$logs_dir/frontend-metrics-samples.log" ]]; then
+            cp "$logs_dir/frontend-metrics-samples.log" "$workload_dir/metrics.log" || true
         fi
     fi
     print_control_plane_runtime_map_diagnostics
@@ -2467,6 +2500,14 @@ elif [[ "$smoke" == "storage-node-kill-fails-closed" || "$smoke" == "storage-nod
     print_command cargo build -p s3-tests --features uat-pg-topology --bin uat_pg_backfill_smoke
     cargo build -p s3-tests --features uat-pg-topology --bin uat_pg_backfill_smoke
     pg_backfill_smoke_cmd=("$ROOT/target/debug/uat_pg_backfill_smoke")
+fi
+
+if [[ -n "$workload_dir" ]]; then
+    local_debug_endpoint_enabled || die "workload requires local debug metrics"
+    mkdir -m 700 -- "$workload_dir"
+    workload_created=1
+    source "$ROOT/scripts/_workload-uat.sh"
+    cargo build -p s3-tests --bin s3-workload
 fi
 
 if [[ "$topology" == "local" ]]; then
@@ -2657,6 +2698,7 @@ run_shard_repair_smoke() {
     "${shard_repair_smoke_cmd[@]}" put "$bucket_file" "$key" "$body_file"
 
     wait_for_storage_shard_files "$((ARGMIN_EC_K + ARGMIN_EC_M))" 10 "$shard_marker"
+    workload_event trigger
     corrupt_storage_data_shard_file "$corrupted_path_file" "$shard_marker"
     cp "$(cat "$corrupted_path_file")" "$corrupted_copy"
 
@@ -2673,6 +2715,7 @@ run_shard_repair_smoke() {
     "${shard_repair_smoke_cmd[@]}" get "$bucket_file" "$key" "$body_file"
 
     wait_for_shard_repair_completion_metrics "$metrics_path" 20
+    workload_event progress
     if cmp -s "$(cat "$corrupted_path_file")" "$corrupted_copy"; then
         die "shard repair metrics completed but corrupted shard file did not change"
     fi
@@ -2683,6 +2726,7 @@ run_shard_repair_smoke() {
     printf '\n'
     "${shard_repair_smoke_cmd[@]}" get "$bucket_file" "$key" "$body_file"
 
+    workload_event verified
     echo "== argmin-s3 UAT shard repair cleanup =="
     printf '+'
     printf ' %q' "${shard_repair_smoke_cmd[@]}" cleanup "$bucket_file" "$key"
@@ -2818,6 +2862,7 @@ run_route_change_smoke() {
     print_command "${pg_backfill_smoke_cmd[@]}" list-versions-contains "$bucket_file" "$old_key"
     "${pg_backfill_smoke_cmd[@]}" list-versions-contains "$bucket_file" "$old_key"
 
+    workload_event trigger
     set_pg_acting_set "route-change moved data PG to nodes 0,2" "$data_pg" 0 2
     if [[ "$smoke" == "route-change-node-restart" ]]; then
         echo "== argmin-s3 UAT route-change restart newly added storage node during data-PG move =="
@@ -2845,6 +2890,7 @@ run_route_change_smoke() {
         wait_for_target_pg_runtime_installed "$data_pg" "0:2" 30 "$metrics_path"
     fi
 
+    workload_event progress
     echo "== argmin-s3 UAT route-change post-change retained reads and listings =="
     print_command "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$old_key" "$old_body_file"
     "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$old_key" "$old_body_file"
@@ -2871,6 +2917,7 @@ run_route_change_smoke() {
     print_command "${pg_backfill_smoke_cmd[@]}" list-versions-contains "$bucket_file" "$old_key" "$new_key"
     "${pg_backfill_smoke_cmd[@]}" list-versions-contains "$bucket_file" "$old_key" "$new_key"
 
+    workload_event verified
     echo "PASS: route-change UAT smoke preserved read/list visibility and accepted new writes after a data-PG acting-set change"
 }
 
@@ -2984,6 +3031,7 @@ run_pg_backfill_migration_smoke() {
     min_target_backfilled="$(($(latest_metric_family_label_sum "$metrics_path" shard_backfill_backfilled_by_pg_total pg_id "$data_pg") + 1))"
     min_target_completed="$(($(latest_metric_family_label_sum "$metrics_path" shard_backfill_complete_succeeded_by_pg_total pg_id "$data_pg") + 1))"
 
+    workload_event trigger
     set_pg_acting_set "desired placement nodes 0,2" "$data_pg" 0 2
     wait_for_target_pg_runtime_installed "$data_pg" "0:2" 20 "$metrics_path"
     if ((${#old_floor_nodes_needing_signal[@]})); then
@@ -3036,12 +3084,14 @@ run_pg_backfill_migration_smoke() {
         "$min_target_backfilled" \
         "$min_target_completed"
 
+    workload_event progress
     echo "== argmin-s3 UAT PG backfill post-backfill reads =="
     print_command "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$old_key" "$old_body_file"
     "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$old_key" "$old_body_file"
     print_command "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$new_key" "$new_body_file"
     "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$new_key" "$new_body_file"
 
+    workload_event verified
     echo "PASS: PG backfill migration UAT smoke migrated an old-placement object after an acting-set change"
 }
 
@@ -3087,10 +3137,12 @@ run_metadata_pg_migration_smoke() {
     if [[ "$smoke" == "metadata-pg-migration-failover" ]]; then
         transfer_pg_metadata_expect_injected_failure "after-fence" "non-overlap destination nodes 2,3 before export" "$target_metadata_pg" 2 3
     fi
+    workload_event trigger
     transfer_pg_metadata "non-overlap destination nodes 2,3" "$target_metadata_pg" 2 3
     wait_for_control_plane_pg_active "$target_metadata_pg" 20 "2:3"
     wait_for_serving_runtime_installed 20 "$metrics_path"
 
+    workload_event progress
     echo "== argmin-s3 UAT metadata PG migration post-transfer read =="
     print_command "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$old_key" "$old_body_file"
     "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$old_key" "$old_body_file"
@@ -3199,6 +3251,7 @@ run_metadata_pg_migration_smoke() {
     print_command "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$final_key" "$final_body_file"
     "${pg_backfill_smoke_cmd[@]}" get "$bucket_file" "$final_key" "$final_body_file"
 
+    workload_event verified
     echo "PASS: metadata PG migration UAT smoke transferred PG $target_metadata_pg from nodes 0,1 to nodes 2,3 and back"
 }
 
@@ -3403,6 +3456,10 @@ assert_pg_backfill_migration_final_clean() {
     done
 }
 
+if [[ -n "$workload_dir" ]]; then
+    start_workload
+fi
+
 if [[ "$replicated_history" == 1 || "$smoke" == "history-storage-return" || "$smoke" == "history-storage-cycles" ]]; then
     source "$ROOT/scripts/_history-storage-return.sh"
     run_storage_trials
@@ -3458,7 +3515,8 @@ elif [[ "$smoke" == "route-change" || "$smoke" == "route-change-node-restart" ||
         cleanup_route_change_smoke "$iteration"
     done
 elif [[ "$smoke" == "pg-backfill-migration" ]]; then
-    pg_backfill_metrics_log="$logs_dir/frontend-metrics-samples.log"
+    # Each ad hoc scrape truncates its file. Keep the periodic sampler intact.
+    pg_backfill_metrics_log="$logs_dir/pg-backfill-current.prom"
     sample_frontend_metrics "$pg_backfill_metrics_log"
     pg_backfill_initial_candidate_failed="$(latest_metric_sample_value "$pg_backfill_metrics_log" shard_backfill_candidate_failed_total)"
     pg_backfill_initial_scan_error="$(latest_metric_sample_value "$pg_backfill_metrics_log" shard_backfill_candidate_scan_error_total)"
@@ -3491,4 +3549,8 @@ elif [[ "$smoke" == "cleanup-versioned-stress" ]]; then
     done
 else
     run_nextest "s3-tests" "${cargo_args[@]}"
+fi
+
+if [[ -n "$workload_dir" ]]; then
+    finish_workload
 fi

@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -150,7 +150,7 @@ impl Report<'_> {
     }
 }
 
-trait Endpoint: Clone + Send + Sync + 'static {
+pub(crate) trait Endpoint: Clone + Send + Sync + 'static {
     fn send(
         &self,
         m: &Manifest,
@@ -259,12 +259,13 @@ impl Arrival {
     }
 }
 
-struct Pool {
+struct Pool<F> {
+    observe: F,
     idle: VecDeque<Worker>,
     tasks: JoinSet<Completion>,
 }
 
-impl Pool {
+impl<F: FnMut(Instant, Instant)> Pool<F> {
     fn finish(
         &mut self,
         report: &mut Report<'_>,
@@ -286,6 +287,7 @@ impl Pool {
                 t.observe(&done, sent);
             }
             for req in done.requests {
+                (self.observe)(req.started, req.finished);
                 phase
                     .operations
                     .entry(req.op)
@@ -313,6 +315,70 @@ pub async fn scheduled<'a>(
     drive(c, m, config, wait_for_arrival).await
 }
 
+// Request samples can reach the coordinator long after cleanup ends. Compare
+// the original SDK intervals, including requests in flight at the trigger.
+#[derive(Default)]
+struct Window {
+    start: Option<Instant>,
+    end: Option<Instant>,
+}
+
+impl Window {
+    fn overlaps(&self, started: Instant, finished: Instant) -> bool {
+        self.start.is_some_and(|start| start < finished) && self.end.is_none_or(|end| started < end)
+    }
+}
+
+pub struct Cleanup<T> {
+    pub triggered: Instant,
+    pub finished: Instant,
+    pub overlapping_requests: u64,
+    pub result: T,
+}
+
+pub async fn scheduled_with_cleanup<'a, T: Send + 'static>(
+    endpoint: &impl Endpoint,
+    m: &'a Manifest,
+    config: &'a Schedule,
+    trigger_at: Instant,
+    cleanup: impl Future<Output = T> + Send + 'static,
+) -> Result<(Report<'a>, Cleanup<T>)> {
+    let window = Arc::new(Mutex::new(Window::default()));
+    let task_window = Arc::clone(&window);
+    // Dense arrival schedules can block the coordinator continuously. The
+    // cleanup timer and the cleanup work must be polled independently.
+    let task = tokio::spawn(async move {
+        sleep_until(trigger_at).await;
+        let triggered = *task_window.lock().unwrap().start.insert(Instant::now());
+        let result = cleanup.await;
+        let finished = *task_window.lock().unwrap().end.insert(Instant::now());
+        (triggered, finished, result)
+    });
+    let mut overlapping_requests = 0;
+    let report = drive_observed(
+        endpoint,
+        m,
+        config,
+        wait_for_arrival,
+        |started, finished| {
+            if window.lock().unwrap().overlaps(started, finished) {
+                overlapping_requests += 1;
+            }
+        },
+    )
+    .await;
+    let (triggered, finished, result) = task.await.map_err(|e| e.to_string())?;
+    Ok((
+        report?,
+        Cleanup {
+            triggered,
+            finished,
+            overlapping_requests,
+            result,
+        },
+    ))
+}
+
 // Tokio timers have millisecond granularity. Use the blocking region only
 // for the final short wait on the coordinator. S3 tasks run on the pool.
 async fn wait_for_arrival(due: Instant) {
@@ -333,8 +399,19 @@ async fn drive<'a, F: Future<Output = ()>>(
     config: &'a Schedule,
     wait: impl Fn(Instant) -> F,
 ) -> Result<Report<'a>> {
+    drive_observed(endpoint, m, config, wait, |_, _| {}).await
+}
+
+async fn drive_observed<'a, F: Future<Output = ()>>(
+    endpoint: &impl Endpoint,
+    m: &'a Manifest,
+    config: &'a Schedule,
+    wait: impl Fn(Instant) -> F,
+    observe: impl FnMut(Instant, Instant),
+) -> Result<Report<'a>> {
     config.validate(m)?;
     let mut pool = Pool {
+        observe,
         idle: (0..config.concurrency)
             .map(|i| Worker::new(m, config.concurrency, i))
             .collect(),

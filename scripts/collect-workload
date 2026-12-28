@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -20,7 +21,8 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 
-from _workload import join, parse_metrics, phase_summary
+from _workload_debt import Probe, evaluate, quiet
+from _workload import audit_progress, join, parse_metrics, phase_summary
 
 
 def process(pid):
@@ -75,7 +77,7 @@ def scrape(endpoint, context):
         conn.close()
 
 
-def sample(args, endpoint, context, clients):
+def sample(args, endpoint, context, clients, probe):
     before = time.monotonic_ns()
     wall = time.time_ns()
     server = server_process(args.server_pid_file)
@@ -85,6 +87,12 @@ def sample(args, endpoint, context, clients):
     except (OSError, ValueError, http.client.HTTPException) as exc:
         error = str(exc)
         metrics = {}
+    pgs = None
+    if probe:
+        try:
+            pgs = probe.read()
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            error = str(exc)
     after_server = server_process(args.server_pid_file)
     if server and (not after_server or server["identity"] != after_server["identity"]):
         error = "server changed during sample"
@@ -94,7 +102,7 @@ def sample(args, endpoint, context, clients):
         state = host(args.data_dir)
     client_state = {name: process(p.pid) for name, p in clients.items() if p.poll() is None}
     span = time.monotonic_ns() - before
-    return {"mono_us": (before + span // 2) // 1000, "unix_us": (wall + span // 2) // 1000,
+    return {**({"pgs": pgs} if probe else {}), "mono_us": (before + span // 2) // 1000, "unix_us": (wall + span // 2) // 1000,
             "uncertainty_us": span // 2000 + 1, "metrics": metrics, "scrape_error": error,
             "host": state, "server": server, "clients": client_state}
 
@@ -104,32 +112,48 @@ def collect(args, endpoint, schedules):
     clients = {}
     samples = []
     period_ns = args.interval_ms * 1_000_000 // 2
-    with (args.output / "raw.jsonl").open("x") as raw:
+    stopped = None
+    probe = None
+    with contextlib.ExitStack() as stack, (args.output / "raw.jsonl").open("x") as raw:
+        if args.verify_overwrites or args.control_writer:
+            writer_path = args.control_writer or args.interference[0]
+            probe = Probe(stack, args.data_dir, int(args.server_pid_file.read_text()),
+                          json.loads(writer_path.read_text()))
+
         def observe():
-            row = sample(args, endpoint, context, clients)
+            row = sample(args, endpoint, context, clients, probe)
             samples.append(row)
             print(json.dumps(row), file=raw, flush=True)
 
         observe()
         if not samples[0]["server"] or not samples[0]["metrics"]:
             raise SystemExit("missing server PID or metrics at preflight, see raw.jsonl")
+        if probe and not quiet(samples[0]):
+            raise SystemExit("wait for reclaim and initial checkpoints to settle, see raw.jsonl")
         try:
             for name, (manifest, schedule) in schedules.items():
                 with (args.output / (name + ".json")).open("x") as report:
                     clients[name] = subprocess.Popen([args.client, "run", manifest, schedule], stdout=report)
             start = time.monotonic_ns()
-            while any(p.poll() is None for p in clients.values()):
+            while True:
+                running = any(p.poll() is None for p in clients.values())
+                if args.verify_overwrites and stopped is None and clients["interference"].poll() is not None:
+                    stopped = time.monotonic_ns() // 1000
                 observe()
+                if not running:
+                    if not args.verify_overwrites or time.monotonic_ns() // 1000 >= stopped + args.verify_overwrites * 1_000_000:
+                        break
+                    if all(s["mono_us"] - s["uncertainty_us"] >= stopped and quiet(s) for s in samples[-2:]):
+                        break
                 now = time.monotonic_ns()
                 tick = (now - start) // period_ns + 1
                 time.sleep(max(0, (start + tick * period_ns - time.monotonic_ns()) / 1e9))
-            observe()
         finally:
             for p in clients.values():
                 if p.poll() is None:
                     p.terminate()
                 p.wait()
-    return samples, {name: p.returncode for name, p in clients.items()}
+    return samples, stopped, {name: p.returncode for name, p in clients.items()}
 
 
 def run():
@@ -142,7 +166,27 @@ def run():
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--revision", help="build revision or description")
     parser.add_argument("--interference", nargs=2, metavar=("MANIFEST", "SCHEDULE"), type=Path)
+    parser.add_argument("--verify-overwrites", type=int, metavar="DRAIN_SECONDS",
+                        help="verify durable reclaim and checkpoint pressure on a dedicated standalone server")
+    parser.add_argument("--control-writer", type=Path, metavar="MANIFEST",
+                        help="sample the same durable backlog with the writer idle")
+    parser.add_argument("--verify-audit", type=int, metavar="MIN_MEAN_FILES_PER_PG",
+                        help="require a full physical traversal during measurement")
     args = parser.parse_args()
+    if args.control_writer and args.interference:
+        parser.error("the idle control cannot run an interference client")
+    if args.verify_audit is not None and args.verify_audit < 1:
+        parser.error("--verify-audit requires a positive file threshold")
+    if args.verify_overwrites is not None or args.control_writer:
+        actions = [(args.schedule, "head-get")]
+        if args.verify_overwrites is not None:
+            if not args.interference or not 1 <= args.verify_overwrites <= 86400:
+                parser.error("--verify-overwrites requires --interference and a deadline of 1..86400 seconds")
+            actions.append((args.interference[1], "put-get"))
+        for schedule, action in actions:
+            phases = json.loads(schedule.read_text()).get("phases")
+            if not phases or any(p["workload"] != action for p in phases):
+                parser.error(f"expected only {action} phases in {schedule}")
     schedules = {"foreground": (args.manifest, args.schedule)}
     if args.interference:
         schedules["interference"] = args.interference
@@ -153,6 +197,13 @@ def run():
     args.interval_ms = json.loads(args.schedule.read_text()).get("sample_ms")
     if type(args.interval_ms) is not int or not 50 <= args.interval_ms <= 60000:
         parser.error("set sample_ms in the foreground schedule (50..60000)")
+    if args.verify_overwrites and args.verify_overwrites * 1000 > 10000 * args.interval_ms:
+        parser.error("drain deadline exceeds 10000 client intervals")
+    if args.control_writer:
+        writer = json.loads(args.control_writer.read_text())
+        if (writer["dataset"]["endpoint"] != primary["dataset"]["endpoint"]
+                or writer["namespace"] == primary["namespace"]):
+            parser.error("use an independent control writer prefix at the same endpoint")
     for name, (manifest, schedule) in schedules.items():
         data = json.loads(manifest.read_text())
         if data["dataset"]["endpoint"] != primary["dataset"]["endpoint"]:
@@ -173,7 +224,10 @@ def run():
         with contextlib.suppress(OSError):
             with Path(f"/proc/{pid}/exe").open("rb") as binary:
                 build["server_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
-    samples, exits = collect(args, endpoint, schedules)
+    try:
+        samples, stopped, exits = collect(args, endpoint, schedules)
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        raise SystemExit(f"collection failed: {exc}") from exc
     reports = {}
     for name in schedules:
         path = args.output / (name + ".json")
@@ -188,6 +242,21 @@ def run():
     result["sample_period_us"] = args.interval_ms * 500
     result["unavailable"] = ["client_connection_pool_wait", "per_process_network_bytes",
                               "reclaim_oldest_eligible_age", "durable_reclaim_backlog"]
+    if args.verify_overwrites:
+        debt = evaluate(samples, report, reports["interference"], stopped, args.verify_overwrites)
+        result["overwrite_debt"] = debt
+        result["issues"].update(dict.fromkeys(debt["issues"], 1))
+    if args.control_writer:
+        result["idle_writer"] = writer
+        if any(not quiet(s) for s in samples):
+            result["issues"]["unclean_control"] = 1
+    if args.control_writer or args.verify_overwrites:
+        result["unavailable"].remove("durable_reclaim_backlog")
+    if args.verify_audit:
+        audit = audit_progress(report, samples, args.verify_audit)
+        result["audit"] = audit
+        if "issue" in audit:
+            result["issues"][audit["issue"]] = 1
     if not any(s["host"] and s["host"]["disk"] for s in samples):
         result["unavailable"].append("disk")
     result["build"] = build
@@ -199,6 +268,10 @@ def run():
                   "observed_reclaim_error_delta", "observed_pg_capacity_deferred_delta",
                   "issues", "client_exits"):
         summary.append(f"{field} {result[field]}")
+    if args.verify_overwrites:
+        summary.append(f"overwrite_debt {debt}")
+    if args.verify_audit:
+        summary.append(f"audit {audit}")
     text = "\n".join(summary)
     (args.output / "summary.txt").write_text(text + "\n")
     print(text)

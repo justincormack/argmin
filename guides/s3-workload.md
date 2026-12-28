@@ -5,7 +5,7 @@
 
 `s3-workload` drives an existing S3 endpoint through the SDK. Use it to replay
 a seeded mix of requests against Argmin and compare operation counts, payload
-bytes and latency distributions. This covers the first two slices of the
+bytes and latency distributions. See the
 [workload plan](../plans/production-workload-plan.md). Choose fixed concurrency
 to model a bounded client pool or a [phased schedule](#phased-schedules)
 to offer arrivals independently of how fast requests complete. Capacity
@@ -355,3 +355,144 @@ reviewing both trials, clean up each manifest with the original client.
   [feedback guide](feedback-loops.md) for gauge scope and freshness.
 
 Run `python3 -B scripts/_workload_test.py` to check the offline analysis.
+
+## Verifying interference
+
+These are harness checks. Use fresh output directories and keep the exit status
+alongside each report. A background task can finish successfully while clients
+see throttling. Compare identical schedules, data populations, sampling costs
+and builds before attributing a change in latency to the worker.
+
+### Reclaim and checkpoint pressure
+
+Use two fresh manifests as in the paired experiment. Use a dedicated standalone
+server with one local node, a static contiguous set of PGs starting at zero and
+no other writers. Allow the initial metadata checkpoints to settle. Each PG
+must have an initial checkpoint, so populate more objects if some PGs remain
+unused. Run the same read schedule without the writer for a traffic control.
+
+```bash
+profiles=scripts/fixtures/workload
+scripts/collect-workload foreground-manifest.json "$profiles/read-through-drain.json" idle \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --control-writer writer-manifest.json --revision "$(git rev-parse HEAD)"
+
+scripts/collect-workload foreground-manifest.json "$profiles/read-through-drain.json" debt \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --interference writer-manifest.json "$profiles/overwrite.json" \
+    --verify-overwrites 120 --revision "$(git rev-parse HEAD)"
+```
+
+The idle control uses the same database probes and rejects observed debt.
+For a lower arrival rate use `paced-overwrite.json` in place of
+`overwrite.json`. It offers 25 workflows per second for 24 seconds and
+continues into the low-read phase. The original burst offers 80 per second
+for 7.6 seconds. Check writer admissions before comparing results.
+The first phase sends HEAD-GET workflows during PUT-GET overwrites. The next
+phase keeps low-rate reads running for 125 seconds. The collector checks the
+server's open metadata files via procfs and uses SQLite read-only connections.
+Each PG query reads one snapshot and releases it before the next PG. Sampling
+adds IO and does not give an atomic cross-PG snapshot. Restrict this mode to
+local diagnostics. It depends on the current schema and checkpoint cadence.
+
+- Inspect `pgs` on each sample for the writer's durable single-part reclaim
+  rows and each PG's applied and checkpoint indices. The latter cover all
+  namespaces. A distance of 64 commands qualifies a PG for routine recording.
+  An earlier frame-size trigger is outside this measure.
+- `overwrite_debt.peak_during_overlap` requires observed roots and due PGs
+  while both clients are measuring. `progress` counts per-PG net decreases
+  between samples and advances for previously due checkpoints. New arrivals
+  can mask decreases. A PG can qualify more than once.
+- The deadline starts when the collector observes writer exit. Two consecutive
+  post-exit observations must show zero writer roots, zero outstanding
+  reclaim and no PG due by distance. `confirmed_clear_us_after_exit` includes
+  sampling delay. A missing observation, discontinuity, absent pressure or
+  unconfirmed drain invalidates the experiment. `remaining` is the last
+  observed residual through the deadline. Unknown is reported as null.
+  Late samples remain in the timeline and cannot turn a timeout into success.
+  Review missed arrivals and retry counters even if the durable work cleared.
+
+### Physical shard audit
+
+Populate a separate manifest with at least 2048 objects for a 16-PG smoke.
+Keep that population stable during measurement. For an accelerated run, set
+`ARGMIN_SHARD_SCAVENGER_SWEEP_INTERVAL_MS=1000` **on the server** before
+startup. Record the override with the artifacts. Use a longer read schedule
+for the ordinary 30-minute cadence or larger inventories.
+
+```bash
+scripts/collect-workload foreground-manifest.json scripts/fixtures/workload/sustained-read.json audit \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" --verify-audit 100
+```
+
+Two pass completions bracket at least one whole traversal during reads. The
+collector rejects incomplete scans and requires at least 100 file visits per
+successful physical PG scan on average across the window. Repeated visits
+count each time. `audit` reports traversals, PG scans and file visits, including
+partial traversals at the window boundaries. This checks periodic scan
+completion. It makes no claim about repairing damage found in the pass.
+Combine with `--verify-overwrites` to measure concurrent pressure.
+
+### Accelerated logical cleanup
+
+```bash
+for scenario in expire abort delete; do
+    target/debug/s3-workload local-scenario "$scenario" 8 \
+        scripts/fixtures/workload/local-read.json >"$scenario.json" || break
+done
+```
+
+Each command starts its own temporary HTTP test server and creates 32 seeded
+foreground objects. It accepts 1 to 256 cleanup items. It never uses a supplied
+endpoint or changes rules on an existing bucket. For expiration and abort
+it installs one-day lifecycle rules and creates objects or incomplete uploads
+with a part each. The test clock advances only for explicit lifecycle sweeps
+three days ahead. For deletion it puts and removes an object in each target
+bucket and checks that the bucket is empty before requesting deletion.
+
+The command verifies the starting inventory and schedules cleanup on an
+independent task 100 ms into the run. It polls S3 listings through a 30-second
+deadline. `remaining_by_elapsed_us` pairs elapsed microseconds with the
+visible item count. `trigger_us` and `cleanup_finished_us` bracket cleanup.
+`overlapping_requests` counts individual SDK requests whose execution
+intersects that window, including requests already in flight at the trigger.
+Idle phases, missed arrivals and requests that only touch a window boundary
+do not count. Zero overlap, a cleanup error or a failed client makes the
+command fail. These results establish logical disappearance.
+Physical reclaim, finalizer completion and production timer behaviour need
+separate evidence.
+
+### Repair, movement and restart
+
+Run a single focused smoke per disposable cluster. Leave debug endpoint
+configuration to the UAT script. Use Bash 5 and Python 3. The script uses
+its ordinary test credentials and creates a private output directory.
+
+```bash
+scripts/uat-s3-tests --smoke shard-repair --workload-dir repair
+scripts/uat-s3-tests --smoke pg-backfill-migration --workload-dir backfill
+scripts/uat-s3-tests --smoke metadata-pg-migration --workload-dir migration
+scripts/uat-s3-tests --smoke route-change --workload-dir route
+scripts/uat-s3-tests --smoke route-change-control-plane-restart --workload-dir restart
+```
+
+The script runs 30 seconds of HEAD-GET traffic in a fresh bucket. The
+single-iteration movement fixtures target PG 0. The foreground bucket,
+ownership marker and object metadata stay off that PG. Payloads may use it.
+The ordinary smoke checks still apply.
+
+| Scenario | Trigger | Progress and terminal checks |
+| --- | --- | --- |
+| Repair | Corrupt a new fixture shard | Recovery read, repair metrics, changed file and verified reread |
+| Backfill | Move an old-placement object's data PG | Target PG completion and writes, historical and new reads, final queue and failure checks |
+| Metadata migration | Transfer a populated metadata PG | Destination serving, transfer back, restart, repeat transfer and verify retained data |
+| Route change | Change the acting set with versioned data present | Route installation, optional control-plane restart, retained reads, listings and new writes |
+
+`events.tsv` saves Unix timestamps in microseconds as milestones occur.
+`scenario.json` gives offsets from foreground measurement. Trigger and progress
+must both fall inside the foreground window. Final verification may take longer.
+Keep `foreground.json`, `metrics.log`, the script log and `uat-exit`. Failed
+smokes can leave partial artifacts. An absent terminal milestone is inconclusive.
+A nonzero client exit still fails the pair when the standalone smoke checks
+pass. Inspect error counts, including HTTP status codes for empty HEAD
+responses. The client disables SDK retries.

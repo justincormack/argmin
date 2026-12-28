@@ -1352,6 +1352,7 @@ impl StorageShardScavengerAuditScanner {
         if complete {
             let (_, mut pass) = self.pass.take().expect("completed audit pass exists");
             if Arc::ptr_eq(&storage_cluster, &storage_handle.current()) {
+                observability::record_shard_scavenger_pass();
                 self.prior_unreferenced = std::mem::take(&mut pass.current_unreferenced);
             } else {
                 self.prior_unreferenced.clear();

@@ -47,6 +47,35 @@ impl Manifest {
         Ok(Self { dataset, namespace })
     }
 
+    // Single-iteration UAT moves PG 0. Writing unrelated namespace metadata
+    // there changes the prerequisites for the acting-set transition.
+    pub fn for_uat(endpoint: String, region: String, pg_count: u32) -> Result<Self> {
+        if !(2..=65536).contains(&pg_count) || !endpoint.starts_with("https://localhost:") {
+            return Err("expected a loopback UAT cluster with 2..65536 PGs".into());
+        }
+        let topology = storage::PgTopology::new(&(0..pg_count).collect::<Vec<_>>())
+            .map_err(|e| e.to_string())?;
+        for _ in 0..10000 {
+            let bucket = s3_tests::unique_bucket();
+            if topology.bucket_pg(&bucket) == 0 {
+                continue;
+            }
+            let m = Self::new(Dataset {
+                endpoint: endpoint.clone(),
+                region: region.clone(),
+                bucket,
+                seed: 42,
+                objects: 8,
+                object_bytes: 8192,
+            })?;
+            let outside = |key: &str| topology.object_pg(&m.dataset.bucket, key) != 0;
+            if outside(&m.marker()) && (0..m.dataset.objects).all(|i| outside(&m.key(i))) {
+                return Ok(m);
+            }
+        }
+        Err("could not place foreground metadata outside PG 0".into())
+    }
+
     pub fn validate(&self) -> Result<()> {
         let d = &self.dataset;
         let url = url::Url::parse(&d.endpoint).map_err(|_| "invalid endpoint")?;
@@ -234,5 +263,25 @@ impl Manifest {
             .await
             .map_err(failure)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uat_foreground_excludes_moving_pg_including_ownership_marker() {
+        let topology = storage::PgTopology::new(&(0..17).collect::<Vec<_>>()).unwrap();
+        let m = Manifest::for_uat("https://localhost:9000".into(), "us-east-1".into(), 17).unwrap();
+        m.validate().unwrap();
+        let bucket = &m.dataset.bucket;
+        assert_ne!(topology.bucket_pg(bucket), 0);
+        assert_ne!(topology.object_pg(bucket, &m.marker()), 0);
+        for i in 0..m.dataset.objects {
+            assert_ne!(topology.object_pg(bucket, &m.key(i)), 0);
+        }
+        assert!(Manifest::for_uat("https://localhost:9000".into(), "us-east-1".into(), 1).is_err());
+        assert!(Manifest::for_uat("https://example.com".into(), "us-east-1".into(), 17).is_err());
     }
 }

@@ -2,7 +2,8 @@
 
 > **Active** as of 2026-12-27. The [workload client](../guides/s3-workload.md)
 > includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
-> Next extend the interference scenarios alongside [worker instrumentation](background-worker-throttling-plan.md).
+> [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
+> Next distribute the clients and continue [worker instrumentation](background-worker-throttling-plan.md).
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -37,6 +38,68 @@ runs validate collection only. They mix foreground writes and reclaim costs.
 The HTTP connector does not expose separate connection pool waits. Oldest
 eligible age and authoritative durable backlog also need additional signals.
 Keep those gaps explicit in capacity studies.
+
+## Slice 4 interference evidence
+
+The [runbook](../guides/s3-workload.md#verifying-interference) separates
+worker outcomes from foreground client exits. Local debug runs on grey2
+exercised the following checks.
+
+- A read-only foreground completed 785 HEAD-GET workflows. Of 608 scheduled
+  PUT-GET overwrites, 487 completed and 121 missed admission at the client.
+  During overlap the sampled maxima were 97 durable writer roots, 11
+  outstanding roots and seven PGs due by checkpoint distance. Two clean
+  observations confirmed drain 31.6 seconds after observed writer exit.
+  Reclaim counters increased by ten errors and 185 capacity deferrals.
+  This run cannot attribute individual retries to completions.
+- Expiration, multipart abort and empty bucket deletion each took eight
+  verified entries to zero in S3 listings. Lifecycle used an accelerated sweep
+  clock. The physical audit ran with a one-second pass interval and 2048
+  extra objects. During 300 read workflows it recorded two pass completions,
+  32 physical PG scans, 4230 file visits and zero incomplete scans.
+- A first backfill fixture put the foreground bucket on PG 0. That PG
+  stayed in Peering through the 20-second activation deadline. Placement
+  now excludes the moving PG from foreground bucket and object metadata,
+  including the ownership marker. The next run completed the transition
+  and checked both objects. No worker deadline changed.
+
+On grey3 the idle control, burst and paced writer runs each completed
+785 foreground HEAD-GET workflows with 64 objects per prefix. The burst
+completed 479 of 608 writer workflows and missed 129. At the first zero
+outstanding sample 127 ms after observed writer exit, 65 durable roots
+remained. Drain was confirmed at 41.4 seconds. At 25 arrivals per second
+the paced writer completed all 600 workflows with no observed reclaim errors
+or capacity deferrals. Peak durable roots fell from 71 to one, four PGs
+were simultaneously due by checkpoint distance, and the clear was confirmed
+at 1.13 seconds. Different writer durations and scan offsets limit comparison.
+
+Each topology smoke ran on fresh processes on one machine and issued
+300 HEAD-GET workflows over 30 seconds. All background checks passed.
+Each movement experiment exited nonzero for foreground errors.
+
+| Trigger | Failed workflows | Server SlowDown responses | Terminal verification after foreground start |
+| --- | ---: | ---: | ---: |
+| Corrupt shard and recovery read | 0 | 0 | 0.9 s |
+| PG backfill and control-plane restart | 64 | 64 | 17.5 s |
+| Backfill repeat with separate metrics files | 39 | 39 | 7.6 s |
+| Route change alone | 18 | 18 | 4.3 s |
+| Route change and Raft control-plane restart | 57 | 57 | 25.3 s |
+| Metadata migration and transfers back | 83 | 83 | 65.1 s |
+
+The metadata run reached the first destination in 12.6 seconds. The
+foreground ended before the final transfers. The client saw 22 GET
+`SlowDown` errors and 61 HTTP 503 HEAD responses. The movement
+experiments showed runtime map refresh failures and zero request admission
+timeouts, storage RPC errors and HTTP 500 responses. Investigate route
+availability across transitions before treating these errors as load
+saturation. The route-only run reproduced errors without restarting.
+Its control plane also has a different topology, so the difference in
+counts cannot be assigned to restart alone. In the first backfill run,
+spot checks truncated the periodic metrics file. The final summary and
+client counts agreed. A repeat using separate files retained 31 samples.
+These trials do not establish a capacity limit. Cross-host slow peers and
+independent frontends belong with the distributed setup in slice 5.
+Repeat combinations and steady-state controls there.
 
 ## Reclaim diagnostic replay
 
