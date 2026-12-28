@@ -228,7 +228,7 @@ two active follow-up windows. The [safety scan](../crates/storage/src/maintenanc
 can wait 60 seconds after a clean pass. Record scan position and per-root
 age to test whether the scan phase accounts for the variation.
 
-### Direct PUT failures requiring investigation
+### Direct PUT recovery failures
 
 Three PUTs returned HTTP 500 InternalError on the baseline. The harness
 stopped after each affected trial. We inspected the request traces and
@@ -252,13 +252,19 @@ index. These records lack a full command identity. An overwrite uses the same
 bytes as its predecessor, so even a matching GET cannot resolve which request
 published the generation.
 
-Investigate the [direct PUT recovery path](../crates/storage/src/cluster/payload_operations.rs)
-with competing frontends and an unrelated pending drain. Correlate the
-exact envelope and successor lineage, the authorized recovery owner,
-terminal evidence and the request's final generation. Include a lost
-notification and a timeout after another frontend has applied the command.
-The production recovery code is unchanged between these revisions.
-Do not relabel these 500s as rate limiting or infer a fix from a clean run.
+The [direct PUT recovery path](../crates/storage/src/cluster/payload_operations.rs)
+was unchanged between the compared revisions. Subsequent two-frontend tests
+reproduced both error labels. A remote frontend could apply the command on
+every acting node and clear the slot while the local PUT kept waiting for a
+process-local notification. A late conflict with a different key could also
+send the PUT into cancellation while recovery still blocked generation release.
+
+The [regression tests](../crates/storage/src/cluster/local/tests/direct_put.rs)
+now require confirmation from durable application evidence after a missed
+notification and a bounded wait for an unrelated transferred contender before
+retrying installation. These tests establish the failure mechanisms. The
+archived trials retain their original 500s and cannot establish the exact
+generation published by each request.
 
 ## Reclaim diagnostic replay
 

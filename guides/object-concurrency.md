@@ -160,6 +160,25 @@ existing best-effort Drop attempt; this is not a durable handoff. Accepted-comma
 abandonment and post-apply cleanup have separate ownership rules and are not
 covered by this pre-publication completion claim.
 
+A Direct PUT can encounter a conflicting command after reading an empty
+pending slot, either while allocating a log index or while installing the
+candidate. If it transfers that command to authorized recovery before its own
+installation, wait within the original work budget and recheck the snapshot.
+This applies across keys because generation cleanup also needs the shared
+slot. An uncertain installation retains its own publication and cleanup rules.
+
+Recovery waiters share a registry only within a frontend. Another frontend
+can finish the command and clear the slot without waking local waiters. On a
+bounded admission timeout, a Direct PUT can confirm success by observing that
+the exact command has left the slot and verifying its applied log entry on
+every acting node. Slot absence alone cannot establish publication. Capture
+the local handoff before inspection and check its identity, current lineage
+tip and ownership again before completing it. Keep both registry and flight
+locks out of the storage calls. The observer sees the outcome of the exact
+command it inspected. Waiters on the shared recovery entry receive the root
+outcome. Applying a generation release for an abandoned PUT confirms cleanup
+and leaves the original PUT abandoned.
+
 Direct PUT preparation distinguishes a fresh command carrying its evaluated
 snapshot from an exact matching pending command. Only fresh preparation installs
 a command; failure of its post-registration payload validation uses the same

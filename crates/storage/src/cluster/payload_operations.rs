@@ -2825,6 +2825,8 @@ impl StorageCluster {
         route_mode: MetadataCommandRouteMode,
         deadline: Instant,
     ) -> Result<MetadataCommandRecoveryWaiterOutcome, ObjectPgActionError> {
+        let runtime = self.local_map.runtime_state();
+        let complete_handoff = runtime.pending_handoff_completion(pg_id, command);
         let pending = self.pending_metadata_command_for_bucket_with_route_mode_until(
             pg_id,
             command.bucket_name(),
@@ -2844,6 +2846,9 @@ impl StorageCluster {
             )
             .map_err(bucket_snapshot_error_to_object_pg_action_error)?
         {
+            if let Some(complete) = complete_handoff {
+                complete();
+            }
             return Ok(MetadataCommandRecoveryWaiterOutcome::Applied);
         }
         if pending.is_some() {
@@ -5230,6 +5235,11 @@ impl StorageCluster {
         macro_rules! wait_for_direct_put_contender_recovery {
             ($command:expr) => {{
                 let contender = $command;
+                #[cfg(test)]
+                request_ops::maybe_run_direct_put_pending_drain_hook(
+                    self.metadata_command_apply_test_hook_scope_id(),
+                    &mut work_budget,
+                );
                 if matches!(
                     contender.payload(),
                     MetadataCommandPayload::CommitDirectPutObject(commit)
@@ -5237,8 +5247,8 @@ impl StorageCluster {
                 ) {
                     wait_for_same_object_direct_put_recovery!(contender);
                 } else {
-                    // Recovery may have replaced a contender with an authorized cleanup
-                    // derivative whose payload no longer identifies the original operation.
+                    // An unrelated key or a cleanup derivative still occupies the
+                    // slot needed by this PUT and by its cancellation cleanup.
                     // Wait for that exact lineage to advance, then rebuild from a fresh
                     // snapshot instead of exposing the internal handoff to the caller.
                     wait_for_unrelated_metadata_recovery!(contender);
@@ -5246,18 +5256,6 @@ impl StorageCluster {
                 }
             }};
         }
-        let contender_requires_direct_put_recovery_wait =
-            |contender: &MetadataCommandEnvelope| {
-                matches!(
-                    contender.payload(),
-                    MetadataCommandPayload::CommitDirectPutObject(commit)
-                        if commit.object.bucket == req.bucket && commit.object.key == req.key
-                ) || matches!(
-                    contender.payload(),
-                    MetadataCommandPayload::ReleaseObjectGeneration(release)
-                        if release.bucket == req.bucket && release.key == req.key
-                )
-            };
         // A successful allocation belongs to this live attempt, not its snapshot.
         // Retain it across pre-publication retries so competing PUTs do not
         // repeatedly publish allocator commands that obstruct each other's commits.
@@ -5271,6 +5269,14 @@ impl StorageCluster {
             Fresh(SnapshotSensitiveEvaluatedAttempt<'attempt>),
             MatchingPending,
         }
+        let matches_put = |commit: &crate::metadata_command::CommitDirectPutObjectCommand| {
+            commit.matches_request(
+                &req.bucket,
+                &req.key,
+                &req.generation_reservation_id,
+                req.generation_id,
+            ) && commit.bucket_write_reservation == effective_bucket_write_reservation
+        };
         let (command, new_pending_command) = 'direct_put_metadata: loop {
             require_direct_put_route_before_command_ownership!();
             check_direct_put_work_before_command_ownership!(
@@ -5511,19 +5517,7 @@ impl StorageCluster {
                             };
                             match drain_result {
                                 Ok(()) => {}
-                                Err(ObjectPgActionError::MetadataCommandRecoveryTransferred)
-                                    if late_conflict_command.as_ref().is_some_and(
-                                        contender_requires_direct_put_recovery_wait,
-                                    ) =>
-                                {
-                                    // This request relinquished recovery for the exact contender.
-                                    // Wait without rejoining that flight, then rerun the condition
-                                    // against the resulting object state.
-                                    #[cfg(test)]
-                                    request_ops::maybe_run_direct_put_pending_drain_hook(
-                                        self.metadata_command_apply_test_hook_scope_id(),
-                                        &mut work_budget,
-                                    );
+                                Err(ObjectPgActionError::MetadataCommandRecoveryTransferred) => {
                                     wait_for_direct_put_contender_recovery!(
                                         late_conflict_command
                                             .as_ref()
@@ -5563,13 +5557,7 @@ impl StorageCluster {
 
                 let matching_direct_put = match command.payload() {
                     MetadataCommandPayload::CommitDirectPutObject(commit)
-                        if commit.matches_request(
-                            &req.bucket,
-                            &req.key,
-                            &req.generation_reservation_id,
-                            req.generation_id,
-                        ) && commit.bucket_write_reservation
-                            == effective_bucket_write_reservation =>
+                        if matches_put(commit) =>
                     {
                         Some(commit.as_ref())
                     }
@@ -5922,20 +5910,13 @@ impl StorageCluster {
                                 payload_ownership = DirectPutPayloadOwnership::DurableCommand;
                                 disarm_payload_cleanup();
                             }
-                            if !install_may_have_applied
-                                && matches!(
-                                    error,
-                                    ObjectPgActionError::MetadataCommandRecoveryTransferred
-                                )
-                                && drained_contender.as_deref().is_some_and(
-                                    contender_requires_direct_put_recovery_wait,
-                                )
+                            if let (
+                                false,
+                                ObjectPgActionError::MetadataCommandRecoveryTransferred,
+                                Some(contender),
+                            ) = (install_may_have_applied, &error, drained_contender.as_deref())
                             {
-                                wait_for_direct_put_contender_recovery!(
-                                    drained_contender
-                                        .as_deref()
-                                        .expect("guard requires the drained contender")
-                                );
+                                wait_for_direct_put_contender_recovery!(contender);
                                 continue 'direct_put_metadata;
                             }
                             let retryable = if install_may_have_applied {
@@ -6243,6 +6224,25 @@ impl StorageCluster {
                         &command,
                         &mut work_budget,
                     );
+                    // A remote recovery owner cannot signal this process's flight.
+                    // Only positive evidence for this PUT can resolve an uncertain
+                    // handoff. A missing slot alone may also mean a reissue.
+                    if !matches!(resolution, Some(MetadataCommandRecoveryResolution::Outcome(_)))
+                        && matches!(command.payload(), MetadataCommandPayload::CommitDirectPutObject(commit)
+                            if matches_put(commit))
+                        && Instant::now() < work_budget.deadline()
+                        && matches!(
+                            self.pending_command_recovery_waiter_outcome_with_route_mode_until(
+                                pg_id, &command, MetadataCommandRouteMode::Normal, work_budget.deadline(),
+                            ),
+                            Ok(MetadataCommandRecoveryWaiterOutcome::Applied)
+                        )
+                    {
+                        self.emit_metadata_command_recovery_outcome_for_command(
+                            pg_id, &command, MetadataCommandRecoveryWaiterOutcome::Applied.metric_label(),
+                        );
+                        break command;
+                    }
                     if let Some(resolution) = resolution {
                         match resolution {
                             MetadataCommandRecoveryResolution::Outcome(

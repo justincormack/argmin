@@ -2127,6 +2127,41 @@ fn metadata_command_recovery_single_flight_wait_is_bounded() {
 }
 
 #[test]
+fn recovery_observation_cannot_retire_an_active_owner_or_a_new_flight() {
+    let runtime = LocalClusterRuntimeState::new();
+    let pg_id = PgId::new(1);
+    let command =
+        create_bucket_metadata_command(pg_id, 1, BucketName::new("handoff-observation").unwrap());
+    let hand_off = || {
+        let MetadataCommandRecoveryAdmission::Leader(owner) =
+            runtime.join_metadata_command_recovery(pg_id, &command)
+        else {
+            panic!("expected a fresh flight");
+        };
+        owner.relinquish_for_authorized_recovery();
+    };
+    hand_off();
+    let during_takeover = runtime.pending_handoff_completion(pg_id, &command).unwrap();
+    let after_replacement = runtime.pending_handoff_completion(pg_id, &command).unwrap();
+    let MetadataCommandRecoveryAdmission::Leader(owner) = runtime
+        .join_authorized_metadata_command_recovery_until(
+            pg_id,
+            &command,
+            &command,
+            Instant::now() + Duration::from_secs(1),
+        )
+    else {
+        panic!("expected authorized takeover");
+    };
+    during_takeover();
+    assert_eq!(runtime.test_metadata_command_recovery_flight_count(), 1);
+    drop(owner);
+    hand_off();
+    after_replacement();
+    assert!(runtime.test_metadata_command_recovery_awaiting_authorized(pg_id, &command));
+}
+
+#[test]
 fn metadata_command_recovery_reissue_lineage_shares_owner_and_deadline() {
     let runtime_state = Arc::new(LocalClusterRuntimeState::new());
     let pg_id = PgId::new(1);
@@ -3740,6 +3775,14 @@ fn recovery_waiter_distinguishes_missing_and_replaced_unapplied_command() {
         )),
     );
 
+    let runtime = map.runtime_state();
+    let MetadataCommandRecoveryAdmission::Leader(owner) =
+        runtime.join_metadata_command_recovery(pg_id, &missing_command)
+    else {
+        panic!("expected to own the missing command");
+    };
+    owner.mark_irreversible_handoff(MetadataCommandRecoveryResolution::OutcomeUnconfirmed);
+    owner.relinquish_for_authorized_recovery();
     let missing_outcome = cluster
         .pending_command_recovery_waiter_outcome(pg_id, &missing_command)
         .unwrap();
@@ -3752,6 +3795,7 @@ fn recovery_waiter_distinguishes_missing_and_replaced_unapplied_command() {
         Some(PendingMetadataCommandOutcome::RetryPartialExactConflict)
     );
 
+    assert!(runtime.test_metadata_command_recovery_awaiting_authorized(pg_id, &missing_command));
     let replacement_command = MetadataCommandEnvelope::new(
         MetadataCommandId::new(
             cluster.operation_epoch(),
@@ -3777,6 +3821,7 @@ fn recovery_waiter_distinguishes_missing_and_replaced_unapplied_command() {
         replaced_outcome.pending_outcome(),
         Some(PendingMetadataCommandOutcome::RetryPartialExactConflict)
     );
+    assert!(runtime.test_metadata_command_recovery_awaiting_authorized(pg_id, &missing_command));
     for node_id in node_ids {
         let pg = map
             .node(node_id)
@@ -10822,6 +10867,15 @@ fn abandoned_direct_put_release_failure_retries_to_terminal_cleanup() {
 
 #[test]
 fn abandoned_cleanup_derivative_handoff_retains_predecessor_and_root_outcome() {
+    assert_abandoned_cleanup_derivative_handoff(false);
+}
+
+#[test]
+fn remote_cleanup_application_resolves_original_direct_put_waiter_as_abandoned() {
+    assert_abandoned_cleanup_derivative_handoff(true);
+}
+
+fn assert_abandoned_cleanup_derivative_handoff(remote_completion: bool) {
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
     let ec_shape = EcShape { k: 2, m: 1 };
@@ -10893,6 +10947,32 @@ fn abandoned_cleanup_derivative_handoff_retains_predecessor_and_root_outcome() {
         },
     ));
 
+    let original_waiter = remote_completion.then(|| {
+        let runtime = map.runtime_state();
+        let MetadataCommandRecoveryAdmission::Leader(owner) =
+            runtime.join_metadata_command_recovery(pg_id, &source)
+        else {
+            panic!("expected to own the pending PUT");
+        };
+        let selected = Arc::new(std::sync::Barrier::new(2));
+        cluster.test_install_metadata_command_recovery_owner_completion_hook(
+            pg_id,
+            &source,
+            Arc::clone(&selected),
+        );
+        let original = source.clone();
+        let waiter = thread::spawn(move || {
+            runtime.join_metadata_command_recovery_and_wait_for_authorized_handoff_until(
+                pg_id,
+                &original,
+                Instant::now() + Duration::from_secs(5),
+            )
+        });
+        selected.wait();
+        owner.relinquish_for_authorized_recovery();
+        waiter
+    });
+
     let error = cluster
         .drain_pending_metadata_command_with_authorized_recovery_source(
             pg_id, &source, &source, &cluster,
@@ -10947,18 +11027,57 @@ fn abandoned_cleanup_derivative_handoff_retains_predecessor_and_root_outcome() {
         .test_metadata_command_recovery_awaiting_authorized(pg_id, &derivative));
     drop(hook);
 
-    assert_eq!(
-        cluster
-            .drain_pending_metadata_command_with_authorized_recovery_source(
-                pg_id,
-                &derivative,
-                &source,
-                &cluster,
-            )
-            .unwrap(),
-        PendingMetadataCommandOutcome::Abandoned,
-        "successful C2 cleanup must resolve the C1 request as abandoned"
-    );
+    if let Some(waiter) = original_waiter {
+        // The other frontend sees only the installed release.
+        let mut remote_map = map.test_clone_with_route_map_validity(RouteMapValidity::Forever);
+        remote_map.runtime_state = Arc::new(LocalClusterRuntimeState::new());
+        let remote = crate::StorageCluster::from_static_local_map(Arc::new(remote_map)).unwrap();
+        assert_eq!(
+            remote
+                .drain_pending_metadata_command_with_authorized_recovery_route(
+                    pg_id,
+                    &derivative,
+                    &remote,
+                )
+                .unwrap(),
+            PendingMetadataCommandOutcome::Applied
+        );
+
+        assert_eq!(
+            cluster
+                .pending_command_recovery_waiter_outcome(pg_id, &derivative)
+                .unwrap(),
+            MetadataCommandRecoveryWaiterOutcome::Applied
+        );
+        let admission = waiter.join().unwrap();
+        assert!(
+            matches!(
+                &admission,
+                MetadataCommandRecoveryAdmission::Waited {
+                    resolution: Some(MetadataCommandRecoveryResolution::Outcome(
+                        PendingMetadataCommandOutcome::Abandoned
+                    )),
+                    lineage_tip,
+                    ..
+                } if lineage_tip == &derivative
+            ),
+            "original PUT must remain abandoned: {admission:?}"
+        );
+        assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+    } else {
+        assert_eq!(
+            cluster
+                .drain_pending_metadata_command_with_authorized_recovery_source(
+                    pg_id,
+                    &derivative,
+                    &source,
+                    &cluster,
+                )
+                .unwrap(),
+            PendingMetadataCommandOutcome::Abandoned,
+            "successful C2 cleanup must resolve the C1 request as abandoned"
+        );
+    }
     assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_none());
     for node_id in node_ids {
         let pg = map

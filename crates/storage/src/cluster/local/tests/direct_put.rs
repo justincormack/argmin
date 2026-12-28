@@ -1691,7 +1691,7 @@ fn direct_put_terminal_install_conflict_reinspects_before_draining_newer_command
 }
 
 #[test]
-fn direct_put_transferred_contender_exits_without_retrying_drain() {
+fn direct_put_transferred_contender_wait_expiry_exits_without_retrying_drain() {
     let _guard = lock_metadata_command_apply_hook_test();
     let tmp = test_util::tempdir();
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
@@ -1790,6 +1790,14 @@ fn direct_put_transferred_contender_exits_without_retrying_drain() {
             Ok(())
         }));
 
+    // Expire the wait with the slot still occupied. Cancellation must report
+    // blocked generation cleanup without trying to take over the contender.
+    let wait_entered = Arc::new(AtomicBool::new(false));
+    let wait_entered_hook = Arc::clone(&wait_entered);
+    let _wait = cluster.test_install_direct_put_pending_drain_hook(Arc::new(move || {
+        wait_entered_hook.store(true, Ordering::SeqCst);
+        true
+    }));
     let started = Instant::now();
     let error = cluster
         .commit_direct_put_object_from_payload_shards(&commit_req, &written.written_shards, |_| {
@@ -1811,6 +1819,7 @@ fn direct_put_transferred_contender_exits_without_retrying_drain() {
         ),
         "{error:?}"
     );
+    assert!(wait_entered.load(Ordering::SeqCst));
     assert!(install_ran.load(Ordering::SeqCst));
     assert_eq!(drain_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -5392,9 +5401,15 @@ fn direct_put_command_id_race_retries_abandoned_terminal_cleanup() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectPutLateConflictHandoff {
+    Unrelated,
     Complete,
     CleanupDerivative,
     ExpireWaitBudget,
+}
+
+#[test]
+fn direct_put_late_log_conflict_waits_for_unrelated_recovery_handoff() {
+    assert_direct_put_late_log_conflict_recovery_handoff(DirectPutLateConflictHandoff::Unrelated);
 }
 
 #[test]
@@ -5474,16 +5489,26 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
         },
     );
 
+    let winner_key = if handoff == DirectPutLateConflictHandoff::Unrelated {
+        let topology = first_map
+            .node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology();
+        key_for_object_pg(topology, &bucket, 2, "unrelated-")
+    } else {
+        key.clone()
+    };
     let winner_payload = b"winner direct PUT late handoff";
     let winner_reservation_id = crate::tests::stream_session_id("late-handoff-win");
     let winner_generation_id = second_cluster
-        .reserve_put_object_generation(&bucket, &key, &winner_reservation_id)
+        .reserve_put_object_generation(&bucket, &winner_key, &winner_reservation_id)
         .unwrap();
     let winner_segment_okh = [0xd2; 16];
     let winner_written = write_encrypted_direct_put_segment_payload_shards(
         &second_cluster,
         &bucket,
-        &key,
+        &winner_key,
         winner_generation_id,
         0,
         &winner_segment_okh,
@@ -5494,7 +5519,7 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
         &first_cluster,
         DirectPutCommitReqFixture {
             bucket: &bucket,
-            key: &key,
+            key: &winner_key,
             reservation_id: winner_reservation_id,
             generation_id: winner_generation_id,
             payload: winner_payload,
@@ -5574,6 +5599,7 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
                     MetadataCommandPayload::ReleaseObjectGeneration(_)
                 ),
                 DirectPutLateConflictHandoff::Complete
+                | DirectPutLateConflictHandoff::Unrelated
                 | DirectPutLateConflictHandoff::ExpireWaitBudget => matches!(
                     command.payload(),
                     MetadataCommandPayload::CommitDirectPutObject(commit)
@@ -5593,35 +5619,42 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
 
     let transferred_wait_hook_calls = Arc::new(AtomicUsize::new(0));
     let transferred_wait_recovery_applied = Arc::new(AtomicBool::new(false));
-    let _transferred_wait_budget_hook = (handoff == DirectPutLateConflictHandoff::ExpireWaitBudget)
-        .then(|| {
-            let transferred_wait_hook_calls = Arc::clone(&transferred_wait_hook_calls);
-            let transferred_wait_recovery_applied = Arc::clone(&transferred_wait_recovery_applied);
-            let recovery_cluster = Arc::clone(&first_cluster);
-            let pending_winner = Arc::clone(&pending_winner);
-            first_cluster.test_install_direct_put_pending_drain_hook(Arc::new(move || {
-                if transferred_wait_hook_calls.fetch_add(1, Ordering::SeqCst) != 1 {
-                    return false;
-                }
-                let command = pending_winner
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .expect("transferred wait must retain the winner command");
-                assert_eq!(
-                    recovery_cluster
-                        .drain_pending_metadata_command_with_authorized_recovery_route(
-                            PgId::new(2),
-                            &command,
-                            &recovery_cluster,
-                        )
-                        .unwrap(),
-                    PendingMetadataCommandOutcome::Applied
-                );
-                transferred_wait_recovery_applied.store(true, Ordering::SeqCst);
-                true
-            }))
-        });
+    let _transferred_wait_hook = matches!(
+        handoff,
+        DirectPutLateConflictHandoff::ExpireWaitBudget | DirectPutLateConflictHandoff::Unrelated
+    )
+    .then(|| {
+        let transferred_wait_hook_calls = Arc::clone(&transferred_wait_hook_calls);
+        let transferred_wait_recovery_applied = Arc::clone(&transferred_wait_recovery_applied);
+        let recovery_cluster = if handoff == DirectPutLateConflictHandoff::Unrelated {
+            Arc::clone(&second_cluster)
+        } else {
+            Arc::clone(&first_cluster)
+        };
+        let pending_winner = Arc::clone(&pending_winner);
+        first_cluster.test_install_direct_put_pending_drain_hook(Arc::new(move || {
+            if transferred_wait_hook_calls.fetch_add(1, Ordering::SeqCst) != 1 {
+                return false;
+            }
+            let command = pending_winner
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("transferred wait must retain the winner command");
+            assert_eq!(
+                recovery_cluster
+                    .drain_pending_metadata_command_with_authorized_recovery_route(
+                        PgId::new(2),
+                        &command,
+                        &recovery_cluster,
+                    )
+                    .unwrap(),
+                PendingMetadataCommandOutcome::Applied
+            );
+            transferred_wait_recovery_applied.store(true, Ordering::SeqCst);
+            handoff == DirectPutLateConflictHandoff::ExpireWaitBudget
+        }))
+    });
 
     let action_calls = Arc::new(AtomicUsize::new(0));
     let result = thread::scope(|scope| {
@@ -5687,13 +5720,26 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
                     .recv_timeout(Duration::from_secs(5))
                     .expect("same-object direct PUT did not finish after authorized recovery")
             }
-            DirectPutLateConflictHandoff::ExpireWaitBudget => result_rx
+            DirectPutLateConflictHandoff::Unrelated
+            | DirectPutLateConflictHandoff::ExpireWaitBudget => result_rx
                 .recv_timeout(Duration::from_secs(5))
-                .expect("expired transferred-recovery wait did not return"),
+                .expect("transferred-recovery wait did not return"),
         }
     });
 
     match handoff {
+        DirectPutLateConflictHandoff::Unrelated => {
+            assert!(transferred_wait_recovery_applied.load(Ordering::SeqCst));
+            assert_eq!(
+                result.unwrap().unwrap().live_size,
+                loser_payload.len() as u64
+            );
+            assert_eq!(action_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                first_cluster.test_metadata_command_recovery_flight_count(),
+                0
+            );
+        }
         DirectPutLateConflictHandoff::Complete => {
             assert!(matches!(result, Ok(Err("object already exists"))));
             assert_eq!(action_calls.load(Ordering::SeqCst), 2);
@@ -5751,7 +5797,7 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
             winner_req.segment_vid,
             &winner_written.written_shards,
         );
-    } else {
+    } else if handoff != DirectPutLateConflictHandoff::Unrelated {
         assert_direct_payload_staging_cleaned(
             &first_map,
             &first_cluster,
@@ -7059,6 +7105,96 @@ fn object_tagging_waits_for_direct_put_terminal_cleanup_authorized_recovery() {
         );
     }
     assert_bucket_write_reservations_released(&map, &bucket);
+}
+
+#[test]
+fn direct_put_observes_application_by_an_independent_frontend() {
+    let _serial = lock_metadata_command_apply_hook_test();
+    let tmp = test_util::tempdir();
+    let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
+    let ec_shape = EcShape { k: 2, m: 1 };
+    let mut map = LocalClusterMap::open(tmp.path(), &node_ids, &[0, 1, 2, 3], ec_shape).unwrap();
+    let (bucket, key, object_pg, data_pg) = {
+        let topology = map
+            .node(NodeId::new(0))
+            .unwrap()
+            .storage_node()
+            .pg_topology();
+        bucket_key_with_distinct_object_and_data_pg(topology)
+    };
+    set_route_primary(&mut map, object_pg, NodeId::new(1));
+    set_route_primary(&mut map, data_pg, NodeId::new(2));
+    let map = Arc::new(map);
+    let cluster = crate::StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    create_test_bucket(&cluster, &bucket);
+    let reservation_id = crate::tests::stream_session_id("route-shift");
+    let generation_id = cluster
+        .reserve_put_object_generation(&bucket, &key, &reservation_id)
+        .unwrap();
+    let payload = b"direct PUT route transition";
+    let segment_okh = [0x9d; 16];
+    let written = write_encrypted_direct_put_segment_payload_shards(
+        &cluster,
+        &bucket,
+        &key,
+        generation_id,
+        0,
+        &segment_okh,
+        payload,
+    )
+    .unwrap();
+    let commit_req = direct_put_commit_req(
+        &cluster,
+        DirectPutCommitReqFixture {
+            bucket: &bucket,
+            key: &key,
+            reservation_id,
+            generation_id,
+            payload,
+            segment_okh,
+            written: &written,
+        },
+    );
+
+    let pg_id = PgId::new(object_pg);
+    // Share the storage nodes but give the second frontend its own recovery registry.
+    let mut other = map.test_clone_with_route_map_validity(RouteMapValidity::Forever);
+    other.runtime_state = Arc::new(LocalClusterRuntimeState::new());
+    let other = crate::StorageCluster::from_static_local_map(Arc::new(other)).unwrap();
+    let hook_map = Arc::clone(&map);
+    let saved = Arc::new(Mutex::new(None));
+    let saved_hook = Arc::clone(&saved);
+    let _hook = cluster.test_install_direct_put_pending_installed_hook(Arc::new(move |command| {
+        // A local drainer relinquishes before the PUT can join its own command.
+        let MetadataCommandRecoveryAdmission::Leader(owner) = hook_map
+            .runtime_state()
+            .join_metadata_command_recovery(pg_id, command)
+        else {
+            panic!("expected to acquire the just-installed command")
+        };
+        owner.mark_irreversible_handoff(MetadataCommandRecoveryResolution::OutcomeUnconfirmed);
+        owner.relinquish_for_authorized_recovery();
+        let remote = other
+            .drain_pending_metadata_command_with_authorized_recovery_route(pg_id, command, &other)
+            .unwrap();
+        assert_eq!(remote, PendingMetadataCommandOutcome::Applied);
+        *saved_hook.lock().unwrap() = Some(command.clone());
+        false
+    }));
+    let result = cluster.commit_direct_put_object_from_payload_shards(
+        &commit_req,
+        &written.written_shards,
+        |_| Ok::<(), ()>(()),
+    );
+    let command = saved.lock().unwrap().clone().unwrap();
+    assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_none());
+    assert!(cluster
+        .metadata_command_is_applied_on_all_acting_nodes(pg_id, &command)
+        .unwrap());
+    let outcome = result.unwrap().unwrap();
+    assert_eq!(outcome.live_size, payload.len() as u64);
+    assert_eq!(outcome.version_id, crate::VersionId::Null);
+    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
 }
 
 #[test]

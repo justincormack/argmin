@@ -1763,6 +1763,33 @@ struct MetadataCommandRecoveryFlightState {
     resolution: Option<MetadataCommandRecoveryResolution>,
 }
 
+impl MetadataCommandRecoveryFlightState {
+    fn awaiting_handoff_for(&self, command: &MetadataCommandEnvelope) -> bool {
+        self.awaiting_authorized_recovery && !self.in_progress && self.lineage_tip == *command
+    }
+}
+
+impl MetadataCommandRecoveryFlight {
+    // The registry lock precedes the flight lock. Retire every alias together so
+    // waiters on the original command and a reissue see the same completion.
+    fn retire(
+        self: &Arc<Self>,
+        flights: &mut HashMap<MetadataCommandRecoveryKey, Arc<Self>>,
+        state: &mut MetadataCommandRecoveryFlightState,
+    ) {
+        state.in_progress = false;
+        state.awaiting_authorized_recovery = false;
+        for key in &state.keys {
+            if flights
+                .get(key)
+                .is_some_and(|flight| Arc::ptr_eq(flight, self))
+            {
+                flights.remove(key);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MetadataCommandRecoveryRootDisposition {
     TipOutcome,
@@ -1924,16 +1951,7 @@ impl MetadataCommandRecoveryGuard {
                 state.awaiting_authorized_recovery = true;
                 true
             } else {
-                state.in_progress = false;
-                state.awaiting_authorized_recovery = false;
-                for key in &state.keys {
-                    if flights
-                        .get(key)
-                        .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
-                    {
-                        flights.remove(key);
-                    }
-                }
+                self.flight.retire(&mut flights, &mut state);
                 false
             }
         };
@@ -2063,16 +2081,7 @@ impl Drop for MetadataCommandRecoveryGuard {
         }
         let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.flight.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.in_progress = false;
-        state.awaiting_authorized_recovery = false;
-        for key in &state.keys {
-            if flights
-                .get(key)
-                .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
-            {
-                flights.remove(key);
-            }
-        }
+        self.flight.retire(&mut flights, &mut state);
         self.flight.done.notify_all();
     }
 }
@@ -2409,6 +2418,59 @@ impl LocalClusterRuntimeState {
         )
     }
 
+    // Capture the particular local handoff before inspecting durable state. A
+    // different frontend can clear the slot without ever notifying this runtime.
+    // Do not hold either registry or flight locks across the inspection RPCs.
+    pub(super) fn pending_handoff_completion<'a>(
+        &'a self,
+        pg_id: PgId,
+        command: &'a MetadataCommandEnvelope,
+    ) -> Option<impl FnOnce() + 'a> {
+        let key = MetadataCommandRecoveryKey::new(pg_id, command);
+        let flight = {
+            let flights = self
+                .metadata_command_recovery_flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let flight = flights.get(&key)?;
+            let state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.awaiting_handoff_for(command) {
+                return None;
+            }
+            Arc::clone(flight)
+        };
+        Some(move || {
+            let mut flights = self
+                .metadata_command_recovery_flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !flights
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                return;
+            }
+            let mut state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.awaiting_handoff_for(command) {
+                return;
+            }
+            // The observer proved application of the tip. Waiters on the
+            // shared flight need the root outcome, even when the tip was
+            // only a generation release for an abandoned PUT.
+            let root_outcome = match state.root_disposition {
+                MetadataCommandRecoveryRootDisposition::TipOutcome => {
+                    super::PendingMetadataCommandOutcome::Applied
+                }
+                MetadataCommandRecoveryRootDisposition::Abandoned { .. } => {
+                    super::PendingMetadataCommandOutcome::Abandoned
+                }
+            };
+            state.resolution = Some(MetadataCommandRecoveryResolution::Outcome(root_outcome));
+            flight.retire(&mut flights, &mut state);
+            flight.done.notify_all();
+        })
+    }
+
     pub(crate) fn metadata_command_recovery_handoff_source(
         &self,
         pg_id: PgId,
@@ -2423,7 +2485,8 @@ impl LocalClusterRuntimeState {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        (state.awaiting_authorized_recovery && state.lineage_tip == *command)
+        state
+            .awaiting_handoff_for(command)
             .then(|| state.lineage_root.clone())
     }
 
