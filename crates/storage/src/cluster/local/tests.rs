@@ -667,12 +667,19 @@ fn write_committed_direct_segment_for_with_versioning(
 fn bucket_key_with_distinct_object_and_data_pg(
     topology: &crate::PgTopology,
 ) -> (crate::BucketName, crate::ObjectKey, u32, u32) {
+    bucket_key_with_distinct_object_and_data_pg_for_generation(topology, crate::GenerationId::MIN)
+}
+
+fn bucket_key_with_distinct_object_and_data_pg_for_generation(
+    topology: &crate::PgTopology,
+    generation_id: crate::GenerationId,
+) -> (crate::BucketName, crate::ObjectKey, u32, u32) {
     let bucket = crate::BucketName::try_from("bucket".to_string()).unwrap();
     for index in 0..1000 {
         let key = crate::ObjectKey::try_from(format!("key-{index}")).unwrap();
         let object_pg = topology.object_pg_for(&bucket, &key);
         let data_pg = topology
-            .object_generation_segment_data_pg(&bucket, &key, crate::GenerationId::MIN, 0)
+            .object_generation_segment_data_pg(&bucket, &key, generation_id, 0)
             .get();
         if object_pg != data_pg {
             return (bucket, key, object_pg, data_pg);

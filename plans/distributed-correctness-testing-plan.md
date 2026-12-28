@@ -702,6 +702,22 @@ coverage of fault combinations and cost per run before expanding to multiple
 Raft authorities, independent clocks, broader transport faults or simulated
 disk effects. Avoid a second implementation of the server.
 
+**Pilot increment 1 (2026-12-28).** The existing
+`versioned_direct_put_hands_transported_trailing_contention_to_recovery`
+regression now starts with a committed prior value. It confirms a successful
+overwrite after witness and primary apply while the trailing replica still
+holds that prior value. The selected key uses the overwrite generation's
+placement, and the committed segment is checked on a data PG distinct from its
+metadata PG. A replacement frontend handle reads the current value
+and both versions with their actual stored shard payloads through production
+routes, commits a write whose bucket, object and data PGs avoid the affected
+metadata PG (including a check of the actual written data PG) without draining
+the pending command, then replays
+the exact command through authorized recovery. This is a storage-level,
+single-epoch baseline. The authority lease/epoch transition, concurrent
+overwrite, automatic maintenance discovery, process restart, signed HTTP
+replay and bounded schedule exploration remain the next pilot work.
+
 ## Further coverage and execution
 
 - Extend the client model to conditionals, versioning and delete markers,

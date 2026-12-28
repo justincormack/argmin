@@ -2752,19 +2752,34 @@ fn versioned_direct_put_hands_transported_trailing_contention_to_recovery() {
     let node_ids = [NodeId::new(0), NodeId::new(1), NodeId::new(2)];
     let ec_shape = EcShape { k: 2, m: 1 };
     let mut map = LocalClusterMap::open(tmp.path(), &node_ids, &[0, 1, 2, 3], ec_shape).unwrap();
+    let overwrite_generation_id = crate::GenerationId::new(2).unwrap();
     let (bucket, key, object_pg, data_pg) = {
         let topology = map
             .node(NodeId::new(0))
             .unwrap()
             .storage_node()
             .pg_topology();
-        bucket_key_with_distinct_object_and_data_pg(topology)
+        bucket_key_with_distinct_object_and_data_pg_for_generation(
+            topology,
+            overwrite_generation_id,
+        )
     };
     set_route_primary(&mut map, object_pg, NodeId::new(1));
     set_route_primary(&mut map, data_pg, NodeId::new(2));
     let map = Arc::new(map);
     let cluster = crate::StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
     create_test_bucket_with_versioning(&cluster, &bucket, crate::BucketVersioningState::Enabled);
+
+    let prior = write_committed_direct_segment_for_with_versioning(
+        &cluster,
+        &bucket,
+        &key,
+        crate::BucketVersioningState::Enabled,
+        [0x31; 16],
+        [0x31; 16],
+        b"known value before the publication gap",
+    );
+    assert_eq!(prior.version_id, crate::VersionId::from_u64(1));
 
     let handle = crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&cluster));
     let admission = handle.admit_current_route().unwrap();
@@ -2774,6 +2789,7 @@ fn versioned_direct_put_hands_transported_trailing_contention_to_recovery() {
         .test_reserve_generation_with_id(&reservation_id)
         .unwrap();
     let expected_generation_id = generation_id.generation_id();
+    assert_eq!(expected_generation_id, overwrite_generation_id);
     let data = b"versioned direct PUT replica timeout";
     let fixture = crate::tests::sse_s3_segment_test_fixture(data, 0);
     let mut prepared = prepared_encrypted_direct_put(
@@ -2838,7 +2854,7 @@ fn versioned_direct_put_hands_transported_trailing_contention_to_recovery() {
         1,
         "published direct PUT must hand the first failed trailing apply to recovery"
     );
-    assert_eq!(outcome.version_id, crate::VersionId::from_u64(1));
+    assert_eq!(outcome.version_id, crate::VersionId::from_u64(2));
     let pending = pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket)
         .expect("published command must retain its exact recovery slot");
     let expected_identity = (
@@ -2859,6 +2875,12 @@ fn versioned_direct_put_hands_transported_trailing_contention_to_recovery() {
         assert_eq!(live.version_id, outcome.version_id);
         assert_eq!(live.generation_id, expected_generation_id);
         assert_eq!(live.size, data.len() as u64);
+        let segments =
+            crate::PgMetadataStore::get_object_segments(&*pg, &bucket, &key, outcome.version_id)
+                .unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].data_pg_id, data_pg);
+        assert_ne!(segments[0].data_pg_id, object_pg);
     }
     let trailing_pg = map
         .node(NodeId::new(2))
@@ -2866,17 +2888,121 @@ fn versioned_direct_put_hands_transported_trailing_contention_to_recovery() {
         .storage_node()
         .get_pg(object_pg)
         .unwrap();
-    assert!(matches!(
-        crate::PgMetadataStore::get_object_meta(&*trailing_pg, &bucket, &key),
-        Err(crate::MetadataError::ObjectNotFound)
-    ));
+    assert_eq!(
+        crate::PgMetadataStore::get_object_meta(&*trailing_pg, &bucket, &key)
+            .unwrap()
+            .as_live()
+            .unwrap()
+            .version_id,
+        prior.version_id,
+        "the trailing replica still has the known value"
+    );
     drop(trailing_pg);
+
+    // Frontend B must read the published value through a production route,
+    // including its real payload shards, while the trailing command is pending.
+    drop(route);
+    drop(admission);
+    drop(handle);
+    drop(cluster);
+    let frontend_b = crate::StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    let read_handle =
+        crate::StorageClusterRouteHandle::from_authorized_cluster(Arc::clone(&frontend_b));
+    let read_admission = read_handle.admit_current_route().unwrap();
+    for (requested_version, expected_version, expected_bytes) in [
+        (None, outcome.version_id, fixture.storage_bytes.as_slice()),
+        (
+            Some(prior.version_id),
+            prior.version_id,
+            prior.encrypted.storage_bytes.as_slice(),
+        ),
+        (
+            Some(outcome.version_id),
+            outcome.version_id,
+            fixture.storage_bytes.as_slice(),
+        ),
+    ] {
+        let read_route = read_admission
+            .active_object_read_route(
+                &bucket,
+                &key,
+                requested_version,
+                crate::ObjectReadSnapshotMode::FullPayloadLayout,
+            )
+            .unwrap();
+        let read = read_route
+            .load_leased_object_read_snapshot_if(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read.snapshot().stored.as_live().unwrap().version_id,
+            expected_version
+        );
+        let segment = read.snapshot().object_segments[0].clone();
+        let (_, _, lease) = read.into_parts();
+        let retained = read_route
+            .retain_object_payload_read(lease)
+            .unwrap()
+            .unwrap();
+        let mut bytes = Vec::new();
+        retained
+            .read_segment_payload_stored_bytes_into(&segment, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, expected_bytes);
+    }
+    drop(read_admission);
+    drop(read_handle);
+
+    let control_pg = (0..4).find(|pg| *pg != object_pg).unwrap();
+    let topology = map
+        .node(NodeId::new(0))
+        .unwrap()
+        .storage_node()
+        .pg_topology();
+    let control_bucket = bucket_for_pg(topology, control_pg, "publication-control-");
+    let control_key = (0..10_000)
+        .map(|index| crate::tests::object_key(format!("control-{index}")))
+        .find(|key| {
+            topology.object_pg_for(&control_bucket, key) == control_pg
+                && topology
+                    .object_generation_segment_data_pg(
+                        &control_bucket,
+                        key,
+                        crate::GenerationId::MIN,
+                        0,
+                    )
+                    .get()
+                    != object_pg
+        })
+        .expect("control object must avoid the affected metadata and data PG");
+    let control = write_committed_direct_segment_for_with_versioning(
+        &frontend_b,
+        &control_bucket,
+        &control_key,
+        crate::BucketVersioningState::Disabled,
+        [0x32; 16],
+        [0x32; 16],
+        b"independent PG remains writable",
+    );
+    assert_eq!(
+        frontend_b
+            .object_metadata_pg(&control_bucket, &control_key)
+            .pg_id(),
+        PgId::new(control_pg)
+    );
+    assert_eq!(control.version_id, crate::VersionId::Null);
+    assert_ne!(control.written.data_pg_id, object_pg);
+    assert_eq!(
+        pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket),
+        Some(pending.clone()),
+        "independent PG progress must not drain the affected command"
+    );
 
     let recovered_identities = Arc::new(Mutex::new(Vec::new()));
     let recovered_identities_hook = Arc::clone(&recovered_identities);
     let recovery_bucket = bucket.clone();
     let recovery_key = key.clone();
-    let recovery_hook = cluster.test_install_after_metadata_command_apply_hook(Arc::new(
+    let recovery_hook = frontend_b.test_install_after_metadata_command_apply_hook(Arc::new(
         move |node_id, command| {
             if matches!(
                 command.payload(),
@@ -2898,11 +3024,11 @@ fn versioned_direct_put_hands_transported_trailing_contention_to_recovery() {
         },
     ));
     assert_eq!(
-        cluster
+        frontend_b
             .drain_pending_metadata_command_with_authorized_recovery_route(
                 PgId::new(object_pg),
                 &pending,
-                &cluster,
+                &frontend_b,
             )
             .unwrap(),
         PendingMetadataCommandOutcome::Applied
