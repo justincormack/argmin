@@ -1595,7 +1595,13 @@ wait_frontend_listener() {
             remote_exec_quiet "$host" tail -n 200 "$remote_run/logs/frontend-$number.log" >&2 || true
             die "frontend-$number exited before binding its S3 listener"
         fi
-        if timeout 1 bash -c "echo >/dev/tcp/${addresses[$index]}/$frontend_port" >/dev/null 2>&1; then
+        # Ad hoc clients can run entirely on the cluster's private network.
+        # The other modes issue S3 requests from the deployment host.
+        if ((start_cluster)); then
+            if remote_exec_quiet "$host" timeout 1 bash -c "echo >/dev/tcp/${addresses[$index]}/$frontend_port" >/dev/null 2>&1; then
+                return 0
+            fi
+        elif timeout 1 bash -c "echo >/dev/tcp/${addresses[$index]}/$frontend_port" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.1

@@ -69,6 +69,7 @@ fn print_report(report: &impl serde::Serialize) -> Result<()> {
 
 const USAGE: &str = "s3-workload prepare DATASET.json MANIFEST.json
 s3-workload run MANIFEST.json RUN.json
+s3-workload claim MANIFEST.json (multihost coordinator only)
 s3-workload reset MANIFEST.json
 s3-workload cleanup MANIFEST.json
 s3-workload local-scenario expire|abort|delete COUNT RUN.json (disposable local server)
@@ -95,7 +96,7 @@ async fn execute(args: &[String]) -> Result<()> {
         ),
         [cmd, config, path] if cmd == "prepare" => (Manifest::new(read(config)?)?, path),
         [cmd, path, _] if cmd == "run" => (read(path)?, path),
-        [cmd, path] if cmd == "cleanup" || cmd == "reset" => (read(path)?, path),
+        [cmd, path] if matches!(cmd.as_str(), "cleanup" | "reset" | "claim") => (read(path)?, path),
         _ => return Err(USAGE.into()),
     };
     manifest.validate()?;
@@ -126,11 +127,15 @@ async fn execute(args: &[String]) -> Result<()> {
     manifest.check_bucket(&client).await?;
     if matches!(args[0].as_str(), "prepare" | "uat-prepare") {
         manifest.save(Path::new(path))?;
+    }
+    // The multihost coordinator persists every assigned manifest before
+    // dispatch. Claim still uses the same conditional ownership marker.
+    if matches!(args[0].as_str(), "prepare" | "uat-prepare" | "claim") {
         manifest.claim(&client).await?;
     }
     manifest.check_owner(&client).await?;
     match args[0].as_str() {
-        "prepare" | "uat-prepare" | "reset" => manifest.populate(&client).await,
+        "prepare" | "uat-prepare" | "claim" | "reset" => manifest.populate(&client).await,
         "cleanup" => manifest.cleanup(&client).await,
         "run" => {
             let config: Run = read(&args[2])?;

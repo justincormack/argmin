@@ -1,0 +1,48 @@
+{
+  "concurrency": 12,
+  "verify_every": 3,
+  "max_seconds": 20,
+  "sample_ms": 250,
+  "phases": [
+    {
+      "name": "low",
+      "duration_ms": 2000,
+      "arrivals": 10,
+      "workload": {
+        "mix": "mixed"
+      }
+    },
+    {
+      "name": "medium",
+      "duration_ms": 2000,
+      "arrivals": 30,
+      "workload": {
+        "mix": "mixed"
+      }
+    },
+    {
+      "name": "ramp",
+      "duration_ms": 2000,
+      "arrivals": 60,
+      "workload": {
+        "mix": "mixed"
+      }
+    },
+    {
+      "name": "burst",
+      "duration_ms": 2000,
+      "arrivals": 200,
+      "workload": {
+        "mix": "mixed"
+      }
+    },
+    {
+      "name": "recover",
+      "duration_ms": 4000,
+      "arrivals": 20,
+      "workload": {
+        "mix": "mixed"
+      }
+    }
+  ]
+}

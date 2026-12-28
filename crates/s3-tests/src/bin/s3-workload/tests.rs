@@ -260,3 +260,27 @@ fn run_file_selects_exactly_one_mode() {
     schedule["operations"] = 10.into();
     assert!(serde_json::from_value::<Run>(schedule).is_err());
 }
+
+#[test]
+fn distributed_payloads_match_the_single_generator_in_global_order() {
+    let mut data = dataset("http://localhost");
+    data.seed = 42;
+    data.objects = 96;
+    data.object_bytes = 8192;
+    let single = Manifest::new(data).unwrap();
+    let mut distinct = std::collections::HashSet::new();
+    for client in 0..3 {
+        let mut member = serde_json::to_value(&single).unwrap();
+        member["dataset"]["seed"] = (single.dataset.seed ^ client as u64).into();
+        member["dataset"]["objects"] = 32.into();
+        member["payload_range"] = serde_json::json!({"seed": 42, "start": client * 32});
+        let manifest: Manifest = serde_json::from_value(member).unwrap();
+        manifest.validate().unwrap();
+        for local in 0..32 {
+            let bytes = manifest.payload(local);
+            assert_eq!(bytes, single.payload(client * 32 + local));
+            assert!(distinct.insert(bytes));
+        }
+    }
+    assert_eq!(distinct.len(), 96);
+}

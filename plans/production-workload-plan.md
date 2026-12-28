@@ -1,9 +1,10 @@
 # Production workload and performance testing plan
 
-> **Active** as of 2026-12-27. The [workload client](../guides/s3-workload.md)
+> **Active** as of 2026-12-28. The [workload client](../guides/s3-workload.md)
 > includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
 > [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
-> Next distribute the clients and continue [worker instrumentation](background-worker-throttling-plan.md).
+> [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
+> Next compare release builds in repeated trials and continue [worker instrumentation](background-worker-throttling-plan.md).
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -97,9 +98,40 @@ Its control plane also has a different topology, so the difference in
 counts cannot be assigned to restart alone. In the first backfill run,
 spot checks truncated the periodic metrics file. The final summary and
 client counts agreed. A repeat using separate files retained 31 samples.
-These trials do not establish a capacity limit. Cross-host slow peers and
-independent frontends belong with the distributed setup in slice 5.
-Repeat combinations and steady-state controls there.
+These trials do not establish a capacity limit.
+
+## Slice 5 multihost checks
+
+On 2026-12-28 grey1, grey2 and grey3 each ran a separate frontend, storage
+process and Raft authority on host-local NVMe with XFS. Storage and control
+traffic crossed the private network. Generators shared hosts with the services.
+The [replay](../guides/s3-workload.md#multihost-schedules) uses 16 PGs,
+96 objects of 8192 bytes, seed 42 and 12 total workers.
+
+The initial three-generator runs repeated 32 payloads across 96 keys because
+the client seed and local index used overlapping XOR inputs. We repeated
+the trials using fresh datasets with the aggregate seed and global object
+index. Before measurement we read every object through S3 and verified that
+both datasets contained 96 distinct SHA-256 hashes matching in global order.
+
+In the corrected debug runs, one generator and three generators each completed
+all 320 actions successfully. Scheduled counts agreed in every 250 ms interval
+and operation counts matched by phase. The three-client clock spread bound
+was 5.854 ms.
+
+For a slow peer trial we limited only grey3's disposable storage service to
+20% of one CPU using the systemd runtime CPUQuota property. Its cgroup
+recorded 122 additional throttling periods. Of 320 arrivals, 183 found all
+local workers busy and 137 completed, including one GET SlowDown response.
+The last phase still missed six of 20 arrivals. After restoring the unlimited
+quota and resetting the dataset, all 320 actions succeeded in a fresh run.
+This does not measure time to recovery. Stopping one generator in a read-only
+run suppressed aggregation. A separate 1 ms skew limit rejected launch with
+a 5.864 ms bound.
+
+These checks validate the harness only. For slice 6 isolate generator costs,
+capture worker and device timelines, repeat steady controls and interference
+on release builds and measure recovery across the fault transition.
 
 ## Reclaim diagnostic replay
 

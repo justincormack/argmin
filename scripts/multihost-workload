@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# Copyright The Argmin Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""Drive a scheduled S3 workload on a running uat-multihost-raft deployment."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import time
+import tomllib
+
+sys.dont_write_bytecode = True
+
+from _workload_distributed import (aggregate, assign, check_clocks, clock_sample,
+                                   partition, validate_plan, validate_report)
+
+
+def save(path, value):
+    with path.open("x") as out:
+        print(json.dumps(value), file=out)
+
+
+def cluster(path):
+    # The lifecycle record is data. Never evaluate the shell environment file.
+    if (path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077):
+        raise ValueError("expected a private lifecycle record owned by the current user")
+    record = dict(line.split("=", 1) for line in path.read_text().splitlines())
+    local = Path(record["local_run"])
+    remote = Path(record["remote_root"]) / ("argmin-multihost-raft-" + record["run_id"])
+    manifest = (local / "cluster.toml").read_bytes()
+    config = tomllib.loads(manifest.decode())
+    hosts = record["hosts"].split(",")
+    ident = config["cluster"]["id"]
+    if (record["version"] != "1" or ident != "multihost-raft-" + record["run_id"]
+            or len(hosts) != len(config["hosts"]) or len(set(hosts)) != len(hosts)):
+        raise ValueError("inconsistent lifecycle record")
+    processes = {p["id"]: p for p in config["processes"]}
+    endpoints = ["http://" + processes[f"frontend-{i+1}"]["s3_listen_addr"] for i in range(len(hosts))]
+    metadata = dict(cluster_id=ident, endpoints=endpoints, storage=config["storage"],
+                    server_sha256=(local / "binary.sha256").read_text().split()[0],
+                    cluster_sha256=hashlib.sha256(manifest).hexdigest())
+    return metadata, hosts, remote, record["ssh_config"]
+
+
+class Generator:
+    def __init__(self, host, remote, config):
+        options = ["-F", config] if config else []
+        worker = Path(__file__).with_name("_workload_remote.py").read_text()
+        self.command = ["ssh", *options, "-oBatchMode=yes", "-oConnectTimeout=5",
+                        "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", host,
+                        "cd " + shlex.quote(str(remote)) + " && exec python3 -u -c " + shlex.quote(worker)]
+        self.proc = None
+
+    async def open(self, client, init):
+        self.proc = await asyncio.create_subprocess_exec(
+            *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            limit=256 * 1024 * 1024)
+        self.proc.stdin.write(json.dumps(init).encode() + b"\n")
+        with client.open("rb") as f:
+            while chunk := f.read(256 * 1024):
+                self.proc.stdin.write(chunk)
+                await self.proc.stdin.drain()
+        return await self.receive()
+
+    async def receive(self):
+        line = await self.proc.stdout.readline()
+        if not line:
+            raise ValueError("lost generator connection")
+        return json.loads(line)
+
+    async def call(self, command, **kwargs):
+        self.proc.stdin.write(json.dumps(dict(command=command, **kwargs)).encode() + b"\n")
+        await self.proc.stdin.drain()
+        return await self.receive()
+
+    async def clock(self):
+        samples = []
+        for _ in range(7):
+            start = time.monotonic_ns()
+            before = time.time_ns() // 1000
+            remote = await self.call("clock")
+            after = time.time_ns() // 1000
+            elapsed = (time.monotonic_ns() - start) // 1000
+            samples.append(clock_sample(before, after, elapsed, remote))
+        return min(samples, key=lambda s: s["uncertainty_us"])
+
+    async def close(self):
+        if self.proc:
+            self.proc.stdin.close()
+            try:
+                await asyncio.wait_for(self.proc.wait(), 5)
+            except TimeoutError:
+                self.proc.kill()
+                await self.proc.wait()
+
+
+async def parallel(tasks, timeout):
+    results = await asyncio.gather(*(asyncio.wait_for(t, timeout) for t in tasks), return_exceptions=True)
+    failures = [f"client {i}: {r!r}" for i, r in enumerate(results) if isinstance(r, Exception)]
+    if failures:
+        raise ValueError(", ".join(failures))
+    return results
+
+
+async def execute(args, state):
+    meta, hosts, remote, config = cluster(args.record)
+    if args.op == "prepare":
+        data = json.loads(args.dataset.read_text())
+        n = len(hosts) if args.clients is None else args.clients
+        if not 1 <= n <= len(hosts):
+            raise ValueError("expected one client per selected cluster host")
+        plan = dict(cluster_id=meta["cluster_id"], dataset=data, members=assign(data, meta["endpoints"][:n]))
+        save(args.plan, plan)
+    else:
+        plan = json.loads(args.plan.read_text())
+    validate_plan(plan, meta["cluster_id"], meta["endpoints"])
+    members = plan["members"]
+    agents = [Generator(h, remote, config) for h in hosts]
+    clients = agents[:len(members)]
+    with args.client.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    init = dict(size=args.client.stat().st_size, sha256=digest, cluster_sha256=meta["cluster_sha256"])
+    state.update(meta, client_sha256=digest, plan=plan)
+    try:
+        state["hosts"] = await parallel([c.open(args.client, init) for c in agents], 120)
+        if len({h["machine"] for h in state["hosts"]}) != len(agents):
+            raise ValueError("multiple generators on the same machine")
+        if args.op != "run":
+            command = "claim" if args.op == "prepare" else args.op
+            replies = await parallel([c.call(command, member=m, timeout=3600)
+                                      for c, m in zip(clients, members)], 3610)
+            state["client_exits"] = [r["status"] for r in replies]
+            return
+        schedule = json.loads(args.schedule.read_text())
+        tolerance = args.skew_ms * 1000
+        if not 1 <= args.skew_ms <= 1000 or not 1 <= args.lead_seconds <= 240:
+            raise ValueError("invalid skew or launch lead")
+        state.update(schedule=schedule, tolerance_us=tolerance)
+        async def snapshot():
+            return await parallel([c.call("roles", number=i+1) for i, c in enumerate(agents)], 15)
+
+        state["roles_before"] = await snapshot()
+        state["before"] = await parallel([c.clock() for c in clients], 10)
+        check_clocks(state["before"], tolerance)
+        mono = time.monotonic_ns()
+        wall = time.time_ns() // 1000
+        start = wall + args.lead_seconds * 1_000_000
+        configs = [partition(schedule, plan, i, start) for i in range(len(clients))]
+        state["start_unix_us"] = start
+        save(args.output / "launch.json", state)
+        timeout = schedule["max_seconds"] + args.lead_seconds + 60
+        reports = {}
+
+        async def measure(i, c):
+            result = await c.call("run", member=members[i], schedule=configs[i], timeout=timeout)
+            save(args.output / f"client-{i}.json", result)
+            if not result["report"]:
+                raise ValueError("missing client report")
+            validate_report(result["report"], members[i], configs[i], tolerance)
+            reports[i] = result["report"]
+            return result["status"]
+
+        state["client_exits"] = await parallel([measure(i, c) for i, c in enumerate(clients)], timeout+15)
+        state["after"] = await parallel([c.clock() for c in clients], 10)
+        state["clock_spread_us"] = check_clocks(state["before"] + state["after"], tolerance)
+        if abs(time.time_ns()//1000 - wall - (time.monotonic_ns()-mono)//1000) > tolerance:
+            raise ValueError("coordinator clock stepped during measurement")
+        state["roles_after"] = await snapshot()
+        for old, new in zip(state["roles_before"], state["roles_after"]):
+            if any(info["identity"] != new[role]["identity"] for role, info in old.items()):
+                raise ValueError("cluster process restarted")
+        state.update(aggregate(reports, schedule, len(clients)))
+        if any(p["missed"] or p["failed"] for p in state["phases"]):
+            state["issues"].append("missed or failed foreground actions")
+    finally:
+        await asyncio.gather(*(c.close() for c in agents))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--record", type=Path, required=True, help="private cluster lifecycle .record")
+    parser.add_argument("--client", type=Path, default=Path("target/debug/s3-workload"))
+    commands = parser.add_subparsers(dest="op", required=True)
+    for op in ("prepare", "reset", "run", "cleanup"):
+        sub = commands.add_parser(op)
+        sub.add_argument("plan", type=Path)
+        if op == "prepare":
+            sub.add_argument("dataset", type=Path)
+            sub.add_argument("--clients", type=int)
+        if op == "run":
+            sub.add_argument("schedule", type=Path)
+            sub.add_argument("output", type=Path)
+            sub.add_argument("--skew-ms", type=int, default=10)
+            sub.add_argument("--lead-seconds", type=int, default=5)
+    args = parser.parse_args()
+    if args.op == "run":
+        args.output.mkdir(mode=0o700)
+    state = dict(operation=args.op, issues=[])
+    try:
+        asyncio.run(execute(args, state))
+    except (OSError, ValueError, KeyError, TypeError, TimeoutError, KeyboardInterrupt) as exc:
+        state["issues"].append(str(exc) or type(exc).__name__)
+    if args.op == "run":
+        save(args.output / "summary.json", state)
+        for p in state.get("phases", []):
+            print(p["name"], "scheduled", p["scheduled"], "completed", p["completed"],
+                  "failed", p["failed"], "missed", p["missed"], "p99_us", p["action_us"].get("p99"))
+    print("client_exits", state.get("client_exits"), "issues", state["issues"])
+    return int(bool(state["issues"]) or any(state["client_exits"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

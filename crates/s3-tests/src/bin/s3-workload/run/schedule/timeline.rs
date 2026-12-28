@@ -103,12 +103,15 @@ impl Timeline {
         // Count arrivals from the schedule, including slots skipped during
         // stalls. Visit only intersecting bins, never every missed arrival.
         let mut offset = 0;
+        let mut base = 0;
         for phase in &config.phases {
+            let share = config.share(base);
+            base += phase.arrivals;
             let until = offset + phase.duration_ms;
             let mut previous = 0;
             for i in offset / self.interval_ms..until.div_ceil(self.interval_ms) {
                 let ms = ((i + 1) * self.interval_ms).min(until) - offset;
-                let count = (ms * phase.arrivals).div_ceil(phase.duration_ms);
+                let count = share.before((ms * phase.arrivals).div_ceil(phase.duration_ms));
                 let bin = self.at(self.start + Duration::from_millis(i * self.interval_ms));
                 bin.scheduled += count - previous;
                 previous = count;

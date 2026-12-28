@@ -56,6 +56,7 @@ fn dataset() -> Manifest {
 
 fn config() -> Schedule {
     Schedule {
+        partition: None,
         concurrency: 1,
         max_seconds: 2,
         verify_every: 3,
@@ -431,4 +432,83 @@ fn cleanup_window_intersects_only_active_request_time() {
     assert!(!window.overlaps(end, after));
     assert!(window.overlaps(before, after));
     assert!(window.overlaps(start, end));
+}
+
+#[test]
+fn partitions_cover_each_aggregate_slot_once_even_across_sparse_phases() {
+    for clients in 1..=8 {
+        let mut base = 0;
+        for arrivals in [2, 0, 1, 17, 103, 4] {
+            let mut slots = vec![];
+            for index in 0..clients {
+                let mut cfg = config();
+                cfg.partition = Some(Partition {
+                    index,
+                    clients,
+                    start_unix_us: 0,
+                    mix_seed: 42,
+                });
+                let share = cfg.share(base);
+                for local in 0..share.before(arrivals) {
+                    let slot = share.global(local);
+                    assert_eq!((base + slot) % clients, index);
+                    assert_eq!(share.before(slot), local);
+                    slots.push(slot);
+                }
+            }
+            slots.sort_unstable();
+            assert_eq!(slots, (0..arrivals).collect::<Vec<_>>());
+            base += arrivals;
+        }
+    }
+}
+
+#[test]
+fn partition_timeline_sums_to_original_fractional_bins() {
+    let mut cfg = config();
+    cfg.sample_ms = Some(600);
+    cfg.phases[0].arrivals = 3;
+    cfg.phases.push(Phase {
+        name: "step".into(),
+        duration_ms: 1000,
+        arrivals: 4,
+        workload: Workload::HeadGet,
+    });
+    let mut bins = [0; 4];
+    for index in 0..3 {
+        cfg.partition = Some(Partition {
+            index,
+            clients: 3,
+            start_unix_us: 0,
+            mix_seed: 42,
+        });
+        let start = Instant::now();
+        let mut timeline = Timeline::new(start, 600).unwrap();
+        timeline
+            .finish(&cfg, start + Duration::from_secs(2))
+            .unwrap();
+        let value = serde_json::to_value(&timeline).unwrap();
+        for (i, n) in bins.iter_mut().enumerate() {
+            *n += value["bins"][i]["scheduled"].as_u64().unwrap();
+        }
+    }
+    assert_eq!(bins, [2, 2, 3, 0]);
+}
+
+#[tokio::test]
+async fn partition_requires_valid_identity_timeline_and_future_start() {
+    let mut cfg = config();
+    cfg.partition = Some(Partition {
+        index: 1,
+        clients: 1,
+        start_unix_us: 1,
+        mix_seed: 42,
+    });
+    let m = dataset();
+    assert!(cfg.validate(&m).is_err());
+    cfg.sample_ms = Some(100);
+    assert!(cfg.validate(&m).is_err());
+    cfg.partition.as_mut().unwrap().clients = 2;
+    cfg.validate(&m).unwrap();
+    assert!(cfg.start().await.is_err());
 }

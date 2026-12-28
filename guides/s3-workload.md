@@ -496,3 +496,104 @@ smokes can leave partial artifacts. An absent terminal milestone is inconclusive
 A nonzero client exit still fails the pair when the standalone smoke checks
 pass. Inspect error counts, including HTTP status codes for empty HEAD
 responses. The client disables SDK retries.
+
+## Multihost schedules
+
+Use `scripts/multihost-workload` on a disposable
+`scripts/uat-multihost-raft --start-cluster` deployment. Use Python 3.11+
+on the coordinator and each Linux host, synchronized clocks, batch SSH and
+binaries compatible with all hosts. Check the storage mounts and physical
+devices on every host before comparing IO. Distinct machine IDs alone cannot
+establish independent disks. Each host runs separate frontend, control and
+storage processes. Each generator signs requests to its own frontend over
+HTTP. Use an isolated network. The cluster uses TLS between peers.
+
+This example uses the default remote root, an unused port range and a new
+lifecycle directory. Replace the hosts and addresses for your deployment.
+Keep the startup output private because it contains disposable credentials.
+
+```bash
+umask 077
+cargo build --release -p argmin-s3 --bin argmin-s3
+cargo build --release -p s3-tests --bin s3-workload
+work=$(mktemp -d)
+scripts/uat-multihost-raft --start-cluster --lifecycle-root "$work/registry" \
+  --hosts argmin-test@grey1.local,argmin-test@grey2.local,argmin-test@grey3.local \
+  --addresses 10.0.0.2,10.0.0.3,10.0.0.4 --port-base 26320 --pg-count 16 \
+  --binary "$PWD/target/release/argmin-s3"
+record=$(echo "$work"/registry/*.record)
+id=$(basename "$record" .record)
+workload=(scripts/multihost-workload --record "$record" --client target/release/s3-workload)
+fixtures=scripts/fixtures/workload
+```
+
+Create the dedicated unversioned bucket once. The first frontend listens on
+the base port plus four. The remote shell reads its own cluster credentials.
+
+```bash
+bucket_request() {
+  ssh argmin-test@grey1.local bash -s -- "$id" "$1" <<'REMOTE'
+set -eu
+cd "/home/argmin-test/argmin-soak/argmin-multihost-raft-$1"
+printf 'user = "argmin-multihost-primary:%s"\n' "$(cat material/s3-secret-access-key)" |
+  curl -fsS --config - --aws-sigv4 aws:amz:us-east-1:s3 -X "$2" http://10.0.0.2:26324/s3-workload-5
+REMOTE
+}
+bucket_request PUT
+"${workload[@]}" prepare "$work/plan.json" "$fixtures/multihost-dataset.json"
+"${workload[@]}" run "$work/plan.json" "$fixtures/distributed.json" "$work/first"
+"${workload[@]}" reset "$work/plan.json"
+"${workload[@]}" run "$work/plan.json" "$fixtures/distributed.json" "$work/repeat"
+```
+
+Use a fresh plan and output directory for a different client count. Append
+`--clients 1` to `prepare` to run on just the first frontend. All hosts still
+participate in process checks. The coordinator streams the same binary to
+temporary directories via SSH and checks its digest and the cluster manifest.
+It saves the plan before issuing conditional ownership claims. Keep this file
+for reset and cleanup. Never run two commands against the same plan at once.
+
+Object count, concurrency, payload cap and arrivals are totals. Each client
+gets its own prefix, worker seed and contiguous range of global object indices.
+Prepare, reset, PUT and verified GET use the aggregate seed and global index
+for payload bytes. Changing client count preserves the full set of payloads.
+Allocate at least
+one worker per client and one object per worker. The optional bandwidth cap
+is divided statically. Unused capacity stays with that client. Arrival slots
+rotate across clients continuously across phases, including sparse phases.
+A common seed selects the mix by global slot. Each slot expires at the next
+aggregate arrival or phase end. Changing client count preserves the offered
+mix and timing but changes key placement, caches and frontend fan-out.
+
+Supply a phased schedule with `sample_ms`. The coordinator takes seven clock
+probes per client over existing SSH connections before and after the run.
+It uses the smallest uncertainty at each end and includes the coordinator
+in the spread bound (`--skew-ms 10` by default). Clients translate the common
+start into monotonic deadlines. Increase `--lead-seconds` from five if
+preflight finishes too late. Clock probes cannot detect every transient step.
+
+- `launch.json` records the intended start, inputs, hashes, hosts and initial
+  probes when preflight succeeds.
+- `client-N.json` contains the exit status, client CPU seconds and raw report
+  when available. Preserve these files for the histograms and missed reasons.
+- `summary.json` includes collection issues and, for complete runs, phase
+  and interval counts and percentiles merged from histogram counts.
+  Process CPU and IO snapshots include launch and collection time. They
+  cannot show when a worker stalled or establish a backlog trend.
+
+A missing client, wrong assignment, clock violation, incomplete timeline or
+observed server restart invalidates aggregation. Misses and failed actions
+retain complete measurements and return nonzero. Inspect the issues and
+client exits before using results. After a disconnect verify that remote
+clients have stopped before resetting or cleaning up. A partial prepare can
+leave prefixes without markers. Ownership checks will refuse those prefixes.
+Use the disposable cluster shutdown for any remaining data.
+
+```bash
+"${workload[@]}" cleanup "$work/plan.json"
+bucket_request DELETE
+scripts/uat-multihost-raft --lifecycle-root "$work/registry" --shutdown-cluster "$id"
+```
+
+Clean up every plan before deleting the bucket. Always shut down the cluster,
+including after a failed experiment.

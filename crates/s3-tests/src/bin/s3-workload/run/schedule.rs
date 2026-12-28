@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use aws_sdk_s3::Client;
@@ -34,6 +34,36 @@ pub struct Schedule {
     sample_ms: Option<u64>,
     max_payload_bytes_per_second: Option<u64>,
     phases: Vec<Phase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partition: Option<Partition>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Partition {
+    index: u64,
+    clients: u64,
+    start_unix_us: u64,
+    mix_seed: u64,
+}
+
+// Keep the original aggregate grid, including the expiry of each slot. Rotate
+// the first client across phases so small phases do not all favor client zero.
+#[derive(Clone, Copy)]
+struct Share {
+    first: u64,
+    stride: u64,
+}
+
+impl Share {
+    fn global(self, local: u64) -> u64 {
+        self.first + local * self.stride
+    }
+
+    // Number of assigned slots strictly before the aggregate index.
+    fn before(self, index: u64) -> u64 {
+        index.saturating_sub(self.first).div_ceil(self.stride)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,7 +84,44 @@ enum Workload {
 }
 
 impl Schedule {
+    fn share(&self, base: u64) -> Share {
+        match &self.partition {
+            Some(p) => Share {
+                first: (p.index + p.clients - base % p.clients) % p.clients,
+                stride: p.clients,
+            },
+            None => Share {
+                first: 0,
+                stride: 1,
+            },
+        }
+    }
+
+    async fn start(&self) -> Result<Instant> {
+        let Some(p) = &self.partition else {
+            return Ok(Instant::now());
+        };
+        let now = Instant::now();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        let delay = Duration::from_micros(p.start_unix_us)
+            .checked_sub(wall)
+            .ok_or("partition missed start during preflight")?;
+        if delay > Duration::from_secs(300) {
+            return Err("partition start more than five minutes away".into());
+        }
+        let target = now + delay;
+        wait_for_arrival(target).await;
+        Ok(target)
+    }
+
     pub fn validate(&self, m: &Manifest) -> Result<()> {
+        if let Some(p) = &self.partition {
+            if !(1..=256).contains(&p.clients) || p.index >= p.clients || self.sample_ms.is_none() {
+                return Err("invalid partition or missing sample_ms".into());
+            }
+        }
         if !(1..=256).contains(&self.concurrency)
             || self.concurrency > m.dataset.objects
             || self.concurrency * m.dataset.object_bytes > 256 * 1024 * 1024
@@ -428,35 +495,44 @@ async fn drive_observed<'a, F: Future<Output = ()>>(
         phases: Vec::new(),
     };
     let manifest = Arc::new(m.clone());
-    let start = Instant::now();
+    let start = config.start().await?;
     if let Some(ms) = config.sample_ms {
         report.timeline = Some(Timeline::new(start, ms)?);
     }
     let deadline = start + Duration::from_secs(config.max_seconds);
     let mut phase_start = start;
     let mut payload_ready = start;
+    let mix_seed = config
+        .partition
+        .as_ref()
+        .map_or(m.dataset.seed, |p| p.mix_seed);
     let mut phase_base = 0;
     for (phase, spec) in config.phases.iter().enumerate() {
+        let share = config.share(phase_base);
+        let scheduled = share.before(spec.arrivals);
         report.phases.push(PhaseReport {
             name: spec.name.clone(),
             offset_ms: (phase_start - start).as_millis() as u64,
-            scheduled: spec.arrivals,
+            scheduled,
             ..Default::default()
         });
         let mut next = 0;
-        while next < spec.arrivals {
-            wait(phase_start + spec.offset(next)).await;
+        while next < scheduled {
+            wait(phase_start + spec.offset(share.global(next))).await;
             while let Some(done) = pool.tasks.try_join_next() {
                 pool.finish(&mut report, done)?;
             }
             let now = Instant::now();
             let index = spec.due(now - phase_start);
             let stats = &mut report.phases[phase];
-            stats.missed_late += index - next;
-            if index == spec.arrivals {
-                break;
+            let expired = share.before(index);
+            stats.missed_late += expired - next;
+            next = expired;
+            if next == scheduled || share.global(next) != index {
+                // The current slot belongs to a different generator.
+                continue;
             }
-            next = index + 1;
+            next += 1;
             if pool.idle.is_empty() {
                 stats.missed_busy += 1;
                 continue;
@@ -465,7 +541,7 @@ async fn drive_observed<'a, F: Future<Output = ()>>(
             // dropped arrivals must not shift the rest of the offered mix.
             let op = match spec.workload {
                 Workload::Mix(profile) => {
-                    profile.choose(Stream(m.dataset.seed ^ (phase_base + index)).word() % 100)
+                    profile.choose(Stream(mix_seed ^ (phase_base + index)).word() % 100)
                 }
                 Workload::PutGet => Op::Put,
                 Workload::HeadGet => Op::Head,
@@ -496,7 +572,7 @@ async fn drive_observed<'a, F: Future<Output = ()>>(
             let arrival = Arrival {
                 phase,
                 due: phase_start + spec.offset(index),
-                expires: phase_start + spec.offset(next),
+                expires: phase_start + spec.offset(index + 1),
                 deadline,
                 slot,
                 follow_get,

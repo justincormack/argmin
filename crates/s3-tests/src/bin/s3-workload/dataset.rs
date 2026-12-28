@@ -25,6 +25,17 @@ pub struct Dataset {
 pub struct Manifest {
     pub dataset: Dataset,
     namespace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_range: Option<PayloadRange>,
+}
+
+// Distributed workers have independent selection seeds, but payloads must
+// reproduce the same aggregate dataset regardless of the client count.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PayloadRange {
+    seed: u64,
+    start: usize,
 }
 
 // SplitMix64. Separate streams for object contents and worker choices.
@@ -44,7 +55,11 @@ impl Manifest {
         let mut id = [0; 16];
         aws_lc_rs::rand::fill(&mut id).map_err(|_| "namespace generation failed")?;
         let namespace = format!("workload-v1-{:032x}", u128::from_le_bytes(id));
-        Ok(Self { dataset, namespace })
+        Ok(Self {
+            dataset,
+            namespace,
+            payload_range: None,
+        })
     }
 
     // Single-iteration UAT moves PG 0. Writing unrelated namespace metadata
@@ -100,6 +115,13 @@ impl Manifest {
         {
             return Err("expected 1..1000000 objects of 1..16777216 bytes".into());
         }
+        if self
+            .payload_range
+            .as_ref()
+            .is_some_and(|range| range.start > 1_000_000 - d.objects)
+        {
+            return Err("payload range exceeds aggregate object limit".into());
+        }
         if !self
             .namespace
             .strip_prefix("workload-v1-")
@@ -138,7 +160,11 @@ impl Manifest {
     }
 
     pub fn payload(&self, index: usize) -> Vec<u8> {
-        let mut rng = Stream(self.dataset.seed ^ index as u64);
+        let (seed, global_index) = match &self.payload_range {
+            Some(range) => (range.seed, range.start + index),
+            None => (self.dataset.seed, index),
+        };
+        let mut rng = Stream(seed ^ global_index as u64);
         let mut bytes = vec![0; self.dataset.object_bytes];
         for chunk in bytes.chunks_mut(8) {
             chunk.copy_from_slice(&rng.word().to_le_bytes()[..chunk.len()]);
