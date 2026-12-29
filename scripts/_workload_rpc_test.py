@@ -15,13 +15,13 @@ def scrape(tick, pool_id=1, pressure=0):
                 shared_active=1, lease_active=1, pending_envelope_active=0)
     for key, value in base.items():
         lines.append(f"storage_rpc_pool_{key}{{{labels}}} {value}")
-    limits = dict(control=8, completion=7, start_write=6 - pressure, list=3)
+    limits = dict(control=8, completion=7, start_write=6 - pressure, list=3, broad_lease=4, shard_lease=5)
     for name in CLASSES:
-        active = pressure if name == "completion" else 0
+        active = pressure if name == "completion" else int(name == "shard_lease")
         row = {k + "_total": 0 for k in COUNTERS}
         row.update(limit=limits.get(name, 6),
-                   active=active, waiting=0, budget_us=250000, admitted_total=tick,
-                   finished_total=tick - active, hold_us_total=tick * 9, admission_us_total=tick * 3)
+                   active=active, waiting=0, budget_us=250000, admitted_total=tick + 1,
+                   finished_total=tick + 1 - active, hold_us_total=tick * 9, admission_us_total=tick * 3)
         if name == "list" and tick >= 2:
             row.update(timeout_shared_limit_total=1, timeout_us_total=250001)
         for key, value in row.items():
@@ -114,8 +114,9 @@ class RpcAdmission(unittest.TestCase):
     @staticmethod
     def occupancy(leases=0, pending=0, **active):
         sample = pools(scrape(12)["metrics"])[("7", "1")]
+        sample["shard_lease"].update(active=leases, finished_total=13 - leases)
         for name, count in active.items():
-            sample[name].update(active=count, finished_total=12 - count)
+            sample[name].update(active=count, finished_total=13 - count)
         pressure = sample["completion"]["active"] + sample["progress"]["active"]
         sample["start_write"]["limit"] = max(1, 6 - pressure)
         total = leases + sum(active.values())
@@ -130,6 +131,30 @@ class RpcAdmission(unittest.TestCase):
                        dict(list=4), dict(completion=8)):
             with self.subTest(counts=counts):
                 self.assertEqual(self.occupancy(**counts), {"issue": "inconsistent_rpc_occupancy"})
+
+    def test_lease_sessions_reconcile_and_keep_separate_timeout_counts(self):
+        rows = [scrape(t) for t in range(5)]
+        key = 'storage_rpc_pool_timeout_class_limit_total{node_id="7",pool_id="1",class="broad_lease"}'
+        for row in rows[2:]:
+            row["metrics"][key] = 3
+        result = analyze(rows)
+        self.assertFalse(result["issues"])
+        classes = result["storage_rpc"]["pools"][0]["classes"]
+        self.assertEqual(classes["broad_lease"]["timeouts"], 3)
+        self.assertEqual(classes["shard_lease"]["timeouts"], 0)
+        self.assertEqual(classes["shard_lease"]["peak_active"], 1)
+        del rows[2]["metrics"][key]
+        self.assertIn("incomplete_rpc_pool_samples", analyze(rows)["issues"])
+
+    def test_lease_breakdown_must_match_pool(self):
+        for name, field, value in (("broad_lease", "limit", 5), ("shard_lease", "limit", 4),
+                                   ("shard_lease", "active", 0)):
+            with self.subTest(name=name, field=field):
+                sample = pools(scrape(12)["metrics"])[("7", "1")]
+                sample[name][field] = value
+                if field == "active":
+                    sample[name]["finished_total"] = sample[name]["admitted_total"]
+                self.assertEqual(summarize_pool([sample]), {"issue": "inconsistent_rpc_occupancy"})
 
     def test_existing_writes_can_exceed_reduced_cap(self):
         result = self.occupancy(leases=1, start_write=5, completion=2, pending=2)

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use placement::NodeId;
 
+use super::ObjectPayloadLeaseKind as LeaseKind;
 use crate::storage_rpc::StorageRpcMessageKind;
 
 #[path = "unix_admission_metrics.rs"]
@@ -76,6 +77,8 @@ pub(crate) struct UnixStorageNodeRpcAdmissionPermit {
 }
 
 pub(crate) struct UnixStorageNodeObjectPayloadLeaseAdmissionPermit {
+    kind: LeaseKind,
+    acquired_at: Instant,
     admission: Arc<UnixStorageNodeRpcAdmission>,
 }
 
@@ -97,10 +100,16 @@ pub(crate) enum UnixStorageNodeRpcAdmissionAcquire {
 pub(crate) type UnixStorageNodeRpcAdmissionClass = observability::StorageRpcAdmissionClass;
 
 #[derive(Default, Clone, Copy)]
+struct LeaseState {
+    active: usize,
+    timing: Timing,
+}
+
+#[derive(Default, Clone, Copy)]
 struct UnixStorageNodeRpcAdmissionActive {
     timing: [Timing; CLASSES.len()],
     total_sessions: usize,
-    object_payload_leases: usize,
+    leases: [LeaseState; 2],
     completion: usize,
     pending_envelope: usize,
     progress: usize,
@@ -110,8 +119,12 @@ struct UnixStorageNodeRpcAdmissionActive {
 }
 
 impl UnixStorageNodeRpcAdmissionActive {
+    fn object_payload_leases(&self) -> usize {
+        self.leases.iter().map(|lease| lease.active).sum()
+    }
+
     fn non_reserved(&self) -> usize {
-        self.object_payload_leases + self.progress + self.start_write + self.read + self.list
+        self.object_payload_leases() + self.progress + self.start_write + self.read + self.list
     }
 
     fn acquire(&mut self, class: UnixStorageNodeRpcAdmissionClass, pending_envelope: bool) {
@@ -317,10 +330,8 @@ impl UnixStorageNodeRpcAdmission {
                     break;
                 }
                 active.acquire(class, pending_envelope);
-                let timing = &mut active.timing[class as usize];
-                timing.admitted += 1;
-                timing.admission_time += acquired_at - started_at;
-                timing.waited += u64::from(first_block.is_some());
+                active.timing[class as usize]
+                    .admit(acquired_at - started_at, first_block.is_some());
                 observability::storage_rpc_admission_class_acquired(class);
                 return UnixStorageNodeRpcAdmissionAcquire::Acquired {
                     permit: UnixStorageNodeRpcAdmissionPermit {
@@ -360,48 +371,73 @@ impl UnixStorageNodeRpcAdmission {
 
     pub(crate) fn acquire_object_payload_lease(
         self: &Arc<Self>,
-        broad: bool,
+        kind: LeaseKind,
     ) -> UnixStorageNodeObjectPayloadLeaseAdmissionAcquire {
         let started_at = Instant::now();
         let deadline = started_at + self.wait_timeout;
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if self.can_admit_object_payload_lease(&active, broad) {
-                active.total_sessions += 1;
-                active.object_payload_leases += 1;
-                return UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(
-                    UnixStorageNodeObjectPayloadLeaseAdmissionPermit {
-                        admission: Arc::clone(self),
-                    },
-                );
-            }
+        let mut first_block = None;
+        while let Some(constraint) = self.lease_blocked_by(&active, kind) {
+            first_block.get_or_insert(constraint);
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut;
+                break;
             };
+            active.leases[kind as usize].timing.waiting += 1;
             let (next_active, wait_result) = self
                 .capacity_available
                 .wait_timeout(active, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             active = next_active;
-            if wait_result.timed_out() && !self.can_admit_object_payload_lease(&active, broad) {
-                return UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut;
+            active.leases[kind as usize].timing.waiting -= 1;
+            if wait_result.timed_out() {
+                break;
             }
+        }
+        // Lease admission accepts capacity available on the final wakeup.
+        if self.lease_blocked_by(&active, kind).is_some() {
+            active.leases[kind as usize]
+                .timing
+                .timeout(first_block, started_at.elapsed());
+            return UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut;
+        }
+        let acquired_at = Instant::now();
+        active.total_sessions += 1;
+        let lease = &mut active.leases[kind as usize];
+        lease.active += 1;
+        lease
+            .timing
+            .admit(acquired_at - started_at, first_block.is_some());
+        UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(
+            UnixStorageNodeObjectPayloadLeaseAdmissionPermit {
+                admission: Arc::clone(self),
+                kind,
+                acquired_at,
+            },
+        )
+    }
+
+    fn lease_limit(&self, kind: LeaseKind) -> usize {
+        match kind {
+            LeaseKind::BroadSnapshot => self.object_payload_broad_admission_limit,
+            LeaseKind::ShardLocations => self.object_payload_lease_limit,
         }
     }
 
-    fn can_admit_object_payload_lease(
+    fn lease_blocked_by(
         &self,
         active: &UnixStorageNodeRpcAdmissionActive,
-        broad: bool,
-    ) -> bool {
-        let lease_limit = if broad {
-            self.object_payload_broad_admission_limit
+        kind: LeaseKind,
+    ) -> Option<Constraint> {
+        if active.total_sessions >= self.limit {
+            Some(Constraint::Total)
+        } else if active.non_reserved() >= self.non_reserved_limit {
+            Some(Constraint::Shared)
+        } else if active.object_payload_leases() >= self.lease_limit(kind) {
+            // Both thresholds apply to the combined lease count.
+            Some(Constraint::Class)
         } else {
-            self.object_payload_lease_limit
-        };
-        active.total_sessions < self.limit
-            && active.non_reserved() < self.non_reserved_limit
-            && active.object_payload_leases < lease_limit
+            None
+        }
     }
 
     // Preserve admission precedence so a timeout records the first gate
@@ -468,9 +504,7 @@ impl Drop for UnixStorageNodeRpcAdmissionPermit {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         active.release(self.class, self.pending_envelope);
-        let timing = &mut active.timing[self.class as usize];
-        timing.finished += 1;
-        timing.hold_time += self.acquired_at.elapsed();
+        active.timing[self.class as usize].finish(self.acquired_at.elapsed());
         self.admission.capacity_available.notify_all();
         if self.observed_active {
             observability::storage_rpc_admission_class_released(self.class);
@@ -490,10 +524,12 @@ impl Drop for UnixStorageNodeObjectPayloadLeaseAdmissionPermit {
             .total_sessions
             .checked_sub(1)
             .expect("Unix storage-node object-payload lease session release without acquire");
-        active.object_payload_leases = active
-            .object_payload_leases
+        let lease = &mut active.leases[self.kind as usize];
+        lease.active = lease
+            .active
             .checked_sub(1)
             .expect("Unix storage-node object-payload lease admission release without acquire");
+        lease.timing.finish(self.acquired_at.elapsed());
         self.admission.capacity_available.notify_all();
     }
 }
@@ -923,7 +959,7 @@ mod tests {
         ));
         let mut broad_leases = Vec::new();
         for _ in 0..admission.object_payload_broad_admission_limit {
-            let lease = match admission.acquire_object_payload_lease(true) {
+            let lease = match admission.acquire_object_payload_lease(LeaseKind::BroadSnapshot) {
                 UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(permit) => permit,
                 UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut => {
                     panic!("broad object-payload lease admission timed out before its cap")
@@ -936,18 +972,19 @@ mod tests {
             );
         }
         assert!(matches!(
-            admission.acquire_object_payload_lease(true),
+            admission.acquire_object_payload_lease(LeaseKind::BroadSnapshot),
             UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut
         ));
 
         let mut narrow_leases = Vec::new();
         while let Some(broad_lease) = broad_leases.pop() {
-            let narrow_lease = match admission.acquire_object_payload_lease(false) {
-                UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(permit) => permit,
-                UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut => {
-                    panic!("broad lease must retain capacity for its shard-lease successor")
-                }
-            };
+            let narrow_lease =
+                match admission.acquire_object_payload_lease(LeaseKind::ShardLocations) {
+                    UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(permit) => permit,
+                    UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut => {
+                        panic!("broad lease must retain capacity for its shard-lease successor")
+                    }
+                };
             assert!(
                 admission.active_session_count_for_test()
                     <= UNIX_STORAGE_NODE_MIN_RPC_ADMISSION_LIMIT
@@ -955,7 +992,7 @@ mod tests {
             drop(broad_lease);
             narrow_leases.push(narrow_lease);
             assert!(matches!(
-                admission.acquire_object_payload_lease(true),
+                admission.acquire_object_payload_lease(LeaseKind::BroadSnapshot),
                 UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut
             ));
             assert!(
@@ -964,15 +1001,16 @@ mod tests {
             );
         }
 
-        let final_narrow_lease = match admission.acquire_object_payload_lease(false) {
-            UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(permit) => permit,
-            UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut => {
-                panic!("lease pool should admit a final direct narrow lease")
-            }
-        };
+        let final_narrow_lease =
+            match admission.acquire_object_payload_lease(LeaseKind::ShardLocations) {
+                UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(permit) => permit,
+                UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut => {
+                    panic!("lease pool should admit a final direct narrow lease")
+                }
+            };
         narrow_leases.push(final_narrow_lease);
         assert!(matches!(
-            admission.acquire_object_payload_lease(false),
+            admission.acquire_object_payload_lease(LeaseKind::ShardLocations),
             UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut
         ));
 
@@ -1017,7 +1055,7 @@ mod tests {
         ));
         let mut narrow_leases = Vec::new();
         for _ in 0..admission.object_payload_lease_limit {
-            let lease = match admission.acquire_object_payload_lease(false) {
+            let lease = match admission.acquire_object_payload_lease(LeaseKind::ShardLocations) {
                 UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(permit) => permit,
                 UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut => {
                     panic!("direct narrow lease admission timed out before its child cap")
@@ -1026,7 +1064,7 @@ mod tests {
             narrow_leases.push(lease);
         }
         assert!(matches!(
-            admission.acquire_object_payload_lease(false),
+            admission.acquire_object_payload_lease(LeaseKind::ShardLocations),
             UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut
         ));
 

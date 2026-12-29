@@ -4,7 +4,9 @@
 //! Pool identity is process-local. A node can have several independent
 //! clients, while clients sharing one permit pool must be counted only once.
 
-use super::{UnixStorageNodeRpcAdmission as Pool, UnixStorageNodeRpcAdmissionClass as Class};
+use super::{
+    LeaseKind, UnixStorageNodeRpcAdmission as Pool, UnixStorageNodeRpcAdmissionClass as Class,
+};
 use std::fmt::Write;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
@@ -43,6 +45,17 @@ pub(super) struct Timing {
 }
 
 impl Timing {
+    pub fn admit(&mut self, elapsed: Duration, waited: bool) {
+        self.admitted += 1;
+        self.admission_time += elapsed;
+        self.waited += u64::from(waited);
+    }
+
+    pub fn finish(&mut self, elapsed: Duration) {
+        self.finished += 1;
+        self.hold_time += elapsed;
+    }
+
     pub fn timeout(&mut self, first: Option<Constraint>, elapsed: Duration) {
         self.timeout_time += elapsed;
         match first {
@@ -115,7 +128,7 @@ impl Pool {
             ("active", s.total_sessions),
             ("shared_limit", self.non_reserved_limit),
             ("shared_active", s.non_reserved()),
-            ("lease_active", s.object_payload_leases),
+            ("lease_active", s.object_payload_leases()),
             ("lease_limit", self.object_payload_lease_limit),
             (
                 "broad_lease_limit",
@@ -127,7 +140,7 @@ impl Pool {
         ] {
             let _ = writeln!(body, "storage_rpc_pool_{name}{{{labels}}} {value}");
         }
-        for class in CLASSES {
+        let rpc = CLASSES.into_iter().map(|class| {
             let (active, limit) = match class {
                 Class::Control => (
                     s.total_sessions - s.non_reserved() - s.completion,
@@ -139,12 +152,35 @@ impl Pool {
                 Class::Read => (s.read, self.read_limit),
                 Class::List => (s.list, self.list_limit),
             };
-            let t = s.timing[class as usize];
+            (
+                class.as_str(),
+                active,
+                limit,
+                self.wait_timeout_for_class(class),
+                s.timing[class as usize],
+            )
+        });
+        let leases = [
+            ("broad_lease", LeaseKind::BroadSnapshot),
+            ("shard_lease", LeaseKind::ShardLocations),
+        ]
+        .into_iter()
+        .map(|(name, kind)| {
+            let lease = s.leases[kind as usize];
+            (
+                name,
+                lease.active,
+                self.lease_limit(kind),
+                self.wait_timeout,
+                lease.timing,
+            )
+        });
+        for (class, active, limit, budget, t) in rpc.chain(leases) {
             for (name, value) in [
                 ("active", active as u128),
                 ("limit", limit as u128),
                 ("waiting", t.waiting as u128),
-                ("budget_us", self.wait_timeout_for_class(class).as_micros()),
+                ("budget_us", budget.as_micros()),
                 ("admitted_total", t.admitted.into()),
                 ("waited_total", t.waited.into()),
                 ("admission_us_total", t.admission_time.as_micros()),
@@ -159,8 +195,7 @@ impl Pool {
             ] {
                 let _ = writeln!(
                     body,
-                    "storage_rpc_pool_{name}{{{labels},class=\"{}\"}} {value}",
-                    class.as_str()
+                    "storage_rpc_pool_{name}{{{labels},class=\"{class}\"}} {value}"
                 );
             }
         }
@@ -171,11 +206,99 @@ impl Pool {
 mod tests {
     use super::*;
 
+    use super::super::{
+        UnixStorageNodeObjectPayloadLeaseAdmissionAcquire as LeaseAcquire,
+        UnixStorageNodeObjectPayloadLeaseAdmissionPermit as LeasePermit,
+        UnixStorageNodeRpcAdmissionAcquire as Acquire, UnixStorageNodeRpcAdmissionSettings,
+    };
+
+    fn acquire_lease(pool: &Arc<Pool>, kind: LeaseKind) -> LeasePermit {
+        match pool.acquire_object_payload_lease(kind) {
+            LeaseAcquire::Acquired(permit) => permit,
+            LeaseAcquire::TimedOut => panic!("unexpected lease timeout"),
+        }
+    }
+
+    #[test]
+    fn broad_lease_waits_for_shard_capacity_and_records_release() {
+        let pool = Arc::new(Pool::new_with_settings(
+            UnixStorageNodeRpcAdmissionSettings {
+                limit: 8,
+                wait_timeout: Duration::from_secs(10),
+                control_wait_timeout: Duration::from_secs(10),
+            },
+        ));
+        let mut shards: Vec<_> = (0..pool.object_payload_broad_admission_limit)
+            .map(|_| acquire_lease(&pool, LeaseKind::ShardLocations))
+            .collect();
+        let waiter = Arc::clone(&pool);
+        let handle = std::thread::spawn(move || acquire_lease(&waiter, LeaseKind::BroadSnapshot));
+        let broad = || pool.active.lock().unwrap().leases[LeaseKind::BroadSnapshot as usize];
+        while broad().timing.waiting == 0 {
+            assert!(!handle.is_finished(), "broad lease did not wait");
+            std::thread::yield_now();
+        }
+        drop(shards.pop());
+        let permit = handle.join().unwrap();
+        assert_eq!(broad().active, 1);
+        assert_eq!(broad().timing.waiting, 0);
+        assert_eq!(broad().timing.waited, 1);
+        assert!(!broad().timing.admission_time.is_zero());
+        drop(permit);
+        drop(shards);
+        let mut body = String::new();
+        pool.write_metrics(&mut body, 7, 9);
+        for (class, count) in [
+            ("broad_lease", 1),
+            ("shard_lease", pool.object_payload_broad_admission_limit),
+        ] {
+            for (field, expected) in [
+                ("active", 0),
+                ("admitted_total", count),
+                ("finished_total", count),
+            ] {
+                let line = format!(
+                    r#"storage_rpc_pool_{field}{{node_id="7",pool_id="9",class="{class}"}} {expected}"#
+                );
+                assert!(body.lines().any(|s| s == line), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn lease_timeouts_record_first_limit_without_acquiring_a_permit() {
+        let pool = Arc::new(Pool::new_with_settings(
+            UnixStorageNodeRpcAdmissionSettings {
+                limit: 8,
+                wait_timeout: Duration::ZERO,
+                control_wait_timeout: Duration::from_secs(10),
+            },
+        ));
+        let _shards: Vec<_> = (0..pool.object_payload_lease_limit)
+            .map(|_| acquire_lease(&pool, LeaseKind::ShardLocations))
+            .collect();
+        let blocked = || {
+            assert!(matches!(
+                pool.acquire_object_payload_lease(LeaseKind::BroadSnapshot),
+                LeaseAcquire::TimedOut
+            ))
+        };
+        blocked();
+        let hold = |class| match pool.acquire(class) {
+            Acquire::Acquired { permit, .. } => permit,
+            Acquire::TimedOut { .. } => panic!("unexpected timeout"),
+        };
+        let _progress = hold(Class::Progress);
+        blocked();
+        let _control = [hold(Class::Control), hold(Class::Control)];
+        blocked();
+        let t = pool.active.lock().unwrap().leases[LeaseKind::BroadSnapshot as usize].timing;
+        assert_eq!((t.class_full, t.shared_full, t.total_full), (1, 1, 1));
+        assert_eq!((t.admitted, t.waiting, t.deadline), (0, 0, 0));
+    }
+
     #[test]
     fn snapshot_tracks_feedback_limits_and_distinguishes_deadline_from_capacity() {
-        use super::super::{
-            UnixStorageNodeRpcAdmissionAcquire as Acquire, UnixStorageNodeRpcAdmissionSettings,
-        };
         let pool = Arc::new(Pool::new_with_settings(
             UnixStorageNodeRpcAdmissionSettings {
                 limit: 8,

@@ -185,8 +185,7 @@ impl UnixStorageNodeClient {
         let wait_timeout = self
             .rpc_admission
             .wait_timeout_for_class(UnixStorageNodeRpcAdmissionClass::Read);
-        let broad = kind == ObjectPayloadLeaseKind::BroadSnapshot;
-        match self.rpc_admission.acquire_object_payload_lease(broad) {
+        match self.rpc_admission.acquire_object_payload_lease(kind) {
             UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::Acquired(permit) => Ok(permit),
             UnixStorageNodeObjectPayloadLeaseAdmissionAcquire::TimedOut => {
                 Err(StoreError::StorageRpcResourceExhausted {

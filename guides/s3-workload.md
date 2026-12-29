@@ -426,9 +426,19 @@ Different pools can be sampled at slightly different times within the scrape.
   responds to active completion and progress work. Shared and total limits
   still apply. Existing writes can outlive a cap reduction. All other classes
   must fit their limits. Pending envelopes must fit both their own limit and
-  the active completion count. Object payload leases consume shared capacity
-  and appear as occupancy gauges. Their separate lease admission times are unmeasured.
-  Class totals combine foreground and worker callers.
+  the active completion count. Class totals combine foreground and worker callers.
+- `broad_lease` and `shard_lease` measure client session permits for broad
+  snapshots and specific shard locations. Both use shared capacity. Each
+  limit applies to the **combined** active lease count when admitting that
+  kind. A shard lease can take the combined count above the broad threshold.
+  The verifier checks that both active counts sum to `lease_active`. Count
+  them once when calculating occupancy. Older pool captures without both
+  class series are incomplete under this verifier.
+- Lease `timeout_class_limit` means the combined lease count first blocked
+  admission. Pool and shared limits take precedence when several gates
+  bind. Admission ends before opening the session. A granted permit can
+  still encounter a failed connection or a refused lease on the node.
+  Hold time runs until the client drops the permit.
 - A pool replacement, missing series, counter reset, changing configuration
   or inconsistent active count invalidates the window. Use the raw series
   to inspect transitions. A peak of zero sampled waiters can coexist with

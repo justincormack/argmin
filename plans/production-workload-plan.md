@@ -756,9 +756,44 @@ All four reruns exited nonzero due to busy generator slots. The 1 ms
 trial also returned SlowDown on 11 PUTs, one GET and one LIST. The
 server counted 13 SlowDown responses. There were no other client errors.
 
+#### Object payload lease admission replay
+
+On 2026-12-29 the same paired schedules ran against a fresh local debug
+frontend and storage node per trial. HTTP concurrency stayed at eight.
+The [RPC timeline](../guides/s3-workload.md#storage-rpc-admission) now
+includes two additional classes for object payload lease session permits.
+The earlier RPC tables count only the six original classes. Use the
+verifier from `0ac89fdd` to replay the pre-lease registration trials.
+
+All three windows contained 96 complete samples. Raw counter differences
+matched the lease summaries and replay reproduced them without collection
+issues. Acquisition and hold times below are totals across broad permits.
+Every admitted broad permit had a matching release in the window by count.
+
+| RPC limit | Bulk budget | Broad admitted | Waited | Timed out | Acquisition µs | Hold µs | Missed / 928 | SlowDown |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 250 ms | 768 | 0 | 0 | 603 | 1015233 | 8 | 0 |
+| 8 | 250 ms | 735 | 260 | 0 | 191680 | 2060281 | 50 | 0 |
+| 8 | 1 ms | 636 | 21 | 3 | 6613 | 845357 | 128 | 24 |
+
+At eight slots with the default budget, 35% of successful broad admissions
+waited. The short-budget run recorded 47 timeouts across all eight classes.
+Three were broad leases first blocked by a full pool, with 3161 µs total
+time to rejection. Clients reported SlowDown on 12 PUTs, ten GETs and two
+LISTs, matching the server total. No other client errors occurred. All
+three runs exited nonzero for missed arrivals. These aggregate observations
+cannot attribute a client failure to a particular lease wait.
+
+All shard-location counters stayed zero. The [snapshot handoff](../crates/storage/src/cluster/request_ops/leased_object_snapshot.rs)
+retains the broad lease on the selected nodes for these reads. It needs no
+second lease session. The permit tests exercise both kinds, including a
+broad waiter blocked by existing shard leases. The runs measure client
+session admission only. A granted permit does not prove a successful
+storage-node lease acquisition.
+
 Remaining work includes per-generation eligibility and retry attribution,
 replica deduplication, delays between permit checks, RPC caller attribution,
-lease and metadata session waits, IO, other worker debt and the publication
+metadata session waits, IO, other worker debt and the publication
 checks below. Creation time alone cannot establish eligibility. Keep the capacity
 gate closed.
 

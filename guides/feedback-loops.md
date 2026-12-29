@@ -112,6 +112,14 @@ Releasing those calls restores the cap. Total, shared and class limits still
 apply, so the floor does not guarantee throughput. Existing writes keep their
 permits. Control, completion and progress can wait up to one second by default.
 Other classes get 250 ms. Earlier operation deadlines take precedence.
+
+Object payload lease sessions share these slots. With eight slots the shared
+limit is six. A broad snapshot needs fewer than four active leases and a
+shard-location session needs fewer than five. Both checks count all lease
+sessions together. This leaves room for the handoff to a shard lease and
+then a read handle. The [RPC timeline](s3-workload.md#storage-rpc-admission)
+reports admission waits and permit lifetimes separately for each kind.
+
 The [remote frontend](../crates/argmin-s3/src/main.rs) also limits its
 HTTP semaphore to the smaller of the configured HTTP and storage RPC
 limits. Reducing the RPC limit can therefore move queueing to HTTP admission.

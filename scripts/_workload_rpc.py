@@ -7,7 +7,7 @@ import re
 REGISTRATIONS = "storage_rpc_pool_registration_total"
 POOL_COUNT = "storage_rpc_pool_count"
 METRIC = re.compile(r'storage_rpc_pool_([a-z_]+)\{node_id="(\d+)",pool_id="(\d+)"(?:,class="([a-z_]+)")?\}')
-CLASSES = ("control", "completion", "progress", "start_write", "read", "list")
+CLASSES = ("control", "completion", "progress", "start_write", "read", "list", "broad_lease", "shard_lease")
 LIMITS = ("limit", "shared_limit", "lease_limit", "broad_lease_limit", "pending_envelope_limit", "start_write_floor")
 OCCUPANCY = ("active", "shared_active", "lease_active", "pending_envelope_active")
 TIMEOUTS = ("timeout_pool_limit", "timeout_shared_limit", "timeout_class_limit",
@@ -45,6 +45,9 @@ def summarize_pool(samples):
         if (not 0 <= state["active"] <= state["limit"]
                 or not 0 <= shared <= state["shared_limit"]
                 or not 0 <= state["lease_active"] <= state["lease_limit"]
+                or state["lease_active"] != s["broad_lease"]["active"] + s["shard_lease"]["active"]
+                or state["broad_lease_limit"] != s["broad_lease"]["limit"]
+                or state["lease_limit"] != s["shard_lease"]["limit"]
                 or not 0 <= state["pending_envelope_active"] <= min(
                     state["pending_envelope_limit"], s["completion"]["active"])
                 or state["shared_active"] != shared
