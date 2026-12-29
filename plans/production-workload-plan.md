@@ -1122,17 +1122,36 @@ other runs. Treat these as local regression evidence only.
 #### Write publication evidence
 
 Complete this part of slice 8 before using slice 9 to certify capacity.
-The current object-index payload repeats on overwrite. A final GET can
+The default object-index payload repeats on overwrite. A final GET can
 therefore miss a rejected write that published, a later overwrite that hid
 it or two commits of the same retry.
 
-Assign each logical mutation a unique ID before its first attempt. Persist
-the run identity and global mutation sequence across generators and restarts.
-Keep the same ID and bytes across retries, including SDK retries. Record a
-distinct attempt ID and correlate it with the server request and durable
-command identity. Encode the mutation in the PUT payload or metadata and
-verify the expected generation on readback. Keep the workload seed and
-logical sequence replayable across matched trials.
+[Client attempt recording](../guides/s3-workload.md#recording-mutation-attempts)
+is available for scheduled trials. The launchers save a fresh run identity
+and schedule before dispatch. All partitions number arrivals on the same
+grid, including missed slots. Each dispatched mutation records its logical
+ID, attempt number, object slot, response request ID and outcome. PUT
+carries the ID in user metadata. GET and HEAD check the expected generation.
+The collectors reject missing request IDs or inconsistent phase accounting.
+
+A local debug replay on 2026-12-29 used one all-in-one server with 16 PGs
+and two 64-object prefixes with 8 KiB objects. With recording enabled,
+`foreground.json` completed all 320 actions (56 PUTs and 15 DELETEs) and
+`overwrite.json` completed all 608 PUT-GET pairs. All 679 mutation records
+reconciled. The last run saw four PG-capacity deferrals and no client
+failures. Separately, three local generators each overwrote one one-byte
+object. Phases of 13, zero and 17 arrivals produced global IDs numbered
+0 through 29 exactly once. Independent HEAD requests confirmed final
+sequences 27, 28 and 29. After reset, an explicit bucket policy denial
+produced one failed PUT with a request ID and `AccessDenied`. These checks
+exercise client evidence only.
+
+The client currently makes one attempt. A restart begins a new run.
+A lost report leaves the trial inconclusive. Before enabling retries or
+resuming interrupted runs, persist the pending attempts, preserve the
+logical ID, key and bytes across retries, and give each attempt a distinct
+number. Keep the workload seed and logical sequence replayable across
+matched trials.
 
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)
 from before the first attempt through recovery and reconciliation. Cover

@@ -186,6 +186,52 @@ and idle time creates no credit. This limits average application payload
 admission with up to one action of burst. Actual network traffic can differ
 because requests overlap, fail or complete later.
 
+### Recording mutation attempts
+
+For a correctness trial, prepare or reset each prefix immediately before the
+run. Append `--record-mutations` to `scripts/collect-workload` or to the
+`run` subcommand of `scripts/multihost-workload`. Keep the input schedule
+free of `mutation_run`. Each launch saves the manifest or distributed plan
+and resolved schedule in `launch.json` before dispatch. Paired local clients
+get separate IDs. All generators of one distributed schedule share one ID.
+Use a fresh output directory and run ID after interruption. Attempts are
+buffered until the report is written, so a lost report leaves a gap.
+
+The logical mutation ID combines a random 128-bit run ID with the zero-based
+arrival number across all phases and generators. Missed slots and reads
+leave gaps. Each dispatched PUT or DELETE adds a row to `mutations` in
+completion order. Use `id` and `attempt` together to identify the attempt.
+SDK retries are disabled and the attempt number is always one. Use the
+report manifest and local object `index` to find the key. The row includes
+the operation, sequence, S3 request ID and error (null for success). A
+failed follow-up GET leaves a successful PUT recorded as successful.
+The collectors check the partition, request IDs and per-phase outcomes.
+They replay the seeded operation for each mutation and track vacant slots
+per worker. A mixed arrival switches to PUT when its worker has no live
+keys. Every successful PUT-GET or HEAD-GET must have a successful, verified
+GET. The verifier counts first-request and follow-up errors separately.
+If the deadline expires between requests, the client includes
+`deadline_dispatches` in the report. It lists the global sequence, worker
+and `skipped_get` flag for every dispatched action, including reads.
+The verifier checks the trace against phase counts and mutation slots.
+A skipped GET must account for a failed workflow after a successful first
+request and must be that worker’s final dispatch. A GET that started and
+timed out counts as a GET error. Missing skip evidence fails collection.
+A missing response ID, including after a timeout, leaves the attempt
+uncorrelated and fails evidence collection.
+
+PUT sets `x-amz-meta-argmin-mutation` to the logical ID. The object bytes
+and payload budget stay unchanged. Every GET and HEAD checks this metadata
+against the last successful PUT for its key, expecting no marker on seeded
+objects. Body sampling still follows `verify_every`. A stale or missing
+generation produces `MutationMismatch`. Resetting removes prior markers.
+
+Recording adds header bytes and memory use. Limit each recorded schedule
+to 100,000 aggregate arrivals and compare like settings. Default runs omit
+these records and metadata. A matching read cannot rule out an intervening
+publication or duplicate commit. The [publication audit](../plans/production-workload-plan.md#write-publication-evidence)
+is still required for a capacity verdict.
+
 ### Reading a schedule report
 
 The client emits a JSON document even when arrivals are missed and returns

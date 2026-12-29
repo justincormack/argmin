@@ -9,6 +9,7 @@ import re
 import secrets
 
 from _workload import merge, percentiles
+from _workload_mutations import check_request_ids, validate_mutations
 
 
 def split(total, clients, index):
@@ -109,6 +110,7 @@ def sample_digest(rows):
 def validate_report(report, member, config, tolerance):
     if report["manifest"] != member or report["config"] != config:
         raise ValueError("wrong manifest, client or run")
+    validate_mutations(report, member, config)
     timeline = report["timeline"]
     part = config["partition"]
     interval = config["sample_ms"] * 1000
@@ -171,6 +173,8 @@ def combined(rows):
 def aggregate(reports, schedule, clients):
     if set(reports) != set(range(clients)):
         raise ValueError("lost client report")
+    if "mutation_run" in schedule:
+        check_request_ids(reports.values())
     phases = []
     for i, spec in enumerate(schedule["phases"]):
         phase = combined([r["phases"][i] for r in reports.values()])

@@ -16,7 +16,7 @@ use tokio::{
 };
 
 mod timeline;
-use super::{request, Metrics, Op, Profile, Slot, Success, Worker};
+use super::{mutation::Attempt, request, Evidence, Metrics, Op, Profile, Slot, Success, Worker};
 use crate::{
     dataset::{Manifest, Stream},
     stats::record_time,
@@ -36,6 +36,8 @@ pub struct Schedule {
     phases: Vec<Phase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     partition: Option<Partition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mutation_run: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -155,6 +157,16 @@ impl Schedule {
             duration += phase.duration_ms;
             count += phase.arrivals;
         }
+        if let Some(id) = &self.mutation_run {
+            if id.len() != 32
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || count > 100_000
+            {
+                return Err("mutation recording requires a 32-digit lowercase hex run ID and at most 100000 arrivals".into());
+            }
+        }
         if duration > self.max_seconds * 1000 || !(1..=1_000_000_000).contains(&count) {
             return Err("invalid total arrivals or phases exceed max_seconds".into());
         }
@@ -197,6 +209,13 @@ struct PhaseReport {
 }
 
 #[derive(Serialize)]
+struct Dispatch {
+    sequence: u64,
+    worker: usize,
+    skipped_get: bool,
+}
+
+#[derive(Serialize)]
 pub struct Report<'a> {
     manifest: &'a Manifest,
     config: &'a Schedule,
@@ -207,6 +226,10 @@ pub struct Report<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     timeline: Option<Timeline>,
     phases: Vec<PhaseReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mutations: Option<Vec<Attempt>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deadline_dispatches: Vec<Dispatch>,
 }
 
 impl Report<'_> {
@@ -224,6 +247,7 @@ pub(crate) trait Endpoint: Clone + Send + Sync + 'static {
         op: Op,
         key: &str,
         payload: Option<Vec<u8>>,
+        evidence: Evidence<'_>,
     ) -> impl Future<Output = Result<Success>> + Send;
 }
 
@@ -234,12 +258,15 @@ impl Endpoint for Client {
         op: Op,
         key: &str,
         payload: Option<Vec<u8>>,
+        evidence: Evidence<'_>,
     ) -> Result<Success> {
-        request(self, m, op, key, payload).await
+        request(self, m, op, key, payload, evidence).await
     }
 }
 
 struct Arrival {
+    mutation_run: Option<Arc<str>>,
+    sequence: u64,
     phase: usize,
     due: Instant,
     expires: Instant,
@@ -257,6 +284,10 @@ struct RequestSample {
 }
 
 struct Completion {
+    sequence: u64,
+    index: usize,
+    skipped_get: bool,
+    mutation: Option<Attempt>,
     worker: Worker,
     phase: usize,
     due: Instant,
@@ -275,6 +306,10 @@ impl Arrival {
         m: Arc<Manifest>,
     ) -> Completion {
         let mut result = Completion {
+            sequence: self.sequence,
+            index: self.slot.index,
+            skipped_get: false,
+            mutation: None,
             worker,
             phase: self.phase,
             due: self.due,
@@ -290,23 +325,52 @@ impl Arrival {
             let verify =
                 op == Op::Get && (self.follow_get || result.worker.sample(op, self.verify_every));
             let payload = (op == Op::Put || verify).then(|| m.payload(self.slot.index));
+            let evidence = match (&self.mutation_run, op) {
+                (Some(run), Op::Put | Op::Delete) => Evidence::Write(
+                    result
+                        .mutation
+                        .insert(Attempt::new(run, self.sequence, self.slot.index, op)),
+                ),
+                (Some(_), Op::Get | Op::Head) => Evidence::Read(
+                    result
+                        .worker
+                        .generations
+                        .get(&self.slot.index)
+                        .map(String::as_str),
+                ),
+                _ => Evidence::Disabled,
+            };
             let now = Instant::now();
             if result.dispatched.is_none() && now >= self.expires {
                 break;
             }
             if now >= self.deadline {
+                result.skipped_get = result.dispatched.is_some();
                 result.failed = true;
                 break;
             }
             result.dispatched.get_or_insert(now);
             let outcome = timeout_at(
                 self.deadline.min(now + TIMEOUT),
-                endpoint.send(&m, op, &key, payload),
+                endpoint.send(&m, op, &key, payload, evidence),
             )
             .await
             .unwrap_or_else(|_| Err("Timeout".into()));
             result.finished = Instant::now();
             result.failed = outcome.is_err();
+            if let Some(attempt) = result.mutation.as_mut().filter(|a| a.op == op) {
+                attempt.error = outcome.as_ref().err().cloned();
+                if !result.failed {
+                    if op == Op::Put {
+                        result
+                            .worker
+                            .generations
+                            .insert(self.slot.index, attempt.id.clone());
+                    } else {
+                        result.worker.generations.remove(&self.slot.index);
+                    }
+                }
+            }
             result.requests.push(RequestSample {
                 op,
                 started: now,
@@ -352,6 +416,20 @@ impl<F: FnMut(Instant, Instant)> Pool<F> {
             record_time(&mut phase.dispatch_to_completion_us, done.finished - sent);
             if let Some(t) = report.timeline.as_mut() {
                 t.observe(&done, sent);
+            }
+            if report.mutations.is_some() {
+                report.deadline_dispatches.push(Dispatch {
+                    sequence: done.sequence,
+                    worker: done.index % report.config.concurrency,
+                    skipped_get: done.skipped_get,
+                });
+            }
+            if let Some(attempt) = done.mutation {
+                report
+                    .mutations
+                    .as_mut()
+                    .expect("recording enabled")
+                    .push(attempt);
             }
             for req in done.requests {
                 (self.observe)(req.started, req.finished);
@@ -493,8 +571,11 @@ async fn drive_observed<'a, F: Future<Output = ()>>(
         retired_workers: 0,
         timeline: None,
         phases: Vec::new(),
+        deadline_dispatches: Vec::new(),
+        mutations: config.mutation_run.as_ref().map(|_| Vec::new()),
     };
     let manifest = Arc::new(m.clone());
+    let mutation_run = config.mutation_run.as_deref().map(Arc::<str>::from);
     let start = config.start().await?;
     if let Some(ms) = config.sample_ms {
         report.timeline = Some(Timeline::new(start, ms)?);
@@ -570,6 +651,8 @@ async fn drive_observed<'a, F: Future<Output = ()>>(
                 payload_ready = now + Duration::from_nanos(nanos);
             }
             let arrival = Arrival {
+                mutation_run: mutation_run.clone(),
+                sequence: phase_base + index,
                 phase,
                 due: phase_start + spec.offset(index),
                 expires: phase_start + spec.offset(index + 1),
@@ -592,6 +675,11 @@ async fn drive_observed<'a, F: Future<Output = ()>>(
     report.deleted_slots += pool.idle.iter().map(|w| w.vacant.len()).sum::<usize>();
     let end = Instant::now();
     report.elapsed_us = (end - start).as_micros();
+    // Only a skipped follow-up needs the full dispatch history, including
+    // read-only actions that would contradict a worker reaching its deadline.
+    if !report.deadline_dispatches.iter().any(|d| d.skipped_get) {
+        report.deadline_dispatches.clear();
+    }
     if let Some(t) = report.timeline.as_mut() {
         t.finish(config, end)?;
     }

@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 
+from _workload_mutations import check_request_ids, recording_schedule, save_launch, validate_mutations
 from _workload_rpc import summary_lines as rpc_summary_lines
 from _workload_debt import Probe, evaluate, quiet, safety_scan
 from _workload import admission_lines, audit_progress, join, parse_metrics, phase_summary
@@ -165,6 +166,8 @@ def run():
     parser.add_argument("--client", type=Path, default=Path("target/debug/s3-workload"))
     parser.add_argument("--server-pid-file", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--record-mutations", action="store_true",
+                        help="tag scheduled PUTs and collect mutation attempts on a freshly seeded dataset")
     parser.add_argument("--revision", help="build revision or description")
     parser.add_argument("--interference", nargs=2, metavar=("MANIFEST", "SCHEDULE"), type=Path)
     parser.add_argument("--verify-overwrites", type=int, metavar="DRAIN_SECONDS",
@@ -217,9 +220,21 @@ def run():
             parser.error("use separate prepared prefixes")
         if json.loads(schedule.read_text()).get("sample_ms") != args.interval_ms:
             parser.error("use the same sample_ms in both schedules")
+        if "mutation_run" in json.loads(schedule.read_text()):
+            parser.error("use --record-mutations for a fresh run ID")
     if not args.data_dir.is_dir():
         parser.error("data directory is unavailable")
     args.output.mkdir(mode=0o700)
+    launches = {}
+    if args.record_mutations:
+        for name, (manifest, schedule) in schedules.items():
+            config = recording_schedule(json.loads(schedule.read_text()))
+            launches[name] = dict(manifest=json.loads(manifest.read_text()), schedule=config)
+            path = args.output / f"{name}-schedule.json"
+            with path.open("x") as out:
+                json.dump(config, out)
+            schedules[name] = manifest, path
+        save_launch(args.output, launches)
     build = {"revision": args.revision}
     with args.client.open("rb") as binary:
         build["client_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -241,12 +256,22 @@ def run():
         reports[name] = json.loads(path.read_text())
     report = reports["foreground"]
     result = join(report, samples, reports.get("interference"))
+    if launches:
+        try:
+            for name, launch in launches.items():
+                validate_mutations(reports[name], **launch)
+            check_request_ids(reports.values())
+        except (KeyError, ValueError, TypeError) as exc:
+            print(f"mutation evidence: {exc}", file=sys.stderr)
+            result["issues"]["mutation_evidence"] = 1
     result["client_exits"] = exits
     result["host"] = {"node": platform.node(), "kernel": platform.release(),
                       "arch": platform.machine(), "cpus": os.cpu_count(), "ticks_per_second": os.sysconf("SC_CLK_TCK")}
     result["sample_period_us"] = args.interval_ms * 500
     result["unavailable"] = ["client_connection_pool_wait", "per_process_network_bytes",
                               "reclaim_oldest_eligible_age", "durable_reclaim_backlog"]
+    if launches:
+        result["unavailable"].append("durable_publication_history")
     if args.verify_overwrites:
         debt = evaluate(samples, report, reports["interference"], stopped, args.verify_overwrites)
         if args.verify_safety_scan:

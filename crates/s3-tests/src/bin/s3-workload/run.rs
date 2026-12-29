@@ -3,13 +3,15 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use aws_sdk_s3::Client;
+use aws_sdk_s3::{operation::RequestId, Client};
 use serde::{Deserialize, Serialize};
 use tokio::{
     task::JoinSet,
     time::{timeout, Instant},
 };
 
+mod mutation;
+use mutation::{Evidence, MARKER};
 mod schedule;
 pub use schedule::{scheduled, scheduled_with_cleanup, Schedule};
 
@@ -109,6 +111,7 @@ impl Report<'_> {
 // without synchronizing with other workers or racing their deletes.
 struct Worker {
     live: Vec<usize>,
+    generations: BTreeMap<usize, String>,
     vacant: Vec<usize>,
     rng: Stream,
     gets: u64,
@@ -163,6 +166,7 @@ impl Worker {
         Self {
             live: (id..m.dataset.objects).step_by(concurrency).collect(),
             vacant: vec![],
+            generations: BTreeMap::new(),
             rng: Stream(m.dataset.seed ^ (id as u64).wrapping_mul(0xd1342543de82ef95)),
             gets: 0,
         }
@@ -196,7 +200,7 @@ impl Worker {
             }
             let outcome = timeout(
                 (deadline - start).min(TIMEOUT),
-                request(&c, &m, op, &key, payload),
+                request(&c, &m, op, &key, payload, Evidence::Disabled),
             )
             .await
             .unwrap_or_else(|_| Err("Timeout".into()));
@@ -224,6 +228,7 @@ async fn request(
     op: Op,
     key: &str,
     payload: Option<Vec<u8>>,
+    evidence: Evidence<'_>,
 ) -> Result<Success> {
     let d = &m.dataset;
     let bucket = &d.bucket;
@@ -238,6 +243,12 @@ async fn request(
                 .send()
                 .await
                 .map_err(failure)?;
+            evidence.check(
+                response
+                    .metadata()
+                    .and_then(|m| m.get(MARKER))
+                    .map(String::as_str),
+            )?;
             let mut offset = 0;
             while let Some(chunk) = response.body.next().await {
                 let chunk = chunk.map_err(|_| "BodyRead")?;
@@ -271,30 +282,41 @@ async fn request(
                 .send()
                 .await
                 .map_err(failure)?;
+            evidence.check(
+                result
+                    .metadata()
+                    .and_then(|m| m.get(MARKER))
+                    .map(String::as_str),
+            )?;
             if result.content_length() != Some(d.object_bytes as i64) {
                 return Err("LengthMismatch".into());
             }
         }
         Op::Put => {
-            c.put_object()
+            let mut put = c
+                .put_object()
                 .bucket(bucket)
                 .key(key)
-                .body(payload.expect("PUT payload").into())
-                .send()
-                .await
-                .map_err(failure)?;
+                .body(payload.expect("PUT payload").into());
+            if let Evidence::Write(attempt) = &evidence {
+                put = put.metadata(MARKER, &attempt.id);
+            }
+            let result = put.send().await;
+            if let Evidence::Write(attempt) = evidence {
+                attempt.request_id = result.request_id().map(str::to_owned);
+            }
+            result.map_err(failure)?;
             return Ok(Success {
                 bytes: d.object_bytes,
                 ..Default::default()
             });
         }
         Op::Delete => {
-            c.delete_object()
-                .bucket(bucket)
-                .key(key)
-                .send()
-                .await
-                .map_err(failure)?;
+            let result = c.delete_object().bucket(bucket).key(key).send().await;
+            if let Evidence::Write(attempt) = evidence {
+                attempt.request_id = result.request_id().map(str::to_owned);
+            }
+            result.map_err(failure)?;
         }
         Op::List => {
             c.list_objects_v2()

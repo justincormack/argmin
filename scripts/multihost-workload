@@ -16,6 +16,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 
+from _workload_mutations import recording_schedule, save_launch
 from _workload_distributed import (aggregate, assign, check_clocks, clock_sample,
                                    host_samples, partition, sample_digest, validate_plan, validate_report)
 
@@ -170,6 +171,10 @@ async def execute(args, state):
             state["client_exits"] = [r["status"] for r in replies]
             return
         schedule = json.loads(args.schedule.read_text())
+        if "mutation_run" in schedule:
+            raise ValueError("use --record-mutations for a fresh run ID")
+        if args.record_mutations:
+            schedule = recording_schedule(schedule)
         tolerance = args.skew_ms * 1000
         if not 1 <= args.skew_ms <= 1000 or not 1 <= args.lead_seconds <= 240:
             raise ValueError("invalid skew or launch lead")
@@ -189,7 +194,7 @@ async def execute(args, state):
         start = wall + args.lead_seconds * 1_000_000
         configs = [partition(schedule, plan, i, start) for i in range(len(clients))]
         state["start_unix_us"] = start
-        save(args.output / "launch.json", state)
+        save_launch(args.output, state)
         timeout = schedule["max_seconds"] + args.lead_seconds + 60
         reports = {}
 
@@ -246,6 +251,8 @@ def main():
         if op == "run":
             sub.add_argument("schedule", type=Path)
             sub.add_argument("output", type=Path)
+            sub.add_argument("--record-mutations", action="store_true",
+                             help="tag scheduled PUTs and collect mutation attempts on freshly seeded datasets")
             sub.add_argument("--observe", action="store_true",
                              help="sample dedicated storage databases and host counters every second")
             sub.add_argument("--skew-ms", type=int, default=10)

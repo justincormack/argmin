@@ -19,6 +19,7 @@ impl Endpoint for Delayed {
         op: Op,
         key: &str,
         payload: Option<Vec<u8>>,
+        _evidence: Evidence<'_>,
     ) -> Result<Success> {
         self.calls
             .lock()
@@ -57,6 +58,7 @@ fn dataset() -> Manifest {
 fn config() -> Schedule {
     Schedule {
         partition: None,
+        mutation_run: None,
         concurrency: 1,
         max_seconds: 2,
         verify_every: 3,
@@ -221,6 +223,34 @@ async fn final_deadline_bounds_drain() {
     check_counts(p);
     assert_eq!(report.elapsed_us, 2_000_000);
     assert_eq!(p.operations[&Op::Put].errors["Timeout"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_between_requests_records_the_terminal_dispatch() {
+    let m = dataset();
+    for workload in [Workload::PutGet, Workload::HeadGet] {
+        let mut cfg = config();
+        cfg.mutation_run = Some("a".repeat(32));
+        cfg.concurrency = 2;
+        cfg.phases[0].workload = workload;
+        cfg.phases[0].arrivals = 2;
+        // Worker zero starts at 0 and sends its GET at 1.5s. Worker one
+        // starts at 0.5s and completes its first request at the deadline.
+        let endpoint = Delayed {
+            latency_ms: 1500,
+            ..Default::default()
+        };
+        let mut report = drive(&endpoint, &m, &cfg, sleep_until).await.unwrap();
+        assert_eq!(report.phases[0].failed, 2);
+        assert_eq!(report.phases[0].operations[&Op::Get].errors["Timeout"], 1);
+        report.deadline_dispatches.sort_by_key(|d| d.sequence);
+        let dispatches = report
+            .deadline_dispatches
+            .iter()
+            .map(|d| (d.sequence, d.worker, d.skipped_get))
+            .collect::<Vec<_>>();
+        assert_eq!(dispatches, [(0, 0, false), (1, 1, true)]);
+    }
 }
 
 #[test]
@@ -511,4 +541,115 @@ async fn partition_requires_valid_identity_timeline_and_future_start() {
     cfg.partition.as_mut().unwrap().clients = 2;
     cfg.validate(&m).unwrap();
     assert!(cfg.start().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn mutation_numbers_include_missed_slots_and_only_record_write_outcomes() {
+    let m = dataset();
+    let mut cfg = config();
+    let run = "a".repeat(32);
+    cfg.mutation_run = Some(run.clone());
+    let endpoint = Delayed {
+        latency_ms: 120,
+        ..Default::default()
+    };
+    let report = drive(&endpoint, &m, &cfg, sleep_until).await.unwrap();
+    let attempts = report.mutations.unwrap();
+    assert_eq!(attempts.len(), 4);
+    for (attempt, seq) in attempts.iter().zip([0, 3, 6, 9]) {
+        assert_eq!(attempt.sequence, seq);
+        assert_eq!(attempt.id, format!("{run}-{seq}"));
+        assert_eq!(attempt.error, None);
+    }
+    for fail in [Op::Put, Op::Get] {
+        let endpoint = Delayed {
+            fail: Some(fail),
+            ..Default::default()
+        };
+        let report = drive(&endpoint, &m, &cfg, sleep_until).await.unwrap();
+        let attempts = report.mutations.unwrap();
+        assert_eq!(attempts.len(), if fail == Op::Put { 1 } else { 10 });
+        assert_eq!(attempts[0].op, Op::Put);
+        assert_eq!(
+            attempts[0].error.as_deref(),
+            (fail == Op::Put).then_some("SlowDown")
+        );
+    }
+}
+
+#[test]
+fn mutation_recording_is_opt_in_and_bounded() {
+    let m = dataset();
+    let mut cfg = config();
+    assert!(serde_json::to_value(&cfg)
+        .unwrap()
+        .get("mutation_run")
+        .is_none());
+    for invalid in ["a".repeat(31), "A".repeat(32), "g".repeat(32)] {
+        cfg.mutation_run = Some(invalid);
+        assert!(cfg.validate(&m).is_err());
+    }
+    cfg.mutation_run = Some("a".repeat(32));
+    cfg.phases[0].arrivals = 100_000;
+    cfg.validate(&m).unwrap();
+    cfg.phases[0].arrivals += 1;
+    assert!(cfg.validate(&m).is_err());
+}
+
+#[test]
+fn identical_overwrites_have_distinguishable_generations() {
+    s3_tests::RT.block_on(async {
+        let (_server, m, c) = crate::tests::setup().await;
+        let key = m.key(0);
+        let run = "a".repeat(32);
+        let mut previous = None;
+        let mut requests = std::collections::HashSet::new();
+        for seq in 0..2 {
+            let mut attempt = Attempt::new(&run, seq, 0, Op::Put);
+            request(
+                &c,
+                &m,
+                Op::Put,
+                &key,
+                Some(m.payload(0)),
+                Evidence::Write(&mut attempt),
+            )
+            .await
+            .unwrap();
+            assert!(requests.insert(attempt.request_id.unwrap()));
+            for op in [Op::Get, Op::Head] {
+                let payload = (op == Op::Get).then(|| m.payload(0));
+                request(
+                    &c,
+                    &m,
+                    op,
+                    &key,
+                    payload.clone(),
+                    Evidence::Read(Some(&attempt.id)),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    request(
+                        &c,
+                        &m,
+                        op,
+                        &key,
+                        payload,
+                        Evidence::Read(previous.as_deref())
+                    )
+                    .await
+                    .err()
+                    .as_deref(),
+                    Some("MutationMismatch")
+                );
+            }
+            previous = Some(attempt.id);
+        }
+        let mut delete = Attempt::new(&run, 2, 0, Op::Delete);
+        request(&c, &m, Op::Delete, &key, None, Evidence::Write(&mut delete))
+            .await
+            .unwrap();
+        assert!(requests.insert(delete.request_id.unwrap()));
+    });
 }

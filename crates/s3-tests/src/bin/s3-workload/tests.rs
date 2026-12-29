@@ -105,7 +105,7 @@ fn histogram_merges_success_and_error_samples() {
     assert_eq!(left.errors["Timeout"], 1);
 }
 
-async fn setup() -> (TestServer, Manifest, Client) {
+pub(crate) async fn setup() -> (TestServer, Manifest, Client) {
     let server = TestServer::start_http().await;
     let m = Manifest::new(dataset(server.endpoint())).unwrap();
     let c = client(&m.dataset, TEST_ACCESS_KEY, TEST_SECRET_KEY, None);
