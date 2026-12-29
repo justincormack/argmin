@@ -3,7 +3,8 @@
 Last reviewed: 2026-12-14.
 S3 error matching revised 2026-12-15.
 Permanent node replacement added 2026-12-24.
-Production workload and backpressure plans revised 2026-12-28.
+Production backpressure plan revised 2026-12-28.
+Production workload plan revised 2026-12-29.
 
 This file is the authoritative entry point for repository plans. It records
 which work is current, what should happen next, and why other proposals are
@@ -96,7 +97,7 @@ documents.
 | Next | [Endpoint routing compatibility](endpoint-routing-compat-plan.md) | Refresh current-state claims and isolate virtual-hosted-style routing. | Trusted endpoint families and S3 Control routing already exist. |
 | Next | [Persistent accounts and credentials](persistent-account-and-credential-management.md) | Replace the introductory sketch with the durable account, credential, rotation, and administration model. | Precedes broad STS/account-policy expansion. |
 | Next | [AWS auth compatibility](aws-auth-compat-plan.md) | Remove completed/stale scope and define account-level BPA and missing policy-context slices. | Some work depends on the persistent account model. |
-| Active | [Production workload and performance testing](production-workload-plan.md) | Measure durable worker debt across longer trials and repeat read-heavy controls. | The [release replay](production-workload-plan.md#direct-put-recovery-release-replay) saw four pre-fix PUT 500s and none after the fix. Write-heavy reclaim growth exceeded budget at 60 actions/s. |
+| Active | [Production workload and performance testing](production-workload-plan.md) | Start [slice 8](production-workload-plan.md#slice-8-worker-debt-and-admission-instrumentation) to measure worker debt and admission delays before testing sustained capacity and client pacing. | The [release replay](production-workload-plan.md#direct-put-recovery-release-replay) saw four pre-fix PUT 500s and none after the fix. Write-heavy reclaim growth exceeded budget at 60 actions/s. |
 | Blocked | [Production backpressure](production-backpressure-plan.md) | Evaluate fixed capacity policy after the multihost gate, worker metrics and workload baselines. | Do not tune from the local overload amplifier alone. |
 | Next | [Production logging](production-logging-plan.md) | Introduce a small structured event API and deterministic test sink for high-value runtime failures. | Avoid a broad logging-framework migration. |
 | Next | [Shard write group commit](shard-write-group-commit.md) | Measure file and directory synchronization costs on target filesystems. | Prototype only if directory synchronization is material. |

@@ -1,11 +1,12 @@
 # Production workload and performance testing plan
 
-> **Active** as of 2026-12-28. The [workload client](../guides/s3-workload.md)
+> **Active** as of 2026-12-29. The [workload client](../guides/s3-workload.md)
 > includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
 > [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
 > [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
 > The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
-> Continue [worker instrumentation](background-worker-throttling-plan.md) and measure durable debt over longer trials.
+> Slice 7 is complete. Start [slice 8](#slice-8-worker-debt-and-admission-instrumentation)
+> with the existing server limits and feedback loops unchanged.
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -544,8 +545,231 @@ correctness failure independently of performance.
 | 4. Interference | Verify each background scenario creates the intended eligible work and records its progress and drain outcome. |
 | 5. Multihost | Partition a fixed aggregate rate across remote generators. Check for duplicate keys, clock skew and lost clients. Run separate frontends and storage nodes on independent disks or IO scheduling domains over real transport. |
 | 6. Regression evidence | Compare matched release builds across repeated trials and sustained soaks. Publish per-profile sustainable ranges, bottlenecks and recovery results with replay instructions. |
+| 7. Post-fix release baseline | Completed in the [direct PUT recovery replay](#direct-put-recovery-release-replay). Retain the failures and the open capacity questions. |
+| 8. Instrumentation | Reconcile eligible work, progress and durable debt across worker cycles. Attribute waits and rejections to the resource and request class. Prove [write publication accounting](#write-publication-evidence) before slice 9. |
+| 9. Capacity curves | Bound foreground and sustainable rates per workload. Report useful throughput under overload and identify the first failing budget. |
+| 10. Client response | Compare independent arrivals, fixed concurrency, SDK retries and adaptive pacing. Score [pacing and demand fulfilment](#excess-demand-and-verdicts) separately. |
+| 11. Overload and recovery | Test sustained excess demand, correctness, fairness and recovery against the measured rates. |
+| 12. Broader workloads | Repeat the measurements with realistic size distributions, workflows and controlled interference. |
 
 Small local runs validate the harness. Use dedicated multihost runs for
 capacity decisions and longer soaks to detect drift. Hand the backpressure
 plan a reproducible baseline for each proposed policy change, including the
 failing case, unaffected control classes and evidence of generator headroom.
+
+## Sustained capacity and client backpressure
+
+The first fixed-build write-heavy step at 120 actions/s illustrates the
+measurement problem. All 708 dispatched actions succeeded, but 492 arrivals
+found every worker busy. Scheduled-to-completion p99 reached 786 ms. No
+`SlowDown` reached the client in that step. Across the replay, the nine
+fixed-build `SlowDown` responses took 502–838 ms. The current client disables
+SDK retries and retires a worker after a failed mutation. A fall in dispatch
+rate alone cannot tell us whether explicit backpressure worked.
+
+Keep admission settings fixed through these measurements. Report the observed
+behaviour even when it fails the desired criteria. The
+[backpressure plan](production-backpressure-plan.md) owns any policy changes.
+
+### Correctness at every rate
+
+Apply these checks from the lowest control through the highest overload.
+Report every attempt, even if a later retry succeeds. Any pressure-induced
+HTTP 500 or other unexpected 5xx, EOF, connection reset, timeout, ambiguous
+mutation, incorrect result or payload mismatch fails the correctness check.
+Preserve the trace and reconcile affected writes before reusing their keys.
+
+Expect a prompt S3 `503 SlowDown` for capacity rejection. Verify the S3 code
+where the response carries it and use server evidence for bodyless responses.
+Keep genuine S3 semantic errors and injected faults separate. Verify that
+rejected writes did not publish and that required cleanup completed. Return
+the committed result for a known publication. If publication is uncertain,
+fail closed and investigate. Never relabel an unknown outcome as retryable
+overload to meet an error budget.
+
+### Slice 8. Worker debt and admission instrumentation
+
+Start with reclaim and coordinate with the
+[worker plan](background-worker-throttling-plan.md#reclaim-worker). For each
+worker class, record newly eligible work, useful completions, retries,
+deferrals, queued and in-flight work, durable backlog, oldest eligible age,
+last progress, scan position and duration. Measure resource use and time
+waiting for a permit, metadata session or IO. Separate ready work from
+future eligibility and count logical work once across retries and replicas.
+
+Join these signals to client and server timelines. For each request class
+measure admission wait, denial reason, active work, service time and time
+to rejection. Distinguish foreground and worker traffic. Record the limit
+in effect and when each signal was sampled.
+
+Replay the case where the outstanding gauge reaches zero with durable roots
+remaining. Cross at least one full safety scan and verify the counts against
+independent storage observations. Test a deferred PG, a retry, a worker
+restart and missing samples. Show which work waited for discovery, which
+was blocked after discovery and which completed. Mark gaps as inconclusive.
+
+#### Write publication evidence
+
+Complete this part of slice 8 before using slice 9 to certify capacity.
+The current object-index payload repeats on overwrite. A final GET can
+therefore miss a rejected write that published, a later overwrite that hid
+it or two commits of the same retry.
+
+Assign each logical mutation a unique ID before its first attempt. Persist
+the run identity and global mutation sequence across generators and restarts.
+Keep the same ID and bytes across retries, including SDK retries. Record a
+distinct attempt ID and correlate it with the server request and durable
+command identity. Encode the mutation in the PUT payload or metadata and
+verify the expected generation on readback. Keep the workload seed and
+logical sequence replayable across matched trials.
+
+Independently audit the [durable publication history](../guides/metadata-command-stream.md)
+from before the first attempt through recovery and reconciliation. Cover
+superseded writes and deletes. Count distinct committed mutations, collapsing
+replica observations and replays of the same commit. Preserve separate
+commits even when the logical ID and bytes match. Correlate each publication
+with its originating attempt so a later successful retry cannot conceal a
+publication by a rejected attempt. Check the following invariants.
+
+- Every capacity-rejected attempt produced zero publications, including late
+  publication during recovery. A logical write rejected on every attempt
+  left the previous generation intact in the single-writer fixture.
+- A successful logical PUT published exactly once. A second commit, even
+  with identical bytes, fails correctness. Apply operation-specific rules
+  for valid no-ops such as deleting an absent key.
+- Missing history, unresolved attempts or incomplete correlation prevent a
+  capacity pass. Preserve any observed correctness failure independently.
+
+Test an overwrite that publishes despite rejection and is then overwritten,
+a rejected attempt followed by one legitimate commit, duplicate commits
+across retries, repeated observations of one commit and a gap in the audit.
+Require the verifier to distinguish all five cases on unversioned buckets.
+
+### Slice 9. Sustainable capacity curves
+
+Require the [slice 8 publication checks](#write-publication-evidence) for
+every mutation in a capacity trial. Start with read-heavy, mixed and
+write-heavy traffic on the release fixture.
+Repeat the 20/s controls and 60/s write pressure case. Refine the rates
+between passing and failing points in both directions, including below 20/s
+if necessary. Use independent trials with equivalent starting debt. Hold
+near-boundary rates for 15–30 minutes initially, extending through multiple
+real worker cycles. Repeat with a known eligible backlog and a matched
+control. Verify generator headroom with separate client resources.
+
+Publish three results per profile, topology and object-size distribution.
+Report successful actions/s, requests/s and bytes/s alongside offered load.
+
+| Measure | Decision rule |
+| --- | --- |
+| Foreground capacity | Highest repeated rate delivering the offered work within the declared miss, latency and error budgets. |
+| Sustainable capacity | Highest foreground pass that also bounds eligible backlog and age, meets progress targets and drains induced debt on time. |
+| Throughput under overload | Useful completion rate as demand rises beyond capacity. Show whether it plateaus or falls, including the cost of rejection. |
+
+Plot arrivals, completions, backlog and age together. Include the first
+failing rate, limiting resource where established, spread across repeats and
+any open boundary. Compare equivalent points in the scan cycle so periodic
+discovery does not masquerade as sustained growth. Check each worker class
+and hot PG for starvation even when cluster totals look stable.
+
+### Slice 10. Client retry and pacing behaviour
+
+Run the same operation mix and dataset with four client behaviours.
+
+| Mode | What it measures |
+| --- | --- |
+| Open-loop without retries | How the server handles demand independent of completion. Keep the existing diagnostic mode. |
+| Fixed concurrency without retries | How much dispatch falls as requests occupy workers for longer. |
+| Standard SDK retries | Backoff, retry amplification and the final application-visible result under continued demand. |
+| Adaptive pacing | Whether throttling reduces new requests as well as retries. Compare SDK adaptive mode with an explicit additive-increase, multiplicative-decrease reference client. |
+
+Record the SDK version, retry limits, deadlines, jitter and scope of shared
+rate limits. Track logical demand, queued and dropped work, initial sends,
+retry attempts, actual wire rate, successful completions and outstanding
+work separately. Keep queues bounded and expose retired workers. Measure
+attempt latency and total logical latency including queueing and backoff.
+
+Use a controlled endpoint to vary latency and `SlowDown` independently.
+Verify attempt accounting, bounded retries and recovery after throttling
+ends. With a sustained source of demand, measure whether dispatch settles
+near the slice 9 sustainable range while useful throughput holds up.
+Predeclare the convergence band, settling time and observation period.
+Report overshoot, oscillation, attempts per logical request, residual
+client backlog and time to regain throughput. A growing queue, worker
+retirement or silent drops cannot count as successful pacing.
+
+#### Excess demand and verdicts
+
+Predeclare the producer policy, queue bound, per-action deadline and
+observation cutoff. Use bounded producer blocking by default for adaptive
+runs. Test explicit producer rejection separately. Preserve the original
+arrival schedule independently of producer progress, counting demand that
+falls due while blocked. Measure blocking time from the original due time.
+Keep the client bounded even when the schedule advances faster than it can
+submit work.
+
+At cutoff account for every due logical action exactly once as successful
+on time, successful late, terminally failed, rejected by the client, dropped
+or still outstanding. Split outstanding work into blocked, queued, backing
+off and in flight. Count retries and server `SlowDown` responses separately
+as attempts. Report the fraction of original demand fulfilled on time and
+the final disposition after drain. Late success cannot erase a missed deadline.
+
+Issue two independent verdicts for each paced trial.
+
+| Excess demand | Pacing convergence | Demand fulfilment |
+| --- | --- | --- |
+| Producer blocks | Can pass if feedback limits new sends and retries within the declared band, useful throughput holds up and the client stays bounded. | Count blocked time against the deadline. Only on-time successes fulfil demand. |
+| Client explicitly rejects work before admission | Can pass only if a declared feedback policy controls dispatch and reports each rejection to the producer. Queue overflow alone cannot demonstrate convergence. | Every rejected action is unfulfilled. |
+| Client discards any arrival, even with a drop counter | Fail. | Fail regardless of the miss budget. |
+
+**Any dropped arrival or unexplained loss fails both verdicts, regardless
+of the miss budget.** Apply the on-time delivery budget only after confirming
+complete accounting and zero drops. Use all due actions as the denominator.
+
+In a controlled-endpoint test, schedule 10,000 actions with a 1% miss budget.
+Have the client drop and count 50 arrivals and complete the other 9,950 on
+time while meeting the convergence criteria. Assert 99.5% on-time delivery
+and two failed verdicts. Repeat with 50 explicit producer rejections under
+the declared feedback policy and zero drops. With all other criteria met,
+both verdicts must pass.
+
+Compare with a latency-only control and
+show that `SlowDown` changes the client's send rate. A busy worker pool,
+fixed rate cap or shrinking source of demand cannot establish that response.
+
+### Slice 11. Sustained overload, fairness and recovery
+
+For each bounded profile start below its sustainable rate, hold demand at
+1.25×, 2×, 5× and 10× that rate in separate trials, then return to the
+same low load before going idle. Use the open-loop control to verify the
+generators can deliver the intended overload. In paced runs keep the same
+upstream demand and measure what reaches the server. If the sustainable
+rate is still open, label exploratory runs with absolute rates.
+
+At 10× demand, report both [client verdicts](#excess-demand-and-verdicts).
+For example, if 10,000 actions fall due and the client sustains 1,000
+on-time successes while blocking the rest past their deadlines, fulfilment
+is 10%. Pacing can converge while fulfilment fails the fixture's 1% miss
+budget. Dropping the other 9,000 actions fails both verdicts. Exercise these
+cases and explicit rejection against a controlled endpoint before interpreting
+cluster results.
+
+Predeclare separate latency budgets for accepted work and rejection.
+Check for bounded queues and memory, prompt `SlowDown`, sustained useful
+throughput and continued worker progress. Mix cooperating and unpaced
+clients, stagger their starts and compare each client's share and longest
+progress gap. Check cheap reads during write and list pressure. Measure
+time to restore foreground service, client pacing and durable backlog
+independently. Apply the correctness checks to all attempts.
+
+### Slice 12. Broader workloads and interference
+
+Expand the [workload model](#workload-model) with variable sizes, hot and
+cold data, tenant skew, versioning, streaming and multipart uploads, copies,
+backup and analytics. Repeat the curves and overload sequence with each
+[interference source](#first-controlled-experiment) separately before
+combining them. Include real lifecycle and maintenance cadences, slow peers
+and route changes. Report the loss of sustainable throughput and recovery
+time relative to a matched control. Separate route unavailability from
+resource saturation before recommending an admission change.
