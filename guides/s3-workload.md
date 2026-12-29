@@ -614,6 +614,18 @@ pass ends. An earlier deadline, including an existing retry, stays in place.
 Check the counter alongside `reclaim_scan_due_in_us`, PG visits, worker
 completions and durable rows. Admission can still delay the scan.
 
+When a PG has turned away work or admitted a root from discovery, its
+last successful worker can look up one more durable root in that PG.
+This uses the same maintenance permit, normal queue limits and active
+root exclusions. An admitted successor goes to the back of the work
+queue. This lookup does not count as a scanner pass. A blocked root or
+failed lookup still relies on periodic discovery.
+
+For [admission comparisons](../plans/production-workload-plan.md#reclaim-fairness-for-shared-admission),
+match completed overwrites per second as well as the offered schedule.
+Record durable rows at writer exit and keep the processes alive to
+measure time to drain. A zero in-memory depth alone cannot end the run.
+
 To check periodic discovery specifically, add `--verify-safety-scan` to
 the `--verify-overwrites 120` command above. Early drain from capacity
 rescheduling cannot verify periodic discovery.

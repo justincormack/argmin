@@ -974,6 +974,151 @@ Further work should attribute repeated build attempts and generation
 probes to logical requests across frontends. These short instrumented
 trials cannot establish sustainable capacity.
 
+#### Local admission experiment for direct PUT
+
+On 2026-12-29 temporary builds of `d4a75097` repeated the paired schedule
+above, tagging generation reservation and commit steps by reservation ID
+inside a single frontend. In the first one-PG control, each of 575 IDs
+entered each stage once. The generation loop made 2545 initial probes and
+the commit loop made 2746. One ID reached 35 generation probes and another
+reached 53 commit probes. Of 575 commits, 359 hit a build conflict. The
+frontend entered payload validation 1664 times, including 1089 attempts
+that subsequently hit a build conflict. These are repeated attempts within
+requests. They do not measure bytes read or count every storage RPC.
+
+A separate FIFO per object PG let one local writer at a time enter a
+selected stage and stay through publication. When both stages participated,
+they shared the queue and released their turns between stages. Existing PG
+locks, primary checks and recovery were unchanged. The first trials waited
+up to the stage deadline. The table shows pending-envelope probes across
+all callers per completed workflow and p99 dispatch-to-completion histogram
+bounds in milliseconds, pooled across phases for each client.
+
+| PGs | Queued stages | Completed / 928 | Probes per completion | Build conflicts | Foreground p99 | Overwrite p99 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Neither | 783 | 11.59 | 1089 | 295 | 655 |
+| 1 | Both | 892 | 4.20 | 50 | 147 | 180 |
+| 1 | Generation | 780 | 10.20 | 1305 | 360 | 524 |
+| 1 | Commit | 832 | 6.34 | 347 | 213 | 328 |
+| 1 | Both | 900 | 4.09 | 48 | 131 | 180 |
+| 1 | Neither | 791 | 11.34 | 1096 | 360 | 721 |
+| 16 | Neither | 928 | 4.50 | 5 | 18 | 25 |
+| 16 | Both | 928 | 4.49 | 1 | 16 | 25 |
+
+A second build capped the wait and let callers take the original path
+on expiry, within the original request deadline. Early admission started
+at stage entry as above. Late admission started immediately before the
+generation install helper or the direct PUT build, after preconditions and
+shard validation. It lasted through publication on success. Generation
+released on leaving the attempt, and commit released on re-entering
+preparation. A third build also admitted current-object DELETE just before
+command construction. DELETE probes count the initial pending lookup
+across all its attempts. The final column is the highest occupied DELETE
+latency bucket in milliseconds.
+
+| PGs | Admission | Cap (ms) | Completed | Probes per completion | PUT build conflicts | Foreground p99 | Overwrite p99 | DELETE probes | DELETE max |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Late PUT | 50 | 928 | 4.00 | 13 | 61 | 90 | 71 | 115 |
+| 1 | Early PUT | 10 | 783 | 10.36 | 891 | 229 | 524 | 39 | 106 |
+| 1 | Early PUT | 50 | 890 | 4.40 | 61 | 147 | 180 | 57 | 74 |
+| 1 | Late PUT | 50 | 874 | 5.11 | 26 | 655 | 147 | 430 | 918 |
+| 1 | Neither | – | 791 | 11.42 | 1121 | 229 | 590 | 42 | 82 |
+| 1 | Late PUT | 10 | 904 | 4.97 | 123 | 123 | 328 | 106 | 115 |
+| 1 | Late PUT | 50 | 890 | 5.09 | 19 | 180 | 180 | 356 | 918 |
+| 16 | Late PUT | 50 | 928 | 4.55 | 3 | 18 | 25 | 16 | 12 |
+| 1 | Late PUT and DELETE | 50 | 928 | 4.20 | 26 | 53 | 90 | 25 | 27 |
+| 1 | Late PUT and DELETE | 50 | 928 | 4.06 | 24 | 49 | 98 | 21 | 49 |
+| 1 | Late PUT and DELETE | 50 | 928 | 4.04 | 21 | 49 | 82 | 22 | 20 |
+| 16 | Late PUT and DELETE | 50 | 928 | 4.50 | 2 | 18 | 25 | 15 | 12 |
+
+Giving generation alone a turn shifted collisions onto commit. With
+early admission at 10 ms, 792 of 1150 turns timed out and bypassed the
+queue. With late PUT admission at 50 ms no caller bypassed it, yet two
+runs pushed DELETE into the 918 ms bucket. In one of them 310 of 430
+DELETE probes found an empty slot. Counting only occupied slots would
+miss most of this wasted work.
+
+There is also a separate cost without contention. In the 16-PG control,
+664 of 667 probes inside the built-command install helper found no pending
+command. Measure returning a pending contender or a candidate from one
+primary call, retaining the transactional check at insertion. Reclaim and
+lease probes are included in the totals, so a lower total alone cannot
+establish an improvement in the write path.
+
+All dispatched workflows succeeded. Shortfalls were busy generator slots.
+The second whole-stage joint run shared the host with a diagnostic build.
+These exploratory debug runs establish neither sustainable capacity nor
+fairness across frontends.
+
+#### Reclaim fairness for shared admission
+
+Zero final outstanding depth in the first experiment described only
+in-memory admission. Reopening the saved primary SQLite databases read-only
+with their WALs showed the following durable backlog. Completions are the
+collector's observed deltas over the foreground window. The first two
+controls used the whole-stage diagnostic and the third used the capped
+diagnostic, both with queueing disabled.
+
+| One-PG trials | Durable segment roots at shutdown | Observed reclaim completions |
+| --- | --- | --- |
+| Controls | 428, 395, 442 | 143, 176, 132 |
+| Late PUT and DELETE | 544, 563, 560 | 115, 97, 103 |
+
+The three queued trials recorded 31, 28 and 27 observed reclaim errors.
+Worker counters identified recovery retries with zero terminal failures.
+The foreground-only queue allowed more writes while fewer reclaims
+completed. A retryable outcome can still cost a PG its next worker turn.
+
+**Acceptance criteria.** Compare identical completed overwrite rates and
+counts on fresh datasets. Require continued reclaim progress during
+writes, no regression in durable backlog or drain time at matched load,
+and no terminal failures. Separately repeat the mixed burst, report missed
+arrivals and DELETE latency, and require the durable backlog to drain after
+writers stop. Record recovery retries separately. Sample each primary's
+durable roots including the WAL, active workers and admitted work. Keep
+both server processes alive until two consecutive quiet samples or the
+declared timeout. Report remaining rows at timeout. Include a stalled
+publisher, independent recovery and bounded waiter expiry in regression
+tests. Repeat across frontends before drawing conclusions about distributed
+fairness.
+
+The 2026-12-29 matched replay used the one-PG setup above with two
+12-second `put-get` schedules on separate prepared prefixes. Each used
+12 slots and verified every GET. The clients offered 120 and 480 workflows
+respectively. Every trial completed 600 overwrites at 50/s. Starting from
+zero rows, a read-only connection counted `object_segments_reclaims`
+roughly every 100 ms, at detection of both client exits and every 250 ms
+thereafter for up to 120 s. These direct PUTs produced no multipart roots.
+Drain time includes both quiet samples. Completions below use the worker
+counter at client exit. SQLite and metrics samples are consecutive,
+not atomic.
+
+| Admission | Peak rows | Rows at exit | Completed reclaims at exit | Recovery retries | Drain (s) | Rows at end |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Diagnostic control | 69, 53 | 66, 53 | 534, 547 | 9, 9 | 67.1, 53.3 | 0, 0 |
+| Diagnostic PUT and DELETE | 287, 275 | 287, 273 | 313, 327 | 35, 36 | >120, >120 | 167, 154 |
+| Control without probe logging | 68, 77 | 66, 76 | 534, 524 | 9, 9 | 66.9, 76.5 | 0, 0 |
+| Shared with reclaim | 3, 4, 25 | 0, 1, 21 | 600, 599, 579 | 0, 0, 0 | 0.51, 0.51, 21.2 | 0, 0, 0 |
+| Shared with reclaim and refill | 2, 3, 2 | 0, 0, 0 | 600, 600, 600 | 0, 0, 0 | 0.51, 0.51, 0.51 | 0, 0, 0 |
+
+The [shared queue](../guides/object-concurrency.md) covers the reclaim
+probe and root publication separately. Under the original mixed burst
+this stopped recovery retries, but the two runs still left 192 and 307
+rows at client exit, with 74 and 188 left after 120 s. Discovery selected
+one root per PG per pass and retried incomplete passes after one second.
+The [bounded refill](../guides/s3-workload.md#verifying-interference)
+lets a worker look up one successor when its backlogged PG empties.
+It retains the normal two-root cap and periodic discovery fallback.
+
+With refill, the mixed runs completed 925, 923 and 927 of 928 workflows.
+Peaks were 132, 145 and 128 rows. All three had zero durable roots at
+client exit and two quiet samples within 0.52 s. The highest DELETE
+latency bucket across the runs was 37 ms. All shortfalls were busy slots.
+There were no dispatched failures, terminal worker failures or recovery
+retries in these three runs. The replay used temporary sampling scripts
+and debug builds on a shared host. Some builds and idle drains overlapped
+other runs. Treat these as local regression evidence only.
+
 #### Write publication evidence
 
 Complete this part of slice 8 before using slice 9 to certify capacity.

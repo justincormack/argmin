@@ -142,3 +142,97 @@ fn durable_reclaim_discovery_passes_deferred_and_leased_roots_after_restart() {
         assert!(take_payload().is_none());
     }
 }
+
+#[test]
+fn reclaim_refills_a_backlogged_pg_one_root_at_a_time() {
+    let tmp = test_util::tempdir();
+    let map = Arc::new(
+        LocalClusterMap::open(tmp.path(), &[NodeId::new(0)], &[0], EcShape { k: 1, m: 0 }).unwrap(),
+    );
+    let cluster = StorageCluster::from_static_local_map(Arc::clone(&map)).unwrap();
+    let bucket = BucketName::try_from("bucket").unwrap();
+    let pg = PgId::new(0);
+    let runtime = map.runtime_state();
+    let hooks = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&hooks);
+    let _apply =
+        cluster.test_install_metadata_command_apply_attempt_hook(Arc::new(move |command| {
+            if matches!(
+                command.payload(),
+                MetadataCommandPayload::DeleteObjectPayloadReclaim(_)
+                    | MetadataCommandPayload::DeleteObjectVersion(_)
+                    | MetadataCommandPayload::CommitDirectPutObject(_)
+                    | MetadataCommandPayload::ReserveObjectGeneration(_)
+            ) {
+                let queues = runtime.fresh_command_queues.lock().unwrap();
+                assert!(
+                    queues[&pg].try_lock().is_none(),
+                    "publication lost its turn"
+                );
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+    let mut roots = HashSet::new();
+    for i in 1..=5 {
+        let key = ObjectKey::try_from(format!("reclaim-{i}")).unwrap();
+        let committed = write_committed_direct_segment_for_with_okh(
+            &cluster, &bucket, &key, [i; 16], b"refill",
+        );
+        cluster
+            .delete_current_object_if(&bucket, &key, |_| Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap();
+        roots.insert((bucket.clone(), key, committed.generation_id));
+    }
+    let runtime = map.runtime_state();
+    let queue = runtime.fresh_command_queues.lock().unwrap()[&pg].clone();
+    let probe = Arc::clone(&queue);
+    let checked = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&checked);
+    map.node(NodeId::new(0))
+        .unwrap()
+        .storage_node()
+        .get_pg(0)
+        .unwrap()
+        .test_after_pending_slot_row_read(move || {
+            assert!(
+                probe.try_lock().is_none(),
+                "reclaim must share fresh admission"
+            );
+            seen.store(true, Ordering::SeqCst);
+        });
+    let _claim = cluster.test_install_after_reclaim_claim_acquired_hook(Arc::new(move || {
+        assert!(
+            queue.try_lock().is_some(),
+            "release the turn before shard deletion"
+        );
+        Ok(())
+    }));
+
+    let mut refills = 0;
+    while let Some(work) = cluster.try_take_reclaim_work() {
+        let ReclaimWorkItem::ObjectPayload(root) = work else {
+            continue;
+        };
+        assert!(roots.remove(&root));
+        assert!(cluster
+            .reclaim_object_payload_if_unleased(&root.0, &root.1, root.2)
+            .unwrap());
+        assert!(!cluster
+            .payload_reclaim_exists(&root.0, &root.1, root.2)
+            .unwrap());
+        if let Some(refill) = cluster.finish_object_payload_reclaim_work(&root.0, &root.1, root.2) {
+            assert_eq!(refill, pg);
+            refills += 1;
+            cluster.refill_object_payload_reclaim_pg(refill, &HashSet::from([root]));
+        }
+    }
+    assert!(checked.load(Ordering::SeqCst));
+    assert!(roots.is_empty());
+    assert_eq!(
+        refills, 4,
+        "two initial slots, three refills and a final empty lookup"
+    );
+    assert_eq!(hooks.load(Ordering::SeqCst), 20);
+}

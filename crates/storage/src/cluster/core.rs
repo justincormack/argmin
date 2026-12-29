@@ -59,6 +59,9 @@ pub(super) struct RequestWorkBudget {
     max_attempts: Option<usize>,
     operation: &'static str,
     pg_id: Option<PgId>,
+    // Follow the attempt through installation and apply. Retry and recovery
+    // wait paths release this before spending any budget on contention.
+    fresh_turn: Option<local::FreshCommandTurn>,
 }
 
 mod metadata_command_drain_authority {
@@ -451,6 +454,7 @@ impl RequestWorkBudget {
             max_attempts,
             operation: "unknown",
             pg_id: None,
+            fresh_turn: None,
         }
     }
 
@@ -464,6 +468,7 @@ impl RequestWorkBudget {
             max_attempts: None,
             operation: "unknown",
             pg_id: None,
+            fresh_turn: None,
         }
     }
 
@@ -475,6 +480,15 @@ impl RequestWorkBudget {
     fn for_pg(mut self, pg_id: PgId) -> Self {
         self.pg_id = Some(pg_id);
         self
+    }
+
+    fn admit_fresh_command(&mut self, runtime: &local::LocalClusterRuntimeState, pg_id: PgId) {
+        debug_assert!(self.fresh_turn.is_none());
+        self.fresh_turn = runtime.fresh_command_turn(pg_id, self.deadline());
+    }
+
+    fn release_fresh_turn(&mut self) {
+        self.fresh_turn = None;
     }
 
     fn deadline(&self) -> Instant {
@@ -528,6 +542,7 @@ impl RequestWorkBudget {
     }
 
     fn sleep_after_contention(&mut self, context: &'static str) -> Result<(), StoreError> {
+        self.release_fresh_turn();
         if self.started.elapsed() >= self.budget
             || self.max_attempts.is_some_and(|max_attempts| self.attempts >= max_attempts)
         {

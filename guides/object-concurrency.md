@@ -160,12 +160,31 @@ existing best-effort Drop attempt; this is not a durable handoff. Accepted-comma
 abandonment and post-apply cleanup have separate ownership rules and are not
 covered by this pre-publication completion claim.
 
-A fresh Direct PUT validates its registered shards before joining the
-frontend's FIFO for the object PG. Keep the same turn from the primary's
-command build through the first pending-slot insert. Release it before
-handling the result, including recovery, cleanup and backoff. Preconditions
-and shard IO run outside this turn. The original deadline covers the wait
-and both calls.
+Fresh generation reservations, Direct PUT commits and current-object deletes
+share an advisory FIFO per object PG in the frontend. Join after evaluating
+preconditions and validating shards, immediately before building the command.
+Keep the turn through normal publication. Release it on contention before
+draining another command, waiting for recovery or backing off. Recovery
+itself never queues for a fresh turn. Wait at most 50 ms within the existing
+work budget, then proceed through the same primary checks even if the
+advisory queue is still busy. The cap bounds waiting behind a stalled writer.
+It cannot guarantee FIFO ordering across timeouts or frontends.
+
+Object payload reclaim takes a turn for its initial pending-slot probe and
+a separate turn for root removal after physical cleanup. It releases the
+first before any recovery, claim or payload IO. Without those turns a
+busy stream of writers can repeatedly send the worker into PG cooldown.
+
+When completing payload reclaim, hold the active-roots lock while returning
+queue capacity and clearing ownership. A delayed hint can reuse that capacity
+immediately. Its worker must see the previous owner gone when it acquires
+the root. Snapshot refill exclusions while the completed root is still
+active, then release the lock before looking up the next durable root.
+
+The pending-slot lock is separate. Direct PUT holds that lock from the
+primary's command build through the first pending-slot insert. Release
+it before handling the result. Publication and recovery can take the
+slot lock independently of the advisory queue.
 
 Another frontend can still win after an empty slot observation, either
 while building the candidate or while installing it. If the PUT transfers

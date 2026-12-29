@@ -984,6 +984,7 @@ impl StorageCluster {
             )?;
             self.maybe_run_before_metadata_command_pending_install_hook();
             require_valid_route().map_err(ObjectPgActionError::Store)?;
+            work_budget.admit_fresh_command(&self.local_map.runtime_state(), pg_id);
             let install = match self.install_allocator_cleanup_built_metadata_command(
                 publisher,
                 pg_id,
@@ -1034,7 +1035,11 @@ impl StorageCluster {
             };
             let mut command = command;
             loop {
-                match self.apply_metadata_command_to_acting_set(&command) {
+                let apply = self.apply_metadata_command_to_acting_set(&command);
+                if apply.is_err() {
+                    work_budget.release_fresh_turn();
+                }
+                match apply {
                     Ok(outcome) => {
                         if outcome == request_ops::MetadataCommandApplyOutcome::Converged {
                             self.remove_pending_metadata_command_for_bucket(
@@ -5481,9 +5486,10 @@ impl StorageCluster {
                     check_direct_put_work_before_command_ownership!(
                         "direct PUT command install retry budget exhausted"
                     );
-                    // Serialize only construction and the first insert on this frontend.
-                    // Return the exact candidate even on an uncertain insert. Release
-                    // the guard before any observation, cleanup, drain or retry.
+                    // Keep advisory admission through normal publication. The slot
+                    // lock below covers only construction and first insert. Preserve
+                    // the exact candidate even on an uncertain insert.
+                    work_budget.admit_fresh_command(&self.local_map.runtime_state(), pg_id);
                     let deadline = work_budget.deadline();
                     let build_and_insert = || {
                         let pg_lock = self.local_map.runtime_state().metadata_command_pg_lock(pg_id);
@@ -5513,7 +5519,11 @@ impl StorageCluster {
                             .map(|inserted| inserted.is_some());
                         Ok((command, first_insert))
                     };
-                    match build_and_insert() {
+                    let candidate = build_and_insert();
+                    if candidate.is_err() {
+                        work_budget.release_fresh_turn();
+                    }
+                    match candidate {
                         Ok((command, first_insert)) => {
                             break (command, DirectPutPreparation::Fresh {
                                 evaluated_attempt,
@@ -6064,11 +6074,7 @@ impl StorageCluster {
             let recovery = self
                 .local_map
                 .runtime_state()
-                .join_metadata_command_recovery_and_wait_for_authorized_handoff_until(
-                    pg_id,
-                    &command,
-                    work_budget.deadline(),
-                );
+                .join_publication_recovery(pg_id, &command, &mut work_budget, true);
             let recovery_guard = match recovery {
                 MetadataCommandRecoveryAdmission::Leader(guard) => {
                     self.emit_metadata_command_recovery_admission_for_command(
@@ -6378,6 +6384,7 @@ impl StorageCluster {
                 )
             };
             let mut unresolved_irreversible = None;
+            work_budget.release_fresh_turn();
             let apply = loop {
                 match apply {
                     Ok(apply) => break apply,

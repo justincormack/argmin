@@ -1572,6 +1572,7 @@ pub(crate) struct LocalClusterRuntimeState {
     active_object_payload_reclaims: Mutex<HashSet<LocalReclaimRoot>>,
     object_payload_lease_node_health: Mutex<ObjectPayloadLeaseNodeHealth>,
     placed_segment_shard_repair_queue: (Mutex<LocalPlacedSegmentShardRepairQueueState>, Condvar),
+    fresh_command_queues: Mutex<HashMap<PgId, Arc<MetadataCommandPgLock>>>,
     metadata_command_pg_locks: Mutex<HashMap<PgId, Arc<MetadataCommandPgLock>>>,
     metadata_command_recovery_flights:
         Arc<Mutex<HashMap<MetadataCommandRecoveryKey, Arc<MetadataCommandRecoveryFlight>>>>,
@@ -1670,20 +1671,25 @@ impl MetadataCommandPgLock {
     }
 
     pub(crate) fn lock_until(&self, deadline: Instant) -> Option<MetadataCommandPgGuard<'_>> {
+        self.acquire_until(deadline)
+            .then(|| MetadataCommandPgGuard { lock: self })
+    }
+
+    fn acquire_until(&self, deadline: Instant) -> bool {
         if Instant::now() >= deadline {
-            return None;
+            return false;
         }
         let (mut state, ticket) = self.enqueue();
         loop {
             if Instant::now() >= deadline {
                 state.waiters.retain(|waiting| *waiting != ticket);
                 self.changed.notify_all();
-                return None;
+                return false;
             }
             if !state.held && state.waiters.front() == Some(&ticket) {
                 state.waiters.pop_front();
                 state.held = true;
-                return Some(MetadataCommandPgGuard { lock: self });
+                return true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1718,14 +1724,26 @@ impl MetadataCommandPgLock {
 
 impl Drop for MetadataCommandPgGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .lock
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        self.lock.release();
+    }
+}
+
+/// Advisory only. This never grants access to the pending slot.
+#[derive(Debug)]
+pub(super) struct FreshCommandTurn(Arc<MetadataCommandPgLock>);
+
+impl Drop for FreshCommandTurn {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl MetadataCommandPgLock {
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         debug_assert!(state.held);
         state.held = false;
-        self.lock.changed.notify_all();
+        self.changed.notify_all();
     }
 }
 
@@ -1762,6 +1780,13 @@ struct MetadataCommandRecoveryFlightState {
     lineage_tip: MetadataCommandEnvelope,
     root_disposition: MetadataCommandRecoveryRootDisposition,
     resolution: Option<MetadataCommandRecoveryResolution>,
+}
+
+enum RecoveryJoin<'a> {
+    Exact,
+    WaitForHandoff,
+    UnrelatedDrainer,
+    Authorized(&'a MetadataCommandEnvelope),
 }
 
 impl MetadataCommandRecoveryFlightState {
@@ -2125,6 +2150,9 @@ struct LocalReclaimQueueState {
 struct PayloadReclaimAdmission {
     outstanding: usize,
     capacity_deferred: bool,
+    // Unlike the coalesced full scan request, this hint survives until
+    // the last admitted root in the PG finishes.
+    refill_when_idle: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2340,6 +2368,7 @@ impl LocalClusterRuntimeState {
                 }),
                 Condvar::new(),
             ),
+            fresh_command_queues: Mutex::new(HashMap::new()),
             metadata_command_pg_locks: Mutex::new(HashMap::new()),
             metadata_command_recovery_flights: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -2412,6 +2441,28 @@ impl LocalClusterRuntimeState {
             hook.existing_flight_selections,
             hook.forced_timeouts_remaining,
         )
+    }
+
+    /// Give fresh builders a chance to finish publication before the next
+    /// local build. Never use the slot lock for this wait. A slow owner
+    /// cannot block progress past the cap, even if it needs recovery.
+    pub(super) fn fresh_command_turn(
+        &self,
+        pg_id: PgId,
+        deadline: Instant,
+    ) -> Option<FreshCommandTurn> {
+        const MAX_WAIT: Duration = Duration::from_millis(50);
+        let deadline = deadline.min(Instant::now() + MAX_WAIT);
+        let queue = self
+            .fresh_command_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(pg_id)
+            .or_default()
+            .clone();
+        queue
+            .acquire_until(deadline)
+            .then(|| FreshCommandTurn(queue))
     }
 
     pub(crate) fn metadata_command_pg_lock(&self, pg_id: PgId) -> Arc<MetadataCommandPgLock> {
@@ -2592,7 +2643,11 @@ impl LocalClusterRuntimeState {
         deadline: Instant,
     ) -> MetadataCommandRecoveryAdmission {
         self.join_metadata_command_recovery_until_inner(
-            pg_id, command, None, deadline, false, false,
+            pg_id,
+            command,
+            deadline,
+            RecoveryJoin::Exact,
+            None,
         )
     }
 
@@ -2602,7 +2657,13 @@ impl LocalClusterRuntimeState {
         command: &MetadataCommandEnvelope,
         deadline: Instant,
     ) -> MetadataCommandRecoveryAdmission {
-        self.join_metadata_command_recovery_until_inner(pg_id, command, None, deadline, false, true)
+        self.join_metadata_command_recovery_until_inner(
+            pg_id,
+            command,
+            deadline,
+            RecoveryJoin::UnrelatedDrainer,
+            None,
+        )
     }
 
     pub(crate) fn join_metadata_command_recovery_and_wait_for_authorized_handoff_until(
@@ -2611,7 +2672,13 @@ impl LocalClusterRuntimeState {
         command: &MetadataCommandEnvelope,
         deadline: Instant,
     ) -> MetadataCommandRecoveryAdmission {
-        self.join_metadata_command_recovery_until_inner(pg_id, command, None, deadline, true, false)
+        self.join_metadata_command_recovery_until_inner(
+            pg_id,
+            command,
+            deadline,
+            RecoveryJoin::WaitForHandoff,
+            None,
+        )
     }
 
     pub(crate) fn join_authorized_metadata_command_recovery_until(
@@ -2624,10 +2691,29 @@ impl LocalClusterRuntimeState {
         self.join_metadata_command_recovery_until_inner(
             pg_id,
             command,
-            Some(authorized_source),
             deadline,
-            false,
-            false,
+            RecoveryJoin::Authorized(authorized_source),
+            None,
+        )
+    }
+
+    pub(super) fn join_publication_recovery(
+        &self,
+        pg_id: PgId,
+        command: &MetadataCommandEnvelope,
+        budget: &mut super::RequestWorkBudget,
+        wait_for_authorized_handoff: bool,
+    ) -> MetadataCommandRecoveryAdmission {
+        self.join_metadata_command_recovery_until_inner(
+            pg_id,
+            command,
+            budget.deadline(),
+            if wait_for_authorized_handoff {
+                RecoveryJoin::WaitForHandoff
+            } else {
+                RecoveryJoin::Exact
+            },
+            Some(budget),
         )
     }
 
@@ -2635,11 +2721,13 @@ impl LocalClusterRuntimeState {
         &self,
         pg_id: PgId,
         command: &MetadataCommandEnvelope,
-        authorized_source: Option<&MetadataCommandEnvelope>,
         deadline: Instant,
-        wait_for_authorized_handoff: bool,
-        request_authorized_handoff_on_published: bool,
+        join: RecoveryJoin<'_>,
+        publication: Option<&mut super::RequestWorkBudget>,
     ) -> MetadataCommandRecoveryAdmission {
+        let wait_for_authorized_handoff = matches!(join, RecoveryJoin::WaitForHandoff);
+        let request_authorized_handoff_on_published =
+            matches!(join, RecoveryJoin::UnrelatedDrainer);
         let key = MetadataCommandRecoveryKey::new(pg_id, command);
         let flights = Arc::clone(&self.metadata_command_recovery_flights);
         let (flight, is_leader) = {
@@ -2647,18 +2735,12 @@ impl LocalClusterRuntimeState {
             if let Some(flight) = flights_guard.get(&key) {
                 let flight = Arc::clone(flight);
                 let mut state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
-                let authorized_takeover = authorized_source.is_some_and(|source| {
-                    if state.awaiting_authorized_recovery
-                        && !state.in_progress
-                        && state.lineage_root == *source
-                    {
-                        state.awaiting_authorized_recovery = false;
-                        state.in_progress = true;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                let authorized_takeover = matches!(join, RecoveryJoin::Authorized(source)
+                    if state.awaiting_authorized_recovery && !state.in_progress && state.lineage_root == *source);
+                if authorized_takeover {
+                    state.awaiting_authorized_recovery = false;
+                    state.in_progress = true;
+                }
                 if request_authorized_handoff_on_published && !authorized_takeover {
                     state.authorized_recovery_handoff_requested = true;
                 }
@@ -2719,6 +2801,10 @@ impl LocalClusterRuntimeState {
                 flights,
                 remove_flight_on_drop: true,
             });
+        }
+        // Another owner is publishing. Leave its path clear before waiting.
+        if let Some(budget) = publication {
+            budget.release_fresh_turn();
         }
         {
             let state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2864,7 +2950,7 @@ impl LocalClusterRuntimeState {
         generation_id: GenerationId,
         pg_id: u32,
     ) -> ReclaimQueueInsert {
-        self.enqueue_object_payload_reclaim_for_pg(bucket, key, generation_id, pg_id)
+        self.enqueue_object_payload_reclaim_for_pg(bucket, key, generation_id, pg_id, false)
     }
 
     pub(crate) fn try_acquire_object_payload_reclaim_execution(
@@ -2897,6 +2983,7 @@ impl LocalClusterRuntimeState {
         key: &ObjectKey,
         generation_id: GenerationId,
         pg_id: u32,
+        discovered: bool,
     ) -> ReclaimQueueInsert {
         let root = (bucket.clone(), key.clone(), generation_id);
         let (state_lock, cv) = &self.reclaim_queue;
@@ -2911,9 +2998,11 @@ impl LocalClusterRuntimeState {
             .or_default();
         if admission.outstanding >= OBJECT_PAYLOAD_RECLAIM_MAX_OUTSTANDING_PER_PG {
             admission.capacity_deferred = true;
+            admission.refill_when_idle = true;
             Self::emit_reclaim_queue_action(&state, "object_payload", "pg_capacity_deferred");
             return ReclaimQueueInsert::PgCapacityDeferred;
         }
+        admission.refill_when_idle |= discovered;
         admission.outstanding += 1;
         state.queued_objects.insert(root.clone());
         state.outstanding_objects.insert(root.clone(), pg_id);
@@ -2930,16 +3019,15 @@ impl LocalClusterRuntimeState {
         bucket: &BucketName,
         key: &ObjectKey,
         generation_id: GenerationId,
-    ) {
+    ) -> Option<PgId> {
         let root = (bucket.clone(), key.clone(), generation_id);
         let mut state = self
             .reclaim_queue
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(pg_id) = state.outstanding_objects.remove(&root) else {
-            return;
-        };
+        let pg_id = state.outstanding_objects.remove(&root)?;
+        let mut refill = None;
         state.queued_objects.remove(&root);
         if let Some(admission) = state.object_payload_outstanding_by_pg.get_mut(&pg_id) {
             admission.outstanding -= 1;
@@ -2948,10 +3036,14 @@ impl LocalClusterRuntimeState {
                 self.reclaim_scan_requested.store(true, Ordering::Release);
             }
             if admission.outstanding == 0 {
+                if admission.refill_when_idle {
+                    refill = Some(PgId::new(pg_id));
+                }
                 state.object_payload_outstanding_by_pg.remove(&pg_id);
             }
         }
         Self::emit_reclaim_queue_action(&state, "object_payload", "finish");
+        refill
     }
 
     pub(crate) fn enqueue_bucket_delete_finalize(&self, root: BucketDeleteFinalizeRoot) -> bool {

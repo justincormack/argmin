@@ -4641,6 +4641,7 @@ impl StorageCluster {
         }
     }
 
+    #[cfg(test)]
     fn install_snapshot_sensitive_metadata_command_or_drain(
         &self,
         publisher: impl crate::metadata_command::SnapshotSensitiveMetadataCommandPublisher,
@@ -4732,6 +4733,11 @@ impl StorageCluster {
         install_may_have_applied: &mut bool,
         evaluated_attempt: &mut SnapshotSensitiveEvaluatedAttempt<'_>,
     ) -> Result<SnapshotSensitiveInstallOutcome, SnapshotSensitiveInstallFailure> {
+        if !matches!(insert, Ok(true)) {
+            // Observation, contender drain and uncertain installation retries
+            // must make progress independently of fresh writer admission.
+            work_budget.release_fresh_turn();
+        }
         let outcome = self.classify_snapshot_sensitive_install(
             publisher,
             pg_id,
@@ -4979,6 +4985,7 @@ impl StorageCluster {
                 )
             }
         };
+        work_budget.release_fresh_turn();
         match self.drain_pending_object_metadata_command_with_work_budget(
             publisher,
             pg_id,

@@ -2165,3 +2165,45 @@ mod trace;
 mod unix_clients;
 
 use trace::{current_cluster, trace_node_ids};
+
+#[test]
+fn fresh_command_admission_is_independent_and_releases_before_recovery_wait() {
+    let runtime = Arc::new(LocalClusterRuntimeState::new());
+    let pg = PgId::new(1);
+    let command = create_bucket_metadata_command(pg, 1, BucketName::try_from("bucket").unwrap());
+    let mut budget = crate::cluster::RequestWorkBudget::new(Duration::from_secs(5), None);
+    budget.admit_fresh_command(&runtime, pg);
+    assert!(budget.fresh_turn.is_some());
+    let queue = runtime.fresh_command_queues.lock().unwrap()[&pg].clone();
+    assert!(runtime.metadata_command_pg_lock(pg).try_lock().is_some());
+    assert!(runtime
+        .fresh_command_turn(PgId::new(2), budget.deadline())
+        .is_some());
+    assert!(runtime.fresh_command_turn(pg, Instant::now()).is_none());
+    assert!(runtime.fresh_command_turn(pg, budget.deadline()).is_none());
+    assert_eq!(queue.waiting_for_test(), 0);
+    assert!(queue.try_lock().is_none());
+
+    let MetadataCommandRecoveryAdmission::Leader(owner) =
+        runtime.join_metadata_command_recovery(pg, &command)
+    else {
+        panic!("recovery must bypass fresh admission");
+    };
+    let selected = Arc::new(Barrier::new(2));
+    runtime.test_install_metadata_command_recovery_owner_completion_hook(
+        pg,
+        &command,
+        Arc::clone(&selected),
+    );
+    let waiter =
+        thread::spawn(move || runtime.join_publication_recovery(pg, &command, &mut budget, true));
+    selected.wait();
+    let _next = queue
+        .try_lock()
+        .expect("a recovery waiter must relinquish its turn");
+    drop(owner);
+    assert!(matches!(
+        waiter.join().unwrap(),
+        MetadataCommandRecoveryAdmission::Waited { .. }
+    ));
+}

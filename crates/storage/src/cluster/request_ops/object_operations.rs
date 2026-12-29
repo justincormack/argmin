@@ -965,12 +965,23 @@ impl super::StorageCluster {
         bucket: &BucketName,
         command: &MetadataCommandEnvelope,
     ) -> Result<(), ObjectPgActionError> {
+        self.apply_new_object_metadata_command_for_bucket_with_turn(pg_id, bucket, command, None)
+    }
+
+    fn apply_new_object_metadata_command_for_bucket_with_turn(
+        &self,
+        pg_id: PgId,
+        bucket: &BucketName,
+        command: &MetadataCommandEnvelope,
+        turn: Option<super::local::FreshCommandTurn>,
+    ) -> Result<(), ObjectPgActionError> {
         let mut work_budget = super::RequestWorkBudget::new(
             std::time::Duration::from_millis(METADATA_COMMAND_APPLY_RETRY_BUDGET_MILLIS),
             None,
         )
         .for_operation("new_object_metadata_command_apply")
         .for_pg(pg_id);
+        work_budget.fresh_turn = turn;
         match self.apply_new_object_metadata_command_for_bucket_with_owned_recovery(
             pg_id,
             bucket,
@@ -1126,11 +1137,7 @@ impl super::StorageCluster {
             let admission = self
                 .local_map
                 .runtime_state()
-                .join_metadata_command_recovery_until(
-                    pg_id,
-                    &recovery_command,
-                    work_budget.deadline(),
-                );
+                .join_publication_recovery(pg_id, &recovery_command, work_budget, false);
             let recovery_guard = match admission {
                 MetadataCommandRecoveryAdmission::Leader(guard) => guard,
                 MetadataCommandRecoveryAdmission::Waited {
@@ -1548,6 +1555,9 @@ impl super::StorageCluster {
                         apply_progress,
                     ),
             };
+            if apply.is_err() {
+                work_budget.release_fresh_turn();
+            }
             match apply {
                 Ok(outcome) => {
                     if outcome == MetadataCommandApplyOutcome::Converged {
@@ -2636,10 +2646,13 @@ impl super::StorageCluster {
                 }));
             };
             let mut evaluated_attempt = snapshot_retry_phase.snapshot_evaluated();
-            if let Err(error) = require_valid_route() {
-                self.release_bucket_write_proof_for_object_metadata_command(
-                    &bucket_write_reservation,
-                )?;
+            work_budget.admit_fresh_command(&self.local_map.runtime_state(), pg_id);
+            if let Err(error) = work_budget
+                .check_deadline("delete current object admission budget exhausted")
+                .and_then(|()| require_valid_route())
+            {
+                work_budget.release_fresh_turn();
+                self.release_bucket_write_proof_for_object_metadata_command(&bucket_write_reservation)?;
                 return Err(ObjectPgActionError::Store(error));
             }
             let command = storage_client.build_delete_current_object_command(
@@ -2649,6 +2662,9 @@ impl super::StorageCluster {
                     bucket_write_reservation: &bucket_write_reservation,
                 },
             );
+            if !matches!(command, Ok(Some(_))) {
+                work_budget.release_fresh_turn();
+            }
             let command = match command {
                 Ok(Some(command)) => command,
                 Ok(None) => {
@@ -2699,6 +2715,7 @@ impl super::StorageCluster {
                 }
             };
             if let Err(error) = require_valid_route() {
+                work_budget.release_fresh_turn();
                 self.release_bucket_write_proof_for_object_metadata_command(
                     &bucket_write_reservation,
                 )?;
@@ -2738,12 +2755,14 @@ impl super::StorageCluster {
                 }
             }
             loop {
-                match self.apply_new_object_metadata_command_for_bucket_or_reinspect(
+                let outcome = self.apply_new_object_metadata_command_for_bucket_or_reinspect(
                     pg_id,
                     bucket,
                     &command,
                     &mut work_budget,
-                ) {
+                );
+                work_budget.release_fresh_turn();
+                match outcome {
                     Ok(
                         NewObjectMetadataCommandApplyOutcome::Applied
                         | NewObjectMetadataCommandApplyOutcome::PublishedPendingRecovery
@@ -4293,7 +4312,7 @@ impl super::StorageCluster {
         key: &ObjectKey,
         generation_id: GenerationId,
     ) {
-        let _ = self.enqueue_object_payload_reclaim_for_pg(bucket, key, generation_id);
+        let _ = self.enqueue_object_payload_reclaim_for_pg(bucket, key, generation_id, false);
     }
 
     fn enqueue_object_payload_reclaim_for_pg(
@@ -4301,6 +4320,7 @@ impl super::StorageCluster {
         bucket: &BucketName,
         key: &ObjectKey,
         generation_id: GenerationId,
+        discovered: bool,
     ) -> Option<ReclaimQueueInsert> {
         if self.operation_epoch() != self.cluster_epoch() {
             return None;
@@ -4309,7 +4329,7 @@ impl super::StorageCluster {
         let outcome = self
             .local_map
             .runtime_state()
-            .enqueue_object_payload_reclaim(bucket, key, generation_id, pg_id.get());
+            .enqueue_object_payload_reclaim_for_pg(bucket, key, generation_id, pg_id.get(), discovered);
         let _ = observability::emit_object_payload_reclaim_event(
             super::TRACE_TARGET,
             observability::ObjectPayloadReclaimEventSummary {
@@ -4329,13 +4349,13 @@ impl super::StorageCluster {
         bucket: &BucketName,
         key: &ObjectKey,
         generation_id: GenerationId,
-    ) {
+    ) -> Option<PgId> {
         if self.operation_epoch() != self.cluster_epoch() {
-            return;
+            return None;
         }
         self.local_map
             .runtime_state()
-            .finish_object_payload_reclaim_work(bucket, key, generation_id);
+            .finish_object_payload_reclaim_work(bucket, key, generation_id)
     }
 
     pub(crate) fn enqueue_bucket_delete_finalize(&self, root: BucketDeleteFinalizeRoot) {
@@ -4625,7 +4645,15 @@ impl super::StorageCluster {
             return Ok(super::ObjectPayloadReclaimAttempt::Deferred);
         }
 
-        if let Some(command) = self.pending_metadata_command_for_bucket(pg_id, bucket)? {
+        // A continuous stream of fresh writers can otherwise force reclaim
+        // into repeated PG cooldowns. Queue only the probe, never payload IO.
+        let probe = runtime_state.fresh_command_turn(
+            pg_id,
+            std::time::Instant::now() + super::BUCKET_WRITE_DRAIN_RETRY_BUDGET,
+        );
+        let pending = self.pending_metadata_command_for_bucket(pg_id, bucket)?;
+        drop(probe);
+        if let Some(command) = pending {
             let matching_reclaim_delete = matches!(
                 command.payload(),
                 MetadataCommandPayload::DeleteObjectPayloadReclaim(delete)
@@ -4818,7 +4846,12 @@ impl super::StorageCluster {
                 return Err(error);
             }
             loop {
+                let mut budget = super::RequestWorkBudget::new(super::BUCKET_WRITE_DRAIN_RETRY_BUDGET, None)
+                    .for_operation("snapshot_sensitive_metadata_command_install")
+                    .for_pg(pg_id);
+                budget.admit_fresh_command(&runtime_state, pg_id);
                 if let Some(command) = self.pending_metadata_command_for_bucket(pg_id, bucket)? {
+                    budget.release_fresh_turn();
                     let matching_reclaim_delete = matches!(
                         command.payload(),
                         MetadataCommandPayload::DeleteObjectPayloadReclaim(delete)
@@ -4863,17 +4896,19 @@ impl super::StorageCluster {
                     Err(ObjectPgActionError::Store(StoreError::MetadataCommandLogConflict {
                         ..
                     })) => {
+                        budget.release_fresh_turn();
                         self.drain_one_pending_object_metadata_command(publisher, pg_id, bucket)?;
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
-                match self.install_snapshot_sensitive_metadata_command_or_drain(
+                match self.install_snapshot_sensitive_metadata_command_or_drain_with_work_budget(
                     publisher,
                     pg_id,
                     bucket,
                     &command,
                     Some(reclaim_effect_fence),
+                    &mut budget,
                     &mut evaluated_attempt,
                 )? {
                     super::SnapshotSensitiveInstallOutcome::Installed => {}
@@ -4883,7 +4918,7 @@ impl super::StorageCluster {
                     super::SnapshotSensitiveInstallOutcome::ContenderDrained => continue,
                 }
                 command_owns_reclaim_claim = true;
-                self.apply_new_object_metadata_command_for_bucket(pg_id, bucket, &command)?;
+                self.apply_new_object_metadata_command_for_bucket_with_turn(pg_id, bucket, &command, budget.fresh_turn.take())?;
                 return Ok(super::ObjectPayloadReclaimAttempt::Completed);
             }
         })();
@@ -4972,6 +5007,18 @@ impl super::StorageCluster {
             }
         }
         scan
+    }
+
+    /// One bounded lookup after draining a backlogged PG. The full scanner
+    /// remains responsible for leases, duplicate hints and failed lookups.
+    pub(crate) fn refill_object_payload_reclaim_pg(
+        &self,
+        pg_id: PgId,
+        excluded: &HashSet<(BucketName, ObjectKey, GenerationId)>,
+    ) {
+        if self.operation_epoch() == self.cluster_epoch() && self.require_route_map_valid_now().is_ok() {
+            self.enqueue_durable_object_payload_reclaim_root_for_pg_excluding(pg_id, excluded);
+        }
     }
 
     fn enqueue_durable_object_payload_reclaim_root_for_pg_excluding(
@@ -5097,6 +5144,7 @@ impl super::StorageCluster {
             &root.bucket,
             &root.key,
             root.generation_id,
+            true,
         ) {
             Some(ReclaimQueueInsert::Queued) => {
                 emit_scan("queued");

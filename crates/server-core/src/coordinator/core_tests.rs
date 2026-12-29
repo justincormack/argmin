@@ -12919,15 +12919,26 @@ fn frontend_coordinators_share_one_reclaim_sweeper_per_storage_handle() {
 
 #[test]
 fn reclaim_worker_rediscovers_capacity_deferred_root_while_idle() {
-    check_capacity_deferred_reclaim(false);
+    check_capacity_deferred_reclaim(DeferredRoot::LeasedAtStartup);
 }
 
 #[test]
 fn reclaim_worker_rediscovers_capacity_deferred_root_after_clean_scan() {
-    check_capacity_deferred_reclaim(true);
+    check_capacity_deferred_reclaim(DeferredRoot::AfterCleanScan);
 }
 
-fn check_capacity_deferred_reclaim(after_clean_scan: bool) {
+#[test]
+fn reclaim_worker_refills_capacity_before_first_idle_poll() {
+    check_capacity_deferred_reclaim(DeferredRoot::ReadyAtStartup);
+}
+
+enum DeferredRoot {
+    LeasedAtStartup,
+    ReadyAtStartup,
+    AfterCleanScan,
+}
+
+fn check_capacity_deferred_reclaim(scenario: DeferredRoot) {
     const TOKEN: DeterministicFaultToken =
         DeterministicFaultToken::new("reclaim-worker-idle-return");
 
@@ -13007,47 +13018,63 @@ fn check_capacity_deferred_reclaim(after_clean_scan: bool) {
 
         reclaim_roots
     };
-    let startup_roots = (!after_clean_scan).then(queue_deletes);
+    let after_clean_scan = matches!(scenario, DeferredRoot::AfterCleanScan);
+    let prepare = || {
+        let roots = queue_deletes();
+        // A raw lease blocks refill. Dropping it at the next idle poll
+        // releases the root without sending the worker another queue hint.
+        let lease = (!matches!(scenario, DeferredRoot::ReadyAtStartup)).then(|| {
+            storage::test_support::acquire_object_payload_reclaim_lease(&storage_cluster, &roots[2])
+                .unwrap()
+        });
+        (roots, lease)
+    };
+    let startup = (!after_clean_scan).then(prepare);
+    let clean = DeterministicFaultGate::new(TOKEN);
+    let clean_for_hook = Arc::clone(&clean);
+    let first_idle = AtomicBool::new(after_clean_scan);
     let gate = DeterministicFaultGate::new(TOKEN);
     let gate_for_hook = Arc::clone(&gate);
     let _hook_guard = install_reclamation_test_hooks(ReclamationTestHooks {
         target_reclaim_worker_registry_key: Some(storage_cluster.process_local_registry_key()),
         reclaim_worker_durable_scan_delay_override: Some(Duration::from_secs(3_600)),
         after_reclaim_worker_idle_return: Some(Arc::new(move || {
-            gate_for_hook.wait_at(TOKEN);
+            if first_idle.swap(false, Ordering::SeqCst) {
+                clean_for_hook.wait_at(TOKEN);
+            } else {
+                gate_for_hook.wait_at(TOKEN);
+            }
         })),
         ..ReclamationTestHooks::default()
     });
     let _worker =
         setup_coordinator_with_only_reclaim_worker(storage_handle, Arc::clone(&storage_cluster));
     let _gate_release_guard = gate.release_on_drop();
+    let _clean_release_guard = clean.release_on_drop();
+    let (reclaim_roots, lease) = startup.unwrap_or_else(|| {
+        // A clean startup pass schedules the next safety scan an hour away.
+        // Only capacity recovery can accelerate discovery after refill skips
+        // the leased root.
+        clean.wait_until_arrived(Duration::from_secs(10));
+        let prepared = prepare();
+        clean.release();
+        prepared
+    });
     gate.wait_until_arrived(Duration::from_secs(10));
-    let reclaim_roots = if let Some(reclaim_roots) = startup_roots {
-        let root_presence = reclaim_roots
-            .iter()
-            .map(|subject| {
-                storage::test_support::object_payload_has_reclaim_root(&storage_cluster, subject)
-            })
-            .collect::<Vec<_>>();
-        gate.release();
-        let root_presence = root_presence
-            .into_iter()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            root_presence,
-            [false, false, true],
-            "the deferred root must survive the first empty queue poll"
-        );
-
-        reclaim_roots
-    } else {
-        // The startup scan saw an empty PG. Hold the only worker idle
-        // until the third deletion has exceeded the PG admission cap.
-        let roots = queue_deletes();
-        gate.release();
-        roots
-    };
+    let root_presence = reclaim_roots
+        .iter()
+        .map(|subject| {
+            storage::test_support::object_payload_has_reclaim_root(&storage_cluster, subject)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        root_presence,
+        [false, false, lease.is_some()],
+        "only a leased root should survive the first idle poll after deletion"
+    );
+    drop(lease);
+    gate.release();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let remaining = reclaim_roots

@@ -403,6 +403,28 @@ fn take_scheduled_reclaim_work(
     )
 }
 
+fn finish_object_reclaim_work(
+    queue_owner: &StorageCluster,
+    active_roots: &Mutex<ActiveReclaimRoots>,
+    root: &ObjectPayloadReclaimRoot,
+    refill: impl FnOnce(crate::PgId, &HashSet<ObjectPayloadReclaimRoot>),
+) {
+    // Once queue capacity is released a delayed hint can be dequeued again.
+    // Its worker must see the old ownership gone when it tries to acquire it.
+    let lookup = {
+        let mut active = active_roots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let pg = queue_owner.finish_object_payload_reclaim_work(&root.0, &root.1, root.2);
+        let lookup = pg.map(|pg| (pg, active.objects.keys().cloned().collect()));
+        active.objects.remove(root);
+        lookup
+    };
+    if let Some((pg, excluded)) = lookup {
+        refill(pg, &excluded);
+    }
+}
+
 fn acknowledge_duplicate_reclaim_hint(
     queue_owner: &StorageCluster,
     work: &ReclaimWorkItem,
@@ -1084,16 +1106,25 @@ fn run_reclaim_worker(
                         drop(schedule);
                         notify_reclaim_work_deferred(&queue_owner);
                     } else {
-                        queue_owner.finish_object_payload_reclaim_work(&root.0, &root.1, root.2);
                         schedule
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .object_retries
                             .clear_observed(pg_id, observed_retry_after);
-                        active_roots
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .release(&owned_work);
+                        finish_object_reclaim_work(
+                            &queue_owner,
+                            &active_roots,
+                            &root,
+                            |pg, excluded| {
+                                if result.is_ok()
+                                    && pg.get() == pg_id
+                                    && execution_node.process_local_registry_key()
+                                        == queue_owner.process_local_registry_key()
+                                {
+                                    execution_node.refill_object_payload_reclaim_pg(pg, excluded);
+                                }
+                            },
+                        );
                     }
                 }
             }
@@ -1364,6 +1395,67 @@ mod tests {
 
     fn test_bucket_name(name: &str) -> BucketName {
         BucketName::try_from(name.to_string()).expect("test bucket name must be valid")
+    }
+
+    #[test]
+    fn delayed_duplicate_during_refill_can_be_owned_and_finished_by_another_worker() {
+        let tmp = test_util::tempdir();
+        let storage = StorageCluster::open_static_local_nodes(
+            tmp.path(),
+            &[crate::NodeId::new(0)],
+            &[0],
+            crate::EcShape { k: 1, m: 0 },
+        )
+        .unwrap();
+        let active = Mutex::new(ActiveReclaimRoots::default());
+        let bucket = test_bucket_name("delayed-duplicate");
+        let key = ObjectKey::try_from("key".to_string()).unwrap();
+        let enqueue = |i| {
+            storage.enqueue_object_payload_reclaim(&bucket, &key, GenerationId::new(i).unwrap())
+        };
+        let take = || {
+            let work = storage.try_take_reclaim_work().expect("queued payload");
+            active
+                .try_lock()
+                .expect("refill must run unlocked")
+                .try_acquire(&storage, &work)
+                .expect("a new admission must have no previous owner");
+            let ReclaimWorkItem::ObjectPayload(root) = work else {
+                panic!("expected payload")
+            };
+            root
+        };
+
+        // A third hint exceeds the PG cap and requests refill on the last completion.
+        for i in 1..=3 {
+            enqueue(i);
+        }
+        let first = take();
+        let last = take();
+        finish_object_reclaim_work(&storage, &active, &first, |_, _| panic!("PG still busy"));
+        let mut refilled = false;
+        finish_object_reclaim_work(&storage, &active, &last, |pg, excluded| {
+            refilled = true;
+            assert_eq!(pg.get(), 0);
+            assert_eq!(excluded, &HashSet::from([last.clone()]));
+            // Pause worker A inside its lookup until worker B finishes the
+            // delayed hint for exactly the root A just released.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    storage.enqueue_object_payload_reclaim(&last.0, &last.1, last.2);
+                    let duplicate = take();
+                    assert_eq!(duplicate, last);
+                    finish_object_reclaim_work(&storage, &active, &duplicate, |_, _| {
+                        panic!("no backlog")
+                    });
+                });
+            });
+        });
+        assert!(refilled);
+        assert_eq!(storage.test_object_payload_reclaim_outstanding_depth(), 0);
+        enqueue(4);
+        enqueue(5);
+        assert_eq!(storage.test_object_payload_reclaim_outstanding_depth(), 2);
     }
 
     #[test]
