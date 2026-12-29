@@ -119,7 +119,7 @@ pub fn write_storage_rpc_admission_metrics(body: &mut String) {
 }
 
 impl Pool {
-    fn write_metrics(&self, body: &mut String, node: u32, id: u64) {
+    pub(crate) fn write_metrics(&self, body: &mut String, node: u32, id: u64) {
         // Snapshot occupancy, feedback limits and counters under one lock.
         let s = *self.active.lock().unwrap_or_else(|e| e.into_inner());
         let labels = format!("node_id=\"{node}\",pool_id=\"{id}\"");
@@ -140,6 +140,7 @@ impl Pool {
         ] {
             let _ = writeln!(body, "storage_rpc_pool_{name}{{{labels}}} {value}");
         }
+        s.metadata.write(body, &labels);
         let rpc = CLASSES.into_iter().map(|class| {
             let (active, limit) = match class {
                 Class::Control => (

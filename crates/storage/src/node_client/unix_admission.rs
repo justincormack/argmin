@@ -11,8 +11,11 @@ use placement::NodeId;
 use super::ObjectPayloadLeaseKind as LeaseKind;
 use crate::storage_rpc::StorageRpcMessageKind;
 
+#[path = "unix_metadata_metrics.rs"]
+mod metadata_metrics;
 #[path = "unix_admission_metrics.rs"]
 mod metrics;
+pub(crate) use metadata_metrics::MetadataSessionTimer;
 pub(crate) use metrics::register;
 pub use metrics::write_storage_rpc_admission_metrics;
 use metrics::{Constraint, Timing, CLASSES};
@@ -108,6 +111,7 @@ struct LeaseState {
 #[derive(Default, Clone, Copy)]
 struct UnixStorageNodeRpcAdmissionActive {
     timing: [Timing; CLASSES.len()],
+    metadata: metadata_metrics::MetadataTiming,
     total_sessions: usize,
     leases: [LeaseState; 2],
     completion: usize,

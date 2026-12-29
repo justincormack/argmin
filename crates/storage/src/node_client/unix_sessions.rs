@@ -20,6 +20,8 @@ pub(crate) struct UnixStorageNodeMetadataCommandSession {
     node_id: NodeId,
     cluster_epoch: ClusterEpoch,
     rpc_auth: Option<Arc<StorageRpcClientAuthConfig>>,
+    // Close timing after stream shutdown and before returning the permit.
+    _timing: Option<unix_admission::MetadataSessionTimer>,
     _rpc_permit: UnixStorageNodeRpcAdmissionPermit,
     inner: Mutex<UnixStorageNodeMetadataCommandSessionInner>,
 }
@@ -260,19 +262,21 @@ impl UnixStorageNodeClient {
         pg_id: PgId,
         deadline: Instant,
     ) -> Result<UnixStorageNodeMetadataCommandSession, StoreError> {
-        let rpc_permit = self.acquire_rpc_admission_with_class_until(
+        let mut timing = unix_admission::MetadataSessionTimer::start(&self.rpc_admission);
+        let rpc_permit = timing.observe(self.acquire_rpc_admission_with_class_until(
             StorageRpcMessageKind::MetadataCommandPgLockAcquire,
             storage_rpc_admission_class(StorageRpcMessageKind::MetadataCommandPgLockAcquire),
             deadline,
-        )?;
-        let stream = self.connect_session_stream_until(
+        ))?;
+        let stream = timing.observe(self.connect_session_stream_until(
             "connect storage-node metadata command RPC endpoint",
             deadline,
-        )?;
-        let session = UnixStorageNodeMetadataCommandSession {
+        ))?;
+        let mut session = UnixStorageNodeMetadataCommandSession {
             node_id: self.node_id,
             cluster_epoch: self.cluster_epoch,
             rpc_auth: self.rpc_auth.clone(),
+            _timing: None,
             _rpc_permit: rpc_permit,
             inner: Mutex::new(UnixStorageNodeMetadataCommandSessionInner {
                 stream,
@@ -283,11 +287,12 @@ impl UnixStorageNodeClient {
             }),
         };
         let payload = session.encode_metadata_command_state_request(pg_id);
-        session.rpc_request_until(
+        timing.observe(session.rpc_request_until(
             StorageRpcMessageKind::MetadataCommandPgLockAcquire,
             payload,
             deadline,
-        )?;
+        ))?;
+        session._timing = Some(timing);
         Ok(session)
     }
 }
@@ -3114,6 +3119,7 @@ mod tests {
             node_id: NodeId::new(7),
             cluster_epoch: route_epoch,
             rpc_auth: None,
+            _timing: None,
             _rpc_permit: test_rpc_admission_permit(),
             inner: Mutex::new(UnixStorageNodeMetadataCommandSessionInner {
                 stream: accepted_unix_stream(client_stream, Instant::now() + io_timeout).unwrap(),
@@ -3199,6 +3205,7 @@ mod tests {
             node_id: NodeId::new(9),
             cluster_epoch: ClusterEpoch::new(1).unwrap(),
             rpc_auth: None,
+            _timing: None,
             _rpc_permit: test_rpc_admission_permit(),
             inner: Mutex::new(UnixStorageNodeMetadataCommandSessionInner {
                 stream: accepted_unix_stream(metadata_stream, Instant::now() + io_timeout).unwrap(),

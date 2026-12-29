@@ -444,6 +444,46 @@ Different pools can be sampled at slightly different times within the scrape.
   to inspect transitions. A peak of zero sampled waiters can coexist with
   successful waits between samples.
 
+### Metadata command sessions
+
+Read `storage_rpc.pools[].metadata_session` or the `metadata_session`
+rows of `summary.txt` for explicit client PG critical sections. These
+sessions use completion permits. Adding them to the RPC class totals would
+double count their work.
+
+| Stage | Client interval |
+| --- | --- |
+| `permit` | Start opening the session through completion permit acquisition |
+| `connect` | Set up the session stream |
+| `pg_lock` | Construct the session, encode the request and await the PG lock reply |
+| `held` | Successful reply through client shutdown of the stream on drop |
+
+Each stage reports entries, successful completions, their cumulative
+`elapsed_us`, peak sampled activity, failures by outcome and cumulative
+`failed_us`. Divide successful time by completions in that stage. A session
+already running at the first sample can finish inside the window. Its
+entire elapsed time then counts. The verifier reconciles entries against
+completions, failures and active work at each sample. Between consecutive
+samples, successful time can increase only with a completion and failed
+time only with a failure in that stage. A successful stage enters the next
+under the same lock. From connection setup through shutdown
+each session occupies a completion permit distinct from pending envelopes.
+Older captures missing the stage series are incomplete for this analysis.
+
+`capacity` includes exhaustion of the permit deadline or a resource rejection
+in the PG reply. `node_deadline` requires a decoded deadline reply.
+`transport_timeout` covers local expiry before PG lock dispatch as well
+as transport timeouts while waiting for a response. Remaining errors
+appear under `other_error`.
+A successful session opening says nothing about later mutations.
+
+The lock round trip includes transport and dispatch. A storage-side
+`metadata_command_session_wait` trace event measures a successful acquisition
+that encountered contention. It also covers individual commands taking the
+PG lock outside a session. Never subtract this aggregate from client time.
+The held interval ends locally and cannot establish when the node released
+its guard.
+
 Run `python3 -B -m unittest discover -s scripts -p '_workload*test.py'` to
 check the offline analysis.
 

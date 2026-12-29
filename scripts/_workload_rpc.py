@@ -8,6 +8,9 @@ REGISTRATIONS = "storage_rpc_pool_registration_total"
 POOL_COUNT = "storage_rpc_pool_count"
 METRIC = re.compile(r'storage_rpc_pool_([a-z_]+)\{node_id="(\d+)",pool_id="(\d+)"(?:,class="([a-z_]+)")?\}')
 CLASSES = ("control", "completion", "progress", "start_write", "read", "list", "broad_lease", "shard_lease")
+STAGES = ("permit", "connect", "pg_lock", "held")
+FAILURES = ("capacity", "node_deadline", "transport_timeout", "other_error")
+STAGE_COUNTERS = ("entered", "completed", "elapsed_us", "failed_us", *FAILURES)
 LIMITS = ("limit", "shared_limit", "lease_limit", "broad_lease_limit", "pending_envelope_limit", "start_write_floor")
 OCCUPANCY = ("active", "shared_active", "lease_active", "pending_envelope_active")
 TIMEOUTS = ("timeout_pool_limit", "timeout_shared_limit", "timeout_class_limit",
@@ -27,6 +30,46 @@ def pools(metrics):
             entry = result.setdefault((node, pool), {})
             entry.setdefault(name, {})[field] = value
     return result
+
+
+def metadata_sessions(samples):
+    """Stages form a pipeline within a pool snapshot. Sessions can cross samples."""
+    stages = {}
+    for stage in STAGES:
+        rows = [s["metadata_" + stage] for s in samples]
+        # Time accrues only when a stage ends. Compare adjacent samples so
+        # a later outcome cannot account for an earlier timing increase.
+        previous_completed = previous_failed = 0
+        previous_elapsed_us = previous_failed_us = 0
+        for row in rows:
+            failed = sum(row[k + "_total"] for k in FAILURES)
+            if (row["active"] < 0 or any(row[k + "_total"] < 0 for k in STAGE_COUNTERS)
+                    or row["entered_total"] != row["active"] + row["completed_total"] + failed
+                    or (failed <= previous_failed and row["failed_us_total"] > previous_failed_us)
+                    or (row["completed_total"] <= previous_completed and row["elapsed_us_total"] > previous_elapsed_us)
+                    or (stage == "held" and failed)
+                    or (stage == "connect" and row["capacity_total"])
+                    or (stage != "pg_lock" and row["node_deadline_total"])
+                    or (stage == "permit" and row["transport_timeout_total"])):
+                return {"issue": "inconsistent_metadata_session"}
+            previous_completed, previous_failed = row["completed_total"], failed
+            previous_elapsed_us, previous_failed_us = row["elapsed_us_total"], row["failed_us_total"]
+        counts = {k: rows[-1][k + "_total"] - rows[0][k + "_total"] for k in STAGE_COUNTERS}
+        stages[stage] = dict(counts, peak_active=max(r["active"] for r in rows))
+    for s in samples:
+        permit, connect, lock, held = (s["metadata_" + stage] for stage in STAGES)
+        # The permit can already be granted while the client is returning
+        # from admission, and is released after the session timer stops.
+        completion = s["completion"]
+        available = completion["active"] - s[None]["pending_envelope_active"]
+        if (permit["completed_total"] != connect["entered_total"]
+                or connect["completed_total"] != lock["entered_total"]
+                or lock["completed_total"] != held["entered_total"]
+                or permit["completed_total"] > completion["admitted_total"]
+                or permit["capacity_total"] > sum(completion[k + "_total"] for k in TIMEOUTS)
+                or connect["active"] + lock["active"] + held["active"] > available):
+            return {"issue": "inconsistent_metadata_session"}
+    return stages
 
 
 def summarize_pool(samples):
@@ -76,6 +119,10 @@ def summarize_pool(samples):
         result["classes"][name] = dict(counts, min_limit=min(limits), max_limit=max(limits),
                                        budget_us=budget, peak_active=max(r["active"] for r in rows),
                                        peak_waiting=max(r["waiting"] for r in rows))
+    stages = metadata_sessions(samples)
+    if "issue" in stages:
+        return stages
+    result["metadata_session"] = stages
     return result
 
 
@@ -123,4 +170,9 @@ def summary_lines(result):
         for name, row in pool["classes"].items():
             values = " ".join(str(row[field]) for field in fields)
             lines.append(f"storage_rpc {pool['node_id']} {pool['pool_id']} {name} {values}")
+    lines.append("metadata_session node pool stage peak_active " + " ".join(STAGE_COUNTERS))
+    for pool in result["pools"]:
+        for stage, row in pool["metadata_session"].items():
+            values = " ".join(str(row[field]) for field in ("peak_active", *STAGE_COUNTERS))
+            lines.append(f"metadata_session {pool['node_id']} {pool['pool_id']} {stage} {values}")
     return lines

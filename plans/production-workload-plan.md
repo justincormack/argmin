@@ -791,9 +791,52 @@ broad waiter blocked by existing shard leases. The runs measure client
 session admission only. A granted permit does not prove a successful
 storage-node lease acquisition.
 
+#### Metadata command session replay
+
+The [session timeline](../guides/s3-workload.md#metadata-command-sessions)
+now breaks down the client cost of opening and holding an explicit PG
+critical section. Use `c0ed7c0e` for the earlier lease replay without these
+series.
+
+On 2026-12-29 each configuration ran twice with the same paired schedules,
+64 objects of 8192 bytes per prefix, a fresh local debug frontend, one
+storage process on a Unix socket and storage tracing enabled. HTTP
+concurrency stayed at eight and RPC wait settings stayed at their defaults.
+These are means in microseconds per successful stage completion. Each
+trial used 96 complete foreground samples. Raw differences and replay
+matched all six summaries.
+
+| PGs | RPC slots | Run | Sessions opened | Permit µs | Connect µs | PG lock µs | Held µs | Missed / 928 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 32 | 1 | 2052 | 1.30 | 23.52 | 233 | 4136 | 0 |
+| 16 | 32 | 2 | 2088 | 1.42 | 24.77 | 257 | 5298 | 16 |
+| 16 | 8 | 1 | 2018 | 87.06 | 26.23 | 245 | 4269 | 13 |
+| 16 | 8 | 2 | 2042 | 40.62 | 23.55 | 239 | 4058 | 1 |
+| 1 | 32 | 1 | 760 | 2.06 | 30.18 | 1062 | 2900 | 626 |
+| 1 | 32 | 2 | 738 | 1.99 | 31.00 | 1192 | 2934 | 634 |
+
+With 16 PGs, reducing RPC capacity raised mean permit acquisition time in
+both runs. The PG lock round trip stayed near a quarter millisecond. With
+one PG and 32 slots, permit acquisition stayed near two microseconds while
+the mean lock round trip exceeded one millisecond. More than two thirds of
+arrivals missed dispatch. Every dispatched workflow succeeded. No session
+opening failures or SlowDown responses occurred. The five runs with misses
+exited nonzero. A successful response rate alone would hide these misses.
+
+Storage traces ended before the last scrape, even with a post-run LIST in
+the second series. Full-window trace counts are unavailable. Using
+`_workload_remote.trace_counts` from the first complete sample to the
+81st (exclusive, about ten seconds) gave 5075 and 5155 successful PG lock
+waits with one PG, totalling 15.61 and 16.49 seconds across concurrent
+callers. With 16 PGs the four runs recorded 646–1239 waits totalling
+1.07–2.93 seconds each. Storage counts include [individual commands](../crates/storage/src/storage_node_server.rs)
+acquiring a guard as well as explicit sessions. These totals cannot assign
+a fraction of client latency to the PG queue. Trace span alone cannot rule
+out dropped events. Treat this as diagnostic evidence only.
+
 Remaining work includes per-generation eligibility and retry attribution,
 replica deduplication, delays between permit checks, RPC caller attribution,
-metadata session waits, IO, other worker debt and the publication
+server PG queue timing by operation, IO, other worker debt and the publication
 checks below. Creation time alone cannot establish eligibility. Keep the capacity
 gate closed.
 

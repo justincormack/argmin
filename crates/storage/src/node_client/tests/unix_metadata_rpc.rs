@@ -244,6 +244,78 @@ fn storage_rpc_stream_closed_maps_to_transport_closed() {
     ));
 }
 
+fn assert_session_metrics(client: &UnixStorageNodeClient, expected: &[(&str, &str, u64)]) {
+    let mut body = String::new();
+    client.rpc_admission.write_metrics(&mut body, 7, 1);
+    for (stage, field, value) in expected {
+        let line = format!(
+            r#"storage_rpc_pool_{field}{{node_id="7",pool_id="1",class="metadata_{stage}"}} {value}"#
+        );
+        assert!(
+            body.lines().any(|row| row == line),
+            "{line} missing in {body}"
+        );
+    }
+}
+
+#[test]
+fn metadata_session_local_expiry_is_distinct_from_a_node_deadline() {
+    let client =
+        test_unix_storage_node_client_with_rpc_admission_timeout(1, Duration::from_secs(10));
+    let record_lock_failure = |error| {
+        let mut timer = unix_admission::MetadataSessionTimer::start(&client.rpc_admission);
+        timer.observe(Ok(())).unwrap(); // Permit granted.
+        timer.observe(Ok(())).unwrap(); // Connected.
+        timer.observe::<()>(Err(error)).unwrap_err();
+    };
+    record_lock_failure(storage_rpc_deadline_expired(
+        "start metadata command session RPC",
+    ));
+    assert_session_metrics(
+        &client,
+        &[
+            ("pg_lock", "transport_timeout_total", 1),
+            ("pg_lock", "node_deadline_total", 0),
+            ("pg_lock", "other_error_total", 0),
+        ],
+    );
+    record_lock_failure(client.rpc_response_error(
+        StorageRpcMessageKind::MetadataCommandPgLockAcquire,
+        StorageRpcErrorResponse {
+            code: StorageRpcErrorCode::TransportTimeout,
+            message: "metadata command lock deadline expired".to_string(),
+        },
+    ));
+    assert_session_metrics(
+        &client,
+        &[
+            ("pg_lock", "transport_timeout_total", 1),
+            ("pg_lock", "node_deadline_total", 1),
+            ("pg_lock", "other_error_total", 0),
+            ("held", "entered_total", 0),
+        ],
+    );
+}
+
+#[test]
+fn metadata_session_connect_failure_returns_permit_without_lock_request() {
+    let client =
+        test_unix_storage_node_client_with_rpc_admission_timeout(1, Duration::from_secs(10));
+    assert!(client
+        .open_metadata_command_critical_section(PgId::new(0))
+        .is_err());
+    assert_eq!(client.active_admitted_session_count_for_test(), 0);
+    assert_session_metrics(
+        &client,
+        &[
+            ("permit", "completed_total", 1),
+            ("connect", "active", 0),
+            ("connect", "other_error_total", 1),
+            ("pg_lock", "entered_total", 0),
+        ],
+    );
+}
+
 #[test]
 fn unix_storage_node_metadata_session_times_out_waiting_for_response() {
     let tmp = test_util::tempdir();
@@ -276,6 +348,15 @@ fn unix_storage_node_metadata_session_times_out_waiting_for_response() {
             ..
         }
     ));
+    assert_session_metrics(
+        &client,
+        &[
+            ("pg_lock", "transport_timeout_total", 1),
+            ("pg_lock", "node_deadline_total", 0),
+            ("pg_lock", "active", 0),
+            ("held", "entered_total", 0),
+        ],
+    );
     server_thread.join().unwrap();
 }
 
@@ -4359,6 +4440,14 @@ fn unix_storage_node_metadata_session_admission_exhausts_before_connect() {
         Err(err) => err,
     };
 
+    assert_session_metrics(
+        &client,
+        &[
+            ("permit", "capacity_total", 1),
+            ("permit", "active", 0),
+            ("connect", "entered_total", 0),
+        ],
+    );
     assert!(matches!(
         err,
         StoreError::StorageRpcResourceExhausted {
@@ -4407,7 +4496,21 @@ fn unix_storage_node_metadata_session_lock_contention_returns_typed_error() {
         } if detail.as_str().contains("metadata command lock wait")
     ));
     waiter_thread.join().unwrap();
+    assert_session_metrics(
+        &client,
+        &[
+            ("pg_lock", "entered_total", 2),
+            ("pg_lock", "node_deadline_total", 1),
+            ("pg_lock", "transport_timeout_total", 0),
+            ("pg_lock", "completed_total", 1),
+            ("held", "active", 1),
+        ],
+    );
     drop(owner);
+    assert_session_metrics(
+        &client,
+        &[("held", "active", 0), ("held", "completed_total", 1)],
+    );
     owner_thread.join().unwrap();
 }
 

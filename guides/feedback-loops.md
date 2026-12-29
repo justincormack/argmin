@@ -125,6 +125,12 @@ HTTP semaphore to the smaller of the configured HTTP and storage RPC
 limits. Reducing the RPC limit can therefore move queueing to HTTP admission.
 See [configuration](configuration.md) for the storage node RPC settings.
 
+[Metadata session measurements](s3-workload.md#metadata-command-sessions)
+separate completion permit acquisition, stream setup, PG lock round trip
+and client session lifetime. A longer lock round trip keeps the completion
+permit occupied and can lower the start-write cap even before the client
+can use its session.
+
 Other boundaries limit where work can accumulate.
 
 | Boundary | What happens under pressure |
