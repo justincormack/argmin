@@ -82,6 +82,12 @@ For `denied_backlog_pressure`, check the queue gauges and their reporters.
 If `admitted` rises without matching `finished` events, inspect active steps.
 A finished permit alone says nothing about how much durable work completed.
 
+The [local workload timeline](s3-workload.md#reading-admission-timing)
+pairs those counts with decision times, permit lifetimes, active counts and
+limits. HTTP method timings include short waits that never trigger the
+pressure loop. The method counters belong to the listener serving the scrape.
+The pressure loop still uses the existing process-wide counters.
+
 ## Storage request admission
 
 [Unix storage RPC admission](../crates/storage/src/node_client/unix_admission.rs)

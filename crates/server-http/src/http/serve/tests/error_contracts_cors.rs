@@ -1272,7 +1272,7 @@ async fn cancelled_streaming_put_with_snapshot_cors_has_no_late_lookup() {
         host_id: Arc::from(HOST),
         counter: AtomicUsize::new(0),
         request_semaphore: Arc::clone(&semaphore),
-        _request_admission_capacity_guard: observability::request_admission_capacity_guard(1),
+        admission_metrics: crate::http::admission::Metrics::new(1),
         segment_buffer_pool: SegmentBufferPool::new(1),
         config,
         endpoint_kind: EndpointKind::S3Only,

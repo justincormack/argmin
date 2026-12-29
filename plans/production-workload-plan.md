@@ -652,10 +652,48 @@ ordering check reproduced the result. The workload command exited nonzero
 because the generators missed 20 writer arrivals and one reader arrival.
 All dispatched workflows succeeded. The replay overlapped local validation.
 
+#### HTTP and maintenance admission
+
+The [local timeline](../guides/s3-workload.md#reading-admission-timing)
+now reports listener admission by HTTP method and maintenance decisions
+by class. The HTTP gate runs before S3 operation selection. Count waits
+through the decision and measure permit lifetime through the final owner.
+A worker can be denied repeatedly before it makes progress. Its permit
+decision time excludes delays between attempts.
+
+For the diagnostic, use the paired `foreground.json` and `overwrite.json`
+schedules on fresh standalone servers with 16 PGs, two 64-object prefixes
+and 8192-byte objects. Set `ARGMIN_MAX_INFLIGHT_REQUESTS` to 32 and then
+one, leaving the five-second request wait budget and worker limits unchanged.
+
+Local debug replays on 2026-12-29 measured the following results. Counts
+of missed workflows cover both schedules in full. HTTP wait means and
+maintenance denials cover complete adjacent samples inside the 12-second
+foreground window. Both clients contribute to the HTTP counters.
+
+| HTTP permits | Foreground missed / 320 | Writer missed / 608 | Mean GET wait | Mean PUT wait | Backfill scan denials | Routine checkpoint denials |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 3 | 12 | 5.17 µs | 6.03 µs | 0 | 0 |
+| 1 | 146 | 309 | 132.92 ms | 130.18 ms | 37 | 9 |
+
+Both collectors exited nonzero for busy generator slots. Every dispatched
+workflow succeeded. Neither run recorded HTTP admission timeouts or an
+increase in SlowDown responses. With one permit the server sampled up to
+10 GETs and eight PUTs waiting. Foreground pressure deferred backfill
+discovery and routine checkpoint recording. Reclaim reached eight active
+permits in both runs and recorded no admission denials.
+
+The bounded generators missed demand before the HTTP wait budget expired.
+These short runs demonstrate queueing and worker deferral. They do not
+establish sustainable rates, client convergence or durable drain. A separate
+HTTP test exhausts the semaphore and verifies the timeout counter alongside
+the actual 503 SlowDown response.
+
 Remaining work includes per-generation eligibility and retry attribution,
-replica deduplication, resource and admission waits, other worker classes
-and the publication checks below. Creation time alone cannot establish
-eligibility. Keep the capacity gate closed.
+replica deduplication, delays between permit checks, storage RPC and
+metadata session waits, IO, other worker debt and the publication checks
+below. Creation time alone cannot establish eligibility. Keep the capacity
+gate closed.
 
 #### Write publication evidence
 

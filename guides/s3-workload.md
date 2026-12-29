@@ -354,6 +354,38 @@ reviewing both trials, clean up each manifest with the original client.
   connection pool waits and oldest eligible reclaim age. See the
   [feedback guide](feedback-loops.md) for gauge scope and freshness.
 
+### Reading admission timing
+
+Use `timeline.json` → `admission` for the period between the first and
+last complete scrapes inside the foreground measurement window. Offsets
+are in microseconds relative to the foreground start. The timeline retains
+each sample with its uncertainty and the limit in effect. A gap, unreliable
+clock, missing series or changed limit makes the affected results
+inconclusive. Check `issue` before using any class. The text summary shows
+events with nonzero counts. Earlier servers lack these measurements.
+
+- `http` groups by GET, HEAD, PUT, DELETE, POST, OPTIONS and OTHER. All
+  methods share the listener's `limit` and `budget_us`. Admission happens
+  before operation selection. Both workload clients and their retries
+  contribute, while local debug requests bypass the semaphore.
+  `admitted_elapsed_us` includes successful waits below the 10 ms pressure
+  threshold. `timed_out`, `closed` and `cancelled` distinguish budget
+  exhaustion, a closed semaphore and cancellation while waiting.
+  Their elapsed times end at the decision or cancellation. Later S3 errors
+  and transport delivery time are outside that measurement.
+- `background` groups by [maintenance class](feedback-loops.md#maintenance-admission).
+  Each permit check succeeds or returns a denial reason immediately.
+  Decision times include the policy check. A worker can wait for a later
+  retry outside the check. `limit` sums the class limits of live admission
+  domains in this process. Each domain enforces its own limit independently.
+- Divide each `*_elapsed_us` total by its matching nonzero event count for
+  the mean in microseconds. For example, divide `finished_elapsed_us` by
+  `finished` for mean permit lifetime. HTTP retains the permit until the
+  last owner releases it, including response streaming. A finish can release
+  a permit acquired before the window. Counts can differ at the boundaries.
+  Sampled peaks can miss short bursts. The classes are sampled separately,
+  so their peaks need not coincide.
+
 Run `python3 -B scripts/_workload_test.py` to check the offline analysis.
 
 ## Verifying interference

@@ -19,6 +19,7 @@
 //! let _ = MappedFailure {};
 //! ```
 
+mod admission;
 /// HTTP frontend: parses requests, authenticates, dispatches to coordinator.
 pub mod chunked;
 pub mod conditional;
@@ -897,6 +898,7 @@ pub(crate) struct HttpRequestAdmission {
 }
 
 struct HttpRequestAdmissionInner {
+    _service: Option<admission::Service>,
     _inflight_requests_guard: observability::InflightRequestsGuard,
     _permit: OwnedSemaphorePermit,
 }
@@ -909,9 +911,15 @@ impl std::fmt::Debug for HttpRequestAdmission {
 }
 
 impl HttpRequestAdmission {
+    #[cfg(test)]
     pub(crate) fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self::with_service(permit, None)
+    }
+
+    fn with_service(permit: OwnedSemaphorePermit, service: Option<admission::Service>) -> Self {
         Self {
             _inner: Arc::new(HttpRequestAdmissionInner {
+                _service: service,
                 _inflight_requests_guard: observability::inflight_requests_guard(),
                 _permit: permit,
             }),

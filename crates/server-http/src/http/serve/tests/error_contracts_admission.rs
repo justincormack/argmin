@@ -19,6 +19,7 @@ async fn actual_admission_capacity_rejects_put_before_profile_selection_without_
             // No operation/body-mode profile exists until this owner admits work.
             let config = ServeConfig {
                 request_wait_timeout: Duration::from_millis(20),
+                local_debug_endpoint: true,
                 ..ServeConfig::default()
             };
             let (addr, _server) =
@@ -47,6 +48,13 @@ async fn actual_admission_capacity_rejects_put_before_profile_selection_without_
             assert_eq!(response.headers.remove("retry-after").as_deref(), Some("1"));
             let request_id = response.assert_xml_headers(&host, None);
             assert_eq!(response.body, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><Resource></Resource><RequestId>{request_id}</RequestId></Error>"));
+            let scrape = format!("GET /__argmin/debug/metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            let raw_metrics = send_raw_http_request_until_transport_end(&addr, &scrape, &[]);
+            let metrics = std::str::from_utf8(&raw_metrics).unwrap();
+            assert!(metrics.lines().any(|line| line == r#"http_admission_total{method="PUT",event="timed_out"} 1"#));
+            assert!(metrics.lines().any(|line| line == r#"http_admission_total{method="GET",event="admitted"} 0"#));
+            assert!(metrics.lines().any(|line| line == "http_admission_budget_us 20000"));
+            assert!(metrics.lines().any(|line| line == r#"http_admission_waiting{method="PUT"} 0"#));
             let event = rx
                 .try_recv()
                 .expect("actual admission owner selected pressure");

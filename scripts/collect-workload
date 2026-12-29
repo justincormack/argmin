@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 sys.dont_write_bytecode = True
 
 from _workload_debt import Probe, evaluate, quiet, safety_scan
-from _workload import audit_progress, join, parse_metrics, phase_summary
+from _workload import admission_lines, audit_progress, join, parse_metrics, phase_summary
 
 
 def process(pid):
@@ -273,6 +273,7 @@ def run():
                                   for name, r in reports.items()}
     (args.output / "timeline.json").write_text(json.dumps(result) + "\n")
     summary = phase_summary(report, result)
+    summary.extend(admission_lines(result["admission"]))
     for field in ("peak_outstanding", "final_outstanding", "observed_completion_delta",
                   "observed_reclaim_error_delta", "observed_pg_capacity_deferred_delta",
                   "issues", "client_exits"):

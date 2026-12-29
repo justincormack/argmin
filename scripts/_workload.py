@@ -6,7 +6,18 @@ from collections import Counter
 import re
 
 DEPTH = "object_payload_reclaim_outstanding_depth"
-GAUGES = {
+HTTP_METHODS = ("get", "head", "put", "delete", "post", "options", "other")
+HTTP_EVENTS = ("admitted", "finished", "timed_out", "closed", "cancelled")
+WORK_CLASSES = ("known_damage_repair", "backfill_candidate_scan", "routine_backfill",
+                "reclaim_cleanup", "lifecycle_cleanup", "opportunistic_scan", "routine_metadata_checkpoint")
+WORK_EVENTS = ("admitted", "finished", "denied_limit", "denied_foreground_pressure",
+               "denied_known_damage_active", "denied_backlog_pressure")
+ADMISSION_GAUGES = {
+    "http_admission_limit", "http_admission_budget_us",
+    *(f"http_{m}_{g}" for m in HTTP_METHODS for g in ("waiting", "active")),
+    *(f"background_{c}_{g}" for c in WORK_CLASSES for g in ("active", "limit")),
+}
+GAUGES = ADMISSION_GAUGES | {
     "reclaim_worker_active", "reclaim_worker_completion_age_us",
     "reclaim_scan_in_pass", "reclaim_scan_next_pg",
     "reclaim_scan_progress_age_us", "reclaim_scan_due_in_us",
@@ -36,7 +47,11 @@ COUNTERS = SCAN_COUNTERS | {
 }
 EVENT = re.compile(r'object_payload_reclaim_event_by_pg_total\{pg_id="[0-9]+",event="([a-z_]+)"\}')
 SCAN_EVENT = re.compile(r'object_payload_reclaim_durable_scan_by_pg_total\{pg_id="[0-9]+",outcome="([a-z_]+)"\}')
-ADMISSION = re.compile(r'background_work_admission_by_class_total\{class="([a-z_]+)",event="([a-z_]+)"\}')
+ADMISSION = re.compile(
+    r'(http_admission|background_work_admission_by_class)(_elapsed_us)?_total'
+    r'\{(?:method|class)="([A-Za-z_]+)",event="([a-z_]+)"\}')
+HTTP_GAUGE = re.compile(r'http_admission_(waiting|active)\{method="([A-Z]+)"\}')
+WORK_GAUGE = re.compile(r'background_work_(active|limit)\{class="([a-z_]+)"\}')
 
 
 def parse_metrics(body):
@@ -56,7 +71,12 @@ def parse_metrics(body):
             key = "reclaim_discovery_" + match[1]
             metrics[key] = metrics.get(key, 0) + int(value)
         elif match := ADMISSION.fullmatch(name):
-            metrics["background_" + match[1] + "_" + match[2]] = int(value)
+            prefix = "http" if match[1] == "http_admission" else "background"
+            metrics[f"{prefix}_{match[3].lower()}_{match[4]}{match[2] or ''}"] = int(value)
+        elif match := HTTP_GAUGE.fullmatch(name):
+            metrics[f"http_{match[2].lower()}_{match[1]}"] = int(value)
+        elif match := WORK_GAUGE.fullmatch(name):
+            metrics[f"background_{match[2]}_{match[1]}"] = int(value)
     return metrics
 
 
@@ -148,6 +168,46 @@ def merge(bins):
             for op, hist in histograms.items()}
 
 
+def admission_summary(samples, elapsed_us):
+    """Use complete adjacent observations wholly inside the foreground window."""
+    window = [i for i, s in enumerate(samples) if 0 <= s["offset_us"] - s["uncertainty_us"]
+              and s["offset_us"] + s["uncertainty_us"] < elapsed_us]
+    if len(window) < 2 or window[-1] - window[0] + 1 != len(window):
+        return {"issue": "incomplete_admission_window"}
+    rows = samples[window[0]:window[-1] + 1]
+    if any(s["issues"] for s in rows):
+        return {"issue": "incomplete_admission_window"}
+    result = {"first_offset_us": rows[0]["offset_us"], "last_offset_us": rows[-1]["offset_us"]}
+    for group, classes, events in (("http", HTTP_METHODS, HTTP_EVENTS),
+                                   ("background", WORK_CLASSES, WORK_EVENTS)):
+        classes_result = {}
+        result[group] = classes_result
+        for name in classes:
+            prefix = f"{group}_{name}_"
+            gauges = ["active", "waiting"] if group == "http" else ["active"]
+            limits = (["http_admission_limit", "http_admission_budget_us"] if group == "http"
+                      else [prefix + "limit"])
+            counters = [event + suffix for event in events for suffix in ("", "_elapsed_us")]
+            required = set(limits) | {prefix + k for k in gauges + counters}
+            keys = {prefix + k for k in counters}
+            if (any(not required <= s["metrics"].keys() for s in rows)
+                    or any(not keys <= s["delta"].keys() for s in rows[1:])):
+                classes_result[name] = {"issue": "missing_admission_metrics"}
+                continue
+            if any(len({s["metrics"][k] for s in rows}) != 1 for k in limits):
+                classes_result[name] = {"issue": "admission_limit_changed"}
+                continue
+            summary = {"limit": rows[0]["metrics"][limits[0]]}
+            if group == "http":
+                summary["budget_us"] = rows[0]["metrics"]["http_admission_budget_us"]
+            for k in gauges:
+                summary["peak_" + k] = max(s["metrics"][prefix + k] for s in rows)
+            for k in counters:
+                summary[k] = sum(s["delta"][prefix + k] for s in rows[1:])
+            classes_result[name] = summary
+    return result
+
+
 def join(report, samples, interference=None):
     timeline = report["timeline"]
     interval = timeline["interval_ms"] * 1000
@@ -214,15 +274,44 @@ def join(report, samples, interference=None):
         other_drift = other["end_unix_us"] - other["start_unix_us"] - interference["elapsed_us"]
         if abs(other_drift) > 5000:
             problems["interference_clock_unreliable"] += 1
+    admission = ({"issue": "incomplete_admission_window"}
+                 if problems["clock_unreliable"] or problems["missing_interval"]
+                 else admission_summary(samples, report["elapsed_us"]))
+    # Old captures do not have this instrumentation. Once observed, require
+    # complete admission evidence, including the zero-valued event series.
+    if any(not ADMISSION_GAUGES.isdisjoint(s["metrics"]) for s in samples):
+        if "issue" in admission:
+            problems[admission["issue"]] += 1
+        else:
+            for group in ("http", "background"):
+                problems.update(row["issue"] for row in admission[group].values() if "issue" in row)
     return {
         "clock_drift_us": drift, "issues": dict(problems), "bins": rows,
         "samples": samples, "percentiles_us": merge(timeline["bins"]),
+        "admission": admission,
         "peak_outstanding": max(depths, default=None),
         "final_outstanding": final,
         "observed_completion_delta": observed_delta("reclaim_completed"),
         "observed_reclaim_error_delta": observed_delta("reclaim_error"),
         "observed_pg_capacity_deferred_delta": observed_delta("reclaim_pg_capacity_deferred"),
     }
+
+
+def admission_lines(admission):
+    if "issue" in admission:
+        return [f"admission {admission['issue']}"]
+    lines = ["admission class limit peak_active peak_waiting event count elapsed_us"]
+    for group, events in (("http", HTTP_EVENTS), ("background", WORK_EVENTS)):
+        for name, row in admission[group].items():
+            if "issue" in row:
+                lines.append(f"{group} {name} {row['issue']}")
+                continue
+            for event in events:
+                if row[event]:
+                    lines.append(f"{group} {name} {row['limit']} {row['peak_active']} "
+                                 f"{row.get('peak_waiting', 'NA')} {event} {row[event]} "
+                                 f"{row[event + '_elapsed_us']}")
+    return lines
 
 
 def phase_summary(report, result):

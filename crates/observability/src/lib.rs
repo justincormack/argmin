@@ -1376,7 +1376,7 @@ struct BackgroundWorkAdmissionDimensionCounter {
     class: &'static str,
     event: &'static str,
     count: u64,
-    elapsed_us_total: u64,
+    elapsed: Duration,
 }
 
 struct MetadataCommandCheckpointRecordErrorDimensionCounter {
@@ -1820,7 +1820,7 @@ pub fn record_shard_backfill_error(
 fn increment_background_work_admission_dimension(
     class: &'static str,
     event: &'static str,
-    elapsed_us: Option<u64>,
+    elapsed: Duration,
 ) {
     let mut counters = background_work_admission_dimensions()
         .lock()
@@ -1830,9 +1830,7 @@ fn increment_background_work_admission_dimension(
         .find(|counter| counter.class == class && counter.event == event)
     {
         counter.count = counter.count.saturating_add(1);
-        if let Some(elapsed_us) = elapsed_us {
-            counter.elapsed_us_total = counter.elapsed_us_total.saturating_add(elapsed_us);
-        }
+        counter.elapsed = counter.elapsed.saturating_add(elapsed);
         return;
     }
     if counters.len() < METADATA_COMMAND_DIMENSION_CAPACITY {
@@ -1840,7 +1838,7 @@ fn increment_background_work_admission_dimension(
             class,
             event,
             count: 1,
-            elapsed_us_total: elapsed_us.unwrap_or(0),
+            elapsed,
         });
     }
 }
@@ -1982,7 +1980,7 @@ pub fn background_work_admission_dimension_snapshot() -> Vec<BackgroundWorkAdmis
             class: counter.class,
             event: counter.event,
             count: counter.count,
-            elapsed_us_total: counter.elapsed_us_total,
+            elapsed_us_total: u64::try_from(counter.elapsed.as_micros()).unwrap_or(u64::MAX),
         })
         .collect()
 }
@@ -2692,6 +2690,15 @@ pub enum BackgroundWorkAdmissionEvent {
 }
 
 impl BackgroundWorkAdmissionEvent {
+    pub const ALL: [Self; 6] = [
+        Self::Admitted,
+        Self::Finished,
+        Self::DeniedLimit,
+        Self::DeniedForegroundPressure,
+        Self::DeniedKnownDamageActive,
+        Self::DeniedBacklogPressure,
+    ];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -2710,7 +2717,8 @@ pub struct BackgroundWorkAdmissionSummary {
     pub class: BackgroundWorkClass,
     pub event: BackgroundWorkAdmissionEvent,
     pub active_total: usize,
-    pub elapsed_us: Option<u64>,
+    /// Decision latency for admission or denial, permit lifetime for finish.
+    pub elapsed: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4949,6 +4957,7 @@ pub fn emit_background_work_admission_event(
     target: &'static str,
     summary: BackgroundWorkAdmissionSummary,
 ) -> bool {
+    let elapsed_us = u64::try_from(summary.elapsed.as_micros()).unwrap_or(u64::MAX);
     BACKGROUND_WORK_ADMISSION_EVENT_TOTAL.fetch_add(1, Ordering::Relaxed);
     let global_active_total = match summary.event {
         BackgroundWorkAdmissionEvent::Admitted => BACKGROUND_WORK_ACTIVE_TOTAL
@@ -4956,9 +4965,7 @@ pub fn emit_background_work_admission_event(
             .saturating_add(1),
         BackgroundWorkAdmissionEvent::Finished => {
             BACKGROUND_WORK_FINISHED_TOTAL.fetch_add(1, Ordering::Relaxed);
-            if let Some(elapsed_us) = summary.elapsed_us {
-                BACKGROUND_WORK_ELAPSED_US_TOTAL.fetch_add(elapsed_us, Ordering::Relaxed);
-            }
+            BACKGROUND_WORK_ELAPSED_US_TOTAL.fetch_add(elapsed_us, Ordering::Relaxed);
             BACKGROUND_WORK_ACTIVE_TOTAL
                 .fetch_sub(1, Ordering::Relaxed)
                 .saturating_sub(1)
@@ -4972,20 +4979,14 @@ pub fn emit_background_work_admission_event(
     };
     let class = summary.class.as_str();
     let event = summary.event.as_str();
-    increment_background_work_admission_dimension(class, event, summary.elapsed_us);
+    increment_background_work_admission_dimension(class, event, summary.elapsed);
     let Some(context) = current_context() else {
         return false;
     };
-    let detail = match summary.elapsed_us {
-        Some(elapsed_us) => format!(
-            "class={} event={} global_active_total={} local_active_total={} elapsed_us={}",
-            class, event, global_active_total, summary.active_total, elapsed_us
-        ),
-        None => format!(
-            "class={} event={} global_active_total={} local_active_total={}",
-            class, event, global_active_total, summary.active_total
-        ),
-    };
+    let detail = format!(
+        "class={} event={} global_active_total={} local_active_total={} elapsed_us={}",
+        class, event, global_active_total, summary.active_total, elapsed_us
+    );
     record_flight_event(&context, target, "background_work_admission_event", detail);
     event_in_context(
         &context,
@@ -4993,11 +4994,7 @@ pub fn emit_background_work_admission_event(
         "background_work_admission_event",
         Some(format_args!(
             "class={} event={} global_active_total={} local_active_total={} elapsed_us={}",
-            class,
-            event,
-            global_active_total,
-            summary.active_total,
-            summary.elapsed_us.unwrap_or(0)
+            class, event, global_active_total, summary.active_total, elapsed_us
         )),
     )
 }
@@ -6113,7 +6110,7 @@ mod tests {
                 class: BackgroundWorkClass::KnownDamageRepair,
                 event: BackgroundWorkAdmissionEvent::Admitted,
                 active_total: 1,
-                elapsed_us: None,
+                elapsed: Duration::from_micros(9),
             },
         );
         emit_background_work_admission_event(
@@ -6122,7 +6119,7 @@ mod tests {
                 class: BackgroundWorkClass::KnownDamageRepair,
                 event: BackgroundWorkAdmissionEvent::Finished,
                 active_total: 0,
-                elapsed_us: Some(321),
+                elapsed: Duration::from_micros(321),
             },
         );
         emit_storage_rpc_error(
@@ -6567,6 +6564,11 @@ mod tests {
             after.background_work_elapsed_us_total,
             before.background_work_elapsed_us_total + 321
         );
+        assert!(background_work_admission_dimension_snapshot()
+            .iter()
+            .any(|sample| sample.class == "known_damage_repair"
+                && sample.event == "admitted"
+                && sample.elapsed_us_total >= 9));
         assert!(background_work_admission_dimension_snapshot()
             .iter()
             .any(|sample| sample.class == "known_damage_repair"

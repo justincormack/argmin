@@ -95,6 +95,16 @@ enum StorageMaintenanceClass {
 }
 
 impl StorageMaintenanceClass {
+    const ALL: [Self; 7] = [
+        Self::KnownDamageRepair,
+        Self::BackfillCandidateScan,
+        Self::RoutineBackfill,
+        Self::ReclaimCleanup,
+        Self::LifecycleCleanup,
+        Self::OpportunisticScan,
+        Self::RoutineMetadataCheckpoint,
+    ];
+
     fn observability_class(self) -> observability::BackgroundWorkClass {
         match self {
             Self::KnownDamageRepair => observability::BackgroundWorkClass::KnownDamageRepair,
@@ -244,6 +254,36 @@ impl StorageMaintenanceAdmission {
         admission
     }
 
+    /// Process totals across live route domains. Shared handles register once.
+    /// Each tuple contains the class, active permit count and permit limit.
+    #[must_use]
+    pub fn class_metrics() -> Vec<(observability::BackgroundWorkClass, usize, usize)> {
+        let domains: Vec<_> = MAINTENANCE_ADMISSION_REGISTRY
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter_map(|entry| entry.admission.upgrade())
+            .collect();
+        Self::domain_metrics(&domains)
+    }
+
+    fn domain_metrics(
+        domains: &[Arc<Self>],
+    ) -> Vec<(observability::BackgroundWorkClass, usize, usize)> {
+        StorageMaintenanceClass::ALL
+            .into_iter()
+            .map(|class| {
+                let active = domains
+                    .iter()
+                    .map(|d| d.counter_for(class).load(Ordering::Acquire))
+                    .sum();
+                let limit = domains.iter().map(|d| d.limit_for(class)).sum();
+                (class.observability_class(), active, limit)
+            })
+            .collect()
+    }
+
     fn new() -> Self {
         Self::with_limits(StorageMaintenanceAdmissionLimits::default())
     }
@@ -304,8 +344,9 @@ impl StorageMaintenanceAdmission {
         self: &Arc<Self>,
         class: StorageMaintenanceClass,
     ) -> Option<StorageMaintenancePermit> {
+        let started = Instant::now();
         if let Some(event) = self.policy_denial_event(class) {
-            self.emit(class, event, None);
+            self.emit(class, event, started.elapsed());
             return None;
         }
 
@@ -320,15 +361,16 @@ impl StorageMaintenanceAdmission {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    let acquired = Instant::now();
                     self.emit(
                         class,
                         observability::BackgroundWorkAdmissionEvent::Admitted,
-                        None,
+                        acquired - started,
                     );
                     return Some(StorageMaintenancePermit {
                         admission: Arc::clone(self),
                         class,
-                        started_at: Instant::now(),
+                        started_at: acquired,
                         active: true,
                     });
                 }
@@ -338,7 +380,7 @@ impl StorageMaintenanceAdmission {
         self.emit(
             class,
             observability::BackgroundWorkAdmissionEvent::DeniedLimit,
-            None,
+            started.elapsed(),
         );
         None
     }
@@ -440,7 +482,7 @@ impl StorageMaintenanceAdmission {
         &self,
         class: StorageMaintenanceClass,
         event: observability::BackgroundWorkAdmissionEvent,
-        elapsed_us: Option<u64>,
+        elapsed: Duration,
     ) {
         let _ = observability::emit_background_work_admission_event(
             TRACE_TARGET,
@@ -448,7 +490,7 @@ impl StorageMaintenanceAdmission {
                 class: class.observability_class(),
                 event,
                 active_total: self.active_total(),
-                elapsed_us,
+                elapsed,
             },
         );
     }
@@ -520,11 +562,10 @@ impl Drop for StorageMaintenancePermit {
             .counter_for(self.class)
             .fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous > 0);
-        let elapsed_us = u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.admission.emit(
             self.class,
             observability::BackgroundWorkAdmissionEvent::Finished,
-            Some(elapsed_us),
+            self.started_at.elapsed(),
         );
         self.active = false;
     }
@@ -2328,6 +2369,9 @@ mod tests {
             .expect("checkpoint has an independent permit");
         assert!(admission.try_routine_metadata_checkpoint().is_none());
         assert_eq!(admission.active_total(), 4);
+        let classes = StorageMaintenanceAdmission::domain_metrics(std::slice::from_ref(&admission));
+        assert!(classes.contains(&(observability::BackgroundWorkClass::ReclaimCleanup, 1, 1)));
+        assert!(classes.contains(&(observability::BackgroundWorkClass::OpportunisticScan, 0, 0)));
         assert!(admission.try_opportunistic_scan().is_none());
 
         drop(repair);

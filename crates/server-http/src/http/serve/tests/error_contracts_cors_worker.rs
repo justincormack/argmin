@@ -26,7 +26,7 @@ async fn scoped_streaming_cors_worker_retains_admission_and_original_source_afte
         host_id: Arc::from(HOST),
         counter: AtomicUsize::new(0),
         request_semaphore: Arc::clone(&semaphore),
-        _request_admission_capacity_guard: observability::request_admission_capacity_guard(1),
+        admission_metrics: crate::http::admission::Metrics::new(1),
         segment_buffer_pool: SegmentBufferPool::new(1),
         config,
         endpoint_kind: EndpointKind::S3Only,

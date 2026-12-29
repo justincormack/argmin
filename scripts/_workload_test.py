@@ -4,7 +4,8 @@
 import unittest
 
 from _workload_debt import Probe, evaluate, quiet, safety_scan
-from _workload import DEPTH, SCAN_COUNTERS, audit_progress, annotate, join, merge, parse_metrics
+from _workload import (DEPTH, HTTP_EVENTS, SCAN_COUNTERS, WORK_EVENTS, admission_lines, admission_summary,
+                       annotate, audit_progress, join, merge, parse_metrics)
 
 
 def sample(tick, completed, identity="1:40"):
@@ -31,6 +32,69 @@ object_payload_reclaim_outstanding_depth 0
 """)
         self.assertEqual(metrics, {"reclaim_completed": 20, "background_reclaim_cleanup_finished": 30, DEPTH: 0})
         self.assertNotIn(DEPTH, parse_metrics("storage_rpc_active_total 0"))
+
+    @staticmethod
+    def admission_rows():
+        rows = []
+        for tick, count in enumerate([0, 90, 93, 94, 200]):
+            row = sample(tick, 1)
+            row["offset_us"] = tick * 50000
+            lines = ["http_admission_limit 4", "http_admission_budget_us 15000",
+                     f'http_admission_waiting{{method="GET"}} {4 - tick}',
+                     f'http_admission_active{{method="GET"}} {4 - tick}',
+                     'background_work_limit{class="reclaim_cleanup"} 8',
+                     f'background_work_active{{class="reclaim_cleanup"}} {4 - tick}']
+            for metric, label, events in (
+                    ("http_admission", 'method="GET"', HTTP_EVENTS),
+                    ("background_work_admission_by_class", 'class="reclaim_cleanup"', WORK_EVENTS)):
+                for event in events:
+                    labels = f'{{{label},event="{event}"}}'
+                    lines.append(f"{metric}_total{labels} {count}")
+                    lines.append(f"{metric}_elapsed_us_total{labels} {count * 7}")
+            row["metrics"].update(parse_metrics("\n".join(lines)))
+            rows.append(row)
+        annotate(rows, 50000)
+        return rows
+
+    def test_admission_includes_only_whole_intervals_and_separates_gauges(self):
+        rows = self.admission_rows()
+        result = admission_summary(rows, 200000)
+        self.assertEqual((result["first_offset_us"], result["last_offset_us"]), (50000, 150000))
+        get = result["http"]["get"]
+        self.assertEqual((get["peak_active"], get["peak_waiting"], get["limit"]), (3, 3, 4))
+        self.assertEqual((get["admitted"], get["finished_elapsed_us"], get["budget_us"]), (4, 28, 15000))
+        self.assertEqual((get["timed_out"], get["timed_out_elapsed_us"]), (4, 28))
+        worker = result["background"]["reclaim_cleanup"]
+        self.assertEqual((worker["limit"], worker["peak_active"]), (8, 3))
+        self.assertEqual((worker["denied_limit"], worker["denied_limit_elapsed_us"]), (4, 28))
+        self.assertEqual(worker["denied_known_damage_active"], 4)
+        self.assertEqual(result["http"]["put"]["issue"], "missing_admission_metrics")
+
+        self.assertIn("http get 4 3 3 timed_out 4 28", admission_lines(result))
+        self.assertIn("background reclaim_cleanup 8 3 NA denied_limit 4 28", admission_lines(result))
+
+    def test_partial_admission_evidence_is_a_collection_issue(self):
+        rows = self.admission_rows()
+        report = {"elapsed_us": 200000, "phases": [], "config": {"phases": []},
+                  "timeline": {"interval_ms": 100, "start_unix_us": 1000, "end_unix_us": 201000,
+                               "bins": [{"operations": {}} for _ in range(2)]}}
+        result = join(report, rows)
+        self.assertIn("missing_admission_metrics", result["issues"])
+        self.assertEqual(result["admission"]["http"]["get"]["admitted"], 4)
+
+    def test_admission_rejects_changed_limits_and_missing_evidence(self):
+        rows = self.admission_rows()
+        rows[2]["metrics"]["http_admission_limit"] = 2
+        del rows[2]["metrics"]["background_reclaim_cleanup_finished_elapsed_us"]
+        annotate(rows, 50000)
+        result = admission_summary(rows, 200000)
+        self.assertEqual(result["http"]["get"]["issue"], "admission_limit_changed")
+        self.assertEqual(result["background"]["reclaim_cleanup"]["issue"], "missing_admission_metrics")
+        for change in ("restart", "counter_reset", "gap"):
+            rows[2]["issues"] = [change]
+            self.assertEqual(admission_summary(rows, 200000)["issue"], "incomplete_admission_window")
+        rows[2]["uncertainty_us"] = 120000
+        self.assertEqual(admission_summary(rows, 200000)["issue"], "incomplete_admission_window")
 
     def test_restart_with_increasing_counter_and_reset(self):
         rows = [sample(0, 2), sample(1, 4), sample(2, 7, "1:41"), sample(3, 1, "1:41")]

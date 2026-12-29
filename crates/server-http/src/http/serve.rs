@@ -262,7 +262,7 @@ struct ServerState {
     host_id: Arc<str>,
     counter: AtomicUsize,
     request_semaphore: Arc<Semaphore>,
-    _request_admission_capacity_guard: observability::RequestAdmissionCapacityGuard,
+    admission_metrics: super::admission::Metrics,
     segment_buffer_pool: SegmentBufferPool,
     config: ServeConfig,
     endpoint_kind: EndpointKind,
@@ -653,9 +653,7 @@ async fn serve_plain_or_tls(
         host_id,
         counter: AtomicUsize::new(0),
         request_semaphore: Arc::new(Semaphore::new(max_inflight_requests as usize)),
-        _request_admission_capacity_guard: observability::request_admission_capacity_guard(
-            u64::from(max_inflight_requests),
-        ),
+        admission_metrics: crate::http::admission::Metrics::new(u64::from(max_inflight_requests)),
         segment_buffer_pool: SegmentBufferPool::new(max_inflight_requests as usize),
         config,
         endpoint_kind,
@@ -950,8 +948,13 @@ async fn handle(
     );
 
     // Acquire request permit before body collection to bound memory.
+    #[cfg(any(test, feature = "local-debug-endpoints"))]
+    let measure_admission = state.config.local_debug_endpoint;
+    #[cfg(not(any(test, feature = "local-debug-endpoints")))]
+    let measure_admission = false;
+    let wait = measure_admission.then(|| state.admission_metrics.begin(method));
     let admission_started_at = Instant::now();
-    let req_permit = match tokio::time::timeout(
+    let (req_permit, service) = match tokio::time::timeout(
         state.config.request_wait_timeout,
         Arc::clone(&state.request_semaphore).acquire_owned(),
     )
@@ -961,6 +964,7 @@ async fn handle(
     {
         Ok(permit) => {
             let wait_us = admission_started_at.elapsed().as_micros();
+            let service = wait.map(super::admission::Wait::admit);
             if wait_us >= REQUEST_ADMISSION_WAIT_EVENT_THRESHOLD_US {
                 let _ = observability::emit_request_admission_wait(
                     &response_trace.context,
@@ -973,10 +977,13 @@ async fn handle(
                     },
                 );
             }
-            permit
+            (permit, service)
         }
         Err(failure) => {
             let wait_us = admission_started_at.elapsed().as_micros();
+            if let Some(wait) = wait {
+                wait.reject(&failure);
+            }
             let _ = observability::emit_request_admission_timeout(
                 &response_trace.context,
                 TRACE_TARGET,
@@ -997,7 +1004,7 @@ async fn handle(
     // Keep the foreground-pressure signal active for the complete admitted
     // request, including body collection and storage RPCs. The response body
     // takes over this signal when the handler returns.
-    let request_admission = HttpRequestAdmission::new(req_permit);
+    let request_admission = HttpRequestAdmission::with_service(req_permit, service);
 
     // Check if this request should use the streaming write path.
     let intake = match route_streaming(intake, &request_admission) {
@@ -1477,6 +1484,9 @@ fn local_debug_metrics_body(state: &Arc<ServerState>) -> String {
     if let Some(status_handle) = &state.config.frontend_runtime_map_refresh_status {
         write_frontend_runtime_map_refresh_status(&mut body, &status_handle.status());
     }
+    state
+        .admission_metrics
+        .write(&mut body, state.config.request_wait_timeout);
     for (name, value) in snapshot.iter_named() {
         let _ = writeln!(body, "{name} {value}");
     }
@@ -1643,7 +1653,28 @@ fn local_debug_metrics_body(state: &Arc<ServerState>) -> String {
             sample.pg_id, outcome, error_kind, sample.count
         );
     }
-    for sample in observability::background_work_admission_dimension_snapshot() {
+    let mut counters = observability::background_work_admission_dimension_snapshot();
+    for (class, active, limit) in storage::StorageMaintenanceAdmission::class_metrics() {
+        let class = class.as_str();
+        let _ = writeln!(body, "background_work_active{{class=\"{class}\"}} {active}");
+        let _ = writeln!(body, "background_work_limit{{class=\"{class}\"}} {limit}");
+        // Include the first event in adjacent-sample deltas, even for rare denials.
+        for event in observability::BackgroundWorkAdmissionEvent::ALL {
+            let event = event.as_str();
+            if !counters
+                .iter()
+                .any(|s| s.class == class && s.event == event)
+            {
+                counters.push(observability::BackgroundWorkAdmissionDimensionSample {
+                    class,
+                    event,
+                    count: 0,
+                    elapsed_us_total: 0,
+                });
+            }
+        }
+    }
+    for sample in counters {
         let class = debug_metric_label_value(sample.class);
         let event = debug_metric_label_value(sample.event);
         let _ = writeln!(

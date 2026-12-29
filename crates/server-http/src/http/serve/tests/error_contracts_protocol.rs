@@ -177,7 +177,7 @@ async fn scoped_protocol_actual_intake_sources_survive_final_flush_or_cancellati
                 host_id: Arc::from(host.as_str()),
                 counter: AtomicUsize::new(0),
                 request_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-                _request_admission_capacity_guard: observability::request_admission_capacity_guard(
+                admission_metrics: crate::http::admission::Metrics::new(
                     1,
                 ),
                 segment_buffer_pool: SegmentBufferPool::new(1),
