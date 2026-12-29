@@ -535,6 +535,7 @@ pub(crate) struct DurableReclaimScanBatch {
     pub outcome: DurableReclaimScanOutcome,
     pub next_pg_id: Option<u32>,
     pub scanned_pgs: usize,
+    pub inspection_errors: usize,
     pub retry_pass_required: bool,
 }
 

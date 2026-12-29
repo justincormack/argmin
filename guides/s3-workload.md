@@ -412,6 +412,57 @@ local diagnostics. It depends on the current schema and checkpoint cadence.
   Late samples remain in the timeline and cannot turn a timeout into success.
   Review missed arrivals and retry counters even if the durable work cleared.
 
+#### Replaying discovery after the queue empties
+
+Add `--verify-safety-scan` to the `--verify-overwrites 120` command above.
+Use this for a dedicated reproduction with one scanner and a fresh process.
+Keep the reader running across the ordinary 60-second safety interval and
+allow time for follow-up passes. A run with no residual at zero depth
+cannot demonstrate this case, even if every workflow succeeds.
+
+Inspect `overwrite_debt.safety_scan` and the matching samples in
+`timeline.json`. Times ending in `mono_us` use the collector's monotonic
+clock. The collector needs a post-writer observation with durable rows and
+zero outstanding, followed by an idle HTTP baseline with no outstanding
+work, active object attempts or scan in progress. The baseline uses the
+preceding SQLite row count and requires unchanged worker completions
+between scrapes. Each HTTP scrape precedes its SQLite reads. If those reads
+show zero rows before the scrape shows a scan start, the collector checks
+the following scrape for a start. Missing confirmation leaves the pass
+unverified.
+
+A new periodic scan must start and finish. Each completed pass must account
+for at least as many PG visits as there are metadata databases. The scan
+delta covers the baseline through the first observation of the finish.
+Any increase in `reclaim_scan_inspection_error_total` over that interval
+invalidates coverage, even if a subsequent retry drains the rows. The
+counter covers payload and both bucket deletion checks. Older captures
+without this counter cannot certify coverage. The collector also compares
+worker completions from the baseline through confirmed drain with the
+baseline row count. A sample gap, scanner restart, unexplained difference
+or absent pass invalidates the verification. The ordinary drain and pressure
+checks still apply.
+
+- `reclaim_scan_*` covers shared discovery for payload reclaim and bucket
+  deletion. PG visits include empty PGs. A completed pass may require a
+  retry after finding a row or encountering an error. Startup, route refresh
+  and one-second retry passes earn no new safety starts. `next_pg` is the
+  resume cursor when present. `due_in_us` measures scheduled delay and
+  `progress_age_us` measures time since a batch advanced through a PG.
+  `busy_us_total` sums batch elapsed time, excluding delays between batches.
+- `reclaim_discovery_*` sums the per-PG object scan outcomes. The scanner
+  examines at most one payload root per PG per pass. A queued root can still
+  wait behind other work. Missing event series remain absent.
+- `reclaim_worker_*` covers object execution only. Inspect active attempts,
+  cumulative attempt time across workers, last completion age, completions,
+  missing roots, deferrals, authorization recovery retries, other retries
+  and failures. PG cooldown deferrals skip execution. Counts describe events
+  and attempts, so two capacity deferrals can refer to the same root.
+- Each PG's `oldest_created_ms` gives the oldest writer row's creation time
+  in Unix milliseconds or null for an empty PG. A lease may delay eligibility.
+  Aggregate agreement cannot identify individual generations or prove that
+  a particular retry completed.
+
 ### Physical shard audit
 
 Populate a separate manifest with at least 2048 objects for a 16-PG smoke.

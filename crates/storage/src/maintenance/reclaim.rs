@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use observability::reclaim::{Attempt, Outcome, ScanStep};
+
 use crate::cluster::{
     DurableReclaimScanBatch, DurableReclaimScanOutcome, ObjectPayloadReclaimAttempt,
     StorageClusterRouteHandle,
@@ -740,25 +742,27 @@ impl DurableReclaimScanSchedule {
         batch: DurableReclaimScanBatch,
         scan_completed_at: Instant,
         clean_pass_delay: Duration,
-    ) {
+    ) -> ScanStep {
         self.next_pg_id = batch.next_pg_id;
         self.retry_pass_required |= batch.retry_pass_required;
         match batch.outcome {
             DurableReclaimScanOutcome::RouteRefreshRequired => {
                 self.next_scan_at = scan_completed_at + RECLAIM_DURABLE_SCAN_ROUTE_REFRESH_BACKOFF;
+                ScanStep::RefreshRoute
             }
             DurableReclaimScanOutcome::Complete if batch.next_pg_id.is_some() => {
                 self.next_scan_at = scan_completed_at;
+                ScanStep::Continue
             }
             DurableReclaimScanOutcome::Complete => {
                 self.pass_in_progress = false;
-                self.next_scan_at = scan_completed_at
-                    + if self.retry_pass_required {
-                        RECLAIM_DURABLE_SCAN_INCOMPLETE_RETRY
-                    } else {
-                        clean_pass_delay
-                    };
-                self.retry_pass_required = false;
+                if std::mem::take(&mut self.retry_pass_required) {
+                    self.next_scan_at = scan_completed_at + RECLAIM_DURABLE_SCAN_INCOMPLETE_RETRY;
+                    ScanStep::RetryPass
+                } else {
+                    self.next_scan_at = scan_completed_at + clean_pass_delay;
+                    ScanStep::CleanPass
+                }
             }
         }
     }
@@ -786,8 +790,11 @@ fn enqueue_durable_reclaim_work_if_due(
         .collect();
     let Some(_scan_permit) = admission.try_reclaim_cleanup() else {
         schedule.next_scan_at = Instant::now() + OBJECT_PAYLOAD_RECLAIM_PG_RETRY_COOLDOWN;
+        observability::reclaim::admission_denied(schedule.next_scan_at);
         return;
     };
+    observability::reclaim::batch_started();
+    let started = Instant::now();
     let batch = storage_node.enqueue_durable_reclaim_work_batch_excluding(
         schedule.next_pg_id,
         RECLAIM_DURABLE_SCAN_BATCH_PGS,
@@ -802,7 +809,15 @@ fn enqueue_durable_reclaim_work_if_due(
         .unwrap_or(RECLAIM_DURABLE_SCAN_SAFETY_INTERVAL);
     #[cfg(not(feature = "test-hooks"))]
     let clean_pass_delay = RECLAIM_DURABLE_SCAN_SAFETY_INTERVAL;
-    schedule.record_batch(batch, scan_completed_at, clean_pass_delay);
+    let step = schedule.record_batch(batch, scan_completed_at, clean_pass_delay);
+    observability::reclaim::batch_finished(
+        step,
+        batch.scanned_pgs,
+        batch.inspection_errors,
+        batch.next_pg_id,
+        scan_completed_at - started,
+        schedule.next_scan_at,
+    );
 }
 
 /// Opaque storage-owned worker for durable payload reclaim and accepted bucket deletion.
@@ -959,6 +974,9 @@ fn run_reclaim_worker(
     schedule: Arc<Mutex<ReclaimWorkerSchedule>>,
     scans_durable_roots: bool,
 ) {
+    if scans_durable_roots {
+        observability::reclaim::scanner_started();
+    }
     let mut scan_schedule = DurableReclaimScanSchedule::immediate();
     let mut pending_work: Option<(Arc<StorageCluster>, ReclaimWorkItem, bool)> = None;
 
@@ -1034,6 +1052,7 @@ fn run_reclaim_worker(
                 let cooling_down =
                     observed_retry_after.is_some_and(|retry_after| retry_after > Instant::now());
                 if cooling_down {
+                    observability::reclaim::pg_cooldown_deferred();
                     let mut schedule = schedule.lock().unwrap_or_else(|error| error.into_inner());
                     let deferred = &mut schedule.deferred;
                     defer_object_payload_reclaim(
@@ -1045,9 +1064,22 @@ fn run_reclaim_worker(
                     drop(schedule);
                     notify_reclaim_work_deferred(&queue_owner);
                 } else {
+                    let attempt = Attempt::start();
                     let result = execution_node
                         .reclaim_object_payload_if_unleased_with_outcome(&root.0, &root.1, root.2);
-                    if object_payload_reclaim_worker_should_defer(&result) {
+                    let defer = object_payload_reclaim_worker_should_defer(&result);
+                    attempt.finish(match result {
+                        Ok(ObjectPayloadReclaimAttempt::Completed) => Outcome::Completed,
+                        Ok(ObjectPayloadReclaimAttempt::MissingRoot) => Outcome::MissingRoot,
+                        Ok(ObjectPayloadReclaimAttempt::Deferred) => Outcome::Deferred,
+                        Err(_) if !defer => Outcome::Failed,
+                        Err(
+                            ObjectPgActionError::MetadataCommandAwaitingAuthorizedRecovery
+                            | ObjectPgActionError::MetadataCommandRecoveryTransferred,
+                        ) => Outcome::RecoveryRetry,
+                        Err(_) => Outcome::OtherRetry,
+                    });
+                    if defer {
                         let mut schedule =
                             schedule.lock().unwrap_or_else(|error| error.into_inner());
                         schedule.object_retries.defer_until(
@@ -1350,31 +1382,35 @@ mod tests {
     fn durable_scan_schedule_preserves_cursor_and_uses_bounded_delays() {
         let completed_at = Instant::now();
         let mut schedule = DurableReclaimScanSchedule::immediate();
-        schedule.record_batch(
+        let step = schedule.record_batch(
             DurableReclaimScanBatch {
                 outcome: DurableReclaimScanOutcome::Complete,
                 next_pg_id: Some(8),
                 scanned_pgs: 8,
+                inspection_errors: 0,
                 retry_pass_required: true,
             },
             completed_at,
             RECLAIM_DURABLE_SCAN_SAFETY_INTERVAL,
         );
+        assert_eq!(step, ScanStep::Continue);
         assert_eq!(schedule.next_pg_id, Some(8));
         assert_eq!(schedule.next_scan_at, completed_at);
         assert!(schedule.pass_in_progress);
         assert!(schedule.retry_pass_required);
 
-        schedule.record_batch(
+        let step = schedule.record_batch(
             DurableReclaimScanBatch {
                 outcome: DurableReclaimScanOutcome::RouteRefreshRequired,
                 next_pg_id: Some(8),
                 scanned_pgs: 0,
+                inspection_errors: 0,
                 retry_pass_required: false,
             },
             completed_at,
             RECLAIM_DURABLE_SCAN_SAFETY_INTERVAL,
         );
+        assert_eq!(step, ScanStep::RefreshRoute);
         assert_eq!(schedule.next_pg_id, Some(8));
         assert_eq!(
             schedule.next_scan_at,
@@ -1383,16 +1419,18 @@ mod tests {
         assert!(schedule.pass_in_progress);
         assert!(schedule.retry_pass_required);
 
-        schedule.record_batch(
+        let step = schedule.record_batch(
             DurableReclaimScanBatch {
                 outcome: DurableReclaimScanOutcome::Complete,
                 next_pg_id: None,
                 scanned_pgs: 4,
+                inspection_errors: 0,
                 retry_pass_required: false,
             },
             completed_at,
             RECLAIM_DURABLE_SCAN_SAFETY_INTERVAL,
         );
+        assert_eq!(step, ScanStep::RetryPass);
         assert_eq!(schedule.next_pg_id, None);
         assert_eq!(
             schedule.next_scan_at,
@@ -1402,16 +1440,18 @@ mod tests {
         assert!(!schedule.retry_pass_required);
 
         schedule.pass_in_progress = true;
-        schedule.record_batch(
+        let step = schedule.record_batch(
             DurableReclaimScanBatch {
                 outcome: DurableReclaimScanOutcome::Complete,
                 next_pg_id: None,
                 scanned_pgs: 20,
+                inspection_errors: 0,
                 retry_pass_required: false,
             },
             completed_at,
             RECLAIM_DURABLE_SCAN_SAFETY_INTERVAL,
         );
+        assert_eq!(step, ScanStep::CleanPass);
         assert_eq!(
             schedule.next_scan_at,
             completed_at + RECLAIM_DURABLE_SCAN_SAFETY_INTERVAL

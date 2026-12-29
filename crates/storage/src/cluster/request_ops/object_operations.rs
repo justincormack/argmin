@@ -4467,6 +4467,7 @@ impl super::StorageCluster {
                 outcome: DurableReclaimScanOutcome::RouteRefreshRequired,
                 next_pg_id,
                 scanned_pgs: 0,
+                inspection_errors: 0,
                 retry_pass_required: false,
             };
         }
@@ -4474,6 +4475,7 @@ impl super::StorageCluster {
         let pg_ids = self.metadata_pg_ids();
         let window = bounded_pg_scan_window(&pg_ids, next_pg_id, max_pgs);
         let mut scanned_pgs = 0usize;
+        let mut inspection_errors = 0;
         let mut retry_pass_required = false;
         for &raw_pg_id in &pg_ids[window.start..window.end] {
             let pg_id = PgId::new(raw_pg_id);
@@ -4481,11 +4483,13 @@ impl super::StorageCluster {
                 pg_id,
                 excluded_object_payload_roots,
             );
+            inspection_errors += object_payload.errors;
             if object_payload.route_refresh_required {
                 return DurableReclaimScanBatch {
                     outcome: DurableReclaimScanOutcome::RouteRefreshRequired,
                     next_pg_id: Some(raw_pg_id),
                     scanned_pgs,
+                    inspection_errors,
                     retry_pass_required,
                 };
             }
@@ -4494,11 +4498,13 @@ impl super::StorageCluster {
                 pg_id,
                 excluded_bucket_delete_begin_roots,
             );
+            inspection_errors += bucket_begin.errors;
             if bucket_begin.route_refresh_required {
                 return DurableReclaimScanBatch {
                     outcome: DurableReclaimScanOutcome::RouteRefreshRequired,
                     next_pg_id: Some(raw_pg_id),
                     scanned_pgs,
+                    inspection_errors,
                     retry_pass_required,
                 };
             }
@@ -4508,11 +4514,13 @@ impl super::StorageCluster {
                     pg_id,
                     excluded_bucket_delete_finalize_roots,
                 );
+            inspection_errors += bucket_finalize.errors;
             if bucket_finalize.route_refresh_required {
                 return DurableReclaimScanBatch {
                     outcome: DurableReclaimScanOutcome::RouteRefreshRequired,
                     next_pg_id: Some(raw_pg_id),
                     scanned_pgs,
+                    inspection_errors,
                     retry_pass_required,
                 };
             }
@@ -4524,6 +4532,7 @@ impl super::StorageCluster {
             outcome: DurableReclaimScanOutcome::Complete,
             next_pg_id: window.next_pg_id,
             scanned_pgs,
+            inspection_errors,
             retry_pass_required,
         }
     }

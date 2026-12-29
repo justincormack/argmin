@@ -7,12 +7,24 @@ import re
 
 DEPTH = "object_payload_reclaim_outstanding_depth"
 GAUGES = {
+    "reclaim_worker_active", "reclaim_worker_completion_age_us",
+    "reclaim_scan_in_pass", "reclaim_scan_next_pg",
+    "reclaim_scan_progress_age_us", "reclaim_scan_due_in_us",
     DEPTH, "object_payload_reclaim_queue_depth", "reclaim_work_queue_depth",
     "request_admission_capacity", "inflight_requests", "storage_rpc_active_total",
     "background_work_active_total", "shard_repair_queue_depth",
     "shard_backfill_queue_depth",
 }
-COUNTERS = {
+SCAN_COUNTERS = {
+    "reclaim_scan_" + name + "_total" for name in (
+        "scanner_started", "admission_denied", "batch", "pg", "inspection_error", "busy_us", "route_refresh",
+        "pass", "retry_required", "safety_started", "safety_finished")
+}
+COUNTERS = SCAN_COUNTERS | {
+    "reclaim_worker_busy_us_total", "reclaim_worker_completed_total",
+    "reclaim_worker_missing_root_total", "reclaim_worker_deferred_total",
+    "reclaim_worker_recovery_retry_total", "reclaim_worker_other_retry_total",
+    "reclaim_worker_failed_total", "reclaim_worker_cooldown_total",
     "shard_scavenger_pass_total", "shard_scavenger_physical_pg_total",
     "shard_scavenger_files_total", "shard_scavenger_scan_incomplete_total",
     "metadata_command_checkpoint_record_recorded_total", "metadata_command_checkpoint_record_failed_total",
@@ -23,6 +35,7 @@ COUNTERS = {
     "storage_rpc_error_total", "background_work_finished_total",
 }
 EVENT = re.compile(r'object_payload_reclaim_event_by_pg_total\{pg_id="[0-9]+",event="([a-z_]+)"\}')
+SCAN_EVENT = re.compile(r'object_payload_reclaim_durable_scan_by_pg_total\{pg_id="[0-9]+",outcome="([a-z_]+)"\}')
 ADMISSION = re.compile(r'background_work_admission_by_class_total\{class="([a-z_]+)",event="([a-z_]+)"\}')
 
 
@@ -38,6 +51,9 @@ def parse_metrics(body):
             metrics[name] = int(value)
         elif match := EVENT.fullmatch(name):
             key = "reclaim_" + match[1]
+            metrics[key] = metrics.get(key, 0) + int(value)
+        elif match := SCAN_EVENT.fullmatch(name):
+            key = "reclaim_discovery_" + match[1]
             metrics[key] = metrics.get(key, 0) + int(value)
         elif match := ADMISSION.fullmatch(name):
             metrics["background_" + match[1] + "_" + match[2]] = int(value)

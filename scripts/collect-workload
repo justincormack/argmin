@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 
-from _workload_debt import Probe, evaluate, quiet
+from _workload_debt import Probe, evaluate, quiet, safety_scan
 from _workload import audit_progress, join, parse_metrics, phase_summary
 
 
@@ -168,11 +168,15 @@ def run():
     parser.add_argument("--interference", nargs=2, metavar=("MANIFEST", "SCHEDULE"), type=Path)
     parser.add_argument("--verify-overwrites", type=int, metavar="DRAIN_SECONDS",
                         help="verify durable reclaim and checkpoint pressure on a dedicated standalone server")
+    parser.add_argument("--verify-safety-scan", action="store_true",
+                        help="require a full periodic scan after observing writer roots at zero depth")
     parser.add_argument("--control-writer", type=Path, metavar="MANIFEST",
                         help="sample the same durable backlog with the writer idle")
     parser.add_argument("--verify-audit", type=int, metavar="MIN_MEAN_FILES_PER_PG",
                         help="require a full physical traversal during measurement")
     args = parser.parse_args()
+    if args.verify_safety_scan and not args.verify_overwrites:
+        parser.error("--verify-safety-scan requires --verify-overwrites")
     if args.control_writer and args.interference:
         parser.error("the idle control cannot run an interference client")
     if args.verify_audit is not None and args.verify_audit < 1:
@@ -244,6 +248,11 @@ def run():
                               "reclaim_oldest_eligible_age", "durable_reclaim_backlog"]
     if args.verify_overwrites:
         debt = evaluate(samples, report, reports["interference"], stopped, args.verify_overwrites)
+        if args.verify_safety_scan:
+            scan = safety_scan(samples, stopped, args.verify_overwrites, debt["confirmed_clear_us_after_exit"])
+            debt["safety_scan"] = scan
+            if "issue" in scan:
+                debt["issues"].append(scan["issue"])
         result["overwrite_debt"] = debt
         result["issues"].update(dict.fromkeys(debt["issues"], 1))
     if args.control_writer:

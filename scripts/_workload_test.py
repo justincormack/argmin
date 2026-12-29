@@ -3,8 +3,8 @@
 
 import unittest
 
-from _workload_debt import Probe, evaluate, quiet
-from _workload import DEPTH, audit_progress, annotate, join, merge, parse_metrics
+from _workload_debt import Probe, evaluate, quiet, safety_scan
+from _workload import DEPTH, SCAN_COUNTERS, audit_progress, annotate, join, merge, parse_metrics
 
 
 def sample(tick, completed, identity="1:40"):
@@ -158,6 +158,141 @@ class Interference(unittest.TestCase):
                                                  "incomplete_debt_samples", "drain_unconfirmed"])
         self.assertIsNone(result["remaining"])
 
+    def test_scan_gauges_and_discovery_events(self):
+        body = """
+reclaim_scan_next_pg 8
+reclaim_scan_progress_age_us 321
+reclaim_scan_due_in_us 400
+reclaim_scan_in_pass 1
+reclaim_scan_batch_total 3
+object_payload_reclaim_durable_scan_by_pg_total{pg_id="1",outcome="queued"} 2
+object_payload_reclaim_durable_scan_by_pg_total{pg_id="5",outcome="queued"} 1
+object_payload_reclaim_durable_scan_by_pg_total{pg_id="5",outcome="pg_capacity_deferred"} 3
+"""
+        rows = [sample(i, 4) for i in range(2)]
+        rows[0]["metrics"].update(parse_metrics(body))
+        rows[1]["metrics"].update(parse_metrics(body.replace("batch_total 3", "batch_total 4")))
+        self.assertEqual(rows[0]["metrics"]["reclaim_discovery_queued"], 3)
+        self.assertEqual(rows[0]["metrics"]["reclaim_discovery_pg_capacity_deferred"], 3)
+        for k in ("next_pg", "progress_age_us", "due_in_us", "in_pass"):
+            rows[1]["metrics"]["reclaim_scan_" + k] = 0
+        annotate(rows, 50000)
+        self.assertFalse(rows[1]["issues"])
+        self.assertEqual(rows[1]["delta"]["reclaim_scan_batch_total"], 1)
+        self.assertNotIn("reclaim_scan_next_pg", rows[1]["delta"])
+
+    def scan_rows(self):
+        rows = [self.observation(i, roots) for i, roots in enumerate([5, 5, 5, 2, 0])]
+        for i, row in enumerate(rows):
+            m = row["metrics"]
+            m.update(dict.fromkeys(SCAN_COUNTERS, 0))
+            m.update(reclaim_worker_active=0, reclaim_worker_completed_total=10 - row["pgs"][0]["roots"],
+                     reclaim_scan_scanner_started_total=1, reclaim_scan_in_pass=int(i == 3),
+                     reclaim_scan_safety_started_total=int(i >= 3),
+                     reclaim_scan_safety_finished_total=int(i == 4),
+                     reclaim_scan_pass_total=1 + int(i == 4),
+                     reclaim_scan_pg_total=1 + int(i == 4),
+                     reclaim_scan_batch_total=1 + int(i == 4),
+                     reclaim_scan_retry_required_total=int(i == 4))
+        annotate(rows, 50000)
+        return rows
+
+    def test_scan_requires_whole_periodic_pass_after_residual(self):
+        rows = self.scan_rows()
+        scan = safety_scan(rows, 49000, 1)
+        self.assertEqual(scan["roots_at_zero_depth"], 5)
+        self.assertEqual(scan["delta"]["reclaim_scan_retry_required_total"], 1)
+        self.assertEqual(scan["roots_at_finish_observation"], 0)
+        self.assertEqual(safety_scan(rows[:-1], 49000, 1)["issue"], "unconfirmed_safety_scan")
+        rows[2]["metrics"].update(reclaim_scan_in_pass=1, reclaim_scan_safety_started_total=1)
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "unconfirmed_safety_scan")
+
+    def test_retry_pass_and_late_safety_finish_cannot_substitute_for_safety_scan(self):
+        rows = self.scan_rows()
+        for row in rows:
+            row["metrics"].update(reclaim_scan_safety_started_total=0, reclaim_scan_safety_finished_total=0)
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "unconfirmed_safety_scan")
+        rows.append(self.observation(5, 0))
+        rows[-1]["metrics"] = rows[-2]["metrics"].copy()
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "cleared_before_safety_scan")
+        rows = self.scan_rows()
+        rows[-1]["mono_us"] = 1049000
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "unconfirmed_safety_scan")
+        rows = self.scan_rows()
+        for row in rows:
+            row["metrics"][DEPTH] = 1
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "no_zero_depth_residual")
+
+    def test_scan_clear_between_http_and_sqlite_waits_for_following_scrape(self):
+        for boundary in (2, 3):
+            with self.subTest(boundary=boundary):
+                rows = self.scan_rows()
+                rows[boundary]["metrics"] = rows[1]["metrics"].copy()
+                rows[boundary]["pgs"][0]["roots"] = 0
+                rows[boundary + 1]["metrics"] = rows[-1]["metrics"].copy()
+                rows[boundary + 1]["pgs"][0]["roots"] = 0
+                rows = rows[:boundary + 2]
+                annotate(rows, 50000)
+                clear_us = rows[-1]["mono_us"] + rows[-1]["uncertainty_us"] - 49000
+                scan = safety_scan(rows, 49000, 1, clear_us)
+                self.assertNotIn("issue", scan)
+                self.assertEqual(scan["worker_completions_to_clear"], 5)
+                self.assertEqual(scan["finish_observed_mono_us"], rows[-1]["mono_us"])
+                self.assertEqual(safety_scan(rows[:-1], 49000, 1)["issue"], "unconfirmed_safety_scan")
+
+    def test_scan_failed_inspection_cannot_be_repaired_by_later_retry(self):
+        for key in ("reclaim_scan_inspection_error_total", "reclaim_discovery_error",
+                    "reclaim_discovery_wrong_pg"):
+            with self.subTest(key=key):
+                rows = self.scan_rows()
+                for row in rows[3:]:
+                    row["pgs"][0]["roots"] = 5
+                    row["metrics"]["reclaim_worker_completed_total"] = 5
+                rows[-1]["metrics"][key] = 1
+                retry = self.observation(5, 0)
+                retry["metrics"] = dict(rows[-1]["metrics"], reclaim_scan_pass_total=3,
+                                        reclaim_scan_pg_total=3, reclaim_scan_batch_total=3,
+                                        reclaim_worker_completed_total=10)
+                rows.append(retry)
+                rows.append(self.observation(6, 0))
+                rows[-1]["metrics"] = retry["metrics"].copy()
+                annotate(rows, 50000)
+                self.assertEqual(safety_scan(rows, 49000, 1, 251100)["issue"], "safety_scan_inspection_error")
+
+    def test_historical_inspection_errors_do_not_taint_clean_pass(self):
+        rows = self.scan_rows()
+        for row in rows:
+            row["metrics"].update(reclaim_scan_inspection_error_total=2, reclaim_discovery_error=2)
+        self.assertNotIn("issue", safety_scan(rows, 49000, 1))
+
+    def test_scan_reconciles_worker_completions_with_writer_rows_through_clear(self):
+        rows = self.scan_rows()
+        rows.append(self.observation(5, 0))
+        rows[-1]["metrics"] = rows[-2]["metrics"].copy()
+        clear_us = 201100
+        scan = safety_scan(rows, 49000, 1, clear_us)
+        self.assertNotIn("issue", scan)
+        self.assertEqual(scan["worker_completions_to_clear"], 5)
+        rows[-1]["metrics"]["reclaim_worker_completed_total"] += 1
+        scan = safety_scan(rows, 49000, 1, clear_us)
+        self.assertEqual(scan["issue"], "unreconciled_worker_completions")
+        rows[-1]["metrics"]["reclaim_scan_scanner_started_total"] = 2
+        self.assertEqual(safety_scan(rows, 49000, 1, clear_us)["issue"], "discontinuous_scanner")
+
+    def test_scan_rejects_missing_metrics_restarts_and_partial_coverage(self):
+        rows = self.scan_rows()
+        rows[-1]["metrics"]["reclaim_scan_pg_total"] = 1
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "inconsistent_safety_scan")
+        rows = self.scan_rows()
+        rows[3]["metrics"]["reclaim_scan_scanner_started_total"] = 2
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "discontinuous_scanner")
+        rows = self.scan_rows()
+        del rows[3]["metrics"]["reclaim_scan_batch_total"]
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "incomplete_scan_samples")
+        rows = self.scan_rows()
+        rows[3]["issues"] = ["gap"]
+        self.assertEqual(safety_scan(rows, 49000, 1)["issue"], "incomplete_scan_samples")
+
     def test_audit_needs_a_complete_traversal_and_physical_work(self):
         rows = [self.observation(1, 0), self.observation(2, 0)]
         for i, row in enumerate(rows):
@@ -187,13 +322,14 @@ class Interference(unittest.TestCase):
                 INSERT INTO metadata_command_replica_state VALUES (0, 2, 66);
                 CREATE TABLE metadata_command_checkpoints(cluster_epoch, pg_id, applied_log_index);
                 INSERT INTO metadata_command_checkpoints VALUES (1,0,55), (2,0,2);
-                CREATE TABLE object_segments_reclaims(bucket, key);
-                INSERT INTO object_segments_reclaims VALUES ('a','w/objects/01'), ('b','w/objects/01'),
-                    ('a','w/owner'), ('a','w/objects-other/01'), ('a','x/objects/01');
+                CREATE TABLE object_segments_reclaims(bucket, key, created_at);
+                INSERT INTO object_segments_reclaims VALUES ('a','w/objects/01',7), ('b','w/objects/01',1),
+                    ('a','w/owner',1), ('a','w/objects-other/01',1), ('a','x/objects/01',1),
+                    ('a','w/objects/02',9);
             """)
             writer = dict(namespace="w", dataset=dict(bucket="a"))
             probe = Probe(stack, Path(root), os.getpid(), writer)
-            self.assertEqual(probe.read(), [dict(roots=1, epoch=2, applied=66, checkpoint=2)])
+            self.assertEqual(probe.read(), [dict(roots=2, epoch=2, applied=66, checkpoint=2, oldest_created_ms=7)])
             with self.assertRaises(sqlite3.OperationalError):
                 probe.connections[0].execute("DELETE FROM object_segments_reclaims")
             path.unlink()

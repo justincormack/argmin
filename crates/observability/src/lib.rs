@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod reclaim;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;

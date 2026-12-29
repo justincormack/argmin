@@ -5,8 +5,9 @@
 > [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
 > [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
 > The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
-> Slice 7 is complete. Start [slice 8](#slice-8-worker-debt-and-admission-instrumentation)
-> with the existing server limits and feedback loops unchanged.
+> [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
+> The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
+> attempts with existing server limits and feedback loops unchanged.
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -607,6 +608,54 @@ remaining. Cross at least one full safety scan and verify the counts against
 independent storage observations. Test a deferred PG, a retry, a worker
 restart and missing samples. Show which work waited for discovery, which
 was blocked after discovery and which completed. Mark gaps as inconclusive.
+
+#### Reclaim discovery replay
+
+The [standalone check](../guides/s3-workload.md#replaying-discovery-after-the-queue-empties)
+joins scanner and object worker metrics to independent SQLite observations.
+On 2026-12-29 a local debug server with 16 PGs on disk ran the
+`read-through-drain.json` and `overwrite.json` schedules against separate
+64-object prefixes with 8192-byte objects. All 785 reader and 608 writer
+workflows completed. The first post-writer observation at zero outstanding
+still showed 43 durable rows. The next observation confirmed the count with
+no active attempts and 39.05 seconds until the next scheduled scan.
+
+- The first periodic pass finished by 39.38 seconds after observed writer
+  exit. Two batches visited all 16 PGs in 2968 microseconds of combined
+  scan time. Nine PGs had rows and discovery queued nine roots. Five had
+  completed by the first sample after the pass.
+- PG 7 alone held 16 rows. Discovery visits at most one row per PG per
+  pass and waits one second between retry passes. Including the periodic
+  pass, 16 passes queued 43 rows. The worker recorded 43 completions
+  from the idle baseline to confirmed drain at 55.88 seconds. The next
+  clean pass restored the safety interval.
+- Across the entire collection the worker recorded 608 completions, 141
+  deferred attempts, 10 recovery retries, 60 PG cooldown deferrals and no
+  terminal failures. The older sparse event series showed nine errors
+  between adjacent foreground samples. It omits events before the first
+  sample carrying the series. Aggregate totals cannot prove which attempts
+  belonged to which roots.
+
+An exploratory run on tmpfs at the original rate produced no sampled reclaim
+pressure. With the server pinned to one CPU on tmpfs, 1520 arrivals over
+7.6 seconds and writer concurrency 20, 1098 overwrites completed and 422
+missed admission at the generator. There were 616 rows at zero outstanding,
+600 at the first observation after the safety pass and 34 remaining at the
+120-second deadline. The collector rejected drain. These runs exercised
+different conditions on a shared machine and establish no capacity limit.
+
+The initial captures predate the inspection-error counter. A fresh local
+disk replay with that counter recorded all 16 PG visits, zero inspection
+errors and 59 worker completions for 59 residual rows. Drain was confirmed
+at 57.13 seconds. Reanalysis of the raw samples with the HTTP and SQLite
+ordering check reproduced the result. The workload command exited nonzero
+because the generators missed 20 writer arrivals and one reader arrival.
+All dispatched workflows succeeded. The replay overlapped local validation.
+
+Remaining work includes per-generation eligibility and retry attribution,
+replica deduplication, resource and admission waits, other worker classes
+and the publication checks below. Creation time alone cannot establish
+eligibility. Keep the capacity gate closed.
 
 #### Write publication evidence
 

@@ -1570,6 +1570,12 @@ fn local_debug_metrics_body(state: &Arc<ServerState>) -> String {
             sample.pg_id, event, sample.count
         );
     }
+    for (name, value) in observability::reclaim::scan_metrics()
+        .into_iter()
+        .chain(observability::reclaim::worker_metrics())
+    {
+        let _ = writeln!(body, "{name} {value}");
+    }
     for sample in observability::object_payload_reclaim_durable_scan_dimension_snapshot() {
         let outcome = debug_metric_label_value(sample.event);
         let _ = writeln!(
