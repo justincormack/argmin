@@ -4,8 +4,8 @@
 > includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
 > [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
 > [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
-> [Release trials](#slice-6-release-comparison) found repeatable write pressure and three baseline PUT 500s.
-> Investigate direct PUT recovery and continue [worker instrumentation](background-worker-throttling-plan.md).
+> The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
+> Continue [worker instrumentation](background-worker-throttling-plan.md) and measure durable debt over longer trials.
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -265,6 +265,79 @@ notification and a bounded wait for an unrelated transferred contender before
 retrying installation. These tests establish the failure mechanisms. The
 archived trials retain their original 500s and cannot establish the exact
 generation published by each request.
+
+## Direct PUT recovery release replay
+
+On 2026-12-28 we compared the recovery fix `22530955` to its immediate
+parent `c261daaf`. This isolates the recovery change from later commits.
+Both builds used Rust 1.99.1 and the same release client built at `22530955`.
+We reused the slice 6 key ranges, 96 objects of 8 KiB, 16 PGs, three grey
+hosts, 12 workers, schedules, GET verification and budgets. We ran the fixed
+build first for the main series. Both deployments then ran the separate
+24-worker write-heavy check with a 75-second idle window. For the 120/s
+soaks we reversed the build order on two fresh deployments.
+
+### Errors and recovery
+
+| Experiment | Pre-fix PUTs | Pre-fix 500s | Fixed PUTs | Fixed 500s |
+| --- | ---: | ---: | ---: | ---: |
+| Main series | 7,088 | 2 | 7,056 | 0 |
+| Extended write-heavy check | 1,426 | 2 | 1,390 | 0 |
+| Higher-rate soaks | 3,597 | 0 | 3,628 | 0 |
+| **Total** | **12,111** | **4** | **12,074** | **0** |
+
+PUT counts include warmups and error responses. The four pre-fix 500s
+took 641–746 ms and all reported `metadata_command_recovery_transferred`.
+Two occurred during the 360/s stress phases of the second mixed and
+write-heavy trials on grey3, PG 10. The other two occurred in the extended
+check at 60/s and 120/s. Each trace shows a drain of a generation reservation
+or direct PUT reaching `published_pending_recovery`. The runner paused for
+inspection after each affected main trial and resumed with the next trial.
+We retained all failures. The pauses gave the pre-fix deployment extra
+time to drain. Neither build reproduced the earlier ten-second 500.
+The [regression tests](../crates/storage/src/cluster/local/tests/direct_put.rs)
+exercise that path deterministically.
+
+Each build received 65,200 scheduled actions including overload. The pre-fix
+run missed 7,396 and recorded 14 SlowDown responses. The fixed run missed
+8,527 and recorded six PUT and three GET SlowDown responses, all traced to
+metadata command contention. All 32,816 successful pre-fix GETs and 31,969
+successful fixed-build GETs passed verification.
+
+### Capacity observations
+
+All six 20/s soaks completed all 2,400 scheduled actions without errors.
+The pre-fix build passed all three profiles. On the fixed build, read-heavy
+passed the soak itself, but its second short 20/s step exceeded the 200 ms
+p99 budget at 213 ms. Mixed and write-heavy each ended the 12-second idle
+window with one reclaim row on grey1 and one on grey2. Rows may overlap
+across replicas. As a result, **no fixed-build profile met the combined
+short-step and 20/s soak gate**. All six fixed-build stepped trials passed
+both recovery and drain.
+
+At 60/s both fixed-build write-heavy steps completed all 600 actions at
+131 ms p99. Reclaim growth on grey1 reached five and four rows against
+a budget of two. At 120/s the same trials missed 492 and 460 arrivals out
+of 1,200. With 24 workers the fixed build missed 39 of 600 arrivals at
+60/s and 570 of 1,200 at 120/s. Adding workers did not clear the pressure.
+
+The two-minute 120/s soaks scheduled 14,400 actions per profile. Neither
+build passed either profile. Read-heavy had one GET SlowDown per build.
+Mixed exceeded the reclaim growth budget and missed the 12-second drain.
+
+| Profile | Build | Missed arrivals | p99 | Final reclaim rows on grey1, grey2, grey3 |
+| --- | --- | ---: | ---: | --- |
+| Read-heavy | Pre-fix | 111 | 61 ms | 0, 0, 0 |
+| Read-heavy | Fixed | 132 | 61 ms | 0, 0, 0 |
+| Mixed | Pre-fix | 124 | 90 ms | 5, 5, 8 |
+| Mixed | Fixed | 1 | 82 ms | 4, 3, 7 |
+
+The fixed run supports the recovery change, but one matched series cannot
+establish an error rate or a performance regression. Generators shared the
+service hosts. Eleven pre-fix and ten fixed storage trace windows lacked
+full coverage. Client reports and host scans passed validation. Measure
+worker debt through the full scan cycle and repeat the short read-heavy
+steps before using them as controls for capacity changes.
 
 ## Reclaim diagnostic replay
 

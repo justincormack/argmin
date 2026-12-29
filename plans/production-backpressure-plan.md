@@ -57,14 +57,16 @@ independently of the capacity study.
 ## Workload evidence from 2026-12-28
 
 The [matched release trials](production-workload-plan.md#slice-6-release-comparison)
-give a reproducible write-heavy pressure case at 60 actions/s. Use the same
-20/s write-heavy schedule and 60/s read-heavy schedule as controls. All
+give a reproducible write-heavy pressure case at 60 actions/s. Recheck the
+20/s write-heavy and 60/s read-heavy schedules before using them as controls. All
 three use 8 KiB objects, 12 workers, three frontends and independent
 host-local devices. The generator shares each host with services. Busy
 workers, PG contention and elevated device use coexist. Isolate these costs
 before selecting an admission policy. Measure recovery through the durable
-safety scan, including the starting debt. Resolve the three baseline direct
-PUT HTTP 500s separately from rate tuning. The production gate remains open.
+safety scan, including the starting debt. The [recovery replay](production-workload-plan.md#direct-put-recovery-release-replay)
+recorded four PUT 500s before the fix and none after it. The fixed build
+missed the write-heavy soak drain deadline and exceeded the latency budget
+in one short read-heavy repeat. The production gate remains open.
 
 ## Work Items
 
