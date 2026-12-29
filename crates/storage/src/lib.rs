@@ -201,6 +201,7 @@ pub use unavailable_pg_reconciliation::UnavailablePgReconciliationWorker;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod test_support {
+    pub use crate::metadata_command::audit::{inspect_command, CommandObservation, Publication};
     use std::fmt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;

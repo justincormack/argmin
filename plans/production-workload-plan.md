@@ -1153,6 +1153,46 @@ logical ID, key and bytes across retries, and give each attempt a distinct
 number. Keep the workload seed and logical sequence replayable across
 matched trials.
 
+The [standalone publication audit](../guides/s3-workload.md#auditing-standalone-publications)
+now follows the applied [command log](../guides/metadata-command-stream.md)
+on a dedicated single-node fixture. It compares logical PUT identities,
+keys and outcomes against distinct committed commands and checks DELETE
+counts per live key. It records a configurable post-client tail and
+rejects gaps, including commands compacted before the reader saw them.
+Compacted terminal receipts retain hashes and disposition but lack the
+key and mutation metadata. A receipt alone cannot fill a gap.
+
+On 2026-12-29 the same paired 16-PG debug fixture with a two-second
+post-exit tail exposed six gaps at the original 125 ms scrape interval.
+The reader saw 657 of 664 PUTs, so the run was inconclusive. A dedicated
+reader waiting 2 ms between passes captured every dispatched mutation
+during a concurrent test run, when the foreground burst missed four busy
+slots and one late slot. Two further runs after the suite finished each
+completed all 928 workflows. Both recorded 2,008 distinct commands without
+gaps, including 664 PUTs and 15 DELETEs. Offline replay reproduced both
+summaries. Checking each command checksum and log hash against the stopped
+databases matched 472 and 263 retained rows respectively, with the
+remaining 1,536 and 1,745 matching compacted terminal receipts. This
+confirms the command positions. Only the live capture preserved all markers.
+
+Offline replay now checks each checksum and recomputes the V1 log hash.
+Both original runs still reconcile. Removing a checksum or changing a
+hash together with the next row’s predecessor invalidated each copy.
+A further run recorded 1,890 advances across 2,008 commands. The reader
+checks the applied hash at each advance and replay checks these observations
+again. The first two archives only contain the boundary watermarks.
+These three unversioned captures cannot prove watermark completeness.
+A format 1 replay recorded 1,864 numbered advances across 2,008 commands.
+Removing all advances, or just the first, middle or last one, failed
+the completeness check.
+
+Keep the capacity gate closed. The log lacks originating S3 request IDs.
+DELETE has no logical marker, so counts cannot distinguish a missing
+publication from a compensating duplicate on the same key. A fixed tail
+also cannot establish that no later recovery is possible. Add durable
+attempt correlation, establish recovery completion and extend collection
+to replicated deployments before using these results for capacity.
+
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)
 from before the first attempt through recovery and reconciliation. Cover
 superseded writes and deletes. Count distinct committed mutations, collapsing

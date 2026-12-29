@@ -294,6 +294,69 @@ endpoint is for local experiments only. Keep the server PID file current
 across restarts. The collector uses the manifest's endpoint and verifies
 HTTPS with the same CA as the workload client.
 
+### Auditing standalone publications
+
+Use this diagnostic on one disposable, static, single-node server with no
+other traffic and a freshly prepared or reset unversioned prefix per client.
+Allow setup operations to settle. Use the loopback configuration above and
+the server PID and data directory from the paired experiment below.
+Build the decoder separately so only that binary needs storage test hooks.
+
+```bash
+cargo build -p s3-tests --bin s3-workload
+cargo build -p s3-tests --features publication-audit --bin workload-publications
+profiles=scripts/fixtures/workload
+scripts/collect-workload foreground-manifest.json "$profiles/foreground.json" audit-run \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --interference writer-manifest.json "$profiles/overwrite.json" \
+    --audit-publications 2 --revision "$(git rev-parse HEAD)"
+```
+
+`--audit-publications` enables [mutation recording](#recording-mutation-attempts)
+and takes a post-exit observation time in seconds (1 to 86400). Omit
+`--interference` for a single client. Use `--publication-decoder` to select
+a different build. Run reclaim probes separately. The reader opens each
+metadata database read-only and records the applied index and log hash
+before launching clients. It polls on a dedicated thread, waiting 2 ms
+between passes, and reads each PG's new rows and applied position in one
+SQLite snapshot. The Rust decoder checks canonical command bytes and
+recomputes IDs, checksums and chained hashes for comparison with the rows.
+The reader checks the initial hash against a retained row or compacted
+receipt (zero for an empty log). Each subsequent advance must end at a
+decoded row matching the applied hash in that snapshot. A pending slot
+at either boundary prevents complete evidence.
+
+Keep the private output directory. `publications.jsonl` contains boundary
+positions, advancing PG watermarks and projected command records including
+published keys and PUT markers. Raw command bytes travel through a pipe to
+the decoder. Offline replay recomputes each V1 log hash from the epoch,
+PG, index, previous hash and command checksum. It checks every recorded
+watermark against the chain. Only live decoding checks the command
+checksum against the original bytes.
+
+Evidence format 1 records its version at both boundaries, numbers the
+watermarks in capture order and saves the expected count at close. Replay
+requires consecutive ordinals, a matching count and a final watermark for
+every PG that advanced. The summary reports `format_version` and the
+observed `watermarks` count. A null version identifies a legacy archive.
+Replay checks any watermarks it contains but cannot establish completeness.
+
+The `publications` section of `timeline.json` counts unique commands by epoch,
+PG and index. Repeated observations of one command count once. Two commits
+with the same marker count twice. Reclaim and abandonment never count as
+publications. The verifier checks all PUT markers against outcomes and
+target keys and compares DELETE counts per key. This fixture selects live
+keys for DELETE. Failed DELETEs remain unresolved.
+
+Check `issues` and client exits separately. A history gap can mean a
+checkpoint compacted unseen rows. A missing PUT with incomplete history
+cannot establish that the server lost a write. A publication carrying a
+rejected PUT's marker remains a finding even with gaps elsewhere. A clean
+window covers only the observed interval. The server log lacks an S3
+request ID, and DELETE carries no marker. This check cannot attribute
+individual retries, exclude later recovery or certify capacity. Polling and
+decoding add load, so record these settings with the run.
+
 ### Paired reclaim experiment
 
 Use the credentials and dedicated unversioned bucket described above.

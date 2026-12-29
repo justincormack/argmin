@@ -1,6 +1,9 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) mod audit;
+
 use std::num::{NonZeroU32, NonZeroU64};
 
 use s3_types::{
@@ -9481,6 +9484,50 @@ mod tests {
                 3756148222653776369
             ]
         );
+    }
+
+    #[test]
+    fn audit_distinguishes_publications_from_reclaim_and_abandonment() {
+        let mut puts = 0;
+        let mut deletes = 0;
+        for bytes in immutable_v21_sse_s3_v5_object_command_bytes() {
+            let command = decode_metadata_command_envelope_for_test(&bytes).unwrap();
+            let observed = audit::inspect_command(&bytes, 123).unwrap();
+            assert_eq!(observed.checksum, command.checksum_crc64());
+            assert_eq!(observed.index, command.id().log_index().get());
+            assert_eq!(observed.kind, command.payload().kind_name());
+            match (command.payload(), observed.publication) {
+                (
+                    MetadataCommandPayload::CommitDirectPutObject(c),
+                    Some(audit::Publication::Put(b, k, m)),
+                ) => {
+                    assert_eq!(
+                        (&b, &k, &m),
+                        (&c.object.bucket, &c.object.key, &c.object.metadata_blob)
+                    );
+                    puts += 1;
+                }
+                (
+                    MetadataCommandPayload::DeleteObjectVersion(c),
+                    Some(audit::Publication::Delete(b, k)),
+                ) => {
+                    assert_eq!((&b, &k), (&c.bucket, &c.key));
+                    deletes += 1;
+                }
+                (
+                    MetadataCommandPayload::CommitDirectPutObject(_)
+                    | MetadataCommandPayload::DeleteObjectVersion(_),
+                    _,
+                )
+                | (_, Some(_)) => panic!("incorrect publication classification"),
+                (_, None) => {}
+            }
+            let abandoned = audit::inspect_command(&command.abandoned_log_bytes(), 123).unwrap();
+            assert_eq!(abandoned.kind, "Abandoned");
+            assert!(abandoned.publication.is_none());
+            assert!(audit::inspect_command(&bytes[..bytes.len() - 1], 123).is_err());
+        }
+        assert!(puts > 0 && deletes > 0);
     }
 
     #[test]

@@ -34,6 +34,12 @@ deep-tracing = [
 ]
 payload-read-bench = ["server-core/test-utils"]
 uat-pg-topology = ["storage/test-hooks"]
+publication-audit = ["storage/test-hooks", "server-core/test-utils"]
+
+[[bin]]
+name = "workload-publications"
+path = "src/bin/workload-publications.rs"
+required-features = ["publication-audit"]
 
 [[bin]]
 name = "uat_pg_backfill_smoke"

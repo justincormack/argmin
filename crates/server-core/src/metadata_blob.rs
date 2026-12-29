@@ -307,6 +307,16 @@ impl MetadataBlob {
         Ok(buf)
     }
 
+    /// Read one logical metadata value from a persisted test fixture.
+    #[cfg(feature = "test-utils")]
+    pub fn stored_value_for_test(data: &[u8], key: &str) -> Result<Option<String>, ServerError> {
+        Ok(Self::deserialize(data)?
+            .entries
+            .into_iter()
+            .find(|e| e.key == key)
+            .map(|e| e.value))
+    }
+
     /// Deserialize one complete storage-owned nested representation.
     pub(crate) fn deserialize(data: &[u8]) -> Result<MetadataBlob, ServerError> {
         if data.len() < MIN_BLOB_SIZE {

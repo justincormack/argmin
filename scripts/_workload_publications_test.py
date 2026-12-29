@@ -1,0 +1,282 @@
+# Copyright The Argmin Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+import io
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from _workload_publications import DELETE, PUT, History, log_hash, reconcile
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        run = "a" * 32
+        schedule = dict(mutation_run=run, concurrency=2, max_seconds=2,
+                        phases=[dict(name="overwrite", arrivals=3, workload="put-get")])
+        manifest = dict(namespace="test", dataset=dict(bucket="b", objects=2, seed=42))
+        self.launch = dict(client=dict(manifest=manifest, schedule=schedule))
+        self.rows = [dict(id=f"{run}-{seq}", sequence=seq, attempt=1, op="PUT",
+                          index=seq % 2, request_id=str(seq), error=None)
+                     for seq in range(3)]
+        self.phase = dict(name="overwrite", dispatched=3, completed=3, failed=0, operations=dict(
+            PUT=dict(completed=3, succeeded=3, errors={}),
+            GET=dict(completed=3, succeeded=3, errors={}, verified=3)))
+        self.reports = dict(client=dict(manifest=manifest, config=schedule, elapsed_us=1_000_000,
+                                        phases=[self.phase], mutations=self.rows))
+        self.start = dict(boundary="start", heads=[dict(epoch=1, index=0, hash=0, pending=0)],
+                          after_ns=1, runs=dict(client=run))
+        self.end = dict(boundary="end", heads=[dict(epoch=1, index=3, hash=0, pending=0)],
+                        exited_ns=2, before_ns=1_000_000_002, runs=dict(client=run))
+        self.commands = [dict(epoch=1, pg=0, index=i+1, checksum=i+20,
+                              kind=PUT, marker=row["id"], key=f'test/objects/{row["index"]:08}', bucket="b")
+                         for i, row in enumerate(self.rows)]
+
+        previous = 0
+        for row in self.commands:
+            row["previous"] = previous
+            previous = row["hash"] = log_hash(1, 0, row["index"], previous, row["checksum"])
+        self.end["heads"][0]["hash"] = previous
+
+    def append_fourth(self, **changes):
+        previous = self.commands[-1]["hash"]
+        row = dict(self.commands[0], previous=previous, index=4, **changes)
+        row["hash"] = log_hash(1, 0, 4, previous, row["checksum"])
+        self.commands.append(row)
+        self.end["heads"][0].update(index=4, hash=row["hash"])
+
+    def check(self):
+        return reconcile(self.launch, self.reports, [self.start, *self.commands, self.end], 1)
+
+    def test_replay_and_distinct_duplicate(self):
+        self.commands.insert(0, dict(self.commands[0]))
+        self.assertEqual(self.check()["puts"], 3)
+        self.assertEqual(self.check()["issues"], [])
+        self.append_fourth()
+        self.assertEqual(self.check()["issues"], ["duplicate_put"])
+
+    def test_rejection_after_an_overwrite_and_late_publication(self):
+        self.rows[2]["error"] = "SlowDown"
+        self.phase.update(failed=1, operations=dict(
+            PUT=dict(completed=3, succeeded=2, errors=dict(SlowDown=1)),
+            GET=dict(completed=2, succeeded=2, verified=2, errors={})))
+        late = self.commands.pop()
+        self.end["heads"][0].update(index=2, hash=self.commands[-1]["hash"])
+        self.assertEqual(self.check()["issues"], [])
+        # Recovery can publish the rejected generation and a later command
+        # can replace it before the next GET. Preserve both violations.
+        self.commands.append(late)
+        self.append_fourth()
+        self.assertEqual(self.check()["issues"], ["duplicate_put", "rejected_put_published"])
+        del self.commands[1]
+        issues = self.check()["issues"]
+        self.assertIn("history_gap", issues)
+        self.assertIn("rejected_put_published", issues)
+
+    def test_missing_request_does_not_hide_publication(self):
+        self.rows[2].update(request_id=None, error="Transport")
+        self.phase.update(failed=1, operations=dict(
+            PUT=dict(completed=3, succeeded=2, errors=dict(Transport=1)),
+            GET=dict(completed=2, succeeded=2, verified=2, errors={})))
+        issues = self.check()["issues"]
+        self.assertIn("failed_put_published", issues)
+        self.assertIn("invalid_client_evidence", issues)
+        self.assertIn("unresolved_put", issues)
+
+    def test_publication_must_match_key_and_generation(self):
+        self.commands[0]["key"] = "test/objects/00000001"
+        self.assertEqual(self.check()["issues"], ["wrong_put_key"])
+        self.commands[0]["marker"] = None
+        self.assertEqual(self.check()["issues"], ["missing_put", "unknown_put"])
+
+    def test_abandonment_and_reclaim_do_not_publish(self):
+        for kind in ("Abandoned", "DeleteObjectPayloadReclaim"):
+            self.commands[0]["kind"] = kind
+            self.assertEqual(self.check()["issues"], ["missing_put"])
+        self.commands[0]["kind"] = DELETE
+        self.assertIn("delete_count_mismatch", self.check()["issues"])
+
+    def test_storage_v1_log_hash_vector(self):
+        self.assertEqual(log_hash(0x0102030405060708, 0x11121314, 0x2122232425262728,
+                                  0x3132333435363738, 0x4142434445464748), 0x4fb42acb1485311e)
+
+    def test_complete_checksum_required_even_for_background_commands(self):
+        row = self.commands[0]
+        row["kind"] = "ReserveObjectGeneration"
+        checksum = row.pop("checksum")
+        self.assertIn("invalid_command_hash", self.check()["issues"])
+        for invalid in (None, True, -1, 2**64, float(checksum), checksum + 1):
+            row["checksum"] = invalid
+            with self.subTest(invalid=invalid):
+                self.assertIn("invalid_command_hash", self.check()["issues"])
+
+    def test_matching_adjacent_hashes_are_insufficient(self):
+        self.commands[0]["hash"] ^= 1
+        self.commands[1]["previous"] = self.commands[0]["hash"]
+        self.assertEqual(self.check()["issues"], ["invalid_command_hash"])
+
+    def test_intermediate_applied_hash_must_match(self):
+        mark = dict(watermark=0, epoch=1, index=1, hash=self.commands[0]["hash"])
+        self.commands.insert(1, mark)
+        self.assertEqual(self.check()["issues"], [])
+        mark["hash"] ^= 1
+        self.assertEqual(self.check()["issues"], ["invalid_applied_watermark"])
+
+    def test_versioned_watermark_completeness(self):
+        self.assertIsNone(self.check()["format_version"])
+        self.start["format_version"] = 1
+        self.end.update(format_version=1, watermark_count=2)
+        first = dict(watermark=0, ordinal=1, epoch=1, index=1, hash=self.commands[0]["hash"])
+        last = dict(watermark=0, ordinal=2, epoch=1, index=3, hash=self.commands[2]["hash"])
+        commands = self.commands
+        self.commands = [commands[0], first, *commands[1:], last]
+        self.assertEqual(self.check()["issues"], [])
+        self.assertEqual(self.check()["watermarks"], 2)
+        for records in (commands, [*commands, last], [commands[0], first, *commands[1:]],
+                        [commands[0], first, dict(first), *commands[1:]]):
+            self.commands = records
+            self.assertIn("incomplete_watermarks", self.check()["issues"])
+        self.commands = commands
+        self.end["watermark_count"] = 0
+        self.assertIn("incomplete_watermarks", self.check()["issues"])
+
+    def test_versioned_idle_window_and_partial_format(self):
+        self.rows.clear()
+        self.commands.clear()
+        self.phase.update(dispatched=0, completed=0, operations={})
+        self.end.update(format_version=1, watermark_count=0, heads=self.start["heads"])
+        self.assertIn("unexpected_watermark_format", self.check()["issues"])
+        self.start["format_version"] = 1
+        self.assertEqual(self.check()["issues"], [])
+        for field in ("watermark_count", "format_version"):
+            value = self.end.pop(field)
+            self.assertIn("incomplete_watermarks", self.check()["issues"])
+            self.end[field] = value
+        self.start["format_version"] = 2
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            self.check()
+
+    def test_boundaries_and_hash_chain(self):
+        self.commands[1]["previous"] = 999
+        self.assertIn("history_gap", self.check()["issues"])
+        self.commands[1]["previous"] = self.commands[0]["hash"]
+        for change in (dict(pending=1), dict(hash=999), dict(index=4), dict(epoch=2)):
+            original = self.end["heads"][0]
+            self.end["heads"][0] = dict(original, **change)
+            self.assertIn("incomplete_end_watermark", self.check()["issues"])
+            self.end["heads"][0] = original
+        self.end["before_ns"] -= 1
+        self.assertIn("incomplete_end_watermark", self.check()["issues"])
+        self.start["runs"]["client"] = "unrelated"
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_delete_evidence_is_key_specific(self):
+        # With seed 42, sequence 8 selects DELETE. Slot zero is still live.
+        cfg = self.launch["client"]["schedule"]
+        cfg["phases"].append(dict(name="delete", arrivals=6, workload={"mix": "mixed"}))
+        self.rows.append(dict(sequence=8, index=0, op="DELETE", attempt=1,
+                              id=cfg["mutation_run"] + "-8", request_id="delete", error=None))
+        self.reports["client"]["phases"].append(dict(
+            name="delete", dispatched=1, completed=1, failed=0, operations=dict(
+                DELETE=dict(completed=1, succeeded=1, errors={}))))
+        self.append_fourth(kind=DELETE, marker=None)
+        self.assertEqual(self.check()["issues"], [])
+        self.commands[-1]["key"] = "test/objects/00000001"
+        self.assertIn("delete_count_mismatch", self.check()["issues"])
+
+    def test_conflicting_replay_and_incomplete_window(self):
+        self.commands.append(dict(self.commands[1], checksum=99))
+        self.assertIn("conflicting_command", self.check()["issues"])
+        evidence = reconcile(self.launch, self.reports, [self.start, *self.commands], 1)
+        self.assertIn("incomplete_end_watermark", evidence["issues"])
+
+
+class ReaderTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "metadata.db"
+        db = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE metadata_command_replica_state
+              (singleton, cluster_epoch, applied_log_index, applied_log_hash);
+            INSERT INTO metadata_command_replica_state VALUES (0, 1, 10, -1);
+            CREATE TABLE metadata_command_terminal_receipts
+              (cluster_epoch, pg_id, log_index, log_hash);
+            INSERT INTO metadata_command_terminal_receipts VALUES (1, 0, 10, -1);
+            CREATE TABLE metadata_command_pending_slot (singleton);
+            CREATE TABLE metadata_command_log
+              (cluster_epoch, pg_id, log_index, previous_log_hash, log_hash,
+               command_checksum, abandoned, command_bytes);
+            INSERT INTO metadata_command_log VALUES (1, 0, 11, -1, 123, 5, 0, x'01');
+        """)
+        self.db = db
+        reader = self.reader = History.__new__(History)
+        reader.probe = SimpleNamespace(paths=[(path, path.stat())], connections=[db])
+        reader.out = io.StringIO()
+        reader.runs = {"client": "a" * 32}
+        reader.heads = []
+        reader.watermark_count = 0
+        self.decoded = dict(epoch=1, pg=0, index=11, checksum=5, hash=123, kind="ReserveObjectGeneration")
+        reader.decoder = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+
+    def test_applied_boundary_and_signed_hash(self):
+        self.reader.sample("start")
+        self.reader.sample()
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.reader.decoder.stdin.getvalue(), b"")
+        self.db.execute("UPDATE metadata_command_replica_state SET applied_log_index=11, applied_log_hash=123")
+        self.reader.decoder.stdout = io.BytesIO(json.dumps(self.decoded).encode())
+        self.reader.sample("end", 1)
+        start, command, mark, end = map(json.loads, self.reader.out.getvalue().splitlines())
+        self.assertEqual(start["heads"][0]["hash"], 2**64 - 1)
+        self.assertEqual(command, dict(self.decoded, previous=2**64 - 1))
+        self.assertEqual(start["format_version"], 1)
+        self.assertEqual(end["format_version"], 1)
+        self.assertEqual(end["watermark_count"], 1)
+        self.assertEqual(mark, dict(watermark=0, ordinal=1, epoch=1, index=11, hash=123, pending=0))
+        self.assertEqual(end["heads"][0]["hash"], 123)
+        self.assertFalse(self.db.in_transaction)
+
+    def test_initial_hash_checked_against_compacted_receipt(self):
+        self.db.execute("UPDATE metadata_command_terminal_receipts SET log_hash=42")
+        with self.assertRaisesRegex(ValueError, "initial publication hash"):
+            self.reader.sample("start")
+
+    def test_intermediate_hash_mismatch_stops_at_first_bad_snapshot(self):
+        self.reader.sample("start")
+        self.db.execute("UPDATE metadata_command_replica_state SET applied_log_index=11, applied_log_hash=999")
+        self.reader.decoder.stdout = io.BytesIO(json.dumps(self.decoded).encode())
+        with self.assertRaisesRegex(ValueError, "applied publication hash mismatch"):
+            self.reader.sample()
+        self.assertEqual(self.reader.heads[0]["index"], 10)
+        self.assertFalse(self.db.in_transaction)
+        mark = json.loads(self.reader.out.getvalue().splitlines()[-1])
+        self.assertEqual(mark["hash"], 999)
+
+    def test_missing_advanced_row_cannot_be_credited_from_receipt(self):
+        self.reader.sample("start")
+        self.db.execute("UPDATE metadata_command_replica_state SET applied_log_index=11, applied_log_hash=123")
+        self.db.execute("INSERT INTO metadata_command_terminal_receipts VALUES (1, 0, 11, 123)")
+        self.db.execute("DELETE FROM metadata_command_log")
+        with self.assertRaisesRegex(ValueError, "missing applied publication row"):
+            self.reader.sample()
+        self.assertEqual(self.reader.heads[0]["index"], 10)
+
+    def test_pending_and_wrong_command_identity(self):
+        self.db.execute("INSERT INTO metadata_command_pending_slot VALUES(0)")
+        with self.assertRaisesRegex(ValueError, "pending"):
+            self.reader.sample("start")
+        self.assertFalse(self.db.in_transaction)
+        self.db.execute("DELETE FROM metadata_command_pending_slot")
+        self.reader.sample("start")
+        self.db.execute("UPDATE metadata_command_replica_state SET applied_log_index=11, applied_log_hash=123")
+        for field in ("pg", "epoch", "index", "hash", "checksum"):
+            self.reader.decoder.stdout = io.BytesIO(json.dumps(dict(self.decoded, **{field: 99})).encode())
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "identity or checksum"):
+                self.reader.sample()
