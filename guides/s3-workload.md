@@ -300,11 +300,26 @@ Use this diagnostic on one disposable, static, single-node server with no
 other traffic and a freshly prepared or reset unversioned prefix per client.
 Allow setup operations to settle. Use the loopback configuration above and
 the server PID and data directory from the paired experiment below.
-Build the decoder separately so only that binary needs storage test hooks.
+Build the audit server and decoder separately so only the decoder needs
+storage test hooks. Start this server before preparing the prefixes.
 
 ```bash
+cargo build -p argmin-s3 --features local-debug-endpoints,test-publication-audit
 cargo build -p s3-tests --bin s3-workload
 cargo build -p s3-tests --features publication-audit --bin workload-publications
+```
+
+The server feature `test-publication-audit` appends the originating
+16-character S3 request ID to the random bucket-write reservation ID for
+direct and streamed PUTs and current-object DELETEs. The reservation keeps
+all 128 random bits. The identifier remains opaque to the storage protocol.
+The committed command carries the reservation proof even when another
+request helps finish publication. Recovery must never substitute the
+helper's trace. The decoder emits only the request ID from this proof.
+The feature adds 26 bytes per affected reservation ID and changes the
+command bytes and checksums. Keep it off for ordinary performance trials.
+
+```bash
 profiles=scripts/fixtures/workload
 scripts/collect-workload foreground-manifest.json "$profiles/foreground.json" audit-run \
     --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
@@ -334,8 +349,8 @@ PG, index, previous hash and command checksum. It checks every recorded
 watermark against the chain. Only live decoding checks the command
 checksum against the original bytes.
 
-Evidence format 1 records its version at both boundaries, numbers the
-watermarks in capture order and saves the expected count at close. Replay
+Evidence formats 1 and 2 record their version at both boundaries, number the
+watermarks in capture order and save the expected count at close. Replay
 requires consecutive ordinals, a matching count and a final watermark for
 every PG that advanced. The summary reports `format_version` and the
 observed `watermarks` count. A null version identifies a legacy archive.
@@ -346,16 +361,24 @@ PG and index. Repeated observations of one command count once. Two commits
 with the same marker count twice. Reclaim and abandonment never count as
 publications. The verifier checks all PUT markers against outcomes and
 target keys and compares DELETE counts per key. This fixture selects live
-keys for DELETE. Failed DELETEs remain unresolved.
+keys for DELETE.
+
+Format 2 also matches each publication to its HTTP attempt. Check the
+request ID, operation, bucket, key, PUT marker and commit order per key.
+Each successful mutation requires exactly one matching publication.
+A `SlowDown` attempt must have none. Other failures remain unresolved,
+and any publication by a failed attempt is reported independently.
+Missing or ambiguous request IDs fail verification. Older evidence has
+no request attribution and can only support the earlier checks.
 
 Check `issues` and client exits separately. A history gap can mean a
 checkpoint compacted unseen rows. A missing PUT with incomplete history
 cannot establish that the server lost a write. A publication carrying a
 rejected PUT's marker remains a finding even with gaps elsewhere. A clean
-window covers only the observed interval. The server log lacks an S3
-request ID, and DELETE carries no marker. This check cannot attribute
-individual retries, exclude later recovery or certify capacity. Polling and
-decoding add load, so record these settings with the run.
+window covers only the observed interval. The scheduled client still
+disables retries. This check cannot exclude later recovery or certify
+capacity. Polling and decoding add load, so record these settings with
+the run.
 
 ### Paired reclaim experiment
 

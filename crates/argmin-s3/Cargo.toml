@@ -24,6 +24,7 @@ openssl = [
     "tls-provider/openssl",
 ]
 local-debug-endpoints = ["server-http/local-debug-endpoints"]
+test-publication-audit = ["storage/test-publication-audit"]
 test-unauthenticated-internal-rpc = []
 test-history-frontend-exit = ["server-http/test-history-frontend-exit"]
 test-live-metadata-transfer-failpoints = []

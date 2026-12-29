@@ -819,7 +819,7 @@ impl super::StorageCluster {
         let node = self
             .local_map
             .metadata_pg_primary_node(self.operation_epoch(), PgId::new(pg_id))?;
-        let reservation_id = self.next_bucket_write_reservation_id()?;
+        let reservation_id = self.next_bucket_write_reservation_id(operation_kind)?;
         let owner_token = self.bucket_write_owner_token();
         let client = node.bucket_write_reservation_client();
         let route = self.open_bucket_write_reservation_route(
@@ -863,7 +863,7 @@ impl super::StorageCluster {
         let node = self
             .local_map
             .metadata_pg_primary_node(self.operation_epoch(), PgId::new(pg_id))?;
-        let reservation_id = self.next_bucket_write_reservation_id()?;
+        let reservation_id = self.next_bucket_write_reservation_id(operation_kind)?;
         let owner_token = self.bucket_write_owner_token();
         let client = node.bucket_write_reservation_client();
         let record = self
@@ -902,7 +902,7 @@ impl super::StorageCluster {
         let node = self
             .local_map
             .metadata_pg_primary_node(self.operation_epoch(), PgId::new(pg_id))?;
-        let reservation_id = self.next_bucket_write_reservation_id()?;
+        let reservation_id = self.next_bucket_write_reservation_id(operation_kind)?;
         let owner_token = self.bucket_write_owner_token();
         let client = node.bucket_write_reservation_client();
         let record = self

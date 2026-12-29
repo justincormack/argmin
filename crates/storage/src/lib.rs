@@ -59,6 +59,8 @@ pub(crate) mod metadata_command;
 mod node_runtime;
 pub(crate) mod peering;
 pub mod pg_topology;
+#[cfg(any(test, feature = "test-publication-audit", feature = "test-hooks"))]
+mod publication_request;
 mod shard_key_hash;
 mod standalone;
 mod static_topology;

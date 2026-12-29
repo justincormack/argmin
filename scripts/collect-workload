@@ -294,7 +294,6 @@ def run():
                               "reclaim_oldest_eligible_age", "durable_reclaim_backlog"]
     if launches:
         if args.audit_publications:
-            result["unavailable"].append("durable_request_id_correlation")
             try:
                 with (args.output / "publications.jsonl").open() as history:
                     audit = reconcile(launches, reports, map(json.loads, history), args.audit_publications)

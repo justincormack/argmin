@@ -40,6 +40,7 @@ fn main() -> Result<(), &'static str> {
             fact["bucket"] = json!(bucket.as_str());
             fact["key"] = json!(key.as_str());
             fact["marker"] = json!(marker);
+            fact["request_id"] = json!(row.request_id);
         }
         writeln!(out, "{fact}").map_err(|_| "write observation")?;
     }

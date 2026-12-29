@@ -1186,12 +1186,52 @@ A format 1 replay recorded 1,864 numbered advances across 2,008 commands.
 Removing all advances, or just the first, middle or last one, failed
 the completeness check.
 
-Keep the capacity gate closed. The log lacks originating S3 request IDs.
-DELETE has no logical marker, so counts cannot distinguish a missing
-publication from a compensating duplicate on the same key. A fixed tail
-also cannot establish that no later recovery is possible. Add durable
-attempt correlation, establish recovery completion and extend collection
-to replicated deployments before using these results for capacity.
+#### Standalone request correlation
+
+The opt-in server build `test-publication-audit` binds the original S3
+request ID when creating the bucket-write reservation. The durable
+reservation proof follows the mutation through handoff. The decoder
+extracts the request ID without emitting the reservation ID or owner token.
+The [format 2 verifier](../guides/s3-workload.md#auditing-standalone-publications)
+checks each committed PUT and DELETE against the client attempt as well
+as checking logical mutations and counts. It uses the fixture's serial
+ownership of each key to detect reordered operations. Unversioned and
+format 1 archives retain their original, more limited evidence.
+
+On 2026-12-29 the paired 16-PG debug fixture completed all 928 workflows.
+The reader matched 664 PUTs and 15 DELETEs by request ID across 2,008
+commands and 1,887 advances. After shutdown the decoder reproduced all
+105 retained publication records, including the request IDs. The other
+574 publications matched compacted receipt checksums and log hashes.
+Separate three-PUT runs at 8 MiB and 9 MiB
+matched all requests. The latter included three stream creations and six
+segment appends. A control server without the feature published all three
+test PUTs but failed request correlation as expected.
+
+Two admission checks used one HTTP permit, two 8 MiB objects and a single
+worker. The first PUT-GET succeeded. A throttled GET held the permit
+across the second arrival five seconds into the run. The second PUT in
+one trial and DELETE in the other returned `SlowDown`. Each trial recorded
+one PUT commit for the first request and none for the rejected request
+through a two-second post-client tail. The client reported failure in
+both trials. Offline replay reproduced all six results and rejected
+duplicated or swapped DELETE request IDs and reassignment to a rejected
+request. Some checks overlapped local builds or tests. These are
+correctness observations only.
+
+The same two admission checks repeated with a single key after the suite
+finished. The first PUT succeeded and the second mutation targeted that
+same key. After each `SlowDown` and the two-second observation tail, an
+independent GET returned the first PUT's mutation marker and all 8 MiB
+matched the seeded bytes. This checks rejection at HTTP admission.
+It does not exercise a write that reached metadata recovery.
+
+Keep the capacity gate closed. Controlled evidence tests distinguish
+a rejected attempt followed by a successful retry from publication by
+the rejected attempt. The generator still sends a single attempt.
+Exercise actual recovery handoff and automate generation verification after
+rejection, establish recovery completion beyond a fixed tail, and extend
+collection to replicated deployments before using results for capacity.
 
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)
 from before the first attempt through recovery and reconciliation. Cover

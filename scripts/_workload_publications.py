@@ -7,6 +7,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
+import re
 import struct
 import subprocess
 import threading
@@ -33,7 +34,7 @@ SELECT log_index, previous_log_hash, log_hash, command_checksum, abandoned, comm
 FROM metadata_command_log WHERE cluster_epoch = ? AND pg_id = ?
 AND log_index > ? AND log_index <= ? ORDER BY log_index
 """
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 MASK = (1 << 64) - 1
 PUT = "CommitDirectPutObject"
 DELETE = "DeleteObjectVersion"
@@ -169,15 +170,61 @@ class History:
         self.heads = heads
 
 
-def reconcile(launches, reports, observations, tail_seconds):
-    """Count logical PUT publications and compare DELETE totals by key.
+def request_issues(attempts, commands):
+    """Match unique committed commands to HTTP attempts, including rejected attempts."""
+    issues = set()
+    by_request = {}
+    for key, attempt in attempts:
+        request = attempt.get("request_id")
+        if not isinstance(request, str) or not re.fullmatch(r"[0-9A-Z]{16}", request):
+            issues.add("invalid_attempt_request")
+        elif request in by_request:
+            issues.add("ambiguous_request")
+        else:
+            by_request[request] = key, attempt
 
-    This fixture has one attempt per mutation. A request ID is not stored
-    with the log entry. Never infer the originating retry or DELETE from order.
-    """
+    published = Counter()
+    last = {}
+    for row in commands:
+        if row["kind"] not in (PUT, DELETE):
+            continue
+        request = row.get("request_id")
+        if not isinstance(request, str) or request not in by_request:
+            issues.add("uncorrelated_publication")
+            continue
+        key, attempt = by_request[request]
+        published[request] += 1
+        if published[request] > 1:
+            issues.add("duplicate_request_publication")
+        if attempt["error"] is not None:
+            disposition = "rejected" if attempt["error"] == "SlowDown" else "failed"
+            issues.add(f'{disposition}_{attempt["op"].lower()}_published')
+        op = "PUT" if row["kind"] == PUT else "DELETE"
+        marker = attempt["id"] if op == "PUT" else None
+        if (attempt["op"] != op or key != (row["bucket"], row["key"])
+                or row["marker"] != marker):
+            issues.add("wrong_request_publication")
+            continue
+        # A single worker owns each key and never overlaps its requests.
+        # Even two successful DELETEs of the same key have a fixed order.
+        position = attempt["sequence"], attempt["attempt"]
+        if key in last:
+            pg, prior = last[key]
+            if pg != row["pg"] or prior >= position:
+                issues.add("invalid_request_order")
+        last[key] = row["pg"], position
+    if any(a["error"] is None and not published[r] for r, (_, a) in by_request.items()):
+        issues.add("missing_request_publication")
+    return issues
+
+
+def reconcile(launches, reports, observations, tail_seconds):
+    """Check logical publications and, from format 2, originating HTTP attempts."""
     if not launches or set(launches) != set(reports) or not 1 <= tail_seconds <= 86400:
         raise ValueError("incomplete publication run")
+    attempts = []
     expected = {}
+    rejected_delete = False
     deletes = Counter()
     runs = {}
     issues = set()
@@ -192,6 +239,7 @@ def reconcile(launches, reports, observations, tail_seconds):
         runs[name] = launch["schedule"]["mutation_run"]
         for attempt in report["mutations"]:
             key = (manifest["dataset"]["bucket"], f'{manifest["namespace"]}/objects/{attempt["index"]:08}')
+            attempts.append((key, attempt))
             if attempt["op"] == "PUT":
                 if attempt["id"] in expected:
                     issues.add("ambiguous_mutation")
@@ -201,6 +249,8 @@ def reconcile(launches, reports, observations, tail_seconds):
             elif attempt["error"] is None:
                 # Generator DELETEs always target a live key.
                 deletes[key] += 1
+            elif attempt["error"] == "SlowDown":
+                rejected_delete = True
             else:
                 issues.add("unresolved_delete")
 
@@ -219,7 +269,7 @@ def reconcile(launches, reports, observations, tail_seconds):
     # Unversioned archives had no completeness claim. Require both
     # boundaries to agree so losing the closing count cannot downgrade a run.
     versioned = "format_version" in start
-    if versioned and (type(start["format_version"]) is not int or start["format_version"] != FORMAT_VERSION):
+    if versioned and (type(start["format_version"]) is not int or start["format_version"] not in (1, FORMAT_VERSION)):
         raise ValueError("unsupported publication evidence format")
     watermark_count = 0
     marked = heads.copy()
@@ -290,7 +340,7 @@ def reconcile(launches, reports, observations, tail_seconds):
             issues.add("duplicate_put")
 
     if versioned:
-        if (not end or type(end.get("format_version")) is not int or end["format_version"] != FORMAT_VERSION
+        if (not end or type(end.get("format_version")) is not int or end["format_version"] != start["format_version"]
                 or not unsigned(end.get("watermark_count")) or end["watermark_count"] != watermark_count
                 or marked != heads):
             issues.add("incomplete_watermarks")
@@ -304,6 +354,13 @@ def reconcile(launches, reports, observations, tail_seconds):
         issues.add("incomplete_end_watermark")
     if any(error is None and not puts[marker] for marker, (_, error) in expected.items()):
         issues.add("missing_put")
+    if start.get("format_version") == 2:
+        issues.update(request_issues(attempts, seen.values()))
+    else:
+        if rejected_delete:
+            issues.add("unresolved_delete")
+        if any("request_id" in row for row in seen.values()):
+            issues.add("unexpected_request_format")
     if deletes != removed:
         issues.add("delete_count_mismatch")
     return dict(format_version=start.get("format_version"), watermarks=watermark_count,

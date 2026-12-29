@@ -6510,11 +6510,14 @@ impl StorageCluster {
             == Some(proof))
     }
 
-    fn next_bucket_write_reservation_id(&self) -> Result<String, StoreError> {
-        self.next_bucket_write_coordination_id(
+    fn next_bucket_write_reservation_id(&self, _operation_kind: &str) -> Result<String, StoreError> {
+        let id = self.next_bucket_write_coordination_id(
             "bucket-write-",
             "generate bucket write reservation id",
-        )
+        )?;
+        #[cfg(feature = "test-publication-audit")]
+        let id = crate::publication_request::bind(id, _operation_kind);
+        Ok(id)
     }
 
     fn next_bucket_write_drain_id(&self) -> Result<String, StoreError> {

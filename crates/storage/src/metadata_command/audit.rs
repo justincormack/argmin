@@ -14,6 +14,7 @@ pub struct CommandObservation {
     pub hash: u64,
     pub kind: &'static str,
     pub publication: Option<Publication>,
+    pub request_id: Option<String>,
 }
 
 pub enum Publication {
@@ -33,12 +34,17 @@ pub fn inspect_command(bytes: &[u8], previous: u64) -> Result<CommandObservation
         previous,
         checksum,
     );
-    let (kind, publication) = match header.kind() {
-        MetadataCommandLogEntryKind::Abandoned { .. } => ("Abandoned", None),
+    let (kind, publication, request_id) = match header.kind() {
+        MetadataCommandLogEntryKind::Abandoned { .. } => ("Abandoned", None, None),
         MetadataCommandLogEntryKind::Applied => {
             let command = decode_metadata_command_envelope_inner(bytes)
                 .map_err(|_| "invalid applied command")?;
             let kind = command.payload().kind_name();
+            let request_id = command
+                .payload()
+                .primary_bucket_write_reservation_proof()
+                .and_then(|proof| crate::publication_request::extract(&proof.reservation_id))
+                .map(str::to_owned);
             let publication = match command.payload {
                 MetadataCommandPayload::CommitDirectPutObject(c) => Some(Publication::Put(
                     c.object.bucket,
@@ -50,7 +56,7 @@ pub fn inspect_command(bytes: &[u8], previous: u64) -> Result<CommandObservation
                 }
                 _ => None,
             };
-            (kind, publication)
+            (kind, publication, request_id)
         }
     };
     Ok(CommandObservation {
@@ -61,5 +67,6 @@ pub fn inspect_command(bytes: &[u8], previous: u64) -> Result<CommandObservation
         hash: hash.value(),
         kind,
         publication,
+        request_id,
     })
 }

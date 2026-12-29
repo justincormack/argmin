@@ -9,7 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from _workload_publications import DELETE, PUT, History, log_hash, reconcile
+from _workload_publications import DELETE, PUT, History, log_hash, reconcile, request_issues
 
 
 class PublicationTests(unittest.TestCase):
@@ -155,7 +155,7 @@ class PublicationTests(unittest.TestCase):
             value = self.end.pop(field)
             self.assertIn("incomplete_watermarks", self.check()["issues"])
             self.end[field] = value
-        self.start["format_version"] = 2
+        self.start["format_version"] = 3
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.check()
 
@@ -193,6 +193,76 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("conflicting_command", self.check()["issues"])
         evidence = reconcile(self.launch, self.reports, [self.start, *self.commands], 1)
         self.assertIn("incomplete_end_watermark", evidence["issues"])
+
+
+    def test_request_evidence_is_required_and_bound_to_the_put(self):
+        self.start["format_version"] = 2
+        self.end.update(format_version=2, watermark_count=1)
+        for i, (attempt, row) in enumerate(zip(self.rows, self.commands, strict=True)):
+            attempt["request_id"] = row["request_id"] = f"{i:016}"
+        self.commands.append(dict(watermark=0, ordinal=1, epoch=1, index=3, hash=self.commands[2]["hash"]))
+        self.assertEqual(self.check()["issues"], [])
+        first, _, third, _ = self.commands
+        first["request_id"], third["request_id"] = third["request_id"], first["request_id"]
+        self.assertIn("wrong_request_publication", self.check()["issues"])
+        del first["request_id"]
+        self.assertIn("uncorrelated_publication", self.check()["issues"])
+        first["request_id"] = third["request_id"]
+        self.assertIn("duplicate_request_publication", self.check()["issues"])
+        self.assertIn("missing_request_publication", self.check()["issues"])
+        self.start["format_version"] = self.end["format_version"] = 1
+        self.assertIn("unexpected_request_format", self.check()["issues"])
+
+    def test_rejected_delete_requires_request_aware_evidence(self):
+        self.launch["client"]["schedule"]["phases"].append(
+            dict(name="delete", arrivals=6, workload={"mix": "mixed"}))
+        self.rows.append(dict(sequence=8, index=0, op="DELETE", attempt=1,
+                              id=self.start["runs"]["client"] + "-8",
+                              request_id="D" * 16, error="SlowDown"))
+        self.reports["client"]["phases"].append(dict(
+            name="delete", dispatched=1, completed=1, failed=1, operations=dict(
+                DELETE=dict(completed=1, succeeded=0, errors=dict(SlowDown=1)))))
+        self.assertIn("unresolved_delete", self.check()["issues"])
+        self.start["format_version"] = 2
+        self.end.update(format_version=2, watermark_count=1)
+        for i, command in enumerate(self.commands):
+            self.rows[i]["request_id"] = command["request_id"] = f"{i:016}"
+        self.commands.append(dict(watermark=0, ordinal=1, epoch=1, index=3, hash=self.commands[2]["hash"]))
+        self.assertEqual(self.check()["issues"], [])
+        self.commands.pop()
+        self.append_fourth(kind=DELETE, marker=None, request_id="D" * 16)
+        self.commands.append(dict(watermark=0, ordinal=1, epoch=1, index=4, hash=self.commands[3]["hash"]))
+        self.assertIn("rejected_delete_published", self.check()["issues"])
+
+    def test_rejected_attempt_cannot_hide_behind_a_successful_retry(self):
+        # The client currently disables retries. Exercise the attempt join
+        # separately with the same logical ID and two different HTTP IDs.
+        key = ("b", self.commands[0]["key"])
+        first = dict(self.rows[0], request_id="A" * 16, error="SlowDown")
+        retry = dict(first, attempt=2, request_id="B" * 16, error=None)
+        attempts = [(key, first), (key, retry)]
+        rejected = dict(self.commands[0], request_id=first["request_id"])
+        committed = dict(rejected, request_id=retry["request_id"], index=2)
+        self.assertEqual(request_issues(attempts, [committed]), set())
+        self.assertIn("rejected_put_published", request_issues(attempts, [rejected, committed]))
+        self.assertIn("missing_request_publication", request_issues(attempts, [rejected]))
+
+    def test_delete_counts_cannot_mask_the_wrong_request(self):
+        key = ("b", self.commands[0]["key"])
+        attempts = [(key, dict(self.rows[0], op="DELETE", sequence=i, request_id=f"{i:016}"))
+                    for i in range(2)]
+        a, b = [dict(self.commands[0], kind=DELETE, marker=None, request_id=r["request_id"])
+                for _, r in attempts]
+        b["index"] = 2
+        self.assertEqual(request_issues(attempts, [a, b]), set())
+        self.assertIn("invalid_request_order", request_issues(attempts, [b, a]))
+        wrong = dict(b, request_id=a["request_id"])
+        issues = request_issues(attempts, [a, wrong])
+        self.assertIn("missing_request_publication", issues)
+        self.assertIn("duplicate_request_publication", issues)
+        attempts[1][1]["error"] = "SlowDown"
+        self.assertIn("rejected_delete_published", request_issues(attempts, [a, b]))
+        self.assertEqual(request_issues(attempts, [a]), set())
 
 
 class ReaderTests(unittest.TestCase):
@@ -236,8 +306,8 @@ class ReaderTests(unittest.TestCase):
         start, command, mark, end = map(json.loads, self.reader.out.getvalue().splitlines())
         self.assertEqual(start["heads"][0]["hash"], 2**64 - 1)
         self.assertEqual(command, dict(self.decoded, previous=2**64 - 1))
-        self.assertEqual(start["format_version"], 1)
-        self.assertEqual(end["format_version"], 1)
+        self.assertEqual(start["format_version"], 2)
+        self.assertEqual(end["format_version"], 2)
         self.assertEqual(end["watermark_count"], 1)
         self.assertEqual(mark, dict(watermark=0, ordinal=1, epoch=1, index=11, hash=123, pending=0))
         self.assertEqual(end["heads"][0]["hash"], 123)
