@@ -4023,6 +4023,20 @@ impl PgStore {
             .map_err(PendingMetadataCommandSlotInsertError::definitive)?;
         let route_dependencies = Self::pending_metadata_command_route_dependency_sidecar(command);
         self.with_pending_slot_insert_transaction(|| {
+            // A direct PUT builder proposes an index so that the caller knows
+            // the exact command even if the insert reply is lost. Claim only
+            // the next position under the same write transaction as the slot.
+            // Never renumber a proposal built against an older snapshot.
+            if matches!(
+                command.payload(),
+                MetadataCommandPayload::CommitDirectPutObject(_)
+            ) {
+                let state = self.metadata_command_replica_state()?;
+                self.validate_metadata_command_record_position(node_id, command, &state)?;
+                if !Self::metadata_command_is_next_record_position(command, &state) {
+                    return Err(self.metadata_command_log_conflict(node_id, command));
+                }
+            }
             // Drain clearing performs the inverse check under the same SQLite
             // write serialization: either the mark slot protects its drain,
             // or a clear that linearized first makes this insert impossible.

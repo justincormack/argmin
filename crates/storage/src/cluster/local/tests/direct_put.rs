@@ -2330,18 +2330,29 @@ fn direct_put_pending_install_race_keeps_bucket_write_proof_for_retry() {
     );
 
     let hook_ran = Arc::new(AtomicBool::new(false));
-    let action_calls = Arc::new(AtomicUsize::new(0));
+    let mut action_calls = 0;
     let hook_cluster = Arc::clone(&second_cluster);
     let hook_map = Arc::clone(&second_map);
     let hook_bucket = bucket.clone();
     let hook_req = winner_req.clone();
     let hook_written_shards = winner_written.written_shards.clone();
     let hook_ran_for_closure = Arc::clone(&hook_ran);
+    let local_pg_lock = first_map
+        .runtime_state()
+        .metadata_command_pg_lock(PgId::new(2));
+    let action_pg_lock = Arc::clone(&local_pg_lock);
+    let build_checks = Arc::new(AtomicUsize::new(0));
+    let checks_before_insert = Arc::clone(&build_checks);
     let _hook_guard = first_cluster.test_install_before_metadata_command_pending_install_hook(
         Arc::new(move || {
             if hook_ran_for_closure.swap(true, Ordering::SeqCst) {
                 return;
             }
+            assert_eq!(checks_before_insert.load(Ordering::SeqCst), 1);
+            assert!(
+                local_pg_lock.try_lock().is_none(),
+                "a local writer could reuse the candidate index before insertion"
+            );
             let pg_id = PgId::new(2);
             let shard_batch: Vec<(&ShardKey, WriteAck)> = hook_written_shards
                 .iter()
@@ -2373,13 +2384,33 @@ fn direct_put_pending_install_race_keeps_bucket_write_proof_for_retry() {
         }),
     );
 
-    let calls_for_action = Arc::clone(&action_calls);
     first_cluster
         .commit_direct_put_object_from_payload_shards(
             &loser_req,
             &loser_written.written_shards,
-            move |snapshot| {
-                calls_for_action.fetch_add(1, Ordering::SeqCst);
+            |snapshot| {
+                assert!(
+                    action_pg_lock.try_lock().is_some(),
+                    "preconditions must run outside PG admission"
+                );
+                // The initial slot probe is over. The builder reads the slot
+                // again when choosing the candidate log index on the primary.
+                let lock = Arc::clone(&action_pg_lock);
+                let checks = Arc::clone(&build_checks);
+                first_map
+                    .metadata_pg_primary_node(ClusterEpoch::INITIAL, PgId::new(2))
+                    .unwrap()
+                    .storage_node()
+                    .get_pg(2)
+                    .unwrap()
+                    .test_after_pending_slot_row_read(move || {
+                        assert!(
+                            lock.try_lock().is_none(),
+                            "direct PUT must hold PG admission while choosing the log index"
+                        );
+                        checks.fetch_add(1, Ordering::SeqCst);
+                    });
+                action_calls += 1;
                 assert!(snapshot.existing_etag.is_none());
                 Ok::<(), ()>(())
             },
@@ -2387,9 +2418,9 @@ fn direct_put_pending_install_race_keeps_bucket_write_proof_for_retry() {
         .unwrap()
         .unwrap();
     assert!(hook_ran.load(Ordering::SeqCst));
+    assert_eq!(build_checks.load(Ordering::SeqCst), 2);
     assert_eq!(
-        action_calls.load(Ordering::SeqCst),
-        2,
+        action_calls, 2,
         "direct PUT must rerun after install contention while keeping its write proof"
     );
     assert!(pending_metadata_command_for_test(&first_map, PgId::new(2), &bucket).is_none());

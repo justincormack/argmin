@@ -115,6 +115,14 @@ For a new metadata mutation:
    is visible enough for retry/recovery and acting-set convergence has been
    proven, or an explicit command path owns an equivalent cleanup proof.
 
+For a fresh direct PUT, the primary first proposes a log index when building
+the command. The frontend needs the exact envelope before dispatching the
+insert so it can resolve a lost reply. The primary checks the next position
+against the replica state inside the existing pending-slot write transaction.
+Only a successful insert claims that position. An exact replay can observe
+the same slot. A competing proposal must never be renumbered in place because
+its snapshot may have changed. No SQLite transaction spans the two RPCs.
+
 A failure before publication-start uses the caller's finite work budget. Once
 publication-start may have been recorded, publication confirmation uses its own
 short absolute deadline and retries only the exact installed command. The

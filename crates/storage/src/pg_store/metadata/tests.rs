@@ -10063,6 +10063,47 @@ fn recovered_object_delete_commands_reject_mismatched_reclaim_roots_before_mutat
 }
 
 #[test]
+fn direct_put_pending_slot_claims_only_the_next_log_position() {
+    let tmp = test_util::tempdir();
+    let store = PgStore::open(tmp.path(), 1).unwrap();
+    let bucket = trusted_bucket_name("direct-put-slot");
+    let key = trusted_object_key("object");
+    let reservation_id = SessionId::try_from("73".repeat(16)).unwrap();
+    let first = direct_put_terminal_cleanup_command(&bucket, &key, &reservation_id);
+    let gap = MetadataCommandEnvelope::new(
+        MetadataCommandId::new(
+            ClusterEpoch::INITIAL,
+            PgId::new(1),
+            MetadataCommandLogIndex::new(2).unwrap(),
+        ),
+        first.payload().clone(),
+    );
+    assert!(matches!(
+        store.try_insert_pending_metadata_command_slot(0, &gap, Some(&bucket)),
+        Err(StoreError::MetadataCommandLogGap {
+            log_index: 2,
+            expected_log_index: 1,
+            ..
+        })
+    ));
+    assert!(store
+        .pending_metadata_command_envelope(0, ClusterEpoch::INITIAL)
+        .unwrap()
+        .is_none());
+    for _ in 0..2 {
+        store
+            .try_insert_pending_metadata_command_slot(0, &first, Some(&bucket))
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .pending_metadata_command_envelope(0, ClusterEpoch::INITIAL)
+            .unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
 fn already_applied_direct_put_command_cleans_terminal_staging_on_apply() {
     let tmp = test_util::tempdir();
     let store = PgStore::open(tmp.path(), 1).unwrap();

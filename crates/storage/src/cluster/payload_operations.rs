@@ -5261,12 +5261,20 @@ impl StorageCluster {
         // repeatedly publish allocator commands that obstruct each other's commits.
         // Snapshots, authorization, and route authority are still revalidated below.
         let mut reserved_version_id = None;
-        // Fresh preparation has already registered its validated witness and
-        // carries the evaluated snapshot required for installation. An observed
-        // pending command instead restores acknowledgements under command-owned
-        // authority; restoration failure must not run caller-owned cleanup.
+        let validate_payload = || {
+            self.validate_registered_payload_shard_acks(
+                req.data_pg_id,
+                req.ec,
+                &req.segment_okh,
+                req.segment_vid,
+                &shard_batch,
+            )
+        };
         enum DirectPutPreparation<'attempt> {
-            Fresh(SnapshotSensitiveEvaluatedAttempt<'attempt>),
+            Fresh {
+                evaluated_attempt: SnapshotSensitiveEvaluatedAttempt<'attempt>,
+                first_insert: Result<bool, MetadataCommandPendingSlotInsertError>,
+            },
             MatchingPending,
         }
         let matches_put = |commit: &crate::metadata_command::CommitDirectPutObjectCommand| {
@@ -5282,7 +5290,7 @@ impl StorageCluster {
             check_direct_put_work_before_command_ownership!(
                 "direct PUT metadata retry budget exhausted"
             );
-            let (mut command, mut preparation) = loop {
+            let (mut command, preparation) = loop {
                 require_direct_put_route_before_command_ownership!();
                 check_direct_put_work_before_command_ownership!(
                     "direct PUT metadata pending retry budget exhausted"
@@ -5462,9 +5470,28 @@ impl StorageCluster {
                         cleanup_direct_put_attempt_before_command_ownership!();
                         return Err(error);
                     }
+                    // Validate the staged shards before choosing a log index. Reading
+                    // the shards after building lets other writers take that index
+                    // while we are still doing payload IO.
+                    if let Err(error) = validate_payload() {
+                        cleanup_direct_put_attempt_before_command_ownership!();
+                        return Err(error);
+                    }
                     let durable_shard_integrity = integrity_witness.durable_record();
-                    let command = match direct_put_metadata_route
-                        .build_direct_put_commit_command_until(
+                    check_direct_put_work_before_command_ownership!(
+                        "direct PUT command install retry budget exhausted"
+                    );
+                    // Serialize only construction and the first insert on this frontend.
+                    // Return the exact candidate even on an uncertain insert. Release
+                    // the guard before any observation, cleanup, drain or retry.
+                    let deadline = work_budget.deadline();
+                    let build_and_insert = || {
+                        let pg_lock = self.local_map.runtime_state().metadata_command_pg_lock(pg_id);
+                        let _guard = lock_metadata_command_pg_until(&pg_lock, deadline)
+                            .ok_or_else(|| crate::node_client::storage_rpc_deadline_expired(
+                                "acquire metadata command PG for direct PUT construction",
+                            ))?;
+                        let command = direct_put_metadata_route.build_direct_put_commit_command_until(
                             BuildDirectPutCommitCommandReq {
                                 request: req,
                                 shard_integrity: Some(&durable_shard_integrity),
@@ -5472,9 +5499,27 @@ impl StorageCluster {
                                 expected_snapshot: &snapshot,
                                 bucket_write_reservation: &effective_bucket_write_reservation,
                             },
-                            work_budget.deadline(),
-                        ) {
-                        Ok(command) => command,
+                            deadline,
+                        )?;
+                        self.maybe_run_before_metadata_command_pending_install_hook();
+                        let first_insert = self
+                            .try_set_pending_metadata_command_for_bucket_locked_with_effect_fence_until(
+                                pg_id,
+                                &req.bucket,
+                                &command,
+                                Some(effect_fence),
+                                deadline,
+                            )
+                            .map(|inserted| inserted.is_some());
+                        Ok((command, first_insert))
+                    };
+                    match build_and_insert() {
+                        Ok((command, first_insert)) => {
+                            break (command, DirectPutPreparation::Fresh {
+                                evaluated_attempt,
+                                first_insert,
+                            });
+                        }
                         Err(error @ ObjectPgActionError::StaleDirectPutCommitSnapshot) => {
                             sleep_direct_put_before_command_ownership_after_contention!(
                                 Some(error), "direct PUT stale snapshot retry budget exhausted"
@@ -5551,8 +5596,7 @@ impl StorageCluster {
                                 "direct PUT command build retry budget exhausted"
                             );
                         }
-                    };
-                    break (command, DirectPutPreparation::Fresh(evaluated_attempt));
+                    }
                 };
 
                 let matching_direct_put = match command.payload() {
@@ -5843,62 +5887,46 @@ impl StorageCluster {
                 );
             };
 
-            let needs_matching_ack_restore = matches!(
-                preparation,
-                DirectPutPreparation::MatchingPending
-            ) && matches!(command.payload(), MetadataCommandPayload::CommitDirectPutObject(commit) if commit.staging.is_none());
-            if needs_matching_ack_restore {
-                // Current staged writes register acknowledgements under the issued
-                // deadline before installing their command. Validate those rows below
-                // without granting a delayed retry fresh write authority.
-                let stored_segment_size = req.encryption.segment_stored_size(req.size)
-                    .ok_or_else(|| ObjectPgActionError::Store(StoreError::PayloadShardSetMismatch {
-                        reason: "direct PUT segment has invalid stored codec geometry".to_string(),
-                    }))?;
-                let integrity_witness = Self::build_payload_shard_integrity_witness(
-                    req.data_pg_id,
-                    req.ec,
-                    &req.segment_okh,
-                    req.segment_vid,
-                    stored_segment_size,
-                    req.segment_crc64,
-                    &shard_batch,
-                )?;
-                #[cfg(test)]
-                self.maybe_run_before_direct_put_payload_ack_registration_hook()?;
-                self.register_matching_direct_put_payload_shard_acks(&command, &integrity_witness)?;
-            }
-            if let Err(error) = self.validate_registered_payload_shard_acks(
-                req.data_pg_id,
-                req.ec,
-                &req.segment_okh,
-                req.segment_vid,
-                &shard_batch,
-            ) {
-                if matches!(preparation, DirectPutPreparation::Fresh(_)) {
-                    cleanup_direct_put_attempt_before_command_ownership!();
+            if matches!(preparation, DirectPutPreparation::MatchingPending) {
+                if matches!(command.payload(), MetadataCommandPayload::CommitDirectPutObject(commit) if commit.staging.is_none()) {
+                    // Current staged writes register acknowledgements under the issued
+                    // deadline before installing their command. Validate those rows below
+                    // without granting a delayed retry fresh write authority.
+                    let stored_segment_size = req.encryption.segment_stored_size(req.size)
+                        .ok_or_else(|| ObjectPgActionError::Store(StoreError::PayloadShardSetMismatch {
+                            reason: "direct PUT segment has invalid stored codec geometry".to_string(),
+                        }))?;
+                    let integrity_witness = Self::build_payload_shard_integrity_witness(
+                        req.data_pg_id,
+                        req.ec,
+                        &req.segment_okh,
+                        req.segment_vid,
+                        stored_segment_size,
+                        req.segment_crc64,
+                        &shard_batch,
+                    )?;
+                    #[cfg(test)]
+                    self.maybe_run_before_direct_put_payload_ack_registration_hook()?;
+                    self.register_matching_direct_put_payload_shard_acks(&command, &integrity_witness)?;
                 }
-                return Err(error);
+                validate_payload()?;
             }
-            if let DirectPutPreparation::Fresh(evaluated_attempt) = &mut preparation {
-                check_direct_put_work_before_command_ownership!(
-                    "direct PUT command install retry budget exhausted"
-                );
-                self.maybe_run_before_metadata_command_pending_install_hook();
+            let fresh = matches!(preparation, DirectPutPreparation::Fresh { .. });
+            if let DirectPutPreparation::Fresh { mut evaluated_attempt, first_insert } = preparation {
                 let install_deadline = work_budget.deadline();
                 let mut install_may_have_applied = false;
+                let mut insert = first_insert;
                 let install = loop {
-                    match self
-                        .install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified(
-                            publisher,
-                            pg_id,
-                            &req.bucket,
-                            &command,
-                            Some(effect_fence),
-                            &mut work_budget,
-                            &mut install_may_have_applied,
-                            evaluated_attempt,
-                        ) {
+                    match self.resolve_snapshot_sensitive_install(
+                        publisher,
+                        pg_id,
+                        &req.bucket,
+                        &command,
+                        insert,
+                        &mut work_budget,
+                        &mut install_may_have_applied,
+                        &mut evaluated_attempt,
+                    ) {
                         Ok(install) => break install,
                         Err(failure) => {
                             let SnapshotSensitiveInstallFailure {
@@ -5936,7 +5964,16 @@ impl StorageCluster {
                                 match work_budget.sleep_after_contention(
                                     "direct PUT pending install drain retry budget exhausted",
                                 ) {
-                                    Ok(()) => continue,
+                                    Ok(()) => {
+                                        insert = self.try_install_pending_metadata_command_for_bucket_with_effect_fence_until(
+                                            pg_id,
+                                            &req.bucket,
+                                            &command,
+                                            Some(effect_fence),
+                                            install_deadline,
+                                        );
+                                        continue;
+                                    },
                                     Err(budget_error) if install_may_have_applied => {
                                         let deadline = Instant::now()
                                             + request_ops::METADATA_COMMAND_PUBLICATION_CONFIRM_BUDGET;
@@ -6018,7 +6055,7 @@ impl StorageCluster {
                     }
                 }
             }
-            break (command, matches!(preparation, DirectPutPreparation::Fresh(_)));
+            break (command, fresh);
         };
 
         let mut command = command;

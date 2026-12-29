@@ -4701,16 +4701,46 @@ impl StorageCluster {
         install_may_have_applied: &mut bool,
         evaluated_attempt: &mut SnapshotSensitiveEvaluatedAttempt<'_>,
     ) -> Result<SnapshotSensitiveInstallOutcome, SnapshotSensitiveInstallFailure> {
-        let outcome = self
-            .install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified_inner(
-                publisher,
-                pg_id,
-                bucket,
-                command,
-                effect_fence,
-                work_budget,
-                install_may_have_applied,
-            )?;
+        let insert = self.try_install_pending_metadata_command_for_bucket_with_effect_fence_until(
+            pg_id,
+            bucket,
+            command,
+            effect_fence,
+            work_budget.deadline(),
+        );
+        self.resolve_snapshot_sensitive_install(
+            publisher,
+            pg_id,
+            bucket,
+            command,
+            insert,
+            work_budget,
+            install_may_have_applied,
+            evaluated_attempt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_snapshot_sensitive_install(
+        &self,
+        publisher: impl crate::metadata_command::SnapshotSensitiveMetadataCommandPublisher,
+        pg_id: PgId,
+        bucket: &BucketName,
+        command: &MetadataCommandEnvelope,
+        insert: Result<bool, MetadataCommandPendingSlotInsertError>,
+        work_budget: &mut RequestWorkBudget,
+        install_may_have_applied: &mut bool,
+        evaluated_attempt: &mut SnapshotSensitiveEvaluatedAttempt<'_>,
+    ) -> Result<SnapshotSensitiveInstallOutcome, SnapshotSensitiveInstallFailure> {
+        let outcome = self.classify_snapshot_sensitive_install(
+            publisher,
+            pg_id,
+            bucket,
+            command,
+            insert,
+            work_budget,
+            install_may_have_applied,
+        )?;
         if outcome == SnapshotSensitiveInstallOutcome::ReinspectSnapshot {
             evaluated_attempt.require_snapshot_reinspection();
         }
@@ -4718,23 +4748,17 @@ impl StorageCluster {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_snapshot_sensitive_metadata_command_or_drain_with_work_budget_classified_inner(
+    fn classify_snapshot_sensitive_install(
         &self,
         publisher: impl crate::metadata_command::SnapshotSensitiveMetadataCommandPublisher,
         pg_id: PgId,
         bucket: &BucketName,
         command: &MetadataCommandEnvelope,
-        effect_fence: Option<AdmittedRouteEffectFence>,
+        insert: Result<bool, MetadataCommandPendingSlotInsertError>,
         work_budget: &mut RequestWorkBudget,
         install_may_have_applied: &mut bool,
     ) -> Result<SnapshotSensitiveInstallOutcome, SnapshotSensitiveInstallFailure> {
-        match self.try_install_pending_metadata_command_for_bucket_with_effect_fence_until(
-            pg_id,
-            bucket,
-            command,
-            effect_fence,
-            work_budget.deadline(),
-        ) {
+        match insert {
             Ok(true) => Ok(SnapshotSensitiveInstallOutcome::Installed),
             Err(error)
                 if matches!(

@@ -160,9 +160,16 @@ existing best-effort Drop attempt; this is not a durable handoff. Accepted-comma
 abandonment and post-apply cleanup have separate ownership rules and are not
 covered by this pre-publication completion claim.
 
-A Direct PUT can encounter a conflicting command after reading an empty
-pending slot, either while allocating a log index or while installing the
-candidate. If it transfers that command to authorized recovery before its own
+A fresh Direct PUT validates its registered shards before joining the
+frontend's FIFO for the object PG. Keep the same turn from the primary's
+command build through the first pending-slot insert. Release it before
+handling the result, including recovery, cleanup and backoff. Preconditions
+and shard IO run outside this turn. The original deadline covers the wait
+and both calls.
+
+Another frontend can still win after an empty slot observation, either
+while building the candidate or while installing it. If the PUT transfers
+that command to authorized recovery before its own
 installation, wait within the original work budget and recheck the snapshot.
 This applies across keys because generation cleanup also needs the shared
 slot. An uncertain installation retains its own publication and cleanup rules.

@@ -930,6 +930,50 @@ IO, other worker debt and the publication
 checks below. Creation time alone cannot establish eligibility. Keep the capacity
 gate closed.
 
+#### Direct PUT command contention
+
+On 2026-12-29 a temporary frontend diagnostic counted calls through the
+pending-envelope helpers by caller, including empty observations. With one
+PG the busiest callers were direct PUT preparation, generation reservation
+and inspection after a failed snapshot-sensitive install. Multiple callers
+observed the same command. These counts alone cannot distinguish a retry
+by one request from independent requests waiting for the same command.
+The earlier [recovery work](completed/multihost-transition-plan.md) already
+coalesces drains of an exact command within a frontend.
+
+Fresh direct PUTs chose a candidate index before checking registered
+shards and reading their contents. Moving those reads before construction
+alone still gave 9414 and 9447 probes in two exploratory one-PG runs.
+The [changed path](../guides/object-concurrency.md) also keeps one local
+FIFO turn through construction and the first insert. The primary checks
+the proposed position in the pending-slot transaction. An independent
+frontend can still win. The loser must recheck its snapshot.
+
+Each comparison used fresh debug frontend and storage processes on tmpfs,
+a Unix socket, eight HTTP permits, 32 RPC slots, EC 1+0 and two 64-object
+prefixes with 8192-byte objects. The paired `foreground.json` and
+`overwrite.json` schedules offered 928 workflows. Both builds logged probes
+after preparation through collector exit, including background work. Build
+and insert columns count probes after direct PUT build conflicts and shared
+snapshot-sensitive pending-slot conflicts respectively. Both are subsets
+of total probes. Rows are in execution order.
+
+| PGs | Build | Completed | Missed | Probes | Per completion | Build conflicts | Insert conflicts |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1b149756 | 641 | 287 | 9392 | 14.65 | 447 | 1605 |
+| 1 | Changed | 778 | 150 | 9067 | 11.65 | 1072 | 123 |
+| 1 | Changed | 817 | 111 | 8788 | 10.76 | 1066 | 87 |
+| 1 | 1b149756 | 665 | 263 | 9033 | 13.58 | 533 | 1409 |
+| 16 | Changed | 928 | 0 | 4180 | 4.50 | 6 | 5 |
+| 16 | 1b149756 | 928 | 0 | 4173 | 4.50 | 0 | 4 |
+
+All dispatched workflows succeeded and all timelines passed collection
+checks. Each one-PG run exited nonzero for busy generator slots. Fewer
+collisions reached insertion, but more were observed during construction.
+Further work should attribute repeated build attempts and generation
+probes to logical requests across frontends. These short instrumented
+trials cannot establish sustainable capacity.
+
 #### Write publication evidence
 
 Complete this part of slice 8 before using slice 9 to certify capacity.
