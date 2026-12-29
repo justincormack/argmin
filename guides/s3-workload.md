@@ -605,7 +605,18 @@ local diagnostics. It depends on the current schema and checkpoint cadence.
 
 #### Replaying discovery after the queue empties
 
-Add `--verify-safety-scan` to the `--verify-overwrites 120` command above.
+For capacity deferrals use the ordinary `--verify-overwrites 120` run above.
+When a slot opens in a PG that turned away work, the scanner can bring
+the next pass forward to one second after it observes the request.
+`reclaim_scan_capacity_rescheduled_total` counts shortened deadlines.
+Several PGs can share one pass. A request during a scan waits until the
+pass ends. An earlier deadline, including an existing retry, stays in place.
+Check the counter alongside `reclaim_scan_due_in_us`, PG visits, worker
+completions and durable rows. Admission can still delay the scan.
+
+To check periodic discovery specifically, add `--verify-safety-scan` to
+the `--verify-overwrites 120` command above. Early drain from capacity
+rescheduling cannot verify periodic discovery.
 Use this for a dedicated reproduction with one scanner and a fresh process.
 Keep the reader running across the ordinary 60-second safety interval and
 allow time for follow-up passes. A run with no residual at zero depth
@@ -636,8 +647,8 @@ checks still apply.
 
 - `reclaim_scan_*` covers shared discovery for payload reclaim and bucket
   deletion. PG visits include empty PGs. A completed pass may require a
-  retry after finding a row or encountering an error. Startup, route refresh
-  and one-second retry passes earn no new safety starts. `next_pg` is the
+  retry after finding a row or encountering an error. Startup, route refresh,
+  capacity rescheduling and retry passes earn no new safety starts. `next_pg` is the
   resume cursor when present. `due_in_us` measures scheduled delay and
   `progress_age_us` measures time since a batch advanced through a PG.
   `busy_us_total` sums batch elapsed time, excluding delays between batches.

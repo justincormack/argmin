@@ -2246,7 +2246,7 @@ impl Coordinator {
         BucketCorsResult::new(result, source)
     }
 
-    fn loaded_bucket_subresource_body(
+    pub(super) fn loaded_bucket_subresource_body(
         value: &LoadedBucketValue<String>,
     ) -> Result<Option<String>, ServerError> {
         match value {

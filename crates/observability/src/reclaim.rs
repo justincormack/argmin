@@ -26,6 +26,7 @@ struct Discovery {
     refreshes: u64,
     passes: u64,
     retry_required: u64,
+    capacity_reschedules: u64,
     safety_starts: u64,
     safety_finishes: u64,
     safety: bool,
@@ -56,6 +57,10 @@ pub fn admission_denied(due: Instant) {
     state.due = Some(due);
 }
 
+pub fn capacity_rescheduled(due: Instant) {
+    discovery().reschedule_for_capacity(due);
+}
+
 pub fn batch_started() {
     discovery().start();
 }
@@ -72,6 +77,12 @@ pub fn batch_finished(
 }
 
 impl Discovery {
+    fn reschedule_for_capacity(&mut self, due: Instant) {
+        self.capacity_reschedules += 1;
+        self.safety = false;
+        self.due = Some(due);
+    }
+
     fn start(&mut self) {
         if !self.in_pass && self.safety {
             self.safety_starts += 1;
@@ -130,6 +141,10 @@ pub fn scan_metrics() -> Vec<(&'static str, u128)> {
         ("reclaim_scan_route_refresh_total", s.refreshes.into()),
         ("reclaim_scan_pass_total", s.passes.into()),
         ("reclaim_scan_retry_required_total", s.retry_required.into()),
+        (
+            "reclaim_scan_capacity_rescheduled_total",
+            s.capacity_reschedules.into(),
+        ),
         ("reclaim_scan_safety_started_total", s.safety_starts.into()),
         (
             "reclaim_scan_safety_finished_total",
@@ -276,6 +291,29 @@ mod tests {
         let s = execution();
         assert_eq!((s.active, s.completed), (0, 1));
         assert!(s.last_completion.is_some());
+    }
+
+    #[test]
+    fn capacity_reschedule_does_not_count_as_periodic_discovery() {
+        let mut s = Discovery::default();
+        let due = Instant::now();
+        s.start();
+        s.finish(
+            ScanStep::CleanPass,
+            8,
+            0,
+            None,
+            Duration::ZERO,
+            due + Duration::from_secs(60),
+        );
+        s.reschedule_for_capacity(due);
+        assert_eq!(s.due, Some(due));
+        s.start();
+        s.finish(ScanStep::CleanPass, 8, 0, None, Duration::ZERO, due);
+        assert_eq!(s.capacity_reschedules, 1);
+        assert_eq!((s.safety_starts, s.safety_finishes), (0, 0));
+        s.start();
+        assert_eq!(s.safety_starts, 1);
     }
 
     #[test]

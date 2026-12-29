@@ -34,6 +34,7 @@ SCAN_COUNTERS = {
         "pass", "retry_required", "safety_started", "safety_finished")
 }
 COUNTERS = SCAN_COUNTERS | {
+    "reclaim_scan_capacity_rescheduled_total",
     rpc.REGISTRATIONS,
     "reclaim_worker_busy_us_total", "reclaim_worker_completed_total",
     "reclaim_worker_missing_root_total", "reclaim_worker_deferred_total",

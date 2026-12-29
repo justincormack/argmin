@@ -55,7 +55,12 @@ fn object_payload_reclaim_capacity_counts_dequeued_work_until_finished() {
         ReclaimQueueInsert::PgCapacityDeferred
     );
 
+    assert!(!runtime_state.take_reclaim_scan_request());
     runtime_state.finish_object_payload_reclaim_work(&bucket, &key_a, generation_a);
+    assert!(runtime_state.take_reclaim_scan_request());
+    assert!(!runtime_state.take_reclaim_scan_request());
+    runtime_state.finish_object_payload_reclaim_work(&bucket, &key_b, generation_b);
+    assert!(!runtime_state.take_reclaim_scan_request());
     assert_eq!(
         runtime_state.enqueue_object_payload_reclaim(&bucket, &key_c, generation_c, 0),
         ReclaimQueueInsert::Queued

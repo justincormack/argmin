@@ -994,13 +994,16 @@ impl Coordinator {
             "bucket={:?}",
             name
         );
-        self.require_storage_route_admission(admission)?;
         let authorized = self.authorize_load_bucket_cors_config_for(name);
-        admission
-            .active_bucket_route(&authorized.bucket)
-            .map_err(super::map_store_failure)?
-            .get_bucket_subresource(storage::OpaqueBucketSubresourceKind::Cors)
-            .map_err(Self::map_bucket_snapshot_load_error)
+        // A deleting bucket retains its subresources until finalization.
+        // Read visibility and CORS together on the admitted route.
+        let bucket = self.bucket_handle_loader().load_bucket_on_admitted_route(
+            admission,
+            &authorized.bucket,
+            None,
+            BucketHandleRequest::new().requiring_cors_view(),
+        )?;
+        Self::loaded_bucket_subresource_body(bucket.cors())
     }
 
     pub fn delete_bucket_cors_on_admitted_route(

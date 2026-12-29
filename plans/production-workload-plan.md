@@ -7,7 +7,8 @@
 > The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
 > The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
-> attempts with existing server limits and feedback loops unchanged.
+> attempts. [Capacity-triggered discovery](#capacity-triggered-discovery) now
+> shortens the wait after a PG regains queue capacity.
 > See the [roadmap](README.md#active-plan-inventory).
 
 Slice 1 uses a single size and unversioned bucket, a unique manifest-owned
@@ -651,6 +652,45 @@ at 57.13 seconds. Reanalysis of the raw samples with the HTTP and SQLite
 ordering check reproduced the result. The workload command exited nonzero
 because the generators missed 20 writer arrivals and one reader arrival.
 All dispatched workflows succeeded. The replay overlapped local validation.
+
+#### Capacity-triggered discovery
+
+After a PG rejects a payload root at its outstanding limit, the next
+completion on that PG requests a scan. The scanner coalesces requests
+between passes and shortens a long idle wait to the existing one-second
+retry delay. It preserves the cursor, admission checks, eight-PG batch
+limit and one-root-per-PG selection. [Early passes](../guides/s3-workload.md#replaying-discovery-after-the-queue-empties)
+do not count as periodic safety scans. The normal safety interval still
+covers lost hints and work discovered after restart.
+
+On 2026-12-29 the standalone debug disk replay used 16 PGs, 64 objects of
+8192 bytes per prefix, `read-through-drain.json` and `overwrite.json`.
+The initial sample had 22.91 seconds until periodic discovery. One
+capacity reschedule was visible by 0.52 seconds and the first additional
+pass finished by 1.77 seconds. The first zero-outstanding observation
+after the burst still had 66 durable rows and 539 worker completions.
+By 28.27 seconds all 605 completions were visible. The next clean pass
+restored the safety interval. From baseline through that pass, 26 passes
+visited 416 PGs in 156245 µs of combined scan time, with six admission
+denials and zero inspection errors.
+
+The collector confirmed drain 20.63 seconds after writer exit. All
+dispatched workflows succeeded, with three writer and five reader misses.
+The run exited nonzero. Compilation overlapped recovery and later sample
+gaps invalidated the admission timeline. A tmpfs trial had no sampled
+reclaim pressure. Neither trial establishes sustainable capacity.
+
+A repeat on disk after validation had no sampling or drain issues.
+The first additional pass finished by 1.65 seconds with 21.51 seconds
+originally left on the timer. Through the next clean pass, discovery
+visited 304 PGs in 144817 µs across 19 passes. The collector confirmed
+drain 13.50 seconds after writer exit. One periodic pass later started
+and finished. The worker recorded 600 completions, nine recovery retries
+and zero terminal failures. There were no inspection errors. All 785
+read workflows and 600 dispatched overwrites succeeded. Eight of 608
+writer arrivals missed busy generator slots, so the run exited nonzero.
+These runs test discovery timing. Keep the capacity gate closed and
+measure fairness and scan cost on larger maps under sustained pressure.
 
 #### HTTP and maintenance admission
 

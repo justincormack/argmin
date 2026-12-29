@@ -1567,6 +1567,7 @@ impl From<&PgRouteSnapshot> for LocalPgRoute {
 
 #[derive(Debug)]
 pub(crate) struct LocalClusterRuntimeState {
+    reclaim_scan_requested: AtomicBool,
     reclaim_queue: (Mutex<LocalReclaimQueueState>, Condvar),
     active_object_payload_reclaims: Mutex<HashSet<LocalReclaimRoot>>,
     object_payload_lease_node_health: Mutex<ObjectPayloadLeaseNodeHealth>,
@@ -2114,10 +2115,16 @@ struct LocalReclaimQueueState {
     work_queue: VecDeque<ReclaimWorkItem>,
     queued_objects: HashSet<LocalReclaimRoot>,
     outstanding_objects: HashMap<LocalReclaimRoot, u32>,
-    object_payload_outstanding_by_pg: HashMap<u32, usize>,
+    object_payload_outstanding_by_pg: HashMap<u32, PayloadReclaimAdmission>,
     queued_bucket_delete_begins: HashSet<LocalBucketDeleteBeginRoot>,
     queued_bucket_deletes: HashSet<BucketDeleteFinalizeRoot>,
     bucket_delete_admissions: HashMap<BucketDeleteFinalizeRoot, LocalBucketDeleteAdmissionState>,
+}
+
+#[derive(Debug, Default)]
+struct PayloadReclaimAdmission {
+    outstanding: usize,
+    capacity_deferred: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2311,6 +2318,7 @@ impl LocalClusterRuntimeState {
 
     fn new() -> Self {
         Self {
+            reclaim_scan_requested: AtomicBool::new(false),
             reclaim_queue: (
                 Mutex::new(LocalReclaimQueueState {
                     work_queue: VecDeque::new(),
@@ -2879,6 +2887,10 @@ impl LocalClusterRuntimeState {
         })
     }
 
+    pub(crate) fn take_reclaim_scan_request(&self) -> bool {
+        self.reclaim_scan_requested.swap(false, Ordering::Acquire)
+    }
+
     pub(crate) fn enqueue_object_payload_reclaim_for_pg(
         &self,
         bucket: &BucketName,
@@ -2893,20 +2905,18 @@ impl LocalClusterRuntimeState {
             Self::emit_reclaim_queue_action(&state, "object_payload", "deduplicate");
             return ReclaimQueueInsert::Deduplicated;
         }
-        let outstanding = state
+        let admission = state
             .object_payload_outstanding_by_pg
-            .get(&pg_id)
-            .copied()
-            .unwrap_or(0);
-        if outstanding >= OBJECT_PAYLOAD_RECLAIM_MAX_OUTSTANDING_PER_PG {
+            .entry(pg_id)
+            .or_default();
+        if admission.outstanding >= OBJECT_PAYLOAD_RECLAIM_MAX_OUTSTANDING_PER_PG {
+            admission.capacity_deferred = true;
             Self::emit_reclaim_queue_action(&state, "object_payload", "pg_capacity_deferred");
             return ReclaimQueueInsert::PgCapacityDeferred;
         }
+        admission.outstanding += 1;
         state.queued_objects.insert(root.clone());
         state.outstanding_objects.insert(root.clone(), pg_id);
-        state
-            .object_payload_outstanding_by_pg
-            .insert(pg_id, outstanding + 1);
         state
             .work_queue
             .push_back(ReclaimWorkItem::ObjectPayload(root));
@@ -2931,9 +2941,13 @@ impl LocalClusterRuntimeState {
             return;
         };
         state.queued_objects.remove(&root);
-        if let Some(outstanding) = state.object_payload_outstanding_by_pg.get_mut(&pg_id) {
-            *outstanding = outstanding.saturating_sub(1);
-            if *outstanding == 0 {
+        if let Some(admission) = state.object_payload_outstanding_by_pg.get_mut(&pg_id) {
+            admission.outstanding -= 1;
+            if std::mem::take(&mut admission.capacity_deferred) {
+                // One full discovery pass covers all PGs. Keep no rejected keys in memory.
+                self.reclaim_scan_requested.store(true, Ordering::Release);
+            }
+            if admission.outstanding == 0 {
                 state.object_payload_outstanding_by_pg.remove(&pg_id);
             }
         }

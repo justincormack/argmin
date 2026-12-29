@@ -4537,6 +4537,10 @@ impl super::StorageCluster {
         }
     }
 
+    pub(crate) fn take_reclaim_scan_request(&self) -> bool {
+        self.local_map.runtime_state().take_reclaim_scan_request()
+    }
+
     /// Poll for work already present in the process-local reclaim queue.
     ///
     /// Durable discovery is owned by the caller's explicit scan cadence and is

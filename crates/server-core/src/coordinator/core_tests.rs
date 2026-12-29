@@ -12919,6 +12919,15 @@ fn frontend_coordinators_share_one_reclaim_sweeper_per_storage_handle() {
 
 #[test]
 fn reclaim_worker_rediscovers_capacity_deferred_root_while_idle() {
+    check_capacity_deferred_reclaim(false);
+}
+
+#[test]
+fn reclaim_worker_rediscovers_capacity_deferred_root_after_clean_scan() {
+    check_capacity_deferred_reclaim(true);
+}
+
+fn check_capacity_deferred_reclaim(after_clean_scan: bool) {
     const TOKEN: DeterministicFaultToken =
         DeterministicFaultToken::new("reclaim-worker-idle-return");
 
@@ -12949,52 +12958,56 @@ fn reclaim_worker_rediscovers_capacity_deferred_root_while_idle() {
         &["first-", "second-", "capacity-deferred-"],
     );
     let bucket_name = trusted_bucket_name(bucket);
-    let mut reclaim_roots = Vec::new();
-    for key in &keys {
-        test_helpers::put_object(
-            &coord,
-            &PutObjectRequest {
-                encryption: WriteEncryptionRequest::none(),
-                policy_context: PutObjectPolicyContext::default(),
-                object_lock: ObjectLockState::default(),
-                object: object_request_with_expected_owner(bucket, key, test_requester(), None),
-                data: key.as_bytes(),
-                metadata: &MetadataBlob::new(),
-                system_metadata: &SystemMetadata::EMPTY,
-                tags: None,
-                cond: NO_WRITE,
-                acl: NO_PUT_OBJECT_ACL.into(),
-            },
-        )
-        .unwrap();
-        let object_key = trusted_object_key(key);
-        let reclaim_subject = storage::test_support::capture_object_payload_reclaim_subject(
-            &storage_cluster,
-            &bucket_name,
-            &object_key,
-            VersionId::Null,
-        )
-        .unwrap();
-        coord
-            .delete_object(&delete_object_request(
-                bucket,
-                key,
-                None,
-                test_requester(),
-                false,
-                NO_DELETE,
-            ))
+    let queue_deletes = || {
+        let mut reclaim_roots = Vec::new();
+        for key in &keys {
+            test_helpers::put_object(
+                &coord,
+                &PutObjectRequest {
+                    encryption: WriteEncryptionRequest::none(),
+                    policy_context: PutObjectPolicyContext::default(),
+                    object_lock: ObjectLockState::default(),
+                    object: object_request_with_expected_owner(bucket, key, test_requester(), None),
+                    data: key.as_bytes(),
+                    metadata: &MetadataBlob::new(),
+                    system_metadata: &SystemMetadata::EMPTY,
+                    tags: None,
+                    cond: NO_WRITE,
+                    acl: NO_PUT_OBJECT_ACL.into(),
+                },
+            )
             .unwrap();
-        reclaim_roots.push(reclaim_subject);
-    }
-    assert!(
-        reclaim_roots.iter().all(|subject| {
-            storage::test_support::object_payload_has_reclaim_root(&storage_cluster, subject)
-                .unwrap()
-        }),
-        "all durable roots must exist before the reclaim worker starts"
-    );
+            let object_key = trusted_object_key(key);
+            let reclaim_subject = storage::test_support::capture_object_payload_reclaim_subject(
+                &storage_cluster,
+                &bucket_name,
+                &object_key,
+                VersionId::Null,
+            )
+            .unwrap();
+            coord
+                .delete_object(&delete_object_request(
+                    bucket,
+                    key,
+                    None,
+                    test_requester(),
+                    false,
+                    NO_DELETE,
+                ))
+                .unwrap();
+            reclaim_roots.push(reclaim_subject);
+        }
+        assert!(
+            reclaim_roots.iter().all(|subject| {
+                storage::test_support::object_payload_has_reclaim_root(&storage_cluster, subject)
+                    .unwrap()
+            }),
+            "all durable roots must exist before releasing the worker"
+        );
 
+        reclaim_roots
+    };
+    let startup_roots = (!after_clean_scan).then(queue_deletes);
     let gate = DeterministicFaultGate::new(TOKEN);
     let gate_for_hook = Arc::clone(&gate);
     let _hook_guard = install_reclamation_test_hooks(ReclamationTestHooks {
@@ -13009,23 +13022,32 @@ fn reclaim_worker_rediscovers_capacity_deferred_root_while_idle() {
         setup_coordinator_with_only_reclaim_worker(storage_handle, Arc::clone(&storage_cluster));
     let _gate_release_guard = gate.release_on_drop();
     gate.wait_until_arrived(Duration::from_secs(10));
-    let root_presence = reclaim_roots
-        .iter()
-        .map(|subject| {
-            storage::test_support::object_payload_has_reclaim_root(&storage_cluster, subject)
-        })
-        .collect::<Vec<_>>();
-    gate.release();
-    let root_presence = root_presence
-        .into_iter()
-        .map(Result::unwrap)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        root_presence,
-        [false, false, true],
-        "the worker must return from an empty queue poll after the queued roots drain and before the capacity-deferred root is rediscovered"
-    );
+    let reclaim_roots = if let Some(reclaim_roots) = startup_roots {
+        let root_presence = reclaim_roots
+            .iter()
+            .map(|subject| {
+                storage::test_support::object_payload_has_reclaim_root(&storage_cluster, subject)
+            })
+            .collect::<Vec<_>>();
+        gate.release();
+        let root_presence = root_presence
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            root_presence,
+            [false, false, true],
+            "the deferred root must survive the first empty queue poll"
+        );
 
+        reclaim_roots
+    } else {
+        // The startup scan saw an empty PG. Hold the only worker idle
+        // until the third deletion has exceeded the PG admission cap.
+        let roots = queue_deletes();
+        gate.release();
+        roots
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let remaining = reclaim_roots
@@ -17088,6 +17110,42 @@ fn bucket_tagging_mutations_reuse_the_command_incarnation_read() {
         (1..=2).contains(&reads.load(Ordering::SeqCst)),
         "DELETE repeated bucket reads"
     );
+}
+
+#[test]
+fn http_cors_lookup_hides_deleting_bucket_before_finalization() {
+    let tmp = test_util::tempdir();
+    let storage = open_test_storage_cluster(tmp.path(), &[0]);
+    let coord = setup_same_process_coordinator_with_storage_cluster_without_background_sweepers(
+        Arc::clone(&storage),
+    );
+    let name = "cors-delete";
+    coord
+        .create_bucket_for_owner("default-owner", name, false)
+        .unwrap();
+    let cors = "<CORSConfiguration><CORSRule><AllowedMethod>PUT</AllowedMethod><AllowedOrigin>https://example.com</AllowedOrigin></CORSRule></CORSConfiguration>";
+    coord
+        .put_bucket_cors(&put_bucket_config_request_with_expected_owner(
+            name,
+            cors,
+            test_requester(),
+            None,
+        ))
+        .unwrap();
+    let bucket = trusted_bucket_name(name);
+    let admission = coord.admit_storage_route_for_request().unwrap();
+    assert_eq!(
+        coord
+            .load_bucket_cors_config(&admission, &bucket)
+            .unwrap()
+            .as_deref(),
+        Some(cors)
+    );
+    storage.test_begin_current_bucket_delete(&bucket).unwrap();
+    assert!(matches!(
+        coord.load_bucket_cors_config(&admission, &bucket),
+        Err(ServerError::BucketNotFound { .. })
+    ));
 }
 
 #[test]

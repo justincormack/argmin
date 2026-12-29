@@ -403,26 +403,6 @@ fn take_scheduled_reclaim_work(
     )
 }
 
-fn enqueue_durable_reclaim_work_with_active_exclusions_if_due(
-    storage_node: &Arc<StorageCluster>,
-    admission: &Arc<StorageMaintenanceAdmission>,
-    active_roots: &Mutex<ActiveReclaimRoots>,
-    schedule: &mut DurableReclaimScanSchedule,
-) {
-    let (objects, begins, finalizers) = active_roots
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .exclusions();
-    enqueue_durable_reclaim_work_if_due(
-        storage_node,
-        admission,
-        &objects,
-        &begins,
-        &finalizers,
-        schedule,
-    );
-}
-
 fn acknowledge_duplicate_reclaim_hint(
     queue_owner: &StorageCluster,
     work: &ReclaimWorkItem,
@@ -771,11 +751,18 @@ impl DurableReclaimScanSchedule {
 fn enqueue_durable_reclaim_work_if_due(
     storage_node: &Arc<StorageCluster>,
     admission: &Arc<StorageMaintenanceAdmission>,
-    excluded_object_payload_roots: &HashSet<ObjectPayloadReclaimRoot>,
-    excluded_bucket_delete_begin_roots: &HashSet<BucketDeleteBeginRoot>,
-    excluded_bucket_delete_finalize_roots: &HashSet<BucketDeleteFinalizeRoot>,
+    active_roots: &Mutex<ActiveReclaimRoots>,
     schedule: &mut DurableReclaimScanSchedule,
 ) {
+    // A PG already visited in this pass may have regained capacity. Leave
+    // that request pending until the next pass can cover the entire map.
+    if !schedule.pass_in_progress && storage_node.take_reclaim_scan_request() {
+        let due = Instant::now() + RECLAIM_DURABLE_SCAN_INCOMPLETE_RETRY;
+        if due < schedule.next_scan_at {
+            schedule.next_scan_at = due;
+            observability::reclaim::capacity_rescheduled(due);
+        }
+    }
     if Instant::now() < schedule.next_scan_at {
         return;
     }
@@ -784,22 +771,23 @@ fn enqueue_durable_reclaim_work_if_due(
         schedule.next_pg_id = None;
         schedule.retry_pass_required = false;
     }
-    let excluded_bucket_names = excluded_bucket_delete_finalize_roots
-        .iter()
-        .map(|root| root.bucket.clone())
-        .collect();
     let Some(_scan_permit) = admission.try_reclaim_cleanup() else {
         schedule.next_scan_at = Instant::now() + OBJECT_PAYLOAD_RECLAIM_PG_RETRY_COOLDOWN;
         observability::reclaim::admission_denied(schedule.next_scan_at);
         return;
     };
+    let (objects, begins, finalizers) = active_roots
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .exclusions();
+    let excluded_bucket_names = finalizers.iter().map(|root| root.bucket.clone()).collect();
     observability::reclaim::batch_started();
     let started = Instant::now();
     let batch = storage_node.enqueue_durable_reclaim_work_batch_excluding(
         schedule.next_pg_id,
         RECLAIM_DURABLE_SCAN_BATCH_PGS,
-        excluded_object_payload_roots,
-        excluded_bucket_delete_begin_roots,
+        &objects,
+        &begins,
         &excluded_bucket_names,
     );
     let scan_completed_at = Instant::now();
@@ -983,7 +971,7 @@ fn run_reclaim_worker(
     while !stop.load(Ordering::SeqCst) {
         let current = storage_handle.current();
         if scans_durable_roots {
-            enqueue_durable_reclaim_work_with_active_exclusions_if_due(
+            enqueue_durable_reclaim_work_if_due(
                 &current,
                 &admission,
                 &active_roots,
@@ -1312,7 +1300,7 @@ fn run_reclaim_worker(
 
         if pending_work.is_none() {
             if scans_durable_roots {
-                enqueue_durable_reclaim_work_with_active_exclusions_if_due(
+                enqueue_durable_reclaim_work_if_due(
                     &execution_node,
                     &admission,
                     &active_roots,
@@ -1376,6 +1364,50 @@ mod tests {
 
     fn test_bucket_name(name: &str) -> BucketName {
         BucketName::try_from(name.to_string()).expect("test bucket name must be valid")
+    }
+
+    #[test]
+    fn capacity_recovery_between_batches_survives_until_the_scan_pass_finishes() {
+        let tmp = test_util::tempdir();
+        let last_pg = u32::try_from(RECLAIM_DURABLE_SCAN_BATCH_PGS).unwrap();
+        let storage = StorageCluster::open_static_local_nodes(
+            tmp.path(),
+            &[crate::NodeId::new(0)],
+            &(0..=last_pg).collect::<Vec<_>>(),
+            crate::EcShape { k: 1, m: 0 },
+        )
+        .unwrap();
+        let admission = Arc::new(StorageMaintenanceAdmission::new());
+        let active = Mutex::new(ActiveReclaimRoots::default());
+        let mut schedule = DurableReclaimScanSchedule::immediate();
+        enqueue_durable_reclaim_work_if_due(&storage, &admission, &active, &mut schedule);
+        assert!(schedule.pass_in_progress);
+        assert_eq!(schedule.next_pg_id, Some(last_pg));
+
+        // Fill a PG already visited, defer one generation, then free a slot.
+        // Queue hints alone keep the remaining batch clean so a normal retry
+        // cannot mask a lost request.
+        let bucket = test_bucket_name("capacity-recovery");
+        let key = (0..100)
+            .map(|i| ObjectKey::try_from(format!("key-{i}")).unwrap())
+            .find(|key| storage.object_payload_reclaim_pg_id(&bucket, key) < last_pg)
+            .unwrap();
+        for i in 1..=3 {
+            storage.enqueue_object_payload_reclaim(&bucket, &key, GenerationId::new(i).unwrap());
+        }
+        assert!(!storage.take_reclaim_scan_request());
+        let Some(ReclaimWorkItem::ObjectPayload((bucket, key, generation))) =
+            storage.try_take_reclaim_work()
+        else {
+            panic!("expected a queued payload root");
+        };
+        storage.finish_object_payload_reclaim_work(&bucket, &key, generation);
+
+        enqueue_durable_reclaim_work_if_due(&storage, &admission, &active, &mut schedule);
+        assert!(!schedule.pass_in_progress);
+        assert_eq!(schedule.next_pg_id, None);
+        assert!(storage.take_reclaim_scan_request());
+        assert!(!storage.take_reclaim_scan_request());
     }
 
     #[test]

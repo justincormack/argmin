@@ -203,9 +203,10 @@ The [paired reclaim replay](production-workload-plan.md#reclaim-diagnostic-repla
 found durable work remaining after admitted work reached zero. Track the
 number and oldest age of eligible durable roots separately from queue and
 outstanding counts. Distinguish retryable metadata contention from other
-errors. Measure whether a PG that hits its cap should request another bounded
-scan when capacity returns, including fairness and scan cost under sustained
-overload.
+errors. A PG that deferred work at its cap now requests a bounded scan
+when capacity returns. [Measure](../guides/s3-workload.md#replaying-discovery-after-the-queue-empties)
+scan cost, fairness and drain under sustained overload, including sparse
+deferrals on large maps.
 
 Useful controls:
 
