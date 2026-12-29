@@ -45,16 +45,23 @@ MIX_CUTOFFS = {
 }
 
 
+STREAM_STEP = 0x9e3779b97f4a7c15
+
+
+def stream_word(seed):
+    mask = (1 << 64) - 1
+    x = (seed + STREAM_STEP) & mask
+    x = ((x ^ (x >> 30)) * 0xbf58476d1ce4e5b9) & mask
+    x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & mask
+    return x ^ (x >> 31)
+
+
 def scheduled_op(workload, seed, sequence):
     if workload == "put-get":
         return "PUT"
     if workload == "head-get":
         return "HEAD"
-    mask = (1 << 64) - 1
-    x = ((seed ^ sequence) + 0x9e3779b97f4a7c15) & mask
-    x = ((x ^ (x >> 30)) * 0xbf58476d1ce4e5b9) & mask
-    x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & mask
-    roll = (x ^ (x >> 31)) % 100
+    roll = stream_word(seed ^ sequence) % 100
     return ("GET", "HEAD", "PUT", "DELETE", "LIST")[bisect_right(MIX_CUTOFFS[workload["mix"]], roll)]
 
 

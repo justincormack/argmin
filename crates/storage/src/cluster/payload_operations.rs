@@ -2791,6 +2791,12 @@ impl StorageCluster {
                     }
                 };
             }
+            #[cfg(feature = "test-publication-handoff")]
+            if route_mode == MetadataCommandRouteMode::Recovery
+                && matches!(completion, PendingObjectMetadataCommandCompletion::Applied)
+            {
+                crate::publication_request::handoff::record(command, "applied");
+            }
             Ok(completion.into_outcome())
         }
     }
@@ -6357,6 +6363,13 @@ impl StorageCluster {
                 };
             #[cfg(not(test))]
             let injected_uncertainty = false;
+            #[cfg(feature = "test-publication-handoff")]
+            let injected_uncertainty = if apply_as_new && crate::publication_request::handoff::inject(&command) {
+                work_budget.expire_for_test();
+                true
+            } else {
+                injected_uncertainty
+            };
             let mut apply = if injected_uncertainty {
                 let id = command.id();
                 Err(ObjectPgActionError::Store(
@@ -6404,6 +6417,8 @@ impl StorageCluster {
                         {
                             recovery_guard.mark_irreversible_handoff(resolution);
                             self.relinquish_metadata_command_recovery_guard(recovery_guard);
+                            #[cfg(feature = "test-publication-handoff")]
+                            crate::publication_request::handoff::record(&command, "relinquished");
                             continue 'direct_recovery;
                         }
                         apply = self

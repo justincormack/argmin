@@ -6515,7 +6515,7 @@ impl StorageCluster {
             "bucket-write-",
             "generate bucket write reservation id",
         )?;
-        #[cfg(feature = "test-publication-audit")]
+        #[cfg(any(test, feature = "test-publication-audit"))]
         let id = crate::publication_request::bind(id, _operation_kind);
         Ok(id)
     }

@@ -38,7 +38,7 @@ pub(crate) fn bind(mut reservation: String, operation: &str) -> String {
     reservation
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-hooks", feature = "test-publication-handoff"))]
 pub(crate) fn extract(reservation: &str) -> Option<&str> {
     let (nonce, request) = reservation
         .strip_prefix("bucket-write-")?
@@ -78,5 +78,52 @@ mod tests {
         assert_eq!(extract(&base), None);
         let _invalid = attach("not a request ID");
         assert_eq!(bind(base.clone(), "delete-current-object"), base);
+    }
+}
+
+// Disposable server only. Arm one exact bucket/key after dataset preparation.
+// Never use a request header to enable fault injection.
+#[cfg(feature = "test-publication-handoff")]
+pub(crate) mod handoff {
+    use crate::metadata_command::{MetadataCommandEnvelope, MetadataCommandPayload};
+    use std::sync::OnceLock;
+
+    static INJECTED: OnceLock<String> = OnceLock::new();
+
+    fn origin(command: &MetadataCommandEnvelope) -> Option<&str> {
+        let MetadataCommandPayload::CommitDirectPutObject(put) = command.payload() else {
+            return None;
+        };
+        super::extract(&put.bucket_write_reservation.reservation_id)
+    }
+
+    pub(crate) fn inject(command: &MetadataCommandEnvelope) -> bool {
+        let MetadataCommandPayload::CommitDirectPutObject(put) = command.payload() else {
+            return false;
+        };
+        let Some(request) = origin(command) else {
+            return false;
+        };
+        let Ok(target) = std::env::var("ARGMIN_TEST_PUBLICATION_HANDOFF") else {
+            return false;
+        };
+        target.split_once('/') == Some((put.object.bucket.as_str(), put.object.key.as_str()))
+            && INJECTED.set(request.to_owned()).is_ok()
+    }
+
+    pub(crate) fn record(command: &MetadataCommandEnvelope, event: &str) {
+        let Some(request) = INJECTED.get() else {
+            return;
+        };
+        if origin(command) == Some(request.as_str()) {
+            let id = command.id();
+            eprintln!(
+                "publication-handoff {event} request={request} epoch={} pg={} index={} checksum={}",
+                id.cluster_epoch().get(),
+                id.pg_id().get(),
+                id.log_index().get(),
+                command.checksum_crc64()
+            );
+        }
     }
 }

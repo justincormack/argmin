@@ -7394,6 +7394,15 @@ fn direct_put_irreversible_handoff_wakes_static_authorized_recovery() {
         payload,
     )
     .unwrap();
+    // Only the original reservation sees this context. The recovery worker
+    // must publish its proof even after the request context is gone.
+    let origin = "0123456789ABCDEF";
+    let trace = observability::AttachedTrace::new(observability::TraceContext::from_ids(
+        observability::TraceContextIds {
+            request_id: origin.into(),
+            trace_id: "handoff".into(),
+        },
+    ));
     let commit_req = direct_put_commit_req(
         &cluster,
         DirectPutCommitReqFixture {
@@ -7407,6 +7416,7 @@ fn direct_put_irreversible_handoff_wakes_static_authorized_recovery() {
         },
     );
 
+    drop(trace);
     let inject_once = Arc::new(AtomicBool::new(true));
     let inject_once_for_hook = Arc::clone(&inject_once);
     let hook_bucket = bucket.clone();
@@ -7495,6 +7505,39 @@ fn direct_put_irreversible_handoff_wakes_static_authorized_recovery() {
             .storage_node()
             .get_pg(object_pg)
             .unwrap();
+        let last = pg
+            .metadata_command_replica_state()
+            .unwrap()
+            .applied_log_index;
+        let entries = pg
+            .retained_metadata_command_log_entries(
+                node_id.as_u32(),
+                ClusterEpoch::INITIAL,
+                MetadataCommandLogIndex::new(1).unwrap(),
+                MetadataCommandLogIndex::new(last).unwrap(),
+            )
+            .unwrap();
+        let mut publications = Vec::new();
+        for entry in entries {
+            if let crate::metadata_command::MetadataCommandLogRangeEntryKind::Applied(command) =
+                entry.kind
+            {
+                let row = crate::metadata_command::audit::inspect_command(
+                    &command.command_bytes(),
+                    entry.previous_log_hash.value(),
+                )
+                .unwrap();
+                assert_eq!(row.hash, entry.log_hash.value());
+                if row.publication.is_some() {
+                    publications.push(row.request_id);
+                }
+            }
+        }
+        assert_eq!(
+            publications,
+            [Some(origin.to_owned())],
+            "replica {node_id:?}"
+        );
         let stored = crate::PgMetadataStore::get_object_meta(&*pg, &bucket, &key).unwrap();
         let live = stored
             .as_live()

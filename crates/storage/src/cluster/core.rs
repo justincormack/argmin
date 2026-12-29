@@ -499,7 +499,7 @@ impl RequestWorkBudget {
         self.started.elapsed() >= self.budget || self.max_attempts.is_some_and(|limit| self.attempts >= limit)
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-hooks", feature = "test-publication-handoff"))]
     pub(super) fn expire_for_test(&mut self) {
         self.started = Instant::now()
             .checked_sub(self.budget)

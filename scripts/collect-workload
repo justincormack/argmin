@@ -293,6 +293,8 @@ def run():
     result["unavailable"] = ["client_connection_pool_wait", "per_process_network_bytes",
                               "reclaim_oldest_eligible_age", "durable_reclaim_backlog"]
     if launches:
+        result["mutation_runs"] = {name: launch["schedule"]["mutation_run"]
+                                   for name, launch in launches.items()}
         if args.audit_publications:
             try:
                 with (args.output / "publications.jsonl").open() as history:

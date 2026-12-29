@@ -4,11 +4,13 @@
 import io
 import json
 from pathlib import Path
+import runpy
 import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
 
+from _workload_mutations import STREAM_STEP, stream_word
 from _workload_publications import DELETE, PUT, History, log_hash, reconcile, request_issues
 
 
@@ -194,6 +196,65 @@ class PublicationTests(unittest.TestCase):
         evidence = reconcile(self.launch, self.reports, [self.start, *self.commands], 1)
         self.assertIn("incomplete_end_watermark", evidence["issues"])
 
+
+    def test_forced_handoff_requires_both_events_and_the_recovered_generation(self):
+        check = runpy.run_path(str(Path(__file__).with_name("check-workload-handoff")))["check"]
+        launch = self.launch["client"]
+        launch["manifest"]["dataset"].update(objects=1, object_bytes=8192)
+        launch["schedule"]["concurrency"] = 1
+        launch["schedule"]["phases"][0]["arrivals"] = 1
+        del self.rows[1:]
+        request = "A" * 16
+        self.rows[0].update(request_id=request, error="InternalError")
+        self.phase.update(dispatched=1, completed=1, failed=1, operations=dict(
+            PUT=dict(completed=1, succeeded=0, errors=dict(InternalError=1))))
+        row = dict(self.commands[0], request_id=request)
+        runs = dict(foreground=launch["schedule"]["mutation_run"])
+        self.start.update(format_version=2, runs=runs)
+        self.end.update(format_version=2, runs=runs, before_ns=2_000_000_002, watermark_count=1)
+        self.end["heads"][0].update(index=1, hash=row["hash"])
+        history = [self.start, row, dict(watermark=0, ordinal=1, epoch=1, index=1, hash=row["hash"]), self.end]
+        launches = dict(foreground=launch)
+        report = self.reports["client"]
+        replay = reconcile(launches, dict(foreground=report), history, 2)
+        self.assertEqual(replay["issues"], ["failed_put_published", "unresolved_put"])
+        timeline = dict(publications=replay, issues={"publication_" + i: 1 for i in replay["issues"]},
+                        client_exits=dict(foreground=1), mutation_runs=runs)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name, data in (("launch", launches), ("foreground", report), ("timeline", timeline)):
+                (directory / f"{name}.json").write_text(json.dumps(data))
+            (directory / "publications.jsonl").write_text("\n".join(map(json.dumps, history)))
+            events, response, body = (directory / n for n in ("events", "response", "body"))
+            lines = [f"publication-handoff {e} request={request} epoch=1 pg=0 index=1 checksum=20\n"
+                     for e in ("relinquished", "applied")]
+            get = dict(Metadata={"argmin-mutation": row["marker"]}, ContentLength=8192)
+            response.write_text(json.dumps(get))
+            body.write_bytes(b"".join(stream_word(42 + i * STREAM_STEP).to_bytes(8, "little")
+                                      for i in range(1024)))
+            args = directory, events, response, body
+            for invalid in (lines[:1], lines[1:], lines * 2, [lines[0], lines[1].replace("=20", "=21")]):
+                events.write_text("".join(invalid))
+                with self.assertRaisesRegex(ValueError, "recovery events"):
+                    check(*args)
+            events.write_text("".join(reversed(lines)))
+            self.assertEqual(check(*args)["put_error"], "InternalError")
+            # Another trial can have identical publication totals and verdicts.
+            other = dict(timeline, mutation_runs={"foreground": "b" * 32})
+            missing = dict(timeline)
+            del missing["mutation_runs"]
+            for invalid in (other, missing):
+                (directory / "timeline.json").write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(ValueError, "timeline mutation run"):
+                    check(*args)
+            (directory / "timeline.json").write_text(json.dumps(timeline))
+            response.write_text(json.dumps(dict(get, Metadata={"argmin-mutation": "old"})))
+            with self.assertRaisesRegex(ValueError, "generation"):
+                check(*args)
+            response.write_text(json.dumps(get))
+            body.write_bytes(bytes(8192))
+            with self.assertRaisesRegex(ValueError, "payload"):
+                check(*args)
 
     def test_request_evidence_is_required_and_bound_to_the_put(self):
         self.start["format_version"] = 2

@@ -20,6 +20,7 @@ openssl = [
 deep-tracing = ["observability/deep-tracing"]
 test-hooks = []
 test-publication-audit = []
+test-publication-handoff = ["test-publication-audit"]
 
 [dependencies]
 argmin-crypto = { path = "../crypto", default-features = false }

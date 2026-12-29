@@ -380,6 +380,66 @@ disables retries. This check cannot exclude later recovery or certify
 capacity. Polling and decoding add load, so record these settings with
 the run.
 
+### Forcing a direct PUT recovery handoff
+
+Use a disposable loopback server only. Build the server separately with
+`cargo build -p argmin-s3 --features local-debug-endpoints,test-publication-handoff`.
+This includes request correlation. Prepare one 8192-byte object as above
+with the fault disarmed. Stop the server, keeping the data directory.
+Derive the exact target from the prepared manifest.
+
+```bash
+key=$(python3 -c 'import json; print(json.load(open("manifest.json"))["namespace"] + "/objects/00000000")')
+export ARGMIN_TEST_PUBLICATION_HANDOFF="workload-test/$key"
+```
+
+Restart that binary on the same endpoint with the same storage, redirect
+stderr to a fresh private `server.log` and update the PID file. Unset the
+variable in the parent shell. The first matching fresh direct PUT with a
+bound request ID and foreground recovery leadership injects an unconfirmed
+outcome before apply and expires its work budget. This forces the normal
+handoff path. Recovery may finish before the original request returns.
+Use a new process for each trial. A different key serves as a control.
+
+Save this schedule as `handoff.json`.
+
+```json
+{
+  "concurrency": 1, "verify_every": 1, "sample_ms": 250, "max_seconds": 30,
+  "phases": [{"name": "handoff", "duration_ms": 2000, "arrivals": 1, "workload": "put-get"}]
+}
+```
+
+```bash
+scripts/collect-workload manifest.json handoff.json handoff-run \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --audit-publications 2 --revision "$(git rev-parse HEAD)"
+```
+
+Preserve the collector exit status. Even if the PUT returned
+`InternalError`, check the object after collection. Use the AWS CLI with
+the local test credentials, region and CA, pointing it at the same
+loopback endpoint. Keep the evidence private.
+
+```bash
+aws --endpoint-url https://localhost:19000 s3api get-object \
+    --bucket workload-test --key "$key" body.bin --output json > get.json
+grep '^publication-handoff ' server.log > events.txt
+scripts/check-workload-handoff handoff-run events.txt get.json body.bin
+```
+
+The collector records each client's mutation run ID in the `mutation_runs`
+field of `timeline.json`. Handoff replay rejects timelines with missing
+or mismatched IDs, including older captures without this field.
+The replay requires a foreground relinquishment and an authorized apply
+matching the durable command by request ID, epoch, PG, index and checksum.
+It also compares the independently fetched mutation marker and every
+payload byte. The control should emit neither event and fail this handoff
+check. A zero replay exit confirms the evidence only. A recovered PUT
+that returned `InternalError` still fails the workload with
+`failed_put_published` and `unresolved_put`. Never count that outcome
+as a capacity rejection or assume it is safe to retry.
+
 ### Paired reclaim experiment
 
 Use the credentials and dedicated unversioned bucket described above.

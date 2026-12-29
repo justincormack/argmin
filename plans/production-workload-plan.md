@@ -1226,12 +1226,39 @@ independent GET returned the first PUT's mutation marker and all 8 MiB
 matched the seeded bytes. This checks rejection at HTTP admission.
 It does not exercise a write that reached metadata recovery.
 
+#### Direct PUT recovery handoff
+
+On 2026-12-29 three [forced handoff trials](../guides/s3-workload.md#forcing-a-direct-put-recovery-handoff)
+on fresh standalone 16-PG debug fixtures each returned `InternalError`.
+The diagnostic injected uncertainty before foreground apply and expired
+the request work budget with the command already pending. In each trial
+the authorized worker applied the command once. Both events matched the
+durable PUT by original S3 request ID, epoch, PG, index and checksum.
+After the two-second tail an independent GET returned the attempted
+generation marker and all 8192 expected bytes. Offline replay reproduced
+`failed_put_published` and `unresolved_put` in all three runs. A control
+targeting a different key succeeded with one publication and no handoff.
+Decoding the four retained commands after shutdown confirmed the evidence.
+
+Three fresh trials with mutation run IDs in the timeline reproduced
+the same outcome. Replay accepted each trial's own evidence and rejected
+all six cross-trial timeline substitutions despite identical publication
+totals and verdicts. Earlier timelines lack this binding and cannot pass
+the current handoff checker.
+
+This establishes that the audit catches a committed mutation despite a
+failed response under injected uncertainty. These trials overlapped local
+builds. They do not measure the frequency of this failure under load or
+establish whether the response preceded publication. The replicated
+storage regression independently checks that each of three replicas
+retains one publication with the originating request ID after handoff.
+
 Keep the capacity gate closed. Controlled evidence tests distinguish
 a rejected attempt followed by a successful retry from publication by
 the rejected attempt. The generator still sends a single attempt.
-Exercise actual recovery handoff and automate generation verification after
-rejection, establish recovery completion beyond a fixed tail, and extend
-collection to replicated deployments before using results for capacity.
+Automate generation verification after capacity rejection, establish
+recovery completion beyond a fixed tail, and extend collection to
+replicated deployments before using results for capacity.
 
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)
 from before the first attempt through recovery and reconciliation. Cover
