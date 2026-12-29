@@ -27,10 +27,10 @@ def check(directory, events, response, body):
     row, = (r for r in history if r.get("kind") == PUT)
     if (dataset["objects"] != 1 or dataset["object_bytes"] != 8192 or "payload_range" in manifest
             or "partition" in schedule or phase["workload"] != "put-get" or phase["arrivals"] != 1
-            or attempt["op"] != "PUT" or replay["format_version"] != 2
+            or attempt["op"] != "PUT" or replay["format_version"] not in (2, 3)
             or replay["puts"] != 1 or replay["deletes"] or replay["gaps"]
             or replay != timeline["publications"]):
-        raise ValueError("expected one standalone PUT with complete format 2 history")
+        raise ValueError("expected one standalone PUT with complete request history")
 
     # Recovery may finish before the relinquishing thread logs its event.
     identity = (f'request={row["request_id"]} epoch={row["epoch"]} pg={row["pg"]} '

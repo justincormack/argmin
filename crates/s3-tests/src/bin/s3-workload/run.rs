@@ -12,6 +12,8 @@ use tokio::{
 
 mod mutation;
 use mutation::{Evidence, MARKER};
+mod observe;
+pub use observe::observe;
 mod schedule;
 pub use schedule::{scheduled, scheduled_with_cleanup, Schedule};
 
@@ -222,6 +224,39 @@ impl Worker {
     }
 }
 
+async fn read_body(
+    mut response: aws_sdk_s3::operation::get_object::GetObjectOutput,
+    object_bytes: usize,
+    payload: Option<Vec<u8>>,
+    start: Instant,
+) -> Result<Success> {
+    let mut first_byte = None;
+    let mut offset = 0;
+    while let Some(chunk) = response.body.next().await {
+        let chunk = chunk.map_err(|_| "BodyRead")?;
+        if !chunk.is_empty() && first_byte.is_none() {
+            first_byte = Some(start.elapsed());
+        }
+        let end = offset + chunk.len();
+        if end > object_bytes
+            || payload
+                .as_ref()
+                .is_some_and(|p| p[offset..end] != chunk[..])
+        {
+            return Err("PayloadMismatch".into());
+        }
+        offset = end;
+    }
+    if offset != object_bytes {
+        return Err("LengthMismatch".into());
+    }
+    Ok(Success {
+        bytes: offset,
+        verified: payload.is_some(),
+        first_byte,
+    })
+}
+
 async fn request(
     c: &Client,
     m: &Manifest,
@@ -235,8 +270,7 @@ async fn request(
     match op {
         Op::Get => {
             let start = Instant::now();
-            let mut first_byte = None;
-            let mut response = c
+            let response = c
                 .get_object()
                 .bucket(bucket)
                 .key(key)
@@ -249,30 +283,7 @@ async fn request(
                     .and_then(|m| m.get(MARKER))
                     .map(String::as_str),
             )?;
-            let mut offset = 0;
-            while let Some(chunk) = response.body.next().await {
-                let chunk = chunk.map_err(|_| "BodyRead")?;
-                if !chunk.is_empty() && first_byte.is_none() {
-                    first_byte = Some(start.elapsed());
-                }
-                let end = offset + chunk.len();
-                if end > d.object_bytes
-                    || payload
-                        .as_ref()
-                        .is_some_and(|p| p[offset..end] != chunk[..])
-                {
-                    return Err("PayloadMismatch".into());
-                }
-                offset = end;
-            }
-            if offset != d.object_bytes {
-                return Err("LengthMismatch".into());
-            }
-            return Ok(Success {
-                bytes: offset,
-                verified: payload.is_some(),
-                first_byte,
-            });
+            return read_body(response, d.object_bytes, payload, start).await;
         }
         Op::Head => {
             let result = c

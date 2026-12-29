@@ -34,6 +34,8 @@ def process(pid):
     try:
         # The command in parentheses can contain spaces.
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] in ("Z", "X", "x"):
+            return None
         return {"identity": f"{pid}:{fields[19]}", "cpu_ticks": int(fields[11]) + int(fields[12]),
                 "rss_bytes": int(fields[21]) * os.sysconf("SC_PAGE_SIZE")}
     except (OSError, ValueError, IndexError):
@@ -110,7 +112,7 @@ def sample(args, endpoint, context, clients, probe):
             "host": state, "server": server, "clients": client_state}
 
 
-def collect(args, endpoint, schedules):
+def collect(args, endpoint, schedules, process_id):
     context = ssl.create_default_context(cafile=os.getenv("ARGMIN_WORKLOAD_CA"))
     clients = {}
     samples = []
@@ -136,7 +138,15 @@ def collect(args, endpoint, schedules):
         if probe and not quiet(samples[0]):
             raise SystemExit("wait for reclaim and initial checkpoints to settle, see raw.jsonl")
         if args.audit_publications:
-            history = record_history(stack, args)
+            original = samples[0]["server"]["identity"]
+            if not process_id or process_id["identity"] != original:
+                raise ValueError("server changed before publication preflight")
+
+            def server_identity():
+                current = server_process(args.server_pid_file)
+                return current["identity"] if current else None
+
+            history = record_history(stack, args, schedules, original, server_identity)
         try:
             for name, (manifest, schedule) in schedules.items():
                 with (args.output / (name + ".json")).open("x") as report:
@@ -267,7 +277,7 @@ def run():
             with Path(f"/proc/{pid}/exe").open("rb") as binary:
                 build["server_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
     try:
-        samples, stopped, exits = collect(args, endpoint, schedules)
+        samples, stopped, exits = collect(args, endpoint, schedules, process_id)
     except (sqlite3.Error, ValueError, OSError) as exc:
         raise SystemExit(f"collection failed: {exc}") from exc
     reports = {}

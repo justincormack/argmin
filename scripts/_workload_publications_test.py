@@ -78,6 +78,51 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("history_gap", issues)
         self.assertIn("rejected_put_published", issues)
 
+    def test_post_tail_read_requires_prior_generation_and_complete_history(self):
+        self.launch["client"]["manifest"]["dataset"]["object_bytes"] = 8192
+        for i, row in enumerate(self.commands):
+            self.rows[i]["request_id"] = row["request_id"] = f"{i:016}"
+        self.rows[2]["error"] = "SlowDown"
+        self.phase.update(failed=1, operations=dict(
+            PUT=dict(completed=3, succeeded=2, errors=dict(SlowDown=1)),
+            GET=dict(completed=2, succeeded=2, verified=2, errors={})))
+        late = self.commands.pop()
+        self.start.update(format_version=3, server_identity="17:42")
+        self.end.update(format_version=3, watermark_count=1, before_ns=1_000_000_005,
+                        server_identity="17:42", server_changed=False)
+        self.end["heads"][0].update(index=2, hash=self.commands[-1]["hash"])
+        self.commands.append(dict(watermark=0, ordinal=1, epoch=1, index=2, hash=self.commands[-1]["hash"]))
+        self.assertIn("incomplete_rejection_reads", self.check()["issues"])
+        live = dict(state="live", marker=self.rows[0]["id"], index=0, request_id="G" * 16,
+                    verified_bytes=8192)
+        result = dict(run=self.start["runs"]["client"], manifest=self.launch["client"]["manifest"],
+                      reads=[live])
+        batch = dict(before_ns=1_000_000_002, after_ns=1_000_000_004, result=result)
+        self.end["rejection_reads"] = dict(client=batch)
+        self.assertEqual(self.check()["issues"], [])
+        self.assertEqual(self.check()["rejection_reads"], dict(expected=1, verified=1))
+        original = self.end
+        for change in (dict(server_changed=True), dict(server_identity="17:99"), dict(server_identity=None)):
+            self.end = dict(original, **change)
+            self.assertIn("server_identity_changed", self.check()["issues"])
+        self.end = original
+        invalid = [dict(batch, before_ns=1_000_000_001), dict(batch, after_ns=1_000_000_006),
+                   dict(batch, result=dict(result, run="b" * 32)), dict(batch, result=dict(result, manifest={}))]
+        for reads in ([], [live, live], [dict(live, index=1)], [dict(live, request_id="0" * 16)]):
+            invalid.append(dict(batch, result=dict(result, reads=reads)))
+        for observation in invalid:
+            self.end["rejection_reads"] = dict(client=observation)
+            self.assertIn("incomplete_rejection_reads", self.check()["issues"])
+        self.end["rejection_reads"] = dict(client=batch)
+        for change in (dict(marker=None), dict(marker=self.rows[2]["id"]), dict(verified_bytes=8191)):
+            result["reads"] = [dict(live, **change)]
+            self.assertIn("rejected_generation_mismatch", self.check()["issues"])
+        result["reads"] = [dict(state="failed", index=0, request_id="G" * 16, error="SlowDown")]
+        self.commands.extend([late, dict(watermark=0, ordinal=2, epoch=1, index=3, hash=late["hash"])])
+        self.end.update(watermark_count=2)
+        self.end["heads"][0].update(index=3, hash=late["hash"])
+        self.assertEqual(self.check()["issues"], ["rejected_put_published", "rejection_get_failed"])
+
     def test_missing_request_does_not_hide_publication(self):
         self.rows[2].update(request_id=None, error="Transport")
         self.phase.update(failed=1, operations=dict(
@@ -157,7 +202,7 @@ class PublicationTests(unittest.TestCase):
             value = self.end.pop(field)
             self.assertIn("incomplete_watermarks", self.check()["issues"])
             self.end[field] = value
-        self.start["format_version"] = 3
+        self.start["format_version"] = 4
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.check()
 
@@ -351,6 +396,9 @@ class ReaderTests(unittest.TestCase):
         reader.probe = SimpleNamespace(paths=[(path, path.stat())], connections=[db])
         reader.out = io.StringIO()
         reader.runs = {"client": "a" * 32}
+        reader.original = "17:42"
+        reader.server_identity = lambda: reader.original
+        reader.changed = False
         reader.heads = []
         reader.watermark_count = 0
         self.decoded = dict(epoch=1, pg=0, index=11, checksum=5, hash=123, kind="ReserveObjectGeneration")
@@ -367,12 +415,34 @@ class ReaderTests(unittest.TestCase):
         start, command, mark, end = map(json.loads, self.reader.out.getvalue().splitlines())
         self.assertEqual(start["heads"][0]["hash"], 2**64 - 1)
         self.assertEqual(command, dict(self.decoded, previous=2**64 - 1))
-        self.assertEqual(start["format_version"], 2)
-        self.assertEqual(end["format_version"], 2)
+        self.assertEqual(start["format_version"], 3)
+        self.assertEqual(end["format_version"], 3)
+        self.assertEqual(end["rejection_reads"], {})
         self.assertEqual(end["watermark_count"], 1)
         self.assertEqual(mark, dict(watermark=0, ordinal=1, epoch=1, index=11, hash=123, pending=0))
         self.assertEqual(end["heads"][0]["hash"], 123)
         self.assertFalse(self.db.in_transaction)
+
+    def test_replacement_or_missing_server_invalidates_unchanged_databases(self):
+        self.reader.sample("start")
+        self.reader.server_identity = lambda: "17:99"
+        self.reader.sample()
+        # A transient process change still fails even if the PID file
+        # points to the original process again by the closing snapshot.
+        self.reader.server_identity = lambda: self.reader.original
+        self.reader.sample("end", 1)
+        start, end = map(json.loads, self.reader.out.getvalue().splitlines())
+        self.assertEqual(start["heads"], end["heads"])
+        self.assertTrue(end["server_changed"])
+        self.assertEqual(start["server_identity"], end["server_identity"])
+
+    def test_server_checked_after_last_snapshot(self):
+        self.reader.sample("start")
+        self.reader.server_identity = lambda: None
+        self.reader.sample("end", 1)
+        end = json.loads(self.reader.out.getvalue().splitlines()[-1])
+        self.assertIsNone(end["server_identity"])
+        self.assertTrue(end["server_changed"])
 
     def test_initial_hash_checked_against_compacted_receipt(self):
         self.db.execute("UPDATE metadata_command_terminal_receipts SET log_hash=42")

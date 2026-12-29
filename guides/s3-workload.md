@@ -349,7 +349,7 @@ PG, index, previous hash and command checksum. It checks every recorded
 watermark against the chain. Only live decoding checks the command
 checksum against the original bytes.
 
-Evidence formats 1 and 2 record their version at both boundaries, number the
+Evidence formats 1 through 3 record their version at both boundaries, number the
 watermarks in capture order and save the expected count at close. Replay
 requires consecutive ordinals, a matching count and a final watermark for
 every PG that advanced. The summary reports `format_version` and the
@@ -363,13 +363,51 @@ publications. The verifier checks all PUT markers against outcomes and
 target keys and compares DELETE counts per key. This fixture selects live
 keys for DELETE.
 
-Format 2 also matches each publication to its HTTP attempt. Check the
+Formats 2 and 3 also match each publication to its HTTP attempt. Check the
 request ID, operation, bucket, key, PUT marker and commit order per key.
 Each successful mutation requires exactly one matching publication.
 A `SlowDown` attempt must have none. Other failures remain unresolved,
 and any publication by a failed attempt is reported independently.
 Missing or ambiguous request IDs fail verification. Older evidence has
 no request attribution and can only support the earlier checks.
+
+Format 3 adds `rejection_reads` to the closing record. After the specified
+tail, the collector runs `s3-workload observe` for each client that received
+a PUT or DELETE `SlowDown`. It checks bucket versioning and prefix ownership
+and issues one fresh GET per affected key. Publication recording continues
+until those reads finish. These requests run outside the measured phases
+and use a separate client with retries disabled. The observer has a
+30-second timeout per object and a 120-second limit for each client batch.
+It flushes each GET result before starting the next. If the batch stops
+early, replay checks the completed reads and reports
+`incomplete_rejection_reads` alongside any confirmed corruption.
+
+The publication reader checks the original Linux PID and process start
+time after each scan through the final database snapshot. The opening and
+closing records include `server_identity`. A missing or changed process
+invalidates the audit even if a replacement opens the same SQLite files
+and returns the expected object. The closing `server_changed` flag retains
+any intermediate change.
+
+The scheduler retires a worker after its first failed mutation. Other
+workers cannot touch that key. Replay derives the expected state in
+arrival order from the successful mutations on that key.
+
+| Last successful mutation | Required GET result |
+| --- | --- |
+| None since preparation or reset | Seeded bytes and no mutation marker |
+| PUT | Seeded bytes and the last successful PUT's marker |
+| DELETE | HTTP 404 with `NoSuchKey` |
+
+The observer checks the full live payload against the deterministic dataset
+and records the verified length and marker. Replay checks these observations
+against the launch manifest and mutation run ID, requires a distinct GET
+request ID for each index, and checks the batch fits between the end of the
+tail and the final database snapshot. Raw bodies are not archived.
+`publications.rejection_reads` reports expected and verified key counts.
+Missing observations, failed reads and state mismatches each fail the
+audit. A successful read cannot clear a publication violation or a failed
+client exit. Formats through 2 lack this check.
 
 Check `issues` and client exits separately. A history gap can mean a
 checkpoint compacted unseen rows. A missing PUT with incomplete history

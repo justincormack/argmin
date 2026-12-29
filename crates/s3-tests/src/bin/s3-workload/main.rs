@@ -69,6 +69,7 @@ fn print_report(report: &impl serde::Serialize) -> Result<()> {
 
 const USAGE: &str = "s3-workload prepare DATASET.json MANIFEST.json
 s3-workload run MANIFEST.json RUN.json
+s3-workload observe MANIFEST.json RUN_ID (audit GETs, JSON array of indexes on stdin)
 s3-workload claim MANIFEST.json (multihost coordinator only)
 s3-workload reset MANIFEST.json
 s3-workload cleanup MANIFEST.json
@@ -95,7 +96,7 @@ async fn execute(args: &[String]) -> Result<()> {
             path,
         ),
         [cmd, config, path] if cmd == "prepare" => (Manifest::new(read(config)?)?, path),
-        [cmd, path, _] if cmd == "run" => (read(path)?, path),
+        [cmd, path, _] if matches!(cmd.as_str(), "run" | "observe") => (read(path)?, path),
         [cmd, path] if matches!(cmd.as_str(), "cleanup" | "reset" | "claim") => (read(path)?, path),
         _ => return Err(USAGE.into()),
     };
@@ -137,6 +138,18 @@ async fn execute(args: &[String]) -> Result<()> {
     match args[0].as_str() {
         "prepare" | "uat-prepare" | "claim" | "reset" => manifest.populate(&client).await,
         "cleanup" => manifest.cleanup(&client).await,
+        "observe" => {
+            let indexes = serde_json::from_reader(std::io::stdin()).map_err(|e| e.to_string())?;
+            // Flush each complete record before dispatching the next GET.
+            // A batch deadline can interrupt any subsequent request.
+            use std::io::Write;
+            print_report(&serde_json::json!({"run": args[2], "manifest": manifest}))?;
+            run::observe(&client, &manifest, indexes, |read| {
+                print_report(&read)?;
+                std::io::stdout().flush().map_err(|e| e.to_string())
+            })
+            .await
+        }
         "run" => {
             let config: Run = read(&args[2])?;
             match &config {

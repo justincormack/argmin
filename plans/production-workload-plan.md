@@ -1253,12 +1253,48 @@ establish whether the response preceded publication. The replicated
 storage regression independently checks that each of three replicas
 retains one publication with the originating request ID after handoff.
 
+#### Post-rejection generation checks
+
+[Format 3](../guides/s3-workload.md#auditing-standalone-publications)
+keeps recording publications while an independent client reads every key
+whose PUT or DELETE returned `SlowDown`. It checks the prior state after
+the configured tail. Replay requires the observed generation and verified
+payload length or confirmed absence, including the case where a PUT
+attempted to refill a deleted slot.
+
+On 2026-12-29 the standalone 16-PG debug fixture used one HTTP permit, one
+worker and a single 8 MiB dataset object. A throttled GET held the permit
+across the second arrival at five seconds. Holding it for six seconds
+allowed the queued PUT to succeed after a 2.8-second admission wait.
+Holding it for fourteen seconds produced four rejection cases. An
+eight-second tail let the permit clear before the verification GET.
+
+| Earlier state | Rejected mutation | Verified after rejection | Committed PUTs / DELETEs |
+| --- | --- | --- | --- |
+| Successful PUT | PUT | Prior marker and bytes | 1 / 0 |
+| Successful PUT | DELETE | Prior marker and bytes | 1 / 0 |
+| Untouched seed | PUT | Untagged seeded bytes | 0 / 0 |
+| Successful DELETE | PUT | `NoSuchKey` | 0 / 1 |
+
+Each trial retained the failed client exit. All four histories were
+complete over the observed window with no publication by a rejected
+request. Separate S3 GETs confirmed the outcomes. Replay rejected
+missing reads, swapped trial evidence and incorrect markers. These
+experiments overlapped local builds or tests and exercised HTTP admission
+only. They provide no sustainable rate estimate.
+
+Two additional checks exercised failures during verification. Restarting
+the server on the same databases before the verification GET invalidated
+the audit despite a matching generation and payload. In a separate
+eight-key probe the first GET found a corrupt body. Pausing the test
+server then triggered a shortened three-second batch deadline. Replay
+retained both `rejected_payload_mismatch` and `incomplete_rejection_reads`.
+
 Keep the capacity gate closed. Controlled evidence tests distinguish
 a rejected attempt followed by a successful retry from publication by
 the rejected attempt. The generator still sends a single attempt.
-Automate generation verification after capacity rejection, establish
-recovery completion beyond a fixed tail, and extend collection to
-replicated deployments before using results for capacity.
+Establish recovery completion beyond a fixed tail and extend collection
+to replicated deployments before using results for capacity.
 
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)
 from before the first attempt through recovery and reconciliation. Cover

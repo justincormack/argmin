@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 
+import _workload_rejections as rejections
 from _history_storage import crc64_nvme
 from _workload_debt import Probe
 from _workload_mutations import check_request_ids, validate_mutations
@@ -34,7 +35,7 @@ SELECT log_index, previous_log_hash, log_hash, command_checksum, abandoned, comm
 FROM metadata_command_log WHERE cluster_epoch = ? AND pg_id = ?
 AND log_index > ? AND log_index <= ? ORDER BY log_index
 """
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 MASK = (1 << 64) - 1
 PUT = "CommitDirectPutObject"
 DELETE = "DeleteObjectVersion"
@@ -60,7 +61,7 @@ def valid_position(row):
             and row["epoch"] > 0 and (row["index"] > 0 or row["hash"] == 0))
 
 
-def record_history(stack, args):
+def record_history(stack, args, schedules, original, server_identity):
     # A metrics scrape can outlast the retention of a complete log segment.
     # The reader owns its SQLite connections and must finish preflight before
     # the first client starts. An interrupted run has no closing watermark.
@@ -69,15 +70,17 @@ def record_history(stack, args):
     pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
     stack.callback(stop.set)
     exited = None
+    reads = {}
+    launches = json.loads((args.output / "launch.json").read_text())
 
     def record():
         with ExitStack() as resources:
-            history = History(resources, args, json.loads(args.manifest.read_text()))
+            history = History(resources, args, launches, original, server_identity)
             ready.set()
             while not stop.wait(0.002):
                 history.sample()
             if exited is not None:
-                history.sample("end", exited)
+                history.sample("end", exited, reads)
 
     future = pool.submit(record)
     future.add_done_callback(lambda _: ready.set())
@@ -86,6 +89,8 @@ def record_history(stack, args):
     def check(exited_ns=None):
         nonlocal exited
         if exited_ns is not None:
+            # Keep the reader polling through the post-tail GETs.
+            reads.update(rejections.capture(args, schedules, launches))
             exited = exited_ns
             stop.set()
         if stop.is_set() or future.done():
@@ -96,18 +101,21 @@ def record_history(stack, args):
 
 
 class History:
-    def __init__(self, stack, args, manifest):
-        self.probe = Probe(stack, args.data_dir, int(args.server_pid_file.read_text()), manifest)
+    def __init__(self, stack, args, launches, original, server_identity):
+        self.original = original
+        self.server_identity = server_identity
+        self.changed = False
+        manifest = launches["foreground"]["manifest"]
+        self.probe = Probe(stack, args.data_dir, int(original.split(":")[0]), manifest)
         self.out = stack.enter_context((args.output / "publications.jsonl").open("x"))
         self.decoder = stack.enter_context(subprocess.Popen(
             [args.publication_decoder], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         self.heads = []
         self.watermark_count = 0
-        self.runs = {name: launch["schedule"]["mutation_run"] for name, launch in
-                     json.loads((args.output / "launch.json").read_text()).items()}
+        self.runs = {name: launch["schedule"]["mutation_run"] for name, launch in launches.items()}
         self.sample("start")
 
-    def sample(self, boundary=None, exited_ns=None):
+    def sample(self, boundary=None, exited_ns=None, reads=None):
         before = time.monotonic_ns()
         heads = []
         for pg, db in enumerate(self.probe.connections):
@@ -160,11 +168,21 @@ class History:
                 raise ValueError(f"missing applied publication row in PG {pg} at {index}")
             if applied_hash != digest & MASK:
                 raise ValueError(f"applied publication hash mismatch in PG {pg} at {index}")
+        # The same SQLite files can be reopened by another server. Check
+        # after every pass, including the final snapshot after all GETs.
+        identity = self.server_identity()
+        if identity != self.original:
+            if boundary == "start":
+                raise ValueError("server changed during publication preflight")
+            self.changed = True
         if boundary:
-            record = dict(boundary=boundary, format_version=FORMAT_VERSION, heads=heads, runs=self.runs,
-                          before_ns=before, exited_ns=exited_ns, after_ns=time.monotonic_ns())
+            record = dict(boundary=boundary, server_identity=identity, format_version=FORMAT_VERSION,
+                          heads=heads, runs=self.runs, before_ns=before, exited_ns=exited_ns,
+                          after_ns=time.monotonic_ns())
             if boundary == "end":
+                record["server_changed"] = self.changed
                 record["watermark_count"] = self.watermark_count
+                record["rejection_reads"] = reads if reads is not None else {}
             print(json.dumps(record), file=self.out)
         self.out.flush()
         self.heads = heads
@@ -269,7 +287,7 @@ def reconcile(launches, reports, observations, tail_seconds):
     # Unversioned archives had no completeness claim. Require both
     # boundaries to agree so losing the closing count cannot downgrade a run.
     versioned = "format_version" in start
-    if versioned and (type(start["format_version"]) is not int or start["format_version"] not in (1, FORMAT_VERSION)):
+    if versioned and (type(start["format_version"]) is not int or start["format_version"] not in (1, 2, FORMAT_VERSION)):
         raise ValueError("unsupported publication evidence format")
     watermark_count = 0
     marked = heads.copy()
@@ -354,7 +372,7 @@ def reconcile(launches, reports, observations, tail_seconds):
         issues.add("incomplete_end_watermark")
     if any(error is None and not puts[marker] for marker, (_, error) in expected.items()):
         issues.add("missing_put")
-    if start.get("format_version") == 2:
+    if start.get("format_version") in (2, 3):
         issues.update(request_issues(attempts, seen.values()))
     else:
         if rejected_delete:
@@ -363,6 +381,22 @@ def reconcile(launches, reports, observations, tail_seconds):
             issues.add("unexpected_request_format")
     if deletes != removed:
         issues.add("delete_count_mismatch")
-    return dict(format_version=start.get("format_version"), watermarks=watermark_count,
+    extra = {}
+    if start.get("format_version") == 3:
+        if (not end or not isinstance(start.get("server_identity"), str)
+                or not re.fullmatch(r"[1-9][0-9]*:[0-9]+", start["server_identity"])
+                or end.get("server_identity") != start["server_identity"]
+                or end.get("server_changed") is not False):
+            issues.add("server_identity_changed")
+        if end:
+            extra["rejection_reads"], read_issues = rejections.verify(
+                launches, reports, end.get("rejection_reads"),
+                end["exited_ns"] + tail_seconds * 1_000_000_000, end["before_ns"])
+            issues.update(read_issues)
+        else:
+            issues.add("incomplete_rejection_reads")
+    elif end and "rejection_reads" in end:
+        issues.add("unexpected_rejection_reads")
+    return dict(**extra, format_version=start.get("format_version"), watermarks=watermark_count,
                 commands=len(seen), gaps=gaps, puts=sum(puts.values()), deletes=sum(removed.values()),
                 tail_seconds=tail_seconds, issues=sorted(issues))
