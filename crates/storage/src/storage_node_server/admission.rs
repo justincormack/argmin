@@ -135,11 +135,22 @@ impl StorageNodeMetadataCommandLocks {
     ) -> Result<StorageNodeMetadataCommandGuard, StorageRpcErrorResponse> {
         let started_at = Instant::now();
         let mut next_diagnostic_at = started_at + METADATA_COMMAND_LOCK_WAIT_DIAGNOSTIC_AFTER;
-        let mut waited = false;
+        let mut observation = observability::MetadataCommandSessionWaitSummary {
+            node_id: node_id.as_u32(),
+            pg_id: pg_id.get(),
+            rpc_kind: context.map(|ctx| ctx.kind as u16),
+            initial_holder_kind: None,
+            sleeps: 0,
+            ahead: 0,
+            wait_us: 0,
+        };
         let mut table = self.state.table.lock().unwrap_or_else(|e| e.into_inner());
         // The node can positively report expiry before acquiring the guard.
         // Use the same deadline reply as a bounded local PG operation.
         if started_at >= deadline {
+            drop(table);
+            observation.wait_us = started_at.elapsed().as_micros();
+            observability::emit_metadata_command_session_timeout("storage", observation);
             return Err(StorageRpcErrorResponse {
                 code: StorageRpcErrorCode::TransportTimeout,
                 message: format!(
@@ -156,15 +167,13 @@ impl StorageNodeMetadataCommandLocks {
         table.waiters.entry(pg_id).or_default().push_back(ticket);
         loop {
             let holder = table.held.get(&pg_id).copied();
-            let first_waiter = table
-                .waiters
-                .get(&pg_id)
-                .and_then(|waiters| waiters.front())
-                == Some(&ticket);
-            if holder.is_none() && first_waiter {
+            if holder.is_none() && table.waiters[&pg_id].front() == Some(&ticket) {
                 if require_live_deadline_on_acquire && Instant::now() >= deadline {
                     remove_metadata_command_lock_waiter(&mut table, pg_id, ticket);
                     self.state.available.notify_all();
+                    drop(table);
+                    observation.wait_us = started_at.elapsed().as_micros();
+                    observability::emit_metadata_command_session_timeout("storage", observation);
                     return Err(StorageRpcErrorResponse {
                         code: StorageRpcErrorCode::TransportTimeout,
                         message: format!(
@@ -176,7 +185,14 @@ impl StorageNodeMetadataCommandLocks {
                 remove_metadata_command_lock_waiter(&mut table, pg_id, ticket);
                 break;
             }
-            waited = true;
+            // Capture the queue once, before this ticket can sleep. The
+            // owner may change or run another command before acquisition.
+            if observation.ahead == 0 {
+                observation.initial_holder_kind = holder.map(|owner| {
+                    owner.acquired_context.map_or(0, |ctx| ctx.kind as u16)
+                });
+                observation.ahead = table.waiters[&pg_id].len() - 1 + usize::from(holder.is_some());
+            }
             #[cfg(test)]
             let before_wait_hook = self
                 .state
@@ -190,6 +206,8 @@ impl StorageNodeMetadataCommandLocks {
                 remove_metadata_command_lock_waiter(&mut table, pg_id, ticket);
                 self.state.available.notify_all();
                 drop(table);
+                observation.wait_us = waited_for.as_micros();
+                observability::emit_metadata_command_session_timeout("storage", observation);
                 if let Some(holder) = holder {
                     emit_metadata_command_lock_wait_diagnostic(
                         node_id,
@@ -223,17 +241,23 @@ impl StorageNodeMetadataCommandLocks {
                 table = self.state.table.lock().unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            drop(table);
+            // Keep the predicate check and the condvar's atomic unlock
+            // together. Only a test hook needs to run outside the mutex.
             #[cfg(test)]
             if let Some(hook) = before_wait_hook {
+                drop(table);
                 hook(pg_id);
+                table = self.state.table.lock().unwrap_or_else(|e| e.into_inner());
+                if !table.held.contains_key(&pg_id) && table.waiters[&pg_id].front() == Some(&ticket) {
+                    continue;
+                }
             }
-            table = self.state.table.lock().unwrap_or_else(|e| e.into_inner());
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 continue;
             }
             let wait_interval = METADATA_COMMAND_LOCK_WAIT_POLL_INTERVAL.min(remaining);
+            observation.sleeps += 1;
             let (next_table, _) = self
                 .state
                 .available
@@ -241,15 +265,9 @@ impl StorageNodeMetadataCommandLocks {
                 .unwrap_or_else(|e| e.into_inner());
             table = next_table;
         }
-        if waited {
-            let _ = observability::emit_metadata_command_session_wait(
-                "storage",
-                observability::MetadataCommandSessionWaitSummary {
-                    node_id: node_id.as_u32(),
-                    pg_id: pg_id.get(),
-                    wait_us: started_at.elapsed().as_micros(),
-                },
-            );
+        if observation.ahead != 0 {
+            observation.wait_us = started_at.elapsed().as_micros();
+            observability::emit_metadata_command_session_wait("storage", observation);
         }
         table.held.insert(
             pg_id,

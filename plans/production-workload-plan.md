@@ -834,9 +834,59 @@ acquiring a guard as well as explicit sessions. These totals cannot assign
 a fraction of client latency to the PG queue. Trace span alone cannot rule
 out dropped events. Treat this as diagnostic evidence only.
 
+#### Storage PG lock replay
+
+On 2026-12-29 the [storage trace breakdown](../guides/s3-workload.md#storage-pg-lock-waits)
+separated individual commands and explicit sessions. The same paired
+schedules ran with eight HTTP permits, 32 RPC slots and default budgets.
+Each trial used a fresh debug frontend and storage process, a Unix socket,
+64 objects of 8192 bytes per prefix and synchronous storage tracing. The
+order was 16, 1, 1, 16 PGs. A separate PUT after collection extended the
+storage trace beyond the last scrape. The window starts at the first
+complete foreground sample and excludes the timestamp of the last one.
+
+**Missed notification.** The [wait loop](../crates/storage/src/storage_node_server/admission.rs)
+dropped and reacquired the table mutex after checking the FIFO and before
+entering the condition variable wait. A release in that gap could notify
+the waiter before it started sleeping. The first ticket then delayed the
+whole PG until another notification or the 50 ms poll.
+
+A diagnostic build checked whether the ticket was first and the PG free
+under the mutex immediately before sleeping. With one PG, 11 and 39 such
+sleeps took 555253 and 1969234 µs respectively, including reacquiring
+the mutex. With 16 PGs, nine and seven such sleeps took 4484 and 2876 µs.
+Other PGs can wake the same condition variable. The diagnostic trials
+missed 823 and 641 arrivals with one PG and 45 and zero with 16 PGs.
+
+The fix keeps the mutex through the condition variable's atomic unlock.
+A test hook that must run outside the mutex rechecks eligibility on return.
+The regression releases the owner in that gap and verifies zero sleeps.
+FIFO order, the poll interval, deadlines and admission limits are unchanged.
+
+**Fixed build.** All four windows covered 96 complete samples. Independent
+raw event counts, durations and maxima agreed with both trace groupings.
+Wait time sums concurrent successful waiters. The last three columns give
+shares of that time. The initial holder can change during a wait.
+
+| PGs | Run | Missed / 928 | Waits | Wait µs | Max ahead | Pending envelope requester | Session requester | Session held initially |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1 | 28 | 976 | 2501142 | 4 | 66.3% | 2.5% | 72.4% |
+| 1 | 1 | 715 | 3554 | 11372910 | 7 | 68.3% | 3.7% | 39.1% |
+| 1 | 2 | 558 | 7000 | 8433197 | 7 | 69.6% | 2.8% | 47.0% |
+| 16 | 2 | 4 | 611 | 999935 | 3 | 72.5% | 2.1% | 75.5% |
+
+Every dispatched workflow succeeded. All four runs exited nonzero due
+to busy generator slots. No PG lock timeout or client SlowDown occurred.
+The runs differ in dispatched work, and synchronous tracing adds overhead.
+These short trials cannot establish a throughput gain or sustainable rate.
+The dominant waiting operation was reading the pending envelope. Trace
+the callers and repeated probes per logical command before changing retry
+policy. The initial holder counts alone cannot identify which work consumed
+the time inside a session.
+
 Remaining work includes per-generation eligibility and retry attribution,
 replica deduplication, delays between permit checks, RPC caller attribution,
-server PG queue timing by operation, IO, other worker debt and the publication
+IO, other worker debt and the publication
 checks below. Creation time alone cannot establish eligibility. Keep the capacity
 gate closed.
 

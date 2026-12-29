@@ -4538,6 +4538,38 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
     }
 
     #[test]
+    fn metadata_command_wait_rechecks_release_before_sleep() {
+        let locks = StorageNodeMetadataCommandLocks::default();
+        let pg_id = PgId::new(0);
+        let node = NodeId::new(7);
+        let first = locks.acquire(node, pg_id, None).unwrap();
+        let owner = Mutex::new(Some(first));
+        locks.set_before_wait_hook(Arc::new(move |_| {
+            drop(owner.lock().unwrap().take());
+        }));
+        let _trace = observability::AttachedTrace::new(observability::TraceContext::from_ids(
+            observability::TraceContextIds {
+                trace_id: "trace-pg-lock-ready".to_string(),
+                request_id: "request-pg-lock-ready".to_string(),
+            },
+        ));
+        let _guard = locks
+            .acquire_with_timeout(node, pg_id, None, Duration::from_secs(10))
+            .unwrap();
+        let records = observability::flight_recorder_snapshot();
+        let wait = records
+            .iter()
+            .find(|record| {
+                record.request_id == "request-pg-lock-ready"
+                    && record.event == "metadata_command_session_wait"
+            })
+            .expect("missing wait observation");
+        assert!(wait
+            .detail
+            .contains("ahead=1 initial_holder_kind=0 held=1 sleeps=0"));
+    }
+
+    #[test]
     fn storage_node_deadline_responses_are_distinct_from_generic_contention() {
         let check = |source: fn() -> StoreError, expected| {
             assert_eq!(store_error_response(source()).code, expected);
@@ -4564,13 +4596,38 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
     fn metadata_command_lock_wait_times_out_with_deadline_error() {
         let locks = StorageNodeMetadataCommandLocks::default();
         let pg_id = PgId::new(0);
-        let first = locks.acquire(NodeId::new(7), pg_id, None).unwrap();
+        let _trace = observability::AttachedTrace::new(observability::TraceContext::from_ids(
+            observability::TraceContextIds {
+                trace_id: "trace-pg-lock-timeout".to_string(),
+                request_id: "request-pg-lock-timeout".to_string(),
+            },
+        ));
+        let first = locks
+            .acquire(
+                NodeId::new(7),
+                pg_id,
+                Some(StorageNodeMetadataCommandLockContext {
+                    request_id: 1,
+                    kind: StorageRpcMessageKind::MetadataCommandPgLockAcquire,
+                }),
+            )
+            .unwrap();
+        locks.update_context(
+            pg_id,
+            Some(StorageNodeMetadataCommandLockContext {
+                request_id: 2,
+                kind: StorageRpcMessageKind::MetadataCommandApplyAndRecord,
+            }),
+        );
         let _stderr_guard = locks.suppress_lock_wait_stderr();
         let started = Instant::now();
         let err = match locks.acquire_with_timeout(
             NodeId::new(7),
             pg_id,
-            None,
+            Some(StorageNodeMetadataCommandLockContext {
+                request_id: 3,
+                kind: StorageRpcMessageKind::MetadataCommandPendingEnvelope,
+            }),
             Duration::from_millis(25),
         ) {
             Ok(_) => panic!("metadata-command lock acquisition should time out"),
@@ -4589,14 +4646,20 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             "a timed-out ticket must be removed from the FIFO"
         );
 
+        let records = observability::flight_recorder_snapshot();
+        let mut timeouts = records.iter().filter(|record| {
+            record.request_id == "request-pg-lock-timeout"
+                && record.event == "metadata_command_session_timeout"
+        });
+        let timeout = timeouts.next().expect("one terminal timeout");
+        assert!(timeout
+            .detail
+            .contains("rpc_kind=22 ahead=1 initial_holder_kind=121"));
+        assert!(timeouts.next().is_none());
+
         drop(first);
         let _successor = locks
-            .acquire_with_timeout(
-                NodeId::new(7),
-                pg_id,
-                None,
-                Duration::from_millis(250),
-            )
+            .acquire_with_timeout(NodeId::new(7), pg_id, None, Duration::from_millis(250))
             .expect("a successor must acquire after the timed-out ticket is removed");
     }
 
@@ -4947,6 +5010,7 @@ fn encode_unbounded_shard_ack_record_request(batch: &crate::storage_rpc::Storage
             .expect("storage-node RPC wait should be recorded without caller-attached trace");
         assert!(record.detail.contains("node_id=7"));
         assert!(record.detail.contains("pg_id=0"));
+        assert!(record.detail.contains("rpc_kind=18 ahead=1 initial_holder_kind=0"));
         assert!(record.detail.contains("wait_us="));
     }
 

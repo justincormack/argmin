@@ -484,6 +484,66 @@ PG lock outside a session. Never subtract this aggregate from client time.
 The held interval ends locally and cannot establish when the node released
 its guard.
 
+### Storage PG lock waits
+
+Inspect the storage role in `traces.json` after running
+`scripts/multihost-workload traces`. The [PG queue](../crates/storage/src/storage_node_server/admission.rs)
+records one `metadata_command_session_wait` on acquisition after contention.
+A deadline exit emits `metadata_command_session_timeout`, including expiry
+before queueing. Repeated blocked-holder diagnostics count separately.
+
+Under `pg_lock.wait` and `pg_lock.timeout` the collector groups each event
+twice. Use one grouping at a time.
+
+- `by_rpc` identifies the requester by decimal
+  [storage wire code](../crates/storage/src/storage_rpc/types.rs).
+  Code 121 opens an explicit PG session, 22 reads a pending envelope
+  and 27 checks abandonment. Code 0 means missing RPC context.
+- `by_initial_holder` identifies the operation that acquired the lock held
+  when the ticket first encountered contention. A session can run several
+  commands under that lock. The holder can change while the ticket waits.
+  `none` means no holder was observed, including when earlier tickets
+  still had priority. Code 0 means a holder existed without a known RPC
+  kind. This grouping cannot assign the entire delay to that holder.
+- `count`, `wait_us` and `max_wait_us` count outcomes and measure total
+  and maximum acquisition or rejection time from the start of the lock
+  attempt. `max_ahead` is the largest initial number of earlier tickets
+  plus the holder if present. `sleeps` sums condition variable waits,
+  including repeated sleeps after wakeups. PGs share a condition variable.
+
+Each event belongs to the window in which it was emitted. A missing group
+means no such event was observed. Legacy traces provide only aggregate
+successful wait times. Malformed lock fields or mixed legacy and attributed
+waits invalidate the affected window. Trace span cannot establish that
+every event was written. Keep raw traces private.
+
+For a local run with one dedicated storage process on the same host,
+set `run` to the collector output directory and `trace` to the matching
+storage trace. Use a fresh trace per process and bracket the window with
+storage activity, for example by writing a separate probe object after
+the collector exits.
+
+```bash
+PYTHONPATH=scripts python3 -B - "$run/timeline.json" "$trace" <<'PY'
+import json, sys
+from _workload_remote import trace_counts
+
+with open(sys.argv[1]) as source:
+    timeline = json.load(source)
+if timeline["issues"]:
+    raise SystemExit(timeline["issues"])
+admission = timeline["admission"]
+rows = [r for r in timeline["samples"]
+        if admission["first_offset_us"] <= r["offset_us"] <= admission["last_offset_us"]]
+window = dict(begin=rows[0]["unix_us"], end=rows[-1]["unix_us"])
+with open(sys.argv[2], "rb") as source:
+    counts, = trace_counts(source, [window])
+if counts is None:
+    raise SystemExit("incomplete storage trace")
+print(json.dumps(dict(window=window, trace=counts), indent=2))
+PY
+```
+
 Run `python3 -B -m unittest discover -s scripts -p '_workload*test.py'` to
 check the offline analysis.
 
@@ -895,7 +955,8 @@ difference such as unrelated disk traffic or a change to a systemd quota.
   short peaks. Device busy time refers to the filesystem's block device.
 - `traces.json` contains selected event counts from each role's local trace,
   excluding the configured clock tolerance at both phase boundaries.
-  Session waits record successful acquisition after waiting. Blocked-wait
+  [PG lock waits](#storage-pg-lock-waits) separate successful acquisition
+  after contention from deadline exits. Blocked-wait
   messages may repeat for one waiter. Trace events can include background
   requests. An RPC contention event need not cause a client-visible failure.
   If a role's first or last timestamp does not cover a window, its counts

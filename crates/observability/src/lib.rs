@@ -2515,6 +2515,14 @@ pub struct MetadataCommandPendingSlotActionSummary {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetadataCommandSessionWaitSummary {
+    /// Storage RPC wire codes. Zero in the trace denotes missing context.
+    pub rpc_kind: Option<u16>,
+    /// None means unheld. Some(0) means held without a known RPC kind.
+    pub initial_holder_kind: Option<u16>,
+    /// Condition variable waits, including repeated waits for one ticket.
+    pub sleeps: u64,
+    /// Earlier tickets plus the current holder when joining the queue.
+    pub ahead: usize,
     pub node_id: u32,
     pub pg_id: u32,
     pub wait_us: u128,
@@ -4341,27 +4349,37 @@ pub fn emit_metadata_command_session_wait(
     summary: MetadataCommandSessionWaitSummary,
 ) -> bool {
     METADATA_COMMAND_SESSION_WAIT_TOTAL.fetch_add(1, Ordering::Relaxed);
+    emit_metadata_command_lock_event(target, "metadata_command_session_wait", summary)
+}
+
+pub fn emit_metadata_command_session_timeout(
+    target: &'static str,
+    summary: MetadataCommandSessionWaitSummary,
+) -> bool {
+    emit_metadata_command_lock_event(target, "metadata_command_session_timeout", summary)
+}
+
+fn emit_metadata_command_lock_event(
+    target: &'static str,
+    event: &'static str,
+    summary: MetadataCommandSessionWaitSummary,
+) -> bool {
     let Some(context) = current_context() else {
         return false;
     };
-    record_flight_event(
-        &context,
-        target,
-        "metadata_command_session_wait",
-        format!(
-            "node_id={} pg_id={} wait_us={}",
-            summary.node_id, summary.pg_id, summary.wait_us
-        ),
+    let detail = format!(
+        "node_id={} pg_id={} wait_us={} rpc_kind={} ahead={} initial_holder_kind={} held={} sleeps={}",
+        summary.node_id,
+        summary.pg_id,
+        summary.wait_us,
+        summary.rpc_kind.unwrap_or(0),
+        summary.ahead,
+        summary.initial_holder_kind.unwrap_or(0),
+        u8::from(summary.initial_holder_kind.is_some()),
+        summary.sleeps,
     );
-    event_in_context(
-        &context,
-        target,
-        "metadata_command_session_wait",
-        Some(format_args!(
-            "node_id={} pg_id={} wait_us={}",
-            summary.node_id, summary.pg_id, summary.wait_us
-        )),
-    )
+    record_flight_event(&context, target, event, detail.clone());
+    event_in_context(&context, target, event, Some(format_args!("{detail}")))
 }
 
 pub fn emit_metadata_command_recovery_admission(
@@ -5924,6 +5942,10 @@ mod tests {
         emit_metadata_command_session_wait(
             "storage",
             MetadataCommandSessionWaitSummary {
+                rpc_kind: Some(121),
+                initial_holder_kind: Some(22),
+                sleeps: 1,
+                ahead: 2,
                 node_id: 7,
                 pg_id: 11,
                 wait_us: 55,
@@ -6866,6 +6888,10 @@ mod tests {
         emit_metadata_command_session_wait(
             "storage",
             MetadataCommandSessionWaitSummary {
+                rpc_kind: Some(121),
+                initial_holder_kind: Some(22),
+                sleeps: 1,
+                ahead: 2,
                 node_id: 7,
                 pg_id: 3,
                 wait_us: 1234,
@@ -6964,6 +6990,9 @@ mod tests {
         assert!(wait.detail.contains("node_id=7"));
         assert!(wait.detail.contains("pg_id=3"));
         assert!(wait.detail.contains("wait_us=1234"));
+        assert!(wait
+            .detail
+            .contains("rpc_kind=121 ahead=2 initial_holder_kind=22"));
 
         let recovery_admission = records
             .iter()

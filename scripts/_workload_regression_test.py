@@ -206,6 +206,52 @@ class Regression(unittest.TestCase):
         self.assertEqual(partial, [a, None])
         self.assertEqual(trace_counts([], windows), [None, None])
 
+    def test_pg_lock_traces_group_waiters_and_initial_holders_separately(self):
+        def event(ts, outcome, kind, ahead, holder, wait, sleeps=0):
+            return (f"trace ts_us={ts} trace_id=secret depth=0 event=metadata_command_session_{outcome} "
+                    f"target=storage node_id=7 pg_id=3 wait_us={wait} rpc_kind={kind} ahead={ahead} "
+                    f"initial_holder_kind={holder or 0} held={int(holder is not None)} "
+                    f"sleeps={sleeps}\n").encode()
+
+        lines = [event(1, "wait", 121, 1, 22, 300),
+                 event(10, "wait", 22, 1, 121, 8),
+                 event(11, "wait", 22, 3, 121, 7, 4),
+                 event(12, "wait", 121, 1, 0, 3),
+                 event(13, "timeout", 22, 2, 121, 500000),
+                 event(14, "timeout", 121, 0, None, 0),
+                 event(20, "wait", 121, 1, 22, 300)]
+        row, = trace_counts(lines, [dict(begin=10, end=20)])
+        self.assertEqual(row["metadata_command_session_wait"], 3)
+        self.assertEqual(row["session_wait_us"], 18)
+        self.assertEqual(row["metadata_command_session_timeout"], 2)
+        wait = row["pg_lock"]["wait"]
+        self.assertEqual(wait["by_rpc"]["22"], dict(count=2, wait_us=15, max_wait_us=8, max_ahead=3,
+                                                    sleeps=4))
+        self.assertEqual(wait["by_initial_holder"]["121"], wait["by_rpc"]["22"])
+        self.assertEqual(wait["by_initial_holder"]["0"]["wait_us"], 3)
+        timeout = row["pg_lock"]["timeout"]["by_rpc"]
+        self.assertEqual(timeout["22"]["wait_us"], 500000)
+        self.assertEqual(timeout["121"]["max_ahead"], 0)
+        self.assertEqual(row["pg_lock"]["timeout"]["by_initial_holder"]["none"]["count"], 1)
+        self.assertNotIn("secret", json.dumps(row))
+        legacy = b"trace ts_us=15 trace_id=x depth=0 event=metadata_command_session_wait target=storage wait_us=3\n"
+        self.assertEqual(trace_counts([*lines[:-1], legacy, lines[-1]], [dict(begin=10, end=20)]), [None])
+
+    def test_invalid_pg_lock_fields_invalidate_only_the_affected_window(self):
+        suffix = " held=1 sleeps=0"
+        for detail in ("rpc_kind=secret", "rpc_kind=22 ahead=1",
+                       "rpc_kind=65536 ahead=2 initial_holder_kind=0" + suffix,
+                       "rpc_kind=22 ahead=0 initial_holder_kind=121" + suffix,
+                       "rpc_kind=22 ahead=0 initial_holder_kind=0 held=0 sleeps=1",
+                       "rpc_kind=22 ahead=1 initial_holder_kind=121 held=0 sleeps=0"):
+            with self.subTest(detail=detail):
+                lines = [b"trace ts_us=1 trace_id=x depth=0 event=start target=storage\n",
+                         (f"trace ts_us=11 trace_id=x depth=0 event=metadata_command_session_wait "
+                          f"target=storage wait_us=4 {detail}\n").encode(),
+                         b"trace ts_us=30 trace_id=x depth=0 event=end target=storage\n"]
+                windows = [dict(begin=10, end=20), dict(begin=20, end=30)]
+                self.assertEqual(trace_counts(lines, windows), [None, {}])
+
     def test_unmatched_build_inputs(self):
         a = self.experiment("a")
         for key in ("hosts", "client_sha256", "storage", "endpoints", "tolerance_us"):

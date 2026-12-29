@@ -102,16 +102,52 @@ def start_observer(number, pg_count):
     return finish
 
 
+# Wire codes come from StorageRpcMessageKind. Never use trace text as
+# an operation label or expose request IDs in workload artifacts.
+LOCK_DETAIL = re.compile(
+    rb" wait_us=(\d{1,20})(?: rpc_kind=(\d{1,5}) ahead=(\d{1,20}) initial_holder_kind=(\d{1,5})"
+    rb" held=([01]) sleeps=(\d{1,20}))?\s*$"
+)
+
+
+def record_pg_lock(row, event, line):
+    match = LOCK_DETAIL.search(line)
+    if not match:
+        return False
+    wait = int(match[1])
+    outcome = "wait" if event == b"metadata_command_session_wait" else "timeout"
+    if outcome == "wait":
+        row["session_wait_us"] += wait
+        row["max_session_wait_us"] = max(row["max_session_wait_us"], wait)
+    if match[2] is None:
+        # Pre-instrumentation waits have only an aggregate duration.
+        return outcome == "wait"
+    rpc, ahead, holder, held, sleeps = map(int, match.groups()[1:])
+    if (max(rpc, holder) > 65535 or (holder and not held)
+            or (ahead == 0 and (held or sleeps or outcome == "wait"))):
+        return False
+    groups = row.setdefault("pg_lock", {}).setdefault(outcome, {})
+    for field, kind in (("by_rpc", rpc), ("by_initial_holder", holder if held else "none")):
+        stats = groups.setdefault(field, {}).setdefault(str(kind), Counter())
+        stats["count"] += 1
+        stats["wait_us"] += wait
+        stats["max_wait_us"] = max(stats["max_wait_us"], wait)
+        stats["max_ahead"] = max(stats["max_ahead"], ahead)
+        stats["sleeps"] += sleeps
+    return True
+
+
 def trace_counts(lines, windows):
     # Parse only fixed event names and numeric fields. Keep paths, identifiers
     # and user data out of the collected output. A line can have two event keys.
     starts = [w["begin"] for w in windows]
     counts = [Counter() for _ in windows]
+    invalid = set()
     header = re.compile(rb"trace ts_us=(\d+) trace_id=\S+ depth=\d+ event=(\w+) ")
     first = last = None
     events = {b"metadata_command_conflict", b"metadata_command_backoff",
               b"metadata_command_lock_wait_blocked", b"metadata_command_session_wait",
-              b"storage_rpc_error", b"object_payload_reclaim_event"}
+              b"metadata_command_session_timeout", b"storage_rpc_error", b"object_payload_reclaim_event"}
     for line in lines:
         match = header.match(line)
         if not match:
@@ -128,18 +164,27 @@ def trace_counts(lines, windows):
             continue
         row = counts[i]
         row[event.decode()] += 1
-        if event == b"metadata_command_session_wait":
-            wait = int(re.search(rb" wait_us=(\d+)", line)[1])
-            row["session_wait_us"] += wait
-            row["max_session_wait_us"] = max(row["max_session_wait_us"], wait)
+        if event in (b"metadata_command_session_wait", b"metadata_command_session_timeout"):
+            if not record_pg_lock(row, event, line):
+                invalid.add(i)
         elif event == b"object_payload_reclaim_event" and b" event=pg_capacity_deferred" in line:
             row["pg_capacity_deferred"] += 1
         elif event == b"storage_rpc_error" and b" error_code=MetadataCommandContention " in line:
             row["metadata_contention"] += 1
     # Sparse roles may have no event beyond the last request. Never report
     # a zero count for an interval outside the observed trace span.
-    return [row if first is not None and first <= w["begin"] and w["end"] <= last else None
-            for row, w in zip(counts, windows, strict=True)]
+    result = []
+    for i, window in enumerate(windows):
+        row = counts[i]
+        if "pg_lock" in row:
+            # A mix of legacy and attributed waits would silently understate
+            # contention in the per-operation breakdown.
+            waiters = row["pg_lock"].get("wait", {}).get("by_rpc", {})
+            if sum(v["count"] for v in waiters.values()) != row["metadata_command_session_wait"]:
+                invalid.add(i)
+        covered = first is not None and first <= window["begin"] and window["end"] <= last
+        result.append(dict(row) if covered and i not in invalid else None)
+    return result
 
 
 def traces(number, windows):

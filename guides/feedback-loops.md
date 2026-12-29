@@ -131,6 +131,13 @@ and client session lifetime. A longer lock round trip keeps the completion
 permit occupied and can lower the start-write cap even before the client
 can use its session.
 
+[Server PG lock waits](s3-workload.md#storage-pg-lock-waits) include
+individual commands as well as session openings. A waiter checks that its
+ticket is first and the PG is free under the same mutex used to enter the
+condition variable wait. Releasing that mutex between the check and the
+wait can lose a notification and delay the entire queue until the next
+wake or the 50 ms poll.
+
 Other boundaries limit where work can accumulate.
 
 | Boundary | What happens under pressure |
