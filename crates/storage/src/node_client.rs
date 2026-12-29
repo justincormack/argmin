@@ -385,6 +385,7 @@ mod interface;
 mod local;
 #[path = "node_client/unix_admission.rs"]
 mod unix_admission;
+pub use unix_admission::write_storage_rpc_admission_metrics;
 #[path = "node_client/unix_helpers.rs"]
 mod unix_helpers;
 #[path = "node_client/unix_object_rpc.rs"]

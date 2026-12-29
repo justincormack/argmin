@@ -386,7 +386,56 @@ events with nonzero counts. Earlier servers lack these measurements.
   Sampled peaks can miss short bursts. The classes are sampled separately,
   so their peaks need not coincide.
 
-Run `python3 -B scripts/_workload_test.py` to check the offline analysis.
+### Storage RPC admission
+
+Run the paired schedules against a loopback frontend with separate storage
+processes and local debug endpoints enabled. A standalone server using only
+in-process storage has no RPC pools. The collector reports that case as
+unavailable. To exercise the feedback loop, change the frontend's configured
+storage RPC admission limit between fresh runs. Keep the client schedules
+fixed and set the HTTP limit at or below the smallest RPC limit in the
+comparison. A remote frontend caps HTTP concurrency at its RPC limit.
+Check `admission.http.get.limit` for the effective value. Use the [configuration guide](configuration.md) for
+the deployment and the [feedback guide](feedback-loops.md#storage-request-admission)
+for the effective limits.
+
+Inspect `storage_rpc.pools` in `timeline.json` and the `storage_rpc` rows in
+`summary.txt`. They use the same complete samples as HTTP admission.
+Process-local pool IDs distinguish independent clients for the same node.
+The debug endpoint reads `storage_rpc_pool_registration_total` and the live
+pool list under the same registry lock. Each new pool advances the counter
+even if it disappears before the next scrape. The collector requires a
+constant counter throughout the window, including windows with no live
+pools. Older pool captures without this counter cannot establish continuity.
+The endpoint snapshots each pool under its own admission lock.
+Different pools can be sampled at slightly different times within the scrape.
+
+- `admitted` counts permits granted. `waited` counts successful admissions
+  that had to wait for capacity. `admission_us` sums acquisition time across
+  **all** successes, including uncontended checks. Divide by `admitted` for
+  the mean. `hold_us` sums the lifetimes of the `finished` permits through
+  release. A permit may cover a session with multiple messages.
+- `timeouts` and `timeout_us` cover failed acquisition attempts. The JSON
+  breaks them down by the first constraint that forced a wait, including
+  total, shared, class and pending-envelope limits. `timeout_deadline`
+  means the deadline expired without an observed capacity block.
+  `budget_us` is the configured class budget. An operation can impose an
+  earlier deadline. Storage timeouts and S3 response codes are separate
+  observations.
+- `min_limit` and `max_limit` are sampled class caps. Start-write capacity
+  responds to active completion and progress work. Shared and total limits
+  still apply. Existing writes can outlive a cap reduction. All other classes
+  must fit their limits. Pending envelopes must fit both their own limit and
+  the active completion count. Object payload leases consume shared capacity
+  and appear as occupancy gauges. Their separate lease admission times are unmeasured.
+  Class totals combine foreground and worker callers.
+- A pool replacement, missing series, counter reset, changing configuration
+  or inconsistent active count invalidates the window. Use the raw series
+  to inspect transitions. A peak of zero sampled waiters can coexist with
+  successful waits between samples.
+
+Run `python3 -B -m unittest discover -s scripts -p '_workload*test.py'` to
+check the offline analysis.
 
 ## Verifying interference
 

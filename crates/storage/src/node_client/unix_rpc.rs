@@ -1915,6 +1915,7 @@ impl UnixStorageNodeClient {
         rpc_admission: Arc<UnixStorageNodeRpcAdmission>,
         rpc_auth: Option<Arc<StorageRpcClientAuthConfig>>,
     ) -> Self {
+        super::unix_admission::register(node_id.as_u32(), &rpc_admission);
         Self {
             node_id,
             cluster_epoch,

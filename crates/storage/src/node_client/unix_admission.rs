@@ -10,6 +10,12 @@ use placement::NodeId;
 
 use crate::storage_rpc::StorageRpcMessageKind;
 
+#[path = "unix_admission_metrics.rs"]
+mod metrics;
+pub(crate) use metrics::register;
+pub use metrics::write_storage_rpc_admission_metrics;
+use metrics::{Constraint, Timing, CLASSES};
+
 pub(crate) const UNIX_STORAGE_NODE_DEFAULT_RPC_ADMISSION_LIMIT: usize = 1024;
 pub(crate) const UNIX_STORAGE_NODE_MIN_RPC_ADMISSION_LIMIT: usize = 8;
 pub(crate) const UNIX_STORAGE_NODE_DEFAULT_RPC_ADMISSION_WAIT_TIMEOUT: Duration =
@@ -66,6 +72,7 @@ pub(crate) struct UnixStorageNodeRpcAdmissionPermit {
     pub(crate) class: UnixStorageNodeRpcAdmissionClass,
     pending_envelope: bool,
     observed_active: bool,
+    acquired_at: Instant,
 }
 
 pub(crate) struct UnixStorageNodeObjectPayloadLeaseAdmissionPermit {
@@ -89,8 +96,9 @@ pub(crate) enum UnixStorageNodeRpcAdmissionAcquire {
 
 pub(crate) type UnixStorageNodeRpcAdmissionClass = observability::StorageRpcAdmissionClass;
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct UnixStorageNodeRpcAdmissionActive {
+    timing: [Timing; CLASSES.len()],
     total_sessions: usize,
     object_payload_leases: usize,
     completion: usize,
@@ -220,10 +228,14 @@ impl UnixStorageNodeRpcAdmission {
         self: &Arc<Self>,
     ) -> Option<UnixStorageNodeRpcAdmissionPermit> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.can_admit(&active, UnixStorageNodeRpcAdmissionClass::Control, false) {
+        if self
+            .blocked_by(&active, UnixStorageNodeRpcAdmissionClass::Control, false)
+            .is_some()
+        {
             return None;
         }
         active.acquire(UnixStorageNodeRpcAdmissionClass::Control, false);
+        active.timing[UnixStorageNodeRpcAdmissionClass::Control as usize].admitted += 1;
         observability::storage_rpc_admission_class_acquired(
             UnixStorageNodeRpcAdmissionClass::Control,
         );
@@ -232,6 +244,7 @@ impl UnixStorageNodeRpcAdmission {
             class: UnixStorageNodeRpcAdmissionClass::Control,
             pending_envelope: false,
             observed_active: true,
+            acquired_at: Instant::now(),
         })
     }
 
@@ -296,20 +309,18 @@ impl UnixStorageNodeRpcAdmission {
     ) -> UnixStorageNodeRpcAdmissionAcquire {
         let started_at = Instant::now();
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let mut waited = false;
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return UnixStorageNodeRpcAdmissionAcquire::TimedOut {
-                    wait_us: started_at.elapsed().as_micros(),
-                };
-            };
-            if self.can_admit(&active, class, pending_envelope) {
-                if Instant::now() >= deadline {
-                    return UnixStorageNodeRpcAdmissionAcquire::TimedOut {
-                        wait_us: started_at.elapsed().as_micros(),
-                    };
+        let mut first_block = None;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Some(constraint) = self.blocked_by(&active, class, pending_envelope) else {
+                let acquired_at = Instant::now();
+                if acquired_at >= deadline {
+                    break;
                 }
                 active.acquire(class, pending_envelope);
+                let timing = &mut active.timing[class as usize];
+                timing.admitted += 1;
+                timing.admission_time += acquired_at - started_at;
+                timing.waited += u64::from(first_block.is_some());
                 observability::storage_rpc_admission_class_acquired(class);
                 return UnixStorageNodeRpcAdmissionAcquire::Acquired {
                     permit: UnixStorageNodeRpcAdmissionPermit {
@@ -317,25 +328,33 @@ impl UnixStorageNodeRpcAdmission {
                         class,
                         pending_envelope,
                         observed_active: true,
+                        acquired_at,
                     },
-                    wait_us: if waited {
+                    wait_us: if first_block.is_some() {
                         started_at.elapsed().as_micros()
                     } else {
                         0
                     },
                 };
-            }
-            waited = true;
+            };
+            first_block.get_or_insert(constraint);
+            active.timing[class as usize].waiting += 1;
             let (next_active, wait_result) = self
                 .capacity_available
                 .wait_timeout(active, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             active = next_active;
-            if wait_result.timed_out() && !self.can_admit(&active, class, pending_envelope) {
-                return UnixStorageNodeRpcAdmissionAcquire::TimedOut {
-                    wait_us: started_at.elapsed().as_micros(),
-                };
+            active.timing[class as usize].waiting -= 1;
+            if wait_result.timed_out()
+                && self.blocked_by(&active, class, pending_envelope).is_some()
+            {
+                break;
             }
+        }
+        let elapsed = started_at.elapsed();
+        active.timing[class as usize].timeout(first_block, elapsed);
+        UnixStorageNodeRpcAdmissionAcquire::TimedOut {
+            wait_us: elapsed.as_micros(),
         }
     }
 
@@ -385,34 +404,36 @@ impl UnixStorageNodeRpcAdmission {
             && active.object_payload_leases < lease_limit
     }
 
-    fn can_admit(
+    // Preserve admission precedence so a timeout records the first gate
+    // that forced a wait, even if another gate becomes binding later.
+    fn blocked_by(
         &self,
         active: &UnixStorageNodeRpcAdmissionActive,
         class: UnixStorageNodeRpcAdmissionClass,
         pending_envelope: bool,
-    ) -> bool {
+    ) -> Option<Constraint> {
+        use UnixStorageNodeRpcAdmissionClass as Class;
         if active.total_sessions >= self.limit {
-            return false;
+            return Some(Constraint::Total);
         }
         match class {
-            UnixStorageNodeRpcAdmissionClass::Control => true,
-            UnixStorageNodeRpcAdmissionClass::Completion => {
-                active.completion < self.completion_limit
-                    && (!pending_envelope || active.pending_envelope < self.pending_envelope_limit)
+            Class::Control => None,
+            Class::Completion if active.completion >= self.completion_limit => {
+                Some(Constraint::Class)
             }
-            UnixStorageNodeRpcAdmissionClass::Progress => {
-                active.non_reserved() < self.non_reserved_limit
+            Class::Completion
+                if pending_envelope && active.pending_envelope >= self.pending_envelope_limit =>
+            {
+                Some(Constraint::PendingEnvelope)
             }
-            UnixStorageNodeRpcAdmissionClass::StartWrite => {
-                active.non_reserved() < self.non_reserved_limit
-                    && active.start_write < self.current_start_write_limit(active)
+            Class::Completion => None,
+            _ if active.non_reserved() >= self.non_reserved_limit => Some(Constraint::Shared),
+            Class::StartWrite if active.start_write >= self.current_start_write_limit(active) => {
+                Some(Constraint::Class)
             }
-            UnixStorageNodeRpcAdmissionClass::Read => {
-                active.non_reserved() < self.non_reserved_limit && active.read < self.read_limit
-            }
-            UnixStorageNodeRpcAdmissionClass::List => {
-                active.non_reserved() < self.non_reserved_limit && active.list < self.list_limit
-            }
+            Class::Read if active.read >= self.read_limit => Some(Constraint::Class),
+            Class::List if active.list >= self.list_limit => Some(Constraint::Class),
+            Class::StartWrite | Class::Read | Class::List | Class::Progress => None,
         }
     }
 
@@ -447,6 +468,9 @@ impl Drop for UnixStorageNodeRpcAdmissionPermit {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         active.release(self.class, self.pending_envelope);
+        let timing = &mut active.timing[self.class as usize];
+        timing.finished += 1;
+        timing.hold_time += self.acquired_at.elapsed();
         self.admission.capacity_available.notify_all();
         if self.observed_active {
             observability::storage_rpc_admission_class_released(self.class);
@@ -736,34 +760,28 @@ mod tests {
     fn unix_storage_node_rpc_admission_waits_for_released_capacity() {
         let admission = Arc::new(test_admission(
             1,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
         ));
         let held = admission.try_acquire_for_test().unwrap();
-        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
-        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-        let admission_for_thread = Arc::clone(&admission);
+        let worker = Arc::clone(&admission);
+        let class = UnixStorageNodeRpcAdmissionClass::Control;
+        let join = thread::spawn(move || worker.acquire(class));
 
-        let join = thread::spawn(move || {
-            attempt_tx.send(()).unwrap();
-            match admission_for_thread.acquire(UnixStorageNodeRpcAdmissionClass::Control) {
-                UnixStorageNodeRpcAdmissionAcquire::Acquired { permit, wait_us } => {
-                    acquired_tx.send(wait_us > 0).unwrap();
-                    Some(permit)
-                }
-                UnixStorageNodeRpcAdmissionAcquire::TimedOut { .. } => {
-                    acquired_tx.send(false).unwrap();
-                    None
-                }
-            }
-        });
-
-        attempt_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(acquired_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        // Wait for a real waiter rather than a thread about to call acquire.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while admission.active.lock().unwrap().timing[class as usize].waiting == 0 {
+            assert!(Instant::now() < deadline, "waiter did not register");
+            thread::yield_now();
+        }
         drop(held);
-        assert!(acquired_rx.recv_timeout(Duration::from_secs(1)).unwrap());
-        let acquired = join.join().unwrap();
-        assert!(acquired.is_some());
+        let UnixStorageNodeRpcAdmissionAcquire::Acquired { permit, .. } = join.join().unwrap()
+        else {
+            panic!("admission timed out after capacity was released");
+        };
+        drop(permit);
+        let t = admission.active.lock().unwrap().timing[class as usize];
+        assert_eq!((t.waiting, t.waited, t.admitted, t.finished), (0, 1, 2, 2));
     }
 
     #[test]

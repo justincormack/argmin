@@ -689,10 +689,77 @@ establish sustainable rates, client convergence or durable drain. A separate
 HTTP test exhausts the semaphore and verifies the timeout counter alongside
 the actual 503 SlowDown response.
 
+#### Storage RPC admission replay
+
+The [RPC timeline](../guides/s3-workload.md#storage-rpc-admission) measures
+six admission classes per live client pool. It checks the sampled write
+limit against completion and progress occupancy and reconciles admissions
+and releases against active permits. The verifier checks total, shared,
+lease and static class limits, including the pending-envelope subset of
+completions. Active writes can exceed a newly reduced cap. Changes in live
+pool identities or the process registration count invalidate the window,
+as do incomplete samples.
+
+On 2026-12-29 the same paired schedules ran against a debug frontend
+and a separate storage process on a local Unix socket, with 16 PGs, one
+storage node and the default RPC wait budgets. The remote frontend clamps
+the HTTP limit to the RPC limit. The original 32-permit HTTP configuration
+therefore admitted at most eight concurrent requests in the eight-slot
+RPC trial. A third run set the HTTP limit explicitly to eight with 32 RPC
+slots to match that effective HTTP limit. Each trial
+used two fresh 64-object prefixes with 8192-byte objects. The table counts
+successful RPC admissions that waited for capacity over the complete
+samples in the foreground window. Workflow misses cover both full schedules.
+These original trials predate the registration counter and cannot exclude
+pools that appeared and disappeared between scrapes.
+
+| RPC limit | Effective HTTP limit | Sampled write cap | Completion waits | Progress waits | Start-write waits | Read waits | List waits | Missed / 928 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 32 | 13–28 | 0 | 0 | 0 | 0 | 0 | 48 |
+| 8 | 8 | 1–6 | 2977 | 794 | 384 | 1200 | 211 | 2 |
+| 32 | 8 | 21–28 | 0 | 0 | 0 | 0 | 0 | 1 |
+
+All three runs exited nonzero for busy generator slots. Every dispatched
+workflow succeeded. No trial with the default budgets recorded a storage
+admission timeout or SlowDown. With HTTP fixed at eight, 5566 of 38623
+successful admissions waited for capacity at the lower RPC limit. No
+admissions waited at the higher limit. The short runs cannot establish a
+throughput advantage or sustained capacity.
+
+A fourth run used eight effective HTTP permits and eight RPC slots with
+the bulk RPC wait budget reduced to 1 ms. The control budget stayed at
+one second. The collector recorded 46 admission timeouts in its window,
+matching the process counter increase from one to 47. Read accounted
+for 34, start-write for ten and list for two. The first blocking limit
+was the whole pool in 36 cases and shared capacity in ten.
+
+The two clients missed 135 arrivals and reported 22 failed workflows,
+all SlowDown responses across 11 PUTs, ten GETs and one DELETE. The
+server SlowDown counter also rose by 22. The collector exited nonzero.
+The RPC counters include worker traffic and cannot link individual
+timeouts to client responses. These observations do not prove rejected
+writes were unpublished. The 1 ms setting was diagnostic only.
+
+After adding the registration counter, all four configurations ran again.
+Every scrape reported two cumulative registrations and one live pool
+with ID 2 in each frontend process. All four RPC summaries reproduced
+from raw samples without collection issues.
+
+| RPC / HTTP limits | Bulk budget | Admissions | Waited | Timed out | Missed / 928 | Failed workflows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 / 32 | 250 ms | 38376 | 0 | 0 | 14 | 0 |
+| 8 / 8 | 250 ms | 38819 | 4669 | 0 | 1 | 0 |
+| 32 / 8 | 250 ms | 38814 | 0 | 0 | 1 | 0 |
+| 8 / 8 | 1 ms | 34435 | 1532 | 24 | 71 | 13 |
+
+All four reruns exited nonzero due to busy generator slots. The 1 ms
+trial also returned SlowDown on 11 PUTs, one GET and one LIST. The
+server counted 13 SlowDown responses. There were no other client errors.
+
 Remaining work includes per-generation eligibility and retry attribution,
-replica deduplication, delays between permit checks, storage RPC and
-metadata session waits, IO, other worker debt and the publication checks
-below. Creation time alone cannot establish eligibility. Keep the capacity
+replica deduplication, delays between permit checks, RPC caller attribution,
+lease and metadata session waits, IO, other worker debt and the publication
+checks below. Creation time alone cannot establish eligibility. Keep the capacity
 gate closed.
 
 #### Write publication evidence

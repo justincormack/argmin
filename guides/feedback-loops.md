@@ -90,8 +90,12 @@ The pressure loop still uses the existing process-wide counters.
 
 ## Storage request admission
 
-[Unix storage RPC admission](../crates/storage/src/node_client/unix_admission.rs)
-shares state per node ID and socket path within the client process.
+[Storage RPC admission](../crates/storage/src/node_client/unix_admission.rs)
+belongs to a client permit pool. Clients using the shared Unix constructor
+share by node ID and socket path within a process. The [configured endpoint
+constructor](../crates/storage/src/node_client/unix_rpc.rs) creates a new
+pool for each client. Clones of that client share its pool. A node ID alone
+does not identify a pool. See the [pool measurements](s3-workload.md#storage-rpc-admission).
 `current_start_write_limit` responds immediately to active work. For configured
 limit `L` (default 1024, minimum 8), integer division rounds down.
 
@@ -108,6 +112,9 @@ Releasing those calls restores the cap. Total, shared and class limits still
 apply, so the floor does not guarantee throughput. Existing writes keep their
 permits. Control, completion and progress can wait up to one second by default.
 Other classes get 250 ms. Earlier operation deadlines take precedence.
+The [remote frontend](../crates/argmin-s3/src/main.rs) also limits its
+HTTP semaphore to the smaller of the configured HTTP and storage RPC
+limits. Reducing the RPC limit can therefore move queueing to HTTP admission.
 See [configuration](configuration.md) for the storage node RPC settings.
 
 Other boundaries limit where work can accumulate.

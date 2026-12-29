@@ -1653,6 +1653,7 @@ fn local_debug_metrics_body(state: &Arc<ServerState>) -> String {
             sample.pg_id, outcome, error_kind, sample.count
         );
     }
+    storage::write_storage_rpc_admission_metrics(&mut body);
     let mut counters = observability::background_work_admission_dimension_snapshot();
     for (class, active, limit) in storage::StorageMaintenanceAdmission::class_metrics() {
         let class = class.as_str();

@@ -4658,6 +4658,7 @@ pub(crate) use node::LocalStorageNode;
 pub use node::StorageNodeHeartbeatTestSource;
 pub use node::{BucketCreateAttemptOutcome, BucketDeleteFinalizeOutcome, BucketMutationReceipt};
 pub(crate) use node::{BucketDeleteBeginRoot, ReclaimWorkItem};
+pub use node_client::write_storage_rpc_admission_metrics;
 pub(crate) use node_runtime::role_facade::ObjectMetadataScanPgId;
 pub use node_runtime::role_facade::{BucketPgId, DataPgId, ObjectMetadataPgId};
 #[cfg(any(test, feature = "test-hooks"))]

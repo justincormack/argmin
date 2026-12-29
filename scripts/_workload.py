@@ -5,6 +5,8 @@
 from collections import Counter
 import re
 
+import _workload_rpc as rpc
+
 DEPTH = "object_payload_reclaim_outstanding_depth"
 HTTP_METHODS = ("get", "head", "put", "delete", "post", "options", "other")
 HTTP_EVENTS = ("admitted", "finished", "timed_out", "closed", "cancelled")
@@ -21,7 +23,7 @@ GAUGES = ADMISSION_GAUGES | {
     "reclaim_worker_active", "reclaim_worker_completion_age_us",
     "reclaim_scan_in_pass", "reclaim_scan_next_pg",
     "reclaim_scan_progress_age_us", "reclaim_scan_due_in_us",
-    DEPTH, "object_payload_reclaim_queue_depth", "reclaim_work_queue_depth",
+    rpc.POOL_COUNT, DEPTH, "object_payload_reclaim_queue_depth", "reclaim_work_queue_depth",
     "request_admission_capacity", "inflight_requests", "storage_rpc_active_total",
     "background_work_active_total", "shard_repair_queue_depth",
     "shard_backfill_queue_depth",
@@ -32,6 +34,7 @@ SCAN_COUNTERS = {
         "pass", "retry_required", "safety_started", "safety_finished")
 }
 COUNTERS = SCAN_COUNTERS | {
+    rpc.REGISTRATIONS,
     "reclaim_worker_busy_us_total", "reclaim_worker_completed_total",
     "reclaim_worker_missing_root_total", "reclaim_worker_deferred_total",
     "reclaim_worker_recovery_retry_total", "reclaim_worker_other_retry_total",
@@ -62,7 +65,7 @@ def parse_metrics(body):
         if len(fields) != 2:
             continue
         name, value = fields
-        if name in GAUGES or name in COUNTERS:
+        if name in GAUGES or name in COUNTERS or rpc.METRIC.fullmatch(name):
             metrics[name] = int(value)
         elif match := EVENT.fullmatch(name):
             key = "reclaim_" + match[1]
@@ -134,7 +137,7 @@ def annotate(samples, interval_us):
             if previous.get("host") and sample.get("host") and "gap" not in issues:
                 sample["host_delta"] = host_delta(previous, sample)
             old = previous["metrics"]
-            keys = (old.keys() & current.keys()) - GAUGES
+            keys = {k for k in (old.keys() & current.keys()) - GAUGES if not rpc.gauge(k)}
             if any(current[k] < old[k] for k in keys):
                 issues.append("counter_reset")
             if not issues and old and previous["server"] and previous["uncertainty_us"] * 2 < interval_us:
@@ -285,7 +288,11 @@ def join(report, samples, interference=None):
         else:
             for group in ("http", "background"):
                 problems.update(row["issue"] for row in admission[group].values() if "issue" in row)
+    storage_rpc = rpc.summarize(samples, admission)
+    if "issue" in storage_rpc:
+        problems[storage_rpc["issue"]] += 1
     return {
+        "storage_rpc": storage_rpc,
         "clock_drift_us": drift, "issues": dict(problems), "bins": rows,
         "samples": samples, "percentiles_us": merge(timeline["bins"]),
         "admission": admission,
