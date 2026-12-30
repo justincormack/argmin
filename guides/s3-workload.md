@@ -1164,6 +1164,41 @@ These switches enable manual inspection. The current version 2 recovery
 collector still uses debug HTTP. Do not use the socket alone as proof
 of recovery or a capacity pass.
 
+### Checking the private metrics listener
+
+Run [`scripts/check-frontend-metrics`](../scripts/check-frontend-metrics)
+on Linux as an unprivileged user. It needs Cargo, Python 3.11+, procfs,
+curl with SigV4 support and util-linux `unshare` with `--map-auto`.
+Enable unprivileged user namespaces and assign the test user subordinate
+UID and GID ranges on a dedicated test host. The check fails if it cannot
+exercise a second UID. No AWS account or running cluster is needed.
+
+```bash
+scripts/check-frontend-metrics
+cargo nextest run -p server-http operational_socket_tracks_shared_and_independent_recovery_flights
+```
+
+The script verifies that a release build rejects debug HTTP, then builds
+and runs the publication-audit and ordinary release binaries in that order.
+Each starts with disposable data in `/tmp`, a private Unix socket and a
+loopback S3 port. A signed bucket listing checks S3 access. Signed and
+unsigned requests with and without forwarding headers must receive S3
+errors for metrics and debug paths. A second UID must receive `EACCES`
+from `connect`. The script also checks the idle schema, error redaction,
+S3 progress and shutdown cleanup.
+
+Four trickling clients hold the four diagnostics slots. The check waits
+for each connection to close and validates all 16 queued responses.
+Contention may return an empty HTTP 503. At least one queued probe must
+return HTTP 200 with the complete idle schema. The accepted socket count
+must return to baseline before and after a fresh successful idle probe.
+The entire pressure check shares a four-second budget, including two
+seconds of tolerance beyond the listener deadline.
+
+The Rust test uses controlled PUTs to observe recovery independently of
+HTTP admission. These are functional checks. Do not use their timings
+to estimate workload capacity.
+
 ### Auditing replicated publications
 
 Use a dedicated, static deployment and the unversioned dataset above.

@@ -7,8 +7,8 @@
 > The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
 > The [release audit comparison](#release-audit-cost) measures live publication capture.
-> Next, [slice 8a](#slice-8a-private-frontend-metrics) adds operational metrics
-> and [slice 8b](#slice-8b-release-recovery-evidence) verifies release recovery.
+> [Slice 8a](#slice-8a-private-frontend-metrics) provides private operational metrics.
+> Next, [slice 8b](#slice-8b-release-recovery-evidence) verifies release recovery.
 > The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
 > attempts. [Capacity-triggered discovery](#capacity-triggered-discovery) now
 > shortens the wait after a PG regains queue capacity.
@@ -1574,9 +1574,12 @@ continue to supply test-only placement evidence.
   saturation without debug HTTP. A held route publication, recovery
   registry or admission class makes the snapshot unavailable. Test
   retry within the original recovery deadline when wiring the collector.
-  Pool aggregation uses controlled counts.
-  Verify held recovery flights on real shared and independent runtimes
-  with the listener. No command sample is required for an idle verdict.
+  Each listener requires a shared route-admission domain. The
+  [controlled PUT test](../crates/server-http/src/http/serve/tests/operational_metrics.rs)
+  uses two independent listeners with two workers each. The observed
+  flight maxima follow `[0,0] → [1,0] → [1,1] → [0,1] → [0,0]` as one
+  command per runtime pauses before apply and then commits. No command
+  sample is required for an idle verdict.
 - Both [launchers](../guides/s3-workload.md#private-metrics-on-workload-hosts)
   can provision distinct socket paths. The local launcher validates reused
   directories without changing permissions. The multihost manifest records
@@ -1591,11 +1594,21 @@ continue to supply test-only placement evidence.
   Each host returned all 16 gauges and the S3 listener did not serve
   `/v1/metrics`. This was a protocol smoke test, not a capacity measurement.
 
-Complete the remaining [acceptance checks](production-observability-plan.md#acceptance),
-including independent filesystem denial from another UID, loss of cluster
-connectivity and observations during live recovery. Bind the recorded
-socket mapping and process identity to the new evidence before using it
-for recovery verdicts.
+The [release acceptance check](../guides/s3-workload.md#checking-the-private-metrics-listener)
+passed for both builds on 2026-12-30. In a separate standalone run, each
+binary accepted 64 signed object PUTs while a client continuously opened
+fresh connections to the private socket. The ordinary release showed
+nonzero recovery flights in 1,076 of 13,425 successful scrapes. The
+publication-audit build showed them in 996 of 11,679. Both returned to
+all-zero gauges. Scrapes can observe the same flight many times.
+
+A fresh deployment of `73859aba` on grey1–3 used the same 16-PG setup.
+Ten fresh reads per host returned all 16 idle gauges before and again
+after stopping all three control and storage services on the cluster
+and waiting five seconds. The frontend PIDs and process start ticks were
+unchanged. An isolated frontend can therefore report zero. Require
+independent durable evidence and bind probes to the socket mapping and
+process identity before drawing recovery conclusions.
 
 ### Slice 8b. Release recovery evidence
 

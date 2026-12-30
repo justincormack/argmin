@@ -55,6 +55,7 @@ mod tests {
     include!("tests/error_contracts_publication.rs");
     include!("tests/error_contracts_recovery.rs");
     include!("tests/error_contracts_preparation.rs");
+    include!("tests/operational_metrics.rs");
 
     fn test_storage_route_handle(initial: Arc<StorageCluster>) -> StorageClusterRouteHandle {
         match StorageClusterRuntimeMapHandle::new(Arc::clone(&initial)) {

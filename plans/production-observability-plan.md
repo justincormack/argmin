@@ -6,7 +6,7 @@
 > **Active** as of 2026-12-30. [Frontend recovery gauges](#first-implementation)
 > are available over an [opt-in private socket](../guides/configuration.md#private-frontend-metrics) for
 > [workload slice 8a](production-workload-plan.md#slice-8a-private-frontend-metrics).
-> Next, finish the [acceptance checks](#acceptance) and integrate release recovery probes.
+> The [acceptance checks](#acceptance) passed. Next, integrate release recovery probes.
 
 ## Purpose and scope
 
@@ -133,6 +133,15 @@ for scope, protocol and cleanup. HTTP 503 means the probe is unavailable.
 No internal storage operation is requested by a scrape.
 
 ### Acceptance
+
+On 2026-12-30 the [release check](../guides/s3-workload.md#checking-the-private-metrics-listener)
+passed on ordinary and publication-audit builds. The [peer tests](../crates/argmin-s3/src/diagnostics.rs)
+exercise credential checks separately from the filesystem denial.
+The [recovery test](../crates/server-http/src/http/serve/tests/operational_metrics.rs)
+holds PUTs on two independent serving pools and reads the HTTP responses
+over Unix stream pairs. [Release observations](production-workload-plan.md#slice-8a-private-frontend-metrics)
+cover the bound socket during live writes and loss of cluster services.
+Keep these checks for future changes.
 
 - Exercise ordinary release binaries without audit or debug features.
   Disabled means no listener. Verify a same-UID read. Test filesystem

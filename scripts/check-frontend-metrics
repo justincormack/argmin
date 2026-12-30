@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+# Copyright The Argmin Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""Linux release acceptance for a disposable standalone frontend."""
+
+import argparse
+import json
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+from _workload_recovery import GAUGES
+
+
+SECRET = 'sensitive-test-secret'
+REQUEST = b'GET /v1/metrics HTTP/1.1\r\nHost: sensitive-host\r\nConnection: close\r\n\r\n'
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def s3(address, path, signed=True, forwarded=False, method="GET"):
+    command = ['curl', '-q', '--noproxy', '*', '--silent', '--show-error',
+               '--max-time', '4', '--write-out', '\n%{http_code}']
+    if method == 'POST':
+        command += ['--data', '']
+    if signed:
+        command += ['--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', 'test:' + SECRET]
+    if forwarded:
+        command += ['-H', 'Forwarded: for=127.0.0.1;proto=https',
+                    '-H', 'X-Forwarded-For: 127.0.0.1', '-H', 'X-Forwarded-Proto: https']
+    result = subprocess.check_output([*command, 'http://' + address + path])
+    body, status = result.rsplit(b'\n', 1)
+    if path == '/':
+        require(status == b'200' and b'ListAllMyBucketsResult' in body, 'signed S3 control failed')
+    else:
+        require(status.startswith(b'4') and b'<Error>' in body and b'flights_max' not in body
+                and b'SignatureDoesNotMatch' not in body,
+                f'unexpected S3 response for {path} signed={signed} forwarded={forwarded}')
+
+
+def remaining(deadline):
+    budget = deadline - time.monotonic()
+    require(budget > 0, 'diagnostics pressure deadline exceeded')
+    return budget
+
+
+def connect(path, deadline=None):
+    client = socket.socket(socket.AF_UNIX)
+    client.settimeout(5 if deadline is None else remaining(deadline))
+    try:
+        client.connect(str(path))
+    except OSError:
+        client.close()
+        raise
+    return client
+
+
+def response(client, *expected, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 5
+    raw = b''
+    while len(raw) <= 4096:
+        client.settimeout(remaining(deadline))
+        chunk = client.recv(4097 - len(raw))
+        if not chunk:
+            break
+        raw += chunk
+    remaining(deadline)
+    require(len(raw) <= 4096 and b'sensitive-' not in raw, 'oversized or sensitive response')
+    headers, body = raw.split(b'\r\n\r\n', 1)
+    status = next((code for code in expected if headers.startswith(f'HTTP/1.1 {code} '.encode())), None)
+    require(status is not None, f'expected HTTP status in {expected}')
+    for line in headers.split(b'\r\n')[1:]:
+        name, value = line.split(b':', 1)
+        require(name.lower() != b'transfer-encoding', 'unexpected transfer encoding')
+        if name.lower() == b'content-length':
+            require(value.strip() == str(len(body)).encode(), 'invalid response length')
+    if status == 200:
+        require(len(body) <= 1024 and sorted(body.decode().splitlines()) ==
+                sorted(name + ' 0' for name in GAUGES), 'expected exactly 16 idle gauges')
+    else:
+        require(not body, 'unexpected error body')
+    return status
+
+
+def filesystem_denial(path):
+    # Map the caller to namespace root, then use a subordinate host UID.
+    # A denial by the HTTP peer check would happen after connect succeeds.
+    probe = """
+import errno, os, socket, sys
+if os.geteuid() != 1 or os.getegid() != 1:
+    sys.exit('expected subordinate credentials')
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(2)
+    try:
+        client.connect(sys.argv[1])
+    except OSError as error:
+        if error.errno != errno.EACCES:
+            raise
+    else:
+        sys.exit('other UID connected')
+"""
+    subprocess.run(['unshare', '--map-root-user', '--map-auto', '--setgid=1', '--setuid=1',
+                    sys.executable, '-I', '-c', probe, str(path)], check=True, timeout=10)
+
+
+def socket_count(pid):
+    count = 0
+    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            count += os.readlink(fd).startswith('socket:')
+        except FileNotFoundError:
+            pass
+    return count
+
+
+def wait_for_expiry(stalled, deadline):
+    # Queued responses can all pass through a single released slot. Observe
+    # EOF or reset from the server on each incomplete request independently.
+    pending = set(stalled)
+    while pending:
+        readable, _, _ = select.select(list(pending), [], [], min(0.1, remaining(deadline)))
+        for client in readable:
+            try:
+                require(not client.recv(1), 'unexpected response to incomplete request')
+            except ConnectionResetError:
+                pass
+            pending.remove(client)
+        for client in pending:
+            try:
+                client.settimeout(remaining(deadline))
+                client.sendall(b'a')
+            except (BrokenPipeError, ConnectionResetError):
+                # A failed write alone does not establish EOF on the read side.
+                pass
+    remaining(deadline)
+
+
+def check_queued(queued, deadline):
+    statuses = [response(client, 200, 503, deadline=deadline) for client in queued]
+    require(200 in statuses, 'no queued probe obtained an idle snapshot')
+
+
+def wait_for_baseline(pid, baseline, deadline):
+    while socket_count(pid) != baseline:
+        time.sleep(min(0.01, remaining(deadline)))
+    remaining(deadline)
+
+
+def pressure(path, address, pid, baseline):
+    # The listener has a two-second deadline. Allow two more seconds for
+    # scheduling and reading every response, shared across the whole batch.
+    deadline = time.monotonic() + 4
+    with ExitStack() as stack:
+        stalled = [stack.enter_context(connect(path, deadline)) for _ in range(4)]
+        for client in stalled:
+            client.sendall(b'GET /v1/metrics HTTP/1.1\r\nX-Test: ')
+        queued = [stack.enter_context(connect(path, deadline)) for _ in range(16)]
+        for client in queued:
+            client.sendall(REQUEST)
+        s3(address, '/')
+        for _ in range(3):
+            require(not select.select(queued, [], [], 0.1)[0], 'queued requests bypassed occupied slots')
+            require(socket_count(pid) == baseline + 4, 'unexpected accepted socket count')
+            for client in stalled:
+                client.sendall(b'a')
+        wait_for_expiry(stalled, deadline)
+        check_queued(queued, deadline)
+        # Keep the client descriptors open until the server has released its own.
+        wait_for_baseline(pid, baseline, deadline)
+    with connect(path, deadline) as fresh:
+        fresh.sendall(REQUEST)
+        response(fresh, 200, deadline=deadline)
+        wait_for_baseline(pid, baseline, deadline)
+
+
+def exercise(binary, root):
+    path = root / 'metrics.sock'
+    with socket.socket() as reserve:
+        reserve.bind(('127.0.0.1', 0))
+        address = '127.0.0.1:' + str(reserve.getsockname()[1])
+    env = dict(ARGMIN_LISTEN_ADDR=address, ARGMIN_DATA_DIR=str(root / 'data'),
+               ARGMIN_DIAGNOSTICS_SOCKET_PATH=str(path), ARGMIN_WORKERS='1',
+               ARGMIN_ACCOUNT_ID='111122223333', ARGMIN_ACCESS_KEY_ID='test',
+               ARGMIN_SECRET_ACCESS_KEY=SECRET,
+               ARGMIN_SSE_S3_WRAPPING_KEY='MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=')
+    with subprocess.Popen([binary], env=env, stdin=subprocess.DEVNULL) as server:
+        try:
+            deadline = time.monotonic() + 20
+            while not path.exists():
+                require(server.poll() is None and time.monotonic() < deadline, 'startup failed')
+                time.sleep(0.02)
+            baseline = socket_count(server.pid)
+            with connect(path) as client:
+                client.sendall(REQUEST)
+                response(client, 200)
+            filesystem_denial(path)
+            with connect(path) as client:
+                client.sendall(REQUEST.replace(b'/metrics', b'/metrics?sensitive-query'))
+                response(client, 400)
+            s3(address, '/')
+            for method, target in (
+                ('GET', '/v1/metrics'),
+                ('GET', '/__argmin/debug/metrics'),
+                ('GET', '/__argmin/debug/bucket-delete-attempt/test-bucket'),
+                ('GET', '/__argmin/debug/object-payload-placement/test-bucket/key'),
+                ('POST', '/__argmin/debug/flight-recorder/dump'),
+                ('POST', '/__argmin/debug/metadata-checkpoint/record/0'),
+            ):
+                for signed in (False, True):
+                    for forwarded in (False, True):
+                        s3(address, target, signed, forwarded, method)
+            pressure(path, address, server.pid, baseline)
+            s3(address, '/')
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                raise
+        require(server.returncode == 0 and not path.exists() and not (root / 'metrics.sock.owner').exists(),
+                'SIGTERM cleanup failed')
+
+
+def check_builds():
+    root = Path(__file__).resolve().parents[1]
+    build = ['cargo', 'build', '--locked', '--release', '-p', 'argmin-s3', '--bin', 'argmin-s3']
+    guard = subprocess.run([*build, '--features', 'local-debug-endpoints'], cwd=root,
+                           text=True, stderr=subprocess.PIPE)
+    if guard.returncode == 0 or 'local-debug-endpoints is only for test/debug builds' not in guard.stderr:
+        sys.stderr.write(guard.stderr)
+        raise RuntimeError('release build did not reject the debug feature as expected')
+
+    # Leave the ordinary release binary in the target directory.
+    for features in (['--features', 'test-publication-audit'], []):
+        output = subprocess.check_output([*build, '--message-format=json-render-diagnostics', *features],
+                                         cwd=root, text=True)
+        binary, = (entry['executable'] for entry in map(json.loads, output.splitlines())
+                   if entry['reason'] == 'compiler-artifact' and entry.get('executable')
+                   and entry['target']['name'] == 'argmin-s3')
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            exercise(binary, Path(tmp))
+        print('Private metrics acceptance passed for', features[-1] if features else 'ordinary release')
+
+
+if __name__ == '__main__':
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    check_builds()
