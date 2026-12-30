@@ -4,9 +4,9 @@
 # Production observability plan
 
 > **Active** as of 2026-12-30. [Frontend recovery gauges](#first-implementation)
-> are available in process for
+> are available over an [opt-in private socket](../guides/configuration.md#private-frontend-metrics) for
 > [workload slice 8a](production-workload-plan.md#slice-8a-private-frontend-metrics).
-> Next, configure and validate the private socket. No production listener exists yet.
+> Next, finish the [acceptance checks](#acceptance) and integrate release recovery probes.
 
 ## Purpose and scope
 
@@ -52,10 +52,10 @@ supporting other platforms. Socket inode permissions alone are not portable.
 
 ### Directory selection and lifecycle
 
-| Deployment | Existing protection | Proposed placement |
+| Deployment | Existing protection | Placement |
 | --- | --- | --- |
-| [Local UAT](../scripts/uat-s3-tests) | Currently runs `mkdir -p` and unconditional `chmod 700` on `$data_dir/sockets` for storage and control RPC | Reuse the validated directory with a distinct name such as `obs-fe-1.sock`. |
-| [Multihost UAT](../scripts/uat-multihost-raft) | Sets `$remote_run` to `0700`. Its `state-N` holds control state and its peers use TLS. | Create a short private `$remote_run/obs` directory before startup. Check the complete path length on every host. |
+| [Local UAT](../scripts/uat-s3-tests) | Validates or privately creates `$data_dir/sockets` for storage and control RPC | `--frontend-metrics` uses `obs-fe-1.sock` in that directory. |
+| [Multihost UAT](../scripts/uat-multihost-raft) | Exclusively creates `$remote_run` with mode `0700`. Its `state-N` holds control state and its peers use TLS. | `--frontend-metrics` uses `$remote_run/obs/fe-N.sock` on host N. |
 | Operator deployment | A frontend may have no local RPC listener or state directory. | Explicitly provision a private runtime directory such as `/run/argmin/frontend-1`. Reuse an RPC parent only when ownership, access and cleanup rules match. |
 
 Reuse the directory, never a peer listener, protocol or credential file.
@@ -70,20 +70,20 @@ parent and trusted ancestors protected against replacement. Reject symlinks,
 unsafe permissions, overlong names and collisions with other listeners.
 Never change permissions on an existing directory to make it acceptable.
 
-Change [the local launcher](../scripts/uat-s3-tests) before reusing its
-socket directory. Replace the unconditional permission change, including
-when the caller supplies `--data-dir`. Validate the parent chain before
-creating or touching children. Create a missing socket directory privately
-from the outset. For an existing entry, inspect ownership, type and exact
-mode without following links or modifying it. On a creation race validate
-the winning entry or fail. Recheck identity before binding. Apply the same
-rules to any reused multihost diagnostics directory.
-
-Test both a fresh directory and reuse of a valid one. With a caller-supplied
-data directory, precreate `sockets` as a `0755` directory and separately as
-a symlink to a directory containing a sentinel. Both launches must fail
-before starting services. Assert that the directory stays `0755`, the link
-remains in place and the target's mode, identity and contents are unchanged.
+The [launcher helper](../scripts/_workload_socket_dir.py) walks directories
+relative to open descriptors without following symlinks. It creates missing
+directories privately. [Launcher tests](../scripts/_workload_socket_dir_test.py)
+cover creation, reuse, rejection of an existing `0755` directory and an
+untouched symlink target under a caller-supplied data directory.
+Multihost provisioning records successful creation per host. The exit
+trap checks the device, inode and full-resolution creation time before
+removal to guard against accidental directory replacement.
+A collision during provisioning leaves pre-existing directories intact,
+including those on hosts the launcher has yet to reach.
+[Explicit shutdown](../guides/testing.md) checks local and per-host
+directory identities from the version 4 lifecycle record and preserves
+the record on verification failure. A retry tolerates a directory already
+removed from a trusted parent and checks any replacement again.
 
 Bind within the private parent, restrict the socket to `0600` before
 serving and check its identity at teardown. Serialize ownership across
@@ -97,7 +97,7 @@ There is no TCP fallback. Shutdown must bound outstanding scrapes.
 The [in-process handle](../crates/server-http/src/http/serve/metrics.rs)
 is opt-in through `ServeConfig::frontend_metrics`. Startup sends a weak
 handle to the caller. A read after the serving pool disappears returns
-`None`. No deployment setting enables it yet. Collect the following 16
+`None`. The private listener collects the following 16
 gauges without the debug renderer or any command samples.
 
 | Name | Scope and unit |
@@ -116,27 +116,21 @@ skip a pool member or reuse a previous sample. The listener must report
 unavailability explicitly and bound concurrent reads. Timing out a
 blocking task alone would leave the underlying work running.
 
-Remaining implementation steps follow.
+The [listener](../crates/argmin-s3/src/diagnostics.rs) uses a locked
+`.owner` file with the socket device and inode. It requires both matching
+identity and a refused connection before reclaiming crash residue. The
+[process test](../crates/argmin-s3/tests/diagnostics_process.rs) restarts
+on the same data with the socket absent, enabled, rebound, moved and
+disabled. It also checks SIGTERM cleanup with a stalled client and
+preservation of replacements for both files. The path is included only in the [v2 full configuration
+fingerprint](../guides/storage-format-ledger.md), preserving durable
+identity. No debug route or cluster credential is involved.
 
-1. Add an optional `diagnostics_socket_path` on the selected frontend
-   process in the [static manifest](../guides/configuration.md), absent by
-   default. Cover frontend-capable all-in-one processes and define the
-   equivalent standalone setting. Preserve manifest-only configuration.
-   Include the path in the full configuration fingerprint and keep it out
-   of topology and durable identity digests. Test restart with the same
-   state after enabling, moving and disabling the socket.
-2. Serve only `GET /v1/metrics` over local HTTP. Use a versioned, bounded
-   schema of named nonnegative integer gauges with documented units and
-   scope. Reject unknown methods, query parameters, bodies and upgrades.
-   Exclude tenant labels, object names, request IDs, command samples,
-   paths, secrets and free-form errors. Build from the typed snapshot
-   directly. Never filter the debug response to construct it.
-3. Bound accepted connections, concurrent snapshots, request and response
-   sizes and total read, collection and write time. Use independent limits
-   with no unbounded task queue. Avoid blocking S3 workers or holding
-   recovery locks across IO. A scrape must neither consume S3 permits nor
-   count itself as a request. Never initiate storage, Raft or recovery work.
-   Report unavailable data explicitly. An unavailable gauge cannot mean zero.
+The [HTTP service](../crates/server-http/src/http/serve/metrics_http.rs)
+has independent connection, buffer, header, response and time limits.
+See [operator settings](../guides/configuration.md#private-frontend-metrics)
+for scope, protocol and cleanup. HTTP 503 means the probe is unavailable.
+No internal storage operation is requested by a scrape.
 
 ### Acceptance
 

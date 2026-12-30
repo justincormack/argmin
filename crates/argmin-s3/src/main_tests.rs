@@ -723,6 +723,7 @@ mod tests {
             local_debug_endpoint: false,
             trace_enabled: false,
             trace_filter: None,
+            diagnostics_socket_path: None,
             trace_file: None,
             trace_sync: false,
         }

@@ -15,6 +15,7 @@ local server.
 
 Options:
   --listen ADDR          Server listen address (default: auto-selected 127.0.0.1 port)
+  --frontend-metrics     Enable private metrics at DATA_DIR/sockets/obs-fe-1.sock
   --data-dir PATH        Server data directory (default: temporary directory)
   --bucket-prefix PREFIX Bucket prefix for s3-tests (default: argmin-s3-)
   --timeout-secs SECS    S3 client timeout (default: 30)
@@ -64,6 +65,7 @@ topology="${ARGMIN_UAT_TOPOLOGY:-multihost}"
 smoke="${ARGMIN_UAT_SMOKE:-}"
 repeat_count="${ARGMIN_UAT_REPEAT:-1}"
 release=0
+frontend_metrics=0
 cleanup=0
 keep_temp_data_dir=0
 keep_failed_temp_data_dir=0
@@ -84,6 +86,10 @@ while (($#)); do
             [[ $# -ge 2 ]] || die "--listen requires a value"
             listen_addr="$2"
             shift 2
+            ;;
+        --frontend-metrics)
+            frontend_metrics=1
+            shift
             ;;
         --data-dir)
             [[ $# -ge 2 ]] || die "--data-dir requires a value"
@@ -378,9 +384,15 @@ fi
 
 logs_dir="$data_dir/logs"
 sockets_dir="$data_dir/sockets"
+python3 "$ROOT/scripts/_workload_socket_dir.py" "$sockets_dir"
 mkdir -p "$logs_dir"
-mkdir -p "$sockets_dir"
-chmod 700 "$sockets_dir"
+unset ARGMIN_DIAGNOSTICS_SOCKET_PATH
+metrics_env=()
+if ((frontend_metrics)); then
+    metrics_path="$(cd "$sockets_dir" && pwd -P)/obs-fe-1.sock"
+    metrics_env=("ARGMIN_DIAGNOSTICS_SOCKET_PATH=$metrics_path")
+    echo "frontend diagnostics socket: $metrics_path"
+fi
 server_log="$logs_dir/argmin-s3.log"
 shard_repair_smoke_cmd=()
 pg_backfill_smoke_cmd=()
@@ -650,7 +662,7 @@ start_frontend() {
             ARGMIN_PROCESS_ROLE=frontend \
             ARGMIN_BUCKET_DELETE_VISIBLE_DATA_DIAGNOSTICS=1 \
             ARGMIN_METADATA_COMMAND_CONFLICT_DIAGNOSTICS=1 \
-            ARGMIN_LOCAL_DEBUG_ENDPOINT="$uat_local_debug_endpoint" \
+            "${metrics_env[@]}" ARGMIN_LOCAL_DEBUG_ENDPOINT="$uat_local_debug_endpoint" \
             ARGMIN_CONTROL_PLANE_SOCKET_PATH="$control_plane_socket_path" \
             ARGMIN_CONTROL_PLANE_CLIENT_SOCKET_PATHS="$control_plane_client_socket_paths" \
             ARGMIN_DATA_DIR="$data_dir/frontend" \
@@ -663,7 +675,7 @@ start_frontend() {
             ARGMIN_PROCESS_ROLE=frontend \
             ARGMIN_BUCKET_DELETE_VISIBLE_DATA_DIAGNOSTICS=1 \
             ARGMIN_METADATA_COMMAND_CONFLICT_DIAGNOSTICS=1 \
-            ARGMIN_LOCAL_DEBUG_ENDPOINT="$uat_local_debug_endpoint" \
+            "${metrics_env[@]}" ARGMIN_LOCAL_DEBUG_ENDPOINT="$uat_local_debug_endpoint" \
             ARGMIN_STORAGE_NODE_SOCKETS="$storage_node_sockets" \
             ARGMIN_DATA_DIR="$data_dir/frontend" \
             "${server_cmd[@]}"
@@ -2519,7 +2531,7 @@ if [[ "$topology" == "local" ]]; then
         ARGMIN_PROCESS_ROLE=all-in-one \
         ARGMIN_BUCKET_DELETE_VISIBLE_DATA_DIAGNOSTICS=1 \
         ARGMIN_METADATA_COMMAND_CONFLICT_DIAGNOSTICS=1 \
-        ARGMIN_LOCAL_DEBUG_ENDPOINT="$uat_local_debug_endpoint" \
+        "${metrics_env[@]}" ARGMIN_LOCAL_DEBUG_ENDPOINT="$uat_local_debug_endpoint" \
         ARGMIN_DATA_DIR="$data_dir" \
         ARGMIN_LISTEN_ADDR="$listen_addr" \
         "${server_cmd[@]}"

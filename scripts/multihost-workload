@@ -16,6 +16,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 
+from _workload_socket_dir import check_run
 from _workload_replicas import preflight, replay
 from _workload_mutations import recording_schedule, save_launch
 from _workload_distributed import (aggregate, assign, check_clocks, clock_sample,
@@ -33,12 +34,15 @@ def cluster(path):
         raise ValueError("expected a private lifecycle record owned by the current user")
     record = dict(line.split("=", 1) for line in path.read_text().splitlines())
     local = Path(record["local_run"])
+    if record["version"] != "4":
+        raise ValueError("unsupported lifecycle record version")
+    check_run(local, record["local_identity"])
     remote = Path(record["remote_root"]) / ("argmin-multihost-raft-" + record["run_id"])
     manifest = (local / "cluster.toml").read_bytes()
     config = tomllib.loads(manifest.decode())
     hosts = record["hosts"].split(",")
     ident = config["cluster"]["id"]
-    if (record["version"] != "1" or ident != "multihost-raft-" + record["run_id"]
+    if (ident != "multihost-raft-" + record["run_id"]
             or len(hosts) != len(config["hosts"]) or len(set(hosts)) != len(hosts)):
         raise ValueError("inconsistent lifecycle record")
     processes = {p["id"]: p for p in config["processes"]}

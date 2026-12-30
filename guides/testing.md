@@ -284,7 +284,15 @@ test S3 credential, the retained local and remote paths, and an exact shutdown
 command. The client values are stored with mode `0600` in the reported
 `cluster-lifecycle.env`. A separate mode-`0600` record under
 `~/.local/state/argmin/multihost-raft` binds the run ID to its original host
-set, SSH configuration, remote root, and exact local path. Use
+set, SSH configuration, remote root, and exact local path. Version 4 records
+the device, inode and creation time of the local run directory and each
+remote run directory in host order. This guards against accidental
+replacement. A filesystem that reuses both the inode and the timestamp
+can still make two directories indistinguishable.
+
+The launcher and each host need Python 3.11+, procfs and GNU `stat`
+with filesystem creation time support. The launcher retains all nine
+fractional digits of `%.9W` and rejects unknown creation times. Use
 `--lifecycle-root` or `ARGMIN_MULTIHOST_RAFT_LIFECYCLE_ROOT` to select another
 private registry directory.
 
@@ -299,10 +307,14 @@ record:
 
 `--shutdown-cluster` rejects conflicting host, remote-root, or SSH-config
 arguments, discovers every run-scoped unit generation, and verifies those
-units are inactive on every recorded host before deleting that host's state.
-If a host cannot be reached or a unit remains active, shutdown fails and
-retains the lifecycle record and exact local state so the operation can be
-retried.
+units are inactive on every recorded host before deleting state. It checks
+all directory identities before deletion and rechecks each at removal.
+A replaced directory, unverifiable identity, unreachable host or active
+unit fails shutdown and preserves the record. Retry the same command
+after correcting the problem. A run directory already absent from its
+verified parent needs no further removal. Shutdown still checks the host's
+units. If the path reappears, its identity must match. Older records lack
+creation times and require manual cleanup.
 
 For real machine loss, `--host-fault-driver PATH` replaces the normal
 three-service stop with a local operator-provided executable. The harness calls

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod config;
+mod diagnostics;
 #[cfg(all(
     debug_assertions,
     feature = "test-unauthenticated-internal-rpc",
@@ -4054,6 +4055,26 @@ async fn run_frontend_server(
         config.max_inflight_requests
     };
 
+    let (frontend_metrics, diagnostics) = match &config.diagnostics_socket_path {
+        Some(path) => {
+            let terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .unwrap_or_else(|error| {
+                        eprintln!("failed to register SIGTERM handler: {error}");
+                        std::process::exit(1);
+                    });
+            let socket = diagnostics::BoundSocket::bind(path)
+                .await
+                .unwrap_or_else(|error| {
+                    eprintln!("failed to bind private diagnostics socket: {error}");
+                    std::process::exit(1);
+                });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some((socket, rx, terminate)))
+        }
+        None => (None, None),
+    };
+
     process_info!(
         "argmin-s3 listening on {}://{} (TLS provider {}, EC {},{}, {} PGs, {} workers, max {} conns, max {} in-flight effective {} in-flight, storage RPC admission {} bulk wait {} ms control wait {} ms, read chunk {} bytes, region {}, host id {})",
         scheme,
@@ -4077,6 +4098,7 @@ async fn run_frontend_server(
     );
 
     let serve_config = server_http::http::serve::ServeConfig {
+        frontend_metrics,
         stream_read_chunk_size: config.stream_read_chunk_size,
         #[cfg(debug_assertions)]
         panic_on_500: config.panic_on_500,
@@ -4087,28 +4109,44 @@ async fn run_frontend_server(
         frontend_runtime_map_refresh_status,
         ..server_http::http::serve::ServeConfig::default()
     };
-    match tls_acceptor {
-        Some(tls_acceptor) => {
-            server_http::http::serve::serve_tls(
-                listener,
-                tls_acceptor,
-                frontends,
-                config.max_connections,
-                effective_max_inflight_requests,
-                serve_config,
-            )
-            .await;
+    let serve = async {
+        match tls_acceptor {
+            Some(tls_acceptor) => {
+                server_http::http::serve::serve_tls(
+                    listener,
+                    tls_acceptor,
+                    frontends,
+                    config.max_connections,
+                    effective_max_inflight_requests,
+                    serve_config,
+                )
+                .await;
+            }
+            None => {
+                server_http::http::serve::serve(
+                    listener,
+                    frontends,
+                    config.max_connections,
+                    effective_max_inflight_requests,
+                    serve_config,
+                )
+                .await;
+            }
         }
-        None => {
-            server_http::http::serve::serve(
-                listener,
-                frontends,
-                config.max_connections,
-                effective_max_inflight_requests,
-                serve_config,
-            )
-            .await;
+    };
+    if let Some((socket, rx, mut terminate)) = diagnostics {
+        tokio::select! {
+            () = serve => {}
+            () = socket.serve(rx) => panic!("frontend metrics source closed before startup"),
+            _ = terminate.recv() => {
+                // Preserve immediate SIGTERM shutdown even with blocked storage
+                // tasks. Runtime teardown could wait indefinitely for them.
+                drop(socket);
+                std::process::exit(0);
+            }
         }
+    } else {
+        serve.await;
     }
 }
 

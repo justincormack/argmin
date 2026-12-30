@@ -15,7 +15,8 @@ independently authenticated frontend. SSH is used only for deployment and proces
 supervision; all Argmin traffic uses the configured TLS/TCP endpoints
 directly.
 Unless explicit binary paths are supplied, the required server and UAT client
-binaries are built locally before any remote setup.
+binaries are built locally before any remote setup. Cleanup requires Python
+3.11+, procfs and GNU stat with filesystem creation time on every host.
 
 Options:
   --hosts HOSTS          Three or four SSH aliases; required except for shutdown
@@ -48,6 +49,8 @@ Options:
   --loopback-debug-frontends
                          With --start-cluster, use loopback S3 listeners and build with
                          local-debug-endpoints,test-publication-audit
+  --frontend-metrics     With --start-cluster, enable private diagnostics sockets
+  --max-inflight N       Set frontend admission limit with --start-cluster
   --debug-max-inflight N Limit requests per loopback debug frontend for admission trials
   --shutdown-cluster ID  Stop and remove a cluster previously started with --start-cluster
   --host-fault-driver P  Local executable invoked as P down|up HOST ADDRESS
@@ -238,6 +241,12 @@ remote_exec_quiet() {
     ssh "${ssh_options[@]}" "$host" "$command"
 }
 
+identity_pattern='[0-9]+:[0-9]+:[1-9][0-9]*[.][0-9]{9}'
+
+remote_run_directory() {
+    remote_exec_quiet "$1" python3 - "$2" "$3" "$4" < scripts/_workload_socket_dir.py
+}
+
 shutdown_started_cluster() {
     local requested_run_id="$1"
     local shutdown_run_name="argmin-multihost-raft-$requested_run_id"
@@ -247,15 +256,21 @@ shutdown_started_cluster() {
     local -a shutdown_hosts=()
 
     split_host_list "$hosts_value" "--hosts" shutdown_hosts
+    local -a identities=()
+    IFS=, read -r -a identities <<<"$shutdown_remote_identities"
+    ((${#identities[@]} == ${#shutdown_hosts[@]})) ||
+        die "lifecycle directory identity count does not match hosts"
+    python3 scripts/_workload_socket_dir.py --check-run "$shutdown_local_run" "$shutdown_local_identity" ||
+        die "local run directory identity mismatch; retained lifecycle record"
     echo "== shut down argmin-s3 multihost cluster $requested_run_id =="
     for ((index = 0; index < ${#shutdown_hosts[@]}; index++)); do
         host="${shutdown_hosts[$index]}"
         echo "== stop cluster services on $host =="
         # The single-quoted script expands positional parameters on the remote host.
         # shellcheck disable=SC2016
-        if ! remote_exec "$host" bash -c '
-            remote_run="$1"
-            unit_prefix="$2"
+        if ! remote_run_directory "$host" --check-run "$shutdown_remote_run" "${identities[$index]}" ||
+            ! remote_exec "$host" bash -c '
+            unit_prefix="$1"
             unit_rows="$(systemctl --user list-units --all --plain --no-legend "${unit_prefix}-*")" || exit 1
             units=()
             while read -r unit _; do
@@ -270,15 +285,22 @@ shutdown_started_cluster() {
                     exit 1
                 fi
             done
-            rm -rf -- "$remote_run"
-        ' _ "$shutdown_remote_run" "$shutdown_run_name"; then
+        ' _ "$shutdown_run_name"; then
             echo "error: failed to shut down cluster state on $host" >&2
             failed=1
         fi
     done
     ((failed == 0)) || die "cluster shutdown was incomplete; retained local lifecycle state"
 
-    rm -rf -- "$shutdown_local_run"
+    # Do not remove any state until all hosts have verified ownership and
+    # stopped. Recheck each directory at removal in case a path changed.
+    for index in "${!shutdown_hosts[@]}"; do
+        host="${shutdown_hosts[$index]}"
+        remote_run_directory "$host" --remove-run "$shutdown_remote_run" "${identities[$index]}" ||
+            die "could not remove verified run on $host; retained lifecycle record"
+    done
+    python3 scripts/_workload_socket_dir.py --remove-run "$shutdown_local_run" "$shutdown_local_identity" ||
+        die "local cleanup failed; retained lifecycle record"
     rm -f -- "$lifecycle_record"
     echo "cluster_shutdown_complete run_id=$requested_run_id remote_run=$shutdown_remote_run"
 }
@@ -314,16 +336,21 @@ load_cluster_lifecycle_record() {
             hosts) record_hosts="$value" ;;
             remote_root) record_remote_root="$value" ;;
             local_run) record_local_run="$value" ;;
+            local_identity) shutdown_local_identity="$value" ;;
+            remote_identities) shutdown_remote_identities="$value" ;;
             ssh_config) record_ssh_config="$value" ;;
             *) die "unknown lifecycle record field $key" ;;
         esac
     done <"$lifecycle_record"
 
-    for key in version run_id hosts remote_root local_run ssh_config; do
+    [[ "$record_version" == "4" ]] || die "unsupported lifecycle record version; directory identities required"
+    for key in version run_id hosts remote_root local_run ssh_config local_identity remote_identities; do
         [[ "${seen[$key]:-}" == "1" ]] ||
             die "lifecycle record is missing field $key"
     done
-    [[ "$record_version" == "1" ]] || die "unsupported lifecycle record version"
+    [[ "$shutdown_local_identity" =~ ^${identity_pattern}$ &&
+       "$shutdown_remote_identities" =~ ^${identity_pattern}(,${identity_pattern})*$ ]] ||
+        die "invalid lifecycle directory identity"
     [[ "$record_run_id" == "$requested_run_id" ]] ||
         die "lifecycle record run ID does not match $requested_run_id"
     [[ -n "$record_hosts" ]] || die "lifecycle record has no hosts"
@@ -391,6 +418,8 @@ startup_only=0
 start_cluster=0
 loopback_frontends=0
 loopback_debug_frontends=0
+frontend_metrics=0
+max_inflight=""
 debug_max_inflight=""
 shutdown_run_id=""
 host_fault_driver="${ARGMIN_MULTIHOST_RAFT_HOST_FAULT_DRIVER:-}"
@@ -510,6 +539,15 @@ while (($# > 0)); do
             startup_only=1
             shift
             ;;
+        --frontend-metrics)
+            frontend_metrics=1
+            shift
+            ;;
+        --max-inflight)
+            [[ $# -ge 2 && "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--max-inflight requires a positive integer"
+            max_inflight="$2"
+            shift 2
+            ;;
         --debug-max-inflight)
             [[ $# -ge 2 && "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--debug-max-inflight requires a positive integer"
             debug_max_inflight="$2"
@@ -568,6 +606,9 @@ done
 [[ "$lifecycle_root" == /* && "$lifecycle_root" != "/" ]] ||
     die "--lifecycle-root must be a non-root absolute path"
 [[ "$lifecycle_root" != *$'\n'* ]] || die "--lifecycle-root cannot contain a newline"
+((!frontend_metrics || start_cluster)) || die "--frontend-metrics requires --start-cluster"
+[[ -z "$max_inflight" || "$start_cluster" == 1 ]] || die "--max-inflight requires --start-cluster"
+[[ -z "$max_inflight" || -z "$debug_max_inflight" ]] || die "select only one admission limit"
 [[ -z "$debug_max_inflight" || "$loopback_debug_frontends" == 1 ]] ||
     die "--debug-max-inflight requires --loopback-debug-frontends"
 ((!loopback_frontends || start_cluster)) || die "loopback frontends require --start-cluster"
@@ -799,12 +840,11 @@ done
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
 run_name="argmin-multihost-raft-$run_id"
 remote_run="$remote_root/$run_name"
-if ((start_cluster)); then
-    local_run="${TMPDIR:-/tmp}/$run_name"
-    mkdir "$local_run" || die "local lifecycle path already exists: $local_run"
-else
-    local_run="$(mktemp -d "${TMPDIR:-/tmp}/$run_name.XXXXXX")"
+local_run="${TMPDIR:-/tmp}/$run_name"
+if ((!start_cluster)); then
+    local_run+=".$(openssl rand -hex 6)"
 fi
+local_identity="$(python3 scripts/_workload_socket_dir.py --create-run "$local_run")"
 material_dir="$local_run/material"
 manifest_path="$local_run/cluster.toml"
 mkdir -p "$material_dir"
@@ -819,6 +859,7 @@ chmod 600 "$material_dir/s3-secret-access-key" "$material_dir/sse-s3-wrapping-ke
 lifecycle_record=""
 lifecycle_record_next=""
 
+declare -a owned_runs=()
 declare -a current_units=() unit_generations=()
 declare -a storage_units=() storage_unit_generations=()
 declare -a frontend_units=() frontend_unit_generations=()
@@ -867,6 +908,7 @@ collect_artifacts() {
     local index host host_dir unit
     for ((index = 0; index < host_count; index++)); do
         host="${hosts[$index]}"
+        [[ -n "${owned_runs[$index]:-}" ]] || continue
         host_dir="$local_run/$host"
         mkdir -p "$host_dir"
         scp "${scp_options[@]}" -q -r "$host:$remote_run/logs/." "$host_dir/logs" 2>/dev/null || true
@@ -918,15 +960,25 @@ cleanup() {
             echo "warning: failed to restore powered-off host $powered_off_number" >&2
     fi
     stop_processes
-    if ((status != 0 || keep_always)); then
+    local remove_local=1
+    if ! python3 scripts/_workload_socket_dir.py --require-run "$local_run" "$local_identity"; then
+        echo "error: local run directory changed; retaining lifecycle state" >&2
+        remove_local=0
+        status=1
+    elif ((status != 0 || keep_always)); then
         collect_artifacts
     fi
     if ((keep_always == 0 && !(status != 0 && keep_failure != 0))); then
-        local host
-        for host in "${hosts[@]}"; do
-            remote_exec_quiet "$host" rm -rf -- "$remote_run" >/dev/null 2>&1 || true
+        local index
+        for index in "${!owned_runs[@]}"; do
+            if ! remote_run_directory "${hosts[$index]}" --remove-run "$remote_run" "${owned_runs[$index]}"; then
+                echo "error: could not remove owned run on ${hosts[$index]}" >&2
+                remove_local=0
+                status=1
+            fi
         done
-        rm -rf -- "$local_run"
+        ((remove_local)) && python3 scripts/_workload_socket_dir.py --remove-run "$local_run" "$local_identity" ||
+            exit 1
         if [[ -n "$lifecycle_record" ]]; then
             rm -f -- "$lifecycle_record"
         fi
@@ -1027,8 +1079,15 @@ done
 declare -a mount_paths
 for ((index = 0; index < host_count; index++)); do
     host="${hosts[$index]}"
-    remote_exec "$host" mkdir -p "$remote_run/material" "$remote_run/logs" "$remote_run/state-$((index + 1))"
-    remote_exec "$host" chmod 700 "$remote_run" "$remote_run/material" "$remote_run/logs" "$remote_run/state-$((index + 1))"
+    run_identity="$(remote_exec_quiet "$host" python3 - --create-run "$remote_run" < scripts/_workload_socket_dir.py)"
+    # Only a successful exclusive creation authorizes artifact collection
+    # and cleanup. A failed SSH call may leave residue for manual inspection.
+    [[ "$run_identity" =~ ^${identity_pattern}$ ]] || die "invalid run directory identity on $host"
+    owned_runs[index]="$run_identity"
+    if ((frontend_metrics)); then
+        remote_exec "$host" python3 - "$remote_run/obs" < scripts/_workload_socket_dir.py
+    fi
+    remote_exec "$host" mkdir -m 700 -- "$remote_run/material" "$remote_run/logs" "$remote_run/state-$((index + 1))"
     mount_paths[index]="$(remote_exec_quiet "$host" findmnt -n -o TARGET -T "$remote_run")"
     [[ -n "${mount_paths[$index]}" ]] || die "could not determine filesystem mount for $remote_run on $host"
 done
@@ -1042,9 +1101,9 @@ frontend_addresses=("${addresses[@]}")
 debug_setting=""
 if ((loopback_debug_frontends)); then
     debug_setting=$'local_debug_endpoint = true\n'
-    if [[ -n "$debug_max_inflight" ]]; then
-        debug_setting+="max_inflight_requests = $debug_max_inflight"$'\n'
-    fi
+fi
+if [[ -n "$max_inflight$debug_max_inflight" ]]; then
+    debug_setting+="max_inflight_requests = $max_inflight$debug_max_inflight"$'\n'
 fi
 if ((loopback_frontends)); then
     for ((index = 0; index < host_count; index++)); do
@@ -1239,6 +1298,11 @@ EOF
 done
 
 for ((number = 1; number <= host_count; number++)); do
+    diagnostics_setting=""
+    if ((frontend_metrics)); then
+        diagnostics_setting="diagnostics_socket_path = \"$remote_run/obs/fe-$number.sock\""
+        echo "frontend-$number diagnostics socket on ${hosts[$((number - 1))]}: $remote_run/obs/fe-$number.sock"
+    fi
     cat >>"$manifest_path" <<EOF
 
 [[processes]]
@@ -1249,6 +1313,7 @@ frontend_instance_id = "frontend-$number"
 admin_instance_id = "frontend-$number-admin"
 maintenance_instance_id = "frontend-$number-maintenance"
 s3_listen_addr = "${frontend_addresses[$((number - 1))]}:$frontend_port"
+$diagnostics_setting
 trace_enabled = true
 trace_filter = "server_http,server_core,storage"
 trace_file = "$remote_run/logs/frontend-$number.trace"
@@ -2700,11 +2765,13 @@ if ((start_cluster)); then
     (
         umask 077
         {
-            printf 'version=1\n'
+            printf 'version=4\n'
             printf 'run_id=%s\n' "$run_id"
             printf 'hosts=%s\n' "$hosts_value"
             printf 'remote_root=%s\n' "$remote_root"
             printf 'local_run=%s\n' "$local_run"
+            printf 'local_identity=%s\n' "$local_identity"
+            (IFS=,; printf 'remote_identities=%s\n' "${owned_runs[*]}")
             printf 'ssh_config=%s\n' "$ssh_config"
         } >"$lifecycle_record_next"
     )

@@ -49,6 +49,7 @@ credential, and SSE-S3 wrapping-key settings are always required.
 | `ARGMIN_MAX_CONNECTIONS` | `512` | Maximum concurrent public TCP connections |
 | `ARGMIN_MAX_INFLIGHT_REQUESTS` | `32` | Maximum concurrent in-flight S3 requests |
 | `ARGMIN_STREAM_READ_CHUNK_SIZE` | `8388608` | HTTP streaming read chunk size in bytes |
+| `ARGMIN_DIAGNOSTICS_SOCKET_PATH` | *(unset)* | Absolute path for [private frontend metrics](#private-frontend-metrics) |
 | `ARGMIN_TRACE` | `false` | Enable structured trace output |
 | `ARGMIN_TRACE_FILTER` | *(unset)* | Comma-separated trace targets |
 | `ARGMIN_TRACE_FILE` | *(unset; stderr)* | Trace output file |
@@ -89,6 +90,64 @@ For direct HTTPS, add both public TLS paths:
 ARGMIN_TLS_CERT_PATH=/path/to/cert.pem \
 ARGMIN_TLS_KEY_PATH=/path/to/key.pem
 ```
+
+## Private frontend metrics
+
+The read-only metrics listener is opt-in and works in release builds.
+For standalone environment configuration, set
+`ARGMIN_DIAGNOSTICS_SOCKET_PATH=/run/argmin/frontend-1/metrics.sock`.
+For a static manifest, add this field to the relevant `[[processes]]`
+entry of kind `frontend` or `all-in-one`. Each host needs a distinct path
+for each local frontend.
+
+```toml
+diagnostics_socket_path = "/run/argmin/frontend-1/metrics.sock"
+```
+
+Provision the parent directory before validation and startup. Use an
+absolute, canonical path without symlinks. The service UID must own the
+parent with mode `0700`. Ancestors must belong to root or the service
+account. Group or other write access requires sticky protection. Keep the
+name within the platform Unix socket path limit. Use a private runtime
+directory separate from secrets, logs and persistent data. Reserve the
+socket path and its `.owner` sibling. The path changes the v2 full
+configuration fingerprint, leaving topology and process identity intact.
+
+Run the following as the service user. Never publish the socket through
+the S3 listener or a reverse proxy. The server checks the connecting UID
+before parsing HTTP. All programs with this UID share its privileges.
+See the [local metrics threat model](threat_model.md#local-operational-metrics).
+
+```bash
+curl --fail --max-time 3 --unix-socket /run/argmin/frontend-1/metrics.sock \
+    http://localhost/v1/metrics
+```
+
+Version 1 accepts one bodyless `GET /v1/metrics` per connection, without
+a query or upgrade. The service allows four accepted connections, 32
+headers, an 8 KiB HTTP parsing buffer, a 1 KiB response body and two
+seconds per accepted connection including the write. Set a client
+deadline covering connection and queueing too. A successful response is
+plain text with 16 lines of `name value`, each a nonnegative integer.
+
+| Gauge | Scope |
+| --- | --- |
+| `http_METHOD_active` and `http_METHOD_waiting` | Requests holding or awaiting this listener's admission permits. Substitute `get`, `head`, `put`, `delete`, `post`, `options` or `other` for METHOD. |
+| `inflight_requests` | Admitted requests across the process, including responses retaining permits. |
+| `metadata_command_recovery_flights_max` | Largest recovery registry count across the current frontend pool. Several routes can share one registry. |
+
+A busy source returns HTTP 503 without metrics. Missing or incomplete data
+cannot establish idle. Retry only within the observation budget. These
+gauges are sampled separately and cannot certify durable cleanup.
+
+The socket and ownership file are private (`0600`). The server holds an
+exclusive ownership lock. A restart can reclaim a matching stale socket
+after a refused connection. Ambiguous residue or an occupied path fails
+startup. With diagnostics enabled, SIGTERM removes both files if their
+identities still match and exits without waiting for outstanding requests.
+A crash or SIGKILL can leave files behind. Before removing residue,
+stop the owning service and check that
+neither path belongs to a live listener or a replacement process.
 
 ## Static Cluster Manifest
 
@@ -216,7 +275,7 @@ Array records use these fields:
 | `[[transport_profiles]]` | `id`, `max_frame_bytes`, `max_connections`, `connect_timeout_ms`, `io_timeout_ms` | none |
 | `[[hosts]]` | `id` | none |
 | `[[disks]]` | `id`, `host_id`, `mount_path` | none |
-| `[[processes]]` | `id`, `host_id`, `kind` | `s3_listen_addr` for frontend-capable processes; optional `s3_tls_identity_id`; `frontend_instance_id`, `admin_instance_id`, and `maintenance_instance_id` when the process performs those authenticated roles |
+| `[[processes]]` | `id`, `host_id`, `kind` | `s3_listen_addr` for frontend-capable processes, optional `diagnostics_socket_path` and `s3_tls_identity_id`; `frontend_instance_id`, `admin_instance_id`, and `maintenance_instance_id` when the process performs those authenticated roles |
 | `[[authorities]]` | `id`, `kind`, `process_id`, `disk_id`, `state_path` | `raft_node_id` for `raft-voter`; omitted for `single` |
 | `[[storage_nodes]]` | `node_id`, `process_id`, `disk_id`, `data_dir` | none |
 | `[[endpoints]]` | `id`, `owner_process_id`, `protocol`, `priority`, `listen`, `advertise`, `transport_profile_id` | `tls_identity_id`, `tls_trust_bundle_id`, and `tls_server_name` together for TCP; all omitted for Unix |

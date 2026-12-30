@@ -49,6 +49,7 @@ use storage::{BucketName, SessionId};
 mod body_collect;
 mod body_read;
 mod metrics;
+mod metrics_http;
 mod presigned_body;
 #[cfg(test)]
 use body_collect::pre_auth_body_frame_deadline;
@@ -57,6 +58,7 @@ pub(super) use body_collect::{BodyCollectionFailure, BodyCollectionIdentity};
 use body_read::{read_body_frame, BodyFrameWait};
 pub(super) use body_read::{BodyReadFailure, BodyReadFailureKind};
 pub use metrics::{FrontendMetrics, FrontendMetricsSnapshot};
+pub use metrics_http::serve_metrics_connection;
 use presigned_body::{
     presigned_streaming_body_error, PresignedBodyFailure, PresignedStreamingOperation,
 };

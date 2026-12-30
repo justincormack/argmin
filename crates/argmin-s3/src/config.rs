@@ -548,6 +548,7 @@ pub(crate) struct ServerConfig {
     pub(crate) local_debug_endpoint: bool,
     pub(crate) trace_enabled: bool,
     pub(crate) trace_filter: Option<String>,
+    pub(crate) diagnostics_socket_path: Option<PathBuf>,
     pub(crate) trace_file: Option<String>,
     pub(crate) trace_sync: bool,
 }
@@ -836,6 +837,18 @@ impl ServerConfig {
         };
         let trace_filter = get("ARGMIN_TRACE_FILTER");
         let trace_file = get("ARGMIN_TRACE_FILE");
+        let diagnostics_socket_path = get("ARGMIN_DIAGNOSTICS_SOCKET_PATH").map(PathBuf::from);
+        if let Some(path) = &diagnostics_socket_path {
+            if !process_role.has_frontend() {
+                return Err("diagnostics socket requires a frontend process".into());
+            }
+            crate::diagnostics::validate_path(path)?;
+            if trace_file.as_deref().is_some_and(|file| {
+                Path::new(file) == path || Path::new(file) == crate::diagnostics::owner_path(path)
+            }) {
+                return Err("diagnostics socket conflicts with trace file".into());
+            }
+        }
         let trace_sync = match get("ARGMIN_TRACE_SYNC") {
             Some(value) => parse_bool_env("ARGMIN_TRACE_SYNC", &value)?,
             None => false,
@@ -1257,6 +1270,7 @@ impl ServerConfig {
             local_debug_endpoint,
             trace_enabled,
             trace_filter,
+            diagnostics_socket_path,
             trace_file,
             trace_sync,
         })
@@ -1295,6 +1309,7 @@ fn standalone_environment_value<F: Fn(&str) -> Option<String>>(
         | "ARGMIN_STREAM_READ_CHUNK_SIZE"
         | "ARGMIN_TRACE"
         | "ARGMIN_TRACE_FILTER"
+        | "ARGMIN_DIAGNOSTICS_SOCKET_PATH"
         | "ARGMIN_TRACE_FILE"
         | "ARGMIN_TRACE_SYNC"
         | "ARGMIN_UAT_ALT_ACCOUNT_ID"

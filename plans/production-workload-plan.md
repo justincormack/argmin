@@ -1577,20 +1577,25 @@ continue to supply test-only placement evidence.
   Pool aggregation uses controlled counts.
   Verify held recovery flights on real shared and independent runtimes
   with the listener. No command sample is required for an idle verdict.
-- Add the opt-in Unix listener and its [security acceptance tests](production-observability-plan.md#acceptance).
-  Replace the local launcher's unconditional `chmod` before using
-  [existing private directories](production-observability-plan.md#directory-selection-and-lifecycle).
-  Test rejection of a pre-existing `0755` directory and a symlink without
-  altering either or the link target. Teach both launchers to provision distinct paths and record
-  the expected mapping from host and frontend to socket. Verify cleanup
-  after normal shutdown, failed startup and replacement of a process.
-  Allow the fixture to set the existing S3 admission limit independently
-  of debug HTTP. The current `--debug-max-inflight` requires debug routes.
-- Exercise the ordinary release build with the socket disabled and enabled.
-  Show that a saturated frontend can report its own occupancy and that
-  repeated probes alone leave the idle gauges at zero. Run the same
-  contract checks with publication binding enabled. Publish the versioned
-  schema and deployment instructions with the implementation.
+- Both [launchers](../guides/s3-workload.md#private-metrics-on-workload-hosts)
+  can provision distinct socket paths. The local launcher validates reused
+  directories without changing permissions. The multihost manifest records
+  the host and process mapping. `--max-inflight` sets the S3 admission limit
+  independently of debug HTTP.
+- The [private listener](../guides/configuration.md#private-frontend-metrics)
+  remains disabled by default. On 2026-12-30 an ordinary release deployment
+  on grey1–3 used loopback S3, TLS peers, 16 PGs and one admission permit
+  per frontend. On every host the socket showed one active GET and one
+  waiting HEAD, then zero occupancy. Four stalled diagnostics clients
+  occupied the four slots for about two seconds while S3 still responded.
+  Each host returned all 16 gauges and the S3 listener did not serve
+  `/v1/metrics`. This was a protocol smoke test, not a capacity measurement.
+
+Complete the remaining [acceptance checks](production-observability-plan.md#acceptance),
+including independent filesystem denial from another UID, loss of cluster
+connectivity and observations during live recovery. Bind the recorded
+socket mapping and process identity to the new evidence before using it
+for recovery verdicts.
 
 ### Slice 8b. Release recovery evidence
 

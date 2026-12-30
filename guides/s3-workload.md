@@ -1142,6 +1142,28 @@ scripts/uat-multihost-raft --lifecycle-root "$work/registry" --shutdown-cluster 
 Clean up every plan before deleting the bucket. Always shut down the cluster,
 including after a failed experiment.
 
+### Private metrics on workload hosts
+
+Add `--frontend-metrics` to `scripts/uat-multihost-raft --start-cluster`
+for a [private metrics socket](configuration.md#private-frontend-metrics)
+on each host. The launcher prints the mapping and records the path in
+each frontend's manifest entry. Frontend N uses `obs/fe-N.sock` below
+its remote run directory. Use `--max-inflight 1` for a controlled admission
+limit independently of debug HTTP. The existing `--debug-max-inflight`
+option still requires debug mode.
+
+For `scripts/uat-s3-tests`, the same metrics flag selects
+`$data_dir/sockets/obs-fe-1.sock`. The launcher uses Python 3 to create
+or validate its private socket directory before starting services.
+Existing unsafe directories and symlinks fail without a permission change.
+Multihost setup needs Python 3.11+, procfs and GNU `stat` with directory
+creation time support on the launcher and each host for
+[cleanup after interruptions](testing.md).
+
+These switches enable manual inspection. The current version 2 recovery
+collector still uses debug HTTP. Do not use the socket alone as proof
+of recovery or a capacity pass.
+
 ### Auditing replicated publications
 
 Use a dedicated, static deployment and the unversioned dataset above.

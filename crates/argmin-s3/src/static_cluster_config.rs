@@ -75,8 +75,8 @@ const CLUSTER_MANIFEST_MAX_SELECTED_MATERIAL_FILES: usize = 256;
 const CLUSTER_MANIFEST_MAX_SELECTED_MATERIAL_BYTES: u64 = 16 * 1024 * 1024;
 const TOPOLOGY_IDENTITY_DOMAIN: &str = "argmin-static-cluster-topology-v1";
 const PROCESS_IDENTITY_DOMAIN: &str = "argmin-static-cluster-process-identity-v1";
-const FULL_CONFIG_FINGERPRINT_DOMAIN: &str = "argmin-static-cluster-full-config-v1";
-const FULL_CONFIG_FINGERPRINT_VERSION: u32 = 1;
+const FULL_CONFIG_FINGERPRINT_DOMAIN: &str = "argmin-static-cluster-full-config-v2";
+const FULL_CONFIG_FINGERPRINT_VERSION: u32 = 2;
 const TEST_ENV_SHAPED_CONFIG: &str = "ARGMIN_TEST_ENV_SHAPED_CONFIG";
 const STATIC_CLUSTER_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
@@ -318,6 +318,7 @@ struct ProcessInput {
     #[serde(default)]
     trace_enabled: bool,
     trace_filter: Option<String>,
+    diagnostics_socket_path: Option<PathBuf>,
     trace_file: Option<PathBuf>,
     #[serde(default)]
     trace_sync: bool,
@@ -2980,6 +2981,11 @@ fn configuration_selection_from_environment() -> Result<ConfigurationSelection, 
 pub(crate) fn load_server_config_from_environment() -> Result<ServerConfig, String> {
     match configuration_selection_from_environment()? {
         ConfigurationSelection::EnvironmentOnly => {
+            if let Err(std::env::VarError::NotUnicode(_)) =
+                std::env::var("ARGMIN_DIAGNOSTICS_SOCKET_PATH")
+            {
+                return Err("ARGMIN_DIAGNOSTICS_SOCKET_PATH must contain valid UTF-8".into());
+            }
             load_server_config_from_inputs(None, None, |key| std::env::var(key).ok())
         }
         ConfigurationSelection::Manifest {
@@ -3025,6 +3031,12 @@ fn insert_process_observability_manifest_values(
     process: &ProcessInput,
     values: &mut BTreeMap<&'static str, String>,
 ) {
+    if let Some(path) = &process.diagnostics_socket_path {
+        values.insert(
+            "ARGMIN_DIAGNOSTICS_SOCKET_PATH",
+            path.to_string_lossy().into_owned(),
+        );
+    }
     values.insert("ARGMIN_TRACE", process.trace_enabled.to_string());
     values.insert("ARGMIN_TRACE_SYNC", process.trace_sync.to_string());
     if let Some(filter) = &process.trace_filter {
@@ -3098,6 +3110,9 @@ where
         }
     }?;
     config.validate_internal_rpc_auth()?;
+    if let Some(path) = &config.diagnostics_socket_path {
+        crate::diagnostics::validate_parent(path)?;
+    }
     Ok(config)
 }
 
@@ -3574,6 +3589,7 @@ fn encode_process_full(process: &ProcessInput) -> Vec<u8> {
     encoder.optional_u64(11, process.control_plane_lease_scan_ms);
     encoder.optional_u64(12, process.control_plane_frontend_refresh_ms);
     encoder.optional_u64(13, process.control_plane_heartbeat_lease_ms);
+    encoder.optional_path(14, process.diagnostics_socket_path.as_deref());
     encoder.finish()
 }
 
@@ -3907,6 +3923,9 @@ where
 {
     let selected_process = &validated.manifest.processes[validated.selected_process_index];
     let selected_host_id = selected_process.host_id.as_str();
+    if let Some(path) = &selected_process.diagnostics_socket_path {
+        crate::diagnostics::validate_parent(path)?;
+    }
     let effective_uid = {
         // SAFETY: geteuid has no preconditions and does not mutate memory.
         unsafe { libc::geteuid() }
@@ -4586,6 +4605,15 @@ fn validate_processes<'a>(
                 ));
             }
         }
+        if let Some(path) = &process.diagnostics_socket_path {
+            if !process.kind.has_frontend() {
+                return Err(format!(
+                    "process {} diagnostics socket requires a frontend",
+                    process.id
+                ));
+            }
+            crate::diagnostics::validate_path(path)?;
+        }
         if let Some(path) = &process.trace_file {
             normalize_absolute_path(path, "process trace file")?;
         }
@@ -4877,6 +4905,24 @@ fn validate_global_runtime_path_namespace(
     processes: &BTreeMap<&str, &ProcessInput>,
 ) -> Result<(), String> {
     let mut reservations = Vec::new();
+    for process in processes.values() {
+        if let Some(path) = &process.diagnostics_socket_path {
+            for reserved in [path.clone(), crate::diagnostics::owner_path(path)] {
+                if processes.values().any(|other| {
+                    other.host_id == process.host_id && other.trace_file.as_ref() == Some(&reserved)
+                }) {
+                    return Err("diagnostics socket conflicts with trace file".into());
+                }
+                reserve_runtime_path(
+                    &mut reservations,
+                    &process.host_id,
+                    reserved,
+                    RuntimePathReservationKind::File,
+                    format!("process {} diagnostics", process.id),
+                );
+            }
+        }
+    }
     for authority in authorities {
         let process = processes[authority.process_id.as_str()];
         let state_path = normalize_absolute_path(&authority.state_path, "authority state path")?;
@@ -7891,6 +7937,50 @@ max_snapshot_bytes = 15728640
     }
 
     #[test]
+    fn diagnostics_changes_only_the_full_manifest_fingerprint() {
+        let input = standalone_manifest();
+        let baseline = parse_static_cluster_manifest(&input, "all-1").unwrap();
+        let configure = |path: &str| {
+            input.replace(
+                "s3_listen_addr =",
+                &format!("diagnostics_socket_path = '{path}'\ns3_listen_addr ="),
+            )
+        };
+        let enabled =
+            parse_static_cluster_manifest(&configure("/run/argmin/a.sock"), "all-1").unwrap();
+        let moved =
+            parse_static_cluster_manifest(&configure("/run/argmin/b.sock"), "all-1").unwrap();
+        assert_only_full_fingerprint_changes(&baseline, &enabled);
+        assert_only_full_fingerprint_changes(&enabled, &moved);
+        let config = enabled
+            .standalone_server_config(&resolved_test_material(&enabled))
+            .unwrap();
+        assert_eq!(
+            config.diagnostics_socket_path.as_deref(),
+            Some(Path::new("/run/argmin/a.sock"))
+        );
+        for bad in [
+            "relative",
+            "/run/argmin/control.sock",
+            "/srv/argmin/control.state",
+            "/srv/argmin/data/m.sock",
+        ] {
+            assert!(
+                parse_static_cluster_manifest(&configure(bad), "all-1").is_err(),
+                "{bad}"
+            );
+        }
+        let bad = replicated_manifest().replacen(
+            "kind = \"control-plane\"",
+            "kind = \"control-plane\"\ndiagnostics_socket_path = '/run/m.sock'",
+            1,
+        );
+        assert!(parse_static_cluster_manifest(&bad, "control-1")
+            .unwrap_err()
+            .contains("requires a frontend"));
+    }
+
+    #[test]
     fn static_cluster_manifest_maps_standalone_deployment_to_all_in_one_process() {
         let manifest = parse_static_cluster_manifest(&standalone_manifest(), "all-1").unwrap();
         let material = resolved_test_material(&manifest);
@@ -8921,6 +9011,7 @@ transport_profile_id = "internal"
         environment.insert("ARGMIN_WORKERS", "0".to_string());
         environment.insert("ARGMIN_TRACE", "true".to_string());
         environment.insert("ARGMIN_TRACE_FILE", "/ignored/trace".to_string());
+        environment.insert("ARGMIN_DIAGNOSTICS_SOCKET_PATH", "ignored".to_string());
         environment.insert("ARGMIN_STORAGE_NODE_RPC_ADMISSION_LIMIT", "0".to_string());
         environment.insert("ARGMIN_CONTROL_PLANE_LEASE_SCAN_MS", "0".to_string());
 
@@ -8943,6 +9034,7 @@ transport_profile_id = "internal"
         assert_eq!(config.workers, 4);
         assert!(!config.trace_enabled);
         assert_eq!(config.trace_file, None);
+        assert_eq!(config.diagnostics_socket_path, None);
     }
 
     #[test]
@@ -9344,10 +9436,10 @@ secret_ref = "file:/run/argmin-secrets/storage-1.key"
     #[test]
     fn current_static_full_config_fingerprint_matches_frozen_versioned_manifest_and_requires_version_bump(
     ) {
-        assert_eq!(FULL_CONFIG_FINGERPRINT_VERSION, 1);
+        assert_eq!(FULL_CONFIG_FINGERPRINT_VERSION, 2);
         assert_eq!(
             FULL_CONFIG_FINGERPRINT_DOMAIN,
-            "argmin-static-cluster-full-config-v1"
+            "argmin-static-cluster-full-config-v2"
         );
 
         let standalone = parse_static_cluster_manifest(&standalone_manifest(), "all-1").unwrap();
@@ -9355,11 +9447,11 @@ secret_ref = "file:/run/argmin-secrets/storage-1.key"
             parse_static_cluster_manifest(&replicated_manifest(), "control-2").unwrap();
         assert_eq!(
             standalone.full_config_fingerprint(),
-            "eba1830e2f4d9e50ce05dbba6a439e9384381545cbd91de817fd7b7d654e59dc"
+            "4df341241304b2beb60b32375da9716b25e94cfaa198bd110ea6b7be8bf89bc7"
         );
         assert_eq!(
             replicated.full_config_fingerprint(),
-            "8c5289c878434b3a0688e4e6fcce6d207f50cb06ee91a4c5194aa6afa492ba32"
+            "ae8cd75d9488d53dcd38eb5d7b506d5807813669289d0c8c803de6594e68f6a6"
         );
 
         let material = ResolvedStaticClusterMaterial {
@@ -9375,8 +9467,8 @@ secret_ref = "file:/run/argmin-secrets/storage-1.key"
                 "topology_generation=1 process_id=all-1 deployment_mode=standalone ",
                 "topology_digest=ce30e19d641d6c43b6b2ee4da53c2a98e6a9e1966b6d157bf4542e7ea21e5a54 ",
                 "process_identity_digest=603ad39045e499b35843ed647010738665bf478d2d204af57df1337f38f4bf07 ",
-                "full_config_fingerprint_version=1 ",
-                "full_config_fingerprint=eba1830e2f4d9e50ce05dbba6a439e9384381545cbd91de817fd7b7d654e59dc ",
+                "full_config_fingerprint_version=2 ",
+                "full_config_fingerprint=4df341241304b2beb60b32375da9716b25e94cfaa198bd110ea6b7be8bf89bc7 ",
                 "auth_credentials=0 tls_identities=0 tls_trust_bundles=0"
             )
         );
