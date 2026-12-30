@@ -649,7 +649,7 @@ Connection: close\r\n\r\n",
         let header_read_timeout = config.header_read_timeout;
         let host_id = frontend.host_id.clone();
         let segment_buffer_pool_slots = request_slots.max(1);
-        let state = Arc::new(ServerState {
+        let state = ServerState {
             pool: vec![frontend],
             host_id,
             counter: AtomicUsize::new(0),
@@ -660,7 +660,8 @@ Connection: close\r\n\r\n",
             segment_buffer_pool: SegmentBufferPool::new(segment_buffer_pool_slots),
             config,
             endpoint_kind: EndpointKind::S3Only,
-        });
+        }
+        .shared();
 
         let handle = tokio::spawn(async move {
             loop {
@@ -2233,6 +2234,80 @@ Connection: close\r\n\r\n",
         assert!(initial
             .test_stream_upload_payload_snapshot_is_fully_absent(&staged_payload)
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn operational_metrics_observe_saturation_without_enabling_debug_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = test_util::tempdir();
+        let frontend = Arc::into_inner(setup_frontend(tmp.path())).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let config = ServeConfig {
+            frontend_metrics: Some(tx),
+            request_wait_timeout: Duration::from_secs(60),
+            ..ServeConfig::default()
+        };
+        let server = tokio::spawn(serve(listener, vec![frontend], 4, 1, config));
+        let handle = rx.await.unwrap();
+        let gauges = || {
+            handle
+                .snapshot()
+                .unwrap()
+                .iter_named()
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let wait_for = |field: &'static str, value| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while gauges()[field] != value {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected {field}={value}, got {:?}", gauges()));
+        };
+
+        let mut holder = tokio::net::TcpStream::connect(addr).await.unwrap();
+        holder.write_all(b"GET /bucket/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").await.unwrap();
+        wait_for("http_get_active", 1).await;
+        let mut queued = tokio::net::TcpStream::connect(addr).await.unwrap();
+        queued
+            .write_all(
+                b"GET /__argmin/debug/metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        wait_for("http_get_waiting", 1).await;
+        let busy = gauges();
+        assert_eq!(busy["http_get_active"], 1);
+        assert!(busy["inflight_requests"] >= 1);
+        assert_eq!(busy["metadata_command_recovery_flights_max"], 0);
+
+        drop(holder);
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), queued.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 4"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        wait_for("http_get_waiting", 0).await;
+        wait_for("http_get_active", 0).await;
+        drop(queued);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.snapshot().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the handle must not keep the frontend alive");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5543,7 +5618,9 @@ Connection: keep-alive\r\n\r\n"
 
         let tmp = test_util::tempdir();
         let frontend = setup_frontend(tmp.path());
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let config = ServeConfig {
+            frontend_metrics: Some(tx),
             request_wait_timeout: Duration::from_millis(20),
             ..ServeConfig::default()
         };
@@ -5558,6 +5635,13 @@ Connection: keep-alive\r\n\r\n"
         let (response, bytes_sent) =
             response_before_request_body_sent(&addr, request, TOTAL_BODY_BYTES);
 
+        let handle = rx.await.unwrap();
+        assert!(handle
+            .snapshot()
+            .unwrap()
+            .iter_named()
+            .filter(|(name, _)| name.starts_with("http_"))
+            .all(|(_, n)| n == 0));
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         assert!(response.contains("<Code>SlowDown</Code>"), "{response}");
         assert!(

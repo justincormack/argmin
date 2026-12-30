@@ -822,6 +822,13 @@ impl Coordinator {
         self.storage_node.current()
     }
 
+    /// Operational gauge only. Contention makes the reading unavailable.
+    #[must_use]
+    pub fn try_metadata_command_recovery_flight_count(&self) -> Option<usize> {
+        self.storage_node
+            .try_metadata_command_recovery_flight_count()
+    }
+
     pub fn storage_node_for_request(&self) -> Arc<StorageCluster> {
         self.storage_node()
     }

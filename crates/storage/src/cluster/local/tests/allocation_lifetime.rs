@@ -220,6 +220,50 @@ fn embedded_allocation_lifetime_waits_for_admission_and_rejects_stale_candidate(
 }
 
 #[test]
+fn recovery_gauge_is_unavailable_during_route_publication_or_registry_contention() {
+    let _clock = crate::clock::test_time_override_guard(1_000);
+    let root = test_util::tempdir();
+    let initial = embedded(root.path());
+    let handle = StorageClusterRouteHandle::from_authorized_cluster(initial.clone());
+    let candidate = changed(
+        &initial,
+        ClusterEpoch::INITIAL,
+        PgState::Peering,
+        NodeId::new(0),
+    );
+    assert_eq!(handle.try_metadata_command_recovery_flight_count(), Some(0));
+
+    // Keep the lock until the reader answers. A blocking regression must
+    // release the lock on timeout before joining the reader.
+    thread::scope(|scope| {
+        let check_busy = || {
+            let reader = &handle;
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(reader.try_metadata_command_recovery_flight_count());
+            });
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(None));
+        };
+        {
+            let runtime = initial.local_map.runtime_state();
+            let _held = runtime.metadata_command_recovery_flights.lock().unwrap();
+            check_busy();
+        }
+        let publication = handle.route_admission.begin_publication();
+        assert!(handle
+            .install_during_publication_with_lifetime_hook(
+                &publication,
+                None,
+                candidate.clone(),
+                check_busy,
+            )
+            .unwrap());
+    });
+    assert!(Arc::ptr_eq(&handle.current(), &candidate));
+    assert_eq!(handle.try_metadata_command_recovery_flight_count(), Some(0));
+}
+
+#[test]
 fn embedded_allocation_lifetime_failed_publication_retires_and_retry_recovers() {
     let clock = crate::clock::test_time_override_guard(1_000);
     let root = test_util::tempdir();

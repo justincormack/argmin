@@ -48,6 +48,7 @@ use storage::{BucketName, SessionId};
 
 mod body_collect;
 mod body_read;
+mod metrics;
 mod presigned_body;
 #[cfg(test)]
 use body_collect::pre_auth_body_frame_deadline;
@@ -55,6 +56,7 @@ use body_collect::{await_pre_auth_body_frame, collect_body_with_limit, pre_auth_
 pub(super) use body_collect::{BodyCollectionFailure, BodyCollectionIdentity};
 use body_read::{read_body_frame, BodyFrameWait};
 pub(super) use body_read::{BodyReadFailure, BodyReadFailureKind};
+pub use metrics::{FrontendMetrics, FrontendMetricsSnapshot};
 use presigned_body::{
     presigned_streaming_body_error, PresignedBodyFailure, PresignedStreamingOperation,
 };
@@ -223,6 +225,9 @@ pub struct ServeConfig {
     /// recorder details over HTTP.
     #[cfg(any(test, feature = "local-debug-endpoints"))]
     pub local_debug_endpoint: bool,
+    /// Opt in to admission tracking and publish a read-only handle at startup.
+    /// This does not expose an HTTP route or start a diagnostics listener.
+    pub frontend_metrics: Option<tokio::sync::oneshot::Sender<FrontendMetrics>>,
     /// Status source for frontend control-plane runtime-map refresh diagnostics.
     pub frontend_runtime_map_refresh_status:
         Option<storage::StorageClusterRuntimeMapRefreshLoopStatusHandle>,
@@ -246,6 +251,7 @@ impl Default for ServeConfig {
             abort_on_500: false,
             #[cfg(any(test, feature = "local-debug-endpoints"))]
             local_debug_endpoint: false,
+            frontend_metrics: None,
             frontend_runtime_map_refresh_status: None,
             #[cfg(test)]
             route_bounded_body_wait_hook: None,
@@ -648,7 +654,7 @@ async fn serve_plain_or_tls(
     );
 
     let header_read_timeout = config.header_read_timeout;
-    let state = Arc::new(ServerState {
+    let state = ServerState {
         pool: frontends.into_iter().map(Arc::new).collect(),
         host_id,
         counter: AtomicUsize::new(0),
@@ -657,7 +663,8 @@ async fn serve_plain_or_tls(
         segment_buffer_pool: SegmentBufferPool::new(max_inflight_requests as usize),
         config,
         endpoint_kind,
-    });
+    }
+    .shared();
 
     let conn_semaphore = Arc::new(Semaphore::new(max_connections as usize));
 
@@ -948,11 +955,10 @@ async fn handle(
     );
 
     // Acquire request permit before body collection to bound memory.
-    #[cfg(any(test, feature = "local-debug-endpoints"))]
-    let measure_admission = state.config.local_debug_endpoint;
-    #[cfg(not(any(test, feature = "local-debug-endpoints")))]
-    let measure_admission = false;
-    let wait = measure_admission.then(|| state.admission_metrics.begin(method));
+    let wait = state
+        .admission_metrics
+        .enabled
+        .then(|| state.admission_metrics.begin(method));
     let admission_started_at = Instant::now();
     let (req_permit, service) = match tokio::time::timeout(
         state.config.request_wait_timeout,

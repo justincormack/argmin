@@ -3,10 +3,10 @@
 
 # Production observability plan
 
-> **Active** as of 2026-12-30. The first implementation is
-> [frontend recovery gauges](#first-implementation) for
+> **Active** as of 2026-12-30. [Frontend recovery gauges](#first-implementation)
+> are available in process for
 > [workload slice 8a](production-workload-plan.md#slice-8a-private-frontend-metrics).
-> The interface below is proposed. No production listener exists yet.
+> Next, configure and validate the private socket. No production listener exists yet.
 
 ## Purpose and scope
 
@@ -94,27 +94,44 @@ There is no TCP fallback. Shutdown must bound outstanding scrapes.
 
 ## First implementation
 
-1. Define a typed, allowlisted snapshot and test its values without a
-   transport. Use `metadata_command_recovery_flight_count()` across the
-   frontend pool, taking the maximum because handles can share a registry.
-   Read the process in-flight gauge and active and waiting admission counts
-   for GET, HEAD, PUT, DELETE, POST, OPTIONS and other. Enable the existing
-   admission measurement independently of the debug feature. Exercise
-   cancellation, errors, overload and permit release.
-2. Propose an optional `diagnostics_socket_path` on the selected frontend
+The [in-process handle](../crates/server-http/src/http/serve/metrics.rs)
+is opt-in through `ServeConfig::frontend_metrics`. Startup sends a weak
+handle to the caller. A read after the serving pool disappears returns
+`None`. No deployment setting enables it yet. Collect the following 16
+gauges without the debug renderer or any command samples.
+
+| Name | Scope and unit |
+| --- | --- |
+| `http_METHOD_active`, `http_METHOD_waiting` | Requests holding and awaiting permits on this listener. METHOD is get, head, put, delete, post, options or other. |
+| `inflight_requests` | Admitted requests across the process, including responses retaining a permit. |
+| `metadata_command_recovery_flights_max` | Maximum registry size across current pool routes. Handles can share a registry. |
+
+These are point observations. Admission is sampled before recovery to
+observe a request handing work to a recovery flight. The samples alone
+cannot prove quiescence. The collector still needs independent history
+and confirmation. The snapshot uses nonblocking reads of admission
+classes, current routes and recovery registries. If any source is busy
+or poisoned, the entire reading is unavailable. Do not substitute zero,
+skip a pool member or reuse a previous sample. The listener must report
+unavailability explicitly and bound concurrent reads. Timing out a
+blocking task alone would leave the underlying work running.
+
+Remaining implementation steps follow.
+
+1. Add an optional `diagnostics_socket_path` on the selected frontend
    process in the [static manifest](../guides/configuration.md), absent by
    default. Cover frontend-capable all-in-one processes and define the
    equivalent standalone setting. Preserve manifest-only configuration.
    Include the path in the full configuration fingerprint and keep it out
    of topology and durable identity digests. Test restart with the same
    state after enabling, moving and disabling the socket.
-3. Serve only `GET /v1/metrics` over local HTTP. Use a versioned, bounded
+2. Serve only `GET /v1/metrics` over local HTTP. Use a versioned, bounded
    schema of named nonnegative integer gauges with documented units and
    scope. Reject unknown methods, query parameters, bodies and upgrades.
    Exclude tenant labels, object names, request IDs, command samples,
    paths, secrets and free-form errors. Build from the typed snapshot
    directly. Never filter the debug response to construct it.
-4. Bound accepted connections, concurrent snapshots, request and response
+3. Bound accepted connections, concurrent snapshots, request and response
    sizes and total read, collection and write time. Use independent limits
    with no unbounded task queue. Avoid blocking S3 workers or holding
    recovery locks across IO. A scrape must neither consume S3 permits nor

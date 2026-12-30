@@ -3503,6 +3503,12 @@ impl Drop for StreamUploadActiveSessionGuard {
     }
 }
 
+/// Process-wide admitted requests, including responses still holding a permit.
+#[must_use]
+pub fn inflight_requests() -> u64 {
+    INFLIGHT_REQUESTS.load(Ordering::Relaxed)
+}
+
 #[must_use]
 pub fn inflight_requests_guard() -> InflightRequestsGuard {
     INFLIGHT_REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -3595,7 +3601,7 @@ pub fn metrics_snapshot() -> MetricsSnapshot {
     };
     MetricsSnapshot {
         request_start_total: REQUEST_START_TOTAL.load(Ordering::Relaxed),
-        inflight_requests: INFLIGHT_REQUESTS.load(Ordering::Relaxed),
+        inflight_requests: inflight_requests(),
         request_admission_capacity: REQUEST_ADMISSION_CAPACITY.load(Ordering::Relaxed),
         request_finish_total: REQUEST_FINISH_TOTAL.load(Ordering::Relaxed),
         request_error_total: REQUEST_ERROR_TOTAL.load(Ordering::Relaxed),

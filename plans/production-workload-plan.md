@@ -1568,11 +1568,15 @@ fixes](../guides/security-findings-inventory.md#local-debug-endpoints).
 No release workload may enable debug HTTP. The fixed-tail audit CLI can
 continue to supply test-only placement evidence.
 
-- First split the read-only recovery and admission gauges from the debug
-  renderer. Pin the required names in [the recovery verifier](../scripts/_workload_recovery.py).
-  Cover every method, shared and independent runtimes, queued and active
-  requests, cancellations and the final transition to zero. The optional
-  recovery sample must remain unnecessary for an idle verdict.
+- The [in-process snapshot](production-observability-plan.md#first-implementation)
+  exposes the 16 gauges required by [the recovery verifier](../scripts/_workload_recovery.py).
+  Tests cover method classes, cancellation, timeout, permit lifetime and
+  saturation without debug HTTP. A held route publication, recovery
+  registry or admission class makes the snapshot unavailable. Test
+  retry within the original recovery deadline when wiring the collector.
+  Pool aggregation uses controlled counts.
+  Verify held recovery flights on real shared and independent runtimes
+  with the listener. No command sample is required for an idle verdict.
 - Add the opt-in Unix listener and its [security acceptance tests](production-observability-plan.md#acceptance).
   Replace the local launcher's unconditional `chmod` before using
   [existing private directories](production-observability-plan.md#directory-selection-and-lifecycle).

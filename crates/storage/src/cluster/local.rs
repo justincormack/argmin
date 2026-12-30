@@ -2617,6 +2617,15 @@ impl LocalClusterRuntimeState {
         (flights.len(), sample)
     }
 
+    pub(crate) fn try_metadata_command_recovery_flight_count(&self) -> Option<usize> {
+        Some(
+            self.metadata_command_recovery_flights
+                .try_lock()
+                .ok()?
+                .len(),
+        )
+    }
+
     pub(crate) fn metadata_command_recovery_flight_count(&self) -> usize {
         self.metadata_command_recovery_flights
             .lock()

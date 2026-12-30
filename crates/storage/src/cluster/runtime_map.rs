@@ -476,6 +476,14 @@ impl StorageClusterRouteHandle {
             .clone()
     }
 
+    /// Sample the current registry without waiting for route publication or
+    /// recovery. Hold the route read guard only across the registry try-lock.
+    #[must_use]
+    pub fn try_metadata_command_recovery_flight_count(&self) -> Option<usize> {
+        let current = self.cluster.try_read().ok()?;
+        current.local_map.runtime_state().try_metadata_command_recovery_flight_count()
+    }
+
     /// Revalidate an admission against this exact frontend publication domain
     /// and its currently installed runtime-map generation.
     pub fn require_admission_valid_now(
