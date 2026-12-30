@@ -163,6 +163,50 @@ class PublicationTests(unittest.TestCase):
         del self.end["recovery"]
         self.assertEqual(self.check()["issues"], ["recovery_invalid", "rejected_put_published"])
 
+    def test_socket_audit_preserves_corruption_on_reader_failure_and_checks_window(self):
+        self.rows[2]["error"] = "SlowDown"
+        self.phase.update(failed=1, operations=dict(
+            PUT=dict(completed=3, succeeded=2, errors=dict(SlowDown=1)),
+            GET=dict(completed=2, succeeded=2, verified=2, errors={})))
+        for i, row in enumerate(self.commands):
+            row["request_id"] = self.rows[i]["request_id"] = f"{i:016}"
+        self.commands.append(dict(watermark=0, ordinal=1, epoch=1, index=3, hash=self.commands[-1]["hash"]))
+        launch = self.launch.pop("client")
+        self.launch["foreground"] = launch
+        self.reports["foreground"] = self.reports.pop("client")
+        launch["manifest"]["dataset"]["object_bytes"] = 8192
+        source = dict(schema="/v1/metrics", host="local", boot_id="00000000-0000-0000-0000-000000000001",
+                      server="17:42", uid=1000, path="/tmp/x/metrics.sock", device=1, inode=2, capture="a"*32)
+        launch.update(metrics_source=source, publication_window=dict(tail_seconds=1, recovery_timeout=1))
+        runs = dict(foreground=launch["schedule"]["mutation_run"])
+
+        def sample(boundary, ts):
+            pg = dict(boundary["heads"][0], pg=0, version=2, version_after=2, **dict.fromkeys(ROOTS, 0))
+            return dict(source=source, before_ns=ts, after_ns=ts+3, pgs=[pg], runtime=dict.fromkeys(GAUGES, 0),
+                        scrape=dict(before_ns=ts+1, after_ns=ts+2, source=source, status="ok"))
+
+        tail = 1_000_000_010
+        read = dict(state="failed", error="PayloadMismatch", index=0, request_id="G" * 16)
+        result = dict(run=runs["foreground"], manifest=launch["manifest"], reads=[read])
+        batch = dict(before_ns=tail+5, after_ns=tail+6, result=result)
+        self.start.update(format_version=5, server_identity="17:42", before_ns=5, after_ns=6, runs=runs,
+                          recovery_timeout=1, recovery=sample(self.start, 1))
+        wait = dict(start_ns=tail, attempts=1, previous=[], last=sample(self.end, tail+1),
+                    confirmation=sample(self.end, tail+7))
+        self.end.update(format_version=5, server_identity="17:42", server_changed=False, watermark_count=1,
+                        exited_ns=10, before_ns=tail+11, recovery=wait, rejection_reads=dict(foreground=batch),
+                        runs=runs)
+        findings = {"rejected_put_published", "rejected_payload_mismatch"}
+        self.assertEqual(set(self.check()["issues"]), findings)
+        self.start["recovery_timeout"] = 2
+        self.assertIn("inconsistent_recovery_budget", self.check()["issues"])
+        self.start["recovery_timeout"] = 1
+        self.end.update(reader_error="scan_failed", heads=[])
+        self.assertTrue(findings | {"history_reader_failed", "incomplete_end_watermark"}
+                        <= set(self.check()["issues"]))
+        wait["confirmation"]["scrape"]["source"] = dict(source, server="18:99")
+        self.assertTrue(findings | {"recovery_invalid"} <= set(self.check()["issues"]))
+
     def test_missing_request_does_not_hide_publication(self):
         self.rows[2].update(request_id=None, error="Transport")
         self.phase.update(failed=1, operations=dict(
@@ -242,7 +286,7 @@ class PublicationTests(unittest.TestCase):
             value = self.end.pop(field)
             self.assertIn("incomplete_watermarks", self.check()["issues"])
             self.end[field] = value
-        self.start["format_version"] = 5
+        self.start["format_version"] = 7
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.check()
 
@@ -444,6 +488,18 @@ class ReaderTests(unittest.TestCase):
         reader.recovery_timeout = 30
         self.decoded = dict(epoch=1, pg=0, index=11, checksum=5, hash=123, kind="ReserveObjectGeneration")
         reader.decoder = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+
+    def test_socket_reader_retains_observations_after_missing_final_row(self):
+        self.reader.format_version = 5
+        self.reader.sample("start")
+        self.db.execute("UPDATE metadata_command_replica_state SET applied_log_index=12, applied_log_hash=456")
+        self.reader.decoder.stdout = io.BytesIO(json.dumps(self.decoded).encode())
+        self.reader.sample("end", 1, {"foreground": {"error": "PayloadMismatch"}}, {"attempts": 3})
+        end = json.loads(self.reader.out.getvalue().splitlines()[-1])
+        self.assertEqual(end["reader_error"], "scan_failed")
+        self.assertEqual(end["heads"], [])
+        self.assertEqual(end["recovery"], {"attempts": 3})
+        self.assertEqual(end["rejection_reads"]["foreground"]["error"], "PayloadMismatch")
 
     def test_applied_boundary_and_signed_hash(self):
         self.reader.sample("start")

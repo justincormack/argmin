@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 
+from _workload_metrics import Frontend, require_listener
+from _workload_recovery import GAUGES, idle
 from _workload_mutations import check_request_ids, recording_schedule, save_launch, validate_mutations
 from _workload_publications import record_history, reconcile
 from _workload_rpc import summary_lines as rpc_summary_lines
@@ -69,11 +71,18 @@ def sample(args, endpoint, context, clients, probe):
     wall = time.time_ns()
     server = server_process(args.server_pid_file)
     error = None
-    try:
-        metrics = scrape(endpoint, context)
-    except (OSError, ValueError, http.client.HTTPException) as exc:
-        error = str(exc)
-        metrics = {}
+    timing = {}
+    if args.frontend:
+        metrics, reading = args.frontend.observe()
+        timing["scrape"] = reading
+        if not metrics:
+            error = reading["status"]
+    else:
+        try:
+            metrics = scrape(endpoint, context)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            error = str(exc)
+            metrics = {}
     pgs = None
     if probe:
         try:
@@ -89,13 +98,14 @@ def sample(args, endpoint, context, clients, probe):
         state = host(args.data_dir)
     client_state = {name: process(p.pid) for name, p in clients.items() if p.poll() is None}
     span = time.monotonic_ns() - before
-    return {**({"pgs": pgs} if probe else {}), "mono_us": (before + span // 2) // 1000, "unix_us": (wall + span // 2) // 1000,
+    return {**timing, **({"pgs": pgs} if probe else {}), "mono_us": (before + span // 2) // 1000, "unix_us": (wall + span // 2) // 1000,
             "uncertainty_us": span // 2000 + 1, "metrics": metrics, "scrape_error": error,
             "host": state, "server": server, "clients": client_state}
 
 
 def collect(args, endpoint, schedules, process_id):
-    context = ssl.create_default_context(cafile=os.getenv("ARGMIN_WORKLOAD_CA"))
+    frontend = getattr(args, "frontend", None)
+    context = None if frontend else ssl.create_default_context(cafile=os.getenv("ARGMIN_WORKLOAD_CA"))
     clients = {}
     samples = []
     period_ns = args.interval_ms * 1_000_000 // 2
@@ -104,6 +114,12 @@ def collect(args, endpoint, schedules, process_id):
     history = None
     exited_ns = tail_ns = None
     with contextlib.ExitStack() as stack, (args.output / "raw.jsonl").open("x") as raw:
+        if frontend:
+            manifest = json.loads(args.manifest.read_text())
+            setup = Probe(stack, args.data_dir, frontend.pid, manifest)
+            args.setup = frontend.snapshot(setup)
+            if not idle(args.setup):
+                raise ValueError("standalone preflight requires idle metadata and frontend")
         if args.verify_overwrites or args.control_writer:
             writer_path = args.control_writer or args.interference[0]
             probe = Probe(stack, args.data_dir, int(args.server_pid_file.read_text()),
@@ -111,6 +127,8 @@ def collect(args, endpoint, schedules, process_id):
 
         def observe():
             row = sample(args, endpoint, context, clients, probe)
+            if frontend and args.audit_publications:
+                row["exited_ns"] = exited_ns
             samples.append(row)
             print(json.dumps(row), file=raw, flush=True)
 
@@ -134,7 +152,8 @@ def collect(args, endpoint, schedules, process_id):
                 except (OSError, ValueError, http.client.HTTPException):
                     return {}
 
-            history = record_history(stack, args, schedules, original, server_identity, runtime)
+            history = record_history(stack, args, schedules, original, server_identity,
+                                     None if frontend else runtime)
         try:
             for name, (manifest, schedule) in schedules.items():
                 with (args.output / (name + ".json")).open("x") as report:
@@ -186,6 +205,8 @@ def run():
     parser.add_argument("--client", type=Path, default=Path("target/debug/s3-workload"))
     parser.add_argument("--server-pid-file", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--frontend-metrics-socket", type=Path, metavar="PATH",
+                        help="use only the private v1 metrics socket on a standalone server")
     parser.add_argument("--record-mutations", action="store_true",
                         help="tag scheduled PUTs and collect mutation attempts on a freshly seeded dataset")
     parser.add_argument("--audit-publications", type=int, metavar="TAIL_SECONDS",
@@ -204,6 +225,9 @@ def run():
     parser.add_argument("--verify-audit", type=int, metavar="MIN_MEAN_FILES_PER_PG",
                         help="require a full physical traversal during measurement")
     args = parser.parse_args()
+    if args.frontend_metrics_socket and any(value is not None for value in
+                                            (args.verify_overwrites, args.control_writer, args.verify_audit)):
+        parser.error("worker and audit traversal measurements require debug instrumentation")
     if args.recovery_timeout is not None and (args.audit_publications is None or not 1 <= args.recovery_timeout <= 86400):
         parser.error("--recovery-timeout requires --audit-publications and 1..86400 seconds")
     if args.audit_publications is not None:
@@ -233,7 +257,7 @@ def run():
     primary = json.loads(args.manifest.read_text())
     endpoint = urlsplit(primary["dataset"]["endpoint"])
     if endpoint.scheme not in ("http", "https") or endpoint.hostname not in ("127.0.0.1", "::1", "localhost"):
-        parser.error("use a loopback Argmin debug endpoint")
+        parser.error("use a loopback Argmin endpoint")
     args.interval_ms = json.loads(args.schedule.read_text()).get("sample_ms")
     if type(args.interval_ms) is not int or not 50 <= args.interval_ms <= 60000:
         parser.error("set sample_ms in the foreground schedule (50..60000)")
@@ -256,12 +280,32 @@ def run():
             parser.error("use --record-mutations for a fresh run ID")
     if not args.data_dir.is_dir():
         parser.error("data directory is unavailable")
+    process_id = server_process(args.server_pid_file)
+    args.frontend = None
+    if args.frontend_metrics_socket:
+        if not process_id:
+            parser.error("missing standalone server process")
+
+        def current():
+            server = server_process(args.server_pid_file)
+            return server["identity"] if server else None
+
+        try:
+            args.frontend = Frontend(args.frontend_metrics_socket, process_id["identity"], current)
+            require_listener(args.frontend.pid, endpoint)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     args.output.mkdir(mode=0o700)
     launches = {}
     if args.record_mutations:
         for name, (manifest, schedule) in schedules.items():
             config = recording_schedule(json.loads(schedule.read_text()))
             launches[name] = dict(manifest=json.loads(manifest.read_text()), schedule=config)
+            if args.frontend:
+                launches[name]["metrics_source"] = args.frontend.source
+                if args.audit_publications:
+                    launches[name]["publication_window"] = dict(
+                        tail_seconds=args.audit_publications, recovery_timeout=args.recovery_timeout)
             path = args.output / f"{name}-schedule.json"
             with path.open("x") as out:
                 json.dump(config, out)
@@ -273,7 +317,6 @@ def run():
     if args.audit_publications:
         with args.publication_decoder.open("rb") as binary:
             build["publication_decoder_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
-    process_id = server_process(args.server_pid_file)
     if process_id:
         pid = process_id["identity"].split(":")[0]
         with contextlib.suppress(OSError):
@@ -290,11 +333,11 @@ def run():
             raise SystemExit(f"{name} emitted no report, retained raw samples in {args.output}")
         reports[name] = json.loads(path.read_text())
     report = reports["foreground"]
-    result = join(report, samples, reports.get("interference"))
+    result = join(report, samples, reports.get("interference"), private=args.frontend is not None)
     if launches and not args.audit_publications:
         try:
             for name, launch in launches.items():
-                validate_mutations(reports[name], **launch)
+                validate_mutations(reports[name], launch["manifest"], launch["schedule"])
             check_request_ids(reports.values())
         except (KeyError, ValueError, TypeError) as exc:
             print(f"mutation evidence: {exc}", file=sys.stderr)
@@ -305,13 +348,21 @@ def run():
     result["sample_period_us"] = args.interval_ms * 500
     result["unavailable"] = ["client_connection_pool_wait", "per_process_network_bytes",
                               "reclaim_oldest_eligible_age", "durable_reclaim_backlog"]
+    if args.frontend:
+        result["metrics_source"] = args.frontend.source
+        result["available_gauges"] = list(GAUGES)
+        result["setup"] = args.setup
+        result["unavailable"].extend(["worker_progress", "reclaim_depth", "admission_events", "storage_rpc"])
+        if any(s["scrape"]["status"] == "invalid" for s in samples):
+            result["issues"]["invalid_metrics_source_or_response"] = 1
     if launches:
         result["mutation_runs"] = {name: launch["schedule"]["mutation_run"]
                                    for name, launch in launches.items()}
         if args.audit_publications:
             try:
                 with (args.output / "publications.jsonl").open() as history:
-                    audit = reconcile(launches, reports, map(json.loads, history), args.audit_publications)
+                    audit = reconcile(launches, reports, map(json.loads, history), args.audit_publications,
+                                      directory=args.output, timeline=result)
                 result["publications"] = audit
                 result["issues"].update({"publication_" + issue: 1 for issue in audit["issues"]})
             except (KeyError, ValueError, TypeError) as exc:

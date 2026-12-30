@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Publication recovery checks for one frontend and its local storage databases."""
 
+import json
 import sqlite3
 import time
 
@@ -83,16 +84,22 @@ def idle(sample, heads=None):
                                 for k in ("epoch", "index", "hash"))
 
 
-def wait_for_idle(probe, scrape, seconds, tail_ns):
+def wait_for_idle(probe, scrape, seconds, tail_ns, *, frontend=None, stream=None):
     start = time.monotonic_ns()
     deadline = tail_ns + seconds * 10**9
     attempts = 0
     first_busy = None
+    if frontend and stream is None:
+        raise ValueError("socket recovery requires an attempt stream")
     while True:
-        sample = snapshot(probe, scrape)
+        sample = frontend.snapshot(probe, deadline) if frontend else snapshot(probe, scrape)
         attempts += 1
+        if frontend:
+            print(json.dumps(dict(ordinal=attempts, sample=sample)), file=stream, flush=True)
         remaining = deadline - sample["after_ns"]
         if idle(sample) or remaining <= 0:
+            if frontend:
+                return dict(start_ns=start, attempts=attempts)
             return dict(start_ns=start, attempts=attempts, first_busy=first_busy, last=sample)
         if first_busy is None:
             first_busy = sample

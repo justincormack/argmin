@@ -130,7 +130,7 @@ def host_delta(previous, sample):
     return result
 
 
-def annotate(samples, interval_us):
+def annotate(samples, interval_us, *, private=False):
     """Only subtract adjacent, comparable samples. Never bridge a gap."""
     previous = None
     last_server = None
@@ -143,7 +143,7 @@ def annotate(samples, interval_us):
             issues.append("missing_host")
         if not current:
             issues.append("missing_metrics")
-        elif DEPTH not in current:
+        elif not private and DEPTH not in current:
             issues.append("missing_reclaim_depth")
         if not sample["server"]:
             issues.append("missing_process")
@@ -237,7 +237,7 @@ def admission_summary(samples, elapsed_us):
     return result
 
 
-def join(report, samples, interference=None):
+def join(report, samples, interference=None, *, private=False):
     timeline = report["timeline"]
     interval = timeline["interval_ms"] * 1000
     origin = timeline["start_unix_us"]
@@ -264,7 +264,7 @@ def join(report, samples, interference=None):
                 continue
             row["interference_bins"] = list(range(max(0, left // interval),
                                                   min(len(other["bins"]), -(-right // interval))))
-    annotate(samples, interval // 2)
+    annotate(samples, interval // 2, private=private)
     for index, sample in enumerate(samples):
         offset = sample["unix_us"] - origin
         sample["offset_us"] = offset
@@ -295,7 +295,7 @@ def join(report, samples, interference=None):
     final = None
     if observed and report["elapsed_us"] - observed[-1]["offset_us"] <= interval:
         final = observed[-1]["metrics"].get(DEPTH)
-    if final is None:
+    if final is None and not private:
         problems["missing_final_depth"] += 1
     if interference:
         if not any(row["interference_bins"] for row in rows):
@@ -308,13 +308,15 @@ def join(report, samples, interference=None):
                  else admission_summary(samples, report["elapsed_us"]))
     # Old captures do not have this instrumentation. Once observed, require
     # complete admission evidence, including the zero-valued event series.
-    if any(not ADMISSION_GAUGES.isdisjoint(s["metrics"]) for s in samples):
+    if private:
+        admission = {"issue": "admission_events_unavailable"}
+    elif any(not ADMISSION_GAUGES.isdisjoint(s["metrics"]) for s in samples):
         if "issue" in admission:
             problems[admission["issue"]] += 1
         else:
             for group in ("http", "background"):
                 problems.update(row["issue"] for row in admission[group].values() if "issue" in row)
-    storage_rpc = rpc.summarize(samples, admission)
+    storage_rpc = {"unavailable": "private_metrics_schema"} if private else rpc.summarize(samples, admission)
     if "issue" in storage_rpc:
         problems[storage_rpc["issue"]] += 1
     return {

@@ -8,7 +8,7 @@
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
 > The [release audit comparison](#release-audit-cost) measures live publication capture.
 > [Slice 8a](#slice-8a-private-frontend-metrics) provides private operational metrics.
-> Next, [slice 8b](#slice-8b-release-recovery-evidence) verifies release recovery.
+> [Slice 8b](#slice-8b-release-recovery-evidence) now checks standalone release recovery. Replicated probes are next.
 > The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
 > attempts. [Capacity-triggered discovery](#capacity-triggered-discovery) now
 > shortens the wait after a PG regains queue capacity.
@@ -1660,6 +1660,41 @@ partial evidence. An unresolved result cannot pass. Frontend idle does
 not prove maintenance drain. Retain the [slice 8 worker requirements](#slice-8-worker-debt-and-admission-instrumentation),
 including per-generation eligibility, retry attribution and replica
 deduplication, before making sustainability claims.
+
+#### Standalone release checks on 2026-12-30
+
+[Format 6](../guides/s3-workload.md#checking-standalone-publication-recovery)
+binds each socket read to a capture, host, boot, server process, socket
+identity and schema. Replay checks the recorded launch budget and the
+ordering of every recovery attempt inside its SQLite bracket. It also
+checks the observed client exit against periodic activity and the final
+scrape against the start of recovery. The collector streams numbered
+attempts and records the expected count at close. A failed
+final log scan leaves the recovery and rejection observations available
+for independent checks.
+
+The loopback TLS fixture used the release servers from `73859aba` and
+client tools from `bb393a85`. Both ordinary and audit builds completed the
+paired foreground and overwrite schedules with clean client exits and
+timeline checks. The format 6 audit reconciled 2,008 commands and 1,358 watermarks,
+including 664 PUTs and 15 DELETEs, with no gaps. The first probe after
+the two-second tail was idle.
+
+With one admission permit, a throttled GET kept the frontend busy.
+Four deliberate SlowDown trials reached idle after 4.96–5.00 seconds of
+waiting. Verification GETs confirmed the seeded generation, absence after
+DELETE, and the prior overwrite after either a rejected PUT or a rejected
+DELETE. A fifth trial with a one-second budget failed recovery as expected
+and still verified the prior generation. Each rejection client exited
+unsuccessfully. All six format 6 summaries and all six earlier format 5
+summaries reproduced exactly on replay. Moving the paired closing window
+five seconds earlier invalidated both versions. Dropping a numbered probe
+invalidated recovery while preserving the verified generation.
+
+These controls exercise frontend activity and timeout handling. Held
+recovery flights, queued work and late publications still need end-to-end
+audit coverage. The replicated deadline, matched cost trials and worker
+debt evidence remain open.
 
 #### Replicated recovery deadline
 

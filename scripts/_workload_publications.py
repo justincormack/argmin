@@ -4,13 +4,17 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
+from pathlib import Path
 import re
+import sqlite3
 import struct
+import sys
 import threading
 import time
 
+import _workload_metrics as metrics
 import _workload_rejections as rejections
 import _workload_recovery as recovery
 from _history_storage import crc64_nvme
@@ -19,6 +23,8 @@ from _workload_log import LogReader, MASK
 from _workload_mutations import check_request_ids, validate_mutations
 
 FORMAT_VERSION = 4
+SOCKET_VERSION = metrics.STREAM_VERSION
+SOCKET_VERSIONS = (5, SOCKET_VERSION)
 PUT = "CommitDirectPutObject"
 DELETE = "DeleteObjectVersion"
 # Other command kinds are outside the dedicated workload fixture.
@@ -58,7 +64,12 @@ def record_history(stack, args, schedules, original, server_identity, runtime):
     # Separate connections on this thread let the log reader keep polling
     # while a metrics request or verification GET is in progress.
     probe = Probe(stack, args.data_dir, int(original.split(":")[0]), launches["foreground"]["manifest"])
-    opening = recovery.snapshot(probe, runtime)
+    frontend = getattr(args, "frontend", None)
+
+    def snapshot():
+        return frontend.snapshot(probe) if frontend else recovery.snapshot(probe, runtime)
+
+    opening = snapshot()
     if not recovery.idle(opening):
         raise ValueError("publication recovery preflight requires idle storage and HTTP gauges")
     drain = {}
@@ -69,6 +80,9 @@ def record_history(stack, args, schedules, original, server_identity, runtime):
             ready.set()
             while not stop.wait(0.002):
                 history.sample()
+                if history.scan_failed:
+                    stop.wait()
+                    break
             if exited is not None:
                 history.sample("end", exited, reads, drain)
 
@@ -81,9 +95,12 @@ def record_history(stack, args, schedules, original, server_identity, runtime):
         if exited_ns is not None:
             # Keep the reader polling through the post-tail GETs.
             tail_ns = exited_ns + args.audit_publications * 10**9
-            drain.update(recovery.wait_for_idle(probe, runtime, args.recovery_timeout, tail_ns))
+            output = (args.output / "recovery.jsonl").open("x") if frontend else nullcontext()
+            with output as stream:
+                drain.update(recovery.wait_for_idle(probe, runtime, args.recovery_timeout, tail_ns,
+                                                    frontend=frontend, stream=stream))
             reads.update(rejections.capture(args, schedules, launches))
-            drain["confirmation"] = recovery.snapshot(probe, runtime)
+            drain["confirmation"] = snapshot()
             exited = exited_ns
             stop.set()
         if stop.is_set() or future.done():
@@ -94,7 +111,12 @@ def record_history(stack, args, schedules, original, server_identity, runtime):
 
 
 class History(LogReader):
+    format_version = FORMAT_VERSION
+    scan_failed = False
+
     def __init__(self, stack, args, launches, original, server_identity, opening):
+        if "source" in opening:
+            self.format_version = SOCKET_VERSION
         self.recovery_timeout = args.recovery_timeout
         self.original = original
         self.server_identity = server_identity
@@ -108,7 +130,15 @@ class History(LogReader):
 
     def sample(self, boundary=None, exited_ns=None, reads=None, drain=None):
         before = time.monotonic_ns()
-        heads = self.scan(boundary)
+        # A broken command stream cannot be resumed, but generation reads
+        # and completed probes still belong in the failed audit.
+        try:
+            heads = [] if self.scan_failed else self.scan(boundary)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            if boundary == "start" or self.format_version not in SOCKET_VERSIONS:
+                raise
+            self.scan_failed = True
+            heads = []
         # The same SQLite files can be reopened by another server. Check
         # after every pass, including the final snapshot after all GETs.
         identity = self.server_identity()
@@ -117,13 +147,15 @@ class History(LogReader):
                 raise ValueError("server changed during publication preflight")
             self.changed = True
         if boundary:
-            record = dict(boundary=boundary, server_identity=identity, format_version=FORMAT_VERSION,
+            record = dict(boundary=boundary, server_identity=identity, format_version=self.format_version,
                           heads=heads, runs=self.runs, before_ns=before, exited_ns=exited_ns,
                           after_ns=time.monotonic_ns())
             record["recovery"] = drain
             if boundary == "start":
                 record["recovery_timeout"] = self.recovery_timeout
             if boundary == "end":
+                if self.scan_failed:
+                    record["reader_error"] = "scan_failed"
                 record["server_changed"] = self.changed
                 record["watermark_count"] = self.watermark_count
                 record["rejection_reads"] = reads if reads is not None else {}
@@ -196,7 +228,8 @@ def read_history(observations, runs, tail_seconds):
     # Unversioned archives had no completeness claim. Require both
     # boundaries to agree so losing the closing count cannot downgrade a run.
     versioned = "format_version" in start
-    if versioned and (type(start["format_version"]) is not int or start["format_version"] not in (1, 2, 3, FORMAT_VERSION)):
+    if versioned and (type(start["format_version"]) is not int
+                      or start["format_version"] not in (1, 2, 3, FORMAT_VERSION, *SOCKET_VERSIONS)):
         raise ValueError("unsupported publication evidence format")
     watermark_count = 0
     marked = heads.copy()
@@ -270,7 +303,7 @@ def audit_attempts(launches, reports, seen, version):
     for name, launch in launches.items():
         report = reports[name]
         try:
-            validate_mutations(report, **launch)
+            validate_mutations(report, launch["manifest"], launch["schedule"])
         except (KeyError, TypeError, ValueError):
             # A lost request ID must not suppress a known publication.
             issues.add("invalid_client_evidence")
@@ -353,7 +386,7 @@ def audit_attempts(launches, reports, seen, version):
 
     if required_puts - puts.keys():
         issues.add("missing_put")
-    if version in (2, 3, 4):
+    if version in (2, 3, 4, *SOCKET_VERSIONS):
         issues.update(request_issues(attempts, commands))
     else:
         if rejected_delete:
@@ -365,7 +398,7 @@ def audit_attempts(launches, reports, seen, version):
     return put_count, delete_count, issues
 
 
-def reconcile(launches, reports, observations, tail_seconds):
+def reconcile(launches, reports, observations, tail_seconds, *, directory=None, timeline=None):
     """Check logical publications and, from format 2, originating HTTP attempts."""
     if not launches or set(launches) != set(reports) or not 1 <= tail_seconds <= 86400:
         raise ValueError("incomplete publication run")
@@ -376,9 +409,24 @@ def reconcile(launches, reports, observations, tail_seconds):
     puts, removed, findings = audit_attempts(launches, reports, seen, start.get("format_version"))
     issues.update(findings)
     extra = {}
-    if start.get("format_version") != 4 and ("recovery" in start or "recovery" in (end or {})):
+    socket_mode = start.get("format_version") in SOCKET_VERSIONS
+    if end and "reader_error" in end:
+        issues.add("history_reader_failed")
+    if socket_mode:
+        expected = dict(tail_seconds=tail_seconds, recovery_timeout=start.get("recovery_timeout"))
+        source = launches.get("foreground", {}).get("metrics_source")
+        for launch in launches.values():
+            if (not metrics.valid_source(launch.get("metrics_source"))
+                    or launch["metrics_source"] != source):
+                issues.add("inconsistent_metrics_source")
+            window = launch.get("publication_window")
+            if window != expected or not all(type(n) is int for n in window.values()):
+                issues.add("inconsistent_recovery_budget")
+    elif any("metrics_source" in launch or "publication_window" in launch for launch in launches.values()):
+        issues.add("missing_socket_evidence")
+    if start.get("format_version") not in (4, *SOCKET_VERSIONS) and ("recovery" in start or "recovery" in (end or {})):
         issues.add("unexpected_recovery_evidence")
-    if start.get("format_version") in (3, 4):
+    if start.get("format_version") in (3, 4, *SOCKET_VERSIONS):
         if (not end or not isinstance(start.get("server_identity"), str)
                 or not re.fullmatch(r"[1-9][0-9]*:[0-9]+", start["server_identity"])
                 or end.get("server_identity") != start["server_identity"]
@@ -387,8 +435,12 @@ def reconcile(launches, reports, observations, tail_seconds):
         if end:
             earliest = end["exited_ns"] + tail_seconds * 1_000_000_000
             latest = end["before_ns"]
-            if start["format_version"] == 4:
-                summary, earliest, latest = recovery.verify(start, end, earliest)
+            if start["format_version"] in (4, *SOCKET_VERSIONS):
+                if socket_mode:
+                    summary, earliest, latest = metrics.verify_capture(
+                        start, end, earliest, source, directory, timeline, issues)
+                else:
+                    summary, earliest, latest = recovery.verify(start, end, earliest)
                 extra["recovery"] = summary
                 if summary["status"] != "idle":
                     issues.add("recovery_" + summary["status"])
@@ -402,3 +454,37 @@ def reconcile(launches, reports, observations, tail_seconds):
     return dict(**extra, format_version=start.get("format_version"), watermarks=watermark_count,
                 commands=len(seen), gaps=gaps, puts=puts, deletes=removed,
                 tail_seconds=tail_seconds, issues=sorted(issues))
+
+
+def replay(directory):
+    """Recompute publication correctness independently of the client exit verdict."""
+    def read(name):
+        return json.loads((directory / f"{name}.json").read_text())
+
+    launches = read("launch")
+    if set(launches) not in ({"foreground"}, {"foreground", "interference"}):
+        raise ValueError("unexpected standalone clients")
+    reports = {name: read(name) for name in launches}
+    timeline = read("timeline")
+    saved = timeline["publications"]
+    primary = launches["foreground"]
+    tail = primary.get("publication_window", saved)["tail_seconds"]
+    with (directory / "publications.jsonl").open() as history:
+        result = reconcile(launches, reports, map(json.loads, history), tail,
+                           directory=directory, timeline=timeline)
+    issues = set(result["issues"])
+    if result != saved:
+        issues.add("publication_summary_mismatch")
+    result["issues"] = sorted(issues)
+    return result
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: python3 scripts/_workload_publications.py RUN_DIRECTORY")
+    try:
+        result = replay(Path(sys.argv[1]))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        sys.exit(f"invalid publication evidence: {exc}")
+    print(json.dumps(result, sort_keys=True))
+    sys.exit(int(bool(result["issues"])))

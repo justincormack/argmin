@@ -4,14 +4,18 @@
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
+import io
+import json
 import runpy
 import sqlite3
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from _workload import parse_metrics
+from _workload_metrics import Frontend, Unavailable
 from _workload_recovery import GAUGES, idle, snapshot, verify, wait_for_idle
 
 
@@ -45,6 +49,23 @@ class RecoveryTests(unittest.TestCase):
                                       last=dict(self.clean, before_ns=11, after_ns=12),
                                       confirmation=dict(deepcopy(self.clean), before_ns=1_000_000_030,
                                                         after_ns=1_000_000_040)))
+
+    def test_socket_contention_retries_with_the_original_deadline(self):
+        frontend = Frontend.__new__(Frontend)
+        frontend.source = {}
+        frontend.read = Mock(side_effect=[Unavailable(), self.metrics])
+        tail = time.monotonic_ns()
+        stream = io.StringIO()
+        wait = wait_for_idle(self.probe, None, 1, tail, frontend=frontend, stream=stream)
+        self.assertEqual(frontend.read.call_args_list, [call(tail + 10**9)] * 2)
+        self.assertEqual(set(wait), {"start_ns", "attempts"})
+        self.assertEqual(wait["attempts"], 2)
+        records = list(map(json.loads, stream.getvalue().splitlines()))
+        self.assertEqual([r["ordinal"] for r in records], [1, 2])
+        first = records[0]["sample"]
+        self.assertEqual(first["scrape"]["status"], "unavailable")
+        self.assertEqual(first["error"], "probe_failed")
+        self.assertTrue(idle(records[1]["sample"]))
 
     def test_recovery_sample_is_optional_diagnostic_evidence(self):
         fields = dict(cluster_epoch=11, pg_id=1, log_index=63, in_progress=0,

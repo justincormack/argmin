@@ -349,7 +349,7 @@ PG, index, previous hash and command checksum. It checks every recorded
 watermark against the chain. Only live decoding checks the command
 checksum against the original bytes.
 
-Evidence formats 1 through 4 record their version at both boundaries, number the
+Evidence formats 1 through 6 record their version at both boundaries, number the
 watermarks in capture order and save the expected count at close. Replay
 requires consecutive ordinals, a matching count and a final watermark for
 every PG that advanced. The summary reports `format_version` and the
@@ -363,7 +363,7 @@ publications. The verifier checks all PUT markers against outcomes and
 target keys and compares DELETE counts per key. This fixture selects live
 keys for DELETE.
 
-Formats 2 through 4 also match each publication to its HTTP attempt. Check the
+Formats 2 through 6 also match each publication to its HTTP attempt. Check the
 request ID, operation, bucket, key, PUT marker and commit order per key.
 Each successful mutation requires exactly one matching publication.
 A `SlowDown` attempt must have none. Other failures remain unresolved,
@@ -371,7 +371,7 @@ and any publication by a failed attempt is reported independently.
 Missing or ambiguous request IDs fail verification. Older evidence has
 no request attribution and can only support the earlier checks.
 
-Formats 3 and 4 include `rejection_reads` in the closing record. After the
+Formats 3 through 6 include `rejection_reads` in the closing record. After the
 minimum tail and any recovery wait, the collector runs `s3-workload observe` for each client that received
 a PUT or DELETE `SlowDown`. It checks bucket versioning and prefix ownership
 and issues one fresh GET per affected key. Publication recording continues
@@ -420,8 +420,45 @@ the run.
 
 ### Checking standalone publication recovery
 
-Format 4 requires a fresh build of the debug server as well as the
-collector. Keep the fixture exclusive, including all other prefixes on
+The debug collector records format 4. To record format 6 on a standalone
+Linux release server, build the server and tools separately.
+
+```bash
+cargo build --locked --release -p argmin-s3 --features test-publication-audit
+cargo build --locked --release -p s3-tests --features publication-audit \
+    --bin workload-publications --bin s3-workload
+```
+
+Start the server with [private metrics](configuration.md#private-frontend-metrics)
+at `ARGMIN_DIAGNOSTICS_SOCKET_PATH="$runtime/metrics.sock"` and debug HTTP
+disabled. Use a private 0700 runtime directory. Prepare the datasets as
+above and run the collector as the server user.
+
+```bash
+profiles=scripts/fixtures/workload
+scripts/collect-workload foreground-manifest.json "$profiles/foreground.json" audit-run \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --interference writer-manifest.json "$profiles/overwrite.json" \
+    --frontend-metrics-socket "$runtime/metrics.sock" --client target/release/s3-workload \
+    --publication-decoder target/release/workload-publications \
+    --audit-publications 2 --revision "$(git rev-parse HEAD)"
+python3 -B scripts/_workload_publications.py audit-run
+```
+
+Replay checks publication correctness separately from client exits and
+timeline issues. It compares the recomputed summary with the saved one.
+Early format 4 captures that excluded the delay before the first probe
+can report `publication_summary_mismatch` even when the verdict agrees.
+
+For ordinary release sampling omit the server audit feature, decoder and
+`--audit-publications`. Both socket modes verify ownership of the loopback
+listener and metadata files, check SQLite state at setup and record the 16
+frontend gauges. Each read opens a fresh connection, checks peer credentials
+and verifies the socket and server process identity. There is no HTTP
+fallback. Worker progress, reclaim depth, admission events and storage RPC
+measurements remain unavailable. Use debug collection for worker experiments.
+
+Keep the fixture exclusive, including all other prefixes on
 the server. The recovery probe covers every PG. It checks these conditions
 at preflight and again after the minimum tail.
 
@@ -430,10 +467,10 @@ at preflight and again after the minimum tail.
 - No active or waiting HTTP requests in any method class and no requests
   in flight.
 - Zero metadata command recovery flights across the frontend pool.
-  The debug gauge `metadata_command_recovery_flights_max` reports the
+  The gauge `metadata_command_recovery_flights_max` reports the
   maximum registry size because frontends can share a registry.
 
-When that maximum is positive, the probe also saves optional
+When that maximum is positive, the debug probe also saves optional
 `metadata_command_recovery_sample_*` gauges in `runtime`. They describe
 one arbitrary entry from a registry with that maximum. Match its current
 command's `cluster_epoch`, `pg_id` and `log_index` against the trace. Check
@@ -447,7 +484,21 @@ the minimum tail. The collector wakes at tail expiry even between sampling
 ticks. Delays before the first probe count against the budget.
 
 The log reader continues independently during this wait. An unsuccessful
-pass is retried after up to 50 ms. The archive retains the first
+pass is retried after up to 50 ms. Format 6 writes every attempt, including
+empty 503 responses, to `recovery.jsonl` as it completes. Replay checks
+consecutive ordinals starting at one against the closing `recovery.attempts`
+count. Both paths process one record at a time. Allow disk space for long
+waits. At 16 PGs, a day of busy probes can produce about 6 GB of JSON.
+Format 5 kept these attempts inline.
+
+Periodic samples in format 6 carry the observed client exit time once
+the minimum tail begins. Replay checks the exit time against the closing
+record, rejects active clients during the tail and requires the final
+periodic scrape to finish before the recovery wait starts. The ordering
+checks also apply to format 5 using its recorded scrape and client data.
+
+Each socket read has a two-second limit, capped by the remaining budget
+during the wait. Format 4 retains the first
 unsuccessful pass, if retried, and the last pass. Replay requires a
 complete first pass showing activity or a database change, or an explicit
 `probe_failed` record. Timestamps alone cannot establish why the collector
@@ -1160,8 +1211,8 @@ Multihost setup needs Python 3.11+, procfs and GNU `stat` with directory
 creation time support on the launcher and each host for
 [cleanup after interruptions](testing.md).
 
-These switches enable manual inspection. The current version 2 recovery
-collector still uses debug HTTP. Do not use the socket alone as proof
+The [standalone collector](#checking-standalone-publication-recovery)
+can use this socket. Replicated version 2 recovery still uses debug HTTP. Do not use the socket alone as proof
 of recovery or a capacity pass.
 
 ### Checking the private metrics listener
