@@ -4714,7 +4714,7 @@ fn new_object_foreground_waiter_continues_partial_equivalent_reissue_from_lineag
         cluster.test_take_metadata_command_recovery_wait_hook_observation(),
         (1, 0),
     );
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 0);
     assert_clean_metadata_command_stream(&map, &[object_pg]);
 }
 
@@ -5411,7 +5411,7 @@ fn recovery_drain_classifies_publication_started_when_abandonment_scan_exhausts_
         Some(&command),
         "publication uncertainty must retain the pending command"
     );
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 1);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 1);
     assert!(cluster.test_metadata_command_recovery_awaiting_authorized(pg_id, &command,));
 }
 
@@ -6024,7 +6024,7 @@ fn reissued_object_command_deadline_expiry_retains_authorized_handoff_lineage() 
         .expect("C2 must remain durably pending for authorized recovery");
     assert!(replacement.id().log_index().get() > source.id().log_index().get());
     assert_eq!(replacement.payload(), source.payload());
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 2);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 2);
     assert!(map
         .runtime_state()
         .test_metadata_command_recovery_commands_share_flight(pg_id, &source, &replacement));

@@ -2882,7 +2882,7 @@ fn identical_multipart_completions_help_partial_barrier_without_contention() {
             .expect("test should retain the recovery-owner result receiver");
     });
     let recovery_flight_deadline = Instant::now() + Duration::from_secs(5);
-    while cluster.test_metadata_command_recovery_flight_count() != 1 {
+    while cluster.metadata_command_recovery_flight_count() != 1 {
         assert!(
             Instant::now() < recovery_flight_deadline,
             "recovery owner did not register the pending-command flight"
@@ -2890,7 +2890,7 @@ fn identical_multipart_completions_help_partial_barrier_without_contention() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(
-        cluster.test_metadata_command_recovery_flight_count(),
+        cluster.metadata_command_recovery_flight_count(),
         1,
         "recovery owner must retain the command flight while trailing apply is blocked"
     );

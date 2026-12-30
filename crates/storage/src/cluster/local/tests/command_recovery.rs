@@ -1408,10 +1408,7 @@ fn refresh_recovery_uses_certified_lineage_root_for_reissued_pending_tip() {
 
     let pending = fixture.authorize_pending_recovery(&source);
     assert_eq!(fixture.recover(pending), 1);
-    assert_eq!(
-        runtime_state.test_metadata_command_recovery_flight_count(),
-        0
-    );
+    assert_eq!(runtime_state.metadata_command_recovery_flight_count(), 0);
     for node_id in fixture.node_ids {
         let pg = fixture
             .active_map
@@ -2154,7 +2151,7 @@ fn recovery_observation_cannot_retire_an_active_owner_or_a_new_flight() {
         panic!("expected authorized takeover");
     };
     during_takeover();
-    assert_eq!(runtime.test_metadata_command_recovery_flight_count(), 1);
+    assert_eq!(runtime.metadata_command_recovery_flight_count(), 1);
     drop(owner);
     hand_off();
     after_replacement();
@@ -2195,10 +2192,7 @@ fn metadata_command_recovery_reissue_lineage_shares_owner_and_deadline() {
     ));
 
     drop(owner);
-    assert_eq!(
-        runtime_state.test_metadata_command_recovery_flight_count(),
-        0
-    );
+    assert_eq!(runtime_state.metadata_command_recovery_flight_count(), 0);
 }
 
 #[test]
@@ -2265,10 +2259,7 @@ fn metadata_command_recovery_handoff_releases_waiter_and_retains_root_owner() {
     assert_eq!(recovery_owner.lineage_root(), source);
     recovery_owner.record_outcome(PendingMetadataCommandOutcome::Applied);
     drop(recovery_owner);
-    assert_eq!(
-        runtime_state.test_metadata_command_recovery_flight_count(),
-        0
-    );
+    assert_eq!(runtime_state.metadata_command_recovery_flight_count(), 0);
 }
 
 #[test]
@@ -2305,10 +2296,7 @@ fn expired_unrelated_drainer_registers_authorized_recovery_without_leading() {
     };
     recovery_owner.record_outcome(PendingMetadataCommandOutcome::Abandoned);
     drop(recovery_owner);
-    assert_eq!(
-        runtime_state.test_metadata_command_recovery_flight_count(),
-        0
-    );
+    assert_eq!(runtime_state.metadata_command_recovery_flight_count(), 0);
 }
 
 #[test]
@@ -5281,7 +5269,7 @@ fn direct_put_fatal_reissue_response_does_not_reinspect_after_abandonment() {
         "fatal replacement response must not rerun the direct PUT condition"
     );
     assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_none());
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 0);
     assert_bucket_write_reservations_released(&map, &bucket);
 }
 
@@ -5327,12 +5315,7 @@ fn direct_put_definitive_fatal_reissue_response_does_not_reinspect() {
         )
     ));
     assert!(pending_metadata_command_for_test(&fixture.map, pg_id, &fixture.bucket).is_none());
-    assert_eq!(
-        fixture
-            .cluster
-            .test_metadata_command_recovery_flight_count(),
-        0
-    );
+    assert_eq!(fixture.cluster.metadata_command_recovery_flight_count(), 0);
     assert_bucket_write_reservations_released(&fixture.map, &fixture.bucket);
 }
 
@@ -11063,7 +11046,7 @@ fn assert_abandoned_cleanup_derivative_handoff(remote_completion: bool) {
             ),
             "original PUT must remain abandoned: {admission:?}"
         );
-        assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+        assert_eq!(cluster.metadata_command_recovery_flight_count(), 0);
     } else {
         assert_eq!(
             cluster

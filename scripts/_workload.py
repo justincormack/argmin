@@ -20,6 +20,7 @@ ADMISSION_GAUGES = {
     *(f"background_{c}_{g}" for c in WORK_CLASSES for g in ("active", "limit")),
 }
 GAUGES = ADMISSION_GAUGES | {
+    "metadata_command_recovery_flights_max",
     "reclaim_worker_active", "reclaim_worker_completion_age_us",
     "reclaim_scan_in_pass", "reclaim_scan_next_pg",
     "reclaim_scan_progress_age_us", "reclaim_scan_due_in_us",

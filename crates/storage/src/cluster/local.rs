@@ -2554,8 +2554,7 @@ impl LocalClusterRuntimeState {
         Arc::as_ptr(&self.metadata_command_pg_lock(pg_id)) as usize
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_metadata_command_recovery_flight_count(&self) -> usize {
+    pub(crate) fn metadata_command_recovery_flight_count(&self) -> usize {
         self.metadata_command_recovery_flights
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -27,7 +27,7 @@ def check(directory, events, response, body):
     row, = (r for r in history if r.get("kind") == PUT)
     if (dataset["objects"] != 1 or dataset["object_bytes"] != 8192 or "payload_range" in manifest
             or "partition" in schedule or phase["workload"] != "put-get" or phase["arrivals"] != 1
-            or attempt["op"] != "PUT" or replay["format_version"] not in (2, 3)
+            or attempt["op"] != "PUT" or replay["format_version"] not in (2, 3, 4)
             or replay["puts"] != 1 or replay["deletes"] or replay["gaps"]
             or replay != timeline["publications"]):
         raise ValueError("expected one standalone PUT with complete request history")

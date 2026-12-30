@@ -328,7 +328,7 @@ scripts/collect-workload foreground-manifest.json "$profiles/foreground.json" au
 ```
 
 `--audit-publications` enables [mutation recording](#recording-mutation-attempts)
-and takes a post-exit observation time in seconds (1 to 86400). Omit
+and takes a minimum post-exit observation time in seconds (1 to 86400). Omit
 `--interference` for a single client. Use `--publication-decoder` to select
 a different build. Run reclaim probes separately. The reader opens each
 metadata database read-only and records the applied index and log hash
@@ -349,7 +349,7 @@ PG, index, previous hash and command checksum. It checks every recorded
 watermark against the chain. Only live decoding checks the command
 checksum against the original bytes.
 
-Evidence formats 1 through 3 record their version at both boundaries, number the
+Evidence formats 1 through 4 record their version at both boundaries, number the
 watermarks in capture order and save the expected count at close. Replay
 requires consecutive ordinals, a matching count and a final watermark for
 every PG that advanced. The summary reports `format_version` and the
@@ -363,7 +363,7 @@ publications. The verifier checks all PUT markers against outcomes and
 target keys and compares DELETE counts per key. This fixture selects live
 keys for DELETE.
 
-Formats 2 and 3 also match each publication to its HTTP attempt. Check the
+Formats 2 through 4 also match each publication to its HTTP attempt. Check the
 request ID, operation, bucket, key, PUT marker and commit order per key.
 Each successful mutation requires exactly one matching publication.
 A `SlowDown` attempt must have none. Other failures remain unresolved,
@@ -371,8 +371,8 @@ and any publication by a failed attempt is reported independently.
 Missing or ambiguous request IDs fail verification. Older evidence has
 no request attribution and can only support the earlier checks.
 
-Format 3 adds `rejection_reads` to the closing record. After the specified
-tail, the collector runs `s3-workload observe` for each client that received
+Formats 3 and 4 include `rejection_reads` in the closing record. After the
+minimum tail and any recovery wait, the collector runs `s3-workload observe` for each client that received
 a PUT or DELETE `SlowDown`. It checks bucket versioning and prefix ownership
 and issues one fresh GET per affected key. Publication recording continues
 until those reads finish. These requests run outside the measured phases
@@ -417,6 +417,48 @@ window covers only the observed interval. The scheduled client still
 disables retries. This check cannot exclude later recovery or certify
 capacity. Polling and decoding add load, so record these settings with
 the run.
+
+### Checking standalone publication recovery
+
+Format 4 requires a fresh build of the debug server as well as the
+collector. Keep the fixture exclusive, including all other prefixes on
+the server. The recovery probe covers every PG. It checks these conditions
+at preflight and again after the minimum tail.
+
+- No pending metadata command, bucket write reservation, object generation
+  reservation or unfinished stream in any metadata database.
+- No active or waiting HTTP requests in any method class and no requests
+  in flight.
+- Zero metadata command recovery flights across the frontend pool.
+  The debug gauge `metadata_command_recovery_flights_max` reports the
+  maximum registry size because frontends can share a registry.
+
+After the tail, `--recovery-timeout SECONDS` allows 1 to 86400 additional
+seconds for these conditions to hold. The default is 30. Both collection
+and replay measure that budget from the recorded last client exit plus
+the minimum tail. The collector wakes at tail expiry even between sampling
+ticks. Delays before the first probe count against the budget.
+
+The log reader continues independently during this wait. An unsuccessful
+pass is retried after up to 50 ms. The archive retains the first
+unsuccessful pass, if retried, and the last pass. Replay requires a
+complete first pass showing activity or a database change, or an explicit
+`probe_failed` record. Timestamps alone cannot establish why the collector
+waited. A second check follows the verification GETs even on timeout.
+
+Each pass brackets the PG queries and runtime scrape with SQLite
+`PRAGMA data_version` on each connection. A changed counter invalidates
+that pass. The last pass and confirmation must also agree with each other
+on the same connections and match every PG's epoch, applied index and
+hash at the closing watermark. This can conservatively reject a run if
+unrelated maintenance writes metadata during verification.
+
+See `publications.recovery` for the status, attempts and elapsed wait in
+microseconds. A timeout, missing evidence or unconfirmed state fails the
+audit. Earlier formats have no recovery verdict. An idle observation
+covers the standalone publication path in this fixture. It does not
+establish that reclaim or all background work has drained, or exclude
+new work arriving later.
 
 ### Forcing a direct PUT recovery handoff
 

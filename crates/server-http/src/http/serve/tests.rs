@@ -2319,6 +2319,7 @@ Connection: close\r\n\r\n",
                 "fixed metric {name} should be present in response:\n{response}"
             );
         }
+        assert_eq!(fixed_metrics.get("metadata_command_recovery_flights_max"), Some(&0));
         assert!(
             fixed_metrics.contains_key("frontend_storage_cluster_epoch"),
             "{response}"

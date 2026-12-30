@@ -5772,11 +5772,12 @@ impl StorageCluster {
             .test_metadata_command_pg_lock_ptr(pg_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_metadata_command_recovery_flight_count(&self) -> usize {
+    /// Outstanding metadata command recovery flights in this process-local runtime.
+    /// Cluster handles sharing the runtime observe the same registry.
+    pub fn metadata_command_recovery_flight_count(&self) -> usize {
         self.local_map
             .runtime_state()
-            .test_metadata_command_recovery_flight_count()
+            .metadata_command_recovery_flight_count()
     }
 
     #[cfg(test)]

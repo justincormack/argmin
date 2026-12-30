@@ -1468,19 +1468,20 @@ fn local_debug_metrics_body(state: &Arc<ServerState>) -> String {
     use std::fmt::Write as _;
 
     let snapshot = observability::metrics_snapshot();
-    let frontend_storage_cluster_epoch = state
-        .pool
-        .iter()
-        .map(|frontend| {
-            frontend
-                .coordinator
-                .storage_node_for_request()
-                .cluster_epoch()
-                .get()
-        })
-        .max()
-        .unwrap_or(0);
-    let mut body = format!("frontend_storage_cluster_epoch {frontend_storage_cluster_epoch}\n");
+    let mut frontend_storage_cluster_epoch = 0;
+    let mut recovery_flights_max = 0;
+    for frontend in state.pool.iter() {
+        let cluster = frontend.coordinator.storage_node_for_request();
+        frontend_storage_cluster_epoch =
+            frontend_storage_cluster_epoch.max(cluster.cluster_epoch().get());
+        // Pool entries can share a runtime. Summing would count the same
+        // flight more than once. Zero requires every runtime to be idle.
+        recovery_flights_max =
+            recovery_flights_max.max(cluster.metadata_command_recovery_flight_count());
+    }
+    let mut body = format!(
+        "frontend_storage_cluster_epoch {frontend_storage_cluster_epoch}\nmetadata_command_recovery_flights_max {recovery_flights_max}\n"
+    );
     if let Some(status_handle) = &state.config.frontend_runtime_map_refresh_status {
         write_frontend_runtime_map_refresh_status(&mut body, &status_handle.status());
     }

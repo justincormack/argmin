@@ -3368,7 +3368,7 @@ fn bucket_subresource_retains_handoff_when_unrelated_pending_command_is_irrevoca
         Some(command.clone()),
         "the unrelated uncertain command must remain available for recovery"
     );
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 1);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 1);
     assert!(cluster.test_metadata_command_recovery_awaiting_authorized(pg_id, &command,));
 
     let retry_started = std::time::Instant::now();
@@ -3872,7 +3872,7 @@ fn create_bucket_reports_contention_when_same_bucket_delete_mark_outcome_is_unco
         Some(command.clone()),
         "the uncertain delete mark must remain available for recovery"
     );
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 1);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 1);
     assert!(cluster.test_metadata_command_recovery_awaiting_authorized(pg_id, &command,));
     for node_id in node_ids {
         let pg = map

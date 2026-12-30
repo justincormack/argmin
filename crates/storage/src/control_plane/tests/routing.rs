@@ -2366,9 +2366,9 @@ fn storage_cluster_refresh_preserves_metadata_runtime_state() {
     let pg_id = PgId::new(31);
     let lock_ptr = cluster.test_metadata_command_pg_lock_ptr(pg_id);
     let command = metadata_command_for_runtime_refresh(3);
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 0);
     let guard = cluster.test_begin_metadata_command_recovery_leader(pg_id, &command);
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 1);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 1);
 
     authority
         .complete_pg_peering(
@@ -2384,9 +2384,9 @@ fn storage_cluster_refresh_preserves_metadata_runtime_state() {
         .refresh_from_control_plane_runtime_map(&authority, 2_004)
         .unwrap();
     assert_eq!(refreshed.test_metadata_command_pg_lock_ptr(pg_id), lock_ptr);
-    assert_eq!(refreshed.test_metadata_command_recovery_flight_count(), 1);
+    assert_eq!(refreshed.metadata_command_recovery_flight_count(), 1);
     drop(guard);
-    assert_eq!(refreshed.test_metadata_command_recovery_flight_count(), 0);
+    assert_eq!(refreshed.metadata_command_recovery_flight_count(), 0);
 }
 
 #[test]

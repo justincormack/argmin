@@ -120,7 +120,7 @@ def collect(args, endpoint, schedules, process_id):
     stopped = None
     probe = None
     history = None
-    exited_ns = None
+    exited_ns = tail_ns = None
     with contextlib.ExitStack() as stack, (args.output / "raw.jsonl").open("x") as raw:
         if args.verify_overwrites or args.control_writer:
             writer_path = args.control_writer or args.interference[0]
@@ -146,7 +146,13 @@ def collect(args, endpoint, schedules, process_id):
                 current = server_process(args.server_pid_file)
                 return current["identity"] if current else None
 
-            history = record_history(stack, args, schedules, original, server_identity)
+            def runtime():
+                try:
+                    return scrape(endpoint, context)
+                except (OSError, ValueError, http.client.HTTPException):
+                    return {}
+
+            history = record_history(stack, args, schedules, original, server_identity, runtime)
         try:
             for name, (manifest, schedule) in schedules.items():
                 with (args.output / (name + ".json")).open("x") as report:
@@ -154,15 +160,16 @@ def collect(args, endpoint, schedules, process_id):
             start = time.monotonic_ns()
             while True:
                 running = any(p.poll() is None for p in clients.values())
+                if history and not running and exited_ns is None:
+                    exited_ns = time.monotonic_ns()
+                    tail_ns = exited_ns + args.audit_publications * 10**9
+                if tail_ns is not None and time.monotonic_ns() >= tail_ns:
+                    history(exited_ns)
+                    break
                 if args.verify_overwrites and stopped is None and clients["interference"].poll() is not None:
                     stopped = time.monotonic_ns() // 1000
                 observe()
                 if history:
-                    if not running and exited_ns is None:
-                        exited_ns = time.monotonic_ns()
-                    if exited_ns and time.monotonic_ns() >= exited_ns + args.audit_publications * 10**9:
-                        history(exited_ns)
-                        break
                     history()
                 elif not running:
                     if not args.verify_overwrites or time.monotonic_ns() // 1000 >= stopped + args.verify_overwrites * 1_000_000:
@@ -171,7 +178,16 @@ def collect(args, endpoint, schedules, process_id):
                         break
                 now = time.monotonic_ns()
                 tick = (now - start) // period_ns + 1
-                time.sleep(max(0, (start + tick * period_ns - time.monotonic_ns()) / 1e9))
+                wake_ns = start + tick * period_ns
+                if history and running:
+                    # Wake on the last client exit even with a sparse sampling cadence.
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        for client in clients.values():
+                            client.wait(timeout=max(0, (wake_ns - time.monotonic_ns()) / 1e9))
+                else:
+                    if tail_ns is not None:
+                        wake_ns = min(wake_ns, tail_ns)
+                    time.sleep(max(0, (wake_ns - time.monotonic_ns()) / 1e9))
         finally:
             for p in clients.values():
                 if p.poll() is None:
@@ -191,7 +207,9 @@ def run():
     parser.add_argument("--record-mutations", action="store_true",
                         help="tag scheduled PUTs and collect mutation attempts on a freshly seeded dataset")
     parser.add_argument("--audit-publications", type=int, metavar="TAIL_SECONDS",
-                        help="record mutations and follow the standalone command log through a fixed post-run tail")
+                        help="record mutations and follow the standalone command log through a minimum post-run tail")
+    parser.add_argument("--recovery-timeout", type=int, metavar="SECONDS",
+                        help="additional wait for standalone publication recovery after the tail (default 30)")
     parser.add_argument("--publication-decoder", type=Path, default=Path("target/debug/workload-publications"))
     parser.add_argument("--revision", help="build revision or description")
     parser.add_argument("--interference", nargs=2, metavar=("MANIFEST", "SCHEDULE"), type=Path)
@@ -204,7 +222,10 @@ def run():
     parser.add_argument("--verify-audit", type=int, metavar="MIN_MEAN_FILES_PER_PG",
                         help="require a full physical traversal during measurement")
     args = parser.parse_args()
+    if args.recovery_timeout is not None and (args.audit_publications is None or not 1 <= args.recovery_timeout <= 86400):
+        parser.error("--recovery-timeout requires --audit-publications and 1..86400 seconds")
     if args.audit_publications is not None:
+        args.recovery_timeout = args.recovery_timeout or 30
         if not 1 <= args.audit_publications <= 86400 or args.verify_overwrites or args.control_writer:
             parser.error("publication audit requires 1..86400 tail seconds and a separate run from reclaim probes")
         args.record_mutations = True

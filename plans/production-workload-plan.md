@@ -1290,11 +1290,47 @@ eight-key probe the first GET found a corrupt body. Pausing the test
 server then triggered a shortened three-second batch deadline. Replay
 retained both `rejected_payload_mismatch` and `incomplete_rejection_reads`.
 
+#### Standalone publication recovery
+
+[Format 4](../guides/s3-workload.md#checking-standalone-publication-recovery)
+requires an idle standalone runtime and stable PG observations. It looks
+for pending commands, bucket write reservations, generation reservations
+and streams. It checks HTTP activity and recovery flights across the
+frontend pool and confirms the same applied positions around the
+verification GETs. The post-client tail is now a minimum. The audit
+continues recording while it waits for recovery, with a separate timeout.
+
+On 2026-12-29 all four rejection trials above repeated with a one-second
+tail. The first recovery probe in each found the throttled GET active.
+The additional wait took 4.51, 4.99, 4.46 and 4.50 seconds respectively.
+The four generation checks and command counts reproduced. These waits
+measure the remaining HTTP activity in the fixture. The forced direct PUT
+handoff reached idle by the first probe after a two-second tail and
+still reported the published `InternalError` attempt.
+
+A control limited the additional wait to one second. The audit reported
+`recovery_timeout` even though a subsequent GET verified the expected
+generation. Offline replay reproduced all six outcomes. After shutdown
+the decoder confirmed the five retained publications. Tests also covered
+database changes during a probe, missing PGs and delayed retirement of
+a recovery flight. These local debug runs overlapped builds or tests.
+
+On 2026-12-30 the collector and replay started charging the delay before
+the first probe to the recovery budget. Repeating the four rejection
+trials gave waits of 4.75, 4.97, 4.81 and 4.81 seconds from tail expiry.
+Replay rejected all four copies stripped of first-probe PG and runtime
+evidence. The timeout and forced handoff controls retained their findings.
+With a 60-second sampling interval, a 65-second trial completed all 13
+PUTs. The first probe began 0.764 ms after the one-second tail and
+finished within the one-second budget. Shifting the probe and subsequent
+observations ten seconds later in a copy produced `recovery_timeout`.
+
 Keep the capacity gate closed. Controlled evidence tests distinguish
 a rejected attempt followed by a successful retry from publication by
 the rejected attempt. The generator still sends a single attempt.
-Establish recovery completion beyond a fixed tail and extend collection
-to replicated deployments before using results for capacity.
+Extend collection and recovery checks to replicated deployments before
+using results for capacity. The standalone check assumes exclusive use
+and cannot rule out future work or certify background reclaim drain.
 
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)
 from before the first attempt through recovery and reconciliation. Cover

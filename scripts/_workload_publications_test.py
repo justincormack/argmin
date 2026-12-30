@@ -10,6 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from _workload_recovery import GAUGES, ROOTS
 from _workload_mutations import STREAM_STEP, stream_word
 from _workload_publications import DELETE, PUT, History, log_hash, reconcile, request_issues
 
@@ -123,6 +124,40 @@ class PublicationTests(unittest.TestCase):
         self.end["heads"][0].update(index=3, hash=late["hash"])
         self.assertEqual(self.check()["issues"], ["rejected_put_published", "rejection_get_failed"])
 
+    def test_recovery_covers_verification_get_and_preserves_late_publication(self):
+        self.rows[2]["error"] = "SlowDown"
+        self.phase.update(failed=1, operations=dict(
+            PUT=dict(completed=3, succeeded=2, errors=dict(SlowDown=1)),
+            GET=dict(completed=2, succeeded=2, verified=2, errors={})))
+        for i, row in enumerate(self.commands):
+            row["request_id"] = self.rows[i]["request_id"] = f"{i:016}"
+        self.commands.append(dict(watermark=0, ordinal=1, epoch=1, index=3, hash=self.commands[-1]["hash"]))
+        self.launch["client"]["manifest"]["dataset"]["object_bytes"] = 8192
+        read = dict(state="live", marker=self.rows[0]["id"], index=0, request_id="G" * 16, verified_bytes=8192)
+        result = dict(run=self.start["runs"]["client"], manifest=self.launch["client"]["manifest"],
+                      reads=[read])
+        tail = 1_000_000_010
+        batch = dict(before_ns=tail+5, after_ns=tail+6, result=result)
+
+        def sample(boundary, ts):
+            pg = dict(boundary["heads"][0], pg=0, version=2, version_after=2, **dict.fromkeys(ROOTS, 0))
+            return dict(pgs=[pg], runtime=dict.fromkeys(GAUGES, 0), before_ns=ts, after_ns=ts+1)
+
+        self.start.update(format_version=4, server_identity="17:42", before_ns=3, after_ns=4,
+                          recovery_timeout=1, recovery=sample(self.start, 1))
+        wait = dict(start_ns=tail, attempts=1, first_busy=None, last=sample(self.end, tail+1),
+                    confirmation=sample(self.end, tail+7))
+        self.end.update(format_version=4, server_identity="17:42", server_changed=False, watermark_count=1,
+                        exited_ns=10, before_ns=tail+9, recovery=wait, rejection_reads=dict(client=batch))
+        self.assertEqual(self.check()["issues"], ["rejected_put_published"])
+        batch["before_ns"] = tail
+        self.assertIn("incomplete_rejection_reads", self.check()["issues"])
+        batch["before_ns"] = tail+5
+        wait["confirmation"]["pgs"][0]["streams"] = 1
+        self.assertEqual(self.check()["issues"], ["recovery_unconfirmed", "rejected_put_published"])
+        del self.end["recovery"]
+        self.assertEqual(self.check()["issues"], ["recovery_invalid", "rejected_put_published"])
+
     def test_missing_request_does_not_hide_publication(self):
         self.rows[2].update(request_id=None, error="Transport")
         self.phase.update(failed=1, operations=dict(
@@ -202,7 +237,7 @@ class PublicationTests(unittest.TestCase):
             value = self.end.pop(field)
             self.assertIn("incomplete_watermarks", self.check()["issues"])
             self.end[field] = value
-        self.start["format_version"] = 4
+        self.start["format_version"] = 5
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.check()
 
@@ -401,6 +436,7 @@ class ReaderTests(unittest.TestCase):
         reader.changed = False
         reader.heads = []
         reader.watermark_count = 0
+        reader.recovery_timeout = 30
         self.decoded = dict(epoch=1, pg=0, index=11, checksum=5, hash=123, kind="ReserveObjectGeneration")
         reader.decoder = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
 
@@ -415,8 +451,8 @@ class ReaderTests(unittest.TestCase):
         start, command, mark, end = map(json.loads, self.reader.out.getvalue().splitlines())
         self.assertEqual(start["heads"][0]["hash"], 2**64 - 1)
         self.assertEqual(command, dict(self.decoded, previous=2**64 - 1))
-        self.assertEqual(start["format_version"], 3)
-        self.assertEqual(end["format_version"], 3)
+        self.assertEqual(start["format_version"], 4)
+        self.assertEqual(end["format_version"], 4)
         self.assertEqual(end["rejection_reads"], {})
         self.assertEqual(end["watermark_count"], 1)
         self.assertEqual(mark, dict(watermark=0, ordinal=1, epoch=1, index=11, hash=123, pending=0))

@@ -5892,10 +5892,7 @@ fn assert_direct_put_late_log_conflict_recovery_handoff(handoff: DirectPutLateCo
                 loser_payload.len() as u64
             );
             assert_eq!(action_calls.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                first_cluster.test_metadata_command_recovery_flight_count(),
-                0
-            );
+            assert_eq!(first_cluster.metadata_command_recovery_flight_count(), 0);
         }
         DirectPutLateConflictHandoff::Complete => {
             assert!(matches!(result, Ok(Err("object already exists"))));
@@ -6057,7 +6054,7 @@ fn direct_put_retries_irreversible_uncertainty_on_the_active_route() {
     assert_eq!(action_calls.load(Ordering::SeqCst), 1);
     assert_eq!(outcome.live_size, payload.len() as u64);
     assert!(pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_none());
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 0);
     assert_bucket_write_reservations_released(&map, &bucket);
 }
 
@@ -7351,7 +7348,7 @@ fn direct_put_observes_application_by_an_independent_frontend() {
     let outcome = result.unwrap().unwrap();
     assert_eq!(outcome.live_size, payload.len() as u64);
     assert_eq!(outcome.version_id, crate::VersionId::Null);
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 0);
 }
 
 #[test]
@@ -7489,7 +7486,7 @@ fn direct_put_irreversible_handoff_wakes_static_authorized_recovery() {
     );
     let recovery_deadline = Instant::now() + Duration::from_secs(2);
     while pending_metadata_command_for_test(&map, PgId::new(object_pg), &bucket).is_some()
-        || cluster.test_metadata_command_recovery_flight_count() != 0
+        || cluster.metadata_command_recovery_flight_count() != 0
     {
         assert!(
             Instant::now() < recovery_deadline,
@@ -7497,7 +7494,7 @@ fn direct_put_irreversible_handoff_wakes_static_authorized_recovery() {
         );
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(cluster.test_metadata_command_recovery_flight_count(), 0);
+    assert_eq!(cluster.metadata_command_recovery_flight_count(), 0);
     for node_id in node_ids {
         let pg = map
             .node(node_id)

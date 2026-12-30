@@ -268,7 +268,7 @@ fn cancellation_progress(
         );
     }
     equal(
-        runtime.test_metadata_command_recovery_flight_count(),
+        runtime.metadata_command_recovery_flight_count(),
         0,
         "recovery has no retained flight",
     )?;

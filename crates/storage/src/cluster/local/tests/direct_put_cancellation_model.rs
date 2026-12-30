@@ -236,7 +236,7 @@ fn replay(state: &State) -> Result<(), String> {
             fixture
                 .map
                 .runtime_state()
-                .test_metadata_command_recovery_flight_count(),
+                .metadata_command_recovery_flight_count(),
             usize::from(awaiting_recovery),
             "retained recovery flight lifetime",
         )?;
