@@ -1373,7 +1373,7 @@ three generators completed all 320 mixed arrivals. The audit recorded
 188 distinct commands, 376 copies, 56 PUTs, 15 DELETEs and no gaps.
 All three first probes found idle state after the two-second tail.
 
-**Open finding on grey1.** A separate single-generator plan used 96
+**Original finding on grey1.** A separate single-generator plan used 96
 seeded 8 KiB objects, concurrency 96 and 480 PUT-GET arrivals over 1.6
 seconds. It missed 383 arrivals. Of the 97 dispatched, 96 succeeded
 and one PUT returned `SlowDown`. Both copies of each of the 288 commands
@@ -1388,13 +1388,8 @@ scrape still showed one entry 70 seconds after client exit. Both peers
 were idle. The frontend trace showed `drain_awaiting_authorized_recovery`
 for a generation reservation at epoch 11, PG 1, index 63. Both actors
 applied that position and advanced to 78. The waiting request succeeded
-and was distinct from the rejected PUT. The gauge reports registry
+and was distinct from the rejected PUT. The original gauge reported registry
 size without the keys. It cannot identify which entry remained.
-
-Investigate retirement of local handoffs after another actor clears
-a slot. Capture the remaining registry position and state before
-attributing the timeout to that handoff. Keep this failure visible
-even when all publication counts and verification reads agree.
 
 On the second deployment, a throttled 8 MiB GET occupied grey1's sole
 HTTP permit. Each target request returned `SlowDown`. With a one-second
@@ -1414,9 +1409,72 @@ the subsequent GET verified the seeded object. All controls returned
 nonzero client exits as expected. Replaying the archives reproduced
 the outcomes, including both timeout controls and both seeded PUT waits.
 
-Keep the capacity gate closed. Investigate the persistent recovery entry
-and establish the cost of this instrumentation before using release
-measurements. These checks assume exclusive use and cannot rule out
+A deterministic two-frontend test reproduced a matching leak. A generation
+waiter observed a handoff, slept and retried allocation after a peer
+cleared the slot. The write succeeded with one local entry left behind.
+The waiter now retains the command and uses the existing bounded recovery
+wait to verify application across the acting set. The test observes the
+handoff after peer completion and an empty registry after the waiter resumes.
+
+**Follow-up on 2026-12-30.** With the waiter fix and sampled registry
+positions, a fresh deployment completed all 320 mixed arrivals but timed
+out on grey2 (one entry) and grey3 (two). The sampled tips were epoch 11,
+PG 3 index 25 and PG 11 index 18 respectively. Both were idle, awaiting
+authorized recovery with handoff requested. Peer traces showed applied
+`CommitDirectPutObject` commands at both positions. The audit agreed on
+187 commands and 374 copies. Pressure preflight rejected the busy cluster.
+
+A cleared slot disappears from recovery discovery. Without a request
+waiter, the frontend still needs a way to observe peer completion. The
+runtime recovery dispatcher now gives one spare worker a read-only
+observation after scheduling authorized work. It queues tip keys once
+per pass, spaces passes at least a second apart and uses the existing
+waiter proof with a one-second inspection deadline. The original grey1
+entry remains unidentified.
+
+With both fixes on a fresh grey1–3 deployment, three mixed runs and
+three single-generator pressure runs reached idle on all hosts on the
+first probe after the two-second tail. Offline replay confirmed zero
+publication gaps in all six runs. The mixed runs used the original
+10-second recovery budget and pressure used 12 seconds. Pressure trials
+used the same 96 seeded objects and a reset between trials.
+
+| Trial | Successful actions | SlowDown | Missed | Distinct commands |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed 1 | 320 | 0 | 0 | 186 |
+| Pressure 1 | 100 | 2 | 378 | 303 |
+| Pressure 2 | 100 | 0 | 380 | 300 |
+| Pressure 3 | 103 | 0 | 377 | 309 |
+| Mixed 2 | 320 | 0 | 0 | 187 |
+| Mixed 3 | 320 | 0 | 0 | 187 |
+
+Pressure 1 rejected one PUT and one GET. The rejected PUT had no
+publication and its verification read passed. All pressure runs failed
+the foreground schedule. The deterministic tests cover retirement with
+and without a live waiter. The repeat runs establish observed recovery
+under load, without proving which timing occurred on any particular run.
+
+Subsequent review identified two more retirement cases. If a peer completes
+before the observer advances its epoch, the observer reconstructs the
+command's active route from PG history for read-only inspection. It cannot
+drive recovery through that observation. Once the original slot has cleared
+or changed, retirement requires matching application hashes or exact durable
+abandonment evidence on every original actor. Missing history, inconclusive
+evidence and inspection errors leave the handoff intact for retry. The
+regressions cover epoch advance, partial abandonment, a retained slot and
+both empty and replaced slots. An applied cleanup for an abandoned PUT
+still resolves the original PUT as abandoned.
+
+Historical observation also covers replacement by a newer epoch, even
+when the PG and log index are reused. The observer compares the original
+command against the slot without requiring matching slot and route epochs.
+Only the match bit crosses the wire. A nonmatch triggers the same terminal
+checks on the original acting set. The replacement remains untouched.
+Ordinary slot reads retain their epoch checks. This requires
+[storage RPC v44](../guides/storage-format-ledger.md#historical-handoff-inspection).
+
+Keep the capacity gate closed. Establish the cost of this instrumentation
+before using release measurements. These checks assume exclusive use and cannot rule out
 future work or certify background reclaim drain. Controlled evidence
 tests distinguish a rejected attempt followed by a successful retry
 from publication by the rejected attempt. The generator still sends

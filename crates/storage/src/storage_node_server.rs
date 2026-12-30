@@ -2493,6 +2493,15 @@ impl StorageNodeConnectionHandler {
                     }),
                 }
             }
+            StorageRpcMessageKind::MetadataCommandPendingMatch => {
+                match decode_metadata_command_request(&frame.payload, &command_decode_authority) {
+                    Ok(request) => self.metadata_command_pending_match_response(session, request),
+                    Err(error) => encode_storage_rpc_error_response(&StorageRpcErrorResponse {
+                        code: StorageRpcErrorCode::PayloadDecode,
+                        message: error.to_string(),
+                    }),
+                }
+            }
             StorageRpcMessageKind::MetadataCommandAbandoned => {
                 match decode_metadata_command_request(&frame.payload, &command_decode_authority) {
                     Ok(request) => self.metadata_command_abandoned_response(session, request),
@@ -8001,6 +8010,35 @@ impl StorageNodeConnectionHandler {
                 log_index: u64::MAX,
             })?;
         Ok(MetadataCommandId::new(cluster_epoch, pg_id, next_log_index))
+    }
+
+    fn metadata_command_pending_match_response(
+        &self,
+        session: &StorageNodeSession,
+        request: StorageRpcMetadataCommandRequest,
+    ) -> Result<Vec<u8>, crate::storage_rpc::StorageRpcPayloadError> {
+        if let Err(error) = self.validate_pg_route_for_metadata_command_recovery(
+            request.node_id,
+            request.cluster_epoch,
+            request.pg_id,
+        ) {
+            return encode_storage_rpc_error_response(&error);
+        }
+        let _pg_guard = metadata_command_pg_guard_or_return!(self, session, request.pg_id);
+        // The historical reader must never receive the replacement envelope.
+        match self.node.get_pg(request.pg_id.get()).and_then(|pg| {
+            pg.pending_metadata_command_envelope_any_epoch(self.config.node_id.as_u32())
+        }) {
+            Ok(pending) => {
+                let value = pending.as_ref() == Some(&request.command);
+                let payload =
+                    encode_metadata_command_bool_response(&StorageRpcMetadataCommandBoolResponse {
+                        value,
+                    });
+                Ok(encode_storage_rpc_success_response(&payload))
+            }
+            Err(error) => encode_storage_rpc_error_response(&store_error_response(error)),
+        }
     }
 
     fn metadata_command_pending_envelope_response(

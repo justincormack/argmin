@@ -1470,18 +1470,37 @@ fn local_debug_metrics_body(state: &Arc<ServerState>) -> String {
     let snapshot = observability::metrics_snapshot();
     let mut frontend_storage_cluster_epoch = 0;
     let mut recovery_flights_max = 0;
+    let mut recovery_sample = None;
     for frontend in state.pool.iter() {
         let cluster = frontend.coordinator.storage_node_for_request();
         frontend_storage_cluster_epoch =
             frontend_storage_cluster_epoch.max(cluster.cluster_epoch().get());
         // Pool entries can share a runtime. Summing would count the same
         // flight more than once. Zero requires every runtime to be idle.
-        recovery_flights_max =
-            recovery_flights_max.max(cluster.metadata_command_recovery_flight_count());
+        let (count, sample) = cluster.metadata_command_recovery_snapshot();
+        if count > recovery_flights_max {
+            recovery_flights_max = count;
+            recovery_sample = sample;
+        }
     }
     let mut body = format!(
         "frontend_storage_cluster_epoch {frontend_storage_cluster_epoch}\nmetadata_command_recovery_flights_max {recovery_flights_max}\n"
     );
+    if let Some(sample) = recovery_sample {
+        for (name, value) in [
+            ("cluster_epoch", sample.cluster_epoch),
+            ("pg_id", u64::from(sample.pg_id)),
+            ("log_index", sample.log_index),
+            ("in_progress", u64::from(sample.in_progress)),
+            (
+                "awaiting_authorized_recovery",
+                u64::from(sample.awaiting_authorized_recovery),
+            ),
+            ("handoff_requested", u64::from(sample.handoff_requested)),
+        ] {
+            let _ = writeln!(body, "metadata_command_recovery_sample_{name} {value}");
+        }
+    }
     if let Some(status_handle) = &state.config.frontend_runtime_map_refresh_status {
         write_frontend_runtime_map_refresh_status(&mut body, &status_handle.status());
     }

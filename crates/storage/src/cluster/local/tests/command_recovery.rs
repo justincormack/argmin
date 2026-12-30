@@ -1292,6 +1292,297 @@ impl HistoricalRouteRecoveryFixture {
 }
 
 #[test]
+fn recovery_worker_rechecks_peer_completion_without_a_request_waiter() {
+    use crate::cluster::{
+        PendingMetadataCommandRecoveryWork, PENDING_METADATA_COMMAND_RECOVERY_RETRY_INTERVAL,
+    };
+    let tmp = test_util::tempdir();
+    let mut fixture = HistoricalRouteRecoveryFixture::open(tmp.path(), "peer-completion");
+    let pg_id = fixture.pg_id;
+    let bucket = BucketName::new("peer-completion").unwrap();
+    let command = create_bucket_metadata_command_at_epoch(
+        fixture.active_epoch,
+        pg_id,
+        fixture
+            .active_map
+            .test_next_metadata_command_log_index(pg_id)
+            .get(),
+        bucket.clone(),
+    );
+    let mut map = fixture
+        .active_map
+        .test_clone_with_route_map_validity(RouteMapValidity::Forever);
+    map.runtime_state = Arc::new(LocalClusterRuntimeState::new());
+    let runtime = map.runtime_state();
+    let observer = crate::StorageCluster::from_static_local_map(Arc::new(map)).unwrap();
+    let now = Instant::now();
+    assert!(matches!(
+        runtime.join_metadata_command_recovery_as_unrelated_drainer_until(pg_id, &command, now),
+        MetadataCommandRecoveryAdmission::AwaitingAuthorizedRecovery { .. }
+    ));
+    let mut dispatch = PendingMetadataCommandRecoveryDispatch::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut probe = |at, fixture: &HistoricalRouteRecoveryFixture| {
+        dispatch.submit_handoff_observation(&observer, at, &tx);
+        let work = rx.try_recv().unwrap();
+        let PendingMetadataCommandRecoveryWork::ObserveHandoff(key) = work else {
+            panic!("expected observation");
+        };
+        dispatch.submit_handoff_observation(&observer, at, &tx);
+        assert!(rx.try_recv().is_err());
+        observer
+            .observe_pending_handoff(key, &fixture.authority, fixture.now_ms + 2, None)
+            .unwrap();
+        assert!(!dispatch.complete(work, at, true));
+        dispatch.submit_handoff_observation(&observer, at, &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(!dispatch.has_active_work());
+    };
+
+    // An empty slot alone is insufficient. A pending command is also left untouched.
+    probe(now, &fixture);
+    assert_eq!(observer.metadata_command_recovery_flight_count(), 1);
+    force_insert_pending_metadata_command_for_node_for_test(
+        &fixture.active_map,
+        NodeId::new(0),
+        pg_id,
+        &bucket,
+        &command,
+    );
+    probe(
+        now + PENDING_METADATA_COMMAND_RECOVERY_RETRY_INTERVAL,
+        &fixture,
+    );
+    assert_eq!(observer.metadata_command_recovery_flight_count(), 1);
+    let pending = fixture.authorize_current_pending_recovery(&command);
+    assert_eq!(fixture.recover(pending), 1);
+    assert_eq!(observer.metadata_command_recovery_flight_count(), 1);
+    probe(
+        now + 2 * PENDING_METADATA_COMMAND_RECOVERY_RETRY_INTERVAL,
+        &fixture,
+    );
+    assert_eq!(observer.metadata_command_recovery_snapshot(), (0, None));
+}
+
+#[test]
+fn recovery_worker_observes_peer_completion_after_epoch_advance() {
+    assert_historical_peer_completion(false);
+}
+
+#[test]
+fn recovery_worker_observes_peer_completion_with_newer_epoch_replacement() {
+    assert_historical_peer_completion(true);
+}
+
+fn assert_historical_peer_completion(replace_slot: bool) {
+    let tmp = test_util::tempdir();
+    let mut fixture = HistoricalRouteRecoveryFixture::open(tmp.path(), "peer-epoch");
+    let pg_id = fixture.pg_id;
+    let bucket = BucketName::new("peer-epoch").unwrap();
+    let command = create_bucket_metadata_command_at_epoch(
+        fixture.active_epoch,
+        pg_id,
+        fixture
+            .active_map
+            .test_next_metadata_command_log_index(pg_id)
+            .get(),
+        bucket.clone(),
+    );
+    let snapshot = fixture
+        .authority
+        .runtime_map_snapshot(fixture.now_ms)
+        .unwrap();
+    let mut map =
+        LocalClusterMap::open_runtime_map_with_existing_local_nodes(&fixture.active_map, &snapshot)
+            .unwrap();
+    map.runtime_state = Arc::new(LocalClusterRuntimeState::new());
+    let runtime = map.runtime_state();
+    let observer = StorageClusterRouteHandle::from_authorized_cluster(
+        crate::StorageCluster::from_runtime_local_map(Arc::new(map), &snapshot).unwrap(),
+    );
+    force_insert_pending_metadata_command_for_node_for_test(
+        &fixture.active_map,
+        NodeId::new(0),
+        pg_id,
+        &bucket,
+        &command,
+    );
+    runtime.join_metadata_command_recovery_as_unrelated_drainer_until(
+        pg_id,
+        &command,
+        Instant::now(),
+    );
+    let key = runtime.pending_handoff_keys()[0];
+    let pending = fixture.authorize_current_pending_recovery(&command);
+    assert_eq!(fixture.recover(pending), 1);
+    assert_fixture_pending_command(&fixture, None);
+    fixture
+        .authority
+        .set_pg_state(pg_id, PgState::Peering)
+        .unwrap();
+    let current = observer
+        .refresh_from_control_plane_runtime_map(&fixture.authority, fixture.now_ms + 2)
+        .unwrap();
+    assert!(current.cluster_epoch() > fixture.active_epoch);
+    assert_eq!(current.metadata_command_recovery_flight_count(), 1);
+    let replacement = replace_slot.then(|| {
+        // A new epoch may reuse the original log index on the same PG.
+        let next = create_bucket_metadata_command_at_epoch(
+            current.cluster_epoch(),
+            pg_id,
+            command.id().log_index().get(),
+            bucket.clone(),
+        );
+        force_insert_pending_metadata_command_for_node_for_test(
+            &fixture.active_map,
+            NodeId::new(0),
+            pg_id,
+            &bucket,
+            &next,
+        );
+        next
+    });
+    let observe =
+        || current.observe_pending_handoff(key, &fixture.authority, fixture.now_ms + 2, None);
+    if replace_slot {
+        // A replacement proves slot turnover only. The last original actor
+        // must also supply valid evidence before the handoff can retire.
+        let actors = fixture
+            .active_map
+            .metadata_pg_acting_nodes(fixture.active_epoch, pg_id)
+            .unwrap();
+        let replica = actors
+            .iter()
+            .rev()
+            .find(|actor| actor.node_id() != NodeId::new(0))
+            .unwrap();
+        let set_checksum = |checksum| {
+            replica
+                .storage_node()
+                .get_pg(pg_id.get())
+                .unwrap()
+                .test_set_metadata_command_log_checksum(command.id().log_index().get(), checksum)
+                .unwrap();
+        };
+        set_checksum(command.checksum_crc64() ^ 1);
+        assert!(matches!(
+            observe(),
+            Err(PendingMetadataCommandRefreshRecoveryError::Recover(
+                ObjectPgActionError::Store(StoreError::MetadataCommandLogChecksumMismatch { .. })
+            ))
+        ));
+        assert_eq!(runtime.metadata_command_recovery_flight_count(), 1);
+        set_checksum(command.checksum_crc64());
+    }
+    observe().unwrap();
+    assert_eq!(runtime.metadata_command_recovery_flight_count(), 0);
+    let pg = fixture
+        .active_map
+        .node(NodeId::new(0))
+        .unwrap()
+        .storage_node()
+        .get_pg(pg_id.get())
+        .unwrap();
+    assert_eq!(
+        pg.pending_metadata_command_envelope_any_epoch(0).unwrap(),
+        replacement
+    );
+}
+
+#[test]
+fn handoff_retirement_requires_durable_abandonment_on_every_actor() {
+    assert_abandoned_handoff_retirement(false);
+}
+
+#[test]
+fn handoff_retirement_preserves_a_replacement_after_abandonment() {
+    assert_abandoned_handoff_retirement(true);
+}
+
+fn assert_abandoned_handoff_retirement(replace_slot: bool) {
+    let tmp = test_util::tempdir();
+    let fixture = HistoricalRouteRecoveryFixture::open(tmp.path(), "peer-abandonment");
+    let pg_id = fixture.pg_id;
+    let bucket = BucketName::new("peer-abandonment").unwrap();
+    let command = create_bucket_metadata_command_at_epoch(
+        fixture.active_epoch,
+        pg_id,
+        fixture
+            .active_map
+            .test_next_metadata_command_log_index(pg_id)
+            .get(),
+        bucket.clone(),
+    );
+    let runtime = fixture.active_map.runtime_state();
+    runtime.join_metadata_command_recovery_as_unrelated_drainer_until(
+        pg_id,
+        &command,
+        Instant::now(),
+    );
+    let key = runtime.pending_handoff_keys()[0];
+    let flight = Arc::clone(&runtime.metadata_command_recovery_flights.lock().unwrap()[&key]);
+    let observe = || {
+        fixture
+            .cluster
+            .observe_pending_handoff(key, &fixture.authority, fixture.now_ms + 2, None)
+            .unwrap();
+    };
+    let actors = fixture
+        .active_map
+        .metadata_pg_acting_nodes(fixture.active_epoch, pg_id)
+        .unwrap();
+    assert!(actors.len() > 1);
+    for actor in actors {
+        observe();
+        assert_eq!(runtime.metadata_command_recovery_flight_count(), 1);
+        actor
+            .storage_node()
+            .get_pg(pg_id.get())
+            .unwrap()
+            .record_metadata_command_abandoned(actor.node_id().as_u32(), &command)
+            .unwrap();
+    }
+    // Even conclusive log evidence cannot excuse pending slot cleanup.
+    let primary = NodeId::new(0);
+    force_insert_pending_metadata_command_for_node_for_test(
+        &fixture.active_map,
+        primary,
+        pg_id,
+        &bucket,
+        &command,
+    );
+    observe();
+    assert_eq!(runtime.metadata_command_recovery_flight_count(), 1);
+    assert_fixture_pending_command(&fixture, Some(&command));
+    clear_pending_metadata_command_for_node_for_test(&fixture.active_map, primary, pg_id);
+    let replacement = replace_slot.then(|| {
+        let next = create_bucket_metadata_command_at_epoch(
+            fixture.active_epoch,
+            pg_id,
+            command.id().log_index().get() + 1,
+            bucket.clone(),
+        );
+        force_insert_pending_metadata_command_for_node_for_test(
+            &fixture.active_map,
+            primary,
+            pg_id,
+            &bucket,
+            &next,
+        );
+        next
+    });
+    observe();
+    assert_fixture_pending_command(&fixture, replacement.as_ref());
+    assert_eq!(runtime.metadata_command_recovery_flight_count(), 0);
+    assert_eq!(
+        flight.state.lock().unwrap().resolution,
+        Some(MetadataCommandRecoveryResolution::Outcome(
+            PendingMetadataCommandOutcome::Abandoned
+        ))
+    );
+}
+
+#[test]
 fn refresh_recovery_converges_current_active_pending_command_without_epoch_bump() {
     let tmp = test_util::tempdir();
     let mut fixture =
@@ -2150,11 +2441,11 @@ fn recovery_observation_cannot_retire_an_active_owner_or_a_new_flight() {
     else {
         panic!("expected authorized takeover");
     };
-    during_takeover();
+    during_takeover(HandoffTipProof::Abandoned);
     assert_eq!(runtime.metadata_command_recovery_flight_count(), 1);
     drop(owner);
     hand_off();
-    after_replacement();
+    after_replacement(HandoffTipProof::Applied);
     assert!(runtime.test_metadata_command_recovery_awaiting_authorized(pg_id, &command));
 }
 
@@ -2578,6 +2869,15 @@ fn reissued_object_command_transfers_owner_and_stale_waiter_lineage() {
 
 #[test]
 fn unrelated_object_operation_converges_after_authorized_recovery_handoff() {
+    assert_generation_waiter_retires_handoff(false);
+}
+
+#[test]
+fn generation_waiter_retires_handoff_after_another_frontend_clears_the_slot() {
+    assert_generation_waiter_retires_handoff(true);
+}
+
+fn assert_generation_waiter_retires_handoff(remote: bool) {
     struct GateRelease(Option<std::sync::mpsc::SyncSender<()>>);
 
     impl GateRelease {
@@ -2627,11 +2927,23 @@ fn unrelated_object_operation_converges_after_authorized_recovery_handoff() {
             pg_id,
             map.test_next_metadata_command_log_index(pg_id),
         ),
-        MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
-            bucket.clone(),
-            key,
-            crate::VersionId::from_u64(1),
-        )),
+        if remote {
+            MetadataCommandPayload::ReserveObjectGeneration(
+                crate::metadata_command::ReserveObjectGenerationCommand::new(
+                    bucket.clone(),
+                    key,
+                    crate::tests::stream_session_id("other-generation"),
+                    crate::GenerationId::MIN,
+                    123,
+                ),
+            )
+        } else {
+            MetadataCommandPayload::ReserveObjectVersion(ReserveObjectVersionCommand::new(
+                bucket.clone(),
+                key,
+                crate::VersionId::from_u64(1),
+            ))
+        },
     );
     insert_pending_metadata_command_for_test(&map, pg_id, &bucket, &command);
 
@@ -2722,15 +3034,31 @@ fn unrelated_object_operation_converges_after_authorized_recovery_handoff() {
             .unwrap();
         assert!(cluster.test_metadata_command_recovery_awaiting_authorized(pg_id, &command));
         drop(cleanup_hook);
+        let peer = remote.then(|| {
+            let mut peer_map = map.test_clone_with_route_map_validity(RouteMapValidity::Forever);
+            peer_map.runtime_state = Arc::new(LocalClusterRuntimeState::new());
+            crate::StorageCluster::from_static_local_map(Arc::new(peer_map)).unwrap()
+        });
+        let recovery = peer.as_ref().unwrap_or(&cluster);
         assert_eq!(
-            cluster
+            recovery
                 .drain_pending_metadata_command_with_authorized_recovery_route(
-                    pg_id, &command, &cluster,
+                    pg_id, &command, recovery,
                 )
                 .unwrap(),
             PendingMetadataCommandOutcome::Applied
         );
 
+        let (count, sample) = cluster.metadata_command_recovery_snapshot();
+        assert_eq!(count, usize::from(remote));
+        if remote {
+            let sample = sample.unwrap();
+            assert_eq!(sample.cluster_epoch, command.id().cluster_epoch().get());
+            assert_eq!(sample.pg_id, pg_id.get());
+            assert_eq!(sample.log_index, command.id().log_index().get());
+            assert!(sample.awaiting_authorized_recovery);
+            assert!(!sample.in_progress);
+        }
         transfer_release.release();
         let waiter_result = waiter_rx
             .recv_timeout(Duration::from_secs(5))
@@ -2749,6 +3077,7 @@ fn unrelated_object_operation_converges_after_authorized_recovery_handoff() {
         crate::GenerationId::new(1).unwrap()
     );
     assert!(pending_metadata_command_for_test(&map, pg_id, &bucket).is_none());
+    assert_eq!(cluster.metadata_command_recovery_snapshot(), (0, None));
     drop(transfer_hook);
 }
 

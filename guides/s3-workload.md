@@ -433,6 +433,13 @@ at preflight and again after the minimum tail.
   The debug gauge `metadata_command_recovery_flights_max` reports the
   maximum registry size because frontends can share a registry.
 
+When that maximum is positive, the probe also saves optional
+`metadata_command_recovery_sample_*` gauges in `runtime`. They describe
+one arbitrary entry from a registry with that maximum. Match its current
+command's `cluster_epoch`, `pg_id` and `log_index` against the trace. Check
+`in_progress`, `awaiting_authorized_recovery` and `handoff_requested` for
+its state. Samples may change between probes and never affect the idle test.
+
 After the tail, `--recovery-timeout SECONDS` allows 1 to 86400 additional
 seconds for these conditions to hold. The default is 30. Both collection
 and replay measure that budget from the recorded last client exit plus

@@ -105,7 +105,7 @@ pub use cluster::{
     DirectPutWriteScope, LeasedObjectReadSnapshot, LeasedObjectReadSnapshotOutcome,
     LocalClusterMap, LocalNodeStoreConfig, LocalPgRoute, LocalUnixMetadataCommandNodeClientConfig,
     LocalUnixShardNodeClientConfig, LocalUnixStorageNodeClientAdmissionSettings,
-    LocalUnixStorageNodeClientConfig, ObjectPayloadFullSegmentRead,
+    LocalUnixStorageNodeClientConfig, MetadataCommandRecoverySample, ObjectPayloadFullSegmentRead,
     ObjectPayloadFullSegmentReadOutcome, ObjectPayloadFullSegmentReadWindow, ObjectPayloadLease,
     ObjectPayloadRangeReadOutcome, PreparedStandaloneEmbeddedTopology, ProcessLocalRegistryKey,
     ReleasedObjectPayloadLease, RetainedObjectPayloadRead, RetainedStreamUploadCleanup,

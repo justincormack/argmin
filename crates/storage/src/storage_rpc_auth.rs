@@ -1560,6 +1560,7 @@ fn authorized_roles(kind: StorageRpcMessageKind) -> StorageRpcAuthorizedRoles {
         | StorageRpcMessageKind::ObjectGenerationReservation
         | StorageRpcMessageKind::ObjectGenerationReserveCommandBuild
         | StorageRpcMessageKind::ObjectStreamAppendCommandBuild
+        | StorageRpcMessageKind::MetadataCommandPendingMatch
         | StorageRpcMessageKind::BucketSnapshotLoad
         | StorageRpcMessageKind::DirectPutCommitSnapshotLoad
         | StorageRpcMessageKind::DirectPutCommitCommandBuild
@@ -2333,9 +2334,14 @@ mod tests {
             decode_binding(&historical_v42_request),
             Err(StorageRpcAuthBindingError::Malformed)
         );
+        let historical_v43_request = crate::tests::frozen_hex_fixture("4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d652b000807060504030201030003000000ede3e17698c6b27e616263");
+        assert_eq!(
+            decode_binding(&historical_v43_request),
+            Err(StorageRpcAuthBindingError::Malformed)
+        );
         assert_eq!(
             hex_bytes(&request),
-            "4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d652b000807060504030201030003000000ede3e17698c6b27e616263"
+            "4152475352504342000201020304050607080000004030313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566112233440000000037180000006172676d696e2d73746f726167652d7270632d6672616d652c0008070605040302010300030000004c1c712b9c9a6cd3616263"
         );
 
         let transcript = storage_rpc_request_transcript(b"fixed authenticated request envelope");
@@ -2458,9 +2464,14 @@ mod tests {
             decode_binding(&historical_v42_response),
             Err(StorageRpcAuthBindingError::Malformed)
         );
+        let historical_v43_response = crate::tests::frozen_hex_fixture("41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d652b000807060504030201030003000000ede3e17698c6b27e616263");
+        assert_eq!(
+            decode_binding(&historical_v43_response),
+            Err(StorageRpcAuthBindingError::Malformed)
+        );
         assert_eq!(
             hex_bytes(&response),
-            "41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d652b000807060504030201030003000000ede3e17698c6b27e616263"
+            "41524753525043420002010203040506070800000040303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465661122334401673e6f836a950c4b2f304c2e1dd16de07e4ff6972e497106e064deeb34e434f100000037180000006172676d696e2d73746f726167652d7270632d6672616d652c0008070605040302010300030000004c1c712b9c9a6cd3616263"
         );
 
         let decoded_request = decode_binding(&request).unwrap();
@@ -2874,7 +2885,12 @@ mod tests {
         };
         let kinds = recognized_storage_rpc_message_kinds();
 
-        assert_eq!(kinds.len(), 175, "every wire kind must be classified");
+        assert_eq!(kinds.len(), 176, "every wire kind must be classified");
+        let pending_match = StorageRpcMessageKind::MetadataCommandPendingMatch;
+        assert!(principal_allows_operation(&frontend, pending_match));
+        for principal in [&storage, &maintenance, &admin] {
+            assert!(!principal_allows_operation(principal, pending_match));
+        }
         for principal in [&frontend, &storage, &maintenance] {
             for kind in [
                 StorageRpcMessageKind::RetainedReadHandlesAcquire,

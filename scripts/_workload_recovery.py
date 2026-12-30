@@ -5,7 +5,7 @@
 import sqlite3
 import time
 
-from _workload import HTTP_METHODS
+from _workload import HTTP_METHODS, RECOVERY_SAMPLE
 
 GAUGES = ("metadata_command_recovery_flights_max", "inflight_requests",
           *(f"http_{method}_{g}" for method in HTTP_METHODS for g in ("active", "waiting")))
@@ -40,6 +40,7 @@ def snapshot(probe, scrape):
                 raise ValueError("metadata database replaced")
         result = dict(before_ns=before, after_ns=time.monotonic_ns(), pgs=pgs,
                       runtime={key: metrics.get(key) for key in GAUGES})
+        result["runtime"].update({key: metrics[key] for key in RECOVERY_SAMPLE if key in metrics})
         if not complete(result, len(probe.connections)):
             raise ValueError("incomplete recovery probe")
         return result

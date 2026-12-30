@@ -6807,6 +6807,18 @@ impl MetadataCommandInspectionNodeClient for LocalStorageNodeClient {
         Ok(inspection)
     }
 
+    fn pending_metadata_command_matches_until(
+        &self,
+        pg_id: PgId,
+        command: &MetadataCommandEnvelope,
+        deadline: Instant,
+    ) -> Result<bool, StoreError> {
+        let pg = self.storage_node.get_pg_until(pg_id.get(), deadline)?;
+        let pending = pg.pending_metadata_command_envelope_any_epoch(self.node_id.as_u32())?;
+        require_metadata_command_operation_deadline(deadline)?;
+        Ok(pending.as_ref() == Some(command))
+    }
+
     fn pending_metadata_command_envelope_until(
         &self,
         pg_id: PgId,

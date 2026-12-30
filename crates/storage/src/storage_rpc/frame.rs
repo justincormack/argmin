@@ -348,6 +348,7 @@ fn message_kind_request_max_payload_len(
         | StorageRpcMessageKind::MetadataCommandAbandonAcceptance
         | StorageRpcMessageKind::MetadataCommandAppliedLogHashes
         | StorageRpcMessageKind::MetadataCommandPublicationStart
+        | StorageRpcMessageKind::MetadataCommandPendingMatch
         | StorageRpcMessageKind::MetadataCommandAbandoned
         | StorageRpcMessageKind::MetadataCommandRecordAbandoned
         | StorageRpcMessageKind::MetadataCommandApplyAndRecord

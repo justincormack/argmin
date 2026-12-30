@@ -1,6 +1,17 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
+/// Position and state of one recovery lineage tip, without request data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MetadataCommandRecoverySample {
+    pub cluster_epoch: u64,
+    pub pg_id: u32,
+    pub log_index: u64,
+    pub in_progress: bool,
+    pub awaiting_authorized_recovery: bool,
+    pub handoff_requested: bool,
+}
+
 impl StorageCluster {
     fn metadata_command_publication_order_key(
         node_id: NodeId,
@@ -557,15 +568,13 @@ impl StorageCluster {
         )
     }
 
-    fn metadata_command_is_applied_on_all_acting_nodes_with_route_mode_and_deadline(
+    fn metadata_command_inspection_nodes(
         &self,
         pg_id: PgId,
         command: &MetadataCommandEnvelope,
         route_mode: MetadataCommandRouteMode,
-        deadline: Option<Instant>,
-    ) -> Result<bool, BucketSnapshotLoadError> {
-        let mut expected_hashes = None;
-        let nodes = match route_mode {
+    ) -> Result<Vec<&local::LocalNodeStore>, StoreError> {
+        match route_mode {
             MetadataCommandRouteMode::Normal => self
                 .local_map
                 .metadata_pg_acting_nodes(command.id().cluster_epoch(), pg_id),
@@ -575,7 +584,38 @@ impl StorageCluster {
                     command.id().cluster_epoch(),
                     pg_id,
                 ),
-        }?;
+        }
+    }
+
+    fn metadata_command_abandoned_on_all_acting_nodes_until(
+        &self,
+        pg_id: PgId,
+        command: &MetadataCommandEnvelope,
+        route_mode: MetadataCommandRouteMode,
+        deadline: Instant,
+    ) -> Result<bool, StoreError> {
+        let nodes = self.metadata_command_inspection_nodes(pg_id, command, route_mode)?;
+        // A single abandonment can guide recovery, but retirement needs
+        // a matching durable log entry or terminal receipt from every actor.
+        for node in &nodes {
+            if !node.metadata_command_inspection_client()
+                .metadata_command_abandoned_until(pg_id, command, deadline)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(!nodes.is_empty())
+    }
+
+    fn metadata_command_is_applied_on_all_acting_nodes_with_route_mode_and_deadline(
+        &self,
+        pg_id: PgId,
+        command: &MetadataCommandEnvelope,
+        route_mode: MetadataCommandRouteMode,
+        deadline: Option<Instant>,
+    ) -> Result<bool, BucketSnapshotLoadError> {
+        let mut expected_hashes = None;
+        let nodes = self.metadata_command_inspection_nodes(pg_id, command, route_mode)?;
         for node in nodes {
             let client = node.metadata_command_inspection_client();
             #[cfg(test)]
@@ -5770,6 +5810,11 @@ impl StorageCluster {
         self.local_map
             .runtime_state()
             .test_metadata_command_pg_lock_ptr(pg_id)
+    }
+
+    /// Registry size and one arbitrary entry from the same snapshot.
+    pub fn metadata_command_recovery_snapshot(&self) -> (usize, Option<MetadataCommandRecoverySample>) {
+        self.local_map.runtime_state().metadata_command_recovery_snapshot()
     }
 
     /// Outstanding metadata command recovery flights in this process-local runtime.

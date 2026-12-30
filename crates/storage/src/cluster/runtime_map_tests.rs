@@ -106,7 +106,7 @@ mod runtime_map_refresh_invalidation_tests {
                     }
                     _ => Ok(1),
                 },
-                PendingMetadataCommandRecoveryWork::Fallback(_) => unreachable!(),
+                PendingMetadataCommandRecoveryWork::Fallback(_) | PendingMetadataCommandRecoveryWork::ObserveHandoff(_) => unreachable!(),
             },
             || {},
             |sender, completions| {
@@ -201,7 +201,7 @@ mod runtime_map_refresh_invalidation_tests {
             .try_iter()
             .map(|work| match work {
                 PendingMetadataCommandRecoveryWork::Target(task) => task.pg_id().get(),
-                PendingMetadataCommandRecoveryWork::Fallback(_) => unreachable!(),
+                PendingMetadataCommandRecoveryWork::Fallback(_) | PendingMetadataCommandRecoveryWork::ObserveHandoff(_) => unreachable!(),
             })
             .collect::<Vec<_>>();
         assert_eq!(second, vec![4, 5, 6, 7]);

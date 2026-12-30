@@ -1703,6 +1703,15 @@ pub(crate) trait MetadataCommandInspectionNodeClient: Send + Sync {
         deadline: Instant,
     ) -> Result<PendingMetadataCommandInspection, StoreError>;
 
+    /// Read-only historical handoff check. A different epoch is a nonmatch.
+    /// A nonmatch alone does not establish the command's terminal outcome.
+    fn pending_metadata_command_matches_until(
+        &self,
+        pg_id: PgId,
+        command: &MetadataCommandEnvelope,
+        deadline: Instant,
+    ) -> Result<bool, StoreError>;
+
     fn pending_metadata_command_envelope_until(
         &self,
         pg_id: PgId,

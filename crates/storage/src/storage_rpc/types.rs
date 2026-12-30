@@ -28,6 +28,7 @@ pub(crate) enum StorageRpcMessageKind {
     MetadataCommandMaxLogIndex = 20,
     MetadataCommandNextId = 21,
     MetadataCommandPendingEnvelope = 22,
+    MetadataCommandPendingMatch = 179,
     MetadataCommandValidateReplayState = 23,
     MetadataCommandValidateReplayStatePreservingPending = 24,
     MetadataCommandReplicaStateCanInitialize = 145,
@@ -366,6 +367,7 @@ impl StorageRpcMessageKind {
             Self::MetadataCommandMaxLogIndex => "metadata command max log index",
             Self::MetadataCommandNextId => "metadata command next id",
             Self::MetadataCommandPendingEnvelope => "metadata command pending envelope",
+            Self::MetadataCommandPendingMatch => "metadata command pending match",
             Self::MetadataCommandValidateReplayState => "metadata command validate replay state",
             Self::MetadataCommandValidateReplayStatePreservingPending => {
                 "metadata command validate replay state preserving pending"
@@ -742,6 +744,7 @@ impl StorageRpcMessageKind {
             176 => Ok(Self::ObjectGenerationReserveCommandBuild),
             177 => Ok(Self::ObjectStreamAppendCommandBuild),
             178 => Ok(Self::RetainedReadHandlesAcquire),
+            179 => Ok(Self::MetadataCommandPendingMatch),
             _ => Err(StorageRpcFrameError::UnknownMessageKind(value)),
         }
     }

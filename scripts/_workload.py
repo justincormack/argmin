@@ -20,7 +20,12 @@ ADMISSION_GAUGES = {
     *(f"http_{m}_{g}" for m in HTTP_METHODS for g in ("waiting", "active")),
     *(f"background_{c}_{g}" for c in WORK_CLASSES for g in ("active", "limit")),
 }
+RECOVERY_SAMPLE = tuple(f"metadata_command_recovery_sample_{name}" for name in (
+    "cluster_epoch", "pg_id", "log_index", "in_progress",
+    "awaiting_authorized_recovery", "handoff_requested",
+))
 GAUGES = ADMISSION_GAUGES | {
+    *RECOVERY_SAMPLE,
     "metadata_command_recovery_flights_max",
     "reclaim_worker_active", "reclaim_worker_completion_age_us",
     "reclaim_scan_in_pass", "reclaim_scan_next_pg",

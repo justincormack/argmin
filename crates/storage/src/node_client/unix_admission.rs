@@ -707,6 +707,7 @@ pub(crate) fn storage_rpc_admission_class(
         | StorageRpcMessageKind::MetadataCommandRetainedLogHashes
         | StorageRpcMessageKind::MetadataCommandRetainedLogEntries
         | StorageRpcMessageKind::MetadataCommandMatchingAppliedLog
+        | StorageRpcMessageKind::MetadataCommandPendingMatch
         | StorageRpcMessageKind::MetadataCommandAbandoned
         | StorageRpcMessageKind::MetadataCommandRecordAbandoned
         | StorageRpcMessageKind::MetadataCommandPendingSlotReplace

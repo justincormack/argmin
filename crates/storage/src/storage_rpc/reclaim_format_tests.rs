@@ -1,14 +1,14 @@
 // Copyright The Argmin Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact RPC v43 evidence for both durable reclaim payload layouts, with
-//! immutable v40, v41 and v42 predecessor rejection evidence.
+//! Exact RPC v44 evidence for both durable reclaim payload layouts, with
+//! immutable v40, v41, v42 and v43 predecessor rejection evidence.
 
 use super::*;
 use std::num::NonZeroU32;
 
-const FROZEN: &str = include_str!("testdata/reclaim_rpc_v43.hex");
-const OPTIONAL_FROZEN: &str = include_str!("testdata/reclaim_optional_rpc_v43_acl_v2.hex");
+const FROZEN: &str = include_str!("testdata/reclaim_rpc_v44.hex");
+const OPTIONAL_FROZEN: &str = include_str!("testdata/reclaim_optional_rpc_v44_acl_v2.hex");
 
 #[test]
 fn reclaim_rpc_v40_predecessor_frames_are_rejected() {
@@ -89,6 +89,34 @@ fn reclaim_rpc_v42_predecessor_frames_are_rejected() {
             assert_eq!(
                 decode_storage_rpc_frame(&bytes),
                 Err(StorageRpcFrameError::UnsupportedVersion(42))
+            );
+        }
+    }
+}
+
+#[test]
+fn reclaim_rpc_v43_predecessor_frames_are_rejected() {
+    for (fixture, expected_sha256) in [
+        (
+            include_str!("testdata/reclaim_rpc_v43.hex"),
+            "2ce402222fe5ee2c8246f75983f7a1716f6d3807ad4ac1c470686a7b4ae91b8c",
+        ),
+        (
+            include_str!("testdata/reclaim_optional_rpc_v43_acl_v2.hex"),
+            "800f66b29a28358979fab2c912983acb1a3634f01e968767fded1fce09c1b096",
+        ),
+    ] {
+        let sha256 = checksum::sha256::digest(fixture.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(sha256, expected_sha256);
+        for line in fixture.lines() {
+            let (_, hex) = line.split_once(':').unwrap();
+            let bytes = crate::tests::frozen_hex_fixture(hex);
+            assert_eq!(
+                decode_storage_rpc_frame(&bytes),
+                Err(StorageRpcFrameError::UnsupportedVersion(43))
             );
         }
     }
@@ -524,14 +552,14 @@ fn examples() -> Vec<(
 }
 
 #[test]
-fn reclaim_rpc_v43_writers_and_readers_match_frozen_bytes() {
+fn reclaim_rpc_v44_writers_and_readers_match_frozen_bytes() {
     let fixture_sha256 = checksum::sha256::digest(FROZEN.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     assert_eq!(
         fixture_sha256,
-        "2ce402222fe5ee2c8246f75983f7a1716f6d3807ad4ac1c470686a7b4ae91b8c"
+        "bbd0df249ad5092df464949086d1496cdb539742d1d1f91b9337aa54db24e547"
     );
     let cases = examples();
     let frozen = FROZEN.trim().lines().collect::<Vec<_>>();
@@ -575,7 +603,7 @@ fn reclaim_rpc_v43_writers_and_readers_match_frozen_bytes() {
 }
 
 #[test]
-fn reclaim_optional_rpc_v43_writers_and_readers_match_frozen_bytes() {
+fn reclaim_optional_rpc_v44_writers_and_readers_match_frozen_bytes() {
     let cases = optional_examples();
     let fixture_sha256 = checksum::sha256::digest(OPTIONAL_FROZEN.as_bytes())
         .iter()
@@ -583,7 +611,7 @@ fn reclaim_optional_rpc_v43_writers_and_readers_match_frozen_bytes() {
         .collect::<String>();
     assert_eq!(
         fixture_sha256,
-        "800f66b29a28358979fab2c912983acb1a3634f01e968767fded1fce09c1b096"
+        "f9515cdfbd3326acf8cdd7a4c2e79dd06f83ee67c35e1d53d91cdd3efbe98aad"
     );
     let frozen = OPTIONAL_FROZEN.trim().lines().collect::<Vec<_>>();
     assert_eq!(cases.len(), frozen.len());

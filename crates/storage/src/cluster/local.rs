@@ -1748,7 +1748,7 @@ impl MetadataCommandPgLock {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct MetadataCommandRecoveryKey {
+pub(super) struct MetadataCommandRecoveryKey {
     pg_id: PgId,
     log_index: u64,
     checksum_crc64: u64,
@@ -1782,6 +1782,11 @@ struct MetadataCommandRecoveryFlightState {
     resolution: Option<MetadataCommandRecoveryResolution>,
 }
 
+pub(super) enum HandoffTipProof {
+    Applied,
+    Abandoned,
+}
+
 enum RecoveryJoin<'a> {
     Exact,
     WaitForHandoff,
@@ -1790,6 +1795,12 @@ enum RecoveryJoin<'a> {
 }
 
 impl MetadataCommandRecoveryFlightState {
+    fn awaiting_tip_key(&self, key: MetadataCommandRecoveryKey) -> bool {
+        self.awaiting_authorized_recovery
+            && !self.in_progress
+            && key == MetadataCommandRecoveryKey::new(key.pg_id, &self.lineage_tip)
+    }
+
     fn awaiting_handoff_for(&self, command: &MetadataCommandEnvelope) -> bool {
         self.awaiting_authorized_recovery && !self.in_progress && self.lineage_tip == *command
     }
@@ -2477,6 +2488,37 @@ impl LocalClusterRuntimeState {
         )
     }
 
+    // Queue only tip keys. Aliases share the same flight, and queued work must
+    // neither retain a retired payload nor assume the flight is still idle.
+    pub(super) fn pending_handoff_keys(&self) -> Vec<MetadataCommandRecoveryKey> {
+        let flights = self
+            .metadata_command_recovery_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        flights
+            .iter()
+            .filter_map(|(key, flight)| {
+                let state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.awaiting_tip_key(*key).then_some(*key)
+            })
+            .collect()
+    }
+
+    pub(super) fn pending_handoff_tip(
+        &self,
+        key: MetadataCommandRecoveryKey,
+    ) -> Option<MetadataCommandEnvelope> {
+        let flights = self
+            .metadata_command_recovery_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let flight = flights.get(&key)?;
+        let state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .awaiting_tip_key(key)
+            .then(|| state.lineage_tip.clone())
+    }
+
     // Capture the particular local handoff before inspecting durable state. A
     // different frontend can clear the slot without ever notifying this runtime.
     // Do not hold either registry or flight locks across the inspection RPCs.
@@ -2484,7 +2526,7 @@ impl LocalClusterRuntimeState {
         &'a self,
         pg_id: PgId,
         command: &'a MetadataCommandEnvelope,
-    ) -> Option<impl FnOnce() + 'a> {
+    ) -> Option<impl FnOnce(HandoffTipProof) + 'a> {
         let key = MetadataCommandRecoveryKey::new(pg_id, command);
         let flight = {
             let flights = self
@@ -2498,7 +2540,7 @@ impl LocalClusterRuntimeState {
             }
             Arc::clone(flight)
         };
-        Some(move || {
+        Some(move |proof| {
             let mut flights = self
                 .metadata_command_recovery_flights
                 .lock()
@@ -2513,14 +2555,13 @@ impl LocalClusterRuntimeState {
             if !state.awaiting_handoff_for(command) {
                 return;
             }
-            // The observer proved application of the tip. Waiters on the
-            // shared flight need the root outcome, even when the tip was
-            // only a generation release for an abandoned PUT.
-            let root_outcome = match state.root_disposition {
-                MetadataCommandRecoveryRootDisposition::TipOutcome => {
+            // A cleanup derivative cannot turn an abandoned root into a success.
+            let root_outcome = match (&state.root_disposition, proof) {
+                (MetadataCommandRecoveryRootDisposition::TipOutcome, HandoffTipProof::Applied) => {
                     super::PendingMetadataCommandOutcome::Applied
                 }
-                MetadataCommandRecoveryRootDisposition::Abandoned { .. } => {
+                (MetadataCommandRecoveryRootDisposition::Abandoned { .. }, _)
+                | (_, HandoffTipProof::Abandoned) => {
                     super::PendingMetadataCommandOutcome::Abandoned
                 }
             };
@@ -2552,6 +2593,28 @@ impl LocalClusterRuntimeState {
     #[cfg(test)]
     pub(crate) fn test_metadata_command_pg_lock_ptr(&self, pg_id: PgId) -> usize {
         Arc::as_ptr(&self.metadata_command_pg_lock(pg_id)) as usize
+    }
+
+    pub(super) fn metadata_command_recovery_snapshot(
+        &self,
+    ) -> (usize, Option<super::MetadataCommandRecoverySample>) {
+        let flights = self
+            .metadata_command_recovery_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sample = flights.values().next().map(|flight| {
+            let state = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = state.lineage_tip.id();
+            super::MetadataCommandRecoverySample {
+                cluster_epoch: id.cluster_epoch().get(),
+                pg_id: id.pg_id().get(),
+                log_index: id.log_index().get(),
+                in_progress: state.in_progress,
+                awaiting_authorized_recovery: state.awaiting_authorized_recovery,
+                handoff_requested: state.authorized_recovery_handoff_requested,
+            }
+        });
+        (flights.len(), sample)
     }
 
     pub(crate) fn metadata_command_recovery_flight_count(&self) -> usize {

@@ -2761,6 +2761,41 @@
     }
 
     #[test]
+    fn pending_match_rpc_compares_exact_historical_command_without_exposing_replacement() {
+        let tmp = test_util::tempdir();
+        let mut config = test_config(&tmp);
+        let original = test_metadata_command(0, 1);
+        let epoch = config.cluster_epoch;
+        config.historical_pg_routes.push(config.pg_routes[0].clone());
+        config.cluster_epoch = ClusterEpoch::new(2).unwrap();
+        config.pg_routes[0].cluster_epoch = config.cluster_epoch;
+        config.pg_routes[0].state = PgState::Peering;
+        private_socket_dir(config.socket_path.parent().unwrap());
+        let server = StorageNodeServer::bind(config.clone()).unwrap();
+        let replacement = MetadataCommandEnvelope::new(
+            MetadataCommandId::new(config.cluster_epoch, PgId::new(0), original.id().log_index()),
+            original.payload().clone(),
+        );
+        let client = UnixStorageNodeClient::new(config.node_id, epoch, config.socket_path.clone());
+        let check = |pending: &MetadataCommandEnvelope, expected| {
+            server._node.get_pg(0).unwrap().test_replace_pending_metadata_command_slot(
+                pending, Some(pending.bucket_name()),
+            ).unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| server.accept_one().unwrap());
+                let matches = client.pending_metadata_command_matches_until(
+                    PgId::new(0), &original, Instant::now() + Duration::from_secs(5),
+                ).unwrap();
+                assert_eq!(matches, expected);
+            });
+            let pg = server._node.get_pg(0).unwrap();
+            assert_eq!(pg.pending_metadata_command_envelope_any_epoch(config.node_id.as_u32()).unwrap().as_ref(), Some(pending));
+        };
+        check(&original, true);
+        check(&replacement, false);
+    }
+
+    #[test]
     fn pending_envelope_rpc_keeps_command_and_marker_from_one_sqlite_row() {
         let tmp = test_util::tempdir();
         let config = test_config(&tmp);

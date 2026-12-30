@@ -4186,6 +4186,28 @@ impl MetadataCommandInspectionNodeClient for UnixStorageNodeClient {
         self.pending_metadata_command_inspection_at_epoch_until(pg_id, cluster_epoch, deadline)
     }
 
+    fn pending_metadata_command_matches_until(
+        &self,
+        pg_id: PgId,
+        command: &MetadataCommandEnvelope,
+        deadline: Instant,
+    ) -> Result<bool, StoreError> {
+        let payload = self.encode_metadata_command_request(pg_id, command)?;
+        let response = self.rpc_request_until(
+            StorageRpcMessageKind::MetadataCommandPendingMatch,
+            payload,
+            deadline,
+        )?;
+        decode_metadata_command_bool_response(&response)
+            .map(|response| response.value)
+            .map_err(|error| {
+                self.rpc_payload_error(
+                    "decode metadata command pending match response",
+                    error.to_string(),
+                )
+            })
+    }
+
     fn pending_metadata_command_envelope_until(
         &self,
         pg_id: PgId,

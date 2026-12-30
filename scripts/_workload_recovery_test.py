@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from _workload import parse_metrics
 from _workload_recovery import GAUGES, idle, snapshot, verify, wait_for_idle
 
 
@@ -44,6 +45,18 @@ class RecoveryTests(unittest.TestCase):
                                       last=dict(self.clean, before_ns=11, after_ns=12),
                                       confirmation=dict(deepcopy(self.clean), before_ns=1_000_000_030,
                                                         after_ns=1_000_000_040)))
+
+    def test_recovery_sample_is_optional_diagnostic_evidence(self):
+        fields = dict(cluster_epoch=11, pg_id=1, log_index=63, in_progress=0,
+                      awaiting_authorized_recovery=1, handoff_requested=0)
+        metrics = parse_metrics("\n".join(f"metadata_command_recovery_sample_{k} {v}"
+                                          for k, v in fields.items()))
+        evidence = snapshot(self.probe, lambda: dict(self.metrics, **metrics,
+                                                    metadata_command_recovery_flights_max=1))
+        for key, value in fields.items():
+            self.assertEqual(evidence["runtime"][f"metadata_command_recovery_sample_{key}"], value)
+        self.assertFalse(idle(evidence))
+        self.assertTrue(idle(self.clean))
 
     def test_all_recovery_sources_must_be_idle(self):
         self.assertTrue(idle(self.clean, self.heads))

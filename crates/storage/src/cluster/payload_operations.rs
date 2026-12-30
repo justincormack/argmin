@@ -918,11 +918,13 @@ impl StorageCluster {
                             self.metadata_command_apply_test_hook_scope_id(),
                             &command,
                         );
-                        work_budget
-                            .sleep_after_contention(
-                                "object generation reservation authorized recovery budget exhausted",
-                            )
-                            .map_err(ObjectPgActionError::Store)?;
+                        // Another frontend can clear the slot without retiring our
+                        // local handoff. Keep the exact command for application proof.
+                        self.wait_for_transferred_metadata_command_with_work_budget(
+                            pg_id,
+                            &command,
+                            &mut work_budget,
+                        )?;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -2848,6 +2850,31 @@ impl StorageCluster {
         if pending.as_ref() == Some(command) {
             return Ok(MetadataCommandRecoveryWaiterOutcome::StillPending);
         }
+        let proof = self.metadata_command_terminal_proof_after_slot_change(
+            command, route_mode, deadline, complete_handoff.is_some(),
+        )?;
+        let applied = matches!(proof, Some(local::HandoffTipProof::Applied));
+        if let (Some(complete), Some(proof)) = (complete_handoff, proof) {
+            complete(proof);
+        }
+        if applied {
+            return Ok(MetadataCommandRecoveryWaiterOutcome::Applied);
+        }
+        if pending.is_some() {
+            Ok(MetadataCommandRecoveryWaiterOutcome::ReplacedNotApplied)
+        } else {
+            Ok(MetadataCommandRecoveryWaiterOutcome::MissingNotApplied)
+        }
+    }
+
+    fn metadata_command_terminal_proof_after_slot_change(
+        &self,
+        command: &MetadataCommandEnvelope,
+        route_mode: MetadataCommandRouteMode,
+        deadline: Instant,
+        check_abandonment: bool,
+    ) -> Result<Option<local::HandoffTipProof>, ObjectPgActionError> {
+        let pg_id = command.id().pg_id();
         if self
             .metadata_command_is_applied_on_all_acting_nodes_with_route_mode_and_deadline(
                 pg_id,
@@ -2857,16 +2884,16 @@ impl StorageCluster {
             )
             .map_err(bucket_snapshot_error_to_object_pg_action_error)?
         {
-            if let Some(complete) = complete_handoff {
-                complete();
-            }
-            return Ok(MetadataCommandRecoveryWaiterOutcome::Applied);
+            return Ok(Some(local::HandoffTipProof::Applied));
         }
-        if pending.is_some() {
-            Ok(MetadataCommandRecoveryWaiterOutcome::ReplacedNotApplied)
-        } else {
-            Ok(MetadataCommandRecoveryWaiterOutcome::MissingNotApplied)
+        if check_abandonment
+            && self.metadata_command_abandoned_on_all_acting_nodes_until(
+                pg_id, command, route_mode, deadline,
+            )?
+        {
+            return Ok(Some(local::HandoffTipProof::Abandoned));
         }
+        Ok(None)
     }
 
     pub(super) fn wait_for_transferred_metadata_command_with_work_budget(

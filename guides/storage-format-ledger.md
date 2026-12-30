@@ -20,6 +20,26 @@ dependencies, and the immutable evidence retained for current and rejected versi
 authorize compatibility readers: the repository currently supports one exact format vector at a
 time.
 
+## Historical handoff inspection
+
+Storage RPC advances from **43** to **44**. Message kind 179,
+`MetadataCommandPendingMatch`, lets a frontend ask the original primary
+whether a command still occupies its PG's pending slot. It uses the
+[metadata command request](../crates/storage/src/storage_rpc/operation_codec.rs)
+with the original node, epoch, PG and complete command. The existing
+boolean response contains a single byte, 0 or 1. A nonmatch reveals no
+replacement data and carries no proof of application or abandonment.
+The historical route checks still apply. This read grants no mutation
+authority.
+
+The [frame tests](../crates/storage/src/storage_rpc/tests.rs) freeze the
+new request and retain v43 rejection evidence. The v44 composite fixtures
+keep the payloads of the previous format. The authentication binding
+remains v2 and embeds the v44 frame. Authenticated and plain listeners
+reject adjacent versions before mutation dispatch. Deploy frontend and
+storage binaries together. Durable formats and metadata command v21
+are unchanged.
+
 ## LogDelivery ACL grants
 
 The [ACL carrier](../crates/s3-types/src/lib.rs) uses

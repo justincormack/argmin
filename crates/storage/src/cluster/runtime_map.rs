@@ -178,6 +178,7 @@ where
 enum PendingMetadataCommandRecoveryWork {
     Target(crate::control_plane::PendingMetadataCommandRecoveryTask),
     Fallback(u64),
+    ObserveHandoff(local::MetadataCommandRecoveryKey),
 }
 
 struct PendingMetadataCommandRecoveryOutcome {
@@ -240,11 +241,19 @@ struct PendingMetadataCommandRecoveryDispatch {
     claims: PendingMetadataCommandRecoveryPgClaims,
     last_target_pg: Option<PgId>,
     fallback_active: bool,
+    observing_handoff: bool,
+    handoffs: Vec<local::MetadataCommandRecoveryKey>,
+    next_handoff_scan: Option<Instant>,
     targeted_retry: PendingMetadataCommandRecoveryRetrySchedule,
     fallback_retry: PendingMetadataCommandFallbackSchedule,
 }
 
 impl PendingMetadataCommandRecoveryDispatch {
+    fn has_capacity(&self) -> bool {
+        self.active.len() + usize::from(self.fallback_active) + usize::from(self.observing_handoff)
+            < PENDING_METADATA_COMMAND_RECOVERY_MAX_IN_FLIGHT
+    }
+
     fn submit_targets(
         &mut self,
         listing: crate::control_plane::PendingMetadataCommandRecoveryListing,
@@ -257,9 +266,7 @@ impl PendingMetadataCommandRecoveryDispatch {
             tasks.partition_point(|task| task.pg_id() <= last)
         });
         for task in tasks[start..].iter().chain(&tasks[..start]).copied() {
-            if self.active.len() + usize::from(self.fallback_active)
-                >= PENDING_METADATA_COMMAND_RECOVERY_MAX_IN_FLIGHT
-            {
+            if !self.has_capacity() {
                 break;
             }
             if self.active.contains_key(&task.pg_id()) {
@@ -278,6 +285,31 @@ impl PendingMetadataCommandRecoveryDispatch {
         failures
     }
 
+    // A peer can clear a slot before control-plane discovery. Use at most
+    // one spare worker for read-only observations, after authorized tasks.
+    fn submit_handoff_observation(
+        &mut self,
+        cluster: &StorageCluster,
+        now: Instant,
+        sender: &std::sync::mpsc::Sender<PendingMetadataCommandRecoveryWork>,
+    ) {
+        if self.observing_handoff || !self.has_capacity() {
+            return;
+        }
+        if self.handoffs.is_empty() {
+            if self.next_handoff_scan.is_some_and(|deadline| now < deadline) {
+                return;
+            }
+            self.handoffs = cluster.local_map.runtime_state().pending_handoff_keys();
+            self.next_handoff_scan = Some(now + PENDING_METADATA_COMMAND_RECOVERY_RETRY_INTERVAL);
+        }
+        if let Some(key) = self.handoffs.pop() {
+            sender.send(PendingMetadataCommandRecoveryWork::ObserveHandoff(key))
+                .expect("pending-command recovery workers must remain alive");
+            self.observing_handoff = true;
+        }
+    }
+
     fn submit_fallback(
         &mut self,
         generation: u64,
@@ -285,7 +317,7 @@ impl PendingMetadataCommandRecoveryDispatch {
         sender: &std::sync::mpsc::Sender<PendingMetadataCommandRecoveryWork>,
     ) {
         if !self.fallback_active
-            && self.active.len() < PENDING_METADATA_COMMAND_RECOVERY_MAX_IN_FLIGHT
+            && self.has_capacity()
             && self.fallback_retry.should_attempt(generation, now)
         {
             sender
@@ -311,6 +343,10 @@ impl PendingMetadataCommandRecoveryDispatch {
                 );
                 false
             }
+            PendingMetadataCommandRecoveryWork::ObserveHandoff(_) => {
+                self.observing_handoff = false;
+                false
+            }
             PendingMetadataCommandRecoveryWork::Fallback(generation) => {
                 self.fallback_active = false;
                 self.fallback_retry.record_attempt(generation, now, succeeded);
@@ -320,7 +356,7 @@ impl PendingMetadataCommandRecoveryDispatch {
     }
 
     fn has_active_work(&self) -> bool {
-        !self.active.is_empty() || self.fallback_active
+        !self.active.is_empty() || self.fallback_active || self.observing_handoff
     }
 }
 
@@ -1108,6 +1144,19 @@ impl StorageClusterRouteHandle {
                                         }
                                     })
                             }
+                            PendingMetadataCommandRecoveryWork::ObserveHandoff(key) => {
+                                recovery_route_handle.current()
+                                    .observe_pending_handoff(
+                                        key,
+                                        worker_control_plane.as_ref(),
+                                        worker_authority_now_ms(),
+                                        admission_settings,
+                                    )
+                                    .map(|()| PendingMetadataCommandRecoveryOutcome {
+                                        recovered: 0,
+                                        skipped_claimed_pgs: 0,
+                                    })
+                            }
                             PendingMetadataCommandRecoveryWork::Fallback(_) => {
                                 recovery_route_handle
                                     .current()
@@ -1181,6 +1230,11 @@ impl StorageClusterRouteHandle {
                                     &PendingMetadataCommandRefreshRecoveryError::ControlPlane(error),
                                 ),
                             }
+                            dispatch.submit_handoff_observation(
+                                &recovery_route_handle.current(),
+                                Instant::now(),
+                                sender,
+                            );
                             if wait_for_runtime_map_worker(&worker_stop, refresh_interval) {
                                 break;
                             }
@@ -1271,23 +1325,10 @@ impl StorageClusterRouteHandle {
         };
         let recovery_runtime_map = historical_runtime_map.as_ref().unwrap_or(&pg_runtime_map);
         let current = self.current();
-        let recovery_cluster = match admission_settings {
-            Some(admission_settings) => current
-                .historical_recovery_cluster_with_storage_rpc_clients(
-                    recovery_runtime_map,
-                    admission_settings,
-                )?,
-            None => {
-                let local_map = LocalClusterMap::open_runtime_map_with_existing_local_nodes(
-                    &current.local_map,
-                    recovery_runtime_map,
-                )?;
-                StorageCluster::from_runtime_local_map(
-                    Arc::new(local_map),
-                    recovery_runtime_map,
-                )?
-            }
-        };
+        let recovery_cluster = current.recovery_cluster_for_runtime_map(
+            recovery_runtime_map,
+            admission_settings,
+        )?;
         let primary = recovery_cluster
             .local_map
             .metadata_pg_primary_node_for_metadata_command_recovery(
@@ -1476,4 +1517,83 @@ fn runtime_map_refresh_error_requires_current_map_invalidation(
             ControlPlaneError::PgPeeringPendingMetadataCommand { .. }
         )
     )
+}
+
+impl StorageCluster {
+    fn recovery_cluster_for_runtime_map(
+        &self,
+        runtime_map: &ClusterRuntimeMapSnapshot,
+        admission_settings: Option<LocalUnixStorageNodeClientAdmissionSettings>,
+    ) -> Result<Arc<Self>, ClusterBuildError> {
+        if let Some(settings) = admission_settings {
+            return self.historical_recovery_cluster_with_storage_rpc_clients(runtime_map, settings);
+        }
+        let local_map = LocalClusterMap::open_runtime_map_with_existing_local_nodes(
+            &self.local_map,
+            runtime_map,
+        )?;
+        Self::from_runtime_local_map(Arc::new(local_map), runtime_map)
+    }
+
+    fn observe_pending_handoff(
+        &self,
+        key: local::MetadataCommandRecoveryKey,
+        control_plane: &impl ControlPlaneRuntimeMapSource,
+        authority_now_ms: u64,
+        admission_settings: Option<LocalUnixStorageNodeClientAdmissionSettings>,
+    ) -> Result<(), PendingMetadataCommandRefreshRecoveryError> {
+        let Some(command) = self.local_map.runtime_state().pending_handoff_tip(key) else {
+            return Ok(());
+        };
+        let pg_id = command.id().pg_id();
+        let epoch = command.id().cluster_epoch();
+        let deadline = Instant::now() + PENDING_METADATA_COMMAND_RECOVERY_RETRY_INTERVAL;
+        // A peer may already have cleared the slot, so there need not be a
+        // pending-command certificate. Reconstruct only for read-only proof.
+        if epoch < self.cluster_epoch() {
+            let snapshot = control_plane.pg_runtime_map_snapshot(pg_id, authority_now_ms)?;
+            let map = snapshot.runtime_map_at_epoch(epoch)?;
+            let historical = self.recovery_cluster_for_runtime_map(&map, admission_settings)?;
+            return historical.observe_historical_handoff(&command, deadline);
+        }
+        let outcome = self.pending_command_recovery_waiter_outcome_with_route_mode_until(
+            pg_id,
+            &command,
+            MetadataCommandRouteMode::Normal,
+            deadline,
+        )?;
+        self.emit_metadata_command_recovery_outcome_for_command(
+            pg_id, &command, outcome.metric_label(),
+        );
+        Ok(())
+    }
+
+    fn observe_historical_handoff(
+        &self,
+        command: &MetadataCommandEnvelope,
+        deadline: Instant,
+    ) -> Result<(), PendingMetadataCommandRefreshRecoveryError> {
+        let pg_id = command.id().pg_id();
+        let runtime = self.local_map.runtime_state();
+        let Some(complete) = runtime.pending_handoff_completion(pg_id, command) else {
+            return Ok(());
+        };
+        let primary = self.local_map.metadata_pg_primary_node_for_metadata_command_recovery(
+            command.id().cluster_epoch(),
+            pg_id,
+        )?;
+        // The physical slot may already belong to a newer epoch. Compare
+        // without opening or authorizing the replacement on this route.
+        if primary.metadata_command_inspection_client()
+            .pending_metadata_command_matches_until(pg_id, command, deadline)?
+        {
+            return Ok(());
+        }
+        if let Some(proof) = self.metadata_command_terminal_proof_after_slot_change(
+            command, MetadataCommandRouteMode::Recovery, deadline, true,
+        )? {
+            complete(proof);
+        }
+        Ok(())
+    }
 }
