@@ -41,28 +41,132 @@ def roles(number):
     return result
 
 
+class Replica:
+    def __init__(self, stack, number, pg_count):
+        import sqlite3
+
+        directory = Path.cwd() / f"storage-{number}"
+        paths = sorted(directory.glob("pg-*/metadata.db"))
+        if paths != [directory / f"pg-{i:04}/metadata.db" for i in range(pg_count)]:
+            raise ValueError("expected every PG on this storage node")
+        self.paths = [(path, path.stat()) for path in paths]
+        self.connections = [
+            stack.enter_context(contextlib.closing(sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=0.05)))
+            for path in paths
+        ]
+
+    def check_owner(self, identity):
+        pid = int(identity.split(":")[0])
+        opened = set()
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                target = fd.readlink()
+                if target.name == "metadata.db":
+                    opened.add(target)
+        if opened != {path for path, _ in self.paths}:
+            raise ValueError("unexpected storage process databases")
+
+
+def routes(number):
+    root = Path.cwd()
+    env = dict(os.environ, ARGMIN_CLUSTER_CONFIG_PATH=str(root / "cluster.toml"),
+               ARGMIN_PROCESS_ID=f"frontend-{number}")
+    diagnostics = subprocess.check_output(
+        [root / "argmin-s3", "control-plane-runtime-map-diagnostics", root / "unused.sock"],
+        env=env, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    rows = []
+    for line in diagnostics.splitlines():
+        if line.startswith("pg_id="):
+            row = dict(field.split("=", 1) for field in line.split())
+            if row["state"] != "Active" or row["serving"] != "true":
+                raise ValueError("inactive publication route")
+            rows.append(dict(pg=int(row["pg_id"]), epoch=int(row["epoch"]), primary=int(row["primary"]),
+                             actors=list(map(int, row["acting_set"].split(",")))))
+    if not rows:
+        raise ValueError("missing PG diagnostics, build server with local-debug-endpoints")
+    return dict(epoch=int(diagnostics.split()[0].split("=")[1]), routes=sorted(rows, key=lambda r: r["pg"]))
+
+
+def start_history(directory, msg):
+    from _workload_log import LogReader
+
+    number = msg["number"]
+    ready = threading.Event()
+    stop = threading.Event()
+    path = directory / "history.jsonl"
+    errors = []
+    preflight = {}
+    exited = None
+
+    def record():
+        try:
+            with contextlib.ExitStack() as stack:
+                reader = LogReader()
+                reader.probe = Replica(stack, number, msg["pg_count"])
+                reader.out = stack.enter_context(path.open("x"))
+                reader.open_log(stack, directory / "workload-publications")
+
+                def boundary(name):
+                    before = time.monotonic_ns()
+                    routing = routes(number) if name == "start" else None
+                    heads = reader.scan(name)
+                    if name == "end":
+                        routing = routes(number)
+                    identities = {k: v["identity"] for k, v in roles(number).items()}
+                    reader.probe.check_owner(identities["storage"])
+                    row = dict(boundary=name, format_version=2, runs=msg["runs"], roles=identities,
+                               routing=routing, heads=heads, before_ns=before, after_ns=time.monotonic_ns(),
+                               exited_ns=exited, watermark_count=reader.watermark_count)
+                    if name == "start":
+                        preflight.update(row)
+                    print(json.dumps(row), file=reader.out)
+
+                boundary("start")
+                ready.set()
+                while not stop.wait(0.002):
+                    reader.scan()
+                    if reader.out.tell() > 64 * 1024**2:
+                        raise ValueError("replica history too large")
+                boundary("end")
+        except Exception as exc:
+            errors.append(str(exc))
+        finally:
+            ready.set()
+
+    thread = threading.Thread(target=record, daemon=True)
+    thread.start()
+    ready.wait()
+    if errors:
+        raise ValueError(errors[0])
+
+    def finish():
+        nonlocal exited
+        # This message follows receipt of every client's final report.
+        exited = time.monotonic_ns()
+        time.sleep(msg["tail_seconds"])
+        stop.set()
+        thread.join()
+        if path.stat().st_size > 64 * 1024**2:
+            raise ValueError("replica history too large")
+        with path.open() as rows:
+            return dict(number=number, errors=errors, rows=[json.loads(line) for line in rows])
+
+    return preflight, finish
+
+
 def observe(number, pg_count, stop, samples):
     """Sample every replica independently on a dedicated static deployment."""
-    import sqlite3
-
     directory = Path.cwd() / f"storage-{number}"
     device = directory.stat().st_dev
     disk = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat")
-    paths = sorted(directory.glob("pg-*/metadata.db"))
-    if paths != [directory / f"pg-{i:04}/metadata.db" for i in range(pg_count)]:
-        raise ValueError("expected every PG on this storage node")
     with contextlib.ExitStack() as stack:
-        databases = []
-        for path in paths:
-            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
-                                 isolation_level=None, timeout=0.05)
-            stack.callback(db.close)
-            databases.append((path, path.stat(), db))
+        replica = Replica(stack, number, pg_count)
         while not stop.is_set():
             begin = time.monotonic_ns()
             wall = time.time_ns() // 1000
             roots = []
-            for path, original, db in databases:
+            for (path, original), db in zip(replica.paths, replica.connections):
                 if not os.path.samestat(original, path.stat()):
                     raise ValueError("metadata database replaced")
                 roots.append(db.execute("SELECT count(*) FROM object_segments_reclaims").fetchone()[0])
@@ -195,6 +299,21 @@ def traces(number, windows):
     return result
 
 
+def receive_binary(source, binary, spec):
+    remaining = spec["size"]
+    with binary.open("xb") as out:
+        while remaining:
+            chunk = source.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise EOFError("truncated binary")
+            out.write(chunk)
+            remaining -= len(chunk)
+    with binary.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != spec["sha256"]:
+            raise ValueError("binary digest mismatch")
+    binary.chmod(0o700)
+
+
 def serve(directory):
     root = Path.cwd()
     source = sys.stdin.buffer
@@ -202,18 +321,11 @@ def serve(directory):
     if hashlib.sha256(Path("cluster.toml").read_bytes()).hexdigest() != init["cluster_sha256"]:
         raise ValueError("wrong cluster manifest")
     binary = directory / "s3-workload"
-    remaining = init["size"]
-    with binary.open("xb") as out:
-        while remaining:
-            chunk = source.read(min(remaining, 1024 * 1024))
-            if not chunk:
-                raise EOFError("truncated client")
-            out.write(chunk)
-            remaining -= len(chunk)
-    with binary.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != init["sha256"]:
-            raise ValueError("client digest mismatch")
-    binary.chmod(0o700)
+    receive_binary(source, binary, init)
+    if "decoder" in init:
+        receive_binary(source, directory / "workload-publications", init["decoder"])
+        (directory / "_workload_log.py").write_text(init["log_reader"])
+        sys.path.insert(0, str(directory))
     env = dict(os.environ, ARGMIN_WORKLOAD_ACCESS_KEY="argmin-multihost-primary",
                ARGMIN_WORKLOAD_SECRET_KEY=Path("material/s3-secret-access-key").read_text().strip())
     disk = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE,FSTYPE", "-T", root], text=True)
@@ -224,6 +336,14 @@ def serve(directory):
     for line in source:
         msg = json.loads(line)
         op = msg["command"]
+        if op == "history":
+            opening, finish_history = start_history(directory, msg)
+            reply(opening)
+            continue
+        if op == "finish_history":
+            reply(dict(machine=machine, cluster_sha256=init["cluster_sha256"],
+                       decoder_sha256=init["decoder"]["sha256"], **finish_history()))
+            continue
         if op == "traces":
             reply(traces(msg["number"], msg["windows"]))
             continue

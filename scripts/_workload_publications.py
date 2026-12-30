@@ -2,14 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read-only command history for a dedicated, unversioned standalone fixture."""
 
-import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import re
 import struct
-import subprocess
 import threading
 import time
 
@@ -17,27 +15,10 @@ import _workload_rejections as rejections
 import _workload_recovery as recovery
 from _history_storage import crc64_nvme
 from _workload_debt import Probe
+from _workload_log import LogReader, MASK
 from _workload_mutations import check_request_ids, validate_mutations
 
-STATE = """
-SELECT cluster_epoch, applied_log_index, applied_log_hash,
-       EXISTS(SELECT 1 FROM metadata_command_pending_slot)
-FROM metadata_command_replica_state WHERE singleton = 0
-"""
-ANCHOR = """
-SELECT log_hash FROM metadata_command_log
-WHERE cluster_epoch = ?1 AND pg_id = ?2 AND log_index = ?3
-UNION ALL
-SELECT log_hash FROM metadata_command_terminal_receipts
-WHERE cluster_epoch = ?1 AND pg_id = ?2 AND log_index = ?3
-"""
-TAIL = """
-SELECT log_index, previous_log_hash, log_hash, command_checksum, abandoned, command_bytes
-FROM metadata_command_log WHERE cluster_epoch = ? AND pg_id = ?
-AND log_index > ? AND log_index <= ? ORDER BY log_index
-"""
 FORMAT_VERSION = 4
-MASK = (1 << 64) - 1
 PUT = "CommitDirectPutObject"
 DELETE = "DeleteObjectVersion"
 # Other command kinds are outside the dedicated workload fixture.
@@ -112,7 +93,7 @@ def record_history(stack, args, schedules, original, server_identity, runtime):
     return check
 
 
-class History:
+class History(LogReader):
     def __init__(self, stack, args, launches, original, server_identity, opening):
         self.recovery_timeout = args.recovery_timeout
         self.original = original
@@ -121,66 +102,13 @@ class History:
         manifest = launches["foreground"]["manifest"]
         self.probe = Probe(stack, args.data_dir, int(original.split(":")[0]), manifest)
         self.out = stack.enter_context((args.output / "publications.jsonl").open("x"))
-        self.decoder = stack.enter_context(subprocess.Popen(
-            [args.publication_decoder], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
-        self.heads = []
-        self.watermark_count = 0
+        self.open_log(stack, args.publication_decoder)
         self.runs = {name: launch["schedule"]["mutation_run"] for name, launch in launches.items()}
         self.sample("start", drain=opening)
 
     def sample(self, boundary=None, exited_ns=None, reads=None, drain=None):
         before = time.monotonic_ns()
-        heads = []
-        for pg, db in enumerate(self.probe.connections):
-            path, original = self.probe.paths[pg]
-            current = path.stat()
-            if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
-                raise ValueError(f"publication database replaced in PG {pg}")
-            # Read the watermark and rows under one short snapshot. Release
-            # it before decoding so the collector never pins a recording run.
-            db.execute("BEGIN")
-            try:
-                epoch, index, digest, pending = db.execute(STATE).fetchone()
-                heads.append(dict(epoch=epoch, index=index, hash=digest & MASK, pending=pending))
-                if boundary == "start":
-                    if pending:
-                        raise ValueError(f"pending command before workload in PG {pg}")
-                    # A checkpoint may already have compacted the initial
-                    # position. Only its hash is needed to anchor the window.
-                    anchors = db.execute(ANCHOR, (epoch, pg, index)).fetchall() if index else [(0,)]
-                    if not anchors or any(h != digest for (h,) in anchors):
-                        raise ValueError(f"invalid initial publication hash in PG {pg} at {index}")
-                    continue
-                old = self.heads[pg]
-                if epoch != old["epoch"] or index < old["index"]:
-                    raise ValueError(f"publication history reset in PG {pg}")
-                if old["index"] == index:
-                    if old["hash"] != digest & MASK:
-                        raise ValueError(f"publication hash changed at fixed index in PG {pg}")
-                    continue
-                rows = db.execute(TAIL, (epoch, pg, old["index"], index)).fetchall()
-            finally:
-                db.rollback()
-            applied_hash = None
-            for n, previous, stored, checksum, abandoned, data in rows:
-                previous &= MASK
-                self.decoder.stdin.write(str(previous).encode() + b" " + base64.b64encode(data) + b"\n")
-                self.decoder.stdin.flush()
-                row = json.loads(self.decoder.stdout.readline())
-                if ((row["epoch"], row["pg"], row["index"], row["hash"], row["checksum"],
-                     row["kind"] == "Abandoned") != (epoch, pg, n, stored & MASK, checksum & MASK, abandoned)):
-                    raise ValueError(f"command identity or checksum mismatch in PG {pg} at {n}")
-                if n == index:
-                    applied_hash = row["hash"]
-                print(json.dumps(dict(row, previous=previous)), file=self.out)
-            # Persist the observation before accepting a new cursor. A later
-            # valid advance must never erase this snapshot's discrepancy.
-            self.watermark_count += 1
-            print(json.dumps(dict(watermark=pg, ordinal=self.watermark_count, **heads[pg])), file=self.out)
-            if applied_hash is None:
-                raise ValueError(f"missing applied publication row in PG {pg} at {index}")
-            if applied_hash != digest & MASK:
-                raise ValueError(f"applied publication hash mismatch in PG {pg} at {index}")
+        heads = self.scan(boundary)
         # The same SQLite files can be reopened by another server. Check
         # after every pass, including the final snapshot after all GETs.
         identity = self.server_identity()
@@ -201,7 +129,6 @@ class History:
                 record["rejection_reads"] = reads if reads is not None else {}
             print(json.dumps(record), file=self.out)
         self.out.flush()
-        self.heads = heads
 
 
 def request_issues(attempts, commands):
@@ -217,7 +144,7 @@ def request_issues(attempts, commands):
         else:
             by_request[request] = key, attempt
 
-    published = Counter()
+    published = {}
     last = {}
     for row in commands:
         if row["kind"] not in (PUT, DELETE):
@@ -227,73 +154,39 @@ def request_issues(attempts, commands):
             issues.add("uncorrelated_publication")
             continue
         key, attempt = by_request[request]
-        published[request] += 1
-        if published[request] > 1:
+        identity = row["epoch"], row["pg"], row["index"]
+        if published.setdefault(request, identity) != identity:
             issues.add("duplicate_request_publication")
+        op = "PUT" if row["kind"] == PUT else "DELETE"
         if attempt["error"] is not None:
             disposition = "rejected" if attempt["error"] == "SlowDown" else "failed"
-            issues.add(f'{disposition}_{attempt["op"].lower()}_published')
-        op = "PUT" if row["kind"] == PUT else "DELETE"
-        marker = attempt["id"] if op == "PUT" else None
-        if (attempt["op"] != op or key != (row["bucket"], row["key"])
-                or row["marker"] != marker):
+            operation = attempt.get("op")
+            if operation not in ("PUT", "DELETE"):
+                operation = op
+            issues.add(f"{disposition}_{operation.lower()}_published")
+        marker = attempt.get("id") if op == "PUT" else None
+        if (attempt.get("op", op) != op or (key is not None and key != (row["bucket"], row["key"]))
+                or (op == "DELETE" or marker is not None) and row["marker"] != marker):
             issues.add("wrong_request_publication")
             continue
         # A single worker owns each key and never overlaps its requests.
         # Even two successful DELETEs of the same key have a fixed order.
-        position = attempt["sequence"], attempt["attempt"]
+        position = attempt.get("sequence"), attempt.get("attempt")
+        if key is None or not all(unsigned(n) for n in position):
+            continue
         if key in last:
-            pg, prior = last[key]
-            if pg != row["pg"] or prior >= position:
+            previous, prior = last[key]
+            if previous != identity and (previous[1] != row["pg"] or prior >= position):
                 issues.add("invalid_request_order")
-        last[key] = row["pg"], position
-    if any(a["error"] is None and not published[r] for r, (_, a) in by_request.items()):
+        last[key] = identity, position
+    if any(a["error"] is None and r not in published for r, (_, a) in by_request.items()):
         issues.add("missing_request_publication")
     return issues
 
 
-def reconcile(launches, reports, observations, tail_seconds):
-    """Check logical publications and, from format 2, originating HTTP attempts."""
-    if not launches or set(launches) != set(reports) or not 1 <= tail_seconds <= 86400:
-        raise ValueError("incomplete publication run")
-    attempts = []
-    expected = {}
-    rejected_delete = False
-    deletes = Counter()
-    runs = {}
+def read_history(observations, runs, tail_seconds):
+    """Check one storage node's complete stream, independently of client outcomes."""
     issues = set()
-    for name, launch in launches.items():
-        report = reports[name]
-        try:
-            validate_mutations(report, **launch)
-        except (KeyError, TypeError, ValueError):
-            # A lost request ID must not suppress a known publication.
-            issues.add("invalid_client_evidence")
-        manifest = launch["manifest"]
-        runs[name] = launch["schedule"]["mutation_run"]
-        for attempt in report["mutations"]:
-            key = (manifest["dataset"]["bucket"], f'{manifest["namespace"]}/objects/{attempt["index"]:08}')
-            attempts.append((key, attempt))
-            if attempt["op"] == "PUT":
-                if attempt["id"] in expected:
-                    issues.add("ambiguous_mutation")
-                if attempt["error"] not in (None, "SlowDown"):
-                    issues.add("unresolved_put")
-                expected[attempt["id"]] = key, attempt["error"]
-            elif attempt["error"] is None:
-                # Generator DELETEs always target a live key.
-                deletes[key] += 1
-            elif attempt["error"] == "SlowDown":
-                rejected_delete = True
-            else:
-                issues.add("unresolved_delete")
-
-    try:
-        check_request_ids(reports.values())
-    except ValueError:
-        issues.add("invalid_client_evidence")
-    if len(set(runs.values())) != len(runs):
-        raise ValueError("duplicate publication run ID")
     records = iter(observations)
     start = next(records, {})
     if (start.get("boundary") != "start" or start["runs"] != runs or not start["heads"]
@@ -309,8 +202,6 @@ def reconcile(launches, reports, observations, tail_seconds):
     marked = heads.copy()
     gaps = 0
     seen = {}
-    puts = Counter()
-    removed = Counter()
     end = None
     for row in records:
         if end is not None:
@@ -343,36 +234,15 @@ def reconcile(launches, reports, observations, tail_seconds):
             issues.add("invalid_command_hash")
         identity = epoch, pg, index
         if identity in seen:
-            if seen[identity] != row:
+            if row not in seen[identity]:
                 issues.add("conflicting_command")
+                seen[identity].append(row)
             continue
-        seen[identity] = row
+        seen[identity] = [row]
         if heads[pg] != (epoch, index - 1, row.get("previous")):
             gaps += 1
             issues.add("history_gap")
         heads[pg] = epoch, index, row.get("hash")
-        if row["kind"] in BACKGROUND:
-            continue
-        if row["kind"] not in (PUT, DELETE):
-            issues.add("unexpected_command")
-            continue
-        key = row["bucket"], row["key"]
-        if row["kind"] == DELETE:
-            removed[key] += 1
-            continue
-        marker = row["marker"]
-        puts[marker] += 1
-        if marker not in expected:
-            issues.add("unknown_put")
-            continue
-        target, error = expected[marker]
-        if target != key:
-            issues.add("wrong_put_key")
-        if error is not None:
-            issues.add("rejected_put_published" if error == "SlowDown" else "failed_put_published")
-        if puts[marker] > 1:
-            issues.add("duplicate_put")
-
     if versioned:
         if (not end or type(end.get("format_version")) is not int or end["format_version"] != start["format_version"]
                 or not unsigned(end.get("watermark_count")) or end["watermark_count"] != watermark_count
@@ -386,17 +256,125 @@ def reconcile(launches, reports, observations, tail_seconds):
             or any(h["pending"] or not valid_position(h) for h in end["heads"])
             or heads != [(h["epoch"], h["index"], h["hash"]) for h in end["heads"]]):
         issues.add("incomplete_end_watermark")
-    if any(error is None and not puts[marker] for marker, (_, error) in expected.items()):
+    return start, end, seen, watermark_count, gaps, issues
+
+
+def audit_attempts(launches, reports, seen, version):
+    """Reconcile unique commands after validating and collapsing replica histories."""
+    attempts = []
+    marker_outcomes = {}
+    required_puts = set()
+    rejected_delete = False
+    deletes = Counter()
+    issues = set()
+    for name, launch in launches.items():
+        report = reports[name]
+        try:
+            validate_mutations(report, **launch)
+        except (KeyError, TypeError, ValueError):
+            # A lost request ID must not suppress a known publication.
+            issues.add("invalid_client_evidence")
+        manifest = launch["manifest"]
+        rows = report.get("mutations")
+        if not isinstance(rows, list):
+            continue
+        for attempt in rows:
+            # Missing outcome is not success. Keep the marker and request
+            # joins independent when only one identifier survived.
+            if not isinstance(attempt, dict) or "error" not in attempt:
+                continue
+            index = attempt.get("index")
+            key = None
+            if unsigned(index, manifest["dataset"]["objects"] - 1):
+                key = (manifest["dataset"]["bucket"], f'{manifest["namespace"]}/objects/{index:08}')
+            attempts.append((key, attempt))
+            op, error = attempt.get("op"), attempt["error"]
+            # A durable PUT can establish a missing operation. Only an
+            # explicit client PUT can establish that a publication is owed.
+            marker = attempt.get("id")
+            if op in ("PUT", None) and isinstance(marker, str) and marker:
+                if marker in marker_outcomes:
+                    issues.add("ambiguous_mutation")
+                marker_outcomes.setdefault(marker, []).append((key, error))
+                if op == "PUT" and error is None:
+                    required_puts.add(marker)
+            if op == "PUT" and error not in (None, "SlowDown"):
+                issues.add("unresolved_put")
+            elif op == "DELETE":
+                if error is None:
+                    if key is not None:
+                        deletes[key] += 1
+                elif error == "SlowDown":
+                    rejected_delete = True
+                else:
+                    issues.add("unresolved_delete")
+
+    try:
+        check_request_ids(reports.values())
+    except (KeyError, TypeError, ValueError):
+        issues.add("invalid_client_evidence")
+    puts = {}
+    removed = Counter()
+    # Keep every distinct account of a disputed position. A conflicting
+    # abandonment must never hide evidence of publication at that position.
+    commands = []
+    put_count = delete_count = 0
+    for position in sorted(seen):
+        variants = seen[position]
+        if len(variants) > 1:
+            variants = sorted(variants, key=lambda row: json.dumps(row, sort_keys=True))
+        commands.extend(variants)
+        # Count positions, not different descriptions of the same commit.
+        put_count += any(row["kind"] == PUT for row in variants)
+        deleted_keys = {(row["bucket"], row["key"]) for row in variants if row["kind"] == DELETE}
+        delete_count += bool(deleted_keys)
+        removed.update(deleted_keys)
+    for row in commands:
+        if row["kind"] in BACKGROUND:
+            continue
+        if row["kind"] not in (PUT, DELETE):
+            issues.add("unexpected_command")
+            continue
+        key = row["bucket"], row["key"]
+        if row["kind"] == DELETE:
+            continue
+        marker = row["marker"]
+        identity = row["epoch"], row["pg"], row["index"]
+        if puts.setdefault(marker, identity) != identity:
+            issues.add("duplicate_put")
+        if marker not in marker_outcomes:
+            issues.add("unknown_put")
+            continue
+        for target, error in marker_outcomes[marker]:
+            if target is not None and target != key:
+                issues.add("wrong_put_key")
+            if error is not None:
+                issues.add("rejected_put_published" if error == "SlowDown" else "failed_put_published")
+
+    if required_puts - puts.keys():
         issues.add("missing_put")
-    if start.get("format_version") in (2, 3, 4):
-        issues.update(request_issues(attempts, seen.values()))
+    if version in (2, 3, 4):
+        issues.update(request_issues(attempts, commands))
     else:
         if rejected_delete:
             issues.add("unresolved_delete")
-        if any("request_id" in row for row in seen.values()):
+        if any("request_id" in row for row in commands):
             issues.add("unexpected_request_format")
     if deletes != removed:
         issues.add("delete_count_mismatch")
+    return put_count, delete_count, issues
+
+
+def reconcile(launches, reports, observations, tail_seconds):
+    """Check logical publications and, from format 2, originating HTTP attempts."""
+    if not launches or set(launches) != set(reports) or not 1 <= tail_seconds <= 86400:
+        raise ValueError("incomplete publication run")
+    runs = {name: launch["schedule"]["mutation_run"] for name, launch in launches.items()}
+    if len(set(runs.values())) != len(runs):
+        raise ValueError("duplicate publication run ID")
+    start, end, seen, watermark_count, gaps, issues = read_history(observations, runs, tail_seconds)
+    puts, removed, findings = audit_attempts(launches, reports, seen, start.get("format_version"))
+    issues.update(findings)
     extra = {}
     if start.get("format_version") != 4 and ("recovery" in start or "recovery" in (end or {})):
         issues.add("unexpected_recovery_evidence")
@@ -422,5 +400,5 @@ def reconcile(launches, reports, observations, tail_seconds):
     elif end and "rejection_reads" in end:
         issues.add("unexpected_rejection_reads")
     return dict(**extra, format_version=start.get("format_version"), watermarks=watermark_count,
-                commands=len(seen), gaps=gaps, puts=sum(puts.values()), deletes=sum(removed.values()),
+                commands=len(seen), gaps=gaps, puts=puts, deletes=removed,
                 tail_seconds=tail_seconds, issues=sorted(issues))

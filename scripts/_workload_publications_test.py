@@ -102,6 +102,11 @@ class PublicationTests(unittest.TestCase):
         self.end["rejection_reads"] = dict(client=batch)
         self.assertEqual(self.check()["issues"], [])
         self.assertEqual(self.check()["rejection_reads"], dict(expected=1, verified=1))
+        request = self.rows[2].pop("request_id")
+        partial = self.check()
+        self.assertIn("invalid_client_evidence", partial["issues"])
+        self.assertEqual(partial["rejection_reads"], dict(expected=1, verified=1))
+        self.rows[2]["request_id"] = request
         original = self.end
         for change in (dict(server_changed=True), dict(server_identity="17:99"), dict(server_identity=None)):
             self.end = dict(original, **change)

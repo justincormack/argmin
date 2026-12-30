@@ -16,6 +16,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 
+from _workload_replicas import preflight, replay
 from _workload_mutations import recording_schedule, save_launch
 from _workload_distributed import (aggregate, assign, check_clocks, clock_sample,
                                    host_samples, partition, sample_digest, validate_plan, validate_report)
@@ -57,15 +58,16 @@ class Generator:
                         "cd " + shlex.quote(str(remote)) + " && exec python3 -u -c " + shlex.quote(worker)]
         self.proc = None
 
-    async def open(self, client, init):
+    async def open(self, binaries, init):
         self.proc = await asyncio.create_subprocess_exec(
             *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             limit=256 * 1024 * 1024)
         self.proc.stdin.write(json.dumps(init).encode() + b"\n")
-        with client.open("rb") as f:
-            while chunk := f.read(256 * 1024):
-                self.proc.stdin.write(chunk)
-                await self.proc.stdin.drain()
+        for binary in binaries:
+            with binary.open("rb") as f:
+                while chunk := f.read(256 * 1024):
+                    self.proc.stdin.write(chunk)
+                    await self.proc.stdin.drain()
         return await self.receive()
 
     async def receive(self):
@@ -108,6 +110,41 @@ async def parallel(tasks, timeout):
     return results
 
 
+async def collect_reports(args, state, agents, members, configs, timeout):
+    """Close the observation window on every reachable node, even after client loss."""
+    reports = {}
+
+    async def measure(i, c):
+        result = await c.call("run", member=members[i], schedule=configs[i], timeout=timeout)
+        save(args.output / f"client-{i}.json", result)
+        if not result["report"]:
+            raise ValueError("missing client report")
+        reports[i] = result["report"]
+        return result["status"]
+
+    try:
+        state["client_exits"] = await parallel([measure(i, c) for i, c in enumerate(agents[:len(members)])], timeout+15)
+    finally:
+        if args.audit_publications is not None:
+            async def finish_history(i, agent):
+                evidence = await agent.call("finish_history")
+                # A timed-out run may still have its reply queued on the
+                # sequential SSH pipe. Persist it before waiting again, even
+                # if the connection then drops before the history arrives.
+                if isinstance(evidence, dict) and "report" in evidence:
+                    save(args.output / f"client-{i}.json", dict(evidence, late=True))
+                    evidence = await agent.receive()
+                save(args.output / f"replica-{i}.json", evidence)
+
+            try:
+                await parallel([finish_history(i, c) for i, c in enumerate(agents)], args.audit_publications + 90)
+            except ValueError as exc:
+                state["issues"].append(f"replica collection: {exc}")
+            state["publications"] = replay(args.output)
+            state["issues"].extend(state["publications"]["issues"])
+    return reports
+
+
 async def execute(args, state):
     meta, hosts, remote, config = cluster(args.record)
     if args.op == "prepare":
@@ -130,12 +167,25 @@ async def execute(args, state):
     members = plan["members"]
     agents = [Generator(h, remote, config) for h in hosts]
     clients = agents[:len(members)]
-    with args.client.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
-    init = dict(size=args.client.stat().st_size, sha256=digest, cluster_sha256=meta["cluster_sha256"])
-    state.update(meta, client_sha256=digest, plan=plan)
+
+    def spec(path):
+        with path.open("rb") as f:
+            return dict(size=path.stat().st_size, sha256=hashlib.file_digest(f, "sha256").hexdigest())
+
+    binaries = [args.client]
+    init = dict(**spec(args.client), cluster_sha256=meta["cluster_sha256"])
+    state.update(meta, client_sha256=init["sha256"], plan=plan)
+    audit = args.op == "run" and args.audit_publications is not None
+    if audit:
+        if not 1 <= args.audit_publications <= 86400:
+            raise ValueError("expected a publication tail of 1 to 86400 seconds")
+        binaries.append(args.publication_decoder)
+        init.update(decoder=spec(args.publication_decoder),
+                    log_reader=Path(__file__).with_name("_workload_log.py").read_text())
+        state["publication_audit"] = dict(version=1, tail_seconds=args.audit_publications,
+                                          decoder_sha256=init["decoder"]["sha256"])
     try:
-        state["hosts"] = await parallel([c.open(args.client, init) for c in agents], 120)
+        state["hosts"] = await parallel([c.open(binaries, init) for c in agents], 120)
         if len({h["machine"] for h in state["hosts"]}) != len(agents):
             raise ValueError("multiple generators on the same machine")
         if args.op == "traces":
@@ -173,7 +223,7 @@ async def execute(args, state):
         schedule = json.loads(args.schedule.read_text())
         if "mutation_run" in schedule:
             raise ValueError("use --record-mutations for a fresh run ID")
-        if args.record_mutations:
+        if args.record_mutations or audit:
             schedule = recording_schedule(schedule)
         tolerance = args.skew_ms * 1000
         if not 1 <= args.skew_ms <= 1000 or not 1 <= args.lead_seconds <= 240:
@@ -183,6 +233,14 @@ async def execute(args, state):
             return await parallel([c.call("roles", number=i+1) for i, c in enumerate(agents)], 15)
 
         state["roles_before"] = await snapshot()
+        if audit:
+            runs = {f"client-{i}": schedule["mutation_run"] for i in range(len(clients))}
+            openings = await parallel([
+                c.call("history", number=i+1, pg_count=meta["storage"]["pg_count"],
+                       runs=runs, tail_seconds=args.audit_publications)
+                for i, c in enumerate(agents)], 30)
+            state["publication_audit"]["openings"] = openings
+            preflight(state, runs)
         if args.observe:
             await parallel([c.call("observe", number=i+1, pg_count=meta["storage"]["pg_count"])
                             for i, c in enumerate(agents)], 10)
@@ -196,18 +254,7 @@ async def execute(args, state):
         state["start_unix_us"] = start
         save_launch(args.output, state)
         timeout = schedule["max_seconds"] + args.lead_seconds + 60
-        reports = {}
-
-        async def measure(i, c):
-            result = await c.call("run", member=members[i], schedule=configs[i], timeout=timeout)
-            save(args.output / f"client-{i}.json", result)
-            if not result["report"]:
-                raise ValueError("missing client report")
-            validate_report(result["report"], members[i], configs[i], tolerance)
-            reports[i] = result["report"]
-            return result["status"]
-
-        state["client_exits"] = await parallel([measure(i, c) for i, c in enumerate(clients)], timeout+15)
+        reports = await collect_reports(args, state, agents, members, configs, timeout)
         if args.observe:
             observations = await parallel([c.call("finish", start_unix_us=start) for c in agents], 15)
             state["sample_sha256"] = {}
@@ -227,6 +274,8 @@ async def execute(args, state):
         for old, new in zip(state["roles_before"], state["roles_after"]):
             if any(info["identity"] != new[role]["identity"] for role, info in old.items()):
                 raise ValueError("cluster process restarted")
+        for i, report in reports.items():
+            validate_report(report, members[i], configs[i], tolerance)
         state.update(aggregate(reports, schedule, len(clients)))
         if any(p["missed"] or p["failed"] for p in state["phases"]):
             state["issues"].append("missed or failed foreground actions")
@@ -251,6 +300,9 @@ def main():
         if op == "run":
             sub.add_argument("schedule", type=Path)
             sub.add_argument("output", type=Path)
+            sub.add_argument("--audit-publications", type=int, metavar="TAIL_SECONDS",
+                             help="audit all acting replicas through a fixed tail, implies --record-mutations")
+            sub.add_argument("--publication-decoder", type=Path, default=Path("target/debug/workload-publications"))
             sub.add_argument("--record-mutations", action="store_true",
                              help="tag scheduled PUTs and collect mutation attempts on freshly seeded datasets")
             sub.add_argument("--observe", action="store_true",

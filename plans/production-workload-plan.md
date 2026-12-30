@@ -1325,11 +1325,40 @@ PUTs. The first probe began 0.764 ms after the one-second tail and
 finished within the one-second budget. Shifting the probe and subsequent
 observations ten seconds later in a copy produced `recovery_timeout`.
 
-Keep the capacity gate closed. Controlled evidence tests distinguish
-a rejected attempt followed by a successful retry from publication by
-the rejected attempt. The generator still sends a single attempt.
-Extend collection and recovery checks to replicated deployments before
-using results for capacity. The standalone check assumes exclusive use
+**Replicated publication collection implemented through a fixed tail.**
+The [multihost audit](../guides/s3-workload.md#auditing-replicated-publications)
+requires a dedicated static deployment. Every storage host records its
+own chain, including hosts without a generator. Freeze serving routes
+and matching applied anchors in the launch before dispatch. Check each
+command against the exact acting set for its PG, compare decoded
+projections and collapse matching copies by epoch, PG and log index.
+Require the same routes, processes and matching actor heads at close.
+A reader gap, changed map or missing replica blocks a clean audit.
+Check every conflicting projection against the surviving client reports.
+On client loss, close all reachable histories and retain identifiable
+violations alongside the incomplete audit verdict.
+
+Debug trials on grey1–3 used 16 PGs, EC 1+1, the 96-object dataset,
+`distributed.json` and two seconds of observation after all clients
+returned. Both trials completed all 320 arrivals without errors or
+misses. Each recorded 56 PUTs, 15 DELETEs and 56 generation reservations.
+
+| Generators | Reclaim commands | Distinct commands | Replica copies | Gaps |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 58 | 185 | 370 | 0 |
+| 3 | 60 | 187 | 374 | 0 |
+
+Offline replay reproduced both summaries. Removing a host, duplicating
+another host, dropping a checksum, changing the closing epoch or swapping
+in the other trial's file failed verification at each of the three
+positions in both runs. Neither trial exercised rejection.
+
+Keep the capacity gate closed. Extend the replicated audit through
+verified recovery and post-rejection generation reads. The fixed tail
+does not establish either recovery or background reclaim drain. Controlled
+evidence tests distinguish a rejected attempt followed by a successful
+retry from publication by the rejected attempt. The generator still
+sends a single attempt. The standalone check assumes exclusive use
 and cannot rule out future work or certify background reclaim drain.
 
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)

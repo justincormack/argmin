@@ -1135,6 +1135,58 @@ scripts/uat-multihost-raft --lifecycle-root "$work/registry" --shutdown-cluster 
 Clean up every plan before deleting the bucket. Always shut down the cluster,
 including after a failed experiment.
 
+### Auditing replicated publications
+
+Use a dedicated, static deployment and the unversioned dataset above.
+Before starting the cluster, build the server with
+`--features local-debug-endpoints,test-publication-audit` and build the
+decoder separately. Use the same revision on all hosts. Once the plan is
+prepared or reset and setup work has settled, run one schedule at a time.
+
+```bash
+cargo build --release -p s3-tests --features publication-audit --bin workload-publications
+"${workload[@]}" run "$work/plan.json" "$fixtures/distributed.json" "$work/audit" \
+  --audit-publications 2 --publication-decoder target/release/workload-publications
+python3 -B scripts/_workload_replicas.py "$work/audit"
+```
+
+The flag enables mutation recording and takes a minimum tail in seconds
+(1 to 86400). Each host checks the decoder digest, opens its storage
+process's databases read-only and reports the serving PG routes and log
+anchors before dispatch. All hosts participate even with `--clients 1`.
+Each acting replica must already have the route epoch and the same
+applied position as its peers. A newly provisioned PG still at the initial
+epoch can therefore block preflight. Use a seeded fixture covering every PG.
+
+Keep `launch.json`, all `client-N.json` and all `replica-N.json` together.
+The launch records the opening snapshots. Each replica file contains
+the decoded projections, applied watermarks and both boundaries. Raw
+command bytes stay on the storage host. A host rejects histories over
+64 MiB. Keep trials short and account for the reader and decoder overhead.
+
+The coordinator signals the tail after all client calls have returned
+or failed. Even after a disconnect it requests the closing history from
+each reachable host. If a timed-out client replies before the history
+arrives, the coordinator saves its report in `client-N.json` with
+`late: true`. Replay flags `late_client_report` and uses the recovered
+attempts. Missing reports, missing replicas and incomplete mutation records
+also prevent a clean audit. A PUT marker can identify a rejected publication
+even when the client record lacks both the operation and request ID.
+Replay still checks known attempts against the surviving histories, including
+every distinct projection at a disputed log position. A reported abandonment
+cannot mask another replica's publication. PUT and DELETE totals count
+positions showing each operation, so a disputed position can contribute
+to both totals. Replay checks each local chain and compares the two boundary maps,
+process identities and PG heads. Every command must appear on precisely
+the recorded acting set. Identical observations of one epoch, PG and log
+index count once. Different positions remain distinct even for the same
+mutation. Poll order and batch sizes may differ. Review `summary.json`
+separately for client exits, clock checks, misses and failed actions.
+
+This checks publication through the fixed tail only. It does not establish
+replicated recovery, verify the generation left after a rejected attempt
+or measure sustainable capacity. Clean up as in the multihost example.
+
 ## Comparing release builds
 
 Use `scripts/workload-regression` with two fresh, dedicated

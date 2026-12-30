@@ -72,13 +72,21 @@ def capture(args, schedules, launches):
 
 
 def verify(launches, reports, observations, earliest_ns, latest_ns):
-    expected = {name: expected_states(report) for name, report in reports.items()}
-    clients = {name for name, states in expected.items() if states}
     issues = set()
+    expected = {}
+    requests = set()
+    for name, report in reports.items():
+        try:
+            for attempt in report["mutations"]:
+                if isinstance(attempt, dict) and isinstance(attempt.get("request_id"), str):
+                    requests.add(attempt["request_id"])
+            expected[name] = expected_states(report)
+        except (KeyError, TypeError, ValueError):
+            issues.add("incomplete_rejection_reads")
+    clients = {name for name, states in expected.items() if states}
     verified = 0
     if not isinstance(observations, dict) or set(observations) != clients:
         issues.add("incomplete_rejection_reads")
-    requests = {a["request_id"] for report in reports.values() for a in report["mutations"]}
     for name in sorted(clients):
         try:
             batch = observations[name]
