@@ -120,6 +120,12 @@ This is the checked-in one-row-per-finding map for every file under
 
 ## Local Debug Endpoints
 
+The [original report](../security/codex-93c65d7) and fixes below remain
+the regression baseline. The [threat model](threat_model.md#local-operational-metrics)
+and [production observability plan](../plans/production-observability-plan.md)
+describe a separate private metrics socket. It must not enable these
+handlers, relax the release guard or reuse the debug response schema.
+
 | Finding | Status | Local deterministic path | Notes |
 | --- | --- | --- | --- |
 | `security/codex-93c65d7` Unauthenticated local debug endpoints bypass S3 auth | fixed in `45497afe`, `73a36bcd` | `cargo check -p argmin-s3 --features local-debug-endpoints`; `cargo build -p argmin-s3 --release --features local-debug-endpoints` must fail | Local debug routes are compiled only for tests or the explicit feature; production default binaries reject `ARGMIN_LOCAL_DEBUG_ENDPOINT=1`, and release builds cannot include the feature. |

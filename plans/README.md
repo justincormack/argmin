@@ -4,7 +4,7 @@ Last reviewed: 2026-12-14.
 S3 error matching revised 2026-12-15.
 Permanent node replacement added 2026-12-24.
 Production backpressure plan revised 2026-12-28.
-Production workload plan revised 2026-12-29.
+Production observability added and workload plan revised 2026-12-30.
 
 This file is the authoritative entry point for repository plans. It records
 which work is current, what should happen next, and why other proposals are
@@ -66,6 +66,8 @@ documents.
 4. Finish bounded one-PG background scans and their metrics in
    [background worker throttling](background-worker-throttling-plan.md).
    Build the [workload generator](production-workload-plan.md) alongside it.
+   Establish [private operational metrics](production-observability-plan.md)
+   for release recovery checks before measuring sustainable capacity.
    Use representative multihost evidence to advance
    [production backpressure](production-backpressure-plan.md).
 5. Refresh [AWS auth compatibility](aws-auth-compat-plan.md) around the actual
@@ -97,7 +99,8 @@ documents.
 | Next | [Endpoint routing compatibility](endpoint-routing-compat-plan.md) | Refresh current-state claims and isolate virtual-hosted-style routing. | Trusted endpoint families and S3 Control routing already exist. |
 | Next | [Persistent accounts and credentials](persistent-account-and-credential-management.md) | Replace the introductory sketch with the durable account, credential, rotation, and administration model. | Precedes broad STS/account-policy expansion. |
 | Next | [AWS auth compatibility](aws-auth-compat-plan.md) | Remove completed/stale scope and define account-level BPA and missing policy-context slices. | Some work depends on the persistent account model. |
-| Active | [Production workload and performance testing](production-workload-plan.md) | Continue [slice 8](production-workload-plan.md#slice-8-worker-debt-and-admission-instrumentation) with recovery completion, replicated publication evidence and per-generation eligibility after [standalone request correlation](production-workload-plan.md#standalone-request-correlation). | The [release replay](production-workload-plan.md#direct-put-recovery-release-replay) saw four pre-fix PUT 500s and none after the fix. Write-heavy reclaim growth exceeded budget at 60 actions/s. |
+| Active | [Production observability](production-observability-plan.md) | Implement the [frontend snapshot and private socket](production-observability-plan.md#first-implementation) shared with workload slice 8a. | Keep debug routes off production listeners. |
+| Active | [Production workload and performance testing](production-workload-plan.md) | Integrate [private frontend metrics](production-workload-plan.md#slice-8a-private-frontend-metrics) and verify [release recovery](production-workload-plan.md#slice-8b-release-recovery-evidence). | The [matched audit](production-workload-plan.md#release-audit-cost) measured fixed-tail capture. Recovery and worker debt evidence still gate slice 9. |
 | Blocked | [Production backpressure](production-backpressure-plan.md) | Evaluate fixed capacity policy after the multihost gate, worker metrics and workload baselines. | Do not tune from the local overload amplifier alone. |
 | Next | [Production logging](production-logging-plan.md) | Introduce a small structured event API and deterministic test sink for high-value runtime failures. | Avoid a broad logging-framework migration. |
 | Next | [Shard write group commit](shard-write-group-commit.md) | Measure file and directory synchronization costs on target filesystems. | Prototype only if directory synchronization is material. |

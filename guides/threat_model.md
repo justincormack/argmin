@@ -245,6 +245,28 @@ race/fault tests, model/property tests, and fuzzing provide complementary
 evidence. Historical inventory entries and incomplete mappings must not be read
 as proof of a completed independent security audit.
 
+### Local operational metrics
+
+The [original debug endpoint finding](../security/codex-93c65d7) identified
+two paths around S3 authentication and admission. An untrusted local process
+can reach a loopback listener, and a reverse proxy can forward remote
+requests to it. The debug routes also include tenant metadata and actions
+such as forcing a recorder dump. Keep the [existing build and runtime
+restrictions](security-findings-inventory.md#local-debug-endpoints) intact.
+An optimized binary alone conveys no authority to read diagnostics.
+
+The proposed [production metrics interface](../plans/production-observability-plan.md#security-boundary)
+has a separate trust boundary. Its only initial readers are processes
+trusted with the service UID on the same host. Protect the socket directory
+against substitution and unauthorized traversal, verify peer identity
+where supported and limit the interface to read-only aggregate counters
+and gauges. Even aggregate load can reveal other tenants' activity.
+Never route it through the S3 listener or expose it to S3 principals.
+Bound diagnostics work independently so slow readers cannot bypass resource
+limits or consume the last permits needed for recovery. A monitoring agent
+that republishes data introduces a new disclosure boundary and needs its
+own access policy.
+
 ## 6. Severity calibration
 
 Assess reachability, prerequisites, scope, and recoverability rather than only

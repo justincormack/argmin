@@ -7,6 +7,8 @@
 > The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
 > The [release audit comparison](#release-audit-cost) measures live publication capture.
+> Next, [slice 8a](#slice-8a-private-frontend-metrics) adds operational metrics
+> and [slice 8b](#slice-8b-release-recovery-evidence) verifies release recovery.
 > The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
 > attempts. [Capacity-triggered discovery](#capacity-triggered-discovery) now
 > shortens the wait after a PG regains queue capacity.
@@ -1359,6 +1361,9 @@ positions in both runs. Neither trial exercised rejection.
 [Multihost audit version 2](../guides/s3-workload.md#checking-replicated-publication-recovery)
 keeps every reader running through recovery and verification GETs.
 Each host checks its own frontend and every local metadata database.
+Version 2 records receipt of the recovery request in `exited_ns` after
+client collection. Its reported wait excludes report and message delays.
+These results cannot certify the [replicated exit deadline](#replicated-recovery-deadline).
 The coordinator waits for all recovery probes before starting reads,
 then waits for all read batches before requesting confirmation. Each
 host echoes the preceding phase's completion times in host order.
@@ -1555,9 +1560,132 @@ the release fixture while keeping the debug HTTP guard intact. Repeat
 matched controls at the boundary and report audited capacity separately.
 Do not extrapolate a latency correction from these short runs.
 
+### Slice 8a. Private frontend metrics
+
+Implement the [first production observability slice](production-observability-plan.md#first-implementation)
+once for operators and the workload harness. Keep the [original security
+fixes](../guides/security-findings-inventory.md#local-debug-endpoints).
+No release workload may enable debug HTTP. The fixed-tail audit CLI can
+continue to supply test-only placement evidence.
+
+- First split the read-only recovery and admission gauges from the debug
+  renderer. Pin the required names in [the recovery verifier](../scripts/_workload_recovery.py).
+  Cover every method, shared and independent runtimes, queued and active
+  requests, cancellations and the final transition to zero. The optional
+  recovery sample must remain unnecessary for an idle verdict.
+- Add the opt-in Unix listener and its [security acceptance tests](production-observability-plan.md#acceptance).
+  Replace the local launcher's unconditional `chmod` before using
+  [existing private directories](production-observability-plan.md#directory-selection-and-lifecycle).
+  Test rejection of a pre-existing `0755` directory and a symlink without
+  altering either or the link target. Teach both launchers to provision distinct paths and record
+  the expected mapping from host and frontend to socket. Verify cleanup
+  after normal shutdown, failed startup and replacement of a process.
+  Allow the fixture to set the existing S3 admission limit independently
+  of debug HTTP. The current `--debug-max-inflight` requires debug routes.
+- Exercise the ordinary release build with the socket disabled and enabled.
+  Show that a saturated frontend can report its own occupancy and that
+  repeated probes alone leave the idle gauges at zero. Run the same
+  contract checks with publication binding enabled. Publish the versioned
+  schema and deployment instructions with the implementation.
+
+### Slice 8b. Release recovery evidence
+
+Switch the local and multihost recovery probes to a fresh local socket
+read within each SQLite change-counter bracket. Keep the publication
+reader active through the minimum tail, recovery, rejection GETs and final
+history snapshot. Preserve the cross-host barriers and the standalone
+deadline measured from observed client exit plus the minimum tail and
+recovery budget. For replicated trials implement the [common deadline](#replicated-recovery-deadline)
+below. Never fall back to the debug HTTP listener or a cached sample.
+
+The [standalone collector](../scripts/collect-workload) also scrapes debug
+metrics for periodic sampling and preflight. Give it an explicit release
+mode that declares the available gauges and checks setup using independent
+storage evidence. Mark unavailable worker measurements incomplete. Preserve
+the existing debug experiments separately. The [remote agent](../scripts/_workload_remote.py)
+must resolve its local socket independently of the S3 URL.
+
+1. Version the evidence. Bind each probe to the expected host, process
+   instance, socket and schema. Retain probe times, failures and complete
+   busy and idle observations. Reject substitution or restart even when
+   the database files survive. Missing, late, malformed or incomplete
+   responses cannot prove idle. Replay legacy trials with their original
+   limits. Neither fixed-tail evidence nor the version 2 receipt-based
+   deadline qualifies for capacity.
+2. Exercise a held flight, queued request, deadline expiry and late
+   publication. Repeat the [rejected-generation controls](#replicated-recovery-and-generation-checks)
+   on release binaries with controlled admission. Verify seeded bytes,
+   absence and prior overwrites as applicable. Retain observed corruption
+   and rejected publications even if a later probe or log scan fails.
+3. Extend the [matched experiment](#release-audit-cost) on grey1–3. Compare
+   metrics disabled, enabled without a scraper and enabled with a fixed
+   scrape cadence on the same ordinary release build. Then hold recording
+   and request binding fixed on the audit build and compare reader off,
+   fixed tail and complete recovery checks. Reverse order across repeats,
+   reset identical keys, match initial debt and retain the same background
+   sampling. Include idle, all three 20/s profiles and 60/s write pressure.
+4. Separate foreground costs from recovery duration. Report per-role and
+   collector CPU, scrape frequency, latency and failures, missed demand,
+   successful throughput, request latency, SlowDown, other errors and
+   durable debt. Measure the idle polling cost too. Verify sample continuity
+   and replay every trial. Keep raw outcomes per repeat when variance
+   prevents a useful estimate.
+
+Only the fully verified runs can contribute correctness evidence. Require
+all frontends idle, complete replica histories and successful generation
+checks within their budgets. A known violation fails the trial even with
+partial evidence. An unresolved result cannot pass. Frontend idle does
+not prove maintenance drain. Retain the [slice 8 worker requirements](#slice-8-worker-debt-and-admission-instrumentation),
+including per-generation eligibility, retry attribution and replica
+deduplication, before making sustainability claims.
+
+#### Replicated recovery deadline
+
+Use the **last observed generator exit** across the planned generators
+as the common origin. Each agent timestamps its child termination locally
+with a monotonic clock as soon as it observes exit, before parsing, encoding
+or transmitting the report. Bind this event to the launch, generator and
+host. Record it independently of report delivery. Include all generator
+exits, even nonzero ones. Hosts without generators use the same origin.
+Missing exit evidence prevents a pass. Still finalize reachable histories
+and retain identifiable violations.
+
+Let `E` be the latest exit, `T` the minimum tail and `B` the recovery
+budget. Every host must start its credited probe at or after `E + T`
+and complete an idle observation by `E + T + B`. Sleep only for the
+remaining tail. Report transfer, coordinator scheduling, command delivery
+and the first probe all consume elapsed time. A late command grants no
+extension. Keep subsequent verification GETs and confirmation under their
+own bounds. They cannot rescue a missed idle deadline.
+
+- Capture clock exchanges for **all** agents, including when ordinary
+  host sampling is off. Retain coordinator monotonic send and receive
+  times around each remote monotonic reading before and after the trial.
+  Bound offset uncertainty and drift over the intervening period. Reject
+  clock discontinuities or unbounded mappings. Never subtract raw
+  monotonic timestamps from different machines.
+- Persist the raw exchanges, timing policy, per-generator exit records,
+  report receipt times, recovery send and receipt times, probe start and
+  completion times and host acknowledgements with the versioned evidence.
+  Replay must derive the same bounds independently. Map exits to intervals
+  on the coordinator clock. The maxima of their lower and upper bounds
+  give `E_low` and `E_high`. For a pass, each probe's earliest possible
+  start must be at least `E_high + T` and its latest possible idle finish
+  at most `E_low + T + B`. A definite overrun fails. Ambiguity prevents
+  a pass. Never substitute message receipt for a missing exit.
+- Add deterministic collector and replay regressions. With exits at 1 s
+  and 3 s, a 2 s tail and 1 s budget, all hosts share the window from
+  5 s through 6 s at zero skew. Delay a report until 7 s, then separately
+  delay only the recovery command to a host without a generator until 7 s.
+  Immediate idle on receipt must time out in both cases. Also cover a
+  delayed report arriving during the tail, completion exactly at 6 s,
+  uncertain clock bounds straddling 6 s, a missing exit and a forged
+  receipt-based origin. Check that late evidence survives the timeout.
+
 ### Slice 9. Sustainable capacity curves
 
-Require the [slice 8 publication checks](#write-publication-evidence) for
+Require [release recovery evidence](#slice-8b-release-recovery-evidence)
+and the [slice 8 publication checks](#write-publication-evidence) for
 every mutation in a capacity trial. Start with read-heavy, mixed and
 write-heavy traffic on the release fixture.
 Repeat the 20/s controls and 60/s write pressure case. Refine the rates

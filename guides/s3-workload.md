@@ -1224,6 +1224,12 @@ The budget of 1 to 86400 seconds starts at tail expiry and includes the
 delay to the first completed probe. A timeout remains a failure even
 when a later read succeeds.
 
+In version 2, `exited_ns` records local receipt of the recovery request.
+Report collection and command delivery can therefore extend the time
+available after the last generator exits. Use these archives for diagnosis
+only. The proposed [replicated deadline](../plans/production-workload-plan.md#replicated-recovery-deadline)
+requires separate exit evidence for capacity trials.
+
 All storage readers continue polling while the coordinator waits for
 each frontend, including those without generators. After the wait each
 generator issues fresh GETs through its original frontend for keys with
