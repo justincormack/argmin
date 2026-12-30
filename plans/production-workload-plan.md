@@ -1,11 +1,12 @@
 # Production workload and performance testing plan
 
-> **Active** as of 2026-12-29. The [workload client](../guides/s3-workload.md)
+> **Active** as of 2026-12-30. The [workload client](../guides/s3-workload.md)
 > includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
 > [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
 > [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
 > The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
+> The [release audit comparison](#release-audit-cost) measures live publication capture.
 > The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
 > attempts. [Capacity-triggered discovery](#capacity-triggered-discovery) now
 > shortens the wait after a PG regains queue capacity.
@@ -1473,9 +1474,8 @@ checks on the original acting set. The replacement remains untouched.
 Ordinary slot reads retain their epoch checks. This requires
 [storage RPC v44](../guides/storage-format-ledger.md#historical-handoff-inspection).
 
-Keep the capacity gate closed. Establish the cost of this instrumentation
-before using release measurements. These checks assume exclusive use and cannot rule out
-future work or certify background reclaim drain. Controlled evidence
+These checks assume exclusive use and cannot rule out future work or
+certify background reclaim drain. Controlled evidence
 tests distinguish a rejected attempt followed by a successful retry
 from publication by the rejected attempt. The generator still sends
 a single attempt.
@@ -1501,6 +1501,59 @@ Test an overwrite that publishes despite rejection and is then overwritten,
 a rejected attempt followed by one legitimate commit, duplicate commits
 across retries, repeated observations of one commit and a gap in the audit.
 Require the verifier to distinguish all five cases on unversioned buckets.
+
+#### Release audit cost
+
+The [matched release comparison](../guides/s3-workload.md#measuring-publication-audit-cost)
+on 2026-12-30 used `a349a94c` with per-PG CLI diagnostics enabled on the
+audit build, Rust 1.99.1 and the same release client throughout. Both
+deployments used grey1–3, loopback S3, 16 PGs, EC 1+1 and the same 96
+seeded 8 KiB objects. Twelve workers shared a fixed global schedule.
+Every trial reset the dataset and verified every successful GET.
+After five seconds of mixed warmup, each profile ran at 20 actions/s
+for five seconds. Write-heavy demand then rose to 60/s for ten seconds
+before seven seconds without arrivals. Each deployment ran its two
+conditions in both orders.
+
+All 20/s phases completed every arrival successfully. Across the eight
+trials, action p99 ranged from 61–74 ms for read-heavy, 61–82 ms for
+mixed and 61–82 ms for write-heavy. The table shows both repeats at
+60/s. Misses count undispatched arrivals. Each SlowDown was a PUT
+response. There were no other request errors.
+
+| Release condition | Misses out of 600 | SlowDown | Action p99 (ms) | Agent and decoder CPU (ms/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 24 / 21 | 0 / 1 | 590 / 524 | 4.3 / 4.2 |
+| Plain with client recording | 51 / 0 | 0 / 0 | 655 / 147 | 4.1 / 4.2 |
+| Request binding and client recording | 0 / 25 | 0 / 1 | 115 / 590 | 4.3 / 4.0 |
+| Binding, recording and live reader | 0 / 0 | 0 / 0 | 106 / 147 | 461.5 / 460.0 |
+
+The two rejections occurred without history capture, so their publication
+outcomes are unknown. All hosts ended each trial with two zero-root samples.
+That only establishes the observed durable root counts. Aggregate generator
+CPU ranged from 0.752 to 0.779 seconds per trial. Even on the same build
+with identical flags, the pressure phase could complete every arrival in
+one run and miss 51 in another. There is too much variation to attribute
+a change in throughput or latency to the reader.
+
+With the reader enabled, the three Python agents together consumed
+450 ms of CPU per wall second in both 60/s phases. Their decoder children
+added 11 and 10 ms/s. With no arrivals the agents still consumed 547
+and 526 ms/s. This is consistent with scanning every PG again after
+each 2 ms wait. Each host had 16 logical CPUs. A small fraction of
+aggregate CPU can still compete for SQLite access and cache space.
+
+Both audited runs reconciled 523 PUTs and 99 DELETEs without gaps.
+The reader captured 1,671 and 1,673 distinct commands in 3,342 and
+3,346 replica copies. The three saved replica files together used
+about 1.1 MiB per run. These counts include superseded mutations.
+
+Keep the capacity gate closed. The release audit used a fixed two-second
+tail. It cannot establish recovery or verify rejected generations.
+Before slice 9, provide a way to collect the required recovery gauges on
+the release fixture while keeping the debug HTTP guard intact. Repeat
+matched controls at the boundary and report audited capacity separately.
+Do not extrapolate a latency correction from these short runs.
 
 ### Slice 9. Sustainable capacity curves
 

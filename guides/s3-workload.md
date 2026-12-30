@@ -1145,9 +1145,10 @@ including after a failed experiment.
 ### Auditing replicated publications
 
 Use a dedicated, static deployment and the unversioned dataset above.
-Before starting the cluster, build the server with
-`--features local-debug-endpoints,test-publication-audit` and build the
-decoder separately. Use the same revision on all hosts. Once the plan is
+For a fixed-tail audit, build the server with
+`--features test-publication-audit` and build the decoder separately.
+This enables request binding and per-PG rows in the runtime map CLI.
+It works in release builds without exposing debug HTTP endpoints. Use the same revision on all hosts. Once the plan is
 prepared or reset and setup work has settled, run one schedule at a time.
 
 ```bash
@@ -1240,6 +1241,63 @@ record. If the final scan fails, replay still checks the completed GETs
 and reports the incomplete history. It cannot confirm recovery without
 a closing watermark. These checks cover the observed publication path on a static deployment. They
 cannot certify reclaim drain, future inactivity or sustainable capacity.
+
+### Measuring publication audit cost
+
+Use two fresh [multihost deployments](#multihost-schedules) on the same
+exclusive Linux hosts. Keep the build revision, toolchain, release profile,
+client, port base, 16 PGs and three local generators fixed. Create a private
+directory with `umask 077` and `root=$(mktemp -d)`. For each deployment use
+the multihost startup example with `--loopback-frontends`, and use
+`127.0.0.1` for the bucket commands on the first host. Save startup output
+privately. Use the following directories in place of the temporary
+`work` in that example.
+
+1. Set `work="$root/plain-cluster"`, create it, and start the ordinary
+   release binary. Create the bucket and prepare the multihost dataset.
+   Run `plain-1 tagged-1 tagged-2 plain-2` in that order. Clean up the
+   dataset, delete the bucket and shut down the cluster. Retain the plan.
+2. Set `work="$root/audit-cluster"`, create it, and repeat startup with
+   the release server built with `--features test-publication-audit`.
+   Recreate the bucket. Add `--match-plan "$root/plain-cluster/plan.json"`
+   to prepare. Build the decoder as in
+   [replicated publications](#auditing-replicated-publications). Run
+   `instrumented-1 audit-1 audit-2 instrumented-2`, then clean up and shut down.
+
+Run these commands for each trial with `name` set as above. Inspect every
+nonzero exit before continuing. Missed arrivals and SlowDown are measured
+outcomes. Preserve the evidence and investigate any other errors before
+reusing the keys.
+
+```bash
+opts=()
+case "$name" in
+  tagged-*|instrumented-*) opts=(--record-mutations) ;;
+  audit-*) opts=(--audit-publications 2 --publication-decoder target/release/workload-publications) ;;
+esac
+"${workload[@]}" reset "$work/plan.json"
+"${workload[@]}" run "$work/plan.json" "$fixtures/audit-cost.json" "$work/$name" \
+  --observe --lead-seconds 3 "${opts[@]}"
+```
+
+Replay with `python3 -B scripts/_workload_cost.py "$root"`. The report keeps
+each repeat separate. Compare plain against tagged for client recording and
+generation changes, tagged against instrumented for server request binding
+across deployments, and instrumented against audit for live history capture.
+The deployment change also changes process state and placement in time.
+Check completed work, errors, missed arrivals and root counts alongside
+latencies. This short comparison cannot establish sustainable throughput.
+
+Each host's `cpu_ms_per_s` reports Python agent CPU (including ordinary
+sampling and any history reader) and separate decoder CPU. Both use counter
+deltas between complete samples inside the phase, excluding skew margins.
+The decoder uses host clock ticks and can round down to zero over short
+intervals. Phase totals sum these rates across hosts. Client CPU covers the
+entire generator run. The rates exclude
+server CPU, SSH, setup, finalization and offline replay. Replica bytes
+measure saved JSON size. All trials include ordinary host observation.
+The fixed tail excludes recovery probes and rejected-generation checks.
+These require a debug deployment and remain necessary for correctness.
 
 ## Comparing release builds
 

@@ -5,6 +5,7 @@
 from collections import Counter
 from statistics import median
 import json
+import math
 
 from _workload import percentiles
 from _workload_distributed import (aggregate, check_clocks, combined, host_samples, partition,
@@ -64,12 +65,17 @@ def trials(recipe):
                 phases=phases)
 
 
-def host_window(samples, pg_count, origin, end, skew):
+def phase_samples(samples, origin, end, skew):
     """Use complete samples inside a phase, including both ends of every delta."""
     rows = [s for s in samples if s["unix_us"] - skew >= origin
             and s["unix_us"] + s["duration_us"] + skew <= end]
     if len(rows) < 2 or rows[0]["unix_us"] - origin > 1_500_000 or end - rows[-1]["unix_us"] > 1_500_000:
         raise ValueError("missing phase boundary samples")
+    return rows
+
+
+def host_window(samples, pg_count, origin, end, skew):
+    rows = phase_samples(samples, origin, end, skew)
     roots = [sum(row["roots"]) for row in rows]
     cpu = []
     io = []
@@ -187,6 +193,12 @@ def load_observations(path, summary, schedule):
     return samples
 
 
+def generator_cpu_seconds(value):
+    if type(value) not in (int, float) or value < 0 or (type(value) is float and not math.isfinite(value)):
+        raise ValueError("invalid generator CPU time")
+    return value
+
+
 def trial_result(path, recipe, schedule):
     summary = read(path / "summary.json")
     if summary["schedule"] != schedule or summary["issues"] not in ([], ["missed or failed foreground actions"]):
@@ -203,7 +215,7 @@ def trial_result(path, recipe, schedule):
     for i, member in enumerate(plan["members"]):
         raw = read(path / f"client-{i}.json")
         report = raw["report"]
-        client_cpu.append(raw["client_cpu_s"])
+        client_cpu.append(generator_cpu_seconds(raw.get("client_cpu_s")))
         if raw["status"] != summary["client_exits"][i] or raw["status"] not in (0, 1):
             raise ValueError("unexpected generator exit")
         validate_report(report, member, partition(schedule, plan, i, start), summary["tolerance_us"])

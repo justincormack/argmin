@@ -44,6 +44,7 @@ Options:
                          CRUD rounds through every frontend before fault testing (default: 1)
   --startup-only         Stop after startup CRUD and cluster diagnostics
   --start-cluster        Start a cluster for ad hoc use; run no tests and leave it running
+  --loopback-frontends   With --start-cluster, use loopback S3 listeners without debug endpoints
   --loopback-debug-frontends
                          With --start-cluster, use loopback S3 listeners and build with
                          local-debug-endpoints,test-publication-audit
@@ -388,6 +389,7 @@ repeat_count="${ARGMIN_MULTIHOST_RAFT_REPEAT:-3}"
 startup_crud_rounds="${ARGMIN_MULTIHOST_RAFT_STARTUP_CRUD_ROUNDS:-1}"
 startup_only=0
 start_cluster=0
+loopback_frontends=0
 loopback_debug_frontends=0
 debug_max_inflight=""
 shutdown_run_id=""
@@ -513,8 +515,12 @@ while (($# > 0)); do
             debug_max_inflight="$2"
             shift 2
             ;;
-        --loopback-debug-frontends)
-            loopback_debug_frontends=1
+        --loopback-frontends|--loopback-debug-frontends)
+            ((loopback_frontends == 0)) || die "select only one loopback frontend mode"
+            loopback_frontends=1
+            if [[ "$1" == --loopback-debug-frontends ]]; then
+                loopback_debug_frontends=1
+            fi
             shift
             ;;
         --start-cluster)
@@ -564,7 +570,7 @@ done
 [[ "$lifecycle_root" != *$'\n'* ]] || die "--lifecycle-root cannot contain a newline"
 [[ -z "$debug_max_inflight" || "$loopback_debug_frontends" == 1 ]] ||
     die "--debug-max-inflight requires --loopback-debug-frontends"
-((!loopback_debug_frontends || start_cluster)) || die "--loopback-debug-frontends requires --start-cluster"
+((!loopback_frontends || start_cluster)) || die "loopback frontends require --start-cluster"
 if [[ -n "$shutdown_run_id" ]]; then
     ((start_cluster == 0)) || die "--shutdown-cluster cannot be combined with --start-cluster"
     [[ "$shutdown_run_id" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9]+$ ]] ||
@@ -1039,6 +1045,8 @@ if ((loopback_debug_frontends)); then
     if [[ -n "$debug_max_inflight" ]]; then
         debug_setting+="max_inflight_requests = $debug_max_inflight"$'\n'
     fi
+fi
+if ((loopback_frontends)); then
     for ((index = 0; index < host_count; index++)); do
         frontend_addresses[index]="127.0.0.$((index + 1))"
     done

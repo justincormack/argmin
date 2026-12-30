@@ -1474,7 +1474,7 @@ fn format_control_plane_runtime_map_diagnostics_parts(
         floor_nodes,
         format_optional_epoch(oldest_floor),
     );
-    #[cfg(feature = "local-debug-endpoints")]
+    #[cfg(any(feature = "local-debug-endpoints", feature = "test-publication-audit"))]
     for route in runtime_map.pg_routes() {
         let actors = route
             .acting_set()

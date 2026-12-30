@@ -1,0 +1,14 @@
+{
+  "concurrency": 12,
+  "verify_every": 1,
+  "sample_ms": 1000,
+  "max_seconds": 72,
+  "phases": [
+    {"name": "warmup", "workload": {"mix": "mixed"}, "duration_ms": 5000, "arrivals": 100},
+    {"name": "read-20", "workload": {"mix": "read-heavy"}, "duration_ms": 5000, "arrivals": 100},
+    {"name": "mixed-20", "workload": {"mix": "mixed"}, "duration_ms": 5000, "arrivals": 100},
+    {"name": "write-20", "workload": {"mix": "write-heavy"}, "duration_ms": 5000, "arrivals": 100},
+    {"name": "write-60", "workload": {"mix": "write-heavy"}, "duration_ms": 10000, "arrivals": 600},
+    {"name": "drain", "workload": {"mix": "write-heavy"}, "duration_ms": 7000, "arrivals": 0}
+  ]
+}

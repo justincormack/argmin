@@ -84,7 +84,7 @@ def routes(number):
             rows.append(dict(pg=int(row["pg_id"]), epoch=int(row["epoch"]), primary=int(row["primary"]),
                              actors=list(map(int, row["acting_set"].split(",")))))
     if not rows:
-        raise ValueError("missing PG diagnostics, build server with local-debug-endpoints")
+        raise ValueError("missing PG diagnostics, build server with test-publication-audit")
     return dict(epoch=int(diagnostics.split()[0].split("=")[1]), routes=sorted(rows, key=lambda r: r["pg"]))
 
 
@@ -179,6 +179,8 @@ def start_history(directory, msg, recovery):
                         if name == "start":
                             row.update(recovery=recovery.opening, recovery_timeout=recovery.seconds)
                     if name == "start":
+                        if msg.get("sample_cpu"):
+                            row["decoder_pid"] = reader.decoder.pid
                         preflight.update(row)
                     print(json.dumps(row), file=reader.out)
 
@@ -237,7 +239,19 @@ def start_history(directory, msg, recovery):
     return preflight, tail, finish
 
 
-def observe(number, pg_count, stop, samples):
+def decoder_ticks(pid):
+    if pid is None:
+        return None
+    # The decoder normally exits during finalization, before host sampling
+    # stops. Never substitute zero for a missing in-window observation.
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+    except FileNotFoundError:
+        return None
+
+
+def observe(number, pg_count, stop, samples, decoder_pid):
     """Sample every replica independently on a dedicated static deployment."""
     directory = Path.cwd() / f"storage-{number}"
     device = directory.stat().st_dev
@@ -257,6 +271,7 @@ def observe(number, pg_count, stop, samples):
                        Path("/proc/net/dev").read_text().splitlines()[2:]
                        if line.split(":")[0].strip() != "lo"]
             sample = dict(unix_us=wall, mono_us=begin//1000, roots=roots, cpu=cpu,
+                          observer_cpu_ns=time.process_time_ns(), decoder_ticks=decoder_ticks(decoder_pid),
                           disk=list(map(int, disk.read_text().split())),
                           free_bytes=os.statvfs(directory).f_bavail * os.statvfs(directory).f_frsize,
                           rx_bytes=sum(int(row[0]) for row in network),
@@ -267,13 +282,13 @@ def observe(number, pg_count, stop, samples):
             stop.wait(max(0, 1 - elapsed/1e9))
 
 
-def start_observer(number, pg_count):
+def start_observer(number, pg_count, decoder_pid):
     stop = threading.Event()
     samples = []
 
     def run():
         try:
-            observe(number, pg_count, stop, samples)
+            observe(number, pg_count, stop, samples, decoder_pid)
         except Exception as exc:
             samples.append(dict(error=str(exc)))
 
@@ -419,6 +434,7 @@ def serve(directory, stack):
                machine=machine,
                disk=disk.strip(), arch=platform.machine(), ticks_per_second=os.sysconf("SC_CLK_TCK")))
     report = None
+    opening = {}
     for line in source:
         msg = json.loads(line)
         op = msg["command"]
@@ -443,7 +459,7 @@ def serve(directory, stack):
             reply(traces(msg["number"], msg["windows"]))
             continue
         if op == "observe":
-            finish = start_observer(msg["number"], msg["pg_count"])
+            finish = start_observer(msg["number"], msg["pg_count"], opening.get("decoder_pid"))
             reply(True)
             continue
         if op == "finish":

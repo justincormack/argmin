@@ -269,7 +269,7 @@ async def execute(args, state):
             openings = await parallel([
                 c.call("history", number=i+1, pg_count=meta["storage"]["pg_count"],
                        runs=runs, tail_seconds=args.audit_publications, endpoint=meta["endpoints"][i],
-                       recovery_timeout=args.recovery_timeout)
+                       recovery_timeout=args.recovery_timeout, sample_cpu=args.observe)
                 for i, c in enumerate(agents)], 30)
             state["publication_audit"]["openings"] = openings
             preflight(state, runs)
