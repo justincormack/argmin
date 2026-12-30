@@ -9,9 +9,12 @@ import runpy
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import _workload_remote as remote
 from _workload_distributed import assign, partition
 from _workload_publications import PUT, log_hash
+from _workload_recovery import GAUGES, ROOTS
 from _workload_replicas import replay, verify
 
 
@@ -65,6 +68,188 @@ class ReplicaTests(unittest.TestCase):
 
     def check(self):
         return verify(self.launch, self.reports, self.evidence)
+
+    def add_recovery(self):
+        def probe(row, start):
+            pg = dict(row["heads"][0], pg=0, version=3, version_after=3)
+            pg.update(dict.fromkeys(ROOTS, 0))
+            return dict(before_ns=start, after_ns=start+1, pgs=[pg], runtime=dict.fromkeys(GAUGES, 0))
+
+        # Local monotonic timestamps are intentionally unrelated.
+        origins = [7000, 50, 900]
+        tails = [t + 1_000_000_000 for t in origins]
+        for i, replica in enumerate(self.evidence):
+            opening, closing = replica["rows"][0], replica["rows"][-1]
+            endpoint = self.launch["endpoints"][i]
+            origin, tail = origins[i], tails[i]
+            opening.update(format_version=4, endpoint=endpoint, before_ns=origin-2, after_ns=origin-1,
+                           recovery_timeout=1, recovery=probe(opening, origin-4))
+            wait = dict(start_ns=tail, attempts=1, first_busy=None, last=probe(closing, tail+2),
+                        confirmation=probe(closing, tail+15))
+            window = dict(before_ns=tail+4, after_ns=tail+12, waits=[t+3 for t in tails],
+                          reads=[t+12 for t in tails])
+            closing.update(format_version=4, endpoint=endpoint, exited_ns=origin, before_ns=tail+18,
+                           after_ns=tail+19, recovery=wait, read_window=window, rejection_reads={})
+        self.launch["publication_audit"].update(
+            version=2, recovery_timeout=1, openings=[deepcopy(r["rows"][0]) for r in self.evidence])
+
+    def test_failed_final_scan_preserves_completed_get_and_probes(self):
+        self.reject_put()
+        self.add_recovery()
+        replica = self.evidence[0]
+        opening, closing = replica["rows"][0], replica["rows"][-1]
+        window = closing["read_window"]
+        read = dict(index=0, request_id="R"*16, state="failed", error="PayloadMismatch")
+        batch = dict(run=self.launch["schedule"]["mutation_run"], reads=[read],
+                     manifest=self.launch["plan"]["members"][0])
+        recovery = SimpleNamespace(endpoint=opening["endpoint"], opening=opening["recovery"],
+                                   seconds=1, wait=closing["recovery"], window=window, reads={})
+        msg = dict(number=1, pg_count=1, runs=opening["runs"], tail_seconds=1)
+
+        def scan(boundary=None):
+            if boundary == "end":
+                raise ValueError("missing applied publication row in PG 0 at 1")
+            return opening["heads"]
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(remote, "Replica"), patch.object(remote, "time") as clock,
+              patch.object(remote, "roles", return_value=self.launch["roles_before"][0]),
+              patch.object(remote, "routes", return_value=opening["routing"]),
+              patch("_workload_log.LogReader") as reader):
+            reader.return_value.watermark_count = 0
+            reader.return_value.scan.side_effect = scan
+            clock.monotonic_ns.side_effect = [opening["before_ns"], opening["after_ns"], closing["exited_ns"],
+                                               closing["before_ns"]-1, closing["before_ns"]]
+            start, tail, finish = remote.start_history(Path(tmp), msg, recovery)
+            self.launch["publication_audit"]["openings"][0] = start
+            tail()
+            recovery.reads = dict(before_ns=window["before_ns"]+1, after_ns=window["after_ns"]-1, result=batch)
+            replica.update(json.loads(json.dumps(finish())))
+
+        self.assertEqual(replica["errors"], ["missing applied publication row in PG 0 at 1"])
+        self.assertEqual(replica["rows"], [start])
+        self.assertEqual(replica["observations"]["recovery"], recovery.wait)
+        result = self.check()
+        self.assertEqual(result["recovery"][0]["status"], "unconfirmed")
+        for issue in ("missing_replica_boundary", "replica_collection_error", "rejected_payload_mismatch"):
+            self.assertIn(issue, result["issues"])
+        self.assertNotIn("incomplete_recovery_barrier", result["issues"])
+
+    def test_independent_observations_require_matching_run_and_time_bounds(self):
+        self.add_recovery()
+        replica = self.evidence[0]
+        closing = replica["rows"][-1]
+        observations = dict(runs=closing["runs"], endpoint=closing["endpoint"],
+                            exited_ns=closing["exited_ns"], recorded_ns=closing["before_ns"]-1)
+        for field in ("recovery", "read_window", "rejection_reads"):
+            observations[field] = closing.pop(field)
+        replica["observations"] = observations
+        self.assertEqual(self.check()["issues"], [])
+        for change in (dict(runs={}), dict(recorded_ns=closing["before_ns"]+1), dict(exited_ns=0)):
+            replica["observations"] = dict(observations, **change)
+            self.assertIn("invalid_recovery_observations", self.check()["issues"])
+        del replica["observations"]
+        self.assertIn("missing_recovery_observations", self.check()["issues"])
+
+    def test_close_waits_for_each_phase_and_drains_late_acknowledgements(self):
+        close = runpy.run_path(str(Path(__file__).with_name("multihost-workload")))["close_histories"]
+        events = []
+        evidence = self.evidence
+
+        class Agent:
+            def __init__(self, i):
+                self.i = i
+
+            async def call(self, command, **kwargs):
+                await asyncio.sleep(0)
+                events.append((command, kwargs))
+                if command == "recover":
+                    if self.i == 1:
+                        raise TimeoutError
+                    return dict(phase=command, after_ns=100+self.i)
+                if command == "verify_reads":
+                    if self.i == 1:
+                        return dict(phase="recover", after_ns=101)
+                    return dict(phase=command, after_ns=200+self.i)
+                return evidence[self.i]
+
+            async def receive(self):
+                return dict(phase="verify_reads", after_ns=200+self.i)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(output=Path(tmp), audit_publications=1)
+            state = dict(issues=[], publication_audit=dict(recovery_timeout=2))
+            asyncio.run(close(args, state, [Agent(i) for i in range(3)]))
+            self.assertEqual(events, [("recover", {})]*3
+                             + [("verify_reads", dict(waits=[100, None, 102]))]*3
+                             + [("finish_history", dict(reads=[200, 201, 202]))]*3)
+            self.assertIn("TimeoutError", state["issues"][0])
+            self.assertEqual(len(list(args.output.glob("replica-*.json"))), 3)
+
+    def test_recovery_requires_idle_non_generator_and_stable_confirmation(self):
+        self.add_recovery()
+        result = self.check()
+        self.assertEqual(result["issues"], [])
+        self.assertEqual([r["status"] for r in result["recovery"]], ["idle"]*3)
+        final = self.evidence[1]["rows"][-1]["recovery"]["confirmation"]
+        final["runtime"]["metadata_command_recovery_flights_max"] = 1
+        self.assertIn("recovery_unconfirmed", self.check()["issues"])
+        final["runtime"]["metadata_command_recovery_flights_max"] = 0
+        final["pgs"][0].update(version=4, version_after=4)
+        self.assertIn("recovery_unconfirmed", self.check()["issues"])
+
+    def test_recovery_requires_all_acknowledgements_and_bounded_window(self):
+        self.add_recovery()
+        closing = self.evidence[2]["rows"][-1]
+        for key in ("waits", "reads"):
+            vector = closing["read_window"][key]
+            vector[1] += 1
+            self.assertIn("incomplete_recovery_barrier", self.check()["issues"])
+            vector[1] -= 1
+        closing["read_window"]["before_ns"] -= 2
+        self.assertIn("invalid_read_window", self.check()["issues"])
+
+    def test_timeout_preserves_missing_confirmation_evidence(self):
+        self.add_recovery()
+        closing = self.evidence[1]["rows"][-1]
+        wait = closing["recovery"]
+        for sample in (wait["last"], wait["confirmation"], closing["read_window"], closing):
+            sample["before_ns"] += 10**9
+            sample["after_ns"] += 10**9
+        for replica in self.evidence:
+            for key in ("reads", "waits"):
+                replica["rows"][-1]["read_window"][key][1] += 10**9
+        self.assertEqual(self.check()["issues"], ["recovery_timeout"])
+        del wait["confirmation"]["pgs"]
+        self.assertEqual(self.check()["issues"], ["incomplete_recovery_probes", "recovery_timeout"])
+
+    def test_recovery_rejects_downgrade_and_endpoint_substitution(self):
+        self.add_recovery()
+        self.evidence[1]["rows"][-1]["endpoint"] = self.launch["endpoints"][0]
+        self.assertIn("recovery_endpoint_changed", self.check()["issues"])
+        self.launch["publication_audit"]["version"] = 1
+        with self.assertRaisesRegex(ValueError, "unexpected recovery timeout"):
+            self.check()
+
+    def test_recovery_requires_reads_and_preserves_competing_findings(self):
+        self.reject_put()
+        self.add_recovery()
+        self.assertIn("incomplete_rejection_reads", self.check()["issues"])
+        closing = self.evidence[0]["rows"][-1]
+        start = closing["read_window"]["before_ns"]
+        read = dict(state="live", marker=None, request_id="R"*16, verified_bytes=1024, index=0)
+        batch = dict(run=self.launch["schedule"]["mutation_run"], reads=[read],
+                     manifest=self.launch["plan"]["members"][0])
+        closing["rejection_reads"] = dict(before_ns=start+1, after_ns=start+3, result=batch)
+        result = self.check()
+        self.assertEqual(result["recovery"][0]["rejection_reads"], dict(expected=1, verified=1))
+        self.assertEqual(result["issues"], ["rejected_put_published"])
+        read["marker"] = self.mutation["id"]
+        self.evidence[2]["rows"][-1]["recovery"]["confirmation"]["pgs"][0]["streams"] = 1
+        self.assertEqual(self.check()["issues"], ["recovery_unconfirmed", "rejected_generation_mismatch",
+                                                  "rejected_put_published"])
+        closing["rejection_reads"]["before_ns"] = start-1
+        self.assertIn("incomplete_rejection_reads", self.check()["issues"])
 
     def test_single_generator_two_actors_and_one_non_actor(self):
         rows = self.evidence[0]["rows"]

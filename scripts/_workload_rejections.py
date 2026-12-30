@@ -27,14 +27,14 @@ def expected_states(report):
     return rejected
 
 
-def observe(client, manifest, run, indexes, timeout=120):
+def observe(client, manifest, run, indexes, timeout=120, *, env=None):
     # The child flushes one JSON line per completed GET. A file preserves
     # even lines written just before subprocess.run kills a timed-out child.
     with tempfile.TemporaryFile() as output:
         batch = dict(before_ns=time.monotonic_ns())
         try:
             subprocess.run([client, "observe", manifest, run], input=json.dumps(indexes).encode(),
-                           stdout=output, timeout=timeout, check=True)
+                           stdout=output, timeout=timeout, check=True, env=env)
         except subprocess.TimeoutExpired:
             batch["error"] = "observation_timeout"
         except subprocess.CalledProcessError:
@@ -71,10 +71,11 @@ def capture(args, schedules, launches):
     return observations
 
 
-def verify(launches, reports, observations, earliest_ns, latest_ns):
+def verify(launches, reports, observations, earliest_ns, latest_ns, *, requests=None):
     issues = set()
     expected = {}
-    requests = set()
+    if requests is None:
+        requests = set()
     for name, report in reports.items():
         try:
             for attempt in report["mutations"]:

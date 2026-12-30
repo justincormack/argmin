@@ -1353,13 +1353,74 @@ another host, dropping a checksum, changing the closing epoch or swapping
 in the other trial's file failed verification at each of the three
 positions in both runs. Neither trial exercised rejection.
 
-Keep the capacity gate closed. Extend the replicated audit through
-verified recovery and post-rejection generation reads. The fixed tail
-does not establish either recovery or background reclaim drain. Controlled
-evidence tests distinguish a rejected attempt followed by a successful
-retry from publication by the rejected attempt. The generator still
-sends a single attempt. The standalone check assumes exclusive use
-and cannot rule out future work or certify background reclaim drain.
+#### Replicated recovery and generation checks
+
+[Multihost audit version 2](../guides/s3-workload.md#checking-replicated-publication-recovery)
+keeps every reader running through recovery and verification GETs.
+Each host checks its own frontend and every local metadata database.
+The coordinator waits for all recovery probes before starting reads,
+then waits for all read batches before requesting confirmation. Each
+host echoes the preceding phase's completion times in host order.
+Replay checks these acknowledgements, the local time bounds, the original
+process identities and unchanged database versions across the reads.
+Each replica retains probe and GET observations independently of log
+closure. A missing final watermark prevents confirmation while preserving
+identifiable generation and payload failures.
+
+On 2026-12-30 two dedicated debug deployments on grey1–3 used 16 PGs,
+EC 1+1, loopback S3 listeners and TLS peers. On the first deployment,
+three generators completed all 320 mixed arrivals. The audit recorded
+188 distinct commands, 376 copies, 56 PUTs, 15 DELETEs and no gaps.
+All three first probes found idle state after the two-second tail.
+
+**Open finding on grey1.** A separate single-generator plan used 96
+seeded 8 KiB objects, concurrency 96 and 480 PUT-GET arrivals over 1.6
+seconds. It missed 383 arrivals. Of the 97 dispatched, 96 succeeded
+and one PUT returned `SlowDown`. Both copies of each of the 288 commands
+agreed. The rejected PUT had no publication and a fresh GET verified
+the seeded object. There were no other request failures.
+
+Grey1 nevertheless **failed recovery**. Its first busy probe, last
+probe and confirmation showed one recovery registry entry, zero HTTP
+activity and no pending slots, write reservations, generation reservations
+or streams. The 12-second budget expired after 210 probes. A separate
+scrape still showed one entry 70 seconds after client exit. Both peers
+were idle. The frontend trace showed `drain_awaiting_authorized_recovery`
+for a generation reservation at epoch 11, PG 1, index 63. Both actors
+applied that position and advanced to 78. The waiting request succeeded
+and was distinct from the rejected PUT. The gauge reports registry
+size without the keys. It cannot identify which entry remained.
+
+Investigate retirement of local handoffs after another actor clears
+a slot. Capture the remaining registry position and state before
+attributing the timeout to that handoff. Keep this failure visible
+even when all publication counts and verification reads agree.
+
+On the second deployment, a throttled 8 MiB GET occupied grey1's sole
+HTTP permit. Each target request returned `SlowDown`. With a one-second
+tail and 15-second recovery budget, the first probe observed the active
+GET in all four cases. The other hosts were idle. Each rejection had
+zero publications and the verification GET matched the expected state.
+
+| Rejected operation | State verified | Additional wait on grey1 |
+| --- | --- | ---: |
+| PUT over seeded object | Seeded bytes, no marker | 5.02 s |
+| DELETE of seeded object | Seeded bytes, no marker | 5.68 s |
+| PUT after successful DELETE | Absent | 4.59 s |
+| PUT after successful overwrite | Earlier PUT marker and bytes | 4.64 s |
+
+A one-second recovery budget retained `recovery_timeout` even though
+the subsequent GET verified the seeded object. All controls returned
+nonzero client exits as expected. Replaying the archives reproduced
+the outcomes, including both timeout controls and both seeded PUT waits.
+
+Keep the capacity gate closed. Investigate the persistent recovery entry
+and establish the cost of this instrumentation before using release
+measurements. These checks assume exclusive use and cannot rule out
+future work or certify background reclaim drain. Controlled evidence
+tests distinguish a rejected attempt followed by a successful retry
+from publication by the rejected attempt. The generator still sends
+a single attempt.
 
 Independently audit the [durable publication history](../guides/metadata-command-stream.md)
 from before the first attempt through recovery and reconciliation. Cover

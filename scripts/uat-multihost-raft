@@ -44,6 +44,10 @@ Options:
                          CRUD rounds through every frontend before fault testing (default: 1)
   --startup-only         Stop after startup CRUD and cluster diagnostics
   --start-cluster        Start a cluster for ad hoc use; run no tests and leave it running
+  --loopback-debug-frontends
+                         With --start-cluster, use loopback S3 listeners and build with
+                         local-debug-endpoints,test-publication-audit
+  --debug-max-inflight N Limit requests per loopback debug frontend for admission trials
   --shutdown-cluster ID  Stop and remove a cluster previously started with --start-cluster
   --host-fault-driver P  Local executable invoked as P down|up HOST ADDRESS
   --quantitative         Enforce the sustained persistent-storage release gate
@@ -384,6 +388,8 @@ repeat_count="${ARGMIN_MULTIHOST_RAFT_REPEAT:-3}"
 startup_crud_rounds="${ARGMIN_MULTIHOST_RAFT_STARTUP_CRUD_ROUNDS:-1}"
 startup_only=0
 start_cluster=0
+loopback_debug_frontends=0
+debug_max_inflight=""
 shutdown_run_id=""
 host_fault_driver="${ARGMIN_MULTIHOST_RAFT_HOST_FAULT_DRIVER:-}"
 quantitative=0
@@ -502,6 +508,15 @@ while (($# > 0)); do
             startup_only=1
             shift
             ;;
+        --debug-max-inflight)
+            [[ $# -ge 2 && "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--debug-max-inflight requires a positive integer"
+            debug_max_inflight="$2"
+            shift 2
+            ;;
+        --loopback-debug-frontends)
+            loopback_debug_frontends=1
+            shift
+            ;;
         --start-cluster)
             start_cluster=1
             shift
@@ -547,6 +562,9 @@ done
 [[ "$lifecycle_root" == /* && "$lifecycle_root" != "/" ]] ||
     die "--lifecycle-root must be a non-root absolute path"
 [[ "$lifecycle_root" != *$'\n'* ]] || die "--lifecycle-root cannot contain a newline"
+[[ -z "$debug_max_inflight" || "$loopback_debug_frontends" == 1 ]] ||
+    die "--debug-max-inflight requires --loopback-debug-frontends"
+((!loopback_debug_frontends || start_cluster)) || die "--loopback-debug-frontends requires --start-cluster"
 if [[ -n "$shutdown_run_id" ]]; then
     ((start_cluster == 0)) || die "--shutdown-cluster cannot be combined with --start-cluster"
     [[ "$shutdown_run_id" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9]+$ ]] ||
@@ -738,6 +756,9 @@ command -v openssl >/dev/null 2>&1 || die "openssl is required to generate the t
 command -v scp >/dev/null 2>&1 || die "scp is required"
 
 if ((${#server_build[@]} != 0)); then
+    if ((loopback_debug_frontends)); then
+        server_build+=(--features "local-debug-endpoints,test-publication-audit")
+    fi
     build_cargo_binary binary argmin-s3 "${server_build[@]}"
 fi
 [[ -x "$binary" ]] || die "argmin-s3 binary is not executable: $binary"
@@ -1011,13 +1032,24 @@ control_port=$((port_base + 1))
 recovery_port=$((port_base + 2))
 storage_port=$((port_base + 3))
 frontend_port=$((port_base + 4))
+frontend_addresses=("${addresses[@]}")
+debug_setting=""
+if ((loopback_debug_frontends)); then
+    debug_setting=$'local_debug_endpoint = true\n'
+    if [[ -n "$debug_max_inflight" ]]; then
+        debug_setting+="max_inflight_requests = $debug_max_inflight"$'\n'
+    fi
+    for ((index = 0; index < host_count; index++)); do
+        frontend_addresses[index]="127.0.0.$((index + 1))"
+    done
+fi
 cluster_id="multihost-raft-$run_id"
 
 cat >"$manifest_path" <<EOF
 schema_version = 1
 
 [s3]
-account_id = "111122223333"
+${debug_setting}account_id = "111122223333"
 access_key_id = "argmin-multihost-primary"
 secret_access_key_ref = "file:$remote_run/material/s3-secret-access-key"
 sse_s3_wrapping_key_ref = "file:$remote_run/material/sse-s3-wrapping-key"
@@ -1208,7 +1240,7 @@ kind = "frontend"
 frontend_instance_id = "frontend-$number"
 admin_instance_id = "frontend-$number-admin"
 maintenance_instance_id = "frontend-$number-maintenance"
-s3_listen_addr = "${addresses[$((number - 1))]}:$frontend_port"
+s3_listen_addr = "${frontend_addresses[$((number - 1))]}:$frontend_port"
 trace_enabled = true
 trace_filter = "server_http,server_core,storage"
 trace_file = "$remote_run/logs/frontend-$number.trace"
@@ -1598,16 +1630,16 @@ wait_frontend_listener() {
         # Ad hoc clients can run entirely on the cluster's private network.
         # The other modes issue S3 requests from the deployment host.
         if ((start_cluster)); then
-            if remote_exec_quiet "$host" timeout 1 bash -c "echo >/dev/tcp/${addresses[$index]}/$frontend_port" >/dev/null 2>&1; then
+            if remote_exec_quiet "$host" timeout 1 bash -c "echo >/dev/tcp/${frontend_addresses[$index]}/$frontend_port" >/dev/null 2>&1; then
                 return 0
             fi
-        elif timeout 1 bash -c "echo >/dev/tcp/${addresses[$index]}/$frontend_port" >/dev/null 2>&1; then
+        elif timeout 1 bash -c "echo >/dev/tcp/${frontend_addresses[$index]}/$frontend_port" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.1
     done
     remote_exec_quiet "$host" tail -n 200 "$remote_run/logs/frontend-$number.log" >&2 || true
-    die "frontend-$number did not bind ${addresses[$index]}:$frontend_port"
+    die "frontend-$number did not bind ${frontend_addresses[$index]}:$frontend_port"
 }
 
 assert_all_service_units_active() {
@@ -2687,7 +2719,7 @@ if ((start_cluster)); then
         for ((number = 1; number <= host_count; number++)); do
             printf 'frontend_%d_id=%q\n' "$number" "frontend-$number"
             printf 'frontend_%d_endpoint=%q\n' "$number" \
-                "http://${addresses[$((number - 1))]}:$frontend_port"
+                "http://${frontend_addresses[$((number - 1))]}:$frontend_port"
         done
     } >"$lifecycle_file"
     chmod 600 "$lifecycle_file"
@@ -2696,7 +2728,7 @@ if ((start_cluster)); then
     echo "remote_run=$remote_run"
     echo "local_run=$local_run"
     for ((number = 1; number <= host_count; number++)); do
-        echo "frontend id=frontend-$number address=${addresses[$((number - 1))]}:$frontend_port endpoint=http://${addresses[$((number - 1))]}:$frontend_port"
+        echo "frontend id=frontend-$number address=${frontend_addresses[$((number - 1))]}:$frontend_port endpoint=http://${frontend_addresses[$((number - 1))]}:$frontend_port"
     done
     echo "s3_credentials access_key_id=argmin-multihost-primary secret_access_key=$s3_secret_access_key region=us-east-1"
     shutdown_command=(

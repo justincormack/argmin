@@ -1,6 +1,6 @@
 # Copyright The Argmin Authors.
 # SPDX-License-Identifier: Apache-2.0
-"""Standalone publication recovery checks on an otherwise idle fixture."""
+"""Publication recovery checks for one frontend and its local storage databases."""
 
 import sqlite3
 import time
@@ -99,23 +99,28 @@ def wait_for_idle(probe, scrape, seconds, tail_ns):
 
 
 def inside(sample, lower, upper):
-    return (type(sample["before_ns"]) is int and type(sample["after_ns"]) is int
+    return (isinstance(sample, dict) and type(sample.get("before_ns")) is int and type(sample.get("after_ns")) is int
             and lower <= sample["before_ns"] < sample["after_ns"] <= upper)
 
 
 def verify(start, end, tail_ns):
     """Return the recovery verdict and the allowed window for verification GETs."""
+    return verify_window(start, end, tail_ns, end["before_ns"], end["heads"])
+
+
+def verify_window(start, observations, tail_ns, upper, heads):
+    """A missing final log position prevents confirmation, even with idle probes."""
     try:
         opening = start["recovery"]
         seconds = start["recovery_timeout"]
-        wait = end["recovery"]
+        wait = observations["recovery"]
         last, final = wait["last"], wait["confirmation"]
         if (type(seconds) is not int or not 1 <= seconds <= 86400
                 or not inside(opening, 0, start["before_ns"]) or not idle(opening, start["heads"])
                 or type(wait["attempts"]) is not int or wait["attempts"] < 1
                 or type(wait["start_ns"]) is not int or wait["start_ns"] < tail_ns
-                or not inside(last, wait["start_ns"], end["before_ns"])
-                or not inside(final, last["after_ns"], end["before_ns"])):
+                or not inside(last, wait["start_ns"], upper)
+                or not inside(final, last["after_ns"], upper)):
             raise ValueError
         first = wait["first_busy"]
         if wait["attempts"] == 1:
@@ -126,12 +131,12 @@ def verify(start, end, tail_ns):
         elif "error" in first:
             if first["error"] != "probe_failed" or set(first) != {"error", "before_ns", "after_ns"}:
                 raise ValueError
-        elif not complete(first, len(end["heads"])) or not active(first):
+        elif not complete(first, len(start["heads"])) or not active(first):
             raise ValueError
         elapsed = last["after_ns"] - tail_ns
         if elapsed > seconds * 10**9:
             status = "timeout"
-        elif (not idle(last, end["heads"]) or not idle(final, end["heads"])
+        elif (heads is None or not idle(last, heads) or not idle(final, heads)
               or any(a["version_after"] != b["version"]
                      for a, b in zip(last["pgs"], final["pgs"], strict=True))):
             # These two passes use the same connections. A database write
@@ -142,4 +147,4 @@ def verify(start, end, tail_ns):
         return (dict(status=status, attempts=wait["attempts"], elapsed_us=elapsed // 1000),
                 last["after_ns"], final["before_ns"])
     except (KeyError, TypeError, ValueError):
-        return dict(status="invalid"), tail_ns, end["before_ns"]
+        return dict(status="invalid"), tail_ns, upper

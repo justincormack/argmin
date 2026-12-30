@@ -110,6 +110,45 @@ async def parallel(tasks, timeout):
     return results
 
 
+async def close_histories(args, state, agents):
+    # Complete each phase on every reachable host before starting the
+    # next. Echo local completion times to bind both barriers in replay.
+    async def phase(op, timeout, **kwargs):
+        async def call(i, agent):
+            result = await agent.call(op, **kwargs)
+            if isinstance(result, dict) and "report" in result:
+                # Late reply on the same SSH pipe. Preserve it before
+                # waiting for the next reply, even if the pipe then closes.
+                save(args.output / f"client-{i}.json", dict(result, late=True))
+                result = await agent.receive()
+            # An earlier phase can also time out while its reply is in
+            # flight. Drain stale acknowledgements without losing the log.
+            while isinstance(result, dict) and result.get("phase") in ("recover", "verify_reads"):
+                if result["phase"] == op and type(result.get("after_ns")) is int:
+                    return result["after_ns"]
+                result = await agent.receive()
+            if op != "finish_history" or not isinstance(result, dict) or "rows" not in result:
+                raise ValueError("missing recovery acknowledgement or replica history")
+            save(args.output / f"replica-{i}.json", result)
+
+        replies = await asyncio.gather(*(asyncio.wait_for(call(i, c), timeout)
+                                         for i, c in enumerate(agents)), return_exceptions=True)
+        for i, result in enumerate(replies):
+            if isinstance(result, Exception):
+                state["issues"].append(f"replica {i} {op}: {result!r}")
+                replies[i] = None
+        return replies
+
+    tail = args.audit_publications
+    seconds = state.get("publication_audit", {}).get("recovery_timeout")
+    if seconds:
+        waits = await phase("recover", tail + seconds + 30)
+        reads = await phase("verify_reads", 150, waits=waits)
+        await phase("finish_history", 90, reads=reads)
+    else:
+        await phase("finish_history", tail + 90)
+
+
 async def collect_reports(args, state, agents, members, configs, timeout):
     """Close the observation window on every reachable node, even after client loss."""
     reports = {}
@@ -126,20 +165,7 @@ async def collect_reports(args, state, agents, members, configs, timeout):
         state["client_exits"] = await parallel([measure(i, c) for i, c in enumerate(agents[:len(members)])], timeout+15)
     finally:
         if args.audit_publications is not None:
-            async def finish_history(i, agent):
-                evidence = await agent.call("finish_history")
-                # A timed-out run may still have its reply queued on the
-                # sequential SSH pipe. Persist it before waiting again, even
-                # if the connection then drops before the history arrives.
-                if isinstance(evidence, dict) and "report" in evidence:
-                    save(args.output / f"client-{i}.json", dict(evidence, late=True))
-                    evidence = await agent.receive()
-                save(args.output / f"replica-{i}.json", evidence)
-
-            try:
-                await parallel([finish_history(i, c) for i, c in enumerate(agents)], args.audit_publications + 90)
-            except ValueError as exc:
-                state["issues"].append(f"replica collection: {exc}")
+            await close_histories(args, state, agents)
             state["publications"] = replay(args.output)
             state["issues"].extend(state["publications"]["issues"])
     return reports
@@ -180,10 +206,15 @@ async def execute(args, state):
         if not 1 <= args.audit_publications <= 86400:
             raise ValueError("expected a publication tail of 1 to 86400 seconds")
         binaries.append(args.publication_decoder)
+        modules = ["_workload_log"]
+        if args.recovery_timeout:
+            modules.extend(["_workload", "_workload_rpc", "_workload_recovery", "_workload_rejections"])
         init.update(decoder=spec(args.publication_decoder),
-                    log_reader=Path(__file__).with_name("_workload_log.py").read_text())
+                    modules={m: Path(__file__).with_name(m + ".py").read_text() for m in modules})
         state["publication_audit"] = dict(version=1, tail_seconds=args.audit_publications,
                                           decoder_sha256=init["decoder"]["sha256"])
+        if args.recovery_timeout:
+            state["publication_audit"].update(version=2, recovery_timeout=args.recovery_timeout)
     try:
         state["hosts"] = await parallel([c.open(binaries, init) for c in agents], 120)
         if len({h["machine"] for h in state["hosts"]}) != len(agents):
@@ -237,7 +268,8 @@ async def execute(args, state):
             runs = {f"client-{i}": schedule["mutation_run"] for i in range(len(clients))}
             openings = await parallel([
                 c.call("history", number=i+1, pg_count=meta["storage"]["pg_count"],
-                       runs=runs, tail_seconds=args.audit_publications)
+                       runs=runs, tail_seconds=args.audit_publications, endpoint=meta["endpoints"][i],
+                       recovery_timeout=args.recovery_timeout)
                 for i, c in enumerate(agents)], 30)
             state["publication_audit"]["openings"] = openings
             preflight(state, runs)
@@ -301,7 +333,9 @@ def main():
             sub.add_argument("schedule", type=Path)
             sub.add_argument("output", type=Path)
             sub.add_argument("--audit-publications", type=int, metavar="TAIL_SECONDS",
-                             help="audit all acting replicas through a fixed tail, implies --record-mutations")
+                             help="audit all acting replicas through a minimum tail, implies --record-mutations")
+            sub.add_argument("--recovery-timeout", type=int, metavar="SECONDS",
+                             help="wait for replicated recovery after the tail and verify rejected writes")
             sub.add_argument("--publication-decoder", type=Path, default=Path("target/debug/workload-publications"))
             sub.add_argument("--record-mutations", action="store_true",
                              help="tag scheduled PUTs and collect mutation attempts on freshly seeded datasets")
@@ -311,6 +345,8 @@ def main():
             sub.add_argument("--lead-seconds", type=int, default=5)
     args = parser.parse_args()
     if args.op == "run":
+        if args.recovery_timeout is not None and (not args.audit_publications or not 1 <= args.recovery_timeout <= 86400):
+            parser.error("--recovery-timeout requires --audit-publications and 1..86400 seconds")
         args.output.mkdir(mode=0o700)
     state = dict(operation=args.op, issues=[])
     try:

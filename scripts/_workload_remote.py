@@ -88,7 +88,63 @@ def routes(number):
     return dict(epoch=int(diagnostics.split()[0].split("=")[1]), routes=sorted(rows, key=lambda r: r["pg"]))
 
 
-def start_history(directory, msg):
+class Recovery:
+    """Independent SQLite connections while the reader keeps polling."""
+
+    def __init__(self, stack, msg):
+        from urllib.parse import urlsplit
+        import http.client
+        import ipaddress
+        from _workload import scrape
+        import _workload_recovery as recovery
+
+        self.probe = Replica(stack, msg["number"], msg["pg_count"])
+        self.endpoint = msg["endpoint"]
+        endpoint = urlsplit(self.endpoint)
+        if endpoint.scheme != "http" or not ipaddress.ip_address(endpoint.hostname).is_loopback:
+            raise ValueError("expected a loopback debug frontend")
+
+        def runtime():
+            try:
+                return scrape(endpoint, None)
+            except (OSError, ValueError, http.client.HTTPException):
+                return {}
+
+        self.runtime = runtime
+        self.seconds = msg["recovery_timeout"]
+        self.opening = recovery.snapshot(self.probe, runtime)
+        if not recovery.idle(self.opening):
+            raise ValueError("recovery preflight requires idle databases and frontend gauges")
+        self.wait = {}
+        self.reads = {}
+        self.window = {}
+
+    def recover(self, tail_ns):
+        import _workload_recovery as recovery
+        self.wait = recovery.wait_for_idle(self.probe, self.runtime, self.seconds, tail_ns)
+        return self.wait["last"]["after_ns"]
+
+    def observe(self, directory, env, report, waits):
+        import _workload_rejections as rejections
+        self.window.update(waits=waits, before_ns=time.monotonic_ns())
+        if report:
+            try:
+                indexes = sorted(rejections.expected_states(report))
+                if indexes:
+                    self.reads = rejections.observe(directory / "s3-workload", directory / "manifest.json",
+                                                    report["config"]["mutation_run"], indexes, env=env)
+            except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+                self.reads = dict(error="observation_failed")
+        self.window["after_ns"] = time.monotonic_ns()
+        return self.window["after_ns"]
+
+    def confirm(self, reads):
+        import _workload_recovery as recovery
+        self.window["reads"] = reads
+        self.wait["confirmation"] = recovery.snapshot(self.probe, self.runtime)
+
+
+def start_history(directory, msg, recovery):
     from _workload_log import LogReader
 
     number = msg["number"]
@@ -118,6 +174,10 @@ def start_history(directory, msg):
                     row = dict(boundary=name, format_version=2, runs=msg["runs"], roles=identities,
                                routing=routing, heads=heads, before_ns=before, after_ns=time.monotonic_ns(),
                                exited_ns=exited, watermark_count=reader.watermark_count)
+                    if recovery:
+                        row.update(format_version=4, endpoint=recovery.endpoint)
+                        if name == "start":
+                            row.update(recovery=recovery.opening, recovery_timeout=recovery.seconds)
                     if name == "start":
                         preflight.update(row)
                     print(json.dumps(row), file=reader.out)
@@ -140,19 +200,41 @@ def start_history(directory, msg):
     if errors:
         raise ValueError(errors[0])
 
-    def finish():
+    def tail():
         nonlocal exited
-        # This message follows receipt of every client's final report.
+        # The coordinator has finished waiting for every client call.
         exited = time.monotonic_ns()
+        deadline = exited + msg["tail_seconds"] * 10**9
         time.sleep(msg["tail_seconds"])
+        return deadline
+
+    def finish():
+        if exited is None:
+            tail()
+        # The final scan can fail after the verification GETs have completed.
+        # Keep their evidence outside the reader's stream and never fabricate
+        # a closing watermark when only a prefix of the log is available.
+        result = dict(number=number, errors=errors)
+        if recovery:
+            result["observations"] = dict(runs=msg["runs"], endpoint=recovery.endpoint,
+                                          exited_ns=exited, recorded_ns=time.monotonic_ns(),
+                                          recovery=recovery.wait, read_window=recovery.window,
+                                          rejection_reads=recovery.reads)
         stop.set()
         thread.join()
-        if path.stat().st_size > 64 * 1024**2:
-            raise ValueError("replica history too large")
-        with path.open() as rows:
-            return dict(number=number, errors=errors, rows=[json.loads(line) for line in rows])
+        rows = []
+        try:
+            with path.open("rb") as history:
+                for line in history:
+                    if history.tell() > 64 * 1024**2:
+                        raise ValueError("replica history too large")
+                    rows.append(json.loads(line))
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+        result["rows"] = rows or [preflight]
+        return result
 
-    return preflight, finish
+    return preflight, tail, finish
 
 
 def observe(number, pg_count, stop, samples):
@@ -314,7 +396,7 @@ def receive_binary(source, binary, spec):
     binary.chmod(0o700)
 
 
-def serve(directory):
+def serve(directory, stack):
     root = Path.cwd()
     source = sys.stdin.buffer
     init = json.loads(source.readline())
@@ -324,7 +406,10 @@ def serve(directory):
     receive_binary(source, binary, init)
     if "decoder" in init:
         receive_binary(source, directory / "workload-publications", init["decoder"])
-        (directory / "_workload_log.py").write_text(init["log_reader"])
+        for module, code in init["modules"].items():
+            if not re.fullmatch("_workload[a-z_]*", module):
+                raise ValueError("invalid workload helper")
+            (directory / (module + ".py")).write_text(code)
         sys.path.insert(0, str(directory))
     env = dict(os.environ, ARGMIN_WORKLOAD_ACCESS_KEY="argmin-multihost-primary",
                ARGMIN_WORKLOAD_SECRET_KEY=Path("material/s3-secret-access-key").read_text().strip())
@@ -333,14 +418,24 @@ def serve(directory):
     reply(dict(host=platform.node(), kernel=platform.release(), cpus=os.cpu_count(),
                machine=machine,
                disk=disk.strip(), arch=platform.machine(), ticks_per_second=os.sysconf("SC_CLK_TCK")))
+    report = None
     for line in source:
         msg = json.loads(line)
         op = msg["command"]
         if op == "history":
-            opening, finish_history = start_history(directory, msg)
+            recovery = Recovery(stack, msg) if msg.get("recovery_timeout") else None
+            opening, tail, finish_history = start_history(directory, msg, recovery)
             reply(opening)
             continue
+        if op == "recover":
+            reply(dict(phase=op, after_ns=recovery.recover(tail())))
+            continue
+        if op == "verify_reads":
+            reply(dict(phase=op, after_ns=recovery.observe(directory, env, report, msg["waits"])))
+            continue
         if op == "finish_history":
+            if recovery:
+                recovery.confirm(msg["reads"])
             reply(dict(machine=machine, cluster_sha256=init["cluster_sha256"],
                        decoder_sha256=init["decoder"]["sha256"], **finish_history()))
             continue
@@ -374,10 +469,11 @@ def serve(directory):
         child = subprocess.run(args, env=env, timeout=msg["timeout"], stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE)
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        reply(dict(status=child.returncode, report=json.loads(child.stdout) if child.stdout else None,
+        report = json.loads(child.stdout) if child.stdout else None
+        reply(dict(status=child.returncode, report=report,
                    client_cpu_s=after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime))
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="workload-") as tmp:
-        serve(Path(tmp))
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="workload-") as tmp, contextlib.ExitStack() as stack:
+        serve(Path(tmp), stack)

@@ -25,7 +25,7 @@ from _workload_mutations import check_request_ids, recording_schedule, save_laun
 from _workload_publications import record_history, reconcile
 from _workload_rpc import summary_lines as rpc_summary_lines
 from _workload_debt import Probe, evaluate, quiet, safety_scan
-from _workload import admission_lines, audit_progress, join, parse_metrics, phase_summary
+from _workload import admission_lines, audit_progress, join, phase_summary, scrape
 
 
 def process(pid):
@@ -62,24 +62,6 @@ def host(data_dir):
             "free_bytes": shutil.disk_usage(data_dir).free,
             "rx_bytes": sum(int(n[0]) for n in network), "tx_bytes": sum(int(n[8]) for n in network),
             "disk": dict(zip(fields, map(int, disk.read_text().split()))) if disk.exists() else None}
-
-
-def scrape(endpoint, context):
-    if endpoint.scheme == "https":
-        conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=1, context=context)
-    else:
-        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=1)
-    try:
-        conn.request("GET", "/__argmin/debug/metrics")
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError(f"HTTP {response.status}")
-        body = response.read(8_388_609)
-        if len(body) > 8_388_608:
-            raise ValueError("metrics too large")
-        return parse_metrics(body.decode())
-    finally:
-        conn.close()
 
 
 def sample(args, endpoint, context, clients, probe):

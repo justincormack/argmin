@@ -1,8 +1,9 @@
 # Copyright The Argmin Authors.
 # SPDX-License-Identifier: Apache-2.0
-"""Offline analysis for the single-host scheduled workload collector."""
+"""Debug metrics collection and single-host workload analysis."""
 
 from collections import Counter
+import http.client
 import re
 
 import _workload_rpc as rpc
@@ -57,6 +58,24 @@ ADMISSION = re.compile(
     r'\{(?:method|class)="([A-Za-z_]+)",event="([a-z_]+)"\}')
 HTTP_GAUGE = re.compile(r'http_admission_(waiting|active)\{method="([A-Z]+)"\}')
 WORK_GAUGE = re.compile(r'background_work_(active|limit)\{class="([a-z_]+)"\}')
+
+
+def scrape(endpoint, context):
+    if endpoint.scheme == "https":
+        conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=1, context=context)
+    else:
+        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=1)
+    try:
+        conn.request("GET", "/__argmin/debug/metrics")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        body = response.read(8_388_609)
+        if len(body) > 8_388_608:
+            raise ValueError("metrics too large")
+        return parse_metrics(body.decode())
+    finally:
+        conn.close()
 
 
 def parse_metrics(body):

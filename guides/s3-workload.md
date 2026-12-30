@@ -1183,9 +1183,56 @@ index count once. Different positions remain distinct even for the same
 mutation. Poll order and batch sizes may differ. Review `summary.json`
 separately for client exits, clock checks, misses and failed actions.
 
-This checks publication through the fixed tail only. It does not establish
-replicated recovery, verify the generation left after a rejected attempt
-or measure sustainable capacity. Clean up as in the multihost example.
+Without `--recovery-timeout`, multihost audit version 1 checks publication
+through the fixed tail only. Use version 2 below to check recovery and
+rejected generations. Clean up as in the multihost example.
+
+### Checking replicated publication recovery
+
+Start a fresh cluster using the multihost example with
+`--loopback-debug-frontends`. This option adds
+`local-debug-endpoints,test-publication-audit` when the script builds
+the server. A prebuilt binary must already include both features.
+Keep the hosts private. Debug endpoints expose unauthenticated diagnostics.
+Frontend N serves S3 and debug HTTP on `127.0.0.N` on its own host.
+Use `127.0.0.1` in the first host's bucket creation and deletion commands.
+Storage and Raft keep their configured peer addresses. For controlled
+admission experiments only, add `--debug-max-inflight 1` at cluster startup
+to limit each frontend to one in-flight request.
+
+After preparing the plan, run the audit with an explicit recovery budget.
+
+```bash
+"${workload[@]}" run "$work/plan.json" "$fixtures/distributed.json" "$work/recovery" \
+  --audit-publications 2 --recovery-timeout 30 \
+  --publication-decoder target/release/workload-publications
+python3 -B scripts/_workload_replicas.py "$work/recovery"
+```
+
+Each host checks the [standalone recovery conditions](#checking-standalone-publication-recovery)
+at preflight and again after its local tail. The tail starts when the
+host receives the coordinator's recovery request after client collection.
+The budget of 1 to 86400 seconds starts at tail expiry and includes the
+delay to the first completed probe. A timeout remains a failure even
+when a later read succeeds.
+
+All storage readers continue polling while the coordinator waits for
+each frontend, including those without generators. After the wait each
+generator issues fresh GETs through its original frontend for keys with
+a PUT or DELETE `SlowDown`. Every host confirms idle runtime gauges,
+unchanged SQLite data versions and matching applied heads after the last
+batch. Replay checks the two sets of acknowledgements in host order and
+each host's own monotonic interval. Monotonic timestamps from different
+hosts are never subtracted. A missing participant prevents confirmation.
+
+Inspect `publications.recovery` in host order for wait times, attempts,
+status and generation checks. The `observations` field in `replica-N.json`
+holds the first busy probe, final probe, read batch and confirmation
+separately from the log rows. Earlier archives stored them in the closing
+record. If the final scan fails, replay still checks the completed GETs
+and reports the incomplete history. It cannot confirm recovery without
+a closing watermark. These checks cover the observed publication path on a static deployment. They
+cannot certify reclaim drain, future inactivity or sustainable capacity.
 
 ## Comparing release builds
 

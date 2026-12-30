@@ -1,12 +1,14 @@
 # Copyright The Argmin Authors.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay a fixed-tail multihost publication audit from its private run directory."""
+"""Replay a multihost publication audit from its private run directory."""
 
 import json
 from pathlib import Path
 import re
 import sys
 
+import _workload_recovery as recovery
+import _workload_rejections as rejections
 from _workload_distributed import partition, validate_plan, validate_report
 from _workload_publications import audit_attempts, read_history, unsigned, valid_position
 
@@ -34,20 +36,98 @@ def preflight(launch, runs):
         raise ValueError("missing replica preflight")
     routing = openings[0]["routing"]
     routes = acting_sets(routing, launch["storage"], hosts)
-    for row, processes in zip(openings, launch["roles_before"], strict=True):
+    audit = launch["publication_audit"]
+    recovering = audit["version"] == 2
+    if recovering:
+        seconds = audit.get("recovery_timeout")
+        if not unsigned(seconds, 86400) or not seconds:
+            raise ValueError("invalid recovery timeout")
+    elif "recovery_timeout" in audit:
+        raise ValueError("unexpected recovery timeout")
+    for i, (row, processes) in enumerate(zip(openings, launch["roles_before"], strict=True)):
         roles = {name: data["identity"] for name, data in processes.items()}
         if (set(roles) != {"storage", "frontend", "control"} or row["roles"] != roles
                 or any(not re.fullmatch("[1-9][0-9]*:[0-9]+", v) for v in roles.values())
                 or row["routing"] != routing or row["runs"] != runs
-                or row["boundary"] != "start" or row["format_version"] != 2
+                or row["boundary"] != "start" or row["format_version"] != (4 if recovering else 2)
                 or len(row["heads"]) != len(routes)
                 or any(h["pending"] or not valid_position(h) for h in row["heads"])):
             raise ValueError("invalid replica preflight")
+        if recovering:
+            if (row["endpoint"] != launch["endpoints"][i] or row["recovery_timeout"] != seconds
+                    or not recovery.idle(row["recovery"], row["heads"])
+                    or not recovery.inside(row["recovery"], 0, row["before_ns"])):
+                raise ValueError("invalid recovery preflight")
     for pg, route in enumerate(routes):
         heads = [openings[n-1]["heads"][pg] for n in route["actors"]]
         if any(h["epoch"] != route["epoch"] or h != heads[0] for h in heads):
             raise ValueError(f"replicas disagree at preflight in PG {pg}")
     return routes
+
+
+def verify_recovery(histories, evidence, tail, clients, reports, issues):
+    # Monotonic clocks on different machines cannot be compared. Each
+    # phase echoes the preceding acknowledgements in host order.
+    hosts = len(evidence)
+    waits = [None] * hosts
+    reads = [None] * hosts
+    summaries = [None] * hosts
+    windows = [None] * hosts
+    requests = {a["request_id"] for report in reports.values() for a in report["mutations"]
+                if isinstance(a, dict) and isinstance(a.get("request_id"), str)}
+    for number, (opening, closing, _) in histories.items():
+        i = number - 1
+        # Earlier captures kept these observations in the closing record.
+        observed = evidence[i].get("observations")
+        if observed is None and closing and "recovery" in closing:
+            observed = dict(closing, recorded_ns=closing["before_ns"])
+        if not isinstance(observed, dict):
+            issues.add("missing_recovery_observations")
+            continue
+        recorded, exited = observed.get("recorded_ns"), observed.get("exited_ns")
+        if (observed.get("runs") != opening["runs"] or not unsigned(exited) or exited < opening["after_ns"]
+                or not unsigned(recorded) or recorded < exited + tail * 10**9):
+            issues.add("invalid_recovery_observations")
+            continue
+        if closing and (exited != closing["exited_ns"] or recorded > closing["before_ns"]):
+            issues.add("invalid_recovery_observations")
+        heads = closing["heads"] if closing else None
+        summary, lower, upper = recovery.verify_window(opening, observed, exited + tail * 10**9, recorded, heads)
+        summaries[i] = summary
+        if summary["status"] != "idle":
+            issues.add("recovery_" + summary["status"])
+        # The deadline verdict takes priority over idleness. Report missing
+        # observations independently even on a known timeout.
+        if summary["status"] == "timeout" and any(
+                not recovery.complete(observed["recovery"][key], len(opening["heads"]))
+                for key in ("last", "confirmation")):
+            issues.add("incomplete_recovery_probes")
+        if (observed.get("endpoint") != opening["endpoint"]
+                or closing and closing.get("endpoint") != opening["endpoint"]):
+            issues.add("recovery_endpoint_changed")
+        window = windows[i] = observed.get("read_window")
+        if not recovery.inside(window, lower, upper):
+            issues.add("invalid_read_window")
+        else:
+            waits[i] = lower
+            reads[i] = window["after_ns"]
+            lower, upper = window["before_ns"], window["after_ns"]
+        name = f"client-{i}"
+        batch = observed.get("rejection_reads")
+        if name in reports:
+            observations = {} if batch == {} else {name: batch}
+            result, findings = rejections.verify({name: clients[name]}, {name: reports[name]},
+                                                  observations, lower, upper, requests=requests)
+            summary["rejection_reads"] = result
+            issues.update(findings)
+        elif name in clients or batch != {}:
+            issues.add("incomplete_rejection_reads")
+
+    for window in windows:
+        if (not isinstance(window, dict) or None in waits or None in reads
+                or window.get("waits") != waits or window.get("reads") != reads):
+            issues.add("incomplete_recovery_barrier")
+    return summaries
 
 
 def verify(launch, reports, evidence):
@@ -58,7 +138,7 @@ def verify(launch, reports, evidence):
     tail = audit["tail_seconds"]
     machines = [host["machine"] for host in launch["hosts"]]
     hosts = len(machines)
-    if (audit["version"] != 1 or not unsigned(tail, 86400) or not tail
+    if (audit["version"] not in (1, 2) or not unsigned(tail, 86400) or not tail
             or hosts != len(launch["endpoints"]) or len(set(machines)) != hosts
             or len(launch["roles_before"]) != hosts or len(evidence) != hosts
             or any(not re.fullmatch("[a-f0-9]{64}", digest) for digest in
@@ -108,7 +188,7 @@ def verify(launch, reports, evidence):
         if not closing:
             issues.add("missing_replica_boundary")
         else:
-            if closing.get("format_version") != 2 or len(closing["heads"]) != len(routes):
+            if closing.get("format_version") != opening["format_version"] or len(closing["heads"]) != len(routes):
                 raise ValueError("invalid replica boundary")
             if closing["roles"] != opening["roles"]:
                 issues.add("cluster_process_changed")
@@ -145,7 +225,10 @@ def verify(launch, reports, evidence):
     known = {name: clients[name] for name in available}
     puts, deletes, findings = audit_attempts(known, available, seen, 2)
     issues.update(findings)
-    return dict(commands=len(seen), copies=sum(map(len, copies.values())), puts=puts, deletes=deletes,
+    extra = {}
+    if audit["version"] == 2:
+        extra["recovery"] = verify_recovery(histories, evidence, tail, clients, available, issues)
+    return dict(**extra, commands=len(seen), copies=sum(map(len, copies.values())), puts=puts, deletes=deletes,
                 watermarks=watermarks, gaps=gaps, tail_seconds=tail, issues=sorted(issues))
 
 
