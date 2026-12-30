@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import sys
 
+import _workload_deadline as deadline
+import _workload_metrics as metrics
 import _workload_recovery as recovery
 import _workload_rejections as rejections
 from _workload_distributed import partition, validate_plan, validate_report
@@ -37,7 +39,8 @@ def preflight(launch, runs):
     routing = openings[0]["routing"]
     routes = acting_sets(routing, launch["storage"], hosts)
     audit = launch["publication_audit"]
-    recovering = audit["version"] == 2
+    recovering = audit["version"] in (2, 3, 4)
+    version = {1: 2, 2: 4, 3: 6, 4: 6}[audit["version"]]
     if recovering:
         seconds = audit.get("recovery_timeout")
         if not unsigned(seconds, 86400) or not seconds:
@@ -49,7 +52,7 @@ def preflight(launch, runs):
         if (set(roles) != {"storage", "frontend", "control"} or row["roles"] != roles
                 or any(not re.fullmatch("[1-9][0-9]*:[0-9]+", v) for v in roles.values())
                 or row["routing"] != routing or row["runs"] != runs
-                or row["boundary"] != "start" or row["format_version"] != (4 if recovering else 2)
+                or row["boundary"] != "start" or row["format_version"] != version
                 or len(row["heads"]) != len(routes)
                 or any(h["pending"] or not valid_position(h) for h in row["heads"])):
             raise ValueError("invalid replica preflight")
@@ -58,6 +61,13 @@ def preflight(launch, runs):
                     or not recovery.idle(row["recovery"], row["heads"])
                     or not recovery.inside(row["recovery"], 0, row["before_ns"])):
                 raise ValueError("invalid recovery preflight")
+            if audit["version"] in (3, 4):
+                source = row["recovery"]["source"]
+                if (not metrics.valid_source(source) or source["server"] != roles["frontend"]
+                        or source["host"] != launch["hosts"][i]["host"]
+                        or source["path"] != f"{audit['socket_root']}/fe-{i+1}.sock"
+                        or not metrics.valid_probe(row["recovery"], source, len(routes))):
+                    raise ValueError("wrong recovery socket")
     for pg, route in enumerate(routes):
         heads = [openings[n-1]["heads"][pg] for n in route["actors"]]
         if any(h["epoch"] != route["epoch"] or h != heads[0] for h in heads):
@@ -65,7 +75,37 @@ def preflight(launch, runs):
     return routes
 
 
-def verify_recovery(histories, evidence, tail, clients, reports, issues):
+def socket_recovery(opening, closing, observed, tail, clock, stream, issues):
+    source = opening["recovery"]["source"]
+    recorded = observed["recorded_ns"]
+    window = observed["window"]
+    if closing and (window != closing.get("window") or recorded > closing["before_ns"]):
+        issues.add("invalid_recovery_observations")
+    end = dict(before_ns=recorded, heads=closing["heads"] if closing else None,
+               recovery=observed["recovery"])
+    summary, lower, upper = metrics.verify(dict(opening, server_identity=opening["roles"]["frontend"]),
+                                           end, window["tail_ns"], source, stream)
+    if not clock or summary["status"] == "invalid":
+        summary["status"] = "invalid"
+        return summary, lower, upper, None
+    anchor, exits, timing = clock
+    ack = timing["completed_ns"]
+    start = deadline.bounds(anchor, observed["recovery"]["start_ns"])
+    finish = deadline.bounds(anchor, lower)
+    status = deadline.classify(exits, start, finish, tail, opening["recovery_timeout"])
+    if (anchor["boot"] != source["boot_id"] or anchor["remote_ns"] < opening["after_ns"]
+            or (closing and not closing["before_ns"] <= closing["after_ns"] <= timing["after"]["remote_ns"])
+            or not lower <= ack <= upper
+            or deadline.event_bounds(anchor, timing["after"], ack)[0] > timing["ack_ns"]):
+        issues.add("invalid_recovery_acknowledgement")
+        status = "invalid"
+    if status != "idle":
+        summary["status"] = status
+    summary["finish_bounds_ns"] = list(finish)
+    return summary, lower, upper, ack
+
+
+def verify_recovery(histories, evidence, tail, clients, reports, issues, clocks=None, directory=None):
     # Monotonic clocks on different machines cannot be compared. Each
     # phase echoes the preceding acknowledgements in host order.
     hosts = len(evidence)
@@ -84,21 +124,32 @@ def verify_recovery(histories, evidence, tail, clients, reports, issues):
         if not isinstance(observed, dict):
             issues.add("missing_recovery_observations")
             continue
-        recorded, exited = observed.get("recorded_ns"), observed.get("exited_ns")
-        if (observed.get("runs") != opening["runs"] or not unsigned(exited) or exited < opening["after_ns"]
-                or not unsigned(recorded) or recorded < exited + tail * 10**9):
+        if observed.get("runs") != opening["runs"]:
             issues.add("invalid_recovery_observations")
-            continue
-        if closing and (exited != closing["exited_ns"] or recorded > closing["before_ns"]):
-            issues.add("invalid_recovery_observations")
-        heads = closing["heads"] if closing else None
-        summary, lower, upper = recovery.verify_window(opening, observed, exited + tail * 10**9, recorded, heads)
+        if clocks is not None:
+            try:
+                summary, lower, upper, ack = socket_recovery(
+                    opening, closing, observed, tail, clocks[i], directory / f"recovery-{i}.jsonl", issues)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                issues.add("invalid_recovery_observations")
+                summary, lower, upper, ack = dict(status="invalid"), 0, 2**64, None
+        else:
+            recorded, exited = observed.get("recorded_ns"), observed.get("exited_ns")
+            if (not unsigned(exited) or exited < opening["after_ns"]
+                    or not unsigned(recorded) or recorded < exited + tail * 10**9):
+                issues.add("invalid_recovery_observations")
+                continue
+            if closing and (exited != closing["exited_ns"] or recorded > closing["before_ns"]):
+                issues.add("invalid_recovery_observations")
+            heads = closing["heads"] if closing else None
+            summary, lower, upper = recovery.verify_window(opening, observed, exited + tail * 10**9, recorded, heads)
+            ack = lower
         summaries[i] = summary
         if summary["status"] != "idle":
             issues.add("recovery_" + summary["status"])
         # The deadline verdict takes priority over idleness. Report missing
         # observations independently even on a known timeout.
-        if summary["status"] == "timeout" and any(
+        if clocks is None and summary["status"] == "timeout" and any(
                 not recovery.complete(observed["recovery"][key], len(opening["heads"]))
                 for key in ("last", "confirmation")):
             issues.add("incomplete_recovery_probes")
@@ -109,7 +160,7 @@ def verify_recovery(histories, evidence, tail, clients, reports, issues):
         if not recovery.inside(window, lower, upper):
             issues.add("invalid_read_window")
         else:
-            waits[i] = lower
+            waits[i] = ack
             reads[i] = window["after_ns"]
             lower, upper = window["before_ns"], window["after_ns"]
         name = f"client-{i}"
@@ -130,7 +181,7 @@ def verify_recovery(histories, evidence, tail, clients, reports, issues):
     return summaries
 
 
-def verify(launch, reports, evidence):
+def verify(launch, reports, evidence, directory=None):
     plan = launch["plan"]
     schedule = launch["schedule"]
     start = launch["start_unix_us"]
@@ -138,7 +189,7 @@ def verify(launch, reports, evidence):
     tail = audit["tail_seconds"]
     machines = [host["machine"] for host in launch["hosts"]]
     hosts = len(machines)
-    if (audit["version"] not in (1, 2) or not unsigned(tail, 86400) or not tail
+    if (type(audit["version"]) is not int or audit["version"] not in (1, 2, 3, 4) or not unsigned(tail, 86400) or not tail
             or hosts != len(launch["endpoints"]) or len(set(machines)) != hosts
             or len(launch["roles_before"]) != hosts or len(evidence) != hosts
             or any(not re.fullmatch("[a-f0-9]{64}", digest) for digest in
@@ -179,7 +230,8 @@ def verify(launch, reports, evidence):
                 or replica["cluster_sha256"] != launch["cluster_sha256"]
                 or replica["decoder_sha256"] != audit["decoder_sha256"]):
             raise ValueError(f"wrong replica identity on node {number}")
-        opening, closing, commands, count, missing, findings = read_history(replica["rows"], runs, tail)
+        local_tail = None if audit["version"] in (3, 4) else tail
+        opening, closing, commands, count, missing, findings = read_history(replica["rows"], runs, local_tail)
         issues.update(findings)
         if replica["errors"] != []:
             issues.add("replica_collection_error")
@@ -226,8 +278,9 @@ def verify(launch, reports, evidence):
     puts, deletes, findings = audit_attempts(known, available, seen, 2)
     issues.update(findings)
     extra = {}
-    if audit["version"] == 2:
-        extra["recovery"] = verify_recovery(histories, evidence, tail, clients, available, issues)
+    if audit["version"] in (2, 3, 4):
+        clocks = deadline.replay(launch, directory, evidence, issues) if audit["version"] in (3, 4) else None
+        extra["recovery"] = verify_recovery(histories, evidence, tail, clients, available, issues, clocks, directory)
     return dict(**extra, commands=len(seen), copies=sum(map(len, copies.values())), puts=puts, deletes=deletes,
                 watermarks=watermarks, gaps=gaps, tail_seconds=tail, issues=sorted(issues))
 
@@ -253,7 +306,7 @@ def replay(directory):
             replicas.append(read(f"replica-{i}"))
         except (OSError, ValueError):
             replicas.append(None)
-    result = verify(launch, reports, replicas)
+    result = verify(launch, reports, replicas, directory)
     if late:
         result["issues"] = sorted([*result["issues"], "late_client_report"])
     return result

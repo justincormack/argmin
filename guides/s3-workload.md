@@ -1212,8 +1212,8 @@ creation time support on the launcher and each host for
 [cleanup after interruptions](testing.md).
 
 The [standalone collector](#checking-standalone-publication-recovery)
-can use this socket. Replicated version 2 recovery still uses debug HTTP. Do not use the socket alone as proof
-of recovery or a capacity pass.
+and [replicated recovery audit](#checking-replicated-publication-recovery)
+can use this socket. The gauges alone cannot establish recovery or capacity.
 
 ### Checking the private metrics listener
 
@@ -1280,8 +1280,8 @@ the decoded projections, applied watermarks and both boundaries. Raw
 command bytes stay on the storage host. A host rejects histories over
 64 MiB. Keep trials short and account for the reader and decoder overhead.
 
-The coordinator signals the tail after all client calls have returned
-or failed. Even after a disconnect it requests the closing history from
+For a fixed-tail audit the coordinator signals the tail after all client
+calls have returned or failed. Even after a disconnect it requests the closing history from
 each reachable host. If a timed-out client replies before the history
 arrives, the coordinator saves its report in `client-N.json` with
 `late: true`. Replay flags `late_client_report` and uses the recovered
@@ -1300,21 +1300,25 @@ mutation. Poll order and batch sizes may differ. Review `summary.json`
 separately for client exits, clock checks, misses and failed actions.
 
 Without `--recovery-timeout`, multihost audit version 1 checks publication
-through the fixed tail only. Use version 2 below to check recovery and
+through the fixed tail only. Use version 4 below to check recovery and
 rejected generations. Clean up as in the multihost example.
 
 ### Checking replicated publication recovery
 
-Start a fresh cluster using the multihost example with
-`--loopback-debug-frontends`. This option adds
-`local-debug-endpoints,test-publication-audit` when the script builds
-the server. A prebuilt binary must already include both features.
-Keep the hosts private. Debug endpoints expose unauthenticated diagnostics.
-Frontend N serves S3 and debug HTTP on `127.0.0.N` on its own host.
-Use `127.0.0.1` in the first host's bucket creation and deletion commands.
-Storage and Raft keep their configured peer addresses. For controlled
-admission experiments only, add `--debug-max-inflight 1` at cluster startup
-to limit each frontend to one in-flight request.
+Use the [multihost example](#multihost-schedules) with a release server
+built with `--features test-publication-audit` and add
+`--loopback-frontends --frontend-metrics` to `--start-cluster`.
+Frontend N serves S3 on `127.0.0.N` on its own host. Use `127.0.0.1`
+in the first host's bucket creation and deletion commands. Storage and
+Raft keep their configured peer addresses. For controlled admission
+experiments only, add `--max-inflight 1` at startup.
+
+Versions 3 and 4 require private metrics on every host. Each agent opens
+`obs/fe-N.sock` under its cluster run directory independently of the S3
+address. It checks the socket owner, mode, device and inode, the peer
+PID and UID and the frontend process start time. Replay binds the
+metrics schema and source to the captured host, boot, process and path.
+The collector never falls back to debug HTTP.
 
 After preparing the plan, run the audit with an explicit recovery budget.
 
@@ -1326,32 +1330,69 @@ python3 -B scripts/_workload_replicas.py "$work/recovery"
 ```
 
 Each host checks the [standalone recovery conditions](#checking-standalone-publication-recovery)
-at preflight and again after its local tail. The tail starts when the
-host receives the coordinator's recovery request after client collection.
-The budget of 1 to 86400 seconds starts at tail expiry and includes the
-delay to the first completed probe. A timeout remains a failure even
-when a later read succeeds.
+at preflight and after the common minimum tail. Each agent sends a
+monotonic exit record before decoding or transferring the report, including
+on nonzero exit. The latest observed generator exit starts the minimum
+tail. All hosts share the same recovery budget of 1 to 86400 seconds after
+that tail. Report collection, coordinator scheduling, command delivery
+and the first probe consume time. A host receiving a late command takes
+one bounded diagnostic snapshot. It cannot restart the budget.
 
-In version 2, `exited_ns` records local receipt of the recovery request.
-Report collection and command delivery can therefore extend the time
-available after the last generator exits. Use these archives for diagnosis
-only. The proposed [replicated deadline](../plans/production-workload-plan.md#replicated-recovery-deadline)
-requires separate exit evidence for capacity trials.
+Keep the following files alongside the launch, clients and replica histories.
+
+- `exit-N.json` identifies the generator, machine, run, status and exit.
+  The client file records report receipt independently.
+- `timing-N.json` records the requested local window, coordinator send
+  and acknowledgement, remote completion and closing clock exchange.
+  Version 4 adds the verification request and reply times and the
+  confirmation request time on the coordinator. The opening exchange,
+  launch clock and timing policy are in `launch.json`.
+- `recovery-N.jsonl` streams every numbered wait attempt. The replica's
+  `observations` record includes the count, command receipt, local window,
+  generator exit if applicable, read batch and confirmation.
+
+Even without `--observe`, the coordinator keeps the shortest of three
+monotonic exchanges per host before and after the trial. The timing policy
+assumes relative drift within 1,100 ppm and rejects selected exchanges
+over 20 ms. Replay checks the closing exchange against that assumption.
+It maps each event to an interval using the opening exchange and expands
+the uncertainty with elapsed time. The earliest possible probe start must
+follow the latest possible tail expiry. The latest possible idle finish
+must meet the earliest possible deadline. See the
+[replicated deadline](../plans/production-workload-plan.md#replicated-recovery-deadline)
+for the calculation. Long runs can exhaust short budgets through clock
+uncertainty alone. A definite overrun reports `recovery_timeout`.
+Overlapping bounds report `recovery_uncertain`. Both prevent a pass.
+A missing exit or inconsistent timing evidence also prevents a pass.
+
+Version 4 brackets the coordinator's wall clock reading with monotonic
+timestamps and saves the actual launch lead. For each generator, replay
+subtracts its reported duration from its local exit and checks that the
+result can accommodate the scheduled and observed start within clock
+uncertainty. This includes generators that finish before the last one.
+Version 3 lacks the launch clock and uses the minimum one-second lead
+after the last opening exchange as a lower bound.
+
+Earlier version 2 captures used debug HTTP and timed recovery from local
+command receipt. Replay preserves that interpretation for diagnosis only.
 
 All storage readers continue polling while the coordinator waits for
 each frontend, including those without generators. After the wait each
 generator issues fresh GETs through its original frontend for keys with
 a PUT or DELETE `SlowDown`. Every host confirms idle runtime gauges,
 unchanged SQLite data versions and matching applied heads after the last
-batch. Replay checks the two sets of acknowledgements in host order and
-each host's own monotonic interval. Monotonic timestamps from different
-hosts are never subtracted. A missing participant prevents confirmation.
+batch. Replay checks each echoed acknowledgement and compares every
+host's verification window with the latest recovery acknowledgement.
+All verification replies must precede every confirmation request. Replay
+checks remote events against both clock exchanges. For version 3 the
+second barrier uses the earliest possible verification completions and
+latest possible confirmation starts because the reply times are missing.
+A missing participant prevents confirmation.
 
 Inspect `publications.recovery` in host order for wait times, attempts,
-status and generation checks. The `observations` field in `replica-N.json`
-holds the first busy probe, final probe, read batch and confirmation
-separately from the log rows. Earlier archives stored them in the closing
-record. If the final scan fails, replay still checks the completed GETs
+status and generation checks. Versions 3 and 4 report elapsed time from the
+conservative local tail bound and `finish_bounds_ns` on the coordinator
+clock. Keep the independent observations even when a reader fails. If the final scan fails, replay still checks the completed GETs
 and reports the incomplete history. It cannot confirm recovery without
 a closing watermark. These checks cover the observed publication path on a static deployment. They
 cannot certify reclaim drain, future inactivity or sustainable capacity.

@@ -283,9 +283,17 @@ def read_history(observations, runs, tail_seconds):
             issues.add("incomplete_watermarks")
     elif end and ("format_version" in end or "watermark_count" in end):
         issues.add("unexpected_watermark_format")
+    if end and tail_seconds is None:
+        # A replicated common tail is expressed on each host's own clock.
+        # The replica verifier independently reconstructs this bound.
+        window = end.get("window")
+        if (not isinstance(window, dict) or not unsigned(window.get("tail_ns"))
+                or not start["after_ns"] <= window["tail_ns"] <= end["before_ns"]):
+            issues.add("incomplete_end_watermark")
+    elif end and (end["exited_ns"] < start["after_ns"]
+                  or end["before_ns"] - end["exited_ns"] < tail_seconds * 1_000_000_000):
+        issues.add("incomplete_end_watermark")
     if (not end or end.get("boundary") != "end" or end["runs"] != runs
-            or end["exited_ns"] < start["after_ns"]
-            or end["before_ns"] - end["exited_ns"] < tail_seconds * 1_000_000_000
             or any(h["pending"] or not valid_position(h) for h in end["heads"])
             or heads != [(h["epoch"], h["index"], h["hash"]) for h in end["heads"]]):
         issues.add("incomplete_end_watermark")

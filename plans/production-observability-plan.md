@@ -6,8 +6,9 @@
 > **Active** as of 2026-12-30. [Frontend recovery gauges](#first-implementation)
 > are available over an [opt-in private socket](../guides/configuration.md#private-frontend-metrics) for
 > [workload slice 8a](production-workload-plan.md#slice-8a-private-frontend-metrics).
-> The [acceptance checks](#acceptance) passed. [Standalone recovery](../guides/s3-workload.md#checking-standalone-publication-recovery)
-> uses the socket. Replicated collection is next.
+> The [acceptance checks](#acceptance) passed. [Standalone](../guides/s3-workload.md#checking-standalone-publication-recovery)
+> and [replicated](../guides/s3-workload.md#checking-replicated-publication-recovery)
+> recovery now use the socket. Matched collection cost trials remain open.
 
 ## Purpose and scope
 

@@ -16,6 +16,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 
+import _workload_deadline as deadline
 from _workload_socket_dir import check_run
 from _workload_replicas import preflight, replay
 from _workload_mutations import recording_schedule, save_launch
@@ -85,6 +86,14 @@ class Generator:
         await self.proc.stdin.drain()
         return await self.receive()
 
+    async def monotonic(self):
+        samples = []
+        for _ in range(3):
+            send = time.monotonic_ns()
+            result = await self.call("monotonic")
+            samples.append(dict(result, send_ns=send, receipt_ns=time.monotonic_ns()))
+        return min(samples, key=lambda s: s["receipt_ns"] - s["send_ns"])
+
     async def clock(self):
         samples = []
         for _ in range(7):
@@ -115,25 +124,56 @@ async def parallel(tasks, timeout):
 
 
 async def close_histories(args, state, agents):
+    audit = state.get("publication_audit", {})
+    common = audit.get("version") in (3, 4)
+    timing = []
+    if common:
+        try:
+            events = [deadline.read(args.output, f"exit-{i}") for i in range(len(state["plan"]["members"]))]
+            _, windows = deadline.derive(state, events)
+        except (OSError, ValueError, TypeError, KeyError):
+            state["issues"].append("invalid_generator_timing")
+            windows = [None] * len(agents)
+        timing = [dict(run=state["schedule"]["mutation_run"], window=w) for w in windows]
+
     # Complete each phase on every reachable host before starting the
     # next. Echo local completion times to bind both barriers in replay.
     async def phase(op, timeout, **kwargs):
         async def call(i, agent):
-            result = await agent.call(op, **kwargs)
-            if isinstance(result, dict) and "report" in result:
-                # Late reply on the same SSH pipe. Preserve it before
-                # waiting for the next reply, even if the pipe then closes.
-                save(args.output / f"client-{i}.json", dict(result, late=True))
+            params = kwargs
+            if common and op == "recover":
+                params = dict(window=timing[i]["window"])
+                timing[i]["send_ns"] = time.monotonic_ns()
+            elif audit.get("version") == 4:
+                field = "verify_send_ns" if op == "verify_reads" else "confirm_send_ns"
+                timing[i][field] = time.monotonic_ns()
+            result = await agent.call(op, **params)
+            while isinstance(result, dict):
+                received = time.monotonic_ns()
+                if common and result.get("phase") == "exit":
+                    save(args.output / f"exit-{i}.json", dict(result, receipt_ns=received))
+                elif "report" in result:
+                    if common:
+                        result["receipt_ns"] = received
+                    save(args.output / f"client-{i}.json", dict(result, late=True))
+                elif common and "ordinal" in result:
+                    with (args.output / f"recovery-{i}.jsonl").open("a") as stream:
+                        print(json.dumps(result), file=stream)
+                elif result.get("phase") in ("recover", "verify_reads"):
+                    if common and result["phase"] == "recover":
+                        timing[i].update(ack_ns=received, completed_ns=result["after_ns"])
+                    elif audit.get("version") == 4 and result["phase"] == "verify_reads":
+                        timing[i]["verify_ack_ns"] = received
+                    if result["phase"] == op and type(result.get("after_ns")) is int:
+                        return result["after_ns"]
+                elif op == "finish_history" and "rows" in result:
+                    save(args.output / f"replica-{i}.json", result)
+                    return
+                else:
+                    break
+                # A previous phase may have timed out with its reply in flight.
                 result = await agent.receive()
-            # An earlier phase can also time out while its reply is in
-            # flight. Drain stale acknowledgements without losing the log.
-            while isinstance(result, dict) and result.get("phase") in ("recover", "verify_reads"):
-                if result["phase"] == op and type(result.get("after_ns")) is int:
-                    return result["after_ns"]
-                result = await agent.receive()
-            if op != "finish_history" or not isinstance(result, dict) or "rows" not in result:
-                raise ValueError("missing recovery acknowledgement or replica history")
-            save(args.output / f"replica-{i}.json", result)
+            raise ValueError("missing recovery acknowledgement or replica history")
 
         replies = await asyncio.gather(*(asyncio.wait_for(call(i, c), timeout)
                                          for i, c in enumerate(agents)), return_exceptions=True)
@@ -149,6 +189,13 @@ async def close_histories(args, state, agents):
         waits = await phase("recover", tail + seconds + 30)
         reads = await phase("verify_reads", 150, waits=waits)
         await phase("finish_history", 90, reads=reads)
+        if common:
+            after = await asyncio.gather(*(asyncio.wait_for(c.monotonic(), 10) for c in agents),
+                                         return_exceptions=True)
+            for i, sample in enumerate(after):
+                if not isinstance(sample, Exception):
+                    timing[i]["after"] = sample
+                save(args.output / f"timing-{i}.json", timing[i])
     else:
         await phase("finish_history", tail + 90)
 
@@ -158,7 +205,14 @@ async def collect_reports(args, state, agents, members, configs, timeout):
     reports = {}
 
     async def measure(i, c):
-        result = await c.call("run", member=members[i], schedule=configs[i], timeout=timeout)
+        common = state.get("publication_audit", {}).get("version") in (3, 4)
+        params = dict(client=f"client-{i}") if common else {}
+        result = await c.call("run", member=members[i], schedule=configs[i], timeout=timeout, **params)
+        if common:
+            if result.get("phase") == "exit":
+                save(args.output / f"exit-{i}.json", dict(result, receipt_ns=time.monotonic_ns()))
+                result = await c.receive()
+            result["receipt_ns"] = time.monotonic_ns()
         save(args.output / f"client-{i}.json", result)
         if not result["report"]:
             raise ValueError("missing client report")
@@ -212,13 +266,14 @@ async def execute(args, state):
         binaries.append(args.publication_decoder)
         modules = ["_workload_log"]
         if args.recovery_timeout:
-            modules.extend(["_workload", "_workload_rpc", "_workload_recovery", "_workload_rejections"])
+            modules.extend(["_workload", "_workload_rpc", "_workload_recovery", "_workload_rejections", "_workload_metrics"])
         init.update(decoder=spec(args.publication_decoder),
                     modules={m: Path(__file__).with_name(m + ".py").read_text() for m in modules})
         state["publication_audit"] = dict(version=1, tail_seconds=args.audit_publications,
                                           decoder_sha256=init["decoder"]["sha256"])
         if args.recovery_timeout:
-            state["publication_audit"].update(version=2, recovery_timeout=args.recovery_timeout)
+            state["publication_audit"].update(version=4, recovery_timeout=args.recovery_timeout,
+                                              policy=deadline.POLICY, socket_root=str(remote / "obs"))
     try:
         state["hosts"] = await parallel([c.open(binaries, init) for c in agents], 120)
         if len({h["machine"] for h in state["hosts"]}) != len(agents):
@@ -273,7 +328,8 @@ async def execute(args, state):
             openings = await parallel([
                 c.call("history", number=i+1, pg_count=meta["storage"]["pg_count"],
                        runs=runs, tail_seconds=args.audit_publications, endpoint=meta["endpoints"][i],
-                       recovery_timeout=args.recovery_timeout, sample_cpu=args.observe)
+                       recovery_timeout=args.recovery_timeout, common_deadline=bool(args.recovery_timeout),
+                       sample_cpu=args.observe)
                 for i, c in enumerate(agents)], 30)
             state["publication_audit"]["openings"] = openings
             preflight(state, runs)
@@ -283,8 +339,13 @@ async def execute(args, state):
         clocks = agents if args.observe else clients
         state["before"] = await parallel([c.clock() for c in clocks], 10)
         check_clocks(state["before"], tolerance)
+        if args.recovery_timeout:
+            state["publication_audit"]["before"] = await parallel([c.monotonic() for c in agents], 10)
         mono = time.monotonic_ns()
         wall = time.time_ns() // 1000
+        if args.recovery_timeout:
+            state["publication_audit"]["launch_clock"] = dict(
+                before_ns=mono, unix_us=wall, after_ns=time.monotonic_ns(), lead_seconds=args.lead_seconds)
         start = wall + args.lead_seconds * 1_000_000
         configs = [partition(schedule, plan, i, start) for i in range(len(clients))]
         state["start_unix_us"] = start

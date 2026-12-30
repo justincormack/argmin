@@ -8,7 +8,7 @@
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
 > The [release audit comparison](#release-audit-cost) measures live publication capture.
 > [Slice 8a](#slice-8a-private-frontend-metrics) provides private operational metrics.
-> [Slice 8b](#slice-8b-release-recovery-evidence) now checks standalone release recovery. Replicated probes are next.
+> [Slice 8b](#slice-8b-release-recovery-evidence) now checks standalone and replicated release recovery.
 > The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
 > attempts. [Capacity-triggered discovery](#capacity-triggered-discovery) now
 > shortens the wait after a PG regains queue capacity.
@@ -1693,8 +1693,7 @@ invalidated recovery while preserving the verified generation.
 
 These controls exercise frontend activity and timeout handling. Held
 recovery flights, queued work and late publications still need end-to-end
-audit coverage. The replicated deadline, matched cost trials and worker
-debt evidence remain open.
+audit coverage. Matched cost trials and worker debt evidence remain open.
 
 #### Replicated recovery deadline
 
@@ -1738,6 +1737,61 @@ own bounds. They cannot rescue a missed idle deadline.
   delayed report arriving during the tail, completion exactly at 6 s,
   uncertain clock bounds straddling 6 s, a missing exit and a forged
   receipt-based origin. Check that late evidence survives the timeout.
+
+#### Replicated release checks on 2026-12-30
+
+[Audit versions 3 and 4](../guides/s3-workload.md#checking-replicated-publication-recovery)
+implement the common deadline and streams each host's numbered private
+socket probes. The launch fixes the timing policy and opening clocks.
+The verifier checks each generator's exit against its host's record, maps
+the exits independently and checks all host windows and acknowledgements.
+The current policy allows 1,100 ppm relative clock drift and a maximum
+20 ms selected round trip. These are experiment assumptions. The closing
+exchange checks consistency but cannot exclude every transient clock change.
+
+Version 4 records the wall and monotonic launch clocks and the chosen
+lead. Each exit must allow time for the scheduled start and the reported
+execution duration, even if a different generator determines the deadline.
+The coordinator records verification sends, reply receipts and confirmation
+sends. Replay checks both barriers against every host's mapped intervals.
+For version 3, replay uses the minimum one-second launch lead and bounds
+the second barrier using the recorded read and confirmation windows.
+
+Grey1–3 ran the release audit server from `73859aba` and workload tools
+from `bb393a85`, with 16 PGs, EC 1+1, loopback frontends, one admission
+permit each and no debug HTTP. A separate 192-object prefix initialized
+the PG epochs. Two generators ran 12 PUT-GET workflows over four seconds
+with a two-second minimum tail. Grey3 ran only the observer and reader.
+Each trial completed all workflows and recorded 36 commands, 72 replica
+copies and no gaps. Delays were injected in the coordinator's SSH client.
+
+| Trial | Budget | Grey1 | Grey2 | Grey3 |
+| --- | ---: | --- | --- | --- |
+| No periodic host sampling | 10 s | Idle | Idle | Idle |
+| Periodic host sampling | 5 s | Idle | Idle | Idle |
+| Delay one report 1 s | 1 s | Idle | Idle | Idle |
+| Delay one report 4 s | 1 s | Timeout | Timeout | Timeout |
+| Delay grey3 command 4 s | 1 s | Idle | Idle | Timeout |
+
+In five single-generator trials a throttled GET occupied grey1's permit.
+With 20 seconds available, four deliberate SlowDown trials waited
+3.93–4.05 seconds after the tail. GETs verified seeded bytes after a
+rejected PUT, absence after DELETE, a prior overwrite after a rejected
+PUT and seeded bytes after a rejected DELETE. With one second available,
+the last probe's bounds overlapped the deadline. Recovery was uncertain
+and the subsequent GET still verified the seeded object. All five clients
+exited nonzero as expected. All ten publication summaries replayed exactly.
+These trials establish timing and rejection behaviour on the fixture.
+They do not measure sustainable capacity.
+
+The version 4 rerun used the same release binaries. The first launch
+stopped before dispatch when 11.1 ms of wall clock spread exceeded the
+10 ms default. With a 25 ms launch tolerance, the paired trial completed
+12 workflows and the deliberate PUT rejection verified the prior overwrite.
+The recovery clock policy was unchanged. Both summaries reproduced on
+replay. Moving the earlier generator's exit to 1 ms after its opening
+exchange, delaying a recovery acknowledgement past the GET or delaying
+a verification reply past a confirmation request invalidated the audit.
 
 ### Slice 9. Sustainable capacity curves
 

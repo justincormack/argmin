@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import _workload_deadline as clock
 import _workload_remote as remote
 from _workload_distributed import assign, partition
 from _workload_publications import PUT, log_hash
@@ -185,6 +186,85 @@ class ReplicaTests(unittest.TestCase):
                              + [("finish_history", dict(reads=[200, 201, 202]))]*3)
             self.assertIn("TimeoutError", state["issues"][0])
             self.assertEqual(len(list(args.output.glob("replica-*.json"))), 3)
+
+    def test_socket_replay_checks_non_generator_clock_and_preserves_publication_failure(self):
+        self.add_recovery()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name)
+
+        def save(name, value):
+            (directory / (name + ".json")).write_text(json.dumps(value))
+
+        self.launch["tolerance_us"] = 1000
+        run = self.launch["schedule"]["mutation_run"]
+        boot = "00000000-0000-0000-0000-000000000001"
+        anchors = [dict(machine=h["machine"], boot=boot, send_ns=0, receipt_ns=0, remote_ns=10000)
+                   for h in self.launch["hosts"]]
+        audit = self.launch["publication_audit"]
+        audit.update(version=3, policy=clock.POLICY, before=anchors, socket_root="/obs")
+        event = dict(phase="exit", client="client-0", run=run, status=0,
+                     machine=anchors[0]["machine"], exited_ns=1_100_020_000)
+        exit_record = dict(event, receipt_ns=1_100_011_000)
+        save("exit-0", exit_record)
+        save("client-0", dict(status=0, report=self.reports["client-0"], receipt_ns=1_100_012_000))
+        _, windows = clock.derive(self.launch, [exit_record])
+        for i, replica in enumerate(self.evidence):
+            opening, closing = replica["rows"][0], replica["rows"][-1]
+            host = self.launch["hosts"][i]
+            host["host"] = f"grey{i+1}"
+            source = dict(host=host["host"], server="2:2", path=f"/obs/fe-{i+1}.sock",
+                          schema="/v1/metrics", uid=1000, boot_id=boot, device=1, inode=2, capture="a"*32)
+
+            def probe(original, at):
+                return dict(original, before_ns=at, after_ns=at+4, source=source,
+                            scrape=dict(source=source, status="ok", before_ns=at+1, after_ns=at+3))
+
+            opening.update(format_version=6, before_ns=8, after_ns=9, recovery=probe(opening["recovery"], 1))
+            audit["openings"][i] = deepcopy(opening)
+            t = windows[i]["tail_ns"]
+            wait = closing.pop("recovery")
+            last = probe(wait["last"], t+1)
+            (directory / f"recovery-{i}.jsonl").write_text(json.dumps(dict(ordinal=1, sample=last)))
+            closing.pop("exited_ns")
+            closing.pop("read_window")
+            closing.pop("rejection_reads")
+            closing.update(format_version=6, window=windows[i], before_ns=t+25, after_ns=t+26)
+            replica["observations"] = dict(
+                runs=opening["runs"], endpoint=opening["endpoint"], window=windows[i],
+                exit=event if i == 0 else None, received_ns=1_100_030_000, recorded_ns=t+22,
+                recovery=dict(start_ns=t, attempts=1, confirmation=probe(wait["confirmation"], t+15)),
+                read_window=dict(before_ns=t+8, after_ns=t+12, waits=[t+6]*3, reads=[t+12]*3),
+                rejection_reads={})
+            after = dict(anchors[i], send_ns=3*clock.NS, receipt_ns=3*clock.NS, remote_ns=3*clock.NS+10000)
+            timing = dict(run=run, after=after, send_ns=1_100_015_000, ack_ns=t-9994,
+                          completed_ns=t+6, window=windows[i])
+            save(f"timing-{i}", timing)
+            save(f"replica-{i}", replica)
+        save("launch", self.launch)
+        self.assertEqual(replay(directory)["issues"], [])
+        # This receipt fits the opening exchange alone. The closer
+        # closing exchange rules it out even though all echoes match.
+        original = clock.read(directory, "timing-0")
+        early = dict(original, ack_ns=original["ack_ns"] - 1_500_000)
+        self.assertLessEqual(clock.bounds(anchors[0], early["completed_ns"])[0], early["ack_ns"])
+        self.assertGreater(clock.event_bounds(anchors[0], early["after"], early["completed_ns"])[0], early["ack_ns"])
+        save("timing-0", early)
+        result = replay(directory)
+        self.assertIn("invalid_recovery_acknowledgement", result["issues"])
+        self.assertEqual(result["recovery"][0]["status"], "invalid")
+        save("timing-0", original)
+        for change in (dict(boot="other"), dict(machine=anchors[0]["machine"]),
+                       dict(remote_ns=4*clock.NS), dict(receipt_ns=4*clock.NS)):
+            save("timing-2", dict(timing, after=dict(after, **change)))
+            self.assertIn("invalid_replica_timing", replay(directory)["issues"])
+        save("timing-2", timing)
+        self.reject_put()
+        save("client-0", dict(status=0, report=self.reports["client-0"], receipt_ns=1_100_012_000))
+        (directory / "exit-0.json").unlink()
+        result = replay(directory)
+        self.assertTrue({"invalid_generator_timing", "rejected_put_published"} <= set(result["issues"]))
+        self.assertEqual([r["status"] for r in result["recovery"]], ["invalid"]*3)
 
     def test_recovery_requires_idle_non_generator_and_stable_confirmation(self):
         self.add_recovery()

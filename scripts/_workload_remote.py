@@ -92,37 +92,48 @@ class Recovery:
     """Independent SQLite connections while the reader keeps polling."""
 
     def __init__(self, stack, msg):
-        from urllib.parse import urlsplit
-        import http.client
-        import ipaddress
-        from _workload import scrape
+        from _workload_metrics import Frontend
         import _workload_recovery as recovery
 
-        self.probe = Replica(stack, msg["number"], msg["pg_count"])
+        number = msg["number"]
+        self.probe = Replica(stack, number, msg["pg_count"])
         self.endpoint = msg["endpoint"]
-        endpoint = urlsplit(self.endpoint)
-        if endpoint.scheme != "http" or not ipaddress.ip_address(endpoint.hostname).is_loopback:
-            raise ValueError("expected a loopback debug frontend")
+        identity = roles(number)["frontend"]["identity"]
+        pid = int(identity.split(":")[0])
 
-        def runtime():
-            try:
-                return scrape(endpoint, None)
-            except (OSError, ValueError, http.client.HTTPException):
-                return {}
+        def current():
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return f"{pid}:{fields[19]}"
 
-        self.runtime = runtime
+        path = Path.cwd() / "obs" / f"fe-{number}.sock"
+        self.frontend = Frontend(path, identity, current)
         self.seconds = msg["recovery_timeout"]
-        self.opening = recovery.snapshot(self.probe, runtime)
+        self.tail_seconds = msg["tail_seconds"]
+        self.exit = None
+        self.opening = self.frontend.snapshot(self.probe)
         if not recovery.idle(self.opening):
             raise ValueError("recovery preflight requires idle databases and frontend gauges")
         self.wait = {}
         self.reads = {}
         self.window = {}
 
-    def recover(self, tail_ns):
+    def recover(self, window, received):
         import _workload_recovery as recovery
-        self.wait = recovery.wait_for_idle(self.probe, self.runtime, self.seconds, tail_ns)
-        return self.wait["last"]["after_ns"]
+        if window is None:
+            # An incomplete launch cannot pass. Keep the reader active for
+            # a full tail and take a diagnostic sample on reachable hosts.
+            at = received + self.tail_seconds * 10**9
+            window = dict(tail_ns=at, deadline_ns=at)
+        self.window_bounds = window
+        self.received = received
+        remaining = window["tail_ns"] - time.monotonic_ns()
+        if remaining > 0:
+            time.sleep(remaining / 10**9)
+        # Send each numbered attempt separately on the existing SSH pipe.
+        self.wait = recovery.wait_for_idle(self.probe, None, self.seconds, window["tail_ns"],
+                                           frontend=self.frontend, stream=sys.stdout,
+                                           deadline_ns=window["deadline_ns"])
+        return time.monotonic_ns()
 
     def observe(self, directory, env, report, waits):
         import _workload_rejections as rejections
@@ -139,9 +150,8 @@ class Recovery:
         return self.window["after_ns"]
 
     def confirm(self, reads):
-        import _workload_recovery as recovery
         self.window["reads"] = reads
-        self.wait["confirmation"] = recovery.snapshot(self.probe, self.runtime)
+        self.wait["confirmation"] = self.frontend.snapshot(self.probe)
 
 
 def start_history(directory, msg, recovery):
@@ -154,6 +164,7 @@ def start_history(directory, msg, recovery):
     errors = []
     preflight = {}
     exited = None
+    common = msg.get("common_deadline", False)
 
     def record():
         try:
@@ -175,7 +186,11 @@ def start_history(directory, msg, recovery):
                                routing=routing, heads=heads, before_ns=before, after_ns=time.monotonic_ns(),
                                exited_ns=exited, watermark_count=reader.watermark_count)
                     if recovery:
-                        row.update(format_version=4, endpoint=recovery.endpoint)
+                        row.update(format_version=6 if common else 4, endpoint=recovery.endpoint)
+                        if common:
+                            row.pop("exited_ns")
+                            if name == "end":
+                                row["window"] = recovery.window_bounds
                         if name == "start":
                             row.update(recovery=recovery.opening, recovery_timeout=recovery.seconds)
                     if name == "start":
@@ -211,7 +226,7 @@ def start_history(directory, msg, recovery):
         return deadline
 
     def finish():
-        if exited is None:
+        if not common and exited is None:
             tail()
         # The final scan can fail after the verification GETs have completed.
         # Keep their evidence outside the reader's stream and never fabricate
@@ -222,6 +237,10 @@ def start_history(directory, msg, recovery):
                                           exited_ns=exited, recorded_ns=time.monotonic_ns(),
                                           recovery=recovery.wait, read_window=recovery.window,
                                           rejection_reads=recovery.reads)
+            if common:
+                obs = result["observations"]
+                obs.pop("exited_ns")
+                obs.update(window=recovery.window_bounds, received_ns=recovery.received, exit=recovery.exit)
         stop.set()
         thread.join()
         rows = []
@@ -434,17 +453,23 @@ def serve(directory, stack):
                machine=machine,
                disk=disk.strip(), arch=platform.machine(), ticks_per_second=os.sysconf("SC_CLK_TCK")))
     report = None
+    recovery = None
     opening = {}
     for line in source:
         msg = json.loads(line)
         op = msg["command"]
+        if op == "monotonic":
+            reply(dict(remote_ns=time.monotonic_ns(), machine=machine,
+                       boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+            continue
         if op == "history":
             recovery = Recovery(stack, msg) if msg.get("recovery_timeout") else None
             opening, tail, finish_history = start_history(directory, msg, recovery)
             reply(opening)
             continue
         if op == "recover":
-            reply(dict(phase=op, after_ns=recovery.recover(tail())))
+            received = time.monotonic_ns()
+            reply(dict(phase=op, after_ns=recovery.recover(msg["window"], received)))
             continue
         if op == "verify_reads":
             reply(dict(phase=op, after_ns=recovery.observe(directory, env, report, msg["waits"])))
@@ -482,10 +507,29 @@ def serve(directory, stack):
             schedule.write_text(json.dumps(msg["schedule"]))
             args.append(schedule)
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
-        child = subprocess.run(args, env=env, timeout=msg["timeout"], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE)
+        if op == "run" and recovery:
+            with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:
+                try:
+                    output, _ = child.communicate(timeout=msg["timeout"])
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    output = None
+                exited = time.monotonic_ns()
+                recovery.exit = dict(phase="exit", machine=machine, client=msg["client"],
+                                     run=msg["schedule"]["mutation_run"], exited_ns=exited, status=child.returncode)
+                reply(recovery.exit)
+        else:
+            child = subprocess.run(args, env=env, timeout=msg["timeout"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE)
+            output = child.stdout
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        report = json.loads(child.stdout) if child.stdout else None
+        try:
+            report = json.loads(output) if output else None
+        except ValueError:
+            if not recovery:
+                raise
+            report = None
         reply(dict(status=child.returncode, report=report,
                    client_cpu_s=after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime))
 

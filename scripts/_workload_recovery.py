@@ -84,15 +84,18 @@ def idle(sample, heads=None):
                                 for k in ("epoch", "index", "hash"))
 
 
-def wait_for_idle(probe, scrape, seconds, tail_ns, *, frontend=None, stream=None):
+def wait_for_idle(probe, scrape, seconds, tail_ns, *, frontend=None, stream=None, deadline_ns=None):
     start = time.monotonic_ns()
-    deadline = tail_ns + seconds * 10**9
+    deadline = deadline_ns if deadline_ns is not None else tail_ns + seconds * 10**9
     attempts = 0
     first_busy = None
     if frontend and stream is None:
         raise ValueError("socket recovery requires an attempt stream")
     while True:
-        sample = frontend.snapshot(probe, deadline) if frontend else snapshot(probe, scrape)
+        # A late replicated command can still collect one bounded diagnostic
+        # snapshot. The original deadline remains binding for its verdict.
+        late = deadline_ns is not None and start >= deadline
+        sample = frontend.snapshot(probe, None if late else deadline) if frontend else snapshot(probe, scrape)
         attempts += 1
         if frontend:
             print(json.dumps(dict(ordinal=attempts, sample=sample)), file=stream, flush=True)
