@@ -9,9 +9,10 @@ use std::io::{self, BufRead, Write};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::json;
 use server_core::metadata_blob::MetadataBlob;
-use storage::test_support::{inspect_command, Publication};
+use storage::test_support::{inspect_command, Publication, ReclaimChange};
 
 fn main() -> Result<(), &'static str> {
+    let reclaims = std::env::args().nth(1).as_deref() == Some("--reclaim-history");
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|_| "read command")?;
@@ -20,6 +21,19 @@ fn main() -> Result<(), &'static str> {
         let row = inspect_command(&bytes, previous.parse().map_err(|_| "invalid hash")?)?;
         let mut fact = json!({"epoch":row.epoch, "pg":row.pg, "index":row.index,
             "checksum":row.checksum, "hash":row.hash, "kind":row.kind});
+        if reclaims {
+            fact["reclaim"] = match row.reclaim {
+                Some(ReclaimChange::Put {
+                    generation,
+                    retired,
+                }) => json!({"generation":generation, "retired":retired}),
+                Some(ReclaimChange::Delete { retired }) => json!({"retired":retired}),
+                Some(ReclaimChange::Remove(bucket, key, generation)) => {
+                    json!({"bucket":bucket.as_str(),"key":key.as_str(),"removed":generation})
+                }
+                None => serde_json::Value::Null,
+            };
+        }
         if let Some(event) = row.publication {
             let (bucket, key, marker) = match event {
                 Publication::Put(bucket, key, blob) => {

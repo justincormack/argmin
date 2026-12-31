@@ -1465,6 +1465,56 @@ and reports the incomplete history. It cannot confirm recovery without
 a closing watermark. These checks cover the observed publication path on a static deployment. They
 cannot certify reclaim drain, future inactivity or sustainable capacity.
 
+### Counting replicated reclaim generations
+
+Use the [release recovery setup](#checking-replicated-publication-recovery)
+and rebuild the publication decoder before collecting this evidence.
+`--reclaim-history` is opt-in for small, dedicated, unversioned fixtures
+with segmented objects. Prepare or reset every key and allow existing
+reclaims to drain before starting. Use a fresh output directory each time.
+
+```bash
+"${workload[@]}" run "$work/plan.json" "$fixtures/paced-overwrite.json" "$work/paced" \
+  --observe --lead-seconds 3 --skew-ms 25 --reclaim-history \
+  --audit-publications 2 --recovery-timeout 30 \
+  --publication-decoder target/release/workload-publications
+python3 -B scripts/_workload_replicas.py "$work/paced"
+```
+
+Preserve the command exit status and inspect missed arrivals and failed
+requests separately from the audit. To repeat the pressure trials reset
+the dataset between runs and substitute `metrics-cost.json` or
+`overwrite.json`. The one-second host samples from `--observe` provide a
+separate comparison. They can miss entire reclaim lifetimes.
+
+Version 1 of `publication_audit.reclaim_history` adds the following
+evidence to the replicated audit.
+
+- At both boundaries, read live generations under each client's object
+  prefix. Require all seeded keys on their acting replicas, no other
+  live keys under those prefixes and zero initial segment reclaim roots.
+- On each observed advance, read the PG's segment reclaim roots in the
+  same SQLite transaction as the log position and commands. Save the count
+  and SHA-256 of the sorted bucket, key and generation tuples. Check the
+  same evidence at both boundaries, including PGs that never advance.
+- Replay each replica in log order. Reject repeated or decreasing command
+  indices within a PG, even across watermarks. A PUT retires the
+  previous generation if present. A live DELETE retires its target.
+  A cleanup must remove an outstanding root for that exact generation.
+  A later PUT may reuse the number after removal. Compare each replica's
+  reconstructed root set at its own watermarks and verify the final live
+  keys and generations. Replicas can observe different batches.
+
+Read `publications.reclaims` in the summary. `created`, `removed` and
+`remaining` count logical roots once across matching replicas.
+`removal_copies` counts physical log copies. Each entry in `pgs` includes
+the peak number of outstanding roots after individual commands. PG peaks
+may occur at different times. A nonzero closing balance is residual work
+even when frontend recovery is idle. Missing or inconsistent evidence
+invalidates the audit. A clean history says nothing about retry counts,
+eligibility times or physical space returned. The extra queries can
+affect the workload and the existing 64 MiB history limit still applies.
+
 ### Measuring publication audit cost
 
 Use two fresh [multihost deployments](#multihost-schedules) on the same

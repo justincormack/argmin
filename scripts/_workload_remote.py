@@ -170,6 +170,7 @@ def start_history(directory, msg, recovery):
         try:
             with contextlib.ExitStack() as stack:
                 reader = LogReader()
+                reader.reclaim_members = msg.get("reclaim_members")
                 reader.probe = Replica(stack, number, msg["pg_count"])
                 reader.out = stack.enter_context(path.open("x"))
                 reader.open_log(stack, directory / "workload-publications")

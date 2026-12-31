@@ -6,6 +6,7 @@
 > [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
 > The [recovery replay](#direct-put-recovery-release-replay) recorded four PUT 500s before the fix and none after it.
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
+> [Replicated reclaim history](#replicated-reclaim-history) counts logical roots across acting replicas.
 > The [release audit comparison](#release-audit-cost) measures live publication capture.
 > [Slice 8a](#slice-8a-private-frontend-metrics) provides private operational metrics.
 > [Slice 8b](#slice-8b-release-recovery-evidence) checks standalone and replicated release recovery.
@@ -657,6 +658,41 @@ ordering check reproduced the result. The workload command exited nonzero
 because the generators missed 20 writer arrivals and one reader arrival.
 All dispatched workflows succeeded. The replay overlapped local validation.
 
+#### Replicated reclaim history
+
+On 2026-12-31 three [release trials](../guides/s3-workload.md#counting-replicated-reclaim-generations)
+on grey1–3 used the audit server from `73859aba`, a new test decoder,
+16 PGs, EC 1+1 and private frontend sockets. Three generators shared
+12 workers, 96 seeded 8 KiB objects and a 25 ms launch tolerance.
+Each trial started with zero segment reclaim roots. The publication reader
+continued through a two-second tail and recovery with a 30-second budget.
+
+| Schedule | Completed / offered | PUTs | DELETEs | Logical removals | Replica copies of removals | Highest PG peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed profiles and 60/s pressure | 978 / 1,000 | 512 | 94 | 514 | 1,028 | 3 |
+| PUT-GET at 80/s | 376 / 608 | 376 | 0 | 376 | 752 | 3 |
+| PUT-GET at 25/s | 600 / 600 | 600 | 0 | 600 | 1,200 | 2 |
+
+The mixed trial missed 22 arrivals in the 60/s phase. The faster PUT-GET
+trial missed 232. No dispatched requests failed. These two workloads
+failed their delivery checks despite clean histories. All nine frontend
+recovery checks reached idle. The three audits reconciled 4,560 logical
+commands against 9,120 observed replica advances with no log gaps.
+All 1,490 newly retired generations were removed by the final snapshots.
+In the mixed run a PUT to a previously deleted key created no reclaim.
+
+In the 25/s control, summing only positive one-second root count changes
+by PG gave 14, 15 and 15 on the three hosts. The logs recorded 1,200
+replica removals over that run. Net changes miss roots created and
+removed within an interval, and summing hosts double counts replicated
+work. Use the generation history for durable work counts. The SQL checks
+add measurement cost and cover sampled applied positions. They cannot
+independently inspect every intermediate state inside a batch.
+
+The next step is to tie attempts, deferrals and actual eligibility to
+these generations. Neither creation time nor removal establishes how long
+a worker could have made progress. The capacity gate remains closed.
+
 #### Capacity-triggered discovery
 
 After a PG rejects a payload root at its outstanding limit, the next
@@ -929,9 +965,8 @@ policy. The initial holder counts alone cannot identify which work consumed
 the time inside a session.
 
 Remaining work includes per-generation eligibility and retry attribution,
-replica deduplication, delays between permit checks, RPC caller attribution,
-IO, other worker debt and the publication
-checks below. Creation time alone cannot establish eligibility. Keep the capacity
+delays between permit checks, RPC caller attribution, IO and other worker
+debt. Creation time alone cannot establish eligibility. Keep the capacity
 gate closed.
 
 #### Direct PUT command contention

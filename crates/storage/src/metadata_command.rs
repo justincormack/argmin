@@ -9496,6 +9496,55 @@ mod tests {
             assert_eq!(observed.checksum, command.checksum_crc64());
             assert_eq!(observed.index, command.id().log_index().get());
             assert_eq!(observed.kind, command.payload().kind_name());
+            match command.payload() {
+                MetadataCommandPayload::CommitDirectPutObject(c) => {
+                    let expected = match &c.stale_payload {
+                        None => Some(None),
+                        Some(ObjectPayloadReclaimCommand::Segments(r)) => {
+                            Some(Some(r.generation_id.get()))
+                        }
+                        Some(ObjectPayloadReclaimCommand::Multipart(_)) => None,
+                    };
+                    assert_eq!(
+                        observed.reclaim,
+                        expected.map(|retired| audit::ReclaimChange::Put {
+                            generation: c.object.generation_id.get(),
+                            retired,
+                        })
+                    );
+                }
+                MetadataCommandPayload::DeleteObjectVersion(c) => {
+                    if let DeleteObjectVersionTarget::Live {
+                        payload: ObjectPayloadReclaimCommand::Segments(r),
+                        ..
+                    } = &c.target
+                    {
+                        assert_eq!(
+                            observed.reclaim,
+                            Some(audit::ReclaimChange::Delete {
+                                retired: r.generation_id.get()
+                            })
+                        );
+                    } else {
+                        assert!(observed.reclaim.is_none());
+                    }
+                }
+                MetadataCommandPayload::DeleteObjectPayloadReclaim(c) => {
+                    if matches!(c.payload, ObjectPayloadReclaimCommand::Segments(_)) {
+                        assert_eq!(
+                            observed.reclaim,
+                            Some(audit::ReclaimChange::Remove(
+                                c.bucket.clone(),
+                                c.key.clone(),
+                                c.generation_id.get()
+                            ))
+                        );
+                    } else {
+                        assert!(observed.reclaim.is_none());
+                    }
+                }
+                _ => assert!(observed.reclaim.is_none()),
+            }
             match (command.payload(), observed.publication) {
                 (
                     MetadataCommandPayload::CommitDirectPutObject(c),
@@ -9525,6 +9574,7 @@ mod tests {
             let abandoned = audit::inspect_command(&command.abandoned_log_bytes(), 123).unwrap();
             assert_eq!(abandoned.kind, "Abandoned");
             assert!(abandoned.publication.is_none());
+            assert!(abandoned.reclaim.is_none());
             assert!(audit::inspect_command(&bytes[..bytes.len() - 1], 123).is_err());
         }
         assert!(puts > 0 && deletes > 0);

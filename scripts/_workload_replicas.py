@@ -9,6 +9,7 @@ import sys
 
 import _workload_deadline as deadline
 import _workload_metrics as metrics
+import _workload_reclaims as reclaims
 import _workload_recovery as recovery
 import _workload_rejections as rejections
 from _workload_distributed import partition, validate_plan, validate_report
@@ -70,7 +71,10 @@ def preflight(launch, runs):
                     raise ValueError("wrong recovery socket")
     for pg, route in enumerate(routes):
         heads = [openings[n-1]["heads"][pg] for n in route["actors"]]
-        if any(h["epoch"] != route["epoch"] or h != heads[0] for h in heads):
+        # Reclaim inventories have their own checks. A bad inventory must
+        # not discard an independently identifiable publication violation.
+        if any(h["epoch"] != route["epoch"] or h["index"] != heads[0]["index"]
+               or h["hash"] != heads[0]["hash"] for h in heads):
             raise ValueError(f"replicas disagree at preflight in PG {pg}")
     return routes
 
@@ -272,6 +276,7 @@ def verify(launch, reports, evidence, directory=None):
         if any(h["epoch"] != route["epoch"] or h != heads[0] for h in heads):
             issues.add("replica_watermark_mismatch")
 
+    complete_history = not (issues or gaps)
     # All launch partitions remain required in the replica boundaries.
     # Only surviving reports can establish individual HTTP outcomes.
     known = {name: clients[name] for name in available}
@@ -281,6 +286,16 @@ def verify(launch, reports, evidence, directory=None):
     if audit["version"] in (2, 3, 4):
         clocks = deadline.replay(launch, directory, evidence, issues) if audit["version"] in (3, 4) else None
         extra["recovery"] = verify_recovery(histories, evidence, tail, clients, available, issues, clocks, directory)
+    if "reclaim_history" in audit:
+        try:
+            if (audit["version"] != 4 or type(audit["reclaim_history"]) is not int
+                    or audit["reclaim_history"] != 1 or not complete_history):
+                raise ValueError("incomplete or conflicting reclaim evidence")
+            extra["reclaims"] = reclaims.reconcile(launch, routes, evidence)
+        except (KeyError, ValueError, IndexError, TypeError):
+            issues.add("invalid_reclaim_history")
+    elif any("reclaims" in h or "live" in h for opening in audit["openings"] for h in opening["heads"]):
+        issues.add("unexpected_reclaim_history")
     return dict(**extra, commands=len(seen), copies=sum(map(len, copies.values())), puts=puts, deletes=deletes,
                 watermarks=watermarks, gaps=gaps, tail_seconds=tail, issues=sorted(issues))
 

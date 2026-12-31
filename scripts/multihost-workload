@@ -19,6 +19,7 @@ sys.dont_write_bytecode = True
 import _workload_deadline as deadline
 from _workload_socket_dir import check_run
 from _workload_replicas import preflight, replay
+from _workload_reclaims import initial_keys
 from _workload_mutations import recording_schedule, save_launch
 from _workload_distributed import (aggregate, assign, check_clocks, clock_sample,
                                    host_samples, partition, sample_digest, validate_plan, validate_report)
@@ -271,6 +272,8 @@ async def execute(args, state):
         init["decoder"] = spec(args.publication_decoder)
         state["publication_audit"] = dict(version=1, tail_seconds=args.audit_publications,
                                           decoder_sha256=init["decoder"]["sha256"])
+        if args.reclaim_history:
+            state["publication_audit"]["reclaim_history"] = 1
         if args.recovery_timeout:
             state["publication_audit"].update(version=4, recovery_timeout=args.recovery_timeout,
                                               policy=deadline.POLICY, socket_root=str(remote / "obs"))
@@ -330,14 +333,19 @@ async def execute(args, state):
         state["roles_before"] = await snapshot()
         if audit:
             runs = {f"client-{i}": schedule["mutation_run"] for i in range(len(clients))}
+            reclaim_members = None
+            if args.reclaim_history:
+                reclaim_members = [(m["dataset"]["bucket"], m["namespace"]) for m in members]
             openings = await parallel([
                 c.call("history", number=i+1, pg_count=meta["storage"]["pg_count"],
                        runs=runs, tail_seconds=args.audit_publications, endpoint=meta["endpoints"][i],
                        recovery_timeout=args.recovery_timeout, common_deadline=bool(args.recovery_timeout),
-                       sample_cpu=args.observe)
+                       sample_cpu=args.observe, reclaim_members=reclaim_members)
                 for i, c in enumerate(agents)], 30)
             state["publication_audit"]["openings"] = openings
-            preflight(state, runs)
+            routes = preflight(state, runs)
+            if args.reclaim_history:
+                initial_keys(state, routes)
         if args.observe:
             sources = await parallel([
                 c.call("observe", number=i+1, pg_count=meta["storage"]["pg_count"],
@@ -409,6 +417,8 @@ def main():
             sub.add_argument("output", type=Path)
             sub.add_argument("--audit-publications", type=int, metavar="TAIL_SECONDS",
                              help="audit all acting replicas through a minimum tail, implies --record-mutations")
+            sub.add_argument("--reclaim-history", action="store_true",
+                             help="verify segmented reclaim generations against all acting replicas")
             sub.add_argument("--recovery-timeout", type=int, metavar="SECONDS",
                              help="wait for replicated recovery after the tail and verify rejected writes")
             sub.add_argument("--publication-decoder", type=Path, default=Path("target/debug/workload-publications"))
@@ -422,6 +432,8 @@ def main():
             sub.add_argument("--lead-seconds", type=int, default=5)
     args = parser.parse_args()
     if args.op == "run":
+        if args.reclaim_history and not args.recovery_timeout:
+            parser.error("--reclaim-history requires --recovery-timeout and --audit-publications")
         if args.metrics_cost and not args.observe:
             parser.error("--metrics-cost requires --observe")
         if args.metrics_cost and args.recovery_timeout and args.metrics_cost != "scrape":
