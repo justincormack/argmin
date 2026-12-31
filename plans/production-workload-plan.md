@@ -1,6 +1,6 @@
 # Production workload and performance testing plan
 
-> **Active** as of 2026-12-30. The [workload client](../guides/s3-workload.md)
+> **Active** as of 2026-12-31. The [workload client](../guides/s3-workload.md)
 > includes [local timeline collection](../guides/s3-workload.md#collecting-a-local-timeline).
 > [Interference checks](../guides/s3-workload.md#verifying-interference) now run on disposable local servers.
 > [Multihost schedules](../guides/s3-workload.md#multihost-schedules) preserve aggregate demand across generator counts.
@@ -8,7 +8,8 @@
 > [Slice 8](#slice-8-worker-debt-and-admission-instrumentation) is in progress.
 > The [release audit comparison](#release-audit-cost) measures live publication capture.
 > [Slice 8a](#slice-8a-private-frontend-metrics) provides private operational metrics.
-> [Slice 8b](#slice-8b-release-recovery-evidence) now checks standalone and replicated release recovery.
+> [Slice 8b](#slice-8b-release-recovery-evidence) checks standalone and replicated release recovery.
+> [Matched trials](#private-metrics-and-recovery-cost) measure private metrics and recovery cost.
 > The [reclaim replay](#reclaim-discovery-replay) measures discovery and worker
 > attempts. [Capacity-triggered discovery](#capacity-triggered-discovery) now
 > shortens the wait after a PG regains queue capacity.
@@ -1555,8 +1556,8 @@ about 1.1 MiB per run. These counts include superseded mutations.
 
 Keep the capacity gate closed. The release audit used a fixed two-second
 tail. It cannot establish recovery or verify rejected generations.
-Before slice 9, provide a way to collect the required recovery gauges on
-the release fixture while keeping the debug HTTP guard intact. Repeat
+[Slice 8b](#slice-8b-release-recovery-evidence) now collects recovery
+gauges on the release fixture with the debug HTTP guard intact. Repeat
 matched controls at the boundary and report audited capacity separately.
 Do not extrapolate a latency correction from these short runs.
 
@@ -1693,7 +1694,7 @@ invalidated recovery while preserving the verified generation.
 
 These controls exercise frontend activity and timeout handling. Held
 recovery flights, queued work and late publications still need end-to-end
-audit coverage. Matched cost trials and worker debt evidence remain open.
+audit coverage. Worker debt evidence also remains open.
 
 #### Replicated recovery deadline
 
@@ -1741,7 +1742,7 @@ own bounds. They cannot rescue a missed idle deadline.
 #### Replicated release checks on 2026-12-30
 
 [Audit versions 3 and 4](../guides/s3-workload.md#checking-replicated-publication-recovery)
-implement the common deadline and streams each host's numbered private
+implement the common deadline and stream each host's numbered private
 socket probes. The launch fixes the timing policy and opening clocks.
 The verifier checks each generator's exit against its host's record, maps
 the exits independently and checks all host windows and acknowledgements.
@@ -1792,6 +1793,96 @@ The recovery clock policy was unchanged. Both summaries reproduced on
 replay. Moving the earlier generator's exit to 1 ms after its opening
 exchange, delaying a recovery acknowledgement past the GET or delaying
 a verification reply past a confirmation request invalidated the audit.
+
+#### Private metrics and recovery cost
+
+On 2026-12-31 the [matched trials](../guides/s3-workload.md#measuring-private-metrics-and-recovery-cost)
+used grey1–3 with 16 PGs, EC 1+1, loopback frontends and no debug HTTP.
+We reused release servers from `73859aba` and client tools from `bb393a85`.
+Three generators shared 12 workers and reset the same 96 objects of 8 KiB
+before each run. All four deployments used the default admission limit
+of 32 requests per frontend. To verify this after shutdown we reconstructed
+the manifests using the launcher and checked their SHA-256 hashes against
+all twelve launches and summaries. Replay used copies with the verified
+setting added. The launch tolerance was 25 ms. Each run included six
+idle seconds, warmup, three five-second profiles at 20/s, ten seconds of
+write-heavy pressure at 60/s and seven seconds of drain.
+
+The ordinary release ran with the socket disabled, enabled without requests
+or scraped once per second per host. Disabled repeats required fresh
+deployments. The audit release kept scraping and mutation binding enabled
+throughout. Bound had no reader, fixed captured through a two-second tail
+and recovery added a 30-second recovery budget and rejection checks.
+The second set reversed the order within each build.
+
+The [replay](../scripts/_workload_metrics_cost.py) reports CPU in milliseconds
+per second summed across hosts. The first column of measurements covers
+the idle phase. The remaining columns cover the write-heavy phase at 60/s.
+
+| Trial | Idle observer | Observer | Decoder | Frontend | Storage | Control |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| disabled-1 | 4.2 | 4.1 | 0.0 | 611 | 1196 | 452 |
+| enabled-1 | 4.9 | 4.7 | 0.0 | 615 | 1195 | 482 |
+| scrape-1 | 6.3 | 5.7 | 0.0 | 568 | 1106 | 467 |
+| scrape-2 | 5.9 | 5.8 | 0.0 | 603 | 1186 | 453 |
+| enabled-2 | 5.1 | 4.6 | 0.0 | 589 | 1156 | 454 |
+| disabled-2 | 4.3 | 4.3 | 0.0 | 608 | 1195 | 462 |
+| bound-1 | 6.2 | 5.7 | 0.0 | 557 | 1087 | 473 |
+| fixed-1 | 554.7 | 465.9 | 10.0 | 565 | 1107 | 417 |
+| recovery-1 | 574.2 | 470.9 | 8.7 | 570 | 1110 | 452 |
+| recovery-2 | 564.2 | 494.1 | 7.5 | 506 | 979 | 436 |
+| fixed-2 | 610.3 | 465.0 | 11.2 | 591 | 1151 | 449 |
+| bound-2 | 6.7 | 5.8 | 0.0 | 575 | 1137 | 460 |
+
+With the publication reader running, the Python agents used 555–610 ms/s
+even at idle. The fixed-tail and recovery runs had similar observer costs
+under pressure. The expensive part was continuous polling of the PG logs.
+The ordinary release observer used 4–7 ms/s across all three hosts at idle
+with or without scraping.
+
+Each pressure phase scheduled 600 actions. Success/s counts successful
+completions within its ten one-second bins. Four trials included one
+completion from the preceding phase. Two or three actions in every trial
+finished during drain. Misses, errors and latency follow the scheduled
+arrivals. Both p99s are histogram upper
+bounds rounded to milliseconds. Roots shows the highest sampled count on
+one host. A single reclaim may be visible on several replicas.
+
+| Trial | Missed | SlowDown | Success/s | PUT p99 | Action p99 | Roots |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| disabled-1 | 0 | 0 | 59.8 | 123 | 115 | 4 |
+| enabled-1 | 0 | 0 | 59.9 | 147 | 131 | 4 |
+| scrape-1 | 30 | 2 | 56.6 | 721 | 721 | 4 |
+| scrape-2 | 0 | 0 | 59.8 | 115 | 115 | 3 |
+| enabled-2 | 26 | 1 | 57.1 | 655 | 590 | 9 |
+| disabled-2 | 0 | 0 | 59.8 | 115 | 106 | 3 |
+| bound-1 | 70 | 0 | 52.8 | 655 | 655 | 5 |
+| fixed-1 | 26 | 0 | 57.2 | 655 | 590 | 4 |
+| recovery-1 | 44 | 0 | 55.4 | 590 | 590 | 5 |
+| recovery-2 | 112 | 2 | 48.4 | 1180 | 1049 | 4 |
+| fixed-2 | 21 | 0 | 57.8 | 590 | 590 | 3 |
+| bound-2 | 22 | 0 | 57.6 | 590 | 590 | 2 |
+
+All 1,008 in-window periodic scrapes succeeded at approximately 1 Hz per
+host. Pooled median latency was 0.68 ms and p99 was 1.18 ms. Aggregate
+generator CPU ranged from 0.719 to 0.774 seconds per run. All 12 trials
+completed every 20/s arrival. Action p99 ranged from 61–74 ms for reads,
+66–147 ms for mixed traffic and 66–590 ms for write-heavy traffic.
+
+The only request failures were five PUT SlowDown responses at 60/s.
+Both disabled repeats completed every arrival. The enabled and scraped
+modes each did so once, in opposite repeats. This variation and the
+different deployments prevent a reliable throughput estimate for the
+cost of enabling or scraping the socket. Every host had zero sampled
+reclaim roots during idle and in the last two drain observations after
+completion. These short trials cannot establish sustainable capacity.
+
+The four reader trials reconciled 6,264 commands in 12,528 replica
+copies with no gaps. Both recovery trials reached idle on the first
+probe on all three hosts, 2.33–3.05 ms after each host's conservative
+tail boundary. The second trial had two PUT SlowDown responses.
+Neither rejected PUT appeared in the log. Both verification GETs confirmed
+the expected state. The other modes lack the evidence to certify recovery.
 
 ### Slice 9. Sustainable capacity curves
 

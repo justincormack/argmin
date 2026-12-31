@@ -46,8 +46,9 @@ def phase_cpu_rates(samples, phases, start, skew, hz, auditing):
         start = end
 
 
-def measure(path, summary, mode):
-    schedule = read(FIXTURES / "audit-cost.json")
+def measure(path, summary, mode, *, fixture="audit-cost.json"):
+    schedule = read(FIXTURES / fixture)
+    auditing = mode in ("audit", "recovery")
     if mode != "plain":
         run = summary["schedule"]["mutation_run"]
         if not re.fullmatch("[0-9a-f]{32}", run):
@@ -57,18 +58,23 @@ def measure(path, summary, mode):
     required = {"operation", "hosts", "roles_before", "endpoints", "plan", "storage", "schedule",
                 "start_unix_us", "tolerance_us", "before", "cluster_id", "cluster_sha256",
                 "client_sha256", "server_sha256"}
+    if "metrics_cost" in summary:
+        required.update(("metrics_cost", "max_inflight_requests"))
     if (not required <= launch.keys() or launch["issues"] or launch["operation"] != "run"
             or any(summary[key] != value for key, value in launch.items() if key != "issues")
-            or ("publication_audit" in summary) != (mode == "audit")):
+            or ("publication_audit" in summary) != auditing):
         raise ValueError("launch and summary disagree")
     result = trial_result(path, read(FIXTURES / "regression.json"), schedule)
-    auditing = mode == "audit"
     if auditing:
         config = launch["publication_audit"]
         evidence = replay(path)
-        if (config["version"] != 1 or config["tail_seconds"] != 2 or evidence["issues"]
+        recovering = mode == "recovery"
+        if (config["version"] != (4 if recovering else 1) or config["tail_seconds"] != 2
+                or (recovering and config["recovery_timeout"] != 30) or evidence["issues"]
                 or evidence != summary["publications"]):
-            raise ValueError("invalid fixed-tail publication evidence")
+            raise ValueError("invalid publication evidence")
+        if recovering:
+            result["recovery"] = evidence["recovery"]
         result.update(commands=evidence["commands"], copies=evidence["copies"],
                       replica_bytes=sum((path / f"replica-{i}.json").stat().st_size for i in range(3)))
     elif "publication_audit" in launch or "publications" in summary:
@@ -89,6 +95,25 @@ def measure(path, summary, mode):
     return result
 
 
+def matched_configuration(summary, dataset):
+    plan = summary["plan"]
+    if len(summary["hosts"]) != 3 or len(plan["members"]) != 3 or plan["dataset"] != dataset:
+        raise ValueError("expected three generators on the multihost dataset")
+    # The original audit-only archives predate admission evidence. Never
+    # treat an absent setting as an observed server default.
+    limit = summary.get("max_inflight_requests")
+    if "metrics_cost" in summary or "max_inflight_requests" in summary:
+        if limit != "default" and not (type(limit) is int and 1 <= limit < 2**32):
+            raise ValueError("missing or invalid S3 admission limit")
+    return (summary["hosts"], summary["endpoints"], summary["storage"], limit,
+            summary["client_sha256"], summary["tolerance_us"], plan["members"])
+
+
+def deployment_identity(summary):
+    roles = [{k: v["identity"] for k, v in node.items()} for node in summary["roles_before"]]
+    return summary["cluster_sha256"], summary["server_sha256"], summary["cluster_id"], roles
+
+
 def compare(root):
     results = {}
     common = None
@@ -104,17 +129,11 @@ def compare(root):
             name = f"{mode}-{repeat}"
             path = root / directory / name
             s = read(path / "summary.json")
-            plan = s["plan"]
-            if (len(s["hosts"]) != 3 or len(plan["members"]) != 3
-                    or plan["dataset"] != read(FIXTURES / "multihost-dataset.json")):
-                raise ValueError("expected three generators on the multihost dataset")
-            matched = [s[k] for k in ("hosts", "endpoints", "storage", "client_sha256", "tolerance_us")]
-            matched.append(plan["members"])
+            matched = matched_configuration(s, read(FIXTURES / "multihost-dataset.json"))
             if common is not None and common != matched:
                 raise ValueError(f"{name} changed hosts, keys, client or configuration")
             common = matched
-            roles = [{k: v["identity"] for k, v in node.items()} for node in s["roles_before"]]
-            current = (s["cluster_sha256"], s["server_sha256"], s["cluster_id"], roles)
+            current = deployment_identity(s)
             if deployment is not None and deployment != current:
                 raise ValueError(f"{name} changed deployment")
             deployment = current

@@ -270,7 +270,55 @@ def decoder_ticks(pid):
         return None
 
 
-def observe(number, pg_count, stop, samples, decoder_pid):
+class CostProbe:
+    """Use the same role counters in every arm, including idle controls."""
+
+    def __init__(self, msg):
+        import tomllib
+        from _workload_metrics import Frontend
+
+        self.mode = msg["metrics_cost"]
+        self.identities = {role: data["identity"] for role, data in msg["roles"].items()}
+        self.groups = {}
+        for role, identity in self.identities.items():
+            pid = identity.split(":")[0]
+            group = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[-1].lstrip("/")
+            self.groups[role] = Path("/sys/fs/cgroup") / group / "cpu.stat"
+        number = msg["number"]
+        config = tomllib.loads(Path("cluster.toml").read_text())
+        process = next(p for p in config["processes"] if p["id"] == f"frontend-{number}")
+        path = Path.cwd() / "obs" / f"fe-{number}.sock"
+        self.frontend = None
+        if self.mode == "disabled":
+            if "diagnostics_socket_path" in process or os.path.lexists(path):
+                raise ValueError("expected disabled metrics")
+        else:
+            if process.get("diagnostics_socket_path") != str(path):
+                raise ValueError("wrong metrics listener")
+            self.frontend = Frontend(path, self.identities["frontend"], lambda: self.identity("frontend"))
+
+    def identity(self, role):
+        pid = self.identities[role].split(":")[0]
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return f"{pid}:{fields[19]}"
+
+    def sample(self):
+        cpu = {}
+        for role, path in self.groups.items():
+            cpu[role] = int(dict(line.split() for line in path.read_text().splitlines())["usage_usec"])
+        identities = {role: self.identity(role) for role in cpu}
+        if identities != self.identities:
+            raise ValueError("role restarted")
+        result = dict(mode=self.mode, roles=identities, cpu_us=cpu)
+        if self.frontend:
+            self.frontend.check()
+            result["source"] = self.frontend.source
+            if self.mode == "scrape":
+                result["gauges"], result["scrape"] = self.frontend.observe()
+        return result
+
+
+def observe(number, pg_count, stop, samples, decoder_pid, cost=None):
     """Sample every replica independently on a dedicated static deployment."""
     directory = Path.cwd() / f"storage-{number}"
     device = directory.stat().st_dev
@@ -295,19 +343,21 @@ def observe(number, pg_count, stop, samples, decoder_pid):
                           free_bytes=os.statvfs(directory).f_bavail * os.statvfs(directory).f_frsize,
                           rx_bytes=sum(int(row[0]) for row in network),
                           tx_bytes=sum(int(row[8]) for row in network))
+            if cost:
+                sample["metrics_cost"] = cost.sample()
             elapsed = time.monotonic_ns() - begin
             sample["duration_us"] = elapsed//1000 + 1
             samples.append(sample)
             stop.wait(max(0, 1 - elapsed/1e9))
 
 
-def start_observer(number, pg_count, decoder_pid):
+def start_observer(number, pg_count, decoder_pid, cost=None):
     stop = threading.Event()
     samples = []
 
     def run():
         try:
-            observe(number, pg_count, stop, samples, decoder_pid)
+            observe(number, pg_count, stop, samples, decoder_pid, cost)
         except Exception as exc:
             samples.append(dict(error=str(exc)))
 
@@ -440,6 +490,7 @@ def serve(directory, stack):
     receive_binary(source, binary, init)
     if "decoder" in init:
         receive_binary(source, directory / "workload-publications", init["decoder"])
+    if init.get("modules"):
         for module, code in init["modules"].items():
             if not re.fullmatch("_workload[a-z_]*", module):
                 raise ValueError("invalid workload helper")
@@ -484,8 +535,9 @@ def serve(directory, stack):
             reply(traces(msg["number"], msg["windows"]))
             continue
         if op == "observe":
-            finish = start_observer(msg["number"], msg["pg_count"], opening.get("decoder_pid"))
-            reply(True)
+            cost = CostProbe(msg) if msg.get("metrics_cost") else None
+            finish = start_observer(msg["number"], msg["pg_count"], opening.get("decoder_pid"), cost)
+            reply(cost.frontend.source if cost and cost.frontend else None)
             continue
         if op == "finish":
             reply(dict(machine=machine, cluster_sha256=init["cluster_sha256"],

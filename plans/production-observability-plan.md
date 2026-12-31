@@ -3,12 +3,13 @@
 
 # Production observability plan
 
-> **Active** as of 2026-12-30. [Frontend recovery gauges](#first-implementation)
+> **Active** as of 2026-12-31. [Frontend recovery gauges](#first-implementation)
 > are available over an [opt-in private socket](../guides/configuration.md#private-frontend-metrics) for
 > [workload slice 8a](production-workload-plan.md#slice-8a-private-frontend-metrics).
 > The [acceptance checks](#acceptance) passed. [Standalone](../guides/s3-workload.md#checking-standalone-publication-recovery)
 > and [replicated](../guides/s3-workload.md#checking-replicated-publication-recovery)
-> recovery now use the socket. Matched collection cost trials remain open.
+> recovery now use the socket. [Matched release trials](production-workload-plan.md#private-metrics-and-recovery-cost)
+> measured the cost of the listener, periodic scrapes and publication readers.
 
 ## Purpose and scope
 

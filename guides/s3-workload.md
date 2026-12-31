@@ -1452,7 +1452,103 @@ entire generator run. The rates exclude
 server CPU, SSH, setup, finalization and offline replay. Replica bytes
 measure saved JSON size. All trials include ordinary host observation.
 The fixed tail excludes recovery probes and rejected-generation checks.
-These require a debug deployment and remain necessary for correctness.
+Use the following comparison for recovery on release builds.
+
+### Measuring private metrics and recovery cost
+
+Use the [multihost setup](#multihost-schedules) with three dedicated Linux
+hosts, cgroup v2, 16 PGs, EC 1+1 and loopback S3. Keep the port base, host
+order, toolchain, storage configuration, client and dataset fixed.
+Use the same `--max-inflight` setting on all four deployments. The launch
+and summary record `s3.max_inflight_requests` as `max_inflight_requests`,
+using `"default"` when omitted from the manifest. Replay rejects a missing
+field or a change between deployments, including a switch from the default
+to an explicit value. Build
+ordinary and [audit](#auditing-replicated-publications) release servers
+separately. Keep the binaries, revision and private evidence. No debug HTTP
+endpoint is needed.
+
+Create `root=$(mktemp -d)` with `umask 077`. For each deployment below,
+create `work="$root/DIRECTORY"` and use it as the lifecycle and plan
+directory in the multihost example. Enable `--loopback-frontends` at
+startup. Use `127.0.0.1` for the bucket requests on the first host. Create
+the bucket and prepare `multihost-dataset.json` with three generators.
+After the first deployment add `--match-plan "$root/off1-cluster/plan.json"`
+to prepare. Clean up the dataset, delete the bucket and shut down each
+deployment before starting the next. Keep the plans and trial directories.
+
+| Directory | Release server | Startup option | Trial names in order |
+| --- | --- | --- | --- |
+| `off1-cluster` | Ordinary | None extra | `disabled-1` |
+| `enabled-cluster` | Same ordinary binary | `--frontend-metrics` | `enabled-1 scrape-1 scrape-2 enabled-2` |
+| `off2-cluster` | Same ordinary binary | None extra | `disabled-2` |
+| `audit-cluster` | Publication audit | `--frontend-metrics` | `bound-1 fixed-1 recovery-1 recovery-2 fixed-2 bound-2` |
+
+For each trial, set `name` from the table and reset the same keys. Use
+the same launch tolerance throughout. The example uses 25 ms. Check the
+actual spread in each report.
+
+```bash
+mode=scrape
+opts=()
+case "$name" in
+  disabled-*) mode=disabled ;;
+  enabled-*) mode=enabled ;;
+  scrape-*) ;;
+  bound-*) opts=(--record-mutations) ;;
+  fixed-*|recovery-*)
+    opts=(--audit-publications 2 --publication-decoder target/release/workload-publications)
+    if [[ $name == recovery-* ]]; then opts+=(--recovery-timeout 30); fi ;;
+esac
+"${workload[@]}" reset "$work/plan.json"
+"${workload[@]}" run "$work/plan.json" "$fixtures/metrics-cost.json" "$work/$name" \
+  --observe --metrics-cost "$mode" --lead-seconds 3 --skew-ms 25 "${opts[@]}"
+```
+
+Inspect nonzero exits before resetting the keys. Preserve missed work and
+SlowDown responses. Investigate other errors and incomplete evidence.
+The [schedule](../scripts/fixtures/workload/metrics-cost.json) begins with
+six idle seconds before warmup. Every complete idle sample must show zero
+reclaim roots on every host. The final seven seconds measure drain separately.
+Report root counts per host because a logical root can appear on multiple
+replicas.
+
+`--metrics-cost` requires `--observe`. All three modes check the deployed
+configuration and sample CPU for the frontend, storage and control services
+alongside the ordinary host counters. Enabled mode checks socket and process
+identity without sending a request. Scrape mode also opens a fresh private
+connection once per second per host. The audit deployment keeps this cadence
+and mutation recording fixed. Bound mode runs without log readers. Fixed
+mode records history through a two-second tail. Recovery mode adds the
+[replicated checks](#checking-replicated-publication-recovery).
+
+Replay all twelve trials with the following command.
+
+```bash
+python3 -B scripts/_workload_metrics_cost.py "$root" > "$root/results.json"
+```
+
+The report retains each repeat. Phase CPU values are milliseconds per wall
+second summed across hosts, with per-host values under `hosts`. The service
+rates use cgroup `usage_usec`. Observer CPU includes the Python agent,
+periodic sampler and any history reader. Decoder CPU uses host clock ticks.
+Generator CPU covers the whole client run. SSH and coordinator CPU are
+outside these measurements. Each rate uses complete observations within
+the phase, excluding the launch skew margins. Periodic scrape latency
+includes peer checks and response parsing. Inspect `periodic_scrapes` for the
+whole schedule, including samples that straddle phase boundaries.
+`combined_scrapes` pools the individual readings across hosts. Recovery
+wait attempts and their latency appear separately under `recovery`.
+
+The `success_per_s` rate uses successful completions in each phase's time
+bins. Work dispatched earlier can finish in the current phase, including
+during drain. Phase action totals, failures and latency follow arrivals.
+
+Compare `success_per_s`, missed demand, `slow_down`, `other_errors`, action
+latency and per-operation request latency together. A failed request may
+retire a worker and change subsequent demand. Treat this as a short cost
+experiment. Different cluster startups and variation across repeats limit
+causal conclusions.
 
 ## Comparing release builds
 

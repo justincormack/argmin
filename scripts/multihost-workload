@@ -49,6 +49,7 @@ def cluster(path):
     processes = {p["id"]: p for p in config["processes"]}
     endpoints = ["http://" + processes[f"frontend-{i+1}"]["s3_listen_addr"] for i in range(len(hosts))]
     metadata = dict(cluster_id=ident, endpoints=endpoints, storage=config["storage"],
+                    max_inflight_requests=config["s3"].get("max_inflight_requests", "default"),
                     server_sha256=(local / "binary.sha256").read_text().split()[0],
                     cluster_sha256=hashlib.sha256(manifest).hexdigest())
     return metadata, hosts, remote, record["ssh_config"]
@@ -260,20 +261,24 @@ async def execute(args, state):
     init = dict(**spec(args.client), cluster_sha256=meta["cluster_sha256"])
     state.update(meta, client_sha256=init["sha256"], plan=plan)
     audit = args.op == "run" and args.audit_publications is not None
+    cost = args.op == "run" and args.metrics_cost
+    modules = []
     if audit:
         if not 1 <= args.audit_publications <= 86400:
             raise ValueError("expected a publication tail of 1 to 86400 seconds")
         binaries.append(args.publication_decoder)
         modules = ["_workload_log"]
-        if args.recovery_timeout:
-            modules.extend(["_workload", "_workload_rpc", "_workload_recovery", "_workload_rejections", "_workload_metrics"])
-        init.update(decoder=spec(args.publication_decoder),
-                    modules={m: Path(__file__).with_name(m + ".py").read_text() for m in modules})
+        init["decoder"] = spec(args.publication_decoder)
         state["publication_audit"] = dict(version=1, tail_seconds=args.audit_publications,
                                           decoder_sha256=init["decoder"]["sha256"])
         if args.recovery_timeout:
             state["publication_audit"].update(version=4, recovery_timeout=args.recovery_timeout,
                                               policy=deadline.POLICY, socket_root=str(remote / "obs"))
+    if cost or (audit and args.recovery_timeout):
+        modules.extend(["_workload", "_workload_rpc", "_workload_recovery", "_workload_metrics"])
+    if audit and args.recovery_timeout:
+        modules.append("_workload_rejections")
+    init["modules"] = {m: Path(__file__).with_name(m + ".py").read_text() for m in modules}
     try:
         state["hosts"] = await parallel([c.open(binaries, init) for c in agents], 120)
         if len({h["machine"] for h in state["hosts"]}) != len(agents):
@@ -334,8 +339,13 @@ async def execute(args, state):
             state["publication_audit"]["openings"] = openings
             preflight(state, runs)
         if args.observe:
-            await parallel([c.call("observe", number=i+1, pg_count=meta["storage"]["pg_count"])
-                            for i, c in enumerate(agents)], 10)
+            sources = await parallel([
+                c.call("observe", number=i+1, pg_count=meta["storage"]["pg_count"],
+                       metrics_cost=cost, roles=state["roles_before"][i])
+                for i, c in enumerate(agents)], 10)
+            if cost:
+                state["metrics_cost"] = dict(mode=cost, sources=sources, interval_ms=1000,
+                                             socket_root=str(remote / "obs"))
         clocks = agents if args.observe else clients
         state["before"] = await parallel([c.clock() for c in clocks], 10)
         check_clocks(state["before"], tolerance)
@@ -406,10 +416,16 @@ def main():
                              help="tag scheduled PUTs and collect mutation attempts on freshly seeded datasets")
             sub.add_argument("--observe", action="store_true",
                              help="sample dedicated storage databases and host counters every second")
+            sub.add_argument("--metrics-cost", choices=("disabled", "enabled", "scrape"),
+                             help="with --observe, measure role CPU and check the selected private listener mode")
             sub.add_argument("--skew-ms", type=int, default=10)
             sub.add_argument("--lead-seconds", type=int, default=5)
     args = parser.parse_args()
     if args.op == "run":
+        if args.metrics_cost and not args.observe:
+            parser.error("--metrics-cost requires --observe")
+        if args.metrics_cost and args.recovery_timeout and args.metrics_cost != "scrape":
+            parser.error("recovery cost trials require --metrics-cost scrape")
         if args.recovery_timeout is not None and (not args.audit_publications or not 1 <= args.recovery_timeout <= 86400):
             parser.error("--recovery-timeout requires --audit-publications and 1..86400 seconds")
         args.output.mkdir(mode=0o700)
