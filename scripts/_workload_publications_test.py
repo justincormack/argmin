@@ -385,6 +385,47 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "payload"):
                 check(*args)
 
+    def test_post_tail_flight_and_queued_head_span_the_matching_publication(self):
+        check = runpy.run_path(str(Path(__file__).with_name("check-workload-handoff")))["check_hold"]
+        command = self.commands[1]
+        heads = self.end["heads"]
+        predecessor = dict(dict.fromkeys(ROOTS, 0), pg=0, epoch=1, index=1, hash=command["previous"],
+                           version=1, version_after=1, pending=1)
+        final = dict(predecessor, **heads[0], version=2, version_after=2)
+        flight = dict(metadata_command_recovery_flights_max=1)
+        queue = dict(http_head_waiting=1, http_get_active=1, inflight_requests=1)
+        held = dict(pgs=[predecessor], runtime=flight)
+        waiting = dict(pgs=[predecessor], runtime=dict(flight, **queue))
+        applied = dict(pgs=[final], runtime=queue)
+        samples = [held, waiting, applied]
+        self.assertEqual(check(samples, command, heads, "queue"),
+                         dict(held=1, queued=2, queued_after_apply=3))
+        self.assertEqual(check([held], command, heads, "flight")["held"], 1)
+        # Copy the final PG state into an early probe without changing
+        # its HTTP gauges. The original qualifying probes still exist.
+        early = dict(held, pgs=[final])
+        with self.assertRaisesRegex(ValueError, "index regressed at probe 3"):
+            check([held, early, waiting, applied], command, heads, "queue")
+        conflict = dict(held, pgs=[dict(predecessor, hash=predecessor["hash"] ^ 1)])
+        with self.assertRaisesRegex(ValueError, "conflicting.*hash"):
+            check([held, conflict, waiting, applied], command, heads, "queue")
+        with self.assertRaisesRegex(ValueError, "epoch"):
+            check([held, dict(held, pgs=[dict(final, epoch=2)]), waiting, applied], command, heads, "queue")
+        unstable = dict(held, pgs=[dict(final, version_after=3)])
+        failed = dict(error="probe_failed")
+        self.assertEqual(check([held, unstable, failed, waiting, applied], command, heads, "queue")["queued"], 4)
+        with self.assertRaisesRegex(ValueError, "index regressed"):
+            check([held, early, unstable, failed, waiting, applied], command, heads, "queue")
+        for bad in (dict(pending=0), dict(index=2), dict(hash=0), dict(version_after=2)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "isolated"):
+                check([dict(held, pgs=[dict(predecessor, **bad)])], command, heads, "flight")
+        for rows in ([waiting, applied], [held, applied], [held, waiting], [held, applied, waiting],
+                     [held, waiting, dict(applied, pgs=[dict(final, hash=0)])],
+                     [held, waiting, dict(applied, pgs=[dict(final, streams=1)])],
+                     [held, waiting, dict(applied, runtime=dict(queue, http_head_waiting=0))]):
+            with self.assertRaises(ValueError):
+                check(rows, command, heads, "queue")
+
     def test_request_evidence_is_required_and_bound_to_the_put(self):
         self.start["format_version"] = 2
         self.end.update(format_version=2, watermark_count=1)

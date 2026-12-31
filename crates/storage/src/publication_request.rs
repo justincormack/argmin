@@ -111,6 +111,21 @@ pub(crate) mod handoff {
             && INJECTED.set(request.to_owned()).is_ok()
     }
 
+    // Keep the exact handed-off flight visible past the workload's tail.
+    // Bound the delay even if the collector exits, including across retries.
+    pub(crate) fn hold_before_apply(command: &MetadataCommandEnvelope) {
+        static HELD: OnceLock<()> = OnceLock::new();
+        if let Some(request) = INJECTED.get() {
+            if origin(command) == Some(request.as_str())
+                && std::env::var("ARGMIN_TEST_PUBLICATION_HOLD").as_deref() == Ok("1")
+                && HELD.set(()).is_ok()
+            {
+                record(command, "held");
+                std::thread::sleep(std::time::Duration::from_secs(6));
+            }
+        }
+    }
+
     pub(crate) fn record(command: &MetadataCommandEnvelope, event: &str) {
         let Some(request) = INJECTED.get() else {
             return;

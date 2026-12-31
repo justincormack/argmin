@@ -578,6 +578,74 @@ that returned `InternalError` still fails the workload with
 `failed_put_published` and `unresolved_put`. Never count that outcome
 as a capacity rejection or assume it is safe to retry.
 
+#### Holding recovery through the release audit
+
+Use the [standalone release setup](#checking-standalone-publication-recovery)
+with `--features test-publication-handoff` on the server. This feature
+includes the audit binding. Keep debug HTTP disabled. Prepare the single
+object and target the exact key as above. On restart set
+`ARGMIN_TEST_PUBLICATION_HOLD=1` alongside `ARGMIN_TEST_PUBLICATION_HANDOFF`
+and use `ARGMIN_MAX_INFLIGHT_REQUESTS=1`. Only the first authorized recovery
+of that request pauses for six seconds before apply. The timer starts on
+the server, independently of the collector. Omit the hold variable for an
+ordinary forced handoff control.
+
+Run the same two-second schedule with the private socket. Preserve the
+nonzero status and fetch the object and events as above.
+
+```bash
+scripts/collect-workload manifest.json handoff.json handoff-run \
+    --server-pid-file "$SERVER_PID_FILE" --data-dir "$DATA_DIR" \
+    --frontend-metrics-socket "$runtime/metrics.sock" --client target/release/s3-workload \
+    --publication-decoder target/release/workload-publications \
+    --audit-publications 2 --revision "$(git rev-parse HEAD)"
+# After saving events.txt, get.json and body.bin
+scripts/check-workload-handoff --hold flight handoff-run events.txt get.json body.bin
+```
+
+This check requires an InternalError, the matching held event and a stable
+post-tail observation with one recovery flight and no HTTP occupancy.
+The target PG must still be pending at the exact epoch, index and hash
+preceding the eventual PUT. Across stable probes the target PG must stay
+in the same epoch, its applied index cannot decrease and repeated indices
+must have the same hash. Replay also requires confirmed idle and the
+original publication violations. A run that misses the observation cannot
+establish late application.
+
+For the queued HEAD control prepare a separate 8 MiB object named
+`blocker` in the same bucket before starting the audit. Start the following
+in a second shell just before collection, with a fresh output directory
+and no existing `get.headers`. Use the local UAT credentials, CA and
+loopback endpoint. The throttled GET should receive HTTP 200 and hit
+curl's four-second limit (exit 28). The HEAD should succeed once the GET
+disconnects. Save the headers and HEAD response.
+
+```bash
+deadline=$((SECONDS + 30))
+while [[ ! -s handoff-run/recovery.jsonl ]]; do
+    (( SECONDS < deadline )) || exit 1
+    sleep 0.05
+done
+printf 'user = "%s:%s"\n' "$ARGMIN_ACCESS_KEY_ID" "$ARGMIN_SECRET_ACCESS_KEY" |
+    curl --config - --cacert "$ca_path" --aws-sigv4 aws:amz:us-east-1:s3 \
+        --limit-rate 1024 --max-time 4 --fail --silent --output /dev/null \
+        --dump-header get.headers "$endpoint/workload-test/blocker" &
+reader=$!
+while [[ ! -s get.headers ]]; do kill -0 "$reader" || exit 1; sleep 0.05; done
+aws --endpoint-url "$endpoint" s3api head-object --bucket workload-test \
+    --key blocker > head.json
+status=0
+wait "$reader" || status=$?
+test "$status" -eq 28 && grep -q '^HTTP/1.1 200' get.headers
+```
+
+Use `--hold queue` in place of `--hold flight` on this fresh run. In
+addition to the isolated flight, replay requires a HEAD waiting behind an
+active GET while the PUT is pending and again after the flight clears,
+with all durable positions final and recovery roots clear. The gauges
+show occupancy at the probe times. They cannot identify individual HTTP
+requests or prove uninterrupted queue occupancy between observations.
+
 ### Paired reclaim experiment
 
 Use the credentials and dedicated unversioned bucket described above.

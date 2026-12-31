@@ -2737,6 +2737,10 @@ impl StorageCluster {
                 }
             })
         } else {
+            #[cfg(feature = "test-publication-handoff")]
+            if route_mode == MetadataCommandRouteMode::Recovery {
+                crate::publication_request::handoff::hold_before_apply(command);
+            }
             let (work_budget, proof, recovery_guard) = leader.parts_with_guard();
             let completion = self.finish_object_pg_pending_slot_inner(
                 pg_id,

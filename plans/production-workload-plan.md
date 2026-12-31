@@ -1692,9 +1692,10 @@ summaries reproduced exactly on replay. Moving the paired closing window
 five seconds earlier invalidated both versions. Dropping a numbered probe
 invalidated recovery while preserving the verified generation.
 
-These controls exercise frontend activity and timeout handling. Held
-recovery flights, queued work and late publications still need end-to-end
-audit coverage. Worker debt evidence also remains open.
+These controls exercise frontend activity and timeout handling. The
+[held recovery trials](#held-recovery-and-late-publication) extend this
+coverage to late application and queued work. Worker debt evidence remains
+open.
 
 #### Replicated recovery deadline
 
@@ -1883,6 +1884,36 @@ probe on all three hosts, 2.33–3.05 ms after each host's conservative
 tail boundary. The second trial had two PUT SlowDown responses.
 Neither rejected PUT appeared in the log. Both verification GETs confirmed
 the expected state. The other modes lack the evidence to certify recovery.
+
+#### Held recovery and late publication
+
+On 2026-12-31 five fresh standalone [release handoff trials](../guides/s3-workload.md#holding-recovery-through-the-release-audit)
+used the test-only handoff build, 16 PGs, one admission permit, a private
+metrics socket and a two-second minimum tail. Each trial injected an
+unconfirmed direct PUT and expired its foreground work budget. Each PUT
+returned InternalError. All five format 6 audits found exactly one matching
+publication with no log gaps. Independent GETs verified the attempted
+generation and all 8,192 bytes. Every workload failed with
+`failed_put_published` and `unresolved_put`, as required.
+
+| Control | Trials | Probes per run | Time to idle after tail |
+| --- | ---: | ---: | ---: |
+| Forced handoff without hold | 1 | 1 | 2 ms |
+| Six-second hold before authorized apply | 1 | 39 | 1.99 s |
+| Same hold plus a GET and queued HEAD | 3 | 79 | 4.05–4.09 s |
+
+In all four held trials the first probe after client exit and the tail
+found one flight, no HTTP occupancy and a pending slot at the exact
+predecessor of the PUT. This establishes application after the failed
+response. In each queued trial a HEAD waited behind a throttled GET both
+before apply and at probe 40, when all flights and recovery roots were
+clear and the applied positions matched the closing history. Recovery
+waited for HTTP activity to clear too.
+
+The delay and exhausted budget were deliberate faults. These trials
+establish that the audit detects late publication and preserves the
+failure even after recovery. They do not estimate how often the outcome
+occurs in ordinary service. Keep the test-only delay out of capacity runs.
 
 ### Slice 9. Sustainable capacity curves
 

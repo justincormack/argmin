@@ -7,11 +7,55 @@ import argparse
 import json
 from pathlib import Path
 
+from _workload_metrics import STREAM_VERSION, attempts
 from _workload_mutations import STREAM_STEP, stream_word
 from _workload_publications import PUT, reconcile
+from _workload_recovery import GAUGES, idle
 
 
-def check(directory, events, response, body):
+def check_hold(samples, command, heads, mode):
+    """Inspect the numbered post-tail probes after normal recovery replay."""
+    held = queued = after_apply = None
+    previous = None
+    for ordinal, sample in enumerate(samples, 1):
+        if "error" in sample:
+            continue
+        pg = sample["pgs"][command["pg"]]
+        if pg["version"] != pg["version_after"]:
+            continue
+        # Even probes without a qualifying HTTP observation constrain the
+        # ordering. Failed or unstable probes never reset the last position.
+        if pg["epoch"] != command["epoch"]:
+            raise ValueError(f"unexpected target PG epoch at probe {ordinal}")
+        if previous is not None:
+            if pg["index"] < previous["index"]:
+                raise ValueError(f"target PG applied index regressed at probe {ordinal}")
+            if pg["index"] == previous["index"] and pg["hash"] != previous["hash"]:
+                raise ValueError(f"conflicting target PG applied hash at probe {ordinal}")
+        previous = pg
+        gauges = {k: v for k, v in sample["runtime"].items() if v}
+        flights = gauges.pop("metadata_command_recovery_flights_max", 0)
+        waiting = gauges == dict(http_head_waiting=1, http_get_active=1, inflight_requests=1)
+        if (flights == 1 and pg["pending"] and pg["index"] + 1 == command["index"]
+                and pg["hash"] == command["previous"]):
+            if held is None and not gauges:
+                held = ordinal
+            if held and waiting and queued is None:
+                queued = ordinal
+        if queued and waiting and not flights and after_apply is None:
+            # Require the final applied positions and cleared durable roots
+            # while HTTP occupancy alone still prevents an idle verdict.
+            storage = dict(sample, runtime=dict.fromkeys(GAUGES, 0))
+            if pg["index"] >= command["index"] and idle(storage, heads):
+                after_apply = ordinal
+    if held is None:
+        raise ValueError("missing isolated post-tail flight at the PUT predecessor")
+    if mode == "queue" and not after_apply:
+        raise ValueError("expected HEAD queued behind GET before and after recovery")
+    return dict(held=held, queued=queued, queued_after_apply=after_apply)
+
+
+def check(directory, events, response, body, hold=None):
     launch = json.loads((directory / "launch.json").read_text())
     report = json.loads((directory / "foreground.json").read_text())
     timeline = json.loads((directory / "timeline.json").read_text())
@@ -19,7 +63,7 @@ def check(directory, events, response, body):
     if timeline.get("mutation_runs") != {"foreground": schedule["mutation_run"]}:
         raise ValueError("missing or mismatched timeline mutation run")
     history = list(map(json.loads, (directory / "publications.jsonl").read_text().splitlines()))
-    replay = reconcile(launch, {"foreground": report}, history, 2)
+    replay = reconcile(launch, {"foreground": report}, history, 2, directory=directory, timeline=timeline)
     manifest = launch["foreground"]["manifest"]
     dataset = manifest["dataset"]
     phase, = schedule["phases"]
@@ -27,7 +71,7 @@ def check(directory, events, response, body):
     row, = (r for r in history if r.get("kind") == PUT)
     if (dataset["objects"] != 1 or dataset["object_bytes"] != 8192 or "payload_range" in manifest
             or "partition" in schedule or phase["workload"] != "put-get" or phase["arrivals"] != 1
-            or attempt["op"] != "PUT" or replay["format_version"] not in (2, 3, 4)
+            or attempt["op"] != "PUT" or replay["format_version"] not in (2, 3, 4, STREAM_VERSION)
             or replay["puts"] != 1 or replay["deletes"] or replay["gaps"]
             or replay != timeline["publications"]):
         raise ValueError("expected one standalone PUT with complete request history")
@@ -35,7 +79,8 @@ def check(directory, events, response, body):
     # Recovery may finish before the relinquishing thread logs its event.
     identity = (f'request={row["request_id"]} epoch={row["epoch"]} pg={row["pg"]} '
                 f'index={row["index"]} checksum={row["checksum"]}')
-    expected = [f"publication-handoff {event} {identity}" for event in ("applied", "relinquished")]
+    names = ["applied", "held", "relinquished"] if hold else ["applied", "relinquished"]
+    expected = [f"publication-handoff {event} {identity}" for event in names]
     if sorted(events.read_text().splitlines()) != expected:
         raise ValueError("missing or mismatched recovery events")
 
@@ -47,6 +92,14 @@ def check(directory, events, response, body):
             or timeline["client_exits"] != {"foreground": int(bool(error))}):
         raise ValueError("inconsistent workload verdict")
 
+    evidence = {}
+    if hold:
+        if (replay["format_version"] != STREAM_VERSION or error != "InternalError"
+                or replay["recovery"]["status"] != "idle"):
+            raise ValueError("expected a failed PUT followed by verified socket recovery")
+        stream = attempts(history[-1]["recovery"], directory / "recovery.jsonl")
+        evidence["recovery_probes"] = check_hold(stream, row, history[-1]["heads"], hold)
+
     # Dataset object zero starts at the dataset seed. Every overwrite has
     # the same bytes, so the generation marker is independently required.
     expected_body = b"".join(stream_word(dataset["seed"] + i * STREAM_STEP).to_bytes(8, "little")
@@ -56,14 +109,16 @@ def check(directory, events, response, body):
             or get["ContentLength"] != dataset["object_bytes"]
             or body.read_bytes() != expected_body):
         raise ValueError("recovered generation or payload mismatch")
-    return {"handoff_observed": True, "put_error": error, "publication_issues": issues}
+    return {"handoff_observed": True, "put_error": error, "publication_issues": issues, **evidence}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hold", choices=("flight", "queue"),
+                        help="require a post-tail flight, optionally with HEAD queued across apply")
     for name in ("directory", "events", "response", "body"):
         parser.add_argument(name, type=Path)
     try:
         print(json.dumps(check(**vars(parser.parse_args()))))
-    except (ValueError, TypeError, KeyError, OSError) as exc:
+    except (ValueError, TypeError, KeyError, IndexError, OSError) as exc:
         parser.error(str(exc))
